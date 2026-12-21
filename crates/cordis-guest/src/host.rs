@@ -76,9 +76,11 @@ mod imp {
     extern crate std;
 
     use super::*;
+    use crate::ConfigSchema;
     use crate::codec::{GuestError, decode, encode};
     use crate::fs::{DirEntry, EntryType, Stats};
     use crate::runtime;
+    use crate::v2::{self, CordisPluginV2};
     use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::ToString;
@@ -89,6 +91,13 @@ mod imp {
 
     pub(crate) type MockServiceFn = Rc<dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String>>;
     pub(crate) type MockMethodFn = Rc<dyn Fn(&[u8]) -> Result<Vec<u8>, String>>;
+    type MockHttpFn = Rc<dyn Fn(&v2::http::HttpRequest) -> Result<v2::http::HttpResponse, String>>;
+    type MockSsrFragmentFn = Rc<
+        dyn Fn(&v2::ssr::RenderFragmentRequest) -> Result<v2::ssr::RenderFragmentResponse, String>,
+    >;
+    type MockSsrTemplateFn = Rc<
+        dyn Fn(&v2::ssr::RenderTemplateRequest) -> Result<v2::ssr::RenderTemplateResponse, String>,
+    >;
 
     struct MockHostState {
         services: HashMap<String, MockServiceFn>,
@@ -102,6 +111,31 @@ mod imp {
         files: HashMap<String, Vec<u8>>,
         stats: HashMap<String, Stats>,
         dirs: HashMap<String, Vec<DirEntry>>,
+        seeded_dirs: HashSet<String>,
+        // v2 capability state (all O(1) hashbrown lookups)
+        kv_stores: HashMap<String, HashMap<String, Vec<u8>>>,
+        variables: HashMap<String, String>,
+        env_allowed: HashSet<String>,
+        env_vars: HashMap<String, String>,
+        http_handler: Option<MockHttpFn>,
+        http_responses: HashMap<(String, String), v2::http::HttpResponse>,
+        http_requests: Vec<v2::http::HttpRequest>,
+        logs: Vec<v2::logger::LogEntry>,
+        next_timer_id: u64,
+        timers: HashMap<u64, v2::timer::ScheduleTimerRequest>,
+        next_route_id: u64,
+        server_routes: HashMap<u64, (String, String, String)>,
+        next_ssr_hook_id: u64,
+        ssr_head_hooks: HashMap<u64, (String, i32)>,
+        next_ssr_slot_id: u64,
+        ssr_slot_providers: HashMap<u64, (String, v2::ssr::SlotProviderSource, i32)>,
+        ssr_fragment_handler: Option<MockSsrFragmentFn>,
+        ssr_fragments: HashMap<String, v2::ssr::RenderFragmentResponse>,
+        ssr_template_handler: Option<MockSsrTemplateFn>,
+        ssr_templates: HashMap<String, v2::ssr::RenderTemplateResponse>,
+        packages: HashMap<String, v2::package_manager::PackageInfo>,
+        package_resolutions: HashMap<(String, Option<String>), String>,
+        package_agent: Option<v2::package_manager::AgentInfo>,
     }
 
     impl MockHostState {
@@ -118,12 +152,170 @@ mod imp {
                 files: HashMap::new(),
                 stats: HashMap::new(),
                 dirs: HashMap::new(),
+                seeded_dirs: HashSet::new(),
+                kv_stores: HashMap::new(),
+                variables: HashMap::new(),
+                env_allowed: HashSet::new(),
+                env_vars: HashMap::new(),
+                http_handler: None,
+                http_responses: HashMap::new(),
+                http_requests: Vec::new(),
+                logs: Vec::new(),
+                next_timer_id: 1,
+                timers: HashMap::new(),
+                next_route_id: 1,
+                server_routes: HashMap::new(),
+                next_ssr_hook_id: 1,
+                ssr_head_hooks: HashMap::new(),
+                next_ssr_slot_id: 1,
+                ssr_slot_providers: HashMap::new(),
+                ssr_fragment_handler: None,
+                ssr_fragments: HashMap::new(),
+                ssr_template_handler: None,
+                ssr_templates: HashMap::new(),
+                packages: HashMap::new(),
+                package_resolutions: HashMap::new(),
+                package_agent: None,
             }
         }
     }
 
     std::thread_local! {
         static MOCK_HOST: RefCell<MockHostState> = RefCell::new(MockHostState::new());
+    }
+
+    fn to_v2_entry_type(entry_type: EntryType) -> v2::fs::EntryType {
+        match entry_type {
+            EntryType::File => v2::fs::EntryType::File,
+            EntryType::Directory => v2::fs::EntryType::Directory,
+            EntryType::Symlink => v2::fs::EntryType::Symlink,
+            EntryType::Other => v2::fs::EntryType::Other,
+        }
+    }
+
+    fn from_v2_entry_type(entry_type: v2::fs::EntryType) -> EntryType {
+        match entry_type {
+            v2::fs::EntryType::File => EntryType::File,
+            v2::fs::EntryType::Directory => EntryType::Directory,
+            v2::fs::EntryType::Symlink => EntryType::Symlink,
+            v2::fs::EntryType::Other => EntryType::Other,
+        }
+    }
+
+    fn to_v2_stats(stats: Stats) -> v2::fs::Stats {
+        v2::fs::Stats {
+            entry_type: to_v2_entry_type(stats.entry_type),
+            size: stats.size,
+            mtime_ms: stats.mtime_ms,
+            mode: stats.mode,
+            ino: stats.ino,
+            dev: stats.dev,
+            version: stats.version,
+        }
+    }
+
+    fn from_v2_stats(stats: v2::fs::Stats) -> Stats {
+        Stats {
+            entry_type: from_v2_entry_type(stats.entry_type),
+            size: stats.size,
+            mtime_ms: stats.mtime_ms,
+            mode: stats.mode,
+            ino: stats.ino,
+            dev: stats.dev,
+            version: stats.version,
+        }
+    }
+
+    fn to_v2_dir_entry(entry: DirEntry) -> v2::fs::DirEntry {
+        v2::fs::DirEntry {
+            name: entry.name,
+            entry_type: to_v2_entry_type(entry.entry_type),
+        }
+    }
+
+    fn from_v2_dir_entry(entry: v2::fs::DirEntry) -> DirEntry {
+        DirEntry {
+            name: entry.name,
+            entry_type: from_v2_entry_type(entry.entry_type),
+        }
+    }
+
+    fn resolve_stat(state: &MockHostState, virtual_path: &str) -> Result<Stats, String> {
+        state
+            .stats
+            .get(virtual_path)
+            .cloned()
+            .or_else(|| {
+                state.files.get(virtual_path).map(|bytes| Stats {
+                    entry_type: EntryType::File,
+                    size: bytes.len() as u64,
+                    mtime_ms: 0,
+                    mode: Some(0o644),
+                    ino: None,
+                    dev: None,
+                    version: None,
+                })
+            })
+            .or_else(|| {
+                state.dirs.get(virtual_path).map(|_| Stats {
+                    entry_type: EntryType::Directory,
+                    size: 0,
+                    mtime_ms: 0,
+                    mode: Some(0o755),
+                    ino: None,
+                    dev: None,
+                    version: None,
+                })
+            })
+            .ok_or_else(|| format!("NotFound: {virtual_path}"))
+    }
+
+    fn resolve_dir_entries(
+        state: &MockHostState,
+        virtual_path: &str,
+    ) -> Result<Vec<DirEntry>, String> {
+        if state.seeded_dirs.contains(virtual_path)
+            && let Some(entries) = state.dirs.get(virtual_path)
+        {
+            return Ok(entries.clone());
+        }
+
+        let normalized = virtual_path.trim_end_matches('/');
+        if !state.dirs.contains_key(virtual_path) && normalized != "." && !normalized.is_empty() {
+            return Err(format!("NotFound: {virtual_path}"));
+        }
+
+        let prefix = if normalized == "." || normalized.is_empty() {
+            String::new()
+        } else {
+            format!("{normalized}/")
+        };
+
+        let mut seen: HashMap<String, EntryType> = HashMap::new();
+        for key in state.dirs.keys() {
+            if let Some(rest) = key.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+                && rest != "."
+            {
+                seen.insert(rest.to_string(), EntryType::Directory);
+            }
+        }
+        for key in state.files.keys() {
+            if let Some(rest) = key.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                seen.insert(rest.to_string(), EntryType::File);
+            }
+        }
+
+        let mut entries: Vec<DirEntry> = seen
+            .into_iter()
+            .map(|(name, entry_type)| DirEntry { name, entry_type })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
     }
 
     pub(crate) fn service_call(
@@ -223,36 +415,48 @@ mod imp {
     pub(crate) fn fs_stat(virtual_path: &str) -> Result<Vec<u8>, String> {
         MOCK_HOST.with(|cell| {
             let state = cell.borrow();
-            let stats = state
-                .stats
-                .get(virtual_path)
-                .cloned()
-                .or_else(|| {
-                    state.files.get(virtual_path).map(|bytes| Stats {
-                        entry_type: EntryType::File,
-                        size: bytes.len() as u64,
-                        mtime_ms: 0,
-                        mode: Some(0o644),
-                        ino: None,
-                        dev: None,
-                        version: None,
-                    })
-                })
-                .ok_or_else(|| format!("NotFound: {virtual_path}"))?;
+            let stats = resolve_stat(&state, virtual_path)?;
             encode(&stats).map_err(String::from)
+        })
+    }
+
+    pub(crate) fn v2_fs_stat(virtual_path: &str) -> Result<v2::fs::Stats, String> {
+        MOCK_HOST.with(|cell| {
+            let state = cell.borrow();
+            resolve_stat(&state, virtual_path).map(to_v2_stats)
         })
     }
 
     pub(crate) fn fs_read_dir(virtual_path: &str) -> Result<Vec<u8>, String> {
         MOCK_HOST.with(|cell| {
-            let entries = cell
-                .borrow()
-                .dirs
-                .get(virtual_path)
-                .cloned()
-                .ok_or_else(|| format!("NotFound: {virtual_path}"))?;
+            let state = cell.borrow();
+            let entries = resolve_dir_entries(&state, virtual_path)?;
             encode(&entries).map_err(String::from)
         })
+    }
+
+    pub(crate) fn v2_fs_read_dir(virtual_path: &str) -> Result<Vec<v2::fs::DirEntry>, String> {
+        MOCK_HOST.with(|cell| {
+            let state = cell.borrow();
+            resolve_dir_entries(&state, virtual_path)
+                .map(|entries| entries.into_iter().map(to_v2_dir_entry).collect())
+        })
+    }
+
+    fn insert_dir_entry(state: &mut MockHostState, dir_path: &str) {
+        state.dirs.entry(dir_path.to_string()).or_default();
+        state
+            .stats
+            .entry(dir_path.to_string())
+            .or_insert_with(|| Stats {
+                entry_type: EntryType::Directory,
+                size: 0,
+                mtime_ms: 0,
+                mode: Some(0o755),
+                ino: None,
+                dev: None,
+                version: None,
+            });
     }
 
     pub(crate) fn fs_mkdir(virtual_path: &str, recursive: bool) -> Result<(), String> {
@@ -264,19 +468,20 @@ mod imp {
                 }
                 return Err(format!("AlreadyExists: {virtual_path}"));
             }
-            state.dirs.insert(virtual_path.to_string(), Vec::new());
-            state.stats.insert(
-                virtual_path.to_string(),
-                Stats {
-                    entry_type: EntryType::Directory,
-                    size: 0,
-                    mtime_ms: 0,
-                    mode: Some(0o755),
-                    ino: None,
-                    dev: None,
-                    version: None,
-                },
-            );
+            if recursive {
+                let mut current = String::new();
+                for segment in virtual_path.split('/') {
+                    if segment.is_empty() {
+                        continue;
+                    }
+                    if !current.is_empty() {
+                        current.push('/');
+                    }
+                    current.push_str(segment);
+                    insert_dir_entry(&mut state, &current);
+                }
+            }
+            insert_dir_entry(&mut state, virtual_path);
             Ok(())
         })
     }
@@ -290,11 +495,13 @@ mod imp {
             let mut state = cell.borrow_mut();
             let removed_file = state.files.remove(virtual_path).is_some();
             let removed_dir = state.dirs.remove(virtual_path).is_some();
+            state.seeded_dirs.remove(virtual_path);
             state.stats.remove(virtual_path);
             if recursive {
                 let prefix = format!("{}/", virtual_path.trim_end_matches('/'));
                 state.files.retain(|k, _| !k.starts_with(&prefix));
                 state.dirs.retain(|k, _| !k.starts_with(&prefix));
+                state.seeded_dirs.retain(|k| !k.starts_with(&prefix));
                 state.stats.retain(|k, _| !k.starts_with(&prefix));
             }
             if removed_file || removed_dir || force {
@@ -317,10 +524,53 @@ mod imp {
                 return Ok(());
             }
             if let Some(entries) = state.dirs.remove(from_path) {
+                let was_seeded = state.seeded_dirs.remove(from_path);
                 let stat = state.stats.remove(from_path);
                 state.dirs.insert(to_path.to_string(), entries);
+                if was_seeded {
+                    state.seeded_dirs.insert(to_path.to_string());
+                }
                 if let Some(s) = stat {
                     state.stats.insert(to_path.to_string(), s);
+                }
+                let from_prefix = format!("{}/", from_path.trim_end_matches('/'));
+                let to_prefix = format!("{}/", to_path.trim_end_matches('/'));
+
+                let nested_files: Vec<(String, Vec<u8>)> = state
+                    .files
+                    .extract_if(|k, _| k.starts_with(&from_prefix))
+                    .collect();
+                for (k, v) in nested_files {
+                    if let Some(suffix) = k.strip_prefix(&from_prefix) {
+                        state.files.insert(format!("{to_prefix}{suffix}"), v);
+                    }
+                }
+                let nested_dirs: Vec<(String, Vec<DirEntry>)> = state
+                    .dirs
+                    .extract_if(|k, _| k.starts_with(&from_prefix))
+                    .collect();
+                for (k, v) in nested_dirs {
+                    if let Some(suffix) = k.strip_prefix(&from_prefix) {
+                        state.dirs.insert(format!("{to_prefix}{suffix}"), v);
+                    }
+                }
+                let nested_seeded: Vec<String> = state
+                    .seeded_dirs
+                    .extract_if(|k| k.starts_with(&from_prefix))
+                    .collect();
+                for k in nested_seeded {
+                    if let Some(suffix) = k.strip_prefix(&from_prefix) {
+                        state.seeded_dirs.insert(format!("{to_prefix}{suffix}"));
+                    }
+                }
+                let nested_stats: Vec<(String, Stats)> = state
+                    .stats
+                    .extract_if(|k, _| k.starts_with(&from_prefix))
+                    .collect();
+                for (k, v) in nested_stats {
+                    if let Some(suffix) = k.strip_prefix(&from_prefix) {
+                        state.stats.insert(format!("{to_prefix}{suffix}"), v);
+                    }
                 }
                 return Ok(());
             }
@@ -350,10 +600,313 @@ mod imp {
         })
     }
 
+    // ── v2 capability host bridges ─────────────────────────────────────────
+
+    pub(crate) fn v2_http_request(
+        req: &v2::http::HttpRequest,
+    ) -> Result<v2::http::HttpResponse, String> {
+        let key = (req.method.to_ascii_uppercase(), req.url.clone());
+        let (seeded, handler) = MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.http_requests.push(req.clone());
+            (
+                state.http_responses.get(&key).cloned(),
+                state.http_handler.clone(),
+            )
+        });
+        if let Some(resp) = seeded {
+            return Ok(resp);
+        }
+        if let Some(handler) = handler {
+            return handler(req);
+        }
+        Err(format!(
+            "no mock HTTP handler registered for {} {}",
+            req.method, req.url
+        ))
+    }
+
+    pub(crate) fn v2_timer_schedule(req: &v2::timer::ScheduleTimerRequest) -> Result<u64, String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let id = state.next_timer_id;
+            state.next_timer_id += 1;
+            state.timers.insert(id, req.clone());
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn v2_timer_cancel(timer_id: u64) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| Ok(cell.borrow_mut().timers.remove(&timer_id).is_some()))
+    }
+
+    pub(crate) fn v2_logger_log(entry: &v2::logger::LogEntry) -> Result<(), String> {
+        MOCK_HOST.with(|cell| {
+            cell.borrow_mut().logs.push(entry.clone());
+        });
+        Ok(())
+    }
+
+    pub(crate) fn v2_env_get(key: &str) -> Result<Option<String>, String> {
+        MOCK_HOST.with(|cell| {
+            let state = cell.borrow();
+            if !state.env_allowed.contains(key) {
+                return Err(format!(
+                    "capability denied: env key \"{key}\" is not allowlisted"
+                ));
+            }
+            Ok(state.env_vars.get(key).cloned())
+        })
+    }
+
+    pub(crate) fn v2_env_list_keys() -> Result<Vec<String>, String> {
+        MOCK_HOST.with(|cell| {
+            let mut keys: Vec<String> = cell.borrow().env_allowed.iter().cloned().collect();
+            keys.sort();
+            Ok(keys)
+        })
+    }
+
+    pub(crate) fn v2_server_register_route(
+        method: &str,
+        path: &str,
+        event_name: &str,
+    ) -> Result<u64, String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let id = state.next_route_id;
+            state.next_route_id += 1;
+            state.server_routes.insert(
+                id,
+                (method.to_string(), path.to_string(), event_name.to_string()),
+            );
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn v2_server_unregister_route(route_id: u64) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| Ok(cell.borrow_mut().server_routes.remove(&route_id).is_some()))
+    }
+
+    pub(crate) fn v2_ssr_render_fragment(
+        req: &v2::ssr::RenderFragmentRequest,
+    ) -> Result<v2::ssr::RenderFragmentResponse, String> {
+        let (seeded, handler) = MOCK_HOST.with(|cell| {
+            let state = cell.borrow();
+            (
+                state.ssr_fragments.get(&req.fragment).cloned(),
+                state.ssr_fragment_handler.clone(),
+            )
+        });
+        if let Some(resp) = seeded {
+            return Ok(resp);
+        }
+        if let Some(handler) = handler {
+            return handler(req);
+        }
+        Err(format!(
+            "no mock SSR fragment handler registered for \"{}\"",
+            req.fragment
+        ))
+    }
+
+    pub(crate) fn v2_ssr_register_head_hook(
+        event_name: &str,
+        priority: i32,
+    ) -> Result<u64, String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let id = state.next_ssr_hook_id;
+            state.next_ssr_hook_id += 1;
+            state
+                .ssr_head_hooks
+                .insert(id, (event_name.to_string(), priority));
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn v2_ssr_unregister_head_hook(hook_id: u64) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| Ok(cell.borrow_mut().ssr_head_hooks.remove(&hook_id).is_some()))
+    }
+
+    pub(crate) fn v2_ssr_render_template(
+        req: &v2::ssr::RenderTemplateRequest,
+    ) -> Result<v2::ssr::RenderTemplateResponse, String> {
+        let (seeded, handler) = MOCK_HOST.with(|cell| {
+            let state = cell.borrow();
+            (
+                state.ssr_templates.get(&req.template_id).cloned(),
+                state.ssr_template_handler.clone(),
+            )
+        });
+        if let Some(resp) = seeded {
+            return Ok(resp);
+        }
+        if let Some(handler) = handler {
+            return handler(req);
+        }
+        Err(format!(
+            "no mock SSR template handler registered for \"{}\"",
+            req.template_id
+        ))
+    }
+
+    pub(crate) fn v2_ssr_register_slot_provider(
+        slot_name: &str,
+        source: &v2::ssr::SlotProviderSource,
+        priority: i32,
+    ) -> Result<u64, String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let id = state.next_ssr_slot_id;
+            state.next_ssr_slot_id += 1;
+            state
+                .ssr_slot_providers
+                .insert(id, (slot_name.to_string(), source.clone(), priority));
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn v2_ssr_unregister_slot_provider(slot_id: u64) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| {
+            Ok(cell
+                .borrow_mut()
+                .ssr_slot_providers
+                .remove(&slot_id)
+                .is_some())
+        })
+    }
+
+    pub(crate) fn v2_pm_get(
+        name: &str,
+    ) -> Result<Option<v2::package_manager::PackageInfo>, String> {
+        MOCK_HOST.with(|cell| Ok(cell.borrow().packages.get(name).cloned()))
+    }
+
+    pub(crate) fn v2_pm_list_packages() -> Result<Vec<v2::package_manager::PackageInfo>, String> {
+        MOCK_HOST.with(|cell| {
+            let mut pkgs: Vec<_> = cell.borrow().packages.values().cloned().collect();
+            pkgs.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(pkgs)
+        })
+    }
+
+    pub(crate) fn v2_pm_resolve(
+        specifier: &str,
+        from_dir: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        MOCK_HOST.with(|cell| {
+            let state = cell.borrow();
+            let exact = (specifier.to_string(), from_dir.map(ToString::to_string));
+            if let Some(resolved) = state.package_resolutions.get(&exact) {
+                return Ok(Some(resolved.clone()));
+            }
+            if from_dir.is_some() {
+                let fallback = (specifier.to_string(), None);
+                return Ok(state.package_resolutions.get(&fallback).cloned());
+            }
+            Ok(None)
+        })
+    }
+
+    pub(crate) fn v2_pm_agent() -> Result<v2::package_manager::AgentInfo, String> {
+        MOCK_HOST.with(|cell| {
+            cell.borrow()
+                .package_agent
+                .clone()
+                .ok_or_else(|| String::from("no mock package manager agent configured"))
+        })
+    }
+
+    pub(crate) fn v2_kv_get(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
+        MOCK_HOST.with(|cell| {
+            Ok(cell
+                .borrow()
+                .kv_stores
+                .get(store)
+                .and_then(|map| map.get(key).cloned()))
+        })
+    }
+
+    pub(crate) fn v2_kv_set(store: &str, key: &str, value: &[u8]) -> Result<(), String> {
+        MOCK_HOST.with(|cell| {
+            cell.borrow_mut()
+                .kv_stores
+                .entry(store.to_string())
+                .or_default()
+                .insert(key.to_string(), value.to_vec());
+        });
+        Ok(())
+    }
+
+    pub(crate) fn v2_kv_delete(store: &str, key: &str) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| {
+            Ok(cell
+                .borrow_mut()
+                .kv_stores
+                .get_mut(store)
+                .is_some_and(|map| map.remove(key).is_some()))
+        })
+    }
+
+    pub(crate) fn v2_kv_exists(store: &str, key: &str) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| {
+            Ok(cell
+                .borrow()
+                .kv_stores
+                .get(store)
+                .is_some_and(|map| map.contains_key(key)))
+        })
+    }
+
+    pub(crate) fn v2_kv_list_keys(store: &str) -> Result<Vec<String>, String> {
+        MOCK_HOST.with(|cell| {
+            let mut keys: Vec<String> = cell
+                .borrow()
+                .kv_stores
+                .get(store)
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.sort();
+            Ok(keys)
+        })
+    }
+
+    pub(crate) fn v2_kv_list_keys_prefix(store: &str, prefix: &str) -> Result<Vec<String>, String> {
+        MOCK_HOST.with(|cell| {
+            let mut keys: Vec<String> = cell
+                .borrow()
+                .kv_stores
+                .get(store)
+                .map(|map| {
+                    map.keys()
+                        .filter(|k| k.starts_with(prefix))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            keys.sort();
+            Ok(keys)
+        })
+    }
+
+    pub(crate) fn v2_variables_get(key: &str) -> Result<Option<String>, String> {
+        MOCK_HOST.with(|cell| Ok(cell.borrow().variables.get(key).cloned()))
+    }
+
+    pub(crate) fn v2_variables_list_keys() -> Result<Vec<String>, String> {
+        MOCK_HOST.with(|cell| {
+            let mut keys: Vec<String> = cell.borrow().variables.keys().cloned().collect();
+            keys.sort();
+            Ok(keys)
+        })
+    }
+
     /// Native host test harness for unit-testing Cordis WASM plugins via `cargo test`.
     ///
     /// Uses thread-local storage so parallel unit tests are completely isolated.
-    /// Dropping [`TestHarness`] clears both mock host state and guest runtime handlers.
+    /// Dropping [`TestHarness`] clears both mock host state (`0.1.0` and `0.2.0`) and guest
+    /// runtime handlers.
     pub struct TestHarness {
         _private: (),
     }
@@ -447,12 +1000,24 @@ mod imp {
             self
         }
 
+        /// Seeds explicit `0.2.0` [`v2::fs::Stats`] metadata for a virtual path.
+        pub fn seed_stat_v2(&self, path: &str, stats: v2::fs::Stats) -> &Self {
+            self.seed_stat(path, from_v2_stats(stats))
+        }
+
         /// Seeds directory entries for a virtual directory path.
         pub fn seed_dir(&self, path: &str, entries: Vec<DirEntry>) -> &Self {
             MOCK_HOST.with(|cell| {
-                cell.borrow_mut().dirs.insert(path.to_string(), entries);
+                let mut state = cell.borrow_mut();
+                state.dirs.insert(path.to_string(), entries);
+                state.seeded_dirs.insert(path.to_string());
             });
             self
+        }
+
+        /// Seeds `0.2.0` directory entries for a virtual directory path.
+        pub fn seed_dir_v2(&self, path: &str, entries: Vec<v2::fs::DirEntry>) -> &Self {
+            self.seed_dir(path, entries.into_iter().map(from_v2_dir_entry).collect())
         }
 
         /// Returns all `(event_name, raw_payload)` pairs emitted by the guest so far.
@@ -495,13 +1060,264 @@ mod imp {
         /// Returns currently active `(watch_id, virtual_path, event_name)` filesystem watches.
         pub fn watches(&self) -> Vec<(u64, String, String)> {
             MOCK_HOST.with(|cell| {
-                cell.borrow()
+                let mut watches: Vec<_> = cell
+                    .borrow()
                     .watches
                     .iter()
                     .map(|(&id, (path, event))| (id, path.clone(), event.clone()))
-                    .collect()
+                    .collect();
+                watches.sort_by_key(|(id, _, _)| *id);
+                watches
             })
         }
+
+        // ── v2 capability seeders and inspectors ───────────────────────────
+
+        /// Seeds a value in a `0.2.0` KV store.
+        pub fn seed_kv(&self, store: &str, key: &str, value: impl Into<Vec<u8>>) -> &Self {
+            let bytes = value.into();
+            let _ = v2_kv_set(store, key, &bytes);
+            self
+        }
+
+        /// Reads a value from a `0.2.0` KV store.
+        pub fn get_kv(&self, store: &str, key: &str) -> Option<Vec<u8>> {
+            v2_kv_get(store, key).ok().flatten()
+        }
+
+        /// Lists all keys currently stored in a `0.2.0` KV store (sorted).
+        pub fn kv_keys(&self, store: &str) -> Vec<String> {
+            v2_kv_list_keys(store).unwrap_or_default()
+        }
+
+        /// Seeds a `0.2.0` runtime variable.
+        pub fn seed_variable(&self, key: &str, value: impl Into<String>) -> &Self {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut()
+                    .variables
+                    .insert(key.to_string(), value.into());
+            });
+            self
+        }
+
+        /// Reads a `0.2.0` runtime variable.
+        pub fn get_variable(&self, key: &str) -> Option<String> {
+            MOCK_HOST.with(|cell| cell.borrow().variables.get(key).cloned())
+        }
+
+        /// Allowlists and seeds a `0.2.0` environment variable.
+        pub fn seed_env(&self, key: &str, value: impl Into<String>) -> &Self {
+            MOCK_HOST.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.env_allowed.insert(key.to_string());
+                state.env_vars.insert(key.to_string(), value.into());
+            });
+            self
+        }
+
+        /// Allowlists a `0.2.0` environment variable key without setting a value (`Ok(None)`).
+        pub fn allow_env_key(&self, key: &str) -> &Self {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut().env_allowed.insert(key.to_string());
+            });
+            self
+        }
+
+        /// Seeds an exact `(method, url)` outbound HTTP mock response for `v2::http::request`.
+        pub fn seed_http_response(
+            &self,
+            method: &str,
+            url: &str,
+            response: v2::http::HttpResponse,
+        ) -> &Self {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut()
+                    .http_responses
+                    .insert((method.to_ascii_uppercase(), url.to_string()), response);
+            });
+            self
+        }
+
+        /// Registers a fallback mock handler for `v2::http::request`.
+        pub fn mock_http<F>(&self, handler: F) -> &Self
+        where
+            F: Fn(&v2::http::HttpRequest) -> Result<v2::http::HttpResponse, String> + 'static,
+        {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut().http_handler = Some(Rc::new(handler));
+            });
+            self
+        }
+
+        /// Returns all outbound `v2::http::HttpRequest`s recorded so far.
+        pub fn http_requests(&self) -> Vec<v2::http::HttpRequest> {
+            MOCK_HOST.with(|cell| cell.borrow().http_requests.clone())
+        }
+
+        /// Clears all recorded outbound `v2::http::HttpRequest`s.
+        pub fn clear_http_requests(&self) {
+            MOCK_HOST.with(|cell| cell.borrow_mut().http_requests.clear());
+        }
+
+        /// Returns all structured `v2::logger::LogEntry` items captured so far.
+        pub fn logs(&self) -> Vec<v2::logger::LogEntry> {
+            MOCK_HOST.with(|cell| cell.borrow().logs.clone())
+        }
+
+        /// Clears all captured `v2::logger::LogEntry` items.
+        pub fn clear_logs(&self) {
+            MOCK_HOST.with(|cell| cell.borrow_mut().logs.clear());
+        }
+
+        /// Returns currently active `(timer_id, ScheduleTimerRequest)` entries sorted by ID.
+        pub fn timers(&self) -> Vec<(u64, v2::timer::ScheduleTimerRequest)> {
+            MOCK_HOST.with(|cell| {
+                let mut timers: Vec<_> = cell
+                    .borrow()
+                    .timers
+                    .iter()
+                    .map(|(&id, req)| (id, req.clone()))
+                    .collect();
+                timers.sort_by_key(|(id, _)| *id);
+                timers
+            })
+        }
+
+        /// Returns currently registered `(route_id, method, path, event_name)` HTTP routes.
+        pub fn routes(&self) -> Vec<(u64, String, String, String)> {
+            MOCK_HOST.with(|cell| {
+                let mut routes: Vec<_> = cell
+                    .borrow()
+                    .server_routes
+                    .iter()
+                    .map(|(&id, (method, path, event))| {
+                        (id, method.clone(), path.clone(), event.clone())
+                    })
+                    .collect();
+                routes.sort_by_key(|(id, _, _, _)| *id);
+                routes
+            })
+        }
+
+        /// Seeds a mock response for `v2::ssr::render_fragment` keyed by `fragment` name.
+        pub fn seed_ssr_fragment(
+            &self,
+            fragment: &str,
+            response: v2::ssr::RenderFragmentResponse,
+        ) -> &Self {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut()
+                    .ssr_fragments
+                    .insert(fragment.to_string(), response);
+            });
+            self
+        }
+
+        /// Registers a fallback mock handler for `v2::ssr::render_fragment`.
+        pub fn mock_ssr_fragment<F>(&self, handler: F) -> &Self
+        where
+            F: Fn(
+                    &v2::ssr::RenderFragmentRequest,
+                ) -> Result<v2::ssr::RenderFragmentResponse, String>
+                + 'static,
+        {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut().ssr_fragment_handler = Some(Rc::new(handler));
+            });
+            self
+        }
+
+        /// Seeds a mock response for `v2::ssr::render_template` keyed by `template_id`.
+        pub fn seed_ssr_template(
+            &self,
+            template_id: &str,
+            response: v2::ssr::RenderTemplateResponse,
+        ) -> &Self {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut()
+                    .ssr_templates
+                    .insert(template_id.to_string(), response);
+            });
+            self
+        }
+
+        /// Registers a fallback mock handler for `v2::ssr::render_template`.
+        pub fn mock_ssr_template<F>(&self, handler: F) -> &Self
+        where
+            F: Fn(
+                    &v2::ssr::RenderTemplateRequest,
+                ) -> Result<v2::ssr::RenderTemplateResponse, String>
+                + 'static,
+        {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut().ssr_template_handler = Some(Rc::new(handler));
+            });
+            self
+        }
+
+        /// Returns currently registered `(hook_id, event_name, priority)` SSR head hooks.
+        pub fn ssr_head_hooks(&self) -> Vec<(u64, String, i32)> {
+            MOCK_HOST.with(|cell| {
+                let mut hooks: Vec<_> = cell
+                    .borrow()
+                    .ssr_head_hooks
+                    .iter()
+                    .map(|(&id, (event, priority))| (id, event.clone(), *priority))
+                    .collect();
+                hooks.sort_by_key(|(id, _, _)| *id);
+                hooks
+            })
+        }
+
+        /// Returns currently registered `(slot_id, slot_name, source, priority)` SSR slot providers.
+        pub fn ssr_slot_providers(&self) -> Vec<(u64, String, v2::ssr::SlotProviderSource, i32)> {
+            MOCK_HOST.with(|cell| {
+                let mut slots: Vec<_> = cell
+                    .borrow()
+                    .ssr_slot_providers
+                    .iter()
+                    .map(|(&id, (name, source, priority))| {
+                        (id, name.clone(), source.clone(), *priority)
+                    })
+                    .collect();
+                slots.sort_by_key(|(id, _, _, _)| *id);
+                slots
+            })
+        }
+
+        /// Seeds package metadata for `v2::package_manager::get` and `list_packages`.
+        pub fn seed_package(&self, info: v2::package_manager::PackageInfo) -> &Self {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut().packages.insert(info.name.clone(), info);
+            });
+            self
+        }
+
+        /// Seeds a module resolution mapping for `v2::package_manager::resolve`.
+        pub fn seed_package_resolution(
+            &self,
+            specifier: &str,
+            from_dir: Option<&str>,
+            resolved: impl Into<String>,
+        ) -> &Self {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut().package_resolutions.insert(
+                    (specifier.to_string(), from_dir.map(ToString::to_string)),
+                    resolved.into(),
+                );
+            });
+            self
+        }
+
+        /// Seeds the package manager agent metadata for `v2::package_manager::agent`.
+        pub fn seed_package_agent(&self, agent: v2::package_manager::AgentInfo) -> &Self {
+            MOCK_HOST.with(|cell| {
+                cell.borrow_mut().package_agent = Some(agent);
+            });
+            self
+        }
+
+        // ── 0.1.0 lifecycle helpers ────────────────────────────────────────
 
         /// Dispatches a synthetic raw `postcard` event to registered guest handlers.
         pub fn dispatch_event(&self, event_name: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -532,6 +1348,69 @@ mod imp {
         pub fn dispose_plugin(&self) -> Result<(), String> {
             runtime::run_disposers()
         }
+
+        // ── 0.2.0 CordisPluginV2 lifecycle drivers ─────────────────────────
+
+        /// Queries a [`CordisPluginV2`] implementation's optional [`ConfigSchema`].
+        pub fn schema_v2<P: CordisPluginV2>(&self) -> Option<ConfigSchema> {
+            P::schema()
+        }
+
+        /// Encodes a [`CordisPluginV2`] implementation's [`ConfigSchema`] using `postcard`
+        /// (returning empty bytes if no schema is declared), matching `config-schema.schema`.
+        pub fn schema_v2_bytes<P: CordisPluginV2>(&self) -> Result<Vec<u8>, String> {
+            v2::__schema_trait_plugin_v2::<P>()
+        }
+
+        /// Drives [`CordisPluginV2::init`] with typed `0.2.0` configuration entries.
+        pub fn init_v2<P: CordisPluginV2>(
+            &self,
+            config: Vec<v2::types::ConfigEntry>,
+        ) -> Result<Vec<u8>, String> {
+            P::init(config)
+        }
+
+        /// Drives [`CordisPluginV2::on_event`] with a raw binary event payload.
+        pub fn on_event_v2<P: CordisPluginV2>(
+            &self,
+            event_name: &str,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            P::on_event(event_name, payload)
+        }
+
+        /// Encodes `value` with `postcard` and drives [`CordisPluginV2::on_event`].
+        pub fn on_event_v2_typed<P: CordisPluginV2, T: Serialize + ?Sized>(
+            &self,
+            event_name: &str,
+            value: &T,
+        ) -> Result<Vec<u8>, String> {
+            let bytes = encode(value).map_err(String::from)?;
+            P::on_event(event_name, &bytes)
+        }
+
+        /// Drives [`CordisPluginV2::on_http_request`] with a typed HTTP request envelope.
+        pub fn on_http_request_v2<P: CordisPluginV2>(
+            &self,
+            event_name: &str,
+            request: v2::types::HttpRequestEnvelope,
+        ) -> Result<v2::types::HttpResponseEnvelope, String> {
+            P::on_http_request(event_name, request)
+        }
+
+        /// Drives [`CordisPluginV2::on_fs_watch`] with a typed filesystem watch event.
+        pub fn on_fs_watch_v2<P: CordisPluginV2>(
+            &self,
+            event_name: &str,
+            event: v2::fs::WatchEvent,
+        ) -> Result<(), String> {
+            P::on_fs_watch(event_name, event)
+        }
+
+        /// Drives [`CordisPluginV2::dispose`].
+        pub fn dispose_v2<P: CordisPluginV2>(&self) -> Result<(), String> {
+            P::dispose()
+        }
     }
 
     impl Drop for TestHarness {
@@ -544,6 +1423,17 @@ mod imp {
 pub(crate) use imp::{
     event_emit, event_subscribe, event_unsubscribe, fs_mkdir, fs_read_dir, fs_read_file, fs_remove,
     fs_rename, fs_stat, fs_unwatch, fs_watch, fs_write_file, has_service, service_call,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use imp::{
+    v2_env_get, v2_env_list_keys, v2_fs_read_dir, v2_fs_stat, v2_http_request, v2_kv_delete,
+    v2_kv_exists, v2_kv_get, v2_kv_list_keys, v2_kv_list_keys_prefix, v2_kv_set, v2_logger_log,
+    v2_pm_agent, v2_pm_get, v2_pm_list_packages, v2_pm_resolve, v2_server_register_route,
+    v2_server_unregister_route, v2_ssr_register_head_hook, v2_ssr_register_slot_provider,
+    v2_ssr_render_fragment, v2_ssr_render_template, v2_ssr_unregister_head_hook,
+    v2_ssr_unregister_slot_provider, v2_timer_cancel, v2_timer_schedule, v2_variables_get,
+    v2_variables_list_keys,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
