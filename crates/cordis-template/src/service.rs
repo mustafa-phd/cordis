@@ -262,11 +262,8 @@ impl TemplateService {
         source: &str,
         prop_schema: PropSchema,
     ) -> Result<CacheUpdateOutcome, TemplateError> {
-        let outcome = self
-            .cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .compile_and_insert_with_props(path, source, prop_schema)?;
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let outcome = cache.compile_and_insert_with_props(path, source, prop_schema)?;
         self.component_link
             .register(outcome.id(), name.into(), Arc::clone(outcome.template()));
         Ok(outcome)

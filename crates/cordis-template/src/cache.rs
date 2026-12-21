@@ -153,15 +153,22 @@ impl SignedTemplateBundle {
     }
 }
 
+struct CachedArtifact {
+    template: Arc<CompiledTemplate>,
+    generation: u64,
+}
+
 /// O(1) content-addressed template cache with reverse-dependency HMR invalidation,
 /// tamper-evident [`IntegrityLedger`], and optional ML-DSA-65 bundle verification.
 pub struct TemplateCache {
-    /// O(1) content-addressed artifact table (`Blake3Hash -> Arc<CompiledTemplate>`).
-    artifacts: HashMap<Blake3Hash, Arc<CompiledTemplate>>,
+    /// O(1) content-addressed artifact table (`Blake3Hash -> CachedArtifact`).
+    artifacts: HashMap<Blake3Hash, CachedArtifact>,
     /// O(1) inverse reference map (`Blake3Hash -> {TemplateId}`) for immediate zero-refcount eviction.
     hash_to_ids: HashMap<Blake3Hash, HashSet<TemplateId>>,
-    /// FIFO insertion order of artifact hashes for O(1) amortized capacity-bound eviction.
-    insertion_order: VecDeque<Blake3Hash>,
+    /// Generation-stamped FIFO insertion order of artifact hashes for O(1) amortized capacity-bound eviction.
+    insertion_order: VecDeque<(Blake3Hash, u64)>,
+    /// Next monotonic artifact insertion generation.
+    next_artifact_gen: u64,
     /// Optional maximum number of cached compiled artifacts.
     max_artifacts: Option<usize>,
     /// O(1) path -> `TemplateId` index.
@@ -205,6 +212,7 @@ impl TemplateCache {
             artifacts: HashMap::new(),
             hash_to_ids: HashMap::new(),
             insertion_order: VecDeque::new(),
+            next_artifact_gen: 1,
             max_artifacts: None,
             path_to_id: HashMap::new(),
             id_to_path: HashMap::new(),
@@ -238,15 +246,33 @@ impl TemplateCache {
     ///
     /// Values less than `1` are clamped to `1` so the newly compiled artifact can be stored.
     pub fn with_max_artifacts(mut self, max_artifacts: usize) -> Self {
-        self.max_artifacts = Some(max_artifacts.max(1));
+        self.set_max_artifacts(Some(max_artifacts));
         self
     }
 
     /// Sets or clears the optional artifact capacity bound.
     pub fn set_max_artifacts(&mut self, max_artifacts: Option<usize>) {
-        self.max_artifacts = max_artifacts.map(|cap| cap.max(1));
-        if let Some(cap) = self.max_artifacts {
-            self.evict_to_capacity(cap);
+        match max_artifacts {
+            Some(cap) => {
+                let cap = cap.max(1);
+                let was_unbounded = self.max_artifacts.is_none();
+                self.max_artifacts = Some(cap);
+                if was_unbounded {
+                    let mut entries: Vec<(Blake3Hash, u64)> = self
+                        .artifacts
+                        .iter()
+                        .map(|(&hash, entry)| (hash, entry.generation))
+                        .collect();
+                    entries.sort_unstable_by_key(|&(_, generation)| generation);
+                    self.insertion_order = VecDeque::from(entries);
+                }
+                self.evict_to_capacity(cap);
+                self.prune_insertion_order();
+            }
+            None => {
+                self.max_artifacts = None;
+                self.insertion_order.clear();
+            }
         }
     }
 
@@ -297,11 +323,40 @@ impl TemplateCache {
         self.public_key = Some(public_key);
     }
 
+    fn is_live_queue_entry(&self, hash: &Blake3Hash, generation: u64) -> bool {
+        self.artifacts
+            .get(hash)
+            .is_some_and(|entry| entry.generation == generation)
+    }
+
+    fn prune_insertion_order(&mut self) {
+        let Some(cap) = self.max_artifacts else {
+            return;
+        };
+        while let Some(&(hash, generation)) = self.insertion_order.front() {
+            if self.is_live_queue_entry(&hash, generation) {
+                break;
+            }
+            self.insertion_order.pop_front();
+        }
+        let compact_threshold = cap.saturating_mul(2).max(64);
+        if self.insertion_order.len() > compact_threshold {
+            self.insertion_order.retain(|&(hash, generation)| {
+                self.artifacts
+                    .get(&hash)
+                    .is_some_and(|entry| entry.generation == generation)
+            });
+        }
+    }
+
     fn evict_to_capacity(&mut self, target_len: usize) {
         while self.artifacts.len() > target_len {
-            let Some(oldest) = self.insertion_order.pop_front() else {
+            let Some((oldest, generation)) = self.insertion_order.pop_front() else {
                 break;
             };
+            if !self.is_live_queue_entry(&oldest, generation) {
+                continue;
+            }
             if self.artifacts.remove(&oldest).is_some()
                 && let Some(ids) = self.hash_to_ids.remove(&oldest)
             {
@@ -321,8 +376,19 @@ impl TemplateCache {
         if let Some(cap) = self.max_artifacts {
             self.evict_to_capacity(cap.saturating_sub(1));
         }
-        self.artifacts.insert(hash, template);
-        self.insertion_order.push_back(hash);
+        let generation = self.next_artifact_gen;
+        self.next_artifact_gen += 1;
+        self.artifacts.insert(
+            hash,
+            CachedArtifact {
+                template,
+                generation,
+            },
+        );
+        if self.max_artifacts.is_some() {
+            self.insertion_order.push_back((hash, generation));
+            self.prune_insertion_order();
+        }
     }
 
     fn release_artifact_ref(&mut self, id: TemplateId, hash: Blake3Hash) {
@@ -331,6 +397,7 @@ impl TemplateCache {
             if ids.is_empty() {
                 self.hash_to_ids.remove(&hash);
                 self.artifacts.remove(&hash);
+                self.prune_insertion_order();
             }
         }
     }
@@ -388,18 +455,15 @@ impl TemplateCache {
         if self.id_to_hash.get(&id) == Some(&hash)
             && let Some(existing) = self.artifacts.get(&hash)
         {
+            let template = Arc::clone(&existing.template);
             self.id_to_props.insert(id, prop_schema);
             self.skip_count += 1;
-            return Ok(CacheUpdateOutcome::Unchanged {
-                id,
-                hash,
-                template: Arc::clone(existing),
-            });
+            return Ok(CacheUpdateOutcome::Unchanged { id, hash, template });
         }
 
         // O(1) content deduplication when another path already compiled identical (source, prop_schema).
         if let Some(existing) = self.artifacts.get(&hash) {
-            let template = Arc::clone(existing);
+            let template = Arc::clone(&existing.template);
             self.id_to_props.insert(id, prop_schema);
             self.set_id_hash(id, hash);
             self.wire_import_dependencies(id, path_ref, &template);
@@ -442,12 +506,13 @@ impl TemplateCache {
         if self.id_to_hash.get(&id) == Some(&new_hash)
             && let Some(existing) = self.artifacts.get(&new_hash)
         {
+            let template = Arc::clone(&existing.template);
             self.skip_count += 1;
             return Ok((
                 CacheUpdateOutcome::Unchanged {
                     id,
                     hash: new_hash,
-                    template: Arc::clone(existing),
+                    template,
                 },
                 Vec::new(),
             ));
@@ -456,7 +521,7 @@ impl TemplateCache {
         let invalidated = self.invalidate(id);
 
         let outcome = if let Some(existing) = self.artifacts.get(&new_hash) {
-            let template = Arc::clone(existing);
+            let template = Arc::clone(&existing.template);
             self.set_id_hash(id, new_hash);
             self.wire_import_dependencies(id, path_ref, &template);
             self.notify_component_refresh(id, &template);
@@ -502,7 +567,7 @@ impl TemplateCache {
         let bundle_path = Path::new(&bundle.path);
         let id = self.intern_path(bundle_path);
         let template = if let Some(existing) = self.artifacts.get(&hash) {
-            Arc::clone(existing)
+            Arc::clone(&existing.template)
         } else {
             let arc = Arc::new(compiled);
             self.insert_artifact(hash, Arc::clone(&arc));
@@ -596,14 +661,18 @@ impl TemplateCache {
     /// O(1) lookup of a compiled template by its content-addressed [`Blake3Hash`].
     #[inline]
     pub fn get_by_hash(&self, hash: &Blake3Hash) -> Option<Arc<CompiledTemplate>> {
-        self.artifacts.get(hash).cloned()
+        self.artifacts
+            .get(hash)
+            .map(|entry| Arc::clone(&entry.template))
     }
 
     /// O(1) lookup of a compiled template by [`TemplateId`].
     #[inline]
     pub fn get_by_id(&self, id: TemplateId) -> Option<Arc<CompiledTemplate>> {
         let hash = self.id_to_hash.get(&id)?;
-        self.artifacts.get(hash).cloned()
+        self.artifacts
+            .get(hash)
+            .map(|entry| Arc::clone(&entry.template))
     }
 
     /// O(1) lookup of a compiled template by filesystem path.
@@ -733,4 +802,45 @@ fn resolve_relative_import_path(parent_path: &Path, specifier: &str) -> Option<P
         out.push(seg);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insertion_order_stays_empty_when_unbounded_and_compacts_when_bounded() {
+        let mut cache = TemplateCache::new();
+        for i in 0..200 {
+            cache
+                .reload_source("pages/unbounded.cordis", &format!("<p>{i}</p>"))
+                .expect("reload unbounded");
+        }
+        assert_eq!(cache.artifact_count(), 1);
+        assert!(
+            cache.insertion_order.is_empty(),
+            "insertion_order must not accumulate entries when max_artifacts is None"
+        );
+
+        // Switching to Some(cap) seeds insertion_order; repeated stale releases compact it.
+        cache.set_max_artifacts(Some(4));
+        assert_eq!(cache.insertion_order.len(), 1);
+        // Pin an oldest entry at the front so stale entries accumulate behind it until compaction.
+        cache
+            .compile_and_insert("pages/anchor.cordis", "<p>anchor</p>")
+            .expect("insert anchor");
+        for i in 0..150 {
+            cache
+                .reload_source("pages/churn.cordis", &format!("<p>churn-{i}</p>"))
+                .expect("reload churn");
+            assert!(
+                cache.insertion_order.len() <= 64,
+                "insertion_order must be compacted at cap.saturating_mul(2).max(64)"
+            );
+        }
+
+        // Clearing max_artifacts clears insertion_order immediately.
+        cache.set_max_artifacts(None);
+        assert!(cache.insertion_order.is_empty());
+    }
 }
