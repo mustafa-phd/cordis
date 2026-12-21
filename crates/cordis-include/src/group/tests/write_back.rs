@@ -7,8 +7,8 @@ use cordis_core::lock::lock;
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions};
 
 use super::make_decl;
-use crate::validation::decl_id;
-use crate::{CommitHook, Group, SpecSpawner};
+use crate::group::validation::decl_id;
+use crate::group::{CommitHook, Group, SpecSpawner};
 
 #[tokio::test]
 async fn write_back_commit_hook_updates_active_child_and_ignores_stale() {

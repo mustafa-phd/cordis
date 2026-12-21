@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::group::{CommitHook, Group, GroupCommitCallback, SpecSpawner};
 use cordis_config_core::{ConfigValue, GROUP_NAME};
 use cordis_core::lock::lock;
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState,
 };
-use cordis_group::{CommitHook, Group, GroupCommitCallback, SpecSpawner};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_wasm_host::{
     WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,

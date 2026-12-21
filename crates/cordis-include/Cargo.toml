@@ -1,6 +1,6 @@
 [package]
 name = "cordis-include"
-description = "Native Rust Include component for Cordis backed by cordis-config-core, cordis-fs, and cordis-group"
+description = "Native Rust Include and Group components for Cordis backed by cordis-config-core and cordis-fs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,6 @@ repository.workspace = true
 cordis-config-core = { path = "../cordis-config-core" }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
-cordis-group = { path = "../cordis-group" }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
 futures-util = { workspace = true }
 postcard = { workspace = true }
@@ -22,7 +21,7 @@ url = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = { workspace = true }

@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cordis_config_core::SpecHostBoundary as _;
 use cordis_core::{Component, Context, EffectOutput, FiberState};
 use cordis_fs::{Fs, FsProvider, LocalFs};
-use cordis_group::Group;
-use cordis_include::{ComponentMap, Include, IncludeConfig, NativeSpecHost, build_spec_spawner};
+use cordis_include::{
+    ComponentMap, Group, Include, IncludeConfig, NativeSpecHost, build_spec_spawner,
+};
 use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
 use url::Url;
 

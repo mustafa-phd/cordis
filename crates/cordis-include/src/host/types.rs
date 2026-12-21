@@ -5,7 +5,7 @@ use cordis_config_core::{ConfigValue, HostError, PathSegment, SourceLocation};
 use cordis_core::lock::lock;
 use cordis_core::{Component, Fiber, RealmId};
 
-/// Shared map of active service isolation realms enforced by [`super::NativeSpecHost`] and [`cordis_group::SpecSpawner`].
+/// Shared map of active service isolation realms enforced by [`super::NativeSpecHost`] and [`crate::group::SpecSpawner`].
 pub type ActiveIsolateMap = Arc<Mutex<BTreeMap<String, RealmId>>>;
 
 /// Shared O(1) registry of named global isolation realms keyed by `(service_name, label)`.

@@ -219,7 +219,7 @@ impl Drop for IncludeState {
 }
 
 /// Native Rust `Include` orchestrator backed by `cordis-config-core::ConfigEngine`,
-/// `cordis-fs::Fs`, `cordis-group::Group`, and `cordis-core::Context`.
+/// `cordis-fs::Fs`, `crate::group::Group`, and `cordis-core::Context`.
 #[derive(Clone)]
 pub struct Include {
     pub(crate) state: Arc<IncludeState>,

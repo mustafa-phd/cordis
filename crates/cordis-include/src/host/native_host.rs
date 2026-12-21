@@ -3,12 +3,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::group::Group;
 use cordis_config_core::{
     ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
     PathSegment, SourceLocation, SpecHostBoundary,
 };
 use cordis_core::{Context, RealmId};
-use cordis_group::Group;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_wasm_host::{WasmPluginLoader, WasmResourceLimits};
 
@@ -25,7 +25,7 @@ use super::wasm_path::resolve_confined_wasm_path;
 use super::wasm_table::WasmPluginTable;
 
 /// Native Rust implementation of [`SpecHostBoundary`] bridging `cordis-config-core`
-/// to `cordis-core` and `cordis-group`.
+/// to `cordis-core` and `crate::group`.
 ///
 /// Enforces WASM-only plugin loading in [`SpecHostBoundary::import_module`] and returns
 /// a structured [`HostError`] from [`SpecHostBoundary::evaluate_expr`] when a `!!js`
@@ -74,7 +74,7 @@ impl NativeSpecHost {
         }
     }
 
-    /// Attach a shared [`ActiveIsolateMap`] synchronized with the group's [`cordis_group::SpecSpawner`].
+    /// Attach a shared [`ActiveIsolateMap`] synchronized with the group's [`crate::group::SpecSpawner`].
     pub fn with_active_isolates(mut self, isolates: ActiveIsolateMap) -> Self {
         self.active_isolates = isolates;
         self
