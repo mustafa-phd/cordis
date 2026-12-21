@@ -557,22 +557,25 @@ impl Include {
 
     /// Drain all pending reads and writes until the file and runtime state are synchronized.
     pub async fn flush(&self) -> Result<(), IncludeError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let _flush_guard = self.state.flush_lock.lock().await;
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _flush_guard = self.state.flush_lock.lock().await;
 
-        loop {
-            let need_read = self.state.dirty_read.swap(false, Ordering::SeqCst);
-            if need_read {
-                self.read_and_reconcile().await?;
-                continue;
+            loop {
+                let need_read = self.state.dirty_read.swap(false, Ordering::SeqCst);
+                if need_read {
+                    self.read_and_reconcile().await?;
+                    continue;
+                }
+                let need_write = self.state.dirty_write.swap(false, Ordering::SeqCst);
+                if need_write {
+                    self.write_pending_journal().await?;
+                    continue;
+                }
+                break;
             }
-            let need_write = self.state.dirty_write.swap(false, Ordering::SeqCst);
-            if need_write {
-                self.write_pending_journal().await?;
-                continue;
-            }
-            break;
         }
+        self.state.ctx.tick().await;
         Ok(())
     }
 
@@ -1655,6 +1658,106 @@ mod tests {
             assert_eq!(diag.name, "needs-db");
             assert_eq!(diag.missing, vec!["databse".to_owned()]);
         }
+
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_and_flush_dispose_removed_or_replaced_plugins_eagerly_without_settle() {
+        let yaml_v1 = "- id: a\n  name: comp-v1\n- id: b\n  name: comp-v1\n";
+        // Replace `a` (comp-v1) with `a2` (comp-v2) and keep `b`.
+        let yaml_v2 = "- id: a2\n  name: comp-v2\n- id: b\n  name: comp-v1\n";
+        // Remove `a2` from the config file.
+        let yaml_v3 = "- id: b\n  name: comp-v1\n";
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml_v1)]);
+
+        let v1_disposed = Arc::new(AtomicUsize::new(0));
+        let v2_disposed = Arc::new(AtomicUsize::new(0));
+        let v1_d = Arc::clone(&v1_disposed);
+        let v2_d = Arc::clone(&v2_disposed);
+
+        let components = ComponentMap::new();
+        components.register(
+            "comp-v1",
+            Component::with_config::<ConfigValue, _>(move |_ctx, _cfg| {
+                let d = Arc::clone(&v1_d);
+                Ok(EffectOutput::sync(move || {
+                    d.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }))
+            })
+            .with_name("comp-v1"),
+        );
+        components.register(
+            "comp-v2",
+            Component::with_config::<ConfigValue, _>(move |_ctx, _cfg| {
+                let d = Arc::clone(&v2_d);
+                Ok(EffectOutput::sync(move || {
+                    d.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }))
+            })
+            .with_name("comp-v2"),
+        );
+
+        // Cooperative mode: `Context::new()` has no external `Spawner`.
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                watch: false,
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+        assert_eq!(v1_disposed.load(Ordering::SeqCst), 0);
+        assert_eq!(v2_disposed.load(Ordering::SeqCst), 0);
+
+        // 1. Replace `a` (comp-v1) with `a2` (comp-v2) via `refresh()` without calling `settle()`.
+        fs.file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .write(yaml_v2, WriteOptions::default())
+            .await
+            .unwrap();
+        include.refresh().await.unwrap();
+        assert_eq!(
+            v1_disposed.load(Ordering::SeqCst),
+            1,
+            "replaced plugin's disposer must run eagerly during refresh() without settle()"
+        );
+        assert_eq!(v2_disposed.load(Ordering::SeqCst), 0);
+
+        // 2. Remove `a2` (comp-v2) via `refresh()` without calling `settle()`.
+        fs.file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .write(yaml_v3, WriteOptions::default())
+            .await
+            .unwrap();
+        include.refresh().await.unwrap();
+        assert_eq!(
+            v2_disposed.load(Ordering::SeqCst),
+            1,
+            "removed plugin's disposer must run eagerly during refresh() without settle()"
+        );
+
+        // 3. Remove `b` (comp-v1) via `remove()` + `flush()` without calling `settle()`.
+        include.remove("b").unwrap();
+        include.flush().await.unwrap();
+        assert_eq!(
+            v1_disposed.load(Ordering::SeqCst),
+            2,
+            "journal-removed plugin's disposer must run eagerly during flush() without settle()"
+        );
+
+        // Calling `settle()` afterwards must not double-dispose any already-disposed plugin.
+        include.settle().await.unwrap();
+        assert_eq!(v1_disposed.load(Ordering::SeqCst), 2);
+        assert_eq!(v2_disposed.load(Ordering::SeqCst), 1);
 
         include.dispose().await.unwrap();
     }
