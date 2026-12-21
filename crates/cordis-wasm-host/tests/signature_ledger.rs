@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_core::{Context, FiberOptions, FiberState, Inject};
 use cordis_wasm_host::{
-    WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
-    WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, encode_postcard,
-    ml_dsa_65_signature_verifier,
+    WASM_SIGNATURE_CONTEXT, WasmHostError, WasmManifestSignature, WasmPluginConfig,
+    WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSignatureEnvelope,
+    WasmTrustPolicy, WasmTrustStore, encode_postcard, ml_dsa_65_signature_verifier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -243,4 +243,240 @@ async fn allow_unsigned_opt_out_and_manifest_blake3_pin_and_ledger_lifecycle() {
         .unwrap();
     assert_eq!(compiled_signed.digest(), digest_v1);
     assert!(strict_loader.verify_ledger().is_ok());
+}
+
+fn sign_manifest_inline(kp: &MlDsa65Keypair, wasm_bytes: &[u8]) -> WasmManifestSignature {
+    let digest = blake3_hash(wasm_bytes);
+    let sig = kp
+        .secret_key()
+        .sign(digest.as_bytes(), WASM_SIGNATURE_CONTEXT)
+        .unwrap();
+    WasmManifestSignature {
+        algorithm: "ml-dsa-65".to_owned(),
+        public_key: kp.public_key().to_bytes().to_vec(),
+        signature: sig.as_bytes().to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn compile_file_with_manifest_sync_and_async_validation_sidecar_and_name_fallback() {
+    let dir = TempDir::new("manifest-file");
+    let wasm_bytes = build_plugin(10);
+    let digest = blake3_hash(&wasm_bytes);
+    let wasm_path = dir.path().join("stem-fallback.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let expected_key_id = kp.public_key().key_id();
+    let mut store = WasmTrustStore::new();
+    store.insert(kp.public_key().clone());
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(store);
+    let blank_name_manifest = WasmPluginManifest::new("   ").with_expected_blake3(digest.to_hex());
+
+    // 1. Bad extension (.txt) and forbidden native addon (.node) fail before reading bytes.
+    let txt_path = dir.path().join("not-wasm.txt");
+    std::fs::write(&txt_path, &wasm_bytes).unwrap();
+    assert!(matches!(
+        loader.compile_file_with_manifest(&txt_path, &blank_name_manifest),
+        Err(WasmHostError::InvalidArtifact { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&txt_path, &blank_name_manifest)
+            .await,
+        Err(WasmHostError::InvalidArtifact { .. })
+    ));
+
+    let native_path = dir.path().join("addon.node");
+    std::fs::write(&native_path, b"fake-native").unwrap();
+    assert!(matches!(
+        loader.compile_file_with_manifest(&native_path, &blank_name_manifest),
+        Err(WasmHostError::NativeAddonForbidden { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&native_path, &blank_name_manifest)
+            .await,
+        Err(WasmHostError::NativeAddonForbidden { .. })
+    ));
+
+    // 2. Bad WebAssembly magic header is rejected for both sync and async manifest file methods.
+    let bad_magic_path = dir.path().join("bad-magic.wasm");
+    std::fs::write(&bad_magic_path, b"not-a-wasm-header").unwrap();
+    assert!(matches!(
+        loader.compile_file_with_manifest(&bad_magic_path, &blank_name_manifest),
+        Err(WasmHostError::InvalidArtifact { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&bad_magic_path, &blank_name_manifest)
+            .await,
+        Err(WasmHostError::InvalidArtifact { .. })
+    ));
+
+    // 3. Invalid BLAKE3 digest fails BEFORE touching missing .wasm.sig.
+    let wrong_digest = blake3_hash(&build_plugin(99));
+    let wrong_pin_manifest =
+        WasmPluginManifest::new("wrong-pin").with_expected_blake3(wrong_digest.to_hex());
+    assert!(matches!(
+        loader.compile_file_with_manifest(&wasm_path, &wrong_pin_manifest),
+        Err(WasmHostError::DigestMismatch { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&wasm_path, &wrong_pin_manifest)
+            .await,
+        Err(WasmHostError::DigestMismatch { .. })
+    ));
+
+    // 4. Strict missing .wasm.sig -> MissingSignature + wasm.rejected ledger entries.
+    let before_missing = loader.ledger_snapshot().len();
+    assert!(matches!(
+        loader.compile_file_with_manifest(&wasm_path, &blank_name_manifest),
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&wasm_path, &blank_name_manifest)
+            .await,
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+    let snap_after_missing = loader.ledger_snapshot();
+    assert_eq!(snap_after_missing.len(), before_missing + 2);
+    assert_eq!(
+        snap_after_missing.entries()[before_missing].kind,
+        "wasm.rejected"
+    );
+    assert_eq!(
+        snap_after_missing.entries()[before_missing + 1].kind,
+        "wasm.rejected"
+    );
+
+    // 5. Corrupt .wasm.sig -> InvalidSignatureEnvelope + wasm.rejected ledger entries.
+    std::fs::write(&sig_path, b"corrupt-postcard-bytes").unwrap();
+    let before_corrupt = loader.ledger_snapshot().len();
+    assert!(matches!(
+        loader.compile_file_with_manifest(&wasm_path, &blank_name_manifest),
+        Err(WasmHostError::InvalidSignatureEnvelope { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&wasm_path, &blank_name_manifest)
+            .await,
+        Err(WasmHostError::InvalidSignatureEnvelope { .. })
+    ));
+    let snap_after_corrupt = loader.ledger_snapshot();
+    assert_eq!(snap_after_corrupt.len(), before_corrupt + 2);
+    assert_eq!(
+        snap_after_corrupt.entries()[before_corrupt].kind,
+        "wasm.rejected"
+    );
+    assert_eq!(
+        snap_after_corrupt.entries()[before_corrupt + 1].kind,
+        "wasm.rejected"
+    );
+
+    // 6. Valid sidecar .wasm.sig -> blank manifest name falls back to file stem.
+    let envelope = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+
+    let compiled_sync = loader
+        .compile_file_with_manifest(&wasm_path, &blank_name_manifest)
+        .unwrap();
+    assert_eq!(compiled_sync.name(), "stem-fallback");
+    assert_eq!(compiled_sync.digest(), digest);
+    assert_eq!(compiled_sync.signer_key_id(), Some(expected_key_id));
+
+    let compiled_async = loader
+        .compile_file_with_manifest_async(&wasm_path, &blank_name_manifest)
+        .await
+        .unwrap();
+    assert_eq!(compiled_async.name(), "stem-fallback");
+    assert_eq!(compiled_async.digest(), digest);
+    assert_eq!(compiled_async.signer_key_id(), Some(expected_key_id));
+
+    // 7. Inline manifest ML-DSA-65 signature works without sidecar .wasm.sig and preserves signer_key_id.
+    std::fs::remove_file(&sig_path).unwrap();
+    let inline_signed_manifest = WasmPluginManifest::new("")
+        .with_expected_blake3(digest.to_hex())
+        .with_signature(sign_manifest_inline(&kp, &wasm_bytes));
+
+    let compiled_inline_sync = loader
+        .compile_file_with_manifest(&wasm_path, &inline_signed_manifest)
+        .unwrap();
+    assert_eq!(compiled_inline_sync.name(), "stem-fallback");
+    assert_eq!(compiled_inline_sync.signer_key_id(), Some(expected_key_id));
+
+    let compiled_inline_async = loader
+        .compile_file_with_manifest_async(&wasm_path, &inline_signed_manifest)
+        .await
+        .unwrap();
+    assert_eq!(compiled_inline_async.name(), "stem-fallback");
+    assert_eq!(compiled_inline_async.signer_key_id(), Some(expected_key_id));
+
+    assert!(loader.verify_ledger().is_ok());
+}
+
+#[tokio::test]
+async fn compile_bytes_with_manifest_async_strict_rejection_name_fallback_and_signer_key() {
+    let wasm_bytes = build_plugin(20);
+    let digest = blake3_hash(&wasm_bytes);
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let expected_key_id = kp.public_key().key_id();
+    let mut store = WasmTrustStore::new();
+    store.insert(kp.public_key().clone());
+
+    let strict_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(store);
+
+    // 1. Strict policy rejects unsigned manifest bytes and records wasm.rejected with fallback name.
+    let unsigned_blank_manifest =
+        WasmPluginManifest::new("  ").with_expected_blake3(digest.to_hex());
+    let err = strict_loader
+        .compile_bytes_with_manifest_async(&unsigned_blank_manifest, wasm_bytes.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "wasm-plugin"
+        ),
+        "expected UnsignedPluginRejected with fallback name, got: {err:?}"
+    );
+    let snap = strict_loader.ledger_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap.entries()[0].kind, "wasm.rejected");
+
+    // 2. Valid inline ML-DSA-65 manifest signature compiles async with fallback name and signer_key_id.
+    let signed_blank_manifest = WasmPluginManifest::new("")
+        .with_expected_blake3(digest.to_hex())
+        .with_signature(sign_manifest_inline(&kp, &wasm_bytes));
+    let compiled = strict_loader
+        .compile_bytes_with_manifest_async(&signed_blank_manifest, wasm_bytes.clone())
+        .await
+        .unwrap();
+    assert_eq!(compiled.name(), "wasm-plugin");
+    assert_eq!(compiled.digest(), digest);
+    assert_eq!(compiled.signer_key_id(), Some(expected_key_id));
+    assert!(strict_loader.verify_ledger().is_ok());
+
+    // 3. AllowUnsigned accepts unsigned manifest bytes with blank name falling back to "wasm-plugin".
+    let dev_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled_dev = dev_loader
+        .compile_bytes_with_manifest_async(&unsigned_blank_manifest, wasm_bytes)
+        .await
+        .unwrap();
+    assert_eq!(compiled_dev.name(), "wasm-plugin");
+    assert_eq!(compiled_dev.digest(), digest);
+    assert_eq!(compiled_dev.signer_key_id(), None);
+    assert!(dev_loader.verify_ledger().is_ok());
 }
