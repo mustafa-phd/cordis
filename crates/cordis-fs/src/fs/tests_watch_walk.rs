@@ -683,3 +683,244 @@ async fn glob_prefix_jump_enforces_symlink_and_mount_boundaries() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_glob_missing_and_file_static_prefixes_return_empty() {
+    let fs = Fs::new();
+    let _guard = fs
+        .mount("memory:", Arc::new(crate::MemoryFs::new()))
+        .unwrap();
+
+    fs.mkdir("memory:///ws/real_dir/", MkdirOptions { recursive: true })
+        .await
+        .unwrap();
+    fs.file("memory:///ws/regular.txt")
+        .unwrap()
+        .write("hello", WriteOptions::default())
+        .await
+        .unwrap();
+
+    for follow in [false, true] {
+        for pattern in [
+            "missing/*.txt",
+            "missing/nested/*.txt",
+            "regular.txt/*.txt",
+            "regular.txt/sub/*.txt",
+        ] {
+            let items: Vec<_> = fs
+                .glob(
+                    "memory:///ws/",
+                    GlobOptions {
+                        follow_symlinks: follow,
+                        ..GlobOptions::pattern(pattern)
+                    },
+                )
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                items.is_empty(),
+                "expected empty result for {pattern} (follow={follow}), got {items:?}"
+            );
+        }
+    }
+
+    // Non-prefix-jump walk/glob on a missing root still returns NotFound.
+    let walk_items: Vec<_> = fs
+        .walk(
+            "memory:///ws/does_not_exist/",
+            WalkOptions {
+                follow_symlinks: true,
+                ..WalkOptions::default()
+            },
+        )
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        walk_items
+            .iter()
+            .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::NotFound)),
+        "expected NotFound on missing MemoryFs walk root, got {walk_items:?}"
+    );
+}
+
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
+async fn local_glob_missing_and_file_static_prefixes_and_symlink_checks() {
+    use std::os::unix::fs::symlink;
+
+    let unique = format!(
+        "cordis-fs-glob-missing-prefix-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let raw_root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(raw_root.join("allowed/real_dir")).unwrap();
+    std::fs::create_dir_all(raw_root.join("secret")).unwrap();
+    let root = std::fs::canonicalize(&raw_root).unwrap();
+    let allowed_dir = root.join("allowed");
+    let secret_dir = root.join("secret");
+
+    std::fs::write(allowed_dir.join("regular.txt"), "file").unwrap();
+    std::fs::write(allowed_dir.join("real_dir/ok.txt"), "inside").unwrap();
+    std::fs::write(secret_dir.join("leak.txt"), "secret").unwrap();
+
+    symlink("../secret", allowed_dir.join("escape_link")).unwrap();
+    symlink("missing_target", allowed_dir.join("dangling_internal")).unwrap();
+    symlink(".", allowed_dir.join("real_dir/self_loop")).unwrap();
+    symlink("loop_b", allowed_dir.join("loop_a")).unwrap();
+    symlink("loop_a", allowed_dir.join("loop_b")).unwrap();
+
+    let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+
+    let mounted_fs = Fs::new();
+    let _mount_guard = mounted_fs
+        .mount(allowed_url.as_str(), Arc::new(crate::LocalFs::new()))
+        .unwrap();
+
+    let policy_base = Fs::new();
+    let _file_guard = policy_base
+        .mount("file:", Arc::new(crate::LocalFs::new()))
+        .unwrap();
+    let scoped_fs = policy_base
+        .with_intercept(FsIntercept::allow(
+            allowed_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .unwrap();
+
+    // 1. Missing static prefixes, file prefixes, and internal dangling symlink return empty
+    //    for both follow_symlinks=false and follow_symlinks=true.
+    for follow in [false, true] {
+        for (label, fs_inst) in [
+            ("without intercept", &mounted_fs),
+            ("with intercept", &scoped_fs),
+        ] {
+            for pattern in [
+                "missing/*.txt",
+                "missing/nested/*.txt",
+                "regular.txt/*.txt",
+                "regular.txt/sub/*.txt",
+                "dangling_internal/*.txt",
+            ] {
+                let items: Vec<_> = fs_inst
+                    .glob(
+                        allowed_url.clone(),
+                        GlobOptions {
+                            follow_symlinks: follow,
+                            ..GlobOptions::pattern(pattern)
+                        },
+                    )
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await;
+                assert!(
+                    items.is_empty(),
+                    "expected empty result for {pattern} (follow={follow}, {label}), got {items:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Escaping symlink and missing subpath under escaping symlink still fail closed
+    //    when follow_symlinks=true.
+    for pattern in ["escape_link/*.txt", "escape_link/missing/*.txt"] {
+        let mount_items: Vec<_> = mounted_fs
+            .glob(
+                allowed_url.clone(),
+                GlobOptions {
+                    follow_symlinks: true,
+                    ..GlobOptions::pattern(pattern)
+                },
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            mount_items
+                .iter()
+                .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::InvalidPath)),
+            "expected InvalidPath for {pattern} without intercept, got {mount_items:?}"
+        );
+
+        let policy_items: Vec<_> = scoped_fs
+            .glob(
+                allowed_url.clone(),
+                GlobOptions {
+                    follow_symlinks: true,
+                    ..GlobOptions::pattern(pattern)
+                },
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            policy_items
+                .iter()
+                .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::InterceptDenied)),
+            "expected InterceptDenied for {pattern} with intercept, got {policy_items:?}"
+        );
+    }
+
+    // 3. Root symlink loops still fail: both cyclic prefix and self-loop back to prefix root.
+    let self_loop_items: Vec<_> = mounted_fs
+        .glob(
+            allowed_url.clone(),
+            GlobOptions {
+                follow_symlinks: true,
+                ..GlobOptions::pattern("real_dir/**/*.txt")
+            },
+        )
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        self_loop_items
+            .iter()
+            .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::InvalidPath)),
+        "expected InvalidPath on symlink loop back to prefix root, got {self_loop_items:?}"
+    );
+
+    let cyclic_prefix_items: Vec<_> = mounted_fs
+        .glob(
+            allowed_url.clone(),
+            GlobOptions {
+                follow_symlinks: true,
+                ..GlobOptions::pattern("loop_a/*.txt")
+            },
+        )
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        cyclic_prefix_items.iter().any(|r| r.is_err()),
+        "expected error on cyclic symlink prefix, got {cyclic_prefix_items:?}"
+    );
+
+    // 4. Non-prefix-jump walk on a missing root still returns NotFound.
+    let missing_root = Url::from_directory_path(allowed_dir.join("no_such_root")).unwrap();
+    let walk_items: Vec<_> = mounted_fs
+        .walk(
+            missing_root,
+            WalkOptions {
+                follow_symlinks: true,
+                ..WalkOptions::default()
+            },
+        )
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        walk_items
+            .iter()
+            .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::NotFound)),
+        "expected NotFound on missing LocalFs walk root, got {walk_items:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
