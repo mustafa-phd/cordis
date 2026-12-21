@@ -30,7 +30,8 @@ use crate::ssrf::SsrfDnsCache;
 
 use super::connector::{
     CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DirectConnector, PinnedAddrRegistry,
-    SSRF_BLOCKED_PREFIX, build_cached_proxy_client, millis_from_u64, validate_request_headers,
+    SSRF_BLOCKED_PREFIX, build_cached_proxy_client, build_proxy_connector, millis_from_u64,
+    validate_request_headers,
 };
 use super::ws_handle::{NtexWsState, WsContinuationReassembler, WsOutCmd};
 
@@ -40,6 +41,7 @@ const MAX_WS_CONTINUATION_BYTES: usize = 16 * 1024 * 1024;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_websocket(
     pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+    guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     connect_timeouts: &ConnectTimeoutRegistry,
     http_tls: &Arc<RustlsClientConfig>,
     ws_tls: &Arc<RustlsClientConfig>,
@@ -189,12 +191,38 @@ pub(super) async fn execute_websocket(
 
     let is_tls = matches!(url.scheme(), "wss" | "https");
     let connect_result = if let Some(ref proxy) = init.proxy {
-        let connector_res = {
-            let mut p = pool.borrow_mut();
+        let mut _pinned_addr_guard = None;
+        let connector_res = if let Some(ref addrs) = init.pinned_addrs {
+            let pinned_registry = PinnedAddrRegistry::new();
+            if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
+                _pinned_addr_guard = Some(pinned_registry.register(host, port, addrs.clone()));
+            }
+            build_proxy_connector(
+                proxy,
+                connect_timeouts,
+                Some(pinned_registry),
+                init.block_private_ips,
+                Some(dns_cache),
+            )
+        } else {
+            let target_pool = if init.block_private_ips {
+                guarded_pool
+            } else {
+                pool
+            };
+            let mut p = target_pool.borrow_mut();
             p.get_or_insert_with(
                 proxy,
                 scope.as_ref(),
-                || build_cached_proxy_client(proxy, connect_timeouts, http_tls),
+                || {
+                    build_cached_proxy_client(
+                        proxy,
+                        connect_timeouts,
+                        http_tls,
+                        init.block_private_ips,
+                        init.block_private_ips.then_some(dns_cache),
+                    )
+                },
                 |evicted| evicted.close(),
             )
             .map(|entry| entry.connector.clone())

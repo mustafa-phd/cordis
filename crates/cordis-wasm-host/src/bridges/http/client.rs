@@ -106,6 +106,7 @@ pub fn http_client_rpc_service_with_policy(
                     cfg.method = Some(current_method.clone());
                     cfg.redirect = cordis_http::RedirectMode::Manual;
                     cfg.pinned_addrs = Some(pinned_addrs);
+                    cfg.block_private_ips = !policy.allow_private_ips;
                     for (name, value) in &current_headers {
                         cfg.config.headers.push_append(name.clone(), value.clone());
                     }

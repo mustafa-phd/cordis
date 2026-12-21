@@ -249,6 +249,17 @@ impl Http {
                                 ));
                             }
                         };
+                        if !matches!(next_url.scheme(), "http" | "https") {
+                            break Err(HttpError::redirect_error(
+                                &init_mut.method,
+                                cur_url.as_str(),
+                                format!(
+                                    "unsupported redirect scheme \"{}\" in {}",
+                                    next_url.scheme(),
+                                    sanitize_url(&pending_loc)
+                                ),
+                            ));
+                        }
                         if next_url.origin() != cur_url.origin() {
                             init_mut.headers.remove("authorization");
                             init_mut.headers.remove("cookie");
@@ -481,11 +492,28 @@ impl Http {
                                         ));
                                     }
                                 };
+                                if !matches!(next_url.scheme(), "http" | "https") {
+                                    break Err(HttpError::redirect_error(
+                                        &init_mut.method,
+                                        cur_url.as_str(),
+                                        format!(
+                                            "unsupported redirect scheme \"{}\" in {}",
+                                            next_url.scheme(),
+                                            sanitize_url(&loc)
+                                        ),
+                                    ));
+                                }
                                 if next_url.origin() != cur_url.origin() {
                                     init_mut.headers.remove("authorization");
                                     init_mut.headers.remove("cookie");
                                     init_mut.headers.remove("proxy-authorization");
                                     explicit_cookie_on_origin = false;
+                                }
+                                if next_url.host_str() != cur_url.host_str()
+                                    || next_url.port_or_known_default()
+                                        != cur_url.port_or_known_default()
+                                {
+                                    init_mut.pinned_addrs = None;
                                 }
                                 if !explicit_cookie_on_origin
                                     && let Some(ref store) = config_for_inner.cookie_store

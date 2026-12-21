@@ -74,7 +74,15 @@ fn ipv6_blocklist_covers_transition_and_discard_prefixes() {
         "fd12:3456:789a::1",
         "fe80::1",
         "febf::1",
+        // Deprecated site-local (fec0::/10, RFC 3879)
+        "fec0::1",
+        "feff::ffff",
         "ff02::1",
+        // IPv4-compatible IPv6 (::a.b.c.d)
+        "::127.0.0.1",
+        "::169.254.169.254",
+        "::10.0.0.1",
+        "::192.168.1.1",
         // IPv4-mapped IPv6 (including new reserved IPv4 blocks)
         "::ffff:127.0.0.1",
         "::ffff:169.254.169.254",
@@ -112,6 +120,7 @@ fn ipv6_blocklist_covers_transition_and_discard_prefixes() {
     let public = [
         "2001:4860:4860::8888",
         "2606:2800:220:1:248:1893:25c8:1946",
+        "::93.184.216.34",
         "::ffff:93.184.216.34",
         "100:0:0:1::1",
         "64:ff9b:2::1",

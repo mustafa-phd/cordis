@@ -4,6 +4,10 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+/// Prefix used for sanitized fail-closed SSRF errors across direct and proxied transports.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
+
 /// Reason an SSRF check rejected a target host or resolved IP address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrfError {
@@ -19,6 +23,21 @@ pub enum SsrfError {
     EmptyAddresses,
     /// Target URL has no valid host or port.
     InvalidUrl,
+}
+
+impl SsrfError {
+    /// Returns a sanitized human-readable reason that never leaks internal IP addresses.
+    #[inline]
+    pub const fn sanitized_reason(&self) -> &'static str {
+        match self {
+            Self::BlockedHostname => "blocked hostname",
+            Self::BlockedIp(_) => "blocked IP address",
+            Self::LookupFailed => "DNS lookup failed",
+            Self::LookupTimeout => "DNS lookup timed out",
+            Self::EmptyAddresses => "DNS lookup returned no addresses",
+            Self::InvalidUrl => "invalid target URL",
+        }
+    }
 }
 
 impl fmt::Display for SsrfError {
@@ -86,6 +105,7 @@ pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
 
 /// Returns `true` if `ip` is a blocked IPv6 SSRF target (O(1) `const fn` bitmask check):
 /// - `::` (unspecified) and `::1` (loopback)
+/// - `::a.b.c.d` (IPv4-compatible IPv6, checking the embedded IPv4 against [`is_private_ipv4`])
 /// - `::ffff:0:0/96` (IPv4-mapped IPv6, checking the embedded IPv4 against [`is_private_ipv4`])
 /// - `::ffff:0:0:0/96` (IPv4-translated / SIIT, RFC 2765)
 /// - `100::/64` (Discard-Only, RFC 6666)
@@ -95,21 +115,24 @@ pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
 /// - `2002::/16` (6to4 tunneling, RFC 3056)
 /// - `fc00::/7` (Unique Local Addresses, RFC 4193)
 /// - `fe80::/10` (link-local unicast)
+/// - `fec0::/10` (deprecated site-local unicast, RFC 3879)
 /// - `ff00::/8` (multicast)
 #[inline]
 pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
     let segs = ip.segments();
-    // :: (unspecified) or ::1 (loopback)
-    if segs[0] == 0
-        && segs[1] == 0
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0
-        && segs[5] == 0
-        && segs[6] == 0
-        && segs[7] <= 1
+    // :: (unspecified), ::1 (loopback), and ::a.b.c.d (IPv4-compatible IPv6)
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
     {
-        return true;
+        if segs[6] == 0 && segs[7] <= 1 {
+            return true;
+        }
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        return is_private_ipv4(v4);
     }
     // ::ffff:0:0/96 (IPv4-mapped IPv6)
     if segs[0] == 0
@@ -169,6 +192,10 @@ pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
     }
     // fe80::/10 (link-local)
     if (segs[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // fec0::/10 (deprecated site-local, RFC 3879)
+    if (segs[0] & 0xffc0) == 0xfec0 {
         return true;
     }
     // ff00::/8 (multicast)

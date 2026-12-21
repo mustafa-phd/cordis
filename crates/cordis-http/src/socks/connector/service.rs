@@ -1,8 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cordis_core::lock::lock;
 use ntex::connect::{Connect, ConnectError};
@@ -13,6 +14,8 @@ use ntex::{Error as NtexError, SharedCfg};
 use tokio::net::TcpStream;
 
 use crate::config::{SocksProxyDescriptor, SocksVersion};
+use crate::ssrf::{SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_private_ip};
+use crate::transport::PinnedAddrRegistry;
 
 use super::handshake::{
     negotiate_socks4, negotiate_socks5, open_socks_stream, validate_socks4_inputs,
@@ -98,11 +101,15 @@ pub enum ProxyConnectorKind {
 }
 
 /// Custom `ntex` connector implementing `Service<SharedCfg, Connect<ntex::url::Url>>`
-/// for HTTP CONNECT and SOCKS4/4a/5/5h proxy tunneling.
+/// for HTTP CONNECT and SOCKS4/4a/5/5h proxy tunneling with optional fail-closed SSRF
+/// filtering and IP-pinned dialing.
 #[derive(Debug, Clone)]
 pub struct ProxyConnector {
     kind: ProxyConnectorKind,
     connect_timeouts: Option<ConnectTimeoutRegistry>,
+    pinned_addrs: Option<PinnedAddrRegistry>,
+    block_private_ips: bool,
+    dns_cache: Option<SsrfDnsCache>,
 }
 
 impl ProxyConnector {
@@ -117,6 +124,9 @@ impl ProxyConnector {
                 timeout_ms: DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS,
             },
             connect_timeouts: None,
+            pinned_addrs: None,
+            block_private_ips: false,
+            dns_cache: None,
         })
     }
 
@@ -125,6 +135,9 @@ impl ProxyConnector {
         Self {
             kind: ProxyConnectorKind::Socks(descriptor),
             connect_timeouts: None,
+            pinned_addrs: None,
+            block_private_ips: false,
+            dns_cache: None,
         }
     }
 
@@ -132,6 +145,160 @@ impl ProxyConnector {
     pub(crate) fn with_connect_timeouts(mut self, registry: ConnectTimeoutRegistry) -> Self {
         self.connect_timeouts = Some(registry);
         self
+    }
+
+    /// Attaches a per-request pinned address registry to this connector.
+    pub(crate) fn with_pinned_addrs(mut self, registry: PinnedAddrRegistry) -> Self {
+        self.pinned_addrs = Some(registry);
+        self
+    }
+
+    /// Enables or disables fail-closed SSRF private-IP blocking before proxy tunneling.
+    pub(crate) fn with_block_private_ips(mut self, block: bool) -> Self {
+        self.block_private_ips = block;
+        self
+    }
+
+    /// Attaches a shared [`SsrfDnsCache`] used for fail-closed pre-tunnel DNS resolution.
+    pub(crate) fn with_dns_cache(mut self, cache: SsrfDnsCache) -> Self {
+        self.dns_cache = Some(cache);
+        self
+    }
+
+    fn select_validated_targets(
+        &self,
+        addrs: &[SocketAddr],
+    ) -> Result<Vec<(String, u16)>, io::Error> {
+        let socks4 = matches!(
+            &self.kind,
+            ProxyConnectorKind::Socks(desc) if desc.version == SocksVersion::V4
+        );
+        let mut targets = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            if socks4 && !matches!(addr.ip(), IpAddr::V4(_)) {
+                continue;
+            }
+            targets.push((addr.ip().to_string(), addr.port()));
+        }
+        if targets.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                if socks4 {
+                    "no IPv4 address available for SOCKS4 proxy"
+                } else {
+                    "pinned address list is empty"
+                },
+            ));
+        }
+        Ok(targets)
+    }
+
+    async fn resolve_tunnel_targets(
+        &self,
+        dest_host: &str,
+        dest_port: u16,
+    ) -> Result<Vec<(String, u16)>, io::Error> {
+        let pinned = self
+            .pinned_addrs
+            .as_ref()
+            .and_then(|reg| reg.lookup(dest_host, dest_port));
+
+        match pinned {
+            Some(addrs) => {
+                if addrs.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "pinned address list is empty",
+                    ));
+                }
+                if self.block_private_ips && addrs.iter().any(|addr| is_private_ip(addr.ip())) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{SSRF_BLOCKED_PREFIX} blocked IP address"),
+                    ));
+                }
+                self.select_validated_targets(&addrs)
+            }
+            None if self.block_private_ips => {
+                let clean_host = strip_ipv6_brackets(dest_host);
+                let cache = self.dns_cache.clone().unwrap_or_default();
+                let validated = cache
+                    .resolve_host_port(clean_host, dest_port)
+                    .await
+                    .map_err(|err| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{SSRF_BLOCKED_PREFIX} {}", err.sanitized_reason()),
+                        )
+                    })?;
+                self.select_validated_targets(validated.as_ref())
+            }
+            None => Ok(vec![(dest_host.to_owned(), dest_port)]),
+        }
+    }
+
+    async fn open_single_tunnel(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        timeout_override: Option<u64>,
+    ) -> Result<TcpStream, io::Error> {
+        match &self.kind {
+            ProxyConnectorKind::HttpConnect {
+                proxy_host,
+                proxy_port,
+                proxy_auth,
+                timeout_ms,
+            } => {
+                let effective_ms = timeout_override.unwrap_or(*timeout_ms);
+                if effective_ms == 0 {
+                    validate_connect_inputs(target_host, proxy_auth.as_deref())?;
+                    let addr = format_host_port(proxy_host, *proxy_port);
+                    let stream = TcpStream::connect(&addr).await?;
+                    negotiate_http_connect(stream, proxy_auth.as_deref(), target_host, target_port)
+                        .await
+                } else {
+                    open_http_connect_stream(
+                        proxy_host,
+                        *proxy_port,
+                        proxy_auth.as_deref(),
+                        target_host,
+                        target_port,
+                        Duration::from_millis(effective_ms),
+                    )
+                    .await
+                }
+            }
+            ProxyConnectorKind::Socks(desc) => {
+                let effective_ms = timeout_override
+                    .or(desc.timeout)
+                    .unwrap_or(DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS);
+                if effective_ms == 0 {
+                    if desc.version == SocksVersion::V4 {
+                        validate_socks4_inputs(desc, target_host)?;
+                    }
+                    let addr = format_host_port(&desc.host, desc.port);
+                    let mut stream = TcpStream::connect(&addr).await?;
+                    match desc.version {
+                        SocksVersion::V4 => {
+                            negotiate_socks4(&mut stream, desc, target_host, target_port).await?
+                        }
+                        SocksVersion::V5 => {
+                            negotiate_socks5(&mut stream, desc, target_host, target_port).await?
+                        }
+                    }
+                    Ok(stream)
+                } else {
+                    open_socks_stream(
+                        desc,
+                        target_host,
+                        target_port,
+                        Duration::from_millis(effective_ms),
+                    )
+                    .await
+                }
+            }
+        }
     }
 
     /// Opens a tunneled [`TcpStream`] to `dest_host:dest_port`.
@@ -152,62 +319,55 @@ impl ProxyConnector {
         dest_port: u16,
         timeout_override: Option<u64>,
     ) -> Result<TcpStream, io::Error> {
-        match &self.kind {
-            ProxyConnectorKind::HttpConnect {
-                proxy_host,
-                proxy_port,
-                proxy_auth,
-                timeout_ms,
-            } => {
-                let effective_ms = timeout_override.unwrap_or(*timeout_ms);
-                if effective_ms == 0 {
-                    validate_connect_inputs(dest_host, proxy_auth.as_deref())?;
-                    let addr = format_host_port(proxy_host, *proxy_port);
-                    let stream = TcpStream::connect(&addr).await?;
-                    negotiate_http_connect(stream, proxy_auth.as_deref(), dest_host, dest_port)
-                        .await
-                } else {
-                    open_http_connect_stream(
-                        proxy_host,
-                        *proxy_port,
-                        proxy_auth.as_deref(),
-                        dest_host,
-                        dest_port,
-                        Duration::from_millis(effective_ms),
-                    )
-                    .await
-                }
+        let targets = self.resolve_tunnel_targets(dest_host, dest_port).await?;
+        if targets.len() == 1 {
+            let (ref target_host, target_port) = targets[0];
+            return self
+                .open_single_tunnel(target_host, target_port, timeout_override)
+                .await;
+        }
+
+        let effective_ms = match &self.kind {
+            ProxyConnectorKind::HttpConnect { timeout_ms, .. } => {
+                timeout_override.unwrap_or(*timeout_ms)
             }
-            ProxyConnectorKind::Socks(desc) => {
-                let effective_ms = timeout_override
-                    .or(desc.timeout)
-                    .unwrap_or(DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS);
-                if effective_ms == 0 {
-                    if desc.version == SocksVersion::V4 {
-                        validate_socks4_inputs(desc, dest_host)?;
+            ProxyConnectorKind::Socks(desc) => timeout_override
+                .or(desc.timeout)
+                .unwrap_or(DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS),
+        };
+        let deadline =
+            (effective_ms > 0).then(|| Instant::now() + Duration::from_millis(effective_ms));
+
+        let mut last_err = None;
+        for (target_host, target_port) in &targets {
+            let attempt_timeout = match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "proxy handshake timeout",
+                        ));
                     }
-                    let addr = format_host_port(&desc.host, desc.port);
-                    let mut stream = TcpStream::connect(&addr).await?;
-                    match desc.version {
-                        SocksVersion::V4 => {
-                            negotiate_socks4(&mut stream, desc, dest_host, dest_port).await?
-                        }
-                        SocksVersion::V5 => {
-                            negotiate_socks5(&mut stream, desc, dest_host, dest_port).await?
-                        }
-                    }
-                    Ok(stream)
-                } else {
-                    open_socks_stream(
-                        desc,
-                        dest_host,
-                        dest_port,
-                        Duration::from_millis(effective_ms),
-                    )
-                    .await
+                    Some(remaining.as_millis().clamp(1, u64::MAX as u128) as u64)
                 }
+                None => Some(0),
+            };
+            match self
+                .open_single_tunnel(target_host, *target_port, attempt_timeout)
+                .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
             }
         }
+
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no tunnel target available",
+            )
+        }))
     }
 }
 

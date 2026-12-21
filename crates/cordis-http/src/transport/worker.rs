@@ -177,6 +177,9 @@ impl NtexHttpTransport {
                         let pool = Rc::new(RefCell::new(
                             LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
                         ));
+                        let guarded_pool = Rc::new(RefCell::new(
+                            LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
+                        ));
 
                         while let Some(cmd) = rx.recv().await {
                             match cmd {
@@ -189,6 +192,7 @@ impl NtexHttpTransport {
                                     let default_client = default_client.clone();
                                     let guarded_client = guarded_client.clone();
                                     let pool = Rc::clone(&pool);
+                                    let guarded_pool = Rc::clone(&guarded_pool);
                                     let connect_timeouts = connect_timeouts.clone();
                                     let http_tls = Arc::clone(&worker_http_tls);
                                     let dns_cache = worker_dns_cache.clone();
@@ -197,6 +201,7 @@ impl NtexHttpTransport {
                                             &default_client,
                                             &guarded_client,
                                             &pool,
+                                            &guarded_pool,
                                             &connect_timeouts,
                                             &http_tls,
                                             &dns_cache,
@@ -217,6 +222,7 @@ impl NtexHttpTransport {
                                     cmd_rx,
                                 } => {
                                     let pool = Rc::clone(&pool);
+                                    let guarded_pool = Rc::clone(&guarded_pool);
                                     let connect_timeouts = connect_timeouts.clone();
                                     let http_tls = Arc::clone(&worker_http_tls);
                                     let ws_tls = Arc::clone(&worker_ws_tls);
@@ -224,6 +230,7 @@ impl NtexHttpTransport {
                                     ntex::rt::spawn(async move {
                                         execute_websocket(
                                             &pool,
+                                            &guarded_pool,
                                             &connect_timeouts,
                                             &http_tls,
                                             &ws_tls,
@@ -248,10 +255,20 @@ impl NtexHttpTransport {
                                     for entry in evicted {
                                         entry.close();
                                     }
+                                    let guarded_evicted = guarded_pool
+                                        .borrow_mut()
+                                        .evict_scope(registration_id, scheme.as_deref());
+                                    for entry in guarded_evicted {
+                                        entry.close();
+                                    }
                                 }
                                 WorkerCmd::Shutdown => {
                                     let all = pool.borrow_mut().drain_all();
                                     for entry in all {
+                                        entry.close();
+                                    }
+                                    let all_guarded = guarded_pool.borrow_mut().drain_all();
+                                    for entry in all_guarded {
                                         entry.close();
                                     }
                                     break;
