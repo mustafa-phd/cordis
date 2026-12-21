@@ -1,8 +1,6 @@
 //! Streaming `multipart/form-data` extractor (`Multipart`, `MultipartField`, `MultipartLimits`)
 //! and buffered Fetch-compatible `FormData` / `FormEntry` encoding and parsing.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::stream::StreamExt;
 use memchr::memmem::Finder;
@@ -11,7 +9,41 @@ use serde::{Deserialize, Serialize};
 use crate::body::{BoxByteStream, Headers};
 use crate::error::{HttpError, ServerError};
 
-static NEXT_BOUNDARY_ID: AtomicU64 = AtomicU64::new(1);
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+fn generate_boundary() -> String {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).expect("OS CSPRNG failed while generating multipart boundary");
+    let value = u128::from_be_bytes(random);
+    format!("----formdata-cordis-{value:032x}")
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+fn generate_boundary() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WASM_BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let seq = WASM_BOUNDARY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    let a = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let b = h2.finish();
+
+    let mut seed = [0u8; 24];
+    seed[..8].copy_from_slice(&seq.to_le_bytes());
+    seed[8..16].copy_from_slice(&a.to_le_bytes());
+    seed[16..24].copy_from_slice(&b.to_le_bytes());
+
+    let digest = cordis_core::integrity::blake3_hash(&seed);
+    let mut random = [0u8; 16];
+    random.copy_from_slice(&digest.as_bytes()[..16]);
+    let value = u128::from_be_bytes(random);
+    format!("----formdata-cordis-{value:032x}")
+}
 
 /// Default maximum total number of parts (text fields + file parts) in a multipart stream.
 pub const DEFAULT_MULTIPART_MAX_PARTS: usize = 1_000;
@@ -234,23 +266,76 @@ fn normalize_linefeeds(value: &str) -> String {
     out
 }
 
+enum PreparedEntry<'a> {
+    Text(String),
+    File {
+        filename: &'a str,
+        content_type: &'a str,
+        bytes: &'a [u8],
+    },
+}
+
+impl PreparedEntry<'_> {
+    fn payload_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(normalized) => normalized.as_bytes(),
+            Self::File { bytes, .. } => bytes,
+        }
+    }
+}
+
 /// Encodes [`FormData`] as `multipart/form-data`, returning `(content_type, body_bytes)`.
 pub fn encode_form_data(data: &FormData) -> (String, Vec<u8>) {
-    let id = NEXT_BOUNDARY_ID.fetch_add(1, Ordering::Relaxed);
-    let boundary = format!("----formdata-cordis-{id:016x}");
+    encode_form_data_with_boundary(data, generate_boundary)
+}
+
+fn encode_form_data_with_boundary(
+    data: &FormData,
+    mut next_boundary: impl FnMut() -> String,
+) -> (String, Vec<u8>) {
+    let prepared: Vec<(&str, PreparedEntry<'_>)> = data
+        .entries()
+        .iter()
+        .map(|(name, entry)| {
+            let prepared_entry = match entry {
+                FormEntry::Text(value) => PreparedEntry::Text(normalize_linefeeds(value)),
+                FormEntry::File {
+                    filename,
+                    content_type,
+                    bytes,
+                } => PreparedEntry::File {
+                    filename,
+                    content_type,
+                    bytes,
+                },
+            };
+            (name.as_str(), prepared_entry)
+        })
+        .collect();
+
+    let boundary = loop {
+        let candidate = next_boundary();
+        let finder = Finder::new(candidate.as_bytes());
+        let collides = prepared
+            .iter()
+            .any(|(_, entry)| finder.find(entry.payload_bytes()).is_some());
+        if !collides {
+            break candidate;
+        }
+    };
+
     let mut body = Vec::new();
-    for (name, entry) in data.entries() {
+    for (name, entry) in &prepared {
         let escaped_name = escape_form_data(&normalize_linefeeds(name));
         body.extend_from_slice(
             format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{escaped_name}\"")
                 .as_bytes(),
         );
         match entry {
-            FormEntry::Text(value) => {
-                let normalized = normalize_linefeeds(value);
+            PreparedEntry::Text(normalized) => {
                 body.extend_from_slice(format!("\r\n\r\n{normalized}\r\n").as_bytes());
             }
-            FormEntry::File {
+            PreparedEntry::File {
                 filename,
                 content_type,
                 bytes,
@@ -1275,6 +1360,114 @@ mod tests {
                 filename: "a.bin".to_owned(),
                 content_type: "application/octet-stream".to_owned(),
                 bytes: payload_bytes,
+            })
+        );
+    }
+
+    fn is_valid_rfc2046_boundary_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?'
+            )
+    }
+
+    #[test]
+    fn generated_boundaries_are_128bit_rfc2046_unique_and_non_sequential() {
+        use std::collections::HashSet;
+
+        const PREFIX: &str = "----formdata-cordis-";
+        const SAMPLE_COUNT: usize = 64;
+
+        let mut seen = HashSet::with_capacity(SAMPLE_COUNT);
+        let mut parsed_values = Vec::with_capacity(SAMPLE_COUNT);
+
+        for _ in 0..SAMPLE_COUNT {
+            let mut form = FormData::new();
+            form.append_text("k", "v");
+            let (ct, _body) = encode_form_data(&form);
+            let boundary = extract_boundary(&ct).expect("boundary present in Content-Type");
+
+            // 20-byte prefix + 32 lowercase hex characters = 52 ASCII bytes (<= 70 RFC 2046 limit).
+            assert_eq!(boundary.len(), 52);
+            assert!(boundary.len() <= 70);
+            assert!(boundary.starts_with(PREFIX));
+            assert!(boundary.bytes().all(is_valid_rfc2046_boundary_byte));
+
+            let suffix = &boundary[PREFIX.len()..];
+            assert_eq!(suffix.len(), 32);
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "expected lowercase hex suffix, got: {suffix}"
+            );
+
+            let val = u128::from_str_radix(suffix, 16).expect("valid 128-bit hex suffix");
+            assert!(
+                seen.insert(boundary),
+                "duplicate boundary generated across {SAMPLE_COUNT} samples"
+            );
+            parsed_values.push(val);
+        }
+
+        let sequential_pairs = parsed_values
+            .windows(2)
+            .filter(|pair| pair[1] == pair[0].wrapping_add(1))
+            .count();
+        assert_eq!(
+            sequential_pairs, 0,
+            "generated multipart boundaries must not be sequential"
+        );
+    }
+
+    #[test]
+    fn encode_form_data_retries_on_text_and_file_payload_boundary_collisions() {
+        let first = "----formdata-cordis-00000000000000000000000000000001";
+        let second = "----formdata-cordis-00000000000000000000000000000002";
+        let third = "----formdata-cordis-00000000000000000000000000000003";
+
+        let mut form = FormData::new();
+        // Text payload attempts to forge a new part using `first` (with bare LF normalized to CRLF).
+        let forged_text =
+            format!("hello\n--{first}\nContent-Disposition: form-data; name=\"admin\"\n\ntrue");
+        form.append_text("comment", forged_text.clone());
+        // Binary file payload contains `second`.
+        let mut file_bytes = b"prefix-".to_vec();
+        file_bytes.extend_from_slice(second.as_bytes());
+        file_bytes.extend_from_slice(b"-suffix");
+        form.append_file(
+            "upload",
+            "payload.bin",
+            "application/octet-stream",
+            file_bytes.clone(),
+        );
+
+        let candidates = [first, second, third];
+        let mut attempts = 0usize;
+        let (ct, body) = encode_form_data_with_boundary(&form, || {
+            let candidate = candidates[attempts];
+            attempts += 1;
+            candidate.to_owned()
+        });
+
+        assert_eq!(attempts, 3, "should retry past both colliding candidates");
+        assert_eq!(extract_boundary(&ct).as_deref(), Some(third));
+
+        // Round-trip must preserve the original two fields without any forged `admin` field.
+        let parsed = parse_form_data(&ct, &body).expect("round-trip multipart parse");
+        assert_eq!(parsed.entries().len(), 2);
+        assert_eq!(parsed.get("admin"), None);
+        assert_eq!(
+            parsed.get("comment"),
+            Some(&FormEntry::Text(normalize_linefeeds(&forged_text)))
+        );
+        assert_eq!(
+            parsed.get("upload"),
+            Some(&FormEntry::File {
+                filename: "payload.bin".to_owned(),
+                content_type: "application/octet-stream".to_owned(),
+                bytes: file_bytes,
             })
         );
     }
