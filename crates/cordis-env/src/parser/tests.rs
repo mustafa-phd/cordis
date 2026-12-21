@@ -505,3 +505,115 @@ fn expand_env_acyclic_var_chain_at_and_above_max_depth() {
         Some("leaf")
     );
 }
+
+#[test]
+fn expand_env_acyclic_diamond_65_levels_bounded() {
+    let mut entries = Vec::with_capacity(65);
+    for i in 0..64 {
+        entries.push((format!("V{i}"), format!("$V{}$V{}", i + 1, i + 1)));
+    }
+    entries.push(("V64".to_string(), "leaf".to_string()));
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(expanded.len(), 65);
+    // V0 reaches V64 at depth 64 == MAX_EXPANSION_DEPTH, so V0 is depth-capped to empty.
+    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
+    // V1 reaches V64 at depth 63 < MAX_EXPANSION_DEPTH, doubling "leaf" up to the byte cap.
+    let v1 = expanded.get("V1").expect("V1 should exist");
+    assert_eq!(v1.len(), MAX_EXPANDED_VALUE_BYTES);
+    assert!(v1.starts_with("leafleaf"));
+    assert_eq!(expanded.get("V64").map(String::as_str), Some("leaf"));
+}
+
+#[test]
+fn expand_env_cyclic_diamond_36_levels_bounded() {
+    let mut entries = Vec::with_capacity(36);
+    for i in 0..35 {
+        entries.push((format!("V{i}"), format!("$V{}$V{}", i + 1, i + 1)));
+    }
+    entries.push(("V35".to_string(), "$V0".to_string()));
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(expanded.len(), 36);
+    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("V35").map(String::as_str), Some(""));
+}
+
+#[test]
+fn expand_env_multi_cycle_branching_graph_bounded_and_sound() {
+    // 24-node multi-cycle branching graph with overlapping forward and back edges.
+    const N: usize = 24;
+    let mut entries = Vec::with_capacity(N);
+    for i in 0..N {
+        let next1 = (i + 1) % N;
+        let next2 = (i + 2) % N;
+        let back = i / 2;
+        entries.push((format!("C{i}"), format!("$C{next1}$C{next2}$C{back}")));
+    }
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(expanded.len(), N);
+    for i in 0..N {
+        let val = expanded
+            .get(&format!("C{i}"))
+            .expect("cycle node should exist");
+        assert!(val.len() <= MAX_EXPANDED_VALUE_BYTES);
+    }
+
+    // Indirect sibling cycle entry: ROOT references C -> A <-> B, then B directly.
+    // A's cached result under C must be invalidated when C unwinds so B does not read stale A.
+    let indirect = expand_env(
+        &pairs(&[
+            ("ROOT", "${C}|${B}"),
+            ("C", "${A}"),
+            ("A", "a:${B}"),
+            ("B", "b:${A}"),
+        ]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(indirect.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
+    assert_eq!(indirect.get("C").map(String::as_str), Some("a:b:"));
+    assert_eq!(indirect.get("A").map(String::as_str), Some("a:b:"));
+    assert_eq!(indirect.get("B").map(String::as_str), Some("b:a:b:"));
+}
+
+#[test]
+fn expand_env_preserves_trailing_suffix_after_deep_inline_fallback_and_refs() {
+    let deep_fallback = format!(
+        "{}_suffix",
+        build_nested_fallbacks("U", MAX_EXPANSION_DEPTH, "leaf")
+    );
+    let deep_fallback_var_tail = format!(
+        "{}${{TAIL}}",
+        build_nested_fallbacks("W", MAX_EXPANSION_DEPTH + 5, "leaf")
+    );
+
+    let mut entries = Vec::with_capacity(MAX_EXPANSION_DEPTH + 6);
+    entries.push(("TAIL".to_string(), "_tail".to_string()));
+    entries.push(("DEEP_FALLBACK".to_string(), deep_fallback));
+    entries.push(("DEEP_FALLBACK_TAIL".to_string(), deep_fallback_var_tail));
+    entries.push(("BRACED_REF".to_string(), "${DEEP_0}_suffix".to_string()));
+    entries.push(("UNBRACED_REF".to_string(), "$DEEP_0-suffix".to_string()));
+    for i in 0..MAX_EXPANSION_DEPTH {
+        entries.push((format!("DEEP_{i}"), format!("$DEEP_{}", i + 1)));
+    }
+    entries.push((format!("DEEP_{MAX_EXPANSION_DEPTH}"), "leaf".to_string()));
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(
+        expanded.get("DEEP_FALLBACK").map(String::as_str),
+        Some("_suffix")
+    );
+    assert_eq!(
+        expanded.get("DEEP_FALLBACK_TAIL").map(String::as_str),
+        Some("_tail")
+    );
+    assert_eq!(
+        expanded.get("BRACED_REF").map(String::as_str),
+        Some("_suffix")
+    );
+    assert_eq!(
+        expanded.get("UNBRACED_REF").map(String::as_str),
+        Some("-suffix")
+    );
+}
