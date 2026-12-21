@@ -1,4 +1,4 @@
-use super::routing::{ContextMethodFn, build_context_routed_service};
+use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     HttpRequestEnvelope, HttpResponseEnvelope, RegisterRouteRequest, RegisterRouteResponse,
     SERVICE_SERVER, UnregisterRouteRequest, UnregisterRouteResponse, decode_postcard,
@@ -567,35 +567,24 @@ impl ServerRouteRegistry {
 /// - `"register_route"`: [`RegisterRouteRequest`] -> [`RegisterRouteResponse`]
 /// - `"unregister_route"`: [`UnregisterRouteRequest`] -> [`UnregisterRouteResponse`]
 pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
-    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(2);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(2);
 
     {
         let registry = registry.clone();
         routes.insert(
             "register_route",
             Arc::new(move |caller, payload| {
-                let registry = registry.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: RegisterRouteRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    if req.method.trim().is_empty()
-                        || req.path.trim().is_empty()
-                        || req.event_name.trim().is_empty()
-                    {
-                        return Err(
-                            "route method, path, and event_name must be non-empty".to_owned()
-                        );
-                    }
-                    let route_id = registry.register_for_caller(
-                        &caller,
-                        req.method,
-                        req.path,
-                        req.event_name,
-                    )?;
-                    encode_postcard(&RegisterRouteResponse { route_id })
-                        .map_err(|err| err.to_string())
-                })
+                let req: RegisterRouteRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                if req.method.trim().is_empty()
+                    || req.path.trim().is_empty()
+                    || req.event_name.trim().is_empty()
+                {
+                    return Err("route method, path, and event_name must be non-empty".to_owned());
+                }
+                let route_id =
+                    registry.register_for_caller(caller, req.method, req.path, req.event_name)?;
+                encode_postcard(&RegisterRouteResponse { route_id }).map_err(|err| err.to_string())
             }),
         );
     }
@@ -603,18 +592,14 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
     routes.insert(
         "unregister_route",
         Arc::new(move |caller, payload| {
-            let registry = registry.clone();
-            let caller = caller.clone();
-            Box::pin(async move {
-                let req: UnregisterRouteRequest =
-                    decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let removed = registry.unregister_for_caller(&caller, req.route_id)?;
-                encode_postcard(&UnregisterRouteResponse { removed }).map_err(|err| err.to_string())
-            })
+            let req: UnregisterRouteRequest =
+                decode_postcard(&payload).map_err(|err| err.to_string())?;
+            let removed = registry.unregister_for_caller(caller, req.route_id)?;
+            encode_postcard(&UnregisterRouteResponse { removed }).map_err(|err| err.to_string())
         }),
     );
 
-    build_context_routed_service(SERVICE_SERVER, routes)
+    build_sync_context_routed_service(SERVICE_SERVER, routes)
 }
 
 /// Convenience constructor creating a live `server` [`WasmRpcService`] backed by a

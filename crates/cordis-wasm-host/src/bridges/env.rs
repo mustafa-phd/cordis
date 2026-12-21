@@ -1,4 +1,4 @@
-use super::routing::{ContextMethodFn, build_context_routed_service};
+use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     EnvGetRequest, EnvGetResponse, EnvListResponse, SERVICE_ENV, decode_postcard, encode_postcard,
 };
@@ -25,7 +25,7 @@ where
     let allowed: Arc<HashSet<String>> = Arc::new(allowlist.into_iter().map(Into::into).collect());
     let lookup = Arc::new(lookup);
 
-    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(2);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(2);
 
     {
         let allowed = Arc::clone(&allowed);
@@ -33,24 +33,19 @@ where
         routes.insert(
             "get",
             Arc::new(move |caller, payload| {
-                let allowed = Arc::clone(&allowed);
-                let lookup = Arc::clone(&lookup);
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: EnvGetRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    caller.check_env_key(&req.key)?;
-                    if !allowed.contains(&req.key) {
-                        return Err(format_capability_denial(
-                            caller.plugin_name(),
-                            "env key",
-                            &req.key,
-                            "allowed_env",
-                        ));
-                    }
-                    let value = lookup(&req.key);
-                    encode_postcard(&EnvGetResponse { value }).map_err(|err| err.to_string())
-                })
+                let req: EnvGetRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_env_key(&req.key)?;
+                if !allowed.contains(&req.key) {
+                    return Err(format_capability_denial(
+                        caller.plugin_name(),
+                        "env key",
+                        &req.key,
+                        "allowed_env",
+                    ));
+                }
+                let value = lookup(&req.key);
+                encode_postcard(&EnvGetResponse { value }).map_err(|err| err.to_string())
             }),
         );
     }
@@ -60,23 +55,19 @@ where
         routes.insert(
             "list",
             Arc::new(move |caller, payload| {
-                let allowed = Arc::clone(&allowed);
-                let caller = caller.clone();
-                Box::pin(async move {
-                    decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
-                    let mut keys: Vec<String> = allowed
-                        .iter()
-                        .filter(|key| caller.is_env_key_allowed(key))
-                        .cloned()
-                        .collect();
-                    keys.sort();
-                    encode_postcard(&EnvListResponse { keys }).map_err(|err| err.to_string())
-                })
+                decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+                let mut keys: Vec<String> = allowed
+                    .iter()
+                    .filter(|key| caller.is_env_key_allowed(key))
+                    .cloned()
+                    .collect();
+                keys.sort();
+                encode_postcard(&EnvListResponse { keys }).map_err(|err| err.to_string())
             }),
         );
     }
 
-    build_context_routed_service(SERVICE_ENV, routes)
+    build_sync_context_routed_service(SERVICE_ENV, routes)
 }
 
 /// Creates a read-only `env` [`WasmRpcService`] bridge backed by an explicit in-memory map

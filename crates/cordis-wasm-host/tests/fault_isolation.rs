@@ -1258,3 +1258,131 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
         0
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cooperative_yields_allow_sibling_progress_under_epoch_ticking() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let ctx = Context::new();
+    let limits = WasmResourceLimits {
+        initial_fuel: None,
+        epoch_deadline: Some(25),
+        epoch_tick_interval: Some(Duration::from_millis(5)),
+        fuel_async_yield_interval: None,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let loop_wasm = common::build_infinite_loop_plugin_wasm();
+    let loop_comp = loader.into_component(
+        loader
+            .compile_bytes("epoch-yield-loop", &loop_wasm)
+            .unwrap(),
+        Inject::empty(),
+    );
+
+    let guest_done = Arc::new(AtomicBool::new(false));
+    let sibling_ticks = Arc::new(AtomicUsize::new(0));
+    let done_for_sibling = Arc::clone(&guest_done);
+    let ticks_for_sibling = Arc::clone(&sibling_ticks);
+
+    let sibling = tokio::spawn(async move {
+        while !done_for_sibling.load(Ordering::Acquire) {
+            ticks_for_sibling.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            loop_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), fiber.settle())
+        .await
+        .expect("epoch-ticking infinite loop must terminate");
+    guest_done.store(true, Ordering::Release);
+    sibling.await.unwrap();
+
+    assert!(
+        matches!(snapshot, FiberSnapshot::Failed { .. }),
+        "expected Failed snapshot, got {snapshot:?}"
+    );
+    let observed = sibling_ticks.load(Ordering::Relaxed);
+    assert!(
+        observed >= 5,
+        "expected sibling task to make cooperative progress on current_thread runtime under epoch ticking, got {observed} ticks"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cooperative_yields_allow_sibling_progress_in_fuel_only_mode() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    for fuel_interval in [None, Some(0)] {
+        let ctx = Context::new();
+        let limits = WasmResourceLimits {
+            initial_fuel: Some(if fuel_interval == Some(0) {
+                200
+            } else {
+                400_000
+            }),
+            epoch_deadline: None,
+            epoch_tick_interval: None,
+            fuel_async_yield_interval: fuel_interval,
+            ..WasmResourceLimits::default()
+        };
+        let loader = WasmPluginLoader::new(limits)
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+        let loop_wasm = common::build_infinite_loop_plugin_wasm();
+        let loop_comp = loader.into_component(
+            loader.compile_bytes("fuel-yield-loop", &loop_wasm).unwrap(),
+            Inject::empty(),
+        );
+
+        let guest_done = Arc::new(AtomicBool::new(false));
+        let sibling_ticks = Arc::new(AtomicUsize::new(0));
+        let done_for_sibling = Arc::clone(&guest_done);
+        let ticks_for_sibling = Arc::clone(&sibling_ticks);
+
+        let sibling = tokio::spawn(async move {
+            while !done_for_sibling.load(Ordering::Acquire) {
+                ticks_for_sibling.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let fiber = ctx
+            .components()
+            .use_component_with(
+                loop_comp,
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), fiber.settle())
+            .await
+            .expect("fuel-only infinite loop must terminate");
+        guest_done.store(true, Ordering::Release);
+        sibling.await.unwrap();
+
+        assert!(
+            matches!(snapshot, FiberSnapshot::Failed { .. }),
+            "expected Failed snapshot for fuel_interval={fuel_interval:?}, got {snapshot:?}"
+        );
+        let observed = sibling_ticks.load(Ordering::Relaxed);
+        assert!(
+            observed >= 5,
+            "expected sibling task to make cooperative progress on current_thread runtime in fuel-only mode (fuel_interval={fuel_interval:?}), got {observed} ticks"
+        );
+    }
+}

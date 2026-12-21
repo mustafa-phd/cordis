@@ -1,4 +1,4 @@
-use super::routing::{ContextMethodFn, build_context_routed_service};
+use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest,
     KvGetResponse, KvListKeysRequest, KvListKeysResponse, KvSetRequest, SERVICE_KV,
@@ -38,6 +38,7 @@ impl Default for KvStoreLimits {
 struct KvBucket {
     entries: HashMap<String, Vec<u8>>,
     total_bytes: usize,
+    removed: bool,
 }
 
 /// Thread-safe, O(1) bounded in-memory key-value store with named store isolation and
@@ -45,7 +46,7 @@ struct KvBucket {
 #[derive(Clone)]
 pub struct KvStore {
     limits: KvStoreLimits,
-    buckets: Arc<RwLock<HashMap<String, KvBucket>>>,
+    buckets: Arc<RwLock<HashMap<String, Arc<RwLock<KvBucket>>>>>,
 }
 
 impl Default for KvStore {
@@ -73,14 +74,32 @@ impl KvStore {
         &self.limits
     }
 
-    /// Gets a value by `(store, key)` in O(1) time.
-    pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
+    fn get_bucket(&self, store: &str) -> Option<Arc<RwLock<KvBucket>>> {
         self.buckets
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(store)
-            .and_then(|bucket| bucket.entries.get(key))
             .cloned()
+    }
+
+    fn get_or_create_bucket(&self, store: &str) -> Arc<RwLock<KvBucket>> {
+        if let Some(bucket) = self.get_bucket(store) {
+            return bucket;
+        }
+        let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(bucket) = outer.get(store) {
+            return Arc::clone(bucket);
+        }
+        let bucket = Arc::new(RwLock::new(KvBucket::default()));
+        outer.insert(store.to_owned(), Arc::clone(&bucket));
+        bucket
+    }
+
+    /// Gets a value by `(store, key)` in O(1) time.
+    pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
+        let bucket = self.get_bucket(store)?;
+        let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
+        guard.entries.get(key).cloned()
     }
 
     /// Inserts or updates `(store, key) -> value` in O(1) time while enforcing quotas.
@@ -106,48 +125,56 @@ impl KvStore {
             ));
         }
 
-        let mut guard = self.buckets.write().unwrap_or_else(|p| p.into_inner());
-        let bucket = guard.entry(store.to_owned()).or_default();
-
         let new_entry_bytes = key.len().saturating_add(value.len());
-        if let Some(existing) = bucket.entries.get(&key) {
-            let old_entry_bytes = key.len().saturating_add(existing.len());
-            let projected_bytes = bucket
-                .total_bytes
-                .saturating_sub(old_entry_bytes)
-                .saturating_add(new_entry_bytes);
-            if projected_bytes > self.limits.max_total_bytes_per_store {
-                return Err(format!(
-                    "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
-                    self.limits.max_total_bytes_per_store
-                ));
+        loop {
+            let bucket_arc = self.get_or_create_bucket(store);
+            let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            if bucket.removed {
+                drop(bucket);
+                continue;
             }
-            bucket.total_bytes = projected_bytes;
-            bucket.entries.insert(key, value);
-        } else {
-            if bucket.entries.len() >= self.limits.max_entries_per_store {
-                return Err(format!(
-                    "kv store \"{store}\" entry quota exceeded: max {} entries allowed",
-                    self.limits.max_entries_per_store
-                ));
+            if let Some(existing) = bucket.entries.get(&key) {
+                let old_entry_bytes = key.len().saturating_add(existing.len());
+                let projected_bytes = bucket
+                    .total_bytes
+                    .saturating_sub(old_entry_bytes)
+                    .saturating_add(new_entry_bytes);
+                if projected_bytes > self.limits.max_total_bytes_per_store {
+                    return Err(format!(
+                        "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
+                        self.limits.max_total_bytes_per_store
+                    ));
+                }
+                bucket.total_bytes = projected_bytes;
+                bucket.entries.insert(key, value);
+            } else {
+                if bucket.entries.len() >= self.limits.max_entries_per_store {
+                    return Err(format!(
+                        "kv store \"{store}\" entry quota exceeded: max {} entries allowed",
+                        self.limits.max_entries_per_store
+                    ));
+                }
+                let projected_bytes = bucket.total_bytes.saturating_add(new_entry_bytes);
+                if projected_bytes > self.limits.max_total_bytes_per_store {
+                    return Err(format!(
+                        "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
+                        self.limits.max_total_bytes_per_store
+                    ));
+                }
+                bucket.total_bytes = projected_bytes;
+                bucket.entries.insert(key, value);
             }
-            let projected_bytes = bucket.total_bytes.saturating_add(new_entry_bytes);
-            if projected_bytes > self.limits.max_total_bytes_per_store {
-                return Err(format!(
-                    "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
-                    self.limits.max_total_bytes_per_store
-                ));
-            }
-            bucket.total_bytes = projected_bytes;
-            bucket.entries.insert(key, value);
+            return Ok(());
         }
-        Ok(())
     }
 
     /// Deletes `(store, key)` in O(1) time and returns `true` if it existed.
     pub fn delete(&self, store: &str, key: &str) -> bool {
-        let mut guard = self.buckets.write().unwrap_or_else(|p| p.into_inner());
-        let (removed, empty) = if let Some(bucket) = guard.get_mut(store) {
+        let Some(bucket_arc) = self.get_bucket(store) else {
+            return false;
+        };
+        let (removed, became_empty) = {
+            let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
             if let Some(old_val) = bucket.entries.remove(key) {
                 let entry_bytes = key.len().saturating_add(old_val.len());
                 bucket.total_bytes = bucket.total_bytes.saturating_sub(entry_bytes);
@@ -155,38 +182,58 @@ impl KvStore {
             } else {
                 (false, false)
             }
-        } else {
-            (false, false)
         };
-        if empty {
-            guard.remove(store);
+        if became_empty {
+            // Strict outer-before-inner lock ordering: never hold an inner lock while acquiring outer.
+            let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+            let should_remove = if let Some(current) = outer.get(store)
+                && Arc::ptr_eq(current, &bucket_arc)
+            {
+                let mut inner = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+                if inner.entries.is_empty() {
+                    inner.removed = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_remove {
+                outer.remove(store);
+            }
         }
         removed
     }
 
     /// Returns `true` if `(store, key)` exists in O(1) time.
     pub fn exists(&self, store: &str, key: &str) -> bool {
-        self.buckets
+        let Some(bucket) = self.get_bucket(store) else {
+            return false;
+        };
+        bucket
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(store)
-            .is_some_and(|bucket| bucket.entries.contains_key(key))
+            .entries
+            .contains_key(key)
     }
 
     /// Lists keys in `store` (optionally filtered by `prefix`) in deterministic sorted order.
     pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
-        let guard = self.buckets.read().unwrap_or_else(|p| p.into_inner());
-        let Some(bucket) = guard.get(store) else {
+        let Some(bucket) = self.get_bucket(store) else {
             return Vec::new();
         };
-        let mut keys: Vec<String> = match prefix {
-            Some(pfx) if !pfx.is_empty() => bucket
-                .entries
-                .keys()
-                .filter(|k| k.starts_with(pfx))
-                .cloned()
-                .collect(),
-            _ => bucket.entries.keys().cloned().collect(),
+        let mut keys: Vec<String> = {
+            let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
+            match prefix {
+                Some(pfx) if !pfx.is_empty() => guard
+                    .entries
+                    .keys()
+                    .filter(|k| k.starts_with(pfx))
+                    .cloned()
+                    .collect(),
+                _ => guard.entries.keys().cloned().collect(),
+            }
         };
         keys.sort();
         keys
@@ -194,20 +241,31 @@ impl KvStore {
 
     /// Persists all KV buckets as a binary `postcard` snapshot to `url` via `cordis-fs`.
     pub async fn save_snapshot(&self, fs: &cordis_fs::Fs, url: &Url) -> Result<(), String> {
-        let snapshot: BTreeMap<String, BTreeMap<String, Vec<u8>>> = {
+        let store_buckets: Vec<(String, Arc<RwLock<KvBucket>>)> = {
             let guard = self.buckets.read().unwrap_or_else(|p| p.into_inner());
             guard
                 .iter()
-                .map(|(store_name, bucket)| {
-                    let entries = bucket
-                        .entries
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    (store_name.clone(), entries)
-                })
+                .map(|(name, bucket)| (name.clone(), Arc::clone(bucket)))
                 .collect()
         };
+        let mut raw_stores = Vec::with_capacity(store_buckets.len());
+        for (store_name, bucket) in store_buckets {
+            let entries: Vec<(String, Vec<u8>)> = {
+                let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            };
+            if !entries.is_empty() {
+                raw_stores.push((store_name, entries));
+            }
+        }
+        let snapshot: BTreeMap<String, BTreeMap<String, Vec<u8>>> = raw_stores
+            .into_iter()
+            .map(|(store_name, entries)| (store_name, entries.into_iter().collect()))
+            .collect();
         let bytes = encode_postcard(&snapshot).map_err(|err| err.to_string())?;
         let file = fs
             .file(url.clone())
@@ -239,7 +297,8 @@ impl KvStore {
         let snapshot: BTreeMap<String, BTreeMap<String, Vec<u8>>> =
             decode_postcard(&bytes).map_err(|err| err.to_string())?;
 
-        let mut loaded: HashMap<String, KvBucket> = HashMap::with_capacity(snapshot.len());
+        let mut loaded: HashMap<String, Arc<RwLock<KvBucket>>> =
+            HashMap::with_capacity(snapshot.len());
         for (store_name, entries) in snapshot {
             if entries.len() > self.limits.max_entries_per_store {
                 return Err(format!(
@@ -267,11 +326,18 @@ impl KvStore {
                 bucket.entries.insert(k, v);
             }
             if !bucket.entries.is_empty() {
-                loaded.insert(store_name, bucket);
+                loaded.insert(store_name, Arc::new(RwLock::new(bucket)));
             }
         }
 
-        *self.buckets.write().unwrap_or_else(|p| p.into_inner()) = loaded;
+        let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        for old_bucket in outer.values() {
+            old_bucket
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .removed = true;
+        }
+        *outer = loaded;
         Ok(())
     }
 }
@@ -288,22 +354,17 @@ impl KvStore {
 /// - `"exists"`: [`KvExistsRequest`] -> [`KvExistsResponse`]
 /// - `"list_keys"`: [`KvListKeysRequest`] -> [`KvListKeysResponse`]
 pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
-    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(5);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(5);
 
     {
         let store = store.clone();
         routes.insert(
             "get",
             Arc::new(move |caller, payload| {
-                let store = store.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: KvGetRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    caller.check_kv_store(&req.store)?;
-                    let value = store.get(&req.store, &req.key);
-                    encode_postcard(&KvGetResponse { value }).map_err(|err| err.to_string())
-                })
+                let req: KvGetRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let value = store.get(&req.store, &req.key);
+                encode_postcard(&KvGetResponse { value }).map_err(|err| err.to_string())
             }),
         );
     }
@@ -313,15 +374,10 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
         routes.insert(
             "set",
             Arc::new(move |caller, payload| {
-                let store = store.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: KvSetRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    caller.check_kv_store(&req.store)?;
-                    store.set(&req.store, req.key, req.value)?;
-                    encode_postcard(&()).map_err(|err| err.to_string())
-                })
+                let req: KvSetRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                store.set(&req.store, req.key, req.value)?;
+                encode_postcard(&()).map_err(|err| err.to_string())
             }),
         );
     }
@@ -331,15 +387,11 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
         routes.insert(
             "delete",
             Arc::new(move |caller, payload| {
-                let store = store.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: KvDeleteRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    caller.check_kv_store(&req.store)?;
-                    let deleted = store.delete(&req.store, &req.key);
-                    encode_postcard(&KvDeleteResponse { deleted }).map_err(|err| err.to_string())
-                })
+                let req: KvDeleteRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let deleted = store.delete(&req.store, &req.key);
+                encode_postcard(&KvDeleteResponse { deleted }).map_err(|err| err.to_string())
             }),
         );
     }
@@ -349,15 +401,11 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
         routes.insert(
             "exists",
             Arc::new(move |caller, payload| {
-                let store = store.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: KvExistsRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    caller.check_kv_store(&req.store)?;
-                    let exists = store.exists(&req.store, &req.key);
-                    encode_postcard(&KvExistsResponse { exists }).map_err(|err| err.to_string())
-                })
+                let req: KvExistsRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let exists = store.exists(&req.store, &req.key);
+                encode_postcard(&KvExistsResponse { exists }).map_err(|err| err.to_string())
             }),
         );
     }
@@ -365,19 +413,15 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
     routes.insert(
         "list_keys",
         Arc::new(move |caller, payload| {
-            let store = store.clone();
-            let caller = caller.clone();
-            Box::pin(async move {
-                let req: KvListKeysRequest =
-                    decode_postcard(&payload).map_err(|err| err.to_string())?;
-                caller.check_kv_store(&req.store)?;
-                let keys = store.list_keys(&req.store, None);
-                encode_postcard(&KvListKeysResponse { keys }).map_err(|err| err.to_string())
-            })
+            let req: KvListKeysRequest =
+                decode_postcard(&payload).map_err(|err| err.to_string())?;
+            caller.check_kv_store(&req.store)?;
+            let keys = store.list_keys(&req.store, None);
+            encode_postcard(&KvListKeysResponse { keys }).map_err(|err| err.to_string())
         }),
     );
 
-    build_context_routed_service(SERVICE_KV, routes)
+    build_sync_context_routed_service(SERVICE_KV, routes)
 }
 
 #[cfg(test)]
@@ -522,5 +566,72 @@ mod tests {
         )
         .unwrap();
         assert!(del.deleted);
+    }
+
+    #[test]
+    fn kv_store_supports_concurrent_multi_store_isolation() {
+        let kv = KvStore::new();
+        let mut handles = Vec::new();
+        for store_idx in 0..4usize {
+            let kv = kv.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = format!("store-{store_idx}");
+                for i in 0..200usize {
+                    let key = format!("k-{i:04}");
+                    let val = format!("v-{store_idx}-{i}").into_bytes();
+                    kv.set(&store, key.clone(), val.clone()).unwrap();
+                    assert_eq!(kv.get(&store, &key), Some(val));
+                    assert!(kv.exists(&store, &key));
+                }
+                let keys = kv.list_keys(&store, Some("k-01"));
+                assert_eq!(keys.len(), 100);
+                assert!(keys.windows(2).all(|w| w[0] <= w[1]));
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        for store_idx in 0..4usize {
+            let store = format!("store-{store_idx}");
+            assert_eq!(kv.list_keys(&store, None).len(), 200);
+        }
+    }
+
+    #[test]
+    fn kv_store_empty_bucket_cleanup_under_contention_has_no_deadlock_or_orphans() {
+        let kv = KvStore::new();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let kv = kv.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let key = format!("k-{tid}");
+                for iter in 0..500usize {
+                    let val = iter.to_le_bytes().to_vec();
+                    kv.set("shared", key.clone(), val).unwrap();
+                    let _ = kv.delete("shared", &key);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // After all threads have deleted their own keys, the bucket must be cleaned up cleanly.
+        assert!(kv.list_keys("shared", None).is_empty());
+        assert!(
+            !kv.buckets
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key("shared"),
+            "empty bucket must be removed from outer map"
+        );
+
+        // Subsequent writes to the cleaned-up store must succeed and be visible.
+        kv.set("shared", "after".to_owned(), b"ok".to_vec())
+            .unwrap();
+        assert_eq!(kv.get("shared", "after"), Some(b"ok".to_vec()));
     }
 }

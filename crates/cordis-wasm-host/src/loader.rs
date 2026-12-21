@@ -310,6 +310,17 @@ struct InstanceFactory {
     config_bytes: Arc<[u8]>,
 }
 
+fn effective_fuel_async_yield_interval(limits: &WasmResourceLimits) -> Option<u64> {
+    match limits.fuel_async_yield_interval {
+        Some(0) => Some(1),
+        Some(interval) => Some(interval),
+        None if limits.epoch_tick_interval.is_none() => {
+            Some(crate::limits::DEFAULT_FUEL_ASYNC_YIELD_INTERVAL)
+        }
+        None => None,
+    }
+}
+
 impl InstanceFactory {
     async fn instantiate_and_init(&self) -> Result<(LivePluginInstance, Vec<u8>), WasmHostError> {
         let state = WasmStoreState::new(
@@ -343,6 +354,17 @@ impl InstanceFactory {
                     err,
                 )
             })?;
+        store
+            .fuel_async_yield_interval(effective_fuel_async_yield_interval(&self.limits))
+            .map_err(|err| {
+                contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Instantiate,
+                    None,
+                    &self.limits,
+                    err,
+                )
+            })?;
 
         // Isolate epoch traps per plugin store: only trap when this plugin's
         // abort flag is set or its own tick deadline expires.
@@ -358,7 +380,7 @@ impl InstanceFactory {
             if deadline != u64::MAX && tick_epoch_for_cb.load(Ordering::Acquire) >= deadline {
                 return Ok(UpdateDeadline::Interrupt);
             }
-            Ok(UpdateDeadline::Continue(1))
+            Ok(UpdateDeadline::Yield(1))
         });
         arm_store_epoch_deadline(
             &mut store,
@@ -1866,6 +1888,17 @@ impl WasmPluginLoader {
                     err,
                 )
             })?;
+        store
+            .fuel_async_yield_interval(effective_fuel_async_yield_interval(&self.limits))
+            .map_err(|err| {
+                contextualize_wasmtime_error(
+                    compiled.name(),
+                    WasmLifecycleStage::Instantiate,
+                    None,
+                    &self.limits,
+                    err,
+                )
+            })?;
 
         let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
         let tick_epoch_for_cb = Arc::clone(&self.tick_epoch);
@@ -1875,7 +1908,7 @@ impl WasmPluginLoader {
             if deadline != u64::MAX && tick_epoch_for_cb.load(Ordering::Acquire) >= deadline {
                 return Ok(UpdateDeadline::Interrupt);
             }
-            Ok(UpdateDeadline::Continue(1))
+            Ok(UpdateDeadline::Yield(1))
         });
         arm_store_epoch_deadline(
             &mut store,

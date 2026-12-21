@@ -8,6 +8,37 @@ use crate::host::WasmRpcService;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn validate_normal_relative_path(raw: &str, label: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err(format!("{label} must be non-empty"));
+    }
+    if raw.bytes().any(|b| b == 0) {
+        return Err(format!("{label} must not contain NUL bytes"));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(format!("{label} must be a relative path"));
+    }
+    let mut has_normal = false;
+    for component in std::path::Path::new(raw).components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::ParentDir => {
+                return Err(format!("{label} must not contain parent traversal"));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!("{label} must be a relative path"));
+            }
+            std::path::Component::CurDir => {
+                return Err(format!("{label} must contain only normal path components"));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!("{label} must be non-empty"));
+    }
+    Ok(())
+}
+
 fn package_state_to_info(pkg: &cordis_package_manager::state::PackageState) -> PackageInfo {
     PackageInfo {
         name: pkg.name.clone(),
@@ -75,14 +106,7 @@ pub fn package_manager_rpc_service(
                 Box::pin(async move {
                     let req: ResolvePackageRequest =
                         decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    if req.specifier.trim().is_empty() {
-                        return Err("package specifier must be non-empty".to_owned());
-                    }
-                    if req.specifier.contains("..") {
-                        return Err(
-                            "package specifier must not contain parent traversal".to_owned()
-                        );
-                    }
+                    validate_normal_relative_path(&req.specifier, "package specifier")?;
                     let index = pm.package_index().await.map_err(|err| err.to_string())?;
                     if let Some(pkg) = index.get_by_name(&req.specifier) {
                         return encode_postcard(&ResolvePackageResponse {
@@ -94,21 +118,19 @@ pub fn package_manager_rpc_service(
                     let root = pm.root();
                     let base = match req.from_dir {
                         Some(ref rel) if !rel.is_empty() => {
-                            if rel.contains("..") || std::path::Path::new(rel).is_absolute() {
-                                return Err(
-                                    "from_dir must be a relative path inside the workspace root"
-                                        .to_owned(),
-                                );
-                            }
+                            validate_normal_relative_path(rel, "from_dir")?;
                             root.join(rel)
                         }
                         _ => root.to_path_buf(),
                     };
+                    let canonical_root = tokio::fs::canonicalize(root)
+                        .await
+                        .unwrap_or_else(|_| root.to_path_buf());
                     let candidate = base.join("node_modules").join(&req.specifier);
                     let resolved_path = if tokio::fs::try_exists(&candidate).await.unwrap_or(false)
                     {
                         match tokio::fs::canonicalize(&candidate).await {
-                            Ok(canonical) if canonical.starts_with(root) => {
+                            Ok(canonical) if canonical.starts_with(&canonical_root) => {
                                 Some(canonical.to_string_lossy().into_owned())
                             }
                             _ => None,

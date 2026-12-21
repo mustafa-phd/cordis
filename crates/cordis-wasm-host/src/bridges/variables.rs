@@ -1,4 +1,4 @@
-use super::routing::{ContextMethodFn, build_context_routed_service};
+use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     SERVICE_VARIABLES, VariableGetRequest, VariableGetResponse, VariableListKeysResponse,
     decode_postcard, encode_postcard,
@@ -126,22 +126,18 @@ impl VariablesStore {
 /// - `"get"`: [`VariableGetRequest`] -> [`VariableGetResponse`]
 /// - `"list_keys"`: `()` -> [`VariableListKeysResponse`]
 pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
-    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(2);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(2);
 
     {
         let store = store.clone();
         routes.insert(
             "get",
             Arc::new(move |caller, payload| {
-                let store = store.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: VariableGetRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    caller.check_variable(&req.key)?;
-                    let value = store.get(caller.plugin_name(), &req.key);
-                    encode_postcard(&VariableGetResponse { value }).map_err(|err| err.to_string())
-                })
+                let req: VariableGetRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_variable(&req.key)?;
+                let value = store.get(caller.plugin_name(), &req.key);
+                encode_postcard(&VariableGetResponse { value }).map_err(|err| err.to_string())
             }),
         );
     }
@@ -149,21 +145,17 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
     routes.insert(
         "list_keys",
         Arc::new(move |caller, payload| {
-            let store = store.clone();
-            let caller = caller.clone();
-            Box::pin(async move {
-                decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
-                let keys: Vec<String> = store
-                    .keys_for_plugin(caller.plugin_name())
-                    .into_iter()
-                    .filter(|key| caller.is_variable_allowed(key))
-                    .collect();
-                encode_postcard(&VariableListKeysResponse { keys }).map_err(|err| err.to_string())
-            })
+            decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+            let keys: Vec<String> = store
+                .keys_for_plugin(caller.plugin_name())
+                .into_iter()
+                .filter(|key| caller.is_variable_allowed(key))
+                .collect();
+            encode_postcard(&VariableListKeysResponse { keys }).map_err(|err| err.to_string())
         }),
     );
 
-    build_context_routed_service(SERVICE_VARIABLES, routes)
+    build_sync_context_routed_service(SERVICE_VARIABLES, routes)
 }
 
 #[cfg(test)]

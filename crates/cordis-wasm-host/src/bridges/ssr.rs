@@ -1,4 +1,4 @@
-use super::routing::{ContextMethodFn, build_context_routed_service};
+use super::routing::{MixedContextRoute, build_mixed_context_routed_service};
 use super::ssr_hooks::SsrHooksInner;
 use super::ssr_slots::{
     DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS, DEFAULT_MAX_OUTPUT_BYTES,
@@ -261,13 +261,13 @@ impl SsrBridge {
 /// - `"register_slot_provider"`: [`RegisterSlotProviderRequest`] -> [`RegisterSlotProviderResponse`]
 /// - `"unregister_slot_provider"`: [`UnregisterSlotProviderRequest`] -> [`UnregisterSlotProviderResponse`]
 pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
-    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(6);
+    let mut routes: HashMap<&'static str, MixedContextRoute> = HashMap::with_capacity(6);
 
     {
         let bridge = bridge.clone();
         routes.insert(
             "render_fragment",
-            Arc::new(move |_caller, payload| {
+            MixedContextRoute::Async(Arc::new(move |_caller, payload| {
                 let bridge = bridge.clone();
                 Box::pin(async move {
                     let req: RenderFragmentRequest =
@@ -289,7 +289,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                     let resp = renderer(req).await?;
                     encode_postcard(&resp).map_err(|err| err.to_string())
                 })
-            }),
+            })),
         );
     }
 
@@ -297,21 +297,14 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         let bridge = bridge.clone();
         routes.insert(
             "register_head_hook",
-            Arc::new(move |caller, payload| {
-                let bridge = bridge.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: RegisterHeadHookRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    let hook_id = bridge.register_head_hook_for_caller(
-                        &caller,
-                        req.event_name,
-                        req.priority,
-                    )?;
-                    encode_postcard(&RegisterHeadHookResponse { hook_id })
-                        .map_err(|err| err.to_string())
-                })
-            }),
+            MixedContextRoute::Sync(Arc::new(move |caller, payload| {
+                let req: RegisterHeadHookRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let hook_id =
+                    bridge.register_head_hook_for_caller(caller, req.event_name, req.priority)?;
+                encode_postcard(&RegisterHeadHookResponse { hook_id })
+                    .map_err(|err| err.to_string())
+            })),
         );
     }
 
@@ -319,17 +312,13 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         let bridge = bridge.clone();
         routes.insert(
             "unregister_head_hook",
-            Arc::new(move |caller, payload| {
-                let bridge = bridge.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: UnregisterHeadHookRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    let removed = bridge.unregister_head_hook_for_caller(&caller, req.hook_id)?;
-                    encode_postcard(&UnregisterHeadHookResponse { removed })
-                        .map_err(|err| err.to_string())
-                })
-            }),
+            MixedContextRoute::Sync(Arc::new(move |caller, payload| {
+                let req: UnregisterHeadHookRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let removed = bridge.unregister_head_hook_for_caller(caller, req.hook_id)?;
+                encode_postcard(&UnregisterHeadHookResponse { removed })
+                    .map_err(|err| err.to_string())
+            })),
         );
     }
 
@@ -337,7 +326,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         let bridge = bridge.clone();
         routes.insert(
             "render_template",
-            Arc::new(move |_caller, payload| {
+            MixedContextRoute::Async(Arc::new(move |_caller, payload| {
                 let bridge = bridge.clone();
                 Box::pin(async move {
                     let req: RenderTemplateRequest =
@@ -363,7 +352,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                     }
                     encode_postcard(&resp).map_err(|err| err.to_string())
                 })
-            }),
+            })),
         );
     }
 
@@ -371,39 +360,31 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         let bridge = bridge.clone();
         routes.insert(
             "register_slot_provider",
-            Arc::new(move |caller, payload| {
-                let bridge = bridge.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: RegisterSlotProviderRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    let slot_id = bridge.register_slot_provider_for_caller(
-                        &caller,
-                        req.slot_name,
-                        req.source,
-                        req.priority,
-                    )?;
-                    encode_postcard(&RegisterSlotProviderResponse { slot_id })
-                        .map_err(|err| err.to_string())
-                })
-            }),
+            MixedContextRoute::Sync(Arc::new(move |caller, payload| {
+                let req: RegisterSlotProviderRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let slot_id = bridge.register_slot_provider_for_caller(
+                    caller,
+                    req.slot_name,
+                    req.source,
+                    req.priority,
+                )?;
+                encode_postcard(&RegisterSlotProviderResponse { slot_id })
+                    .map_err(|err| err.to_string())
+            })),
         );
     }
 
     routes.insert(
         "unregister_slot_provider",
-        Arc::new(move |caller, payload| {
-            let bridge = bridge.clone();
-            let caller = caller.clone();
-            Box::pin(async move {
-                let req: UnregisterSlotProviderRequest =
-                    decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let removed = bridge.unregister_slot_provider_for_caller(&caller, req.slot_id)?;
-                encode_postcard(&UnregisterSlotProviderResponse { removed })
-                    .map_err(|err| err.to_string())
-            })
-        }),
+        MixedContextRoute::Sync(Arc::new(move |caller, payload| {
+            let req: UnregisterSlotProviderRequest =
+                decode_postcard(&payload).map_err(|err| err.to_string())?;
+            let removed = bridge.unregister_slot_provider_for_caller(caller, req.slot_id)?;
+            encode_postcard(&UnregisterSlotProviderResponse { removed })
+                .map_err(|err| err.to_string())
+        })),
     );
 
-    build_context_routed_service(SERVICE_SSR, routes)
+    build_mixed_context_routed_service(SERVICE_SSR, routes)
 }
