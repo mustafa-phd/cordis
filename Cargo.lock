@@ -416,6 +416,7 @@ dependencies = [
  "cordis-package-manager",
  "cordis-server",
  "cordis-ssr",
+ "cordis-template",
  "cordis-timer",
  "cordis-wasm-host",
  "create-cordis",
@@ -550,6 +551,7 @@ dependencies = [
  "cordis-fs",
  "cordis-group",
  "cordis-wasm-host",
+ "futures-util",
  "postcard",
  "serde",
  "tokio",
@@ -635,6 +637,7 @@ dependencies = [
  "postcard",
  "serde",
  "tokio",
+ "url",
 ]
 
 [[package]]

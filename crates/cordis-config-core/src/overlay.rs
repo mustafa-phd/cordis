@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -137,10 +138,10 @@ pub fn parse_overlay_yaml(
     }
 }
 
-fn index_entries(list: &[ConfigValue], index: &mut HashMap<String, ConfigValue>) {
+fn index_entries<'a>(list: &'a [ConfigValue], index: &mut HashMap<&'a str, Cow<'a, ConfigValue>>) {
     for entry in list {
         if let Some(id) = entry.spec_id() {
-            index.insert(id.to_owned(), entry.clone());
+            index.insert(id, Cow::Borrowed(entry));
         }
         if let Some(children) = entry.group_members() {
             index_entries(children, index);
@@ -186,7 +187,8 @@ pub fn overlay_layers_to_patches(
     base_data: &[ConfigValue],
     layers: &[&[ConfigValue]],
 ) -> Vec<PatchOptions> {
-    let mut known_entries: HashMap<String, ConfigValue> = HashMap::with_capacity(base_data.len());
+    let mut known_entries: HashMap<&str, Cow<'_, ConfigValue>> =
+        HashMap::with_capacity(base_data.len());
     index_entries(base_data, &mut known_entries);
 
     let total_entries: usize = layers.iter().map(|l| l.len()).sum();
@@ -211,7 +213,7 @@ pub fn overlay_layers_to_patches(
                     name: None,
                     overrides: Vec::new(),
                 });
-                known_entries.insert(id.to_owned(), entry.clone());
+                known_entries.insert(id, Cow::Borrowed(entry));
                 if let Some(children) = entry.group_members() {
                     index_entries(children, &mut known_entries);
                 }
@@ -243,7 +245,7 @@ pub fn overlay_layers_to_patches(
                         continue;
                     }
                     override_index.set(&mut patch, key.clone(), value.clone());
-                    existing.set_field(key.clone(), value.clone());
+                    existing.to_mut().set_field(key.clone(), value.clone());
                     continue;
                 }
 
@@ -259,7 +261,7 @@ pub fn overlay_layers_to_patches(
                 };
 
                 override_index.set(&mut patch, key.clone(), effective_value.clone());
-                existing.set_field(key.clone(), effective_value);
+                existing.to_mut().set_field(key.clone(), effective_value);
             }
 
             if !patch.overrides.is_empty() {
@@ -413,5 +415,134 @@ mod tests {
         let syntax_errs = parse_overlay_yaml("cordis.local.yml", "- id: [unclosed\n").unwrap_err();
         assert!(!syntax_errs.is_empty());
         assert_eq!(syntax_errs[0].filename.as_deref(), Some("cordis.local.yml"));
+    }
+
+    #[test]
+    fn overlay_layers_to_patches_borrows_untouched_base_entries_and_merges_modified_ones() {
+        let mut base = Vec::with_capacity(500);
+        for i in 0..499 {
+            base.push(ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String(format!("svc-{i}"))),
+                ("name".to_owned(), ConfigValue::String("demo".to_owned())),
+                (
+                    "config".to_owned(),
+                    ConfigValue::object(vec![
+                        ("port".to_owned(), ConfigValue::Int(3000 + i)),
+                        ("keep".to_owned(), ConfigValue::Bool(true)),
+                    ]),
+                ),
+            ]));
+        }
+        // Include a nested group entry to verify recursive borrowed indexing.
+        base.push(ConfigValue::object(vec![
+            ("id".to_owned(), ConfigValue::String("grp".to_owned())),
+            (
+                "name".to_owned(),
+                ConfigValue::String(crate::value::GROUP_NAME.to_owned()),
+            ),
+            (
+                "config".to_owned(),
+                ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![ConfigValue::object(
+                    vec![
+                        (
+                            "id".to_owned(),
+                            ConfigValue::String("nested-svc".to_owned()),
+                        ),
+                        ("name".to_owned(), ConfigValue::String("demo".to_owned())),
+                        (
+                            "config".to_owned(),
+                            ConfigValue::object(vec![
+                                ("nested_keep".to_owned(), ConfigValue::Bool(true)),
+                                ("level".to_owned(), ConfigValue::Int(1)),
+                            ]),
+                        ),
+                    ],
+                )]))),
+            ),
+        ]));
+
+        let layer_local = vec![
+            // Matching `name` + partial `config` override on svc-10.
+            ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("svc-10".to_owned())),
+                ("name".to_owned(), ConfigValue::String("demo".to_owned())),
+                (
+                    "config".to_owned(),
+                    ConfigValue::object(vec![("port".to_owned(), ConfigValue::Int(9010))]),
+                ),
+            ]),
+            // Override on nested group child.
+            ConfigValue::object(vec![
+                (
+                    "id".to_owned(),
+                    ConfigValue::String("nested-svc".to_owned()),
+                ),
+                (
+                    "config".to_owned(),
+                    ConfigValue::object(vec![("level".to_owned(), ConfigValue::Int(2))]),
+                ),
+            ]),
+            // Newly inserted entry in layer 1.
+            ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("new-svc".to_owned())),
+                ("name".to_owned(), ConfigValue::String("demo".to_owned())),
+                (
+                    "config".to_owned(),
+                    ConfigValue::object(vec![
+                        ("alpha".to_owned(), ConfigValue::Int(1)),
+                        ("beta".to_owned(), ConfigValue::Int(2)),
+                    ]),
+                ),
+            ]),
+        ];
+        let layer_mode = vec![
+            // Second override on svc-10 (already Cow::Owned) and override on new-svc (borrowed from layer 1).
+            ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("svc-10".to_owned())),
+                (
+                    "config".to_owned(),
+                    ConfigValue::object(vec![("mode_flag".to_owned(), ConfigValue::Bool(true))]),
+                ),
+            ]),
+            ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("new-svc".to_owned())),
+                (
+                    "config".to_owned(),
+                    ConfigValue::object(vec![("beta".to_owned(), ConfigValue::Int(20))]),
+                ),
+            ]),
+        ];
+
+        let patches = overlay_layers_to_patches(&base, &[&layer_local, &layer_mode]);
+        let res = apply_patches(&base, &patches);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        assert_eq!(res.data.len(), 501);
+
+        // Untouched entry remains identical and file-owned.
+        assert_eq!(res.data[0], base[0]);
+        assert!(res.index.file_owned("svc-0", Some("config")));
+
+        // svc-10 preserves base `keep`, applies local `port`, and applies mode `mode_flag`.
+        let svc10_cfg = res.data[10].get("config").unwrap();
+        assert_eq!(svc10_cfg.get("keep"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(svc10_cfg.get("port"), Some(&ConfigValue::Int(9010)));
+        assert_eq!(svc10_cfg.get("mode_flag"), Some(&ConfigValue::Bool(true)));
+        assert!(res.index.file_owned("svc-10", Some("name")));
+        assert!(!res.index.file_owned("svc-10", Some("config")));
+
+        // Nested group child preserves `nested_keep` and updates `level`.
+        let nested = &res.data[499].group_members().unwrap()[0];
+        let nested_cfg = nested.get("config").unwrap();
+        assert_eq!(
+            nested_cfg.get("nested_keep"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(nested_cfg.get("level"), Some(&ConfigValue::Int(2)));
+
+        // Newly inserted entry merges layer 1 + layer 2 config.
+        let new_cfg = res.data[500].get("config").unwrap();
+        assert_eq!(new_cfg.get("alpha"), Some(&ConfigValue::Int(1)));
+        assert_eq!(new_cfg.get("beta"), Some(&ConfigValue::Int(20)));
+        assert!(!res.index.file_owned("new-svc", None));
     }
 }

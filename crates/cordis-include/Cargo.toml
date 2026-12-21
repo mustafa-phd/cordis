@@ -12,6 +12,7 @@ cordis-config-core = { path = "../cordis-config-core" }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 cordis-group = { path = "../cordis-group" }
+futures-util = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 url = "2.5"

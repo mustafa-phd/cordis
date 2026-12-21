@@ -4,7 +4,7 @@ use super::*;
 fn full_replay_tree(include: &Include) -> Vec<ConfigValue> {
     let inner = lock(&include.state.inner);
     let base = inner.engine.base_data().to_vec();
-    let mut tree = apply_patches(&base, &inner.patches).data;
+    let mut tree = apply_patches(&base, inner.engine.patches()).data;
     let journal = inner.engine.journal().clone();
     let _ = apply_journal(&mut tree, &journal, |_, _| true);
     tree

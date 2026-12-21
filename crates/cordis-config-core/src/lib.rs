@@ -43,9 +43,9 @@ pub use value::{
     deep_equal,
 };
 pub use yaml::{
-    LineCounter, MAX_EVAL_DEPTH, MAX_EVAL_NODES, ParsedDocument, Utf16Range, YamlError, YamlNode,
-    YamlScalarStyle, dump_yaml, parse_yaml, resolve_core_scalar, scan_scalar_utf16, seek,
-    seek_expr, unresolved_aliases,
+    LineCounter, MAX_EVAL_DEPTH, MAX_EVAL_NODES, OffsetIndex, ParsedDocument, Utf16Range,
+    YamlError, YamlNode, YamlScalarStyle, dump_yaml, parse_yaml, parse_yaml_with_offsets,
+    resolve_core_scalar, scan_scalar_utf16, seek, seek_expr, unresolved_aliases,
 };
 
 /// Encode any serializable config engine payload using the workspace binary `postcard` format.

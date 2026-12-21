@@ -169,8 +169,7 @@ impl Include {
                 cached_version: None,
                 ledger: IntegrityLedger::new(),
                 overlay_patches: Vec::new(),
-                programmatic_patches: config.patches.clone(),
-                patches: config.patches,
+                programmatic_patches: config.patches,
                 conflicts: Vec::new(),
                 warnings: Vec::new(),
                 watcher: None,
@@ -360,15 +359,16 @@ impl Include {
     }
 
     /// Update the programmatic overlay patches (applied after file overlays) and
-    /// re-reconcile against the current cached file content.
+    /// re-reconcile in memory against the cached base data without re-parsing YAML.
     pub fn set_patches(&self, patches: Vec<PatchOptions>) -> Result<(), IncludeError> {
         let mut inner = lock(&self.state.inner);
         inner.programmatic_patches = patches;
-        let mut combined = inner.overlay_patches.clone();
+        let mut combined =
+            Vec::with_capacity(inner.overlay_patches.len() + inner.programmatic_patches.len());
+        combined.extend(inner.overlay_patches.iter().cloned());
         combined.extend(inner.programmatic_patches.iter().cloned());
-        inner.patches = combined.clone();
         inner.engine.set_patches(combined);
-        if let Some(content) = inner.cached_content.clone() {
+        if inner.cached_content.is_some() {
             let IncludeInner {
                 engine,
                 host,
@@ -377,7 +377,7 @@ impl Include {
                 warnings,
                 ..
             } = &mut *inner;
-            let res = engine.load_and_reconcile(&content, host)?;
+            let res = engine.reapply_patches_and_reconcile(host)?;
             active_tree.rebuild(res.effective_tree);
             conflicts.extend(res.conflicts);
             warnings.extend(res.warnings);

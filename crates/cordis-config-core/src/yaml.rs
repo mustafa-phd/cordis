@@ -346,7 +346,7 @@ pub struct ParsedDocument {
 
 /// Helper to convert char index -> UTF-16 code unit offset and UTF-8 byte offset.
 #[derive(Debug, Clone)]
-pub(crate) enum OffsetIndex {
+pub enum OffsetIndex {
     Ascii {
         len: usize,
     },
@@ -1159,7 +1159,9 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
     parse_yaml_with_offsets(content).0
 }
 
-pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
+/// Parse YAML (or JSON as YAML 1.2) into a `ParsedDocument` alongside a precomputed
+/// UTF-16 [`OffsetIndex`] for source-location and expression-seeking operations.
+pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
     let lines = LineCounter::new(content);
     let offsets = OffsetIndex::new(content);
     let mut errors: Vec<YamlError> = Vec::new();
