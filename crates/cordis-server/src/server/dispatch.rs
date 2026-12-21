@@ -1,0 +1,387 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use cordis_core::lock::lock;
+use cordis_core::{Context, EventKey, EventOptions, ValidationError};
+use futures_util::future::BoxFuture;
+
+use crate::body::{HttpResponseData, Request, Response};
+use crate::error::{HttpError, ServerError, default_status_message};
+use crate::events::{
+    ServerErrorEvent, ServerErrorPayload, ServerRequestEvent, ServerRequestPayload,
+    ServerRouteRequestEvent, ServerRouteRequestPayload,
+};
+use crate::protocol::{ErrorFormat, ProblemDetails};
+use crate::route::is_encoded;
+
+use super::hooks::{RequestCascadeNext, RouteNext};
+use super::state::{HttpDispatchCandidates, ServerState};
+
+pub(super) fn register_default_dispatcher(
+    ctx: &Context,
+    state: Arc<ServerState>,
+) -> Result<(), ServerError> {
+    ctx.events().on_cascade_async::<ServerRequestEvent, _>(
+        move |payload, next| {
+            let state = Arc::clone(&state);
+            Box::pin(async move {
+                let (snapshot_version, dispatch) = state.http_dispatch_candidates(&payload.req);
+                let response = match run_http_routes(
+                    Arc::clone(&state),
+                    Arc::clone(&dispatch),
+                    0,
+                    false,
+                    payload.req.clone(),
+                    payload.res.clone(),
+                    next,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(err) => return Ok(Err(err)),
+                };
+
+                if let Some(resp_data) = response {
+                    payload.res.apply(resp_data);
+                }
+
+                if payload.res.claimed() {
+                    return Ok(Ok(()));
+                }
+
+                // Compute 404 / 405 Allow / OPTIONS 204 from the single candidate pass
+                // (or fresh snapshot only if routes were mutated mid-request).
+                let mut methods = Vec::<String>::new();
+                let mut seen = BTreeSet::<String>::new();
+                let mut asterisk = false;
+
+                if state.http_index_version.load(Ordering::Acquire) == snapshot_version {
+                    for (idx, candidate) in dispatch.candidates.iter().enumerate() {
+                        let accepted = dispatch.checked.get(idx).unwrap_or_else(|| {
+                            state.check_dispatch_candidate(&payload.req, candidate)
+                        });
+                        if !accepted {
+                            continue;
+                        }
+                        let m = candidate.route.method();
+                        if m == "all" {
+                            asterisk = true;
+                            break;
+                        }
+                        let upper = m.to_ascii_uppercase();
+                        let is_get = upper == "GET";
+                        if seen.insert(upper.clone()) {
+                            methods.push(upper);
+                        }
+                        if is_get && seen.insert("HEAD".to_owned()) {
+                            methods.push("HEAD".to_owned());
+                        }
+                    }
+                } else {
+                    let current_snapshot = state.http_snapshot();
+                    let fresh_candidates = current_snapshot.match_path(payload.req.path());
+                    for candidate in &fresh_candidates {
+                        if !state.check_route_params(
+                            &payload.req,
+                            &candidate.params,
+                            &candidate.route.descriptor,
+                        ) {
+                            continue;
+                        }
+                        let m = candidate.route.method();
+                        if m == "all" {
+                            asterisk = true;
+                            break;
+                        }
+                        let upper = m.to_ascii_uppercase();
+                        let is_get = upper == "GET";
+                        if seen.insert(upper.clone()) {
+                            methods.push(upper);
+                        }
+                        if is_get && seen.insert("HEAD".to_owned()) {
+                            methods.push("HEAD".to_owned());
+                        }
+                    }
+                }
+
+                if methods.is_empty() && !asterisk {
+                    if let Some(handler) = state.active_not_found_handler() {
+                        match handler(payload.req.clone(), payload.res.clone()).await {
+                            Ok(Some(resp_data)) => payload.res.apply(resp_data),
+                            Ok(None) => {}
+                            Err(err) => return Ok(Err(err)),
+                        }
+                    }
+                    if !payload.res.claimed() {
+                        if state.config.error_format == ErrorFormat::ProblemDetails {
+                            let problem = ProblemDetails::new(404, default_status_message(404))
+                                .with_instance(payload.req.path());
+                            if payload.res.problem_json(&problem).is_err() {
+                                payload.res.set_status(404);
+                            }
+                        } else {
+                            payload.res.set_status(404);
+                        }
+                    }
+                } else {
+                    let allow = if asterisk {
+                        "*".to_owned()
+                    } else {
+                        methods.join(", ")
+                    };
+                    if payload.req.method() == "OPTIONS" {
+                        payload.res.set_status(204);
+                        payload.res.set_header("allow", allow);
+                    } else {
+                        payload.res.set_header("allow", allow.clone());
+                        if let Some(handler) = state.active_method_not_allowed_handler() {
+                            let allowed_list = if asterisk {
+                                vec!["*".to_owned()]
+                            } else {
+                                methods
+                            };
+                            match handler(payload.req.clone(), payload.res.clone(), allowed_list)
+                                .await
+                            {
+                                Ok(Some(resp_data)) => payload.res.apply(resp_data),
+                                Ok(None) => {}
+                                Err(err) => return Ok(Err(err)),
+                            }
+                        }
+                        if !payload.res.with_headers(|h| h.has("allow")) {
+                            payload.res.set_header("allow", allow);
+                        }
+                        if !payload.res.claimed() {
+                            if state.config.error_format == ErrorFormat::ProblemDetails {
+                                let problem = ProblemDetails::new(405, default_status_message(405))
+                                    .with_instance(payload.req.path());
+                                if payload.res.problem_json(&problem).is_err() {
+                                    payload.res.set_status(405);
+                                }
+                            } else {
+                                payload.res.set_status(405);
+                            }
+                        }
+                    }
+                }
+
+                Ok(Ok(()))
+            })
+        },
+        EventOptions::default(),
+    )?;
+    Ok(())
+}
+
+fn run_http_routes(
+    state: Arc<ServerState>,
+    dispatch: Arc<HttpDispatchCandidates>,
+    index: usize,
+    head_fallback: bool,
+    req: Request,
+    res: Response,
+    outer_next: RequestCascadeNext,
+) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>> {
+    Box::pin(async move {
+        for i in index..dispatch.candidates.len() {
+            let candidate = &dispatch.candidates[i];
+            let route = Arc::clone(&candidate.route);
+            let method = route.method();
+            let method_matches = if head_fallback {
+                method == "get"
+            } else {
+                method == "all" || req.method().eq_ignore_ascii_case(method)
+            };
+            if !method_matches {
+                continue;
+            }
+            let accepted = match dispatch.checked.get(i) {
+                Some(cached) => cached,
+                None => {
+                    let ok = state.check_dispatch_candidate(&req, candidate);
+                    dispatch.checked.record(i, ok);
+                    ok
+                }
+            };
+            if !accepted {
+                continue;
+            }
+            let params = lock(&candidate.params).take().unwrap_or_default();
+            let matched = req.with_match(params, route.options().body_limit);
+            if let Some(ref comp) = route.options().compression {
+                res.apply_compression_override(comp);
+            }
+            res.set_matched_route(Arc::clone(&route.descriptor));
+            res.set_matched_hooks(route.hooks.clone());
+
+            // 1. Scoped `pre_handler` lifecycle hooks (outer-to-inner; can short-circuit).
+            if let Some(ref hooks) = route.hooks {
+                for hook in &hooks.pre_handler {
+                    if let Some(resp_data) = hook(matched.clone(), res.clone()).await? {
+                        return Ok(Some(resp_data));
+                    }
+                    if res.claimed() {
+                        return Ok(None);
+                    }
+                }
+            }
+
+            // 2. Enforce `Content-Length` body limit before schema JSON parsing or handler invocation.
+            matched.check_content_length()?;
+
+            // 3. Pre-handler declarative route schema validation & scalar coercion (zero-regex).
+            if let Some(ref schema) = route.compiled_schema {
+                let mut issues = Vec::new();
+                schema.validate_non_body_into(&matched, &mut issues);
+                if schema.has_body_schema() {
+                    let body_bytes = matched.read_and_cache_bytes().await?;
+                    schema
+                        .validate_body_bytes_into(&body_bytes, &mut issues)
+                        .map_err(|_| HttpError::invalid_json())?;
+                }
+                if !issues.is_empty() {
+                    return Err(ServerError::Validation(ValidationError::with_prefix(
+                        issues,
+                        "request validation failed",
+                    )));
+                }
+            }
+
+            let next_state = Arc::clone(&state);
+            let next_dispatch = Arc::clone(&dispatch);
+            let next_req = req.clone();
+            let next_res = res.clone();
+            let next_outer = Arc::clone(&outer_next);
+            let route_next: RouteNext = Arc::new(move || {
+                run_http_routes(
+                    Arc::clone(&next_state),
+                    Arc::clone(&next_dispatch),
+                    i + 1,
+                    head_fallback,
+                    next_req.clone(),
+                    next_res.clone(),
+                    Arc::clone(&next_outer),
+                )
+            });
+
+            if !state.ctx.events().has_hooks(ServerRouteRequestEvent::NAME) {
+                return (route.callback)(matched, res, route_next).await;
+            }
+
+            let rr_payload = Arc::new(ServerRouteRequestPayload {
+                req: matched.clone(),
+                res: res.clone(),
+                route: Arc::clone(&route.descriptor),
+            });
+            let callback = Arc::clone(&route.callback);
+            let res_for_cb = res.clone();
+            let result = state
+                .ctx
+                .events()
+                .cascade_async::<ServerRouteRequestEvent, _>(rr_payload, move || {
+                    Box::pin(async move {
+                        let out = callback(matched, res_for_cb, route_next).await;
+                        Ok(out)
+                    })
+                })
+                .await
+                .map_err(ServerError::from)?;
+            return result;
+        }
+
+        if !head_fallback && req.method().eq_ignore_ascii_case("HEAD") {
+            return run_http_routes(state, dispatch, 0, true, req, res, outer_next).await;
+        }
+
+        let inner_res = outer_next().await.map_err(ServerError::from)?;
+        inner_res?;
+        Ok(None)
+    })
+}
+
+pub(super) async fn handle_request_error(
+    state: &Arc<ServerState>,
+    req: &Request,
+    res: &Response,
+    err: ServerError,
+) {
+    let err_state = Arc::clone(state);
+    let err_clone = err.clone();
+    let req_clone = req.clone();
+    let res_clone = res.clone();
+    let err_payload = Arc::new(ServerErrorPayload {
+        error: err,
+        req: req.clone(),
+        res: res.clone(),
+    });
+    let cascade_res = state
+        .ctx
+        .events()
+        .cascade_async::<ServerErrorEvent, _>(err_payload, move || {
+            Box::pin(async move {
+                err_state.handle_error(&req_clone, &err_clone, &res_clone);
+                Ok(Ok(()))
+            })
+        })
+        .await;
+
+    match cascade_res {
+        Ok(Ok(())) => {}
+        Ok(Err(handler_err)) => state.handle_error(req, &handler_err, res),
+        Err(core_err) => state.handle_error(req, &ServerError::from(core_err), res),
+    }
+}
+
+pub(super) async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Response) {
+    let mut request_result: Result<(), ServerError> = if is_encoded(req.path()) {
+        let payload = Arc::new(ServerRequestPayload {
+            req: req.clone(),
+            res: res.clone(),
+        });
+        match state
+            .ctx
+            .events()
+            .cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) }))
+            .await
+        {
+            Ok(inner) => inner,
+            Err(core_err) => Err(ServerError::from(core_err)),
+        }
+    } else {
+        res.set_status(400);
+        Ok(())
+    };
+
+    // Run scoped `on_send` hooks before `build_ntex_response` compression/finalization.
+    if request_result.is_ok()
+        && let Some(hooks) = res.matched_hooks()
+    {
+        for hook in &hooks.on_send {
+            if let Err(err) = hook(req.clone(), res.clone()).await {
+                res.reset();
+                request_result = Err(err);
+                break;
+            }
+        }
+    }
+
+    if let Err(mut err) = request_result {
+        if let Some(hooks) = res.matched_hooks() {
+            for hook in &hooks.on_error {
+                match hook(err.clone(), req.clone(), res.clone()).await {
+                    Ok(()) => {
+                        if res.claimed() {
+                            return;
+                        }
+                    }
+                    Err(hook_err) => {
+                        err = hook_err;
+                        break;
+                    }
+                }
+            }
+        }
+        handle_request_error(state, req, res, err).await;
+    }
+}
