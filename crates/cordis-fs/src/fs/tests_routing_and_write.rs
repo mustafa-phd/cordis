@@ -1,0 +1,587 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use cordis_core::lock::lock;
+use url::Url;
+
+use crate::entry::{
+    AccessMode, CopyOptions, EntryType, MkdirOptions, RemoveOptions, StatOptions, Stats,
+    TransferOptions, WriteOptions, WriteResult,
+};
+use crate::error::{FsError, FsErrorCode, FsResult};
+use crate::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
+use crate::watcher::{WatchDisposer, WatchOptions, Watcher};
+
+use super::Fs;
+
+struct MockProvider {
+    ops: SupportedOps,
+    stat_type: EntryType,
+}
+
+impl MockProvider {
+    fn with_ops(ops: SupportedOps) -> Arc<Self> {
+        Arc::new(Self {
+            ops,
+            stat_type: EntryType::File,
+        })
+    }
+
+    fn with_stat_type(ops: SupportedOps, stat_type: EntryType) -> Arc<Self> {
+        Arc::new(Self { ops, stat_type })
+    }
+}
+
+impl FsProvider for MockProvider {
+    fn supported_ops(&self) -> SupportedOps {
+        self.ops
+    }
+
+    fn stat(&self, _url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+        let entry_type = self.stat_type;
+        Box::pin(async move {
+            Ok(Stats {
+                entry_type,
+                size: 0,
+                mtime_ms: 0,
+                mode: None,
+                ino: None,
+                dev: None,
+                version: None,
+            })
+        })
+    }
+
+    fn copy(
+        &self,
+        _src: Url,
+        _dest: Url,
+        _exclusive: bool,
+        _atomic: bool,
+    ) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
+        Ok(Box::new(|| {}))
+    }
+}
+
+fn assert_not_supported(err: FsError, expected_url: &str, prefix: &str, op: &str) {
+    assert_eq!(err.code, FsErrorCode::NotSupported);
+    assert_eq!(err.url().map(Url::as_str), Some(expected_url));
+    assert_eq!(
+        err.message,
+        format!("the provider mounted at {prefix} does not support {op}()")
+    );
+}
+
+#[tokio::test]
+async fn unsupported_returning_ops_report_exact_error() {
+    let fs = Fs::new();
+    let _guard = fs
+        .mount("mock:", MockProvider::with_ops(SupportedOps::default()))
+        .unwrap();
+
+    let err = fs.file("mock:///a").unwrap().stream(None).err().unwrap();
+    assert_not_supported(err, "mock:///a", "mock:", "read");
+
+    let err = fs
+        .file("mock:///a")
+        .unwrap()
+        .write(b"hello".to_vec(), WriteOptions::default())
+        .await
+        .unwrap_err();
+    assert_not_supported(err, "mock:///a", "mock:", "write");
+
+    let err = fs.access("mock:///a", AccessMode::Write).await.unwrap_err();
+    assert_not_supported(err, "mock:///a", "mock:", "access");
+
+    let err = fs.rename("mock:///from", "mock:///to").await.unwrap_err();
+    assert_not_supported(err, "mock:///from", "mock:", "rename");
+
+    let err = fs
+        .remove("mock:///a", RemoveOptions::default())
+        .await
+        .unwrap_err();
+    assert_not_supported(err, "mock:///a", "mock:", "remove");
+
+    let err = fs
+        .stat("mock:///a", StatOptions::default())
+        .await
+        .unwrap_err();
+    assert_not_supported(err, "mock:///a", "mock:", "stat");
+
+    let err = fs.readdir("mock:///dir").await.unwrap_err();
+    assert_not_supported(err, "mock:///dir/", "mock:", "readdir");
+
+    let err = fs
+        .mkdir("mock:///dir", MkdirOptions::default())
+        .await
+        .unwrap_err();
+    assert_not_supported(err, "mock:///dir", "mock:", "mkdir");
+
+    let err = fs.symlink("target", "mock:///link").await.unwrap_err();
+    assert_not_supported(err, "mock:///link", "mock:", "symlink");
+
+    let err = fs.readlink("mock:///link").await.unwrap_err();
+    assert_not_supported(err, "mock:///link", "mock:", "readlink");
+
+    let err = fs
+        .watch("mock:///a", WatchOptions::default())
+        .err()
+        .unwrap();
+    assert_not_supported(err, "mock:///a", "mock:", "watch");
+}
+
+#[tokio::test]
+async fn copy_file_and_copy_link_capability_guards() {
+    let fs = Fs::new();
+    let src_no_read = MockProvider::with_ops(SupportedOps {
+        stat: true,
+        ..SupportedOps::default()
+    });
+    let dst_with_write = MockProvider::with_ops(SupportedOps {
+        write: true,
+        ..SupportedOps::default()
+    });
+    let _g1 = fs.mount("src1:", src_no_read).unwrap();
+    let _g2 = fs.mount("dst1:", dst_with_write).unwrap();
+
+    let err = fs
+        .copy("src1:///file", "dst1:///file", CopyOptions::default())
+        .await
+        .unwrap_err();
+    assert_not_supported(err, "src1:///file", "src1:", "read");
+
+    let src_with_read = MockProvider::with_ops(SupportedOps {
+        stat: true,
+        read: true,
+        ..SupportedOps::default()
+    });
+    let dst_no_write = MockProvider::with_ops(SupportedOps::default());
+    let _g3 = fs.mount("src2:", src_with_read).unwrap();
+    let _g4 = fs.mount("dst2:", dst_no_write).unwrap();
+
+    let err = fs
+        .copy("src2:///file", "dst2:///file", CopyOptions::default())
+        .await
+        .unwrap_err();
+    assert_not_supported(err, "dst2:///file", "dst2:", "write");
+
+    // Native same-mount copy must work without requiring ops.write or ops.read.
+    let native_copy = MockProvider::with_ops(SupportedOps {
+        stat: true,
+        copy: true,
+        ..SupportedOps::default()
+    });
+    let _g5 = fs.mount("same:", native_copy).unwrap();
+    fs.copy("same:///a", "same:///b", CopyOptions::default())
+        .await
+        .unwrap();
+
+    // copy_link guards destination symlink() and attaches `to`.
+    let src_symlink = MockProvider::with_stat_type(
+        SupportedOps {
+            stat: true,
+            ..SupportedOps::default()
+        },
+        EntryType::Symlink,
+    );
+    let dst_no_symlink = MockProvider::with_ops(SupportedOps::default());
+    let _g6 = fs.mount("lsrc:", src_symlink).unwrap();
+    let _g7 = fs.mount("ldst:", dst_no_symlink).unwrap();
+
+    let err = fs
+        .copy("lsrc:///link", "ldst:///link", CopyOptions::default())
+        .await
+        .unwrap_err();
+    assert_not_supported(err, "ldst:///link", "ldst:", "symlink");
+}
+
+#[test]
+fn reroute_watchers_emits_not_supported_error() {
+    let fs = Fs::new();
+    let watch_provider = MockProvider::with_ops(SupportedOps {
+        watch: true,
+        ..SupportedOps::default()
+    });
+    let first_guard = fs.mount("mock:", watch_provider).unwrap();
+
+    let watcher = fs
+        .watch("mock:///watched", WatchOptions::default())
+        .unwrap();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let errors_clone = Arc::clone(&errors);
+    let _unsub = watcher.on_error(move |err| {
+        lock(&errors_clone).push(err);
+    });
+
+    first_guard.unmount();
+
+    let no_watch_provider = MockProvider::with_ops(SupportedOps::default());
+    let _second_guard = fs.mount("mock:", no_watch_provider).unwrap();
+
+    let captured = lock(&errors);
+    assert_eq!(captured.len(), 1);
+    assert_not_supported(captured[0].clone(), "mock:///watched", "mock:", "watch");
+}
+
+struct TaggedProvider {
+    tag: &'static str,
+}
+
+impl TaggedProvider {
+    fn new(tag: &'static str) -> Arc<Self> {
+        Arc::new(Self { tag })
+    }
+}
+
+impl FsProvider for TaggedProvider {
+    fn supported_ops(&self) -> SupportedOps {
+        SupportedOps {
+            stat: true,
+            ..SupportedOps::default()
+        }
+    }
+
+    fn stat(&self, _url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+        let tag = self.tag;
+        Box::pin(async move {
+            Ok(Stats {
+                entry_type: EntryType::File,
+                size: tag.len() as u64,
+                mtime_ms: 0,
+                mode: None,
+                ino: None,
+                dev: None,
+                version: Some(tag.to_owned()),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn mount_table_routes_catch_all_scheme_and_nested_url_prefixes_with_boundaries() {
+    let fs = Fs::new();
+
+    // Catch-all matches everything and blocks any overlapping mount.
+    let catch_all = fs.mount("", TaggedProvider::new("catch-all")).unwrap();
+    assert_eq!(
+        fs.stat("alpha:///x", StatOptions::default())
+            .await
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("catch-all")
+    );
+    assert_eq!(
+        fs.mount("alpha:", TaggedProvider::new("a"))
+            .err()
+            .unwrap()
+            .code,
+        FsErrorCode::AlreadyExists
+    );
+    assert_eq!(
+        fs.mount("alpha://host/a/", TaggedProvider::new("a"))
+            .err()
+            .unwrap()
+            .code,
+        FsErrorCode::AlreadyExists
+    );
+    catch_all.unmount();
+
+    // Scheme mount + disjoint URL mounts on another scheme.
+    let scheme_guard = fs.mount("mem:", TaggedProvider::new("mem-scheme")).unwrap();
+    let url_a = fs.mount("app://host/a", TaggedProvider::new("a")).unwrap();
+    let url_a2 = fs
+        .mount("app://host/a2/", TaggedProvider::new("a2"))
+        .unwrap();
+    let url_sub = fs
+        .mount("app://host/b/sub/", TaggedProvider::new("b-sub"))
+        .unwrap();
+    let opaque = fs.mount("urn:ns", TaggedProvider::new("urn-ns")).unwrap();
+
+    // Routing checks
+    assert_eq!(
+        fs.stat("mem:///anything", StatOptions::default())
+            .await
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("mem-scheme")
+    );
+    // Trailing-slash boundary: "app://host/a/" matches "app://host/a", "app://host/a/", and descendants.
+    for target in ["app://host/a", "app://host/a/", "app://host/a/nested/file"] {
+        assert_eq!(
+            fs.stat(target, StatOptions::default())
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("a"),
+            "failed for {target}"
+        );
+    }
+    assert_eq!(
+        fs.stat("app://host/a2", StatOptions::default())
+            .await
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("a2")
+    );
+    assert_eq!(
+        fs.stat("app://host/b/sub/file", StatOptions::default())
+            .await
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("b-sub")
+    );
+    assert_eq!(
+        fs.stat("app://host/b/other", StatOptions::default())
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NoProvider
+    );
+    assert_eq!(
+        fs.stat("urn:ns", StatOptions::default())
+            .await
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("urn-ns")
+    );
+    assert_eq!(
+        fs.stat("urn:ns/item", StatOptions::default())
+            .await
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("urn-ns")
+    );
+    assert_eq!(
+        fs.stat("urn:ns2", StatOptions::default())
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NoProvider
+    );
+
+    // Overlap rejections: catch-all, scheme, ancestor, descendant, exact duplicate.
+    for overlapping in [
+        "",
+        "mem:",
+        "mem://host/x/",
+        "app:",
+        "app://host/",
+        "app://host/a/",
+        "app://host/a/child/",
+        "app://host/b/",
+        "urn:",
+        "urn:ns/child/",
+    ] {
+        assert_eq!(
+            fs.mount(overlapping, TaggedProvider::new("dup"))
+                .err()
+                .unwrap_or_else(|| panic!("expected overlap for {overlapping}"))
+                .code,
+            FsErrorCode::AlreadyExists,
+            "expected AlreadyExists for {overlapping}"
+        );
+    }
+
+    // Unmounting all `app:` URL prefixes prunes the trie so `app:` can be mounted.
+    url_a.unmount();
+    url_a2.unmount();
+    url_sub.unmount();
+    let app_scheme = fs.mount("app:", TaggedProvider::new("app-all")).unwrap();
+    assert_eq!(
+        fs.stat("app://host/b/other", StatOptions::default())
+            .await
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("app-all")
+    );
+    app_scheme.unmount();
+    scheme_guard.unmount();
+    opaque.unmount();
+
+    // Catch-all can be mounted again once all mounts are removed.
+    let _catch_all_again = fs.mount("", TaggedProvider::new("again")).unwrap();
+}
+
+struct StagingWriteProvider {
+    atomic: bool,
+    collisions_left: std::sync::atomic::AtomicUsize,
+    files: Mutex<HashMap<String, Vec<u8>>>,
+    write_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl StagingWriteProvider {
+    fn new(atomic: bool, collisions: usize) -> Arc<Self> {
+        Arc::new(Self {
+            atomic,
+            collisions_left: std::sync::atomic::AtomicUsize::new(collisions),
+            files: Mutex::new(HashMap::new()),
+            write_calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+impl FsProvider for StagingWriteProvider {
+    fn capabilities(&self) -> crate::provider::Capabilities {
+        crate::provider::Capabilities {
+            atomic: self.atomic,
+            exclusive: true,
+            ..crate::provider::Capabilities::default()
+        }
+    }
+
+    fn supported_ops(&self) -> SupportedOps {
+        SupportedOps {
+            write: true,
+            rename: true,
+            remove: true,
+            stat: true,
+            ..SupportedOps::default()
+        }
+    }
+
+    fn stat(&self, url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+        Box::pin(async move {
+            let files = lock(&self.files);
+            match files.get(url.path()) {
+                Some(bytes) => Ok(Stats {
+                    entry_type: EntryType::File,
+                    size: bytes.len() as u64,
+                    mtime_ms: 0,
+                    mode: None,
+                    ino: None,
+                    dev: None,
+                    version: None,
+                }),
+                None => Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found")),
+            }
+        })
+    }
+
+    fn write(
+        &self,
+        url: Url,
+        body: ByteStream,
+        options: TransferOptions,
+    ) -> BoxFuture<'_, FsResult<WriteResult>> {
+        Box::pin(async move {
+            self.write_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if options.exclusive {
+                let prev = self.collisions_left.try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                );
+                if prev.is_ok() {
+                    return Err(FsError::new(
+                        FsErrorCode::AlreadyExists,
+                        Some(url),
+                        "simulated temp collision",
+                    ));
+                }
+            }
+            let data = crate::provider::collect_stream(body).await?;
+            lock(&self.files).insert(url.path().to_owned(), data);
+            Ok(WriteResult::default())
+        })
+    }
+
+    fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            let mut files = lock(&self.files);
+            let data = files
+                .remove(src.path())
+                .ok_or_else(|| FsError::new(FsErrorCode::NotFound, Some(src), "missing"))?;
+            files.insert(dest.path().to_owned(), data);
+            Ok(())
+        })
+    }
+
+    fn remove(&self, url: Url, _recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            lock(&self.files).remove(url.path());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn write_source_bytes_non_staged_and_staged_atomic_fallback() {
+    let payload = b"direct-and-staged-bytes-payload".to_vec();
+
+    // 1. Non-staged direct write (atomic: false) moves Vec<u8> directly.
+    let direct = StagingWriteProvider::new(false, 0);
+    let fs = Fs::new();
+    let _g1 = fs
+        .mount("direct:", Arc::clone(&direct) as Arc<dyn FsProvider>)
+        .unwrap();
+    fs.file("direct:///out.bin")
+        .unwrap()
+        .write(payload.clone(), WriteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        direct.write_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(lock(&direct.files).get("/out.bin"), Some(&payload));
+
+    // 2. Native atomic write (caps.atomic == true) is also non-staged.
+    let native_atomic = StagingWriteProvider::new(true, 0);
+    let _g2 = fs
+        .mount("native:", Arc::clone(&native_atomic) as Arc<dyn FsProvider>)
+        .unwrap();
+    fs.file("native:///out.bin")
+        .unwrap()
+        .write(
+            payload.clone(),
+            WriteOptions {
+                atomic: true,
+                ..WriteOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        native_atomic
+            .write_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(lock(&native_atomic.files).get("/out.bin"), Some(&payload));
+
+    // 3. Staged atomic fallback (options.atomic && !caps.atomic) retries a collision and preserves payload.
+    let staged = StagingWriteProvider::new(false, 1);
+    let _g3 = fs
+        .mount("staged:", Arc::clone(&staged) as Arc<dyn FsProvider>)
+        .unwrap();
+    fs.file("staged:///out.bin")
+        .unwrap()
+        .write(
+            payload.clone(),
+            WriteOptions {
+                atomic: true,
+                ..WriteOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        staged.write_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "expected 1 simulated collision + 1 successful staged write"
+    );
+    assert_eq!(lock(&staged.files).get("/out.bin"), Some(&payload));
+}
