@@ -4,6 +4,7 @@
 //! registration & caching, custom response decoders, `file:` (via `cordis-fs`) and `data:`
 //! URL handlers, automatic retries with `Retry-After` backoff, and context-scoped `ws()`.
 
+use cordis_core::lock::lock;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -140,10 +141,7 @@ struct SharedHttpState {
 
 impl SharedHttpState {
     fn evict_proxy_cache(&self, registration_id: u64, scheme: Option<&str>) {
-        self.proxy_cache
-            .lock()
-            .unwrap()
-            .evict(registration_id, scheme);
+        lock(&self.proxy_cache).evict(registration_id, scheme);
     }
 
     fn resolve_proxy(
@@ -158,12 +156,9 @@ impl SharedHttpState {
             return Ok(None);
         }
 
-        let cached = self.proxy_cache.lock().unwrap().get(proxy_agent).cloned();
+        let cached = lock(&self.proxy_cache).get(proxy_agent).cloned();
         if let Some(entry) = cached {
-            let is_valid = self
-                .proxies
-                .lock()
-                .unwrap()
+            let is_valid = lock(&self.proxies)
                 .get(&entry.scheme)
                 .is_some_and(|reg| reg.id == entry.registration_id);
             if is_valid {
@@ -176,7 +171,7 @@ impl SharedHttpState {
         })?;
         let scheme = proxy_url.scheme().to_owned();
         let registration = {
-            let proxies = self.proxies.lock().unwrap();
+            let proxies = lock(&self.proxies);
             proxies.get(&scheme).cloned()
         }
         .ok_or_else(|| {
@@ -198,10 +193,7 @@ impl SharedHttpState {
             scope: scope.clone(),
         };
 
-        self.proxy_cache
-            .lock()
-            .unwrap()
-            .insert(proxy_agent.clone(), entry);
+        lock(&self.proxy_cache).insert(proxy_agent.clone(), entry);
 
         Ok(Some((proxy, scope)))
     }
@@ -263,7 +255,7 @@ impl Http {
             move || {
                 let s = Arc::clone(&shared_dispose);
                 Ok(EffectOutput::sync(move || {
-                    s.proxy_cache.lock().unwrap().clear();
+                    lock(&s.proxy_cache).clear();
                     s.transport.close();
                     Ok(())
                 }))
@@ -360,7 +352,7 @@ impl Http {
                 };
 
                 {
-                    let mut proxies = shared.proxies.lock().unwrap();
+                    let mut proxies = lock(&shared.proxies);
                     for key in &scheme_names {
                         if let Some(prev) = proxies.get(key) {
                             if prev.id != reg.id {
@@ -377,7 +369,7 @@ impl Http {
                 Ok(EffectOutput::sync(move || {
                     shared_dispose.evict_proxy_cache(id, None);
                     shared_dispose.transport.evict_proxy(id, None);
-                    let mut proxies = shared_dispose.proxies.lock().unwrap();
+                    let mut proxies = lock(&shared_dispose.proxies);
                     for key in &names_dispose {
                         if proxies.get(key).is_some_and(|cur| cur.id == id) {
                             proxies.remove(key);
@@ -403,15 +395,11 @@ impl Http {
         let decoder: DecoderFn = Arc::new(decoder);
         self.ctx.fiber().effect(
             move || {
-                shared
-                    .decoders
-                    .lock()
-                    .unwrap()
-                    .insert(key.clone(), Arc::clone(&decoder));
+                lock(&shared.decoders).insert(key.clone(), Arc::clone(&decoder));
                 let shared_dispose = Arc::clone(&shared);
                 let key_dispose = key.clone();
                 Ok(EffectOutput::sync(move || {
-                    shared_dispose.decoders.lock().unwrap().remove(&key_dispose);
+                    lock(&shared_dispose.decoders).remove(&key_dispose);
                     Ok(())
                 }))
             },
@@ -709,7 +697,7 @@ impl Http {
                 Ok(DecodedValue::EventStream(response.event_stream()))
             }
             Some(ResponseType::Custom(name)) => {
-                let decoder = self.shared.decoders.lock().unwrap().get(name).cloned();
+                let decoder = lock(&self.shared.decoders).get(name).cloned();
                 match decoder {
                     Some(f) => f(response).await,
                     None => Err(HttpError::config_error(format!(
@@ -874,14 +862,14 @@ impl Http {
 
                     match res {
                         Ok(ws) => {
-                            *socket_slot_eff.lock().unwrap() = Some(ws.clone());
+                            *lock(&socket_slot_eff) = Some(ws.clone());
                             Ok(EffectOutput::sync(move || {
                                 ws.close(1000, "context disposed");
                                 Ok(())
                             }))
                         }
                         Err(err) => {
-                            *error_slot_eff.lock().unwrap() = Some(err);
+                            *lock(&error_slot_eff) = Some(err);
                             Ok(EffectOutput::None)
                         }
                     }
@@ -890,12 +878,12 @@ impl Http {
             )
             .map_err(WsOpenError::from_core)?;
 
-        if let Some(err) = error_slot.lock().unwrap().take() {
+        if let Some(err) = lock(&error_slot).take() {
             let _ = disposable.dispose_sync();
             return Err(WsOpenError::Http(err));
         }
 
-        let socket = socket_slot.lock().unwrap().take().ok_or_else(|| {
+        let socket = lock(&socket_slot).take().ok_or_else(|| {
             WsOpenError::Http(HttpError::config_error("WebSocket creation failed"))
         })?;
 

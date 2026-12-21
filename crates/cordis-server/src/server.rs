@@ -3,6 +3,7 @@
 //! Dispatches all HTTP requests and WebSocket upgrades through a single catch-all
 //! `ntex` service into copy-on-write `Arc<RouteIndex<...>>` snapshots scoped to `cordis-core` fibers.
 
+use cordis_core::lock::{lock, read, write};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -93,11 +94,7 @@ impl CheckedCandidates {
             }
             self.checked_mask.fetch_or(bit, Ordering::Release);
         } else {
-            let mut guard = self
-                .overflow
-                .get_or_init(|| Mutex::new(Vec::new()))
-                .lock()
-                .unwrap();
+            let mut guard = lock(self.overflow.get_or_init(|| Mutex::new(Vec::new())));
             if let Some((_, existing)) = guard.iter_mut().find(|(i, _)| *i == idx) {
                 *existing = accepted;
             } else {
@@ -117,8 +114,7 @@ impl CheckedCandidates {
             }
         } else {
             self.overflow.get().and_then(|m| {
-                m.lock()
-                    .unwrap()
+                lock(m)
                     .iter()
                     .find_map(|&(checked_idx, ok)| (checked_idx == idx).then_some(ok))
             })
@@ -493,7 +489,7 @@ impl HttpRoute {
 
     /// Unregisters this route from the server (idempotent).
     pub fn dispose(&self) {
-        if let Some(d) = self.disposable.lock().unwrap().take() {
+        if let Some(d) = lock(&self.disposable).take() {
             let _ = d.dispose_sync();
         }
     }
@@ -539,7 +535,7 @@ impl WsRoute {
     pub fn clients(&self) -> Vec<ServerWebSocket> {
         let mut out = Vec::with_capacity(self.client_count());
         for shard in &self.clients {
-            let guard = shard.lock().unwrap();
+            let guard = lock(shard);
             out.extend(guard.values().cloned());
         }
         out
@@ -547,14 +543,14 @@ impl WsRoute {
 
     fn add_client(&self, ws: ServerWebSocket) {
         let id = ws.id();
-        let mut guard = self.clients[Self::shard_index(id)].lock().unwrap();
+        let mut guard = lock(&self.clients[Self::shard_index(id)]);
         if guard.insert(id, ws).is_none() {
             self.client_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     fn remove_client(&self, id: u64) {
-        let mut guard = self.clients[Self::shard_index(id)].lock().unwrap();
+        let mut guard = lock(&self.clients[Self::shard_index(id)]);
         if guard.remove(&id).is_some() {
             self.client_count.fetch_sub(1, Ordering::Relaxed);
         }
@@ -564,7 +560,7 @@ impl WsRoute {
         let mut clients = Vec::with_capacity(self.client_count());
         for shard in &self.clients {
             let drained = {
-                let mut guard = shard.lock().unwrap();
+                let mut guard = lock(shard);
                 let map = std::mem::take(&mut *guard);
                 let count = map.len();
                 if count > 0 {
@@ -581,7 +577,7 @@ impl WsRoute {
 
     /// Unregisters this WebSocket route and closes all connected clients (idempotent).
     pub fn dispose(&self) {
-        if let Some(d) = self.disposable.lock().unwrap().take() {
+        if let Some(d) = lock(&self.disposable).take() {
             let _ = d.dispose_sync();
         }
     }
@@ -688,7 +684,7 @@ impl ServerState {
             return (ver, cached);
         }
         let (actual_ver, idx) = {
-            let guard = self.http_index.read().unwrap();
+            let guard = read(&self.http_index);
             let actual_ver = self.http_index_version.load(Ordering::Acquire);
             (actual_ver, Arc::clone(&guard))
         };
@@ -716,7 +712,7 @@ impl ServerState {
             return cached;
         }
         let (actual_ver, idx) = {
-            let guard = self.ws_index.read().unwrap();
+            let guard = read(&self.ws_index);
             let actual_ver = self.ws_index_version.load(Ordering::Acquire);
             (actual_ver, Arc::clone(&guard))
         };
@@ -735,7 +731,7 @@ impl ServerState {
         for (seq, route) in routes.iter().enumerate() {
             index.add(Arc::clone(route), &route.compiled, seq);
         }
-        let mut guard = index_lock.write().unwrap();
+        let mut guard = write(index_lock);
         *guard = Arc::new(index);
         version.fetch_add(1, Ordering::Release);
     }
@@ -749,7 +745,7 @@ impl ServerState {
         for (seq, route) in routes.iter().enumerate() {
             index.add(Arc::clone(route), &route.compiled, seq);
         }
-        let mut guard = index_lock.write().unwrap();
+        let mut guard = write(index_lock);
         *guard = Arc::new(index);
         version.fetch_add(1, Ordering::Release);
     }
@@ -774,17 +770,13 @@ impl ServerState {
     }
 
     fn active_not_found_handler(&self) -> Option<NotFoundHandler> {
-        self.not_found_handlers
-            .read()
-            .unwrap()
+        read(&self.not_found_handlers)
             .last()
             .map(|(_, h)| Arc::clone(h))
     }
 
     fn active_method_not_allowed_handler(&self) -> Option<MethodNotAllowedHandler> {
-        self.method_not_allowed_handlers
-            .read()
-            .unwrap()
+        read(&self.method_not_allowed_handlers)
             .last()
             .map(|(_, h)| Arc::clone(h))
     }
@@ -1288,7 +1280,7 @@ impl Server {
             .map_err(|_| ServerError::internal("server thread terminated during startup"))?
             .map_err(ServerError::internal)?;
 
-        *state.runtime.lock().unwrap() = Some(NtexRuntime {
+        *lock(&state.runtime) = Some(NtexRuntime {
             server: ntex_server,
             system: ntex_sys,
             thread: Some(thread),
@@ -1316,12 +1308,12 @@ impl Server {
 
     /// Returns the bound host address.
     pub fn host(&self) -> String {
-        self.state.host.lock().unwrap().clone()
+        lock(&self.state.host).clone()
     }
 
     /// Updates the host (used for testing `public_url` formatting such as IPv6 bracketing).
     pub fn set_host(&self, host: impl Into<String>) {
-        *self.state.host.lock().unwrap() = host.into();
+        *lock(&self.state.host) = host.into();
     }
 
     /// Returns the bound TCP port.
@@ -1482,18 +1474,10 @@ impl Server {
         ctx.effect(
             move || {
                 let id = NEXT_FALLBACK_HANDLER_ID.fetch_add(1, Ordering::Relaxed);
-                state_add
-                    .not_found_handlers
-                    .write()
-                    .unwrap()
-                    .push((id, Arc::clone(&cb)));
+                write(&state_add.not_found_handlers).push((id, Arc::clone(&cb)));
                 let state_rm = Arc::clone(&state_add);
                 Ok(EffectOutput::sync(move || {
-                    state_rm
-                        .not_found_handlers
-                        .write()
-                        .unwrap()
-                        .retain(|(entry_id, _)| *entry_id != id);
+                    write(&state_rm.not_found_handlers).retain(|(entry_id, _)| *entry_id != id);
                     Ok(())
                 }))
             },
@@ -1527,17 +1511,10 @@ impl Server {
         ctx.effect(
             move || {
                 let id = NEXT_FALLBACK_HANDLER_ID.fetch_add(1, Ordering::Relaxed);
-                state_add
-                    .method_not_allowed_handlers
-                    .write()
-                    .unwrap()
-                    .push((id, Arc::clone(&cb)));
+                write(&state_add.method_not_allowed_handlers).push((id, Arc::clone(&cb)));
                 let state_rm = Arc::clone(&state_add);
                 Ok(EffectOutput::sync(move || {
-                    state_rm
-                        .method_not_allowed_handlers
-                        .write()
-                        .unwrap()
+                    write(&state_rm.method_not_allowed_handlers)
                         .retain(|(entry_id, _)| *entry_id != id);
                     Ok(())
                 }))
@@ -1657,7 +1634,7 @@ impl Server {
         let disposable = ctx.effect(
             move || {
                 {
-                    let mut routes = state_add.http_routes.lock().unwrap();
+                    let mut routes = lock(&state_add.http_routes);
                     routes.push(Arc::clone(&route_add));
                     ServerState::rebuild_http_index_locked(
                         &routes,
@@ -1668,7 +1645,7 @@ impl Server {
                 let state_rm = Arc::clone(&state_add);
                 let rm_id = route_add.descriptor.id;
                 Ok(EffectOutput::sync(move || {
-                    let mut routes = state_rm.http_routes.lock().unwrap();
+                    let mut routes = lock(&state_rm.http_routes);
                     routes.retain(|r| r.descriptor.id != rm_id);
                     ServerState::rebuild_http_index_locked(
                         &routes,
@@ -1681,7 +1658,7 @@ impl Server {
             Some(&label),
         )?;
 
-        *route.disposable.lock().unwrap() = Some(disposable);
+        *lock(&route.disposable) = Some(disposable);
         Ok(route)
     }
 
@@ -1819,10 +1796,7 @@ impl Server {
 
     /// Returns snapshots of all active HTTP [`RouteDescriptor`]s in registration order.
     pub fn http_routes(&self) -> Vec<RouteDescriptor> {
-        self.state
-            .http_routes
-            .lock()
-            .unwrap()
+        lock(&self.state.http_routes)
             .iter()
             .map(|r| (*r.descriptor).clone())
             .collect()
@@ -1830,10 +1804,7 @@ impl Server {
 
     /// Returns snapshots of all active WebSocket [`RouteDescriptor`]s in registration order.
     pub fn ws_routes(&self) -> Vec<RouteDescriptor> {
-        self.state
-            .ws_routes
-            .lock()
-            .unwrap()
+        lock(&self.state.ws_routes)
             .iter()
             .map(|r| (*r.descriptor).clone())
             .collect()
@@ -1910,7 +1881,7 @@ impl Server {
     pub fn openapi_document(&self, info: &OpenApiInfo) -> Result<Vec<u8>, ServerError> {
         let ver = self.state.http_index_version.load(Ordering::Acquire);
         {
-            let guard = self.state.openapi_cache.read().unwrap();
+            let guard = read(&self.state.openapi_cache);
             if let Some((cached_ver, cached_info, cached_bytes)) = guard.as_ref() {
                 if *cached_ver == ver && cached_info == info {
                     return Ok(cached_bytes.clone());
@@ -1922,7 +1893,7 @@ impl Server {
         let bytes = build_openapi_document_bytes(info, &routes)
             .map_err(|err| ServerError::internal(format!("openapi encode failed: {err}")))?;
         {
-            let mut guard = self.state.openapi_cache.write().unwrap();
+            let mut guard = write(&self.state.openapi_cache);
             *guard = Some((actual_ver, info.clone(), bytes.clone()));
         }
         Ok(bytes)
@@ -2032,7 +2003,7 @@ impl Server {
         let disposable = ctx.effect(
             move || {
                 {
-                    let mut routes = state_add.ws_routes.lock().unwrap();
+                    let mut routes = lock(&state_add.ws_routes);
                     routes.push(Arc::clone(&route_add));
                     ServerState::rebuild_ws_index_locked(
                         &routes,
@@ -2044,7 +2015,7 @@ impl Server {
                 let route_rm = Arc::clone(&route_add);
                 Ok(EffectOutput::sync(move || {
                     {
-                        let mut routes = state_rm.ws_routes.lock().unwrap();
+                        let mut routes = lock(&state_rm.ws_routes);
                         routes.retain(|r| r.descriptor.id != route_rm.descriptor.id);
                         ServerState::rebuild_ws_index_locked(
                             &routes,
@@ -2059,7 +2030,7 @@ impl Server {
             Some("ctx.std.server.ws"),
         )?;
 
-        *route.disposable.lock().unwrap() = Some(disposable);
+        *lock(&route.disposable) = Some(disposable);
         Ok(route)
     }
 
@@ -2069,12 +2040,12 @@ impl Server {
 
         // Close all active WebSocket clients registered on routes and stop heartbeat tasks.
         self.state.ws_shutdown.notify_waiters();
-        let ws_routes = self.state.ws_routes.lock().unwrap().clone();
+        let ws_routes = lock(&self.state.ws_routes).clone();
         for route in ws_routes {
             route.close_all_clients();
         }
 
-        let runtime = self.state.runtime.lock().unwrap().take();
+        let runtime = lock(&self.state.runtime).take();
         let Some(mut rt) = runtime else {
             return;
         };
@@ -3369,7 +3340,7 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
                             let ws = reply_rx
                                 .await
                                 .map_err(|_| ServerError::internal("upgrade accept cancelled"))??;
-                            *conn_ref.lock().unwrap() = Some(ws.clone());
+                            *lock(&conn_ref) = Some(ws.clone());
                             route_ref.add_client(ws.clone());
                             let ws_id = ws.id();
                             let route_on_close = Arc::clone(&route_ref);
@@ -3399,13 +3370,13 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
 
                     match handler_result {
                         Ok(Some(resp)) => {
-                            *inner_fallback.lock().unwrap() = Some(resp.clone());
+                            *lock(&inner_fallback) = Some(resp.clone());
                             return Ok(Ok(Some(resp)));
                         }
                         Ok(None) => {
-                            if inner_conn.lock().unwrap().is_none() {
+                            if lock(&inner_conn).is_none() {
                                 let resp = HttpResponseData::empty(500);
-                                *inner_fallback.lock().unwrap() = Some(resp.clone());
+                                *lock(&inner_fallback) = Some(resp.clone());
                                 return Ok(Ok(Some(resp)));
                             }
                             return Ok(Ok(None));
@@ -3415,7 +3386,7 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
                 }
 
                 let resp = HttpResponseData::empty(404);
-                *inner_fallback.lock().unwrap() = Some(resp.clone());
+                *lock(&inner_fallback) = Some(resp.clone());
                 Ok(Ok(Some(resp)))
             })
         })
@@ -3426,12 +3397,12 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
         Err(core_err) => Err(ServerError::from(core_err)),
     };
 
-    let accepted_ws = connection.lock().unwrap().clone();
+    let accepted_ws = lock(&connection).clone();
     match outcome {
         Ok(response) => {
             if accepted_ws.is_none() {
                 let final_resp = response
-                    .or_else(|| fallback_response.lock().unwrap().take())
+                    .or_else(|| lock(&fallback_response).take())
                     .unwrap_or_else(|| HttpResponseData::empty(500));
                 let (done_tx, done_rx) = oneshot::channel();
                 if action_tx

@@ -1,3 +1,4 @@
+use cordis_core::lock::lock;
 use std::sync::{Arc, Mutex};
 
 use crate::{
@@ -257,7 +258,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     let info_config_path = base_config.path.clone();
     let info_log_level = base_config.log_level.clone();
     info_cmd.action(move |_argv| {
-        *info_slot.lock().unwrap() = Some(CliAction::Info(InfoOptions {
+        *lock(&info_slot) = Some(CliAction::Info(InfoOptions {
             config_path: info_config_path.clone(),
             log_level: info_log_level.clone(),
         }));
@@ -285,7 +286,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .map(ToString::to_string)
             .unwrap_or_else(|| check_default_path.clone());
         let env = extract_env_options(argv)?;
-        *check_slot.lock().unwrap() = Some(CliAction::Check(CheckOptions {
+        *lock(&check_slot) = Some(CliAction::Check(CheckOptions {
             path,
             extra_plugins: check_extra_plugins.clone(),
             env,
@@ -314,7 +315,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .map(ToString::to_string)
             .unwrap_or_else(|| doctor_default_path.clone());
         let env = extract_env_options(argv)?;
-        *doctor_slot.lock().unwrap() = Some(CliAction::Doctor(DoctorOptions {
+        *lock(&doctor_slot) = Some(CliAction::Doctor(DoctorOptions {
             path,
             extra_plugins: doctor_extra_plugins.clone(),
             env,
@@ -339,7 +340,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
                 SUPPORTED_SHELLS.join(", ")
             )
         })?;
-        *completions_slot.lock().unwrap() = Some(CliAction::Completions(shell));
+        *lock(&completions_slot) = Some(CliAction::Completions(shell));
         Ok(None)
     });
 
@@ -473,7 +474,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .validate_plugins()
             .map_err(|err| err.to_string())?;
 
-        *run_slot.lock().unwrap() = Some(CliAction::Run(Box::new(RunOptions {
+        *lock(&run_slot) = Some(CliAction::Run(Box::new(RunOptions {
             config: worker_config,
             in_process,
             env,
@@ -508,7 +509,7 @@ pub fn parse_input(
     input: &mut dyn Input,
 ) -> Result<CliAction, CliError> {
     let output = cli.execute(input)?;
-    if let Some(action) = pending_action.lock().unwrap().take() {
+    if let Some(action) = lock(pending_action).take() {
         return Ok(action);
     }
     match output {

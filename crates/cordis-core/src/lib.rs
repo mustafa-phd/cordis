@@ -15,6 +15,7 @@ pub mod error;
 pub mod events;
 pub mod fiber;
 pub mod http_util;
+pub mod lock;
 pub mod reflect;
 pub mod scheduler;
 pub mod scoped;

@@ -1,3 +1,4 @@
+use cordis_core::lock::lock;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
@@ -230,20 +231,17 @@ impl ComponentMap {
 
     /// Register a [`Component`] under `specifier`.
     pub fn register(&self, specifier: impl Into<String>, component: Component) {
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(specifier.into(), component);
+        lock(&self.entries).insert(specifier.into(), component);
     }
 
     /// Look up a registered [`Component`] by `specifier`.
     pub fn get(&self, specifier: &str) -> Option<Component> {
-        self.entries.lock().unwrap().get(specifier).cloned()
+        lock(&self.entries).get(specifier).cloned()
     }
 
     /// Returns whether `specifier` is registered.
     pub fn contains(&self, specifier: &str) -> bool {
-        self.entries.lock().unwrap().contains_key(specifier)
+        lock(&self.entries).contains_key(specifier)
     }
 }
 

@@ -2,6 +2,7 @@
 //! SOCKS4, SOCKS4a, SOCKS5, and SOCKS5h handshakes (local/remote DNS modes and
 //! optional RFC 1929 username/password authentication).
 
+use cordis_core::lock::lock;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -48,7 +49,7 @@ pub(crate) struct ConnectTimeoutGuard {
 
 impl Drop for ConnectTimeoutGuard {
     fn drop(&mut self) {
-        let mut map = self.registry.inner.lock().unwrap();
+        let mut map = lock(&self.registry.inner);
         if let Some(queue) = map.get_mut(&self.key) {
             if let Some(pos) = queue.iter().position(|(id, _)| *id == self.id) {
                 queue.remove(pos);
@@ -68,9 +69,7 @@ impl ConnectTimeoutRegistry {
     pub(crate) fn register(&self, host: &str, port: u16, timeout_ms: u64) -> ConnectTimeoutGuard {
         let key = (strip_ipv6_brackets(host).to_ascii_lowercase(), port);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .lock()
-            .unwrap()
+        lock(&self.inner)
             .entry(key.clone())
             .or_default()
             .push_back((id, timeout_ms));
@@ -83,9 +82,7 @@ impl ConnectTimeoutRegistry {
 
     pub(crate) fn lookup(&self, host: &str, port: u16) -> Option<u64> {
         let key = (strip_ipv6_brackets(host).to_ascii_lowercase(), port);
-        self.inner
-            .lock()
-            .unwrap()
+        lock(&self.inner)
             .get(&key)
             .and_then(|q| q.front().map(|(_, ms)| *ms))
     }

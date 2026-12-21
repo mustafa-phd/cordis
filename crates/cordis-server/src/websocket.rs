@@ -2,6 +2,7 @@
 //! pre-accept WebSocket upgrade rejection writer with hop-by-hop header stripping,
 //! matching `packages/server/core/src/websocket.ts` and `packages/server/core/src/node.ts`.
 
+use cordis_core::lock::lock;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -145,7 +146,7 @@ struct WsInner {
 
 impl WsInner {
     fn emit_message(&self, msg: WsMessage) {
-        let listeners = self.message_listeners.lock().unwrap().clone();
+        let listeners = lock(&self.message_listeners).clone();
         for cb in listeners {
             cb(msg.clone());
         }
@@ -156,7 +157,7 @@ impl WsInner {
             .store(WsReadyState::Closed as u8, Ordering::SeqCst);
         self.closed_notify.notify_waiters();
         let listeners = {
-            let mut state = self.close_state.lock().unwrap();
+            let mut state = lock(&self.close_state);
             if state.closed.is_some() {
                 return;
             }
@@ -169,7 +170,7 @@ impl WsInner {
     }
 
     fn emit_error(&self, err: String) {
-        let listeners = self.error_listeners.lock().unwrap().clone();
+        let listeners = lock(&self.error_listeners).clone();
         for cb in listeners {
             cb(err.clone());
         }
@@ -293,11 +294,7 @@ impl ServerWebSocket {
     where
         F: Fn(WsMessage) + Send + Sync + 'static,
     {
-        self.inner
-            .message_listeners
-            .lock()
-            .unwrap()
-            .push(Arc::new(listener));
+        lock(&self.inner.message_listeners).push(Arc::new(listener));
     }
 
     /// Registers a listener invoked when the WebSocket connection closes.
@@ -308,7 +305,7 @@ impl ServerWebSocket {
         F: Fn(Option<u16>, String) + Send + Sync + 'static,
     {
         let already_closed = {
-            let mut state = self.inner.close_state.lock().unwrap();
+            let mut state = lock(&self.inner.close_state);
             if let Some(closed) = state.closed.clone() {
                 Some(closed)
             } else {
@@ -326,11 +323,7 @@ impl ServerWebSocket {
     where
         F: Fn(String) + Send + Sync + 'static,
     {
-        self.inner
-            .error_listeners
-            .lock()
-            .unwrap()
-            .push(Arc::new(listener));
+        lock(&self.inner.error_listeners).push(Arc::new(listener));
     }
 
     #[cfg(test)]
@@ -609,7 +602,7 @@ struct WsFrameService {
 
 impl WsFrameService {
     fn reject_oversized(&self, conn: &WsConnState) -> Option<Message> {
-        self.assembler.lock().unwrap().reset();
+        lock(&self.assembler).reset();
         let reason = CloseReason {
             code: CloseCode::Size,
             description: Some("Message too big".to_owned()),
@@ -631,30 +624,28 @@ impl WsFrameService {
         conn: &WsConnState,
     ) -> Result<Option<Message>, std::io::Error> {
         match frame {
-            Frame::Text(bytes) => match self.assembler.lock().unwrap().push_text(&bytes) {
+            Frame::Text(bytes) => match lock(&self.assembler).push_text(&bytes) {
                 Ok(msg) => {
                     self.inner.emit_message(msg);
                     Ok(None)
                 }
                 Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
             },
-            Frame::Binary(bytes) => match self.assembler.lock().unwrap().push_binary(&bytes) {
+            Frame::Binary(bytes) => match lock(&self.assembler).push_binary(&bytes) {
                 Ok(msg) => {
                     self.inner.emit_message(msg);
                     Ok(None)
                 }
                 Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
             },
-            Frame::Continuation(item) => {
-                match self.assembler.lock().unwrap().push_continuation(item) {
-                    Ok(Some(msg)) => {
-                        self.inner.emit_message(msg);
-                        Ok(None)
-                    }
-                    Ok(None) => Ok(None),
-                    Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
+            Frame::Continuation(item) => match lock(&self.assembler).push_continuation(item) {
+                Ok(Some(msg)) => {
+                    self.inner.emit_message(msg);
+                    Ok(None)
                 }
-            }
+                Ok(None) => Ok(None),
+                Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
+            },
             Frame::Ping(bytes) => Ok(Some(Message::Pong(bytes))),
             Frame::Pong(_) => {
                 self.inner.record_pong();
@@ -1052,7 +1043,7 @@ mod tests {
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let errors_cb = Arc::clone(&errors);
         ws.on_error(move |msg| {
-            errors_cb.lock().unwrap().push(msg);
+            lock(&errors_cb).push(msg);
         });
 
         // Fill the bounded data queue up to capacity without draining it (simulating a slow peer).
@@ -1066,14 +1057,14 @@ mod tests {
         // and returns QueueFull without growing memory beyond capacity.
         assert_eq!(ws.try_send_text("m4"), Err(WsSendError::QueueFull));
         assert_eq!(ws.ready_state(), WsReadyState::Closed);
-        assert_eq!(errors.lock().unwrap().len(), 1);
-        assert!(errors.lock().unwrap()[0].contains("overflow"));
+        assert_eq!(lock(&errors).len(), 1);
+        assert!(lock(&errors)[0].contains("overflow"));
         assert_eq!(ctrl_rx.try_recv().ok(), Some(WsControlCommand::Terminate));
 
         // Subsequent sends fail fast as Closed without emitting duplicate errors or enqueueing data.
         assert_eq!(ws.try_send_text("m5"), Err(WsSendError::Closed));
         assert_eq!(ws.try_send_binary(vec![9]), Err(WsSendError::Closed));
-        assert_eq!(errors.lock().unwrap().len(), 1);
+        assert_eq!(lock(&errors).len(), 1);
 
         // Exactly 3 data messages were buffered (strictly bounded).
         let mut drained = 0;

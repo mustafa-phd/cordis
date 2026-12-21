@@ -3,6 +3,7 @@
 //! Ports all 14 `describe` suites (94 `it` cases) from `packages/fs/conformance/src/index.ts`
 //! with capability-based parameterization.
 
+use cordis_core::lock::lock;
 use std::collections::BTreeMap;
 
 use crate::{
@@ -397,7 +398,7 @@ struct NotifySignal(std::sync::Arc<std::sync::Mutex<(bool, Option<std::task::Wak
 
 impl NotifySignal {
     fn trigger(&self) {
-        let mut guard = self.0.lock().unwrap();
+        let mut guard = lock(&self.0);
         guard.0 = true;
         if let Some(waker) = guard.1.take() {
             waker.wake();
@@ -407,7 +408,7 @@ impl NotifySignal {
     async fn wait(&self) {
         let state = self.0.clone();
         std::future::poll_fn(move |cx| {
-            let mut guard = state.lock().unwrap();
+            let mut guard = lock(&state);
             if guard.0 {
                 std::task::Poll::Ready(())
             } else {

@@ -7,6 +7,7 @@
 //! - Supports exact host matching and `.domain` suffix matching (matching `domain` and `*.domain`)
 //! - Binary `postcard` serialization for all config and route option types (`wasm32-unknown-unknown` compatible)
 
+use cordis_core::lock::{read, write};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -396,7 +397,7 @@ impl AclPolicyCache {
                 CompiledAllowedHosts::LoopbackOnly.is_allowed(host_header)
             }
             Some(value @ RouteOptionValue::Array(_)) => {
-                if let Some(cached) = self.custom.read().unwrap().get(&route_id) {
+                if let Some(cached) = read(&self.custom).get(&route_id) {
                     return cached.is_allowed(host_header);
                 }
                 let compiled = Arc::new(
@@ -404,7 +405,7 @@ impl AclPolicyCache {
                         .unwrap_or(CompiledAllowedHosts::Any),
                 );
                 let allowed = compiled.is_allowed(host_header);
-                let mut guard = self.custom.write().unwrap();
+                let mut guard = write(&self.custom);
                 if guard.len() >= MAX_ACL_CACHE_ENTRIES {
                     guard.clear();
                 }
@@ -417,7 +418,7 @@ impl AclPolicyCache {
 
     #[cfg(test)]
     fn cached_len(&self) -> usize {
-        self.custom.read().unwrap().len()
+        read(&self.custom).len()
     }
 }
 

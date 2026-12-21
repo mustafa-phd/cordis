@@ -353,6 +353,7 @@ impl Drop for Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cordis_core::lock::lock;
 
     #[test]
     fn watch_options_default_has_no_debounce_or_filter() {
@@ -370,9 +371,9 @@ mod tests {
         let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
 
         let ev_cb = Arc::clone(&events);
-        let unsub_ev = watcher.on_event(move |ev| ev_cb.lock().unwrap().push(ev));
+        let unsub_ev = watcher.on_event(move |ev| lock(&ev_cb).push(ev));
         let ch_cb = Arc::clone(&changes);
-        let _unsub_ch = watcher.on_change(move |url| ch_cb.lock().unwrap().push(url));
+        let _unsub_ch = watcher.on_change(move |url| lock(&ch_cb).push(url));
 
         let file_url = Url::parse("file:///workspace/a.txt").unwrap();
         watcher.emit_event(WatchEvent {
@@ -388,23 +389,20 @@ mod tests {
         });
 
         assert_eq!(
-            events.lock().unwrap().as_slice(),
+            lock(&events).as_slice(),
             &[WatchEvent {
                 url: file_url.clone(),
                 kind: WatchEventKind::Remove,
             }]
         );
-        assert_eq!(
-            changes.lock().unwrap().as_slice(),
-            std::slice::from_ref(&file_url)
-        );
+        assert_eq!(lock(&changes).as_slice(), std::slice::from_ref(&file_url));
 
         // Unsubscribing on_event stops typed events while on_change stays active
         unsub_ev();
         let file2 = Url::parse("file:///workspace/b.txt").unwrap();
         watcher.emit_change(file2.clone());
-        assert_eq!(events.lock().unwrap().len(), 1);
-        assert_eq!(changes.lock().unwrap().as_slice(), &[file_url, file2]);
+        assert_eq!(lock(&events).len(), 1);
+        assert_eq!(lock(&changes).as_slice(), &[file_url, file2]);
 
         // After dispose, no further events are delivered
         watcher.dispose();
@@ -412,7 +410,7 @@ mod tests {
             url: Url::parse("file:///workspace/c.txt").unwrap(),
             kind: WatchEventKind::Create,
         });
-        assert_eq!(changes.lock().unwrap().len(), 2);
+        assert_eq!(lock(&changes).len(), 2);
     }
 
     #[test]
@@ -424,9 +422,9 @@ mod tests {
         let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
 
         let ev_cb = Arc::clone(&events);
-        let _unsub_ev = watcher.on_event(move |ev| ev_cb.lock().unwrap().push(ev));
+        let _unsub_ev = watcher.on_event(move |ev| lock(&ev_cb).push(ev));
         let ch_cb = Arc::clone(&changes);
-        let _unsub_ch = watcher.on_change(move |url| ch_cb.lock().unwrap().push(url));
+        let _unsub_ch = watcher.on_change(move |url| lock(&ch_cb).push(url));
 
         let dir_url = Url::parse("file:///workspace/subdir").unwrap();
         let file_url = Url::parse("file:///workspace/subdir/file.txt").unwrap();
@@ -455,12 +453,9 @@ mod tests {
         watcher.emit_event(remove_dir.clone());
 
         assert_eq!(
-            events.lock().unwrap().as_slice(),
+            lock(&events).as_slice(),
             &[create_dir, create_file, remove_dir]
         );
-        assert_eq!(
-            changes.lock().unwrap().as_slice(),
-            std::slice::from_ref(&file_url)
-        );
+        assert_eq!(lock(&changes).as_slice(), std::slice::from_ref(&file_url));
     }
 }

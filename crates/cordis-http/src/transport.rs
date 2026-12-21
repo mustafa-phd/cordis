@@ -76,6 +76,7 @@ mod native {
     use std::time::{Duration, Instant};
 
     use bytes::Bytes;
+    use cordis_core::lock::lock;
     use futures_util::future::BoxFuture;
     use futures_util::{stream, StreamExt};
     use ntex::client::error::{ClientError, ConnectError as NtexClientConnectError};
@@ -564,7 +565,7 @@ mod native {
                 for tx in &self.workers {
                     let _ = tx.send(WorkerCmd::Shutdown);
                 }
-                let handles = std::mem::take(&mut *self.threads.lock().unwrap());
+                let handles = std::mem::take(&mut *lock(&self.threads));
                 for handle in handles {
                     let _ = handle.join();
                 }
@@ -1741,7 +1742,7 @@ mod native {
         }
 
         fn close_info(&self) -> Option<(u16, String)> {
-            self.close_info.lock().unwrap().clone()
+            lock(&self.close_info).clone()
         }
     }
 
@@ -1778,7 +1779,7 @@ mod native {
         fn close(&self, code: u16, reason: &str) {
             if !self.state.closed.swap(true, Ordering::SeqCst) {
                 let reason_owned = reason.to_owned();
-                *self.state.close_info.lock().unwrap() = Some((code, reason_owned.clone()));
+                *lock(&self.state.close_info) = Some((code, reason_owned.clone()));
                 if let Err(mpsc::error::TrySendError::Full(_)) =
                     self.cmd_tx.try_send(WsOutCmd::Close(code, reason_owned))
                 {
@@ -2258,7 +2259,7 @@ mod native {
                     Err(_) => {
                         let reason = "invalid UTF-8 in WebSocket text frame";
                         if !state.closed.swap(true, Ordering::SeqCst) {
-                            *state.close_info.lock().unwrap() = Some((1007, reason.to_owned()));
+                            *lock(&state.close_info) = Some((1007, reason.to_owned()));
                         }
                         let _ = sink
                             .send(Message::Close(Some(CloseReason {
@@ -2304,7 +2305,7 @@ mod native {
                         None => (1000, String::new()),
                     };
                     if !state.closed.swap(true, Ordering::SeqCst) {
-                        *state.close_info.lock().unwrap() = Some((code, desc.clone()));
+                        *lock(&state.close_info) = Some((code, desc.clone()));
                     }
                     let _ = in_tx
                         .send(Ok(WsMessage::Close { code, reason: desc }))
@@ -2481,7 +2482,7 @@ mod native {
             let t0 = NtexHttpTransport::with_workers(0);
             assert_eq!(t0.worker_count(), MIN_WORKERS);
             t0.close();
-            assert!(t0.threads.lock().unwrap().is_empty());
+            assert!(lock(&t0.threads).is_empty());
 
             let t4 = NtexHttpTransport::with_workers(4);
             assert_eq!(t4.worker_count(), 4);
@@ -2493,14 +2494,14 @@ mod native {
             }
             assert_eq!(seen, vec![0, 1, 2, 3, 0, 1, 2, 3]);
             t4.close();
-            assert!(t4.threads.lock().unwrap().is_empty());
+            assert!(lock(&t4.threads).is_empty());
             // Idempotent close
             t4.close();
 
             let tmax = NtexHttpTransport::with_workers(64);
             assert_eq!(tmax.worker_count(), MAX_WORKERS);
             tmax.close();
-            assert!(tmax.threads.lock().unwrap().is_empty());
+            assert!(lock(&tmax.threads).is_empty());
         }
 
         #[tokio::test]
