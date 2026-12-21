@@ -886,7 +886,7 @@ impl Include {
                     return Err(IncludeError::NotFound(self.state.url.as_str().to_owned()));
                 };
                 let text = self.dump_declarations(&initial_decls)?;
-                self.write_atomic(&text, None, None).await?;
+                self.write_atomic(&text, None, None, None).await?;
                 self.read_and_reconcile().await
             }
             Err(err) => Err(err),
@@ -1013,31 +1013,6 @@ impl Include {
             return Ok(());
         };
 
-        // Pre-check whether disk changed before routing the journal.
-        let current = match self
-            .state
-            .fs
-            .file(PathInput::from(self.state.url.clone()))?
-            .text(None)
-            .await
-        {
-            Ok(text) => text,
-            Err(err) if err.code == FsErrorCode::NotFound => return Ok(()),
-            Err(err) => return Err(IncludeError::Fs(err)),
-        };
-
-        let disk_changed = match expected_digest {
-            Some(digest) => blake3_hash(current.as_bytes()) != digest,
-            None => current != expected,
-        };
-        if disk_changed {
-            // External edit occurred: reconcile first, then retry write.
-            self.state.stale_retries.fetch_add(1, Ordering::SeqCst);
-            self.state.dirty_read.store(true, Ordering::SeqCst);
-            self.state.dirty_write.store(true, Ordering::SeqCst);
-            return Ok(());
-        }
-
         // Snapshot and drain the current journal batch.
         let (batch, routed_data, routed_patches, patched, unchanged) = {
             let mut inner = lock(&self.state.inner);
@@ -1065,11 +1040,19 @@ impl Include {
             .await
         {
             self.restore_journal(batch);
+            if err.code == FsErrorCode::NotFound {
+                return Ok(());
+            }
             return Err(IncludeError::Fs(err));
         }
 
         match self
-            .write_atomic(&text, Some(&expected), expected_version.as_deref())
+            .write_atomic(
+                &text,
+                Some(&expected),
+                expected_digest,
+                expected_version.as_deref(),
+            )
             .await
         {
             Ok(written_version) => {
@@ -1086,12 +1069,8 @@ impl Include {
                         .ok()
                         .and_then(|stats| stats.version),
                 };
-                let mut inner = lock(&self.state.inner);
-                if patched {
-                    inner.patches = routed_patches.clone();
-                    inner.engine.set_patches(routed_patches);
-                }
                 let written_digest = blake3_hash(text.as_bytes());
+                let mut inner = lock(&self.state.inner);
                 let IncludeInner {
                     engine,
                     host,
@@ -1100,19 +1079,31 @@ impl Include {
                     cached_digest,
                     cached_version,
                     ledger,
-                    conflicts,
+                    patches,
                     warnings,
                     ..
                 } = &mut *inner;
-                let res = engine.load_and_reconcile(&text, host)?;
+                let res = engine.commit_direct(
+                    routed_data,
+                    patched.then(|| routed_patches.clone()),
+                    text.clone(),
+                    host,
+                )?;
+                if patched {
+                    *patches = routed_patches;
+                }
                 active_tree.rebuild(res.effective_tree);
                 *cached_content = Some(text);
                 *cached_digest = Some(written_digest);
                 *cached_version = next_version;
                 let _ = ledger
                     .append_postcard("include.write", &(self.state.url.as_str(), written_digest));
-                conflicts.extend(res.conflicts);
                 warnings.extend(res.warnings);
+                warnings.extend(host.take_warnings());
+                Ok(())
+            }
+            Err(IncludeError::Fs(err)) if err.code == FsErrorCode::NotFound => {
+                self.restore_journal(batch);
                 Ok(())
             }
             Err(IncludeError::StaleWrite) => {
@@ -1142,6 +1133,7 @@ impl Include {
         &self,
         text: &str,
         expected_content: Option<&str>,
+        expected_digest: Option<Blake3Hash>,
         expected_version: Option<&str>,
     ) -> Result<Option<String>, IncludeError> {
         let file = self
@@ -1167,15 +1159,20 @@ impl Include {
                 }
                 Err(err) if err.code == FsErrorCode::NotSupported => {
                     // Provider does not support conditional `if_match` writes; fall back to
-                    // content-based stale check + unconditional atomic write below.
+                    // digest/content-based stale check + unconditional atomic write below.
                 }
                 Err(err) => return Err(IncludeError::Fs(err)),
             }
         }
 
-        if let Some(expected) = expected_content {
-            let current = file.text(None).await.ok();
-            if current.as_deref() != Some(expected) {
+        if expected_digest.is_some() || expected_content.is_some() {
+            let current = file.text(None).await?;
+            let disk_changed = match (expected_digest, expected_content) {
+                (Some(digest), _) => blake3_hash(current.as_bytes()) != digest,
+                (None, Some(expected)) => current != expected,
+                (None, None) => false,
+            };
+            if disk_changed {
                 return Err(IncludeError::StaleWrite);
             }
         }
@@ -3220,6 +3217,705 @@ mod tests {
             persisted_after_dispose.contains("disabled: true"),
             "self-disposal must persist disabled: true:\n{persisted_after_dispose}"
         );
+
+        include.dispose().await.unwrap();
+    }
+
+    /// Counting wrapper over [`MemoryFs`] for verifying read counts per flush,
+    /// `if_match` fallback behavior, and unversioned provider fallback.
+    struct CountingFs {
+        inner: Arc<MemoryFs>,
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+        reject_if_match: bool,
+        strip_version: bool,
+    }
+
+    impl CountingFs {
+        fn new(inner: Arc<MemoryFs>, reject_if_match: bool, strip_version: bool) -> Self {
+            Self {
+                inner,
+                reads: AtomicUsize::new(0),
+                writes: AtomicUsize::new(0),
+                reject_if_match,
+                strip_version,
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.reads.store(0, Ordering::SeqCst);
+            self.writes.store(0, Ordering::SeqCst);
+        }
+
+        fn read_count(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
+        }
+
+        fn write_count(&self) -> usize {
+            self.writes.load(Ordering::SeqCst)
+        }
+    }
+
+    impl FsProvider for CountingFs {
+        fn capabilities(&self) -> cordis_fs::Capabilities {
+            self.inner.capabilities()
+        }
+        fn supported_ops(&self) -> cordis_fs::SupportedOps {
+            self.inner.supported_ops()
+        }
+        fn read(
+            &self,
+            url: Url,
+            options: cordis_fs::ReadOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::ReadResult>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(url, options)
+        }
+        fn write(
+            &self,
+            url: Url,
+            data: cordis_fs::ByteStream,
+            options: cordis_fs::TransferOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if self.reject_if_match && options.if_match.is_some() {
+                return Box::pin(async move {
+                    Err(FsError::new(
+                        FsErrorCode::NotSupported,
+                        Some(url),
+                        "conditional write not supported",
+                    ))
+                });
+            }
+            let strip = self.strip_version;
+            Box::pin(async move {
+                let mut res = self.inner.write(url, data, options).await?;
+                if strip {
+                    res.version = None;
+                }
+                Ok(res)
+            })
+        }
+        fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.remove(url, recursive)
+        }
+        fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.rename(src, dest)
+        }
+        fn access(&self, url: Url, mode: AccessMode) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.access(url, mode)
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<cordis_fs::Stats>> {
+            let strip = self.strip_version;
+            Box::pin(async move {
+                let mut stats = self.inner.stat(url, follow).await?;
+                if strip {
+                    stats.version = None;
+                }
+                Ok(stats)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn optimistic_flush_performs_zero_pre_write_reads_when_if_match_supported() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n";
+        let mem = Arc::new(MemoryFs::new());
+        let tree: BTreeMap<String, MemoryTree> =
+            [("cordis.yml".to_owned(), MemoryTree::text(yaml_v1))]
+                .into_iter()
+                .collect();
+        mem.populate("memory:///", &tree).unwrap();
+        let counting = Arc::new(CountingFs::new(Arc::clone(&mem), false, false));
+        let fs = Fs::new();
+        let _guard = fs.mount("memory:", Arc::clone(&counting) as Arc<dyn FsProvider>);
+        std::mem::forget(_guard);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        counting.reset_counts();
+        include
+            .update(
+                "a",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(42),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        include.flush().await.unwrap();
+
+        assert_eq!(
+            counting.read_count(),
+            0,
+            "optimistic conditional flush must execute zero pre-write reads"
+        );
+        assert_eq!(counting.write_count(), 1);
+        include.verify_ledger().unwrap();
+        assert_eq!(include.stale_write_retries(), 0);
+
+        let persisted = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        assert!(persisted.contains("value: 42"), "persisted:\n{persisted}");
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_flush_performs_at_most_one_read_on_not_supported_and_unversioned_providers() {
+        for (reject_if_match, strip_version) in [(true, false), (false, true)] {
+            let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n";
+            let mem = Arc::new(MemoryFs::new());
+            let tree: BTreeMap<String, MemoryTree> =
+                [("cordis.yml".to_owned(), MemoryTree::text(yaml_v1))]
+                    .into_iter()
+                    .collect();
+            mem.populate("memory:///", &tree).unwrap();
+            let counting = Arc::new(CountingFs::new(
+                Arc::clone(&mem),
+                reject_if_match,
+                strip_version,
+            ));
+            let fs = Fs::new();
+            let _guard = fs.mount("memory:", Arc::clone(&counting) as Arc<dyn FsProvider>);
+            std::mem::forget(_guard);
+
+            let components = ComponentMap::new();
+            components.register(
+                "demo",
+                Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                    .with_name("demo"),
+            );
+
+            let ctx = Context::new();
+            let include = Include::start(
+                ctx,
+                fs.clone(),
+                IncludeConfig {
+                    path: "memory:///cordis.yml".to_owned(),
+                    ..IncludeConfig::default()
+                },
+                components,
+            )
+            .await
+            .unwrap();
+            include.settle().await.unwrap();
+
+            counting.reset_counts();
+            include
+                .update(
+                    "a",
+                    vec![(
+                        "config".to_owned(),
+                        ChangeValue::Set(ConfigValue::object(vec![(
+                            "value".to_owned(),
+                            ConfigValue::Int(7),
+                        )])),
+                    )],
+                    ParentTarget::Unchanged,
+                    None,
+                )
+                .unwrap();
+            include.flush().await.unwrap();
+
+            assert_eq!(
+                counting.read_count(),
+                1,
+                "fallback flush (reject_if_match={reject_if_match}, strip_version={strip_version}) must execute at most one read"
+            );
+            include.verify_ledger().unwrap();
+            include.dispose().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn optimistic_flush_preserves_journal_when_config_file_is_deleted() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n";
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml_v1)]);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        include
+            .update(
+                "a",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(123),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+
+        // Externally delete the config file before flushing.
+        fs.remove(
+            PathInput::from("memory:///cordis.yml"),
+            cordis_fs::RemoveOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Flush must not panic or corrupt the journal on NotFound.
+        include.flush().await.unwrap();
+        include.verify_ledger().unwrap();
+        let exported = include.export_journal_postcard().unwrap();
+        let restored = Journal::from_postcard(&exported).unwrap();
+        assert!(
+            restored.get("a").is_some(),
+            "pending journal entry must remain intact after NotFound flush"
+        );
+
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn optimistic_flush_recovers_from_external_edit_via_version_mismatch() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n- id: b\n  name: demo\n  config:\n    value: 2\n";
+        let yaml_external = "- id: a\n  name: demo\n  config:\n    value: 500\n- id: b\n  name: demo\n  config:\n    value: 2\n";
+        let mem = Arc::new(MemoryFs::new());
+        let tree: BTreeMap<String, MemoryTree> =
+            [("cordis.yml".to_owned(), MemoryTree::text(yaml_v1))]
+                .into_iter()
+                .collect();
+        mem.populate("memory:///", &tree).unwrap();
+        let counting = Arc::new(CountingFs::new(Arc::clone(&mem), false, false));
+        let fs = Fs::new();
+        let _guard = fs.mount("memory:", Arc::clone(&counting) as Arc<dyn FsProvider>);
+        std::mem::forget(_guard);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        // External edit directly on backing MemoryFs bumps file version without notifying Include.
+        mem.write(
+            Url::parse("memory:///cordis.yml").unwrap(),
+            cordis_fs::bytes_stream(yaml_external.as_bytes().to_vec()),
+            cordis_fs::TransferOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        counting.reset_counts();
+        include
+            .update(
+                "b",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(600),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+
+        include.settle().await.unwrap();
+        assert_eq!(include.stale_write_retries(), 1);
+        // Only the reconciliation read after VersionMismatch should have occurred.
+        assert_eq!(counting.read_count(), 1);
+
+        let persisted = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        assert!(
+            persisted.contains("value: 500"),
+            "external edit preserved:\n{persisted}"
+        );
+        assert!(
+            persisted.contains("value: 600"),
+            "retried edit preserved:\n{persisted}"
+        );
+        include.dispose().await.unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn concurrent_mutations_during_inflight_flush_are_preserved_after_direct_commit() {
+        /// Provider that pauses the first `write()` so a concurrent task can issue
+        /// `Include::create`, `Include::update`, and `Include::remove` while `write_atomic`
+        /// is awaiting I/O.
+        struct PausingWriteFs {
+            inner: Arc<MemoryFs>,
+            write_started: Arc<tokio::sync::Notify>,
+            allow_write: Arc<tokio::sync::Notify>,
+            paused_once: AtomicBool,
+        }
+
+        impl FsProvider for PausingWriteFs {
+            fn capabilities(&self) -> cordis_fs::Capabilities {
+                self.inner.capabilities()
+            }
+            fn supported_ops(&self) -> cordis_fs::SupportedOps {
+                self.inner.supported_ops()
+            }
+            fn read(
+                &self,
+                url: Url,
+                options: cordis_fs::ReadOptions,
+            ) -> BoxFuture<'_, FsResult<cordis_fs::ReadResult>> {
+                self.inner.read(url, options)
+            }
+            fn write(
+                &self,
+                url: Url,
+                data: cordis_fs::ByteStream,
+                options: cordis_fs::TransferOptions,
+            ) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+                let should_pause = !self.paused_once.swap(true, Ordering::SeqCst);
+                let write_started = Arc::clone(&self.write_started);
+                let allow_write = Arc::clone(&self.allow_write);
+                Box::pin(async move {
+                    if should_pause {
+                        write_started.notify_one();
+                        allow_write.notified().await;
+                    }
+                    self.inner.write(url, data, options).await
+                })
+            }
+            fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+                self.inner.remove(url, recursive)
+            }
+            fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+                self.inner.rename(src, dest)
+            }
+            fn access(&self, url: Url, mode: AccessMode) -> BoxFuture<'_, FsResult<()>> {
+                self.inner.access(url, mode)
+            }
+            fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<cordis_fs::Stats>> {
+                self.inner.stat(url, follow)
+            }
+        }
+
+        let yaml_v1 = [
+            "- id: a",
+            "  name: demo",
+            "  config:",
+            "    value: 1",
+            "- id: b",
+            "  name: demo",
+            "  config:",
+            "    value: 2",
+            "- id: c",
+            "  name: demo",
+            "  config:",
+            "    value: 3",
+            "",
+        ]
+        .join("\n");
+        let mem = Arc::new(MemoryFs::new());
+        let tree: BTreeMap<String, MemoryTree> =
+            [("cordis.yml".to_owned(), MemoryTree::text(&yaml_v1))]
+                .into_iter()
+                .collect();
+        mem.populate("memory:///", &tree).unwrap();
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let allow_write = Arc::new(tokio::sync::Notify::new());
+        let pausing = Arc::new(PausingWriteFs {
+            inner: Arc::clone(&mem),
+            write_started: Arc::clone(&write_started),
+            allow_write: Arc::clone(&allow_write),
+            paused_once: AtomicBool::new(false),
+        });
+        let fs = Fs::new();
+        let _guard = fs.mount("memory:", pausing as Arc<dyn FsProvider>);
+        std::mem::forget(_guard);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        // Trigger an initial mutation that will pause mid-write.
+        include
+            .update(
+                "a",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(10),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+
+        let include_for_flush = include.clone();
+        let flush_task = tokio::spawn(async move { include_for_flush.flush().await });
+
+        // Wait until `write_atomic` is awaiting I/O.
+        write_started.notified().await;
+
+        // Issue concurrent create, update, and remove while the flush write is in-flight.
+        include
+            .create(
+                "d",
+                vec![
+                    (
+                        "name".to_owned(),
+                        ChangeValue::Set(ConfigValue::String("demo".to_owned())),
+                    ),
+                    (
+                        "config".to_owned(),
+                        ChangeValue::Set(ConfigValue::object(vec![(
+                            "value".to_owned(),
+                            ConfigValue::Int(40),
+                        )])),
+                    ),
+                ],
+                ParentTarget::Root,
+                None,
+            )
+            .unwrap();
+        include
+            .update(
+                "b",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(20),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        include.remove("c").unwrap();
+
+        // Resume the in-flight write and wait for flush to converge.
+        allow_write.notify_one();
+        flush_task.await.unwrap().unwrap();
+        include.settle().await.unwrap();
+
+        let tree = include.effective_tree();
+        let ids: Vec<&str> = tree
+            .iter()
+            .filter_map(|e| e.get("id").and_then(ConfigValue::as_str))
+            .collect();
+        assert_eq!(ids, vec!["a", "b", "d"]);
+
+        let persisted = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        assert!(persisted.contains("value: 10"), "persisted:\n{persisted}");
+        assert!(persisted.contains("value: 20"), "persisted:\n{persisted}");
+        assert!(persisted.contains("value: 40"), "persisted:\n{persisted}");
+        assert!(
+            !persisted.contains("id: c"),
+            "removed entry must stay removed:\n{persisted}"
+        );
+        include.verify_ledger().unwrap();
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn locate_expr_returns_accurate_location_after_direct_commit_flush() {
+        let yaml_v1 = [
+            "- id: a",
+            "  name: demo",
+            "  config:",
+            "    value: 1",
+            "- id: b",
+            "  name: demo",
+            "  config:",
+            "    expr: !!js \"1 + 2\"",
+            "",
+        ]
+        .join("\n");
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", &yaml_v1)]);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        // Mutate entry `a` and flush to trigger direct in-memory commit (clearing AST caches).
+        include
+            .update(
+                "a",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![
+                        ("value".to_owned(), ConfigValue::Int(2)),
+                        ("extra".to_owned(), ConfigValue::Int(3)),
+                    ])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        include.flush().await.unwrap();
+
+        // Verify locate_expr lazily parses the newly committed YAML and returns an accurate location.
+        let path = vec![
+            cordis_config_core::PathSegment::Index(1),
+            cordis_config_core::PathSegment::Key("config".into()),
+            cordis_config_core::PathSegment::Key("expr".into()),
+        ];
+        let loc = {
+            let inner = lock(&include.state.inner);
+            inner.engine.locate_expr(&path, "1 + 2", 0)
+        };
+        let loc = loc.expect("locate_expr must lazily parse after direct commit");
+        assert_eq!(loc.filename, "memory:///cordis.yml");
+        assert!(loc.line >= 8, "expected updated line number, got {loc:?}");
+
+        // Compare against a freshly parsed reference engine on the exact persisted YAML.
+        let persisted = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        let mut reference_engine = ConfigEngine::new("memory:///cordis.yml");
+        struct NoopHost;
+        impl cordis_config_core::SpecHostBoundary for NoopHost {
+            fn evaluate_expr(
+                &mut self,
+                _expr: &str,
+                _path: &[cordis_config_core::PathSegment],
+                _location: Option<&cordis_config_core::SourceLocation>,
+            ) -> Result<ConfigValue, HostError> {
+                Ok(ConfigValue::Null)
+            }
+            fn import_module(
+                &mut self,
+                specifier: &str,
+                _base_url: Option<&str>,
+            ) -> Result<cordis_config_core::ModuleHandle, HostError> {
+                Ok(cordis_config_core::ModuleHandle {
+                    id: specifier.to_owned(),
+                    resolved_specifier: specifier.to_owned(),
+                })
+            }
+            fn apply_group_actions(
+                &mut self,
+                _actions: &[cordis_config_core::GroupAction],
+            ) -> Result<(), HostError> {
+                Ok(())
+            }
+            fn apply_isolate_plan(
+                &mut self,
+                _plan: &cordis_config_core::IsolatePlan,
+            ) -> Result<(), HostError> {
+                Ok(())
+            }
+            fn report_warning(&mut self, _warning: &DiagnosticWarning) {}
+        }
+        reference_engine
+            .load_and_reconcile(&persisted, &mut NoopHost)
+            .unwrap();
+        let expected_loc = reference_engine.locate_expr(&path, "1 + 2", 0).unwrap();
+        assert_eq!(loc, expected_loc);
 
         include.dispose().await.unwrap();
     }
