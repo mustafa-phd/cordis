@@ -46,6 +46,3 @@ pub use service::{
     InstallOptions, InstallResult, PackageManager, PackageManagerConfig, PackageManagerError,
     find_workspace_root,
 };
-
-#[cfg(target_arch = "wasm32")]
-pub mod wasm;

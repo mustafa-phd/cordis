@@ -18,9 +18,6 @@ cordis-guest = { path = "../cordis-guest" }
 postcard = { workspace = true }
 serde = { workspace = true }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-cordis-core = { path = "../cordis-core", features = ["wasm-bridge"] }
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-logger = { path = "../cordis-logger" }
 cordis-server = { path = "../cordis-server", optional = true }

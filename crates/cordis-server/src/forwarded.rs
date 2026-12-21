@@ -3,8 +3,7 @@
 //! - Zero `unsafe` code (`#![forbid(unsafe_code)]`)
 //! - Zero regular expressions (fast ASCII byte/slice parsers)
 //! - Zero-overhead native Rust API for direct use with `ntex` HTTP middleware and `tokio` handlers
-//! - Binary `serde` + `postcard` (`1.2.0`) WASM entry points (`wasm32-unknown-unknown`) with
-//!   handle-based compiled CIDR policy caching
+//! - Binary `serde` + `postcard` (`1.2.0`) wire types with handle-based compiled CIDR policy caching
 
 pub mod ip;
 pub mod parse;
@@ -71,63 +70,6 @@ pub fn evaluate_with_store(
         x_forwarded_proto: req.x_forwarded_proto.iter().map(String::as_str).collect(),
     };
     Ok(evaluate_raw(policy, &input))
-}
-
-#[cfg(target_arch = "wasm32")]
-mod wasm {
-    use std::cell::RefCell;
-
-    use cordis_core::wasm_bridge::{js_type_error, postcard_error};
-    use wasm_bindgen::prelude::*;
-
-    use super::{ForwardedEvalRequest, PolicyStore, TrustProxyConfig, evaluate_with_store};
-
-    thread_local! {
-        static POLICY_STORE: RefCell<PolicyStore> = RefCell::new(PolicyStore::new());
-    }
-
-    /// Return the crate version for WASM smoke verification.
-    #[wasm_bindgen]
-    pub fn forwarded_version() -> String {
-        env!("CARGO_PKG_VERSION").to_string()
-    }
-
-    /// Compile a binary `postcard`-encoded [`TrustProxyConfig`] and return its cached handle.
-    ///
-    /// Handle `0` represents `TrustProxyConfig::None`.
-    #[wasm_bindgen]
-    pub fn compile_trust_policy_bytes(bytes: &[u8]) -> Result<u32, JsValue> {
-        let config: TrustProxyConfig = postcard::from_bytes(bytes)
-            .map_err(|err| postcard_error("compile_trust_policy_bytes", err))?;
-        POLICY_STORE.with(|store| {
-            store
-                .borrow_mut()
-                .insert(&config)
-                .map_err(|err| js_type_error("compile_trust_policy_bytes", err))
-        })
-    }
-
-    /// Release a previously compiled trust-proxy policy handle.
-    #[wasm_bindgen]
-    pub fn drop_trust_policy(handle: u32) {
-        POLICY_STORE.with(|store| {
-            store.borrow_mut().remove(handle);
-        });
-    }
-
-    /// Evaluate a binary `postcard`-encoded [`ForwardedEvalRequest`] and return a binary
-    /// `postcard`-encoded [`ForwardedEvalResult`].
-    #[wasm_bindgen]
-    pub fn evaluate_forwarded_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-        let req: ForwardedEvalRequest = postcard::from_bytes(bytes)
-            .map_err(|err| postcard_error("evaluate_forwarded_bytes", err))?;
-        let result = POLICY_STORE.with(|store| {
-            evaluate_with_store(&store.borrow(), &req)
-                .map_err(|err| js_type_error("evaluate_forwarded_bytes", err))
-        })?;
-        postcard::to_allocvec(&result)
-            .map_err(|err| postcard_error("evaluate_forwarded_bytes", err))
-    }
 }
 
 #[cfg(test)]

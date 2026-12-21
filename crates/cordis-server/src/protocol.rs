@@ -1110,7 +1110,9 @@ impl ErrorEnvelope {
     }
 }
 
-pub use cordis_guest::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
+pub use cordis_core::http_envelope::{
+    HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
+};
 
 /// Backwards-compatible alias for the canonical [`HttpRequestEnvelope`].
 pub type WasmRequestEnvelope = HttpRequestEnvelope;

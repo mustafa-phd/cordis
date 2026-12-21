@@ -7,17 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[lib]
-crate-type = ["cdylib", "rlib"]
-
 [dependencies]
 postcard = { workspace = true }
 saphyr-parser = "0.0.6"
 serde = { workspace = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-cordis-core = { path = "../cordis-core", features = ["wasm-bridge"] }
-wasm-bindgen = { workspace = true }
 
 [lints]
 workspace = true
