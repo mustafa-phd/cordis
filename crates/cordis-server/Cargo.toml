@@ -43,6 +43,9 @@ rustls = { workspace = true }
 sonic-rs = "0.5"
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
+[target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
+getrandom = "0.4"
+
 [dev-dependencies]
 serde_json = "1"
 
