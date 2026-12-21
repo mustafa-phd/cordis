@@ -1229,6 +1229,7 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
 
 #[cfg(test)]
 mod tests {
+    use cordis_core::lock::lock;
     use std::error::Error as _;
     use std::io;
 
@@ -1430,7 +1431,7 @@ mod tests {
 
     impl OsWatcher for MockOsWatcher {
         fn watch(&mut self, path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
-            if let Some(kind) = self.fail_watch.lock().unwrap().get(path) {
+            if let Some(kind) = lock(&self.fail_watch).get(path) {
                 let err_kind = match kind {
                     notify::ErrorKind::MaxFilesWatch => notify::ErrorKind::MaxFilesWatch,
                     notify::ErrorKind::PathNotFound => notify::ErrorKind::PathNotFound,
@@ -1438,12 +1439,12 @@ mod tests {
                 };
                 return Err(notify::Error::new(err_kind));
             }
-            self.watched.lock().unwrap().push(path.to_path_buf());
+            lock(&self.watched).push(path.to_path_buf());
             Ok(())
         }
 
         fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
-            self.unwatched.lock().unwrap().push(path.to_path_buf());
+            lock(&self.unwatched).push(path.to_path_buf());
             Ok(())
         }
     }
@@ -1541,7 +1542,7 @@ mod tests {
 
         assert!(unwatch_dir_tree(&mut registry, &target));
 
-        let unwatched_list = unwatched.lock().unwrap().clone();
+        let unwatched_list = lock(&unwatched).clone();
         assert_eq!(
             unwatched_list.len(),
             6,
@@ -1574,13 +1575,10 @@ mod tests {
         let watcher = Arc::new(Watcher::new(root_url.clone(), WatchOptions::default()));
         let errors = Arc::new(Mutex::new(Vec::<FsError>::new()));
         let err_cb = Arc::clone(&errors);
-        let _unsub = watcher.on_error(move |err| err_cb.lock().unwrap().push(err));
+        let _unsub = watcher.on_error(move |err| lock(&err_cb).push(err));
 
         let (mock, _watched, _unwatched, fail_watch) = MockOsWatcher::new();
-        fail_watch
-            .lock()
-            .unwrap()
-            .insert(fail_dir.clone(), notify::ErrorKind::MaxFilesWatch);
+        lock(&fail_watch).insert(fail_dir.clone(), notify::ErrorKind::MaxFilesWatch);
 
         let mut registry = WatchRegistry::new(Box::new(mock));
         let stop_flag = AtomicBool::new(false);
@@ -1597,7 +1595,7 @@ mod tests {
         )
         .unwrap();
 
-        let captured = errors.lock().unwrap().clone();
+        let captured = lock(&errors).clone();
         assert_eq!(captured.len(), 1, "expected 1 subdir error: {captured:?}");
         assert_eq!(captured[0].code, FsErrorCode::Busy);
         assert_eq!(
@@ -1609,10 +1607,7 @@ mod tests {
 
         // Fail fast on root when strict_start is true
         let (mock_root, _w, _u, fail_root) = MockOsWatcher::new();
-        fail_root
-            .lock()
-            .unwrap()
-            .insert(root.clone(), notify::ErrorKind::MaxFilesWatch);
+        lock(&fail_root).insert(root.clone(), notify::ErrorKind::MaxFilesWatch);
         let mut reg_root = WatchRegistry::new(Box::new(mock_root));
         let err = register_dir_tree(
             &mut reg_root,
@@ -1651,7 +1646,7 @@ mod tests {
         let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
         let errors = Arc::new(Mutex::new(Vec::<FsError>::new()));
         let err_cb = Arc::clone(&errors);
-        let _unsub = watcher.on_error(move |err| err_cb.lock().unwrap().push(err));
+        let _unsub = watcher.on_error(move |err| lock(&err_cb).push(err));
 
         let (mock, _w, _u, _f) = MockOsWatcher::new();
         let mut registry = WatchRegistry::new(Box::new(mock));
@@ -1673,7 +1668,7 @@ mod tests {
         let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&root);
 
-        let captured = errors.lock().unwrap().clone();
+        let captured = lock(&errors).clone();
         assert_eq!(
             captured.len(),
             1,
@@ -1693,7 +1688,7 @@ mod tests {
         let watcher = Arc::new(Watcher::new(root_url.clone(), WatchOptions::default()));
         let errors = Arc::new(Mutex::new(Vec::<FsError>::new()));
         let err_cb = Arc::clone(&errors);
-        let _unsub = watcher.on_error(move |err| err_cb.lock().unwrap().push(err));
+        let _unsub = watcher.on_error(move |err| lock(&err_cb).push(err));
 
         let (mock, _w, _u, _f) = MockOsWatcher::new();
         let registry = Arc::new(Mutex::new(WatchRegistry::new(Box::new(mock))));
@@ -1714,7 +1709,7 @@ mod tests {
 
         run_event_loop(processor, rx, None, overflow, stop_flag);
 
-        let captured = errors.lock().unwrap().clone();
+        let captured = lock(&errors).clone();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].code, FsErrorCode::Busy);
         assert_eq!(captured[0].url(), Some(&root_url));
@@ -1794,15 +1789,7 @@ mod tests {
             .unwrap();
 
         // OS watch on `target` was registered only ONCE despite 2 logical aliases
-        assert_eq!(
-            watched
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|p| *p == &target)
-                .count(),
-            1
-        );
+        assert_eq!(lock(&watched).iter().filter(|p| *p == &target).count(), 1);
         assert_eq!(registry.watched_canonical_dirs().len(), 2);
 
         // Events on `/external/shared/a.txt` fan out to BOTH logical aliases in O(1)
@@ -1813,12 +1800,12 @@ mod tests {
 
         // Removing first alias decrements refcount to 1 without unwatching OS handle
         assert!(unwatch_dir_tree(&mut registry, &alias1));
-        assert!(unwatched.lock().unwrap().is_empty());
+        assert!(lock(&unwatched).is_empty());
         assert!(registry.watched_canonical_dirs().contains(&target));
 
         // Removing second alias drops refcount to 0 and unwatches OS handle
         assert!(unwatch_dir_tree(&mut registry, &alias2));
-        assert_eq!(unwatched.lock().unwrap().as_slice(), &[target]);
+        assert_eq!(lock(&unwatched).as_slice(), &[target]);
         assert!(!registry
             .watched_canonical_dirs()
             .contains(&PathBuf::from("/external/shared")));
@@ -1861,7 +1848,7 @@ mod tests {
         .unwrap();
 
         // Each canonical directory (`root`, `dir_a`, `dir_b`) must be OS-watched exactly once
-        let watched_list = watched.lock().unwrap().clone();
+        let watched_list = lock(&watched).clone();
         let unique_watched: HashSet<PathBuf> = watched_list.iter().cloned().collect();
         assert_eq!(
             watched_list.len(),

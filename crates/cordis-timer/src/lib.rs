@@ -11,6 +11,17 @@
 //!   - `debounce` (re-entrant safe)
 //! - Core configuration, error, and scope types compile cleanly on `wasm32-unknown-unknown`.
 
+mod lock {
+    use std::sync::PoisonError;
+    use std::sync::{Mutex, MutexGuard};
+
+    #[inline]
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+use lock::lock;
+
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,7 +277,7 @@ impl CancellationScope {
             invoke_disposer_isolated(callback);
             return None;
         }
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         if guard.disposed {
             drop(guard);
             invoke_disposer_isolated(callback);
@@ -279,7 +290,7 @@ impl CancellationScope {
     /// Unregisters a previously registered disposal callback by ID.
     pub fn remove_disposer(&self, id: u64) {
         let removed = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock(&self.inner);
             guard.callbacks.remove(id)
         };
         drop(removed);
@@ -288,7 +299,7 @@ impl CancellationScope {
     /// Disposes this scope and runs all registered cleanup callbacks in reverse order.
     pub fn dispose(&self) {
         let callbacks = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock(&self.inner);
             if guard.disposed {
                 return;
             }
@@ -316,6 +327,7 @@ mod native {
     use tokio::task::AbortHandle;
     use tokio::time::Instant;
 
+    use crate::lock::lock;
     use crate::{CancellationScope, TimerError};
 
     fn normalize_interval_delay(delay: Duration) -> Duration {
@@ -341,7 +353,7 @@ mod native {
 
         /// Cancels the timer immediately (idempotent).
         pub fn dispose(&self) {
-            if let Some(f) = self.dispose_fn.lock().unwrap().take() {
+            if let Some(f) = lock(&self.dispose_fn).take() {
                 f();
             }
         }
@@ -380,13 +392,13 @@ mod native {
             let deadline = Instant::now() + delay;
             let join = tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
-                if let Some(id) = disposer_id_task.lock().unwrap().take() {
+                if let Some(id) = lock(&disposer_id_task).take() {
                     scope.remove_disposer(id);
                 }
                 if scope.is_disposed() {
                     return;
                 }
-                if let Some(f) = cb_task.lock().unwrap().take() {
+                if let Some(f) = lock(&cb_task).take() {
                     f();
                 }
             });
@@ -396,16 +408,16 @@ mod native {
             let cb_scope = Arc::clone(&cb);
             let id = self.scope.on_dispose(move || {
                 abort_scope.abort();
-                cb_scope.lock().unwrap().take();
+                lock(&cb_scope).take();
             });
-            *disposer_id.lock().unwrap() = id;
+            *lock(&disposer_id) = id;
 
             let scope_handle = self.scope.clone();
             let disposer_id_handle = Arc::clone(&disposer_id);
             TimerHandle::new(move || {
                 abort.abort();
-                cb.lock().unwrap().take();
-                if let Some(id) = disposer_id_handle.lock().unwrap().take() {
+                lock(&cb).take();
+                if let Some(id) = lock(&disposer_id_handle).take() {
                     scope_handle.remove_disposer(id);
                 }
             })
@@ -580,7 +592,7 @@ mod native {
                     loop {
                         ticker.tick().await;
                         let waiter = {
-                            let mut guard = state_task.lock().unwrap();
+                            let mut guard = lock(&state_task);
                             if guard.done.is_some() {
                                 break;
                             }
@@ -593,13 +605,13 @@ mod native {
                 });
 
                 let abort = join.abort_handle();
-                state.lock().unwrap().abort = Some(abort.clone());
+                lock(&state).abort = Some(abort.clone());
 
                 let state_dispose = Arc::clone(&state);
                 let disposer_id = scope.on_dispose(move || {
                     abort.abort();
                     let waiters = {
-                        let mut guard = state_dispose.lock().unwrap();
+                        let mut guard = lock(&state_dispose);
                         if guard.done.is_some() {
                             return;
                         }
@@ -610,7 +622,7 @@ mod native {
                         let _ = tx.send(Err(TimerError::Disposed));
                     }
                 });
-                state.lock().unwrap().disposer_id = disposer_id;
+                lock(&state).disposer_id = disposer_id;
             }
 
             Self { scope, state }
@@ -619,7 +631,7 @@ mod native {
         /// Awaits the next tick (`Ok(Some(()))`), stream completion (`Ok(None)`), or error.
         pub async fn next(&self) -> Result<Option<()>, TimerError> {
             let rx = {
-                let mut guard = self.state.lock().unwrap();
+                let mut guard = lock(&self.state);
                 match &guard.done {
                     None => {
                         let (tx, rx) = oneshot::channel();
@@ -636,7 +648,7 @@ mod native {
         /// Gracefully terminates the stream, resolving all pending and future reads with `Ok(None)`.
         pub fn return_stream(&self) {
             let (waiters, abort, disposer_id) = {
-                let mut guard = self.state.lock().unwrap();
+                let mut guard = lock(&self.state);
                 if guard.done.is_none() {
                     guard.done = Some(StreamDone::Returned);
                 }
@@ -661,7 +673,7 @@ mod native {
         pub fn throw_stream(&self, reason: impl Into<String>) {
             let err = TimerError::Thrown(reason.into());
             let (waiters, abort, disposer_id) = {
-                let mut guard = self.state.lock().unwrap();
+                let mut guard = lock(&self.state);
                 if guard.done.is_none() {
                     guard.done = Some(StreamDone::Error(err.clone()));
                 }
@@ -780,7 +792,7 @@ mod native {
             let notify_dispose = Arc::clone(&notify);
             let disposer_id = scope.on_dispose(move || {
                 let dropped_args = {
-                    let mut guard = inner_dispose.lock().unwrap();
+                    let mut guard = lock(&inner_dispose);
                     guard.disposed = true;
                     disposed_flag.store(true, Ordering::Release);
                     guard.generation = guard.generation.wrapping_add(1);
@@ -791,7 +803,7 @@ mod native {
                 drop(dropped_args);
             });
             if let Some(id) = disposer_id {
-                let mut guard = inner.lock().unwrap();
+                let mut guard = lock(&inner);
                 if !guard.disposed {
                     guard.disposer_id = Some(id);
                 }
@@ -819,7 +831,7 @@ mod native {
             let mut should_notify = false;
 
             {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = lock(&self.inner);
                 if guard.disposed || self.scope.is_disposed() {
                     replaced_args = Some(args);
                 } else {
@@ -912,7 +924,7 @@ mod native {
                     }
 
                     let target = {
-                        let guard = inner.lock().unwrap();
+                        let guard = lock(&inner);
                         if guard.disposed || scope.is_disposed() {
                             return;
                         }
@@ -944,7 +956,7 @@ mod native {
                     }
 
                     let args_to_run = {
-                        let mut guard = inner.lock().unwrap();
+                        let mut guard = lock(&inner);
                         if guard.disposed || scope.is_disposed() {
                             return;
                         }
@@ -968,7 +980,7 @@ mod native {
         /// Cancels any pending invocation and prevents future invocations.
         pub fn dispose(&self) {
             let (disposer_id, dropped_args) = {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = lock(&self.inner);
                 guard.disposed = true;
                 self.disposed.store(true, Ordering::Release);
                 guard.generation = guard.generation.wrapping_add(1);
@@ -1016,7 +1028,7 @@ mod native {
                 disposer_id: None,
             }));
             let (tx, rx) = oneshot::channel();
-            state.lock().unwrap().waiters.push_back(tx);
+            lock(&state).waiters.push_back(tx);
 
             drop(TickerDropGuard {
                 state: Arc::clone(&state),
@@ -1024,7 +1036,7 @@ mod native {
 
             assert_eq!(rx.await.unwrap(), Err(TimerError::Disposed));
             assert!(matches!(
-                state.lock().unwrap().done,
+                lock(&state).done,
                 Some(StreamDone::Error(TimerError::Disposed))
             ));
         }
@@ -1038,11 +1050,11 @@ mod native {
                 disposer_id: None,
             }));
             let (tx, rx) = oneshot::channel();
-            state.lock().unwrap().waiters.push_back(tx);
+            lock(&state).waiters.push_back(tx);
 
             let state_poison = Arc::clone(&state);
             let _ = std::panic::catch_unwind(move || {
-                let _guard = state_poison.lock().unwrap();
+                let _guard = lock(&state_poison);
                 panic!("poison interval state mutex");
             });
             assert!(state.is_poisoned());
@@ -1072,10 +1084,7 @@ mod native {
                 state: Arc::clone(&state),
             });
 
-            assert!(matches!(
-                state.lock().unwrap().done,
-                Some(StreamDone::Returned)
-            ));
+            assert!(matches!(lock(&state).done, Some(StreamDone::Returned)));
         }
 
         #[test]
@@ -1088,7 +1097,7 @@ mod native {
                 let ord = Arc::clone(&order);
                 let id = scope
                     .on_dispose(move || {
-                        ord.lock().unwrap().push(i);
+                        lock(&ord).push(i);
                     })
                     .unwrap();
                 ids.push(id);
@@ -1101,7 +1110,7 @@ mod native {
 
             // Remaining callbacks (#2, #3, #6) must run in strict LIFO order: 6, 3, 2.
             scope.dispose();
-            assert_eq!(*order.lock().unwrap(), vec![6, 3, 2]);
+            assert_eq!(*lock(&order), vec![6, 3, 2]);
         }
 
         #[test]
@@ -1115,7 +1124,7 @@ mod native {
                 ids.push(
                     scope
                         .on_dispose(move || {
-                            ord.lock().unwrap().push(i);
+                            lock(&ord).push(i);
                         })
                         .unwrap(),
                 );
@@ -1137,7 +1146,7 @@ mod native {
                 reused_ids.push(
                     scope
                         .on_dispose(move || {
-                            ord.lock().unwrap().push(i);
+                            lock(&ord).push(i);
                         })
                         .unwrap(),
                 );
@@ -1154,7 +1163,7 @@ mod native {
             // Remaining callbacks (#2, #4, #6, #8) must run in strict LIFO order: 8, 6, 4, 2.
             scope.dispose();
             assert!(scope.is_disposed());
-            assert_eq!(*order.lock().unwrap(), vec![8, 6, 4, 2]);
+            assert_eq!(*lock(&order), vec![8, 6, 4, 2]);
         }
 
         #[tokio::test(start_paused = true)]
@@ -1164,22 +1173,22 @@ mod native {
 
             // Unused debounce and no_trailing throttle spawn zero workers.
             let unused_debounce = timer.debounce(Duration::from_millis(100), |_: usize| {});
-            assert!(!unused_debounce.inner.lock().unwrap().worker_started);
+            assert!(!lock(&unused_debounce.inner).worker_started);
 
             let no_trailing = timer.throttle(Duration::from_millis(100), true, |_: usize| {});
             no_trailing.call(1);
             no_trailing.call(2);
-            assert!(!no_trailing.inner.lock().unwrap().worker_started);
+            assert!(!lock(&no_trailing.inner).worker_started);
 
             // First debounce call spawns the persistent worker.
             let fired = Arc::new(Mutex::new(Vec::<usize>::new()));
             let f = Arc::clone(&fired);
             let debounced = timer.debounce(Duration::from_millis(100), move |v| {
-                f.lock().unwrap().push(v);
+                lock(&f).push(v);
             });
-            assert!(!debounced.inner.lock().unwrap().worker_started);
+            assert!(!lock(&debounced.inner).worker_started);
             debounced.call(1);
-            assert!(debounced.inner.lock().unwrap().worker_started);
+            assert!(lock(&debounced.inner).worker_started);
             tokio::task::yield_now().await;
 
             // Disposing wakes the worker so it exits promptly and clears worker_started via Drop guard.
@@ -1187,21 +1196,21 @@ mod native {
             for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
-            assert!(!debounced.inner.lock().unwrap().worker_started);
-            assert!(fired.lock().unwrap().is_empty());
+            assert!(!lock(&debounced.inner).worker_started);
+            assert!(lock(&fired).is_empty());
 
             // Scope disposal also exits a running worker promptly.
             let child = scope.child();
             let child_timer = TimerService::new(child.clone());
             let debounced2 = child_timer.debounce(Duration::from_millis(100), |_: usize| {});
             debounced2.call(42);
-            assert!(debounced2.inner.lock().unwrap().worker_started);
+            assert!(lock(&debounced2.inner).worker_started);
             tokio::task::yield_now().await;
             child.dispose();
             for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
-            assert!(!debounced2.inner.lock().unwrap().worker_started);
+            assert!(!lock(&debounced2.inner).worker_started);
         }
     }
 }

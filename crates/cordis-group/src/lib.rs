@@ -7,6 +7,7 @@
 //! tracking revisions, write-back commit hooks, in-flight child disposals, and `settle()`
 //! convergence.
 
+use cordis_core::lock::lock;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -138,7 +139,7 @@ impl CompletionSignal {
 
     fn complete(&self) {
         let waiters = {
-            let mut state = self.inner.lock().unwrap();
+            let mut state = lock(&self.inner);
             if state.done {
                 return;
             }
@@ -165,7 +166,7 @@ impl Future for CompletionWait {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = lock(&self.inner);
         if state.done {
             Poll::Ready(())
         } else {
@@ -260,24 +261,22 @@ impl Group {
 
     /// Returns the current reconciliation / write-back revision counter.
     pub fn revision(&self) -> u64 {
-        self.state.lock().unwrap().revision
+        lock(&self.state).revision
     }
 
     /// Returns a snapshot of the current declarations managed by this group.
     pub fn config(&self) -> Vec<ConfigValue> {
-        self.state.lock().unwrap().config.clone()
+        lock(&self.state).config.clone()
     }
 
     /// Returns the live child [`Fiber`] for `id`, if present.
     pub fn child(&self, id: &str) -> Option<Fiber> {
-        self.state.lock().unwrap().children.get(id).cloned()
+        lock(&self.state).children.get(id).cloned()
     }
 
     /// Returns all currently managed child `(id, Fiber)` pairs.
     pub fn children(&self) -> Vec<(String, Fiber)> {
-        self.state
-            .lock()
-            .unwrap()
+        lock(&self.state)
             .children
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -286,17 +285,17 @@ impl Group {
 
     /// Returns the number of currently active child declarations.
     pub fn len(&self) -> usize {
-        self.state.lock().unwrap().children.len()
+        lock(&self.state).children.len()
     }
 
     /// Returns whether this group currently has no child declarations.
     pub fn is_empty(&self) -> bool {
-        self.state.lock().unwrap().children.is_empty()
+        lock(&self.state).children.is_empty()
     }
 
     /// Returns the number of child disposals currently in flight.
     pub fn dying_count(&self) -> usize {
-        self.state.lock().unwrap().dying.len()
+        lock(&self.state).dying.len()
     }
 
     /// Diff `next` against the current declarations via [`cordis_config_core::diff_group`]
@@ -312,7 +311,7 @@ impl Group {
         }
 
         let prev = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock(&self.state);
             if state.disposed {
                 return Err(CoreError::Fiber(FiberError::new(FiberErrorCode::Disposed)));
             }
@@ -342,7 +341,7 @@ impl Group {
         }
 
         if sync_config {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock(&self.state);
             if state.disposed {
                 return Err(CoreError::Fiber(FiberError::new(FiberErrorCode::Disposed)));
             }
@@ -379,24 +378,19 @@ impl Group {
                 GroupAction::Create { id, config } => {
                     let commit_hook = self.make_commit_hook(id.clone());
                     let fiber = (self.spawner)(&self.ctx, config.clone(), commit_hook)?;
-                    let previous = self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .children
-                        .insert(id.clone(), fiber);
+                    let previous = lock(&self.state).children.insert(id.clone(), fiber);
                     if let Some(old_fiber) = previous {
                         self.track_disposal(old_fiber);
                     }
                 }
                 GroupAction::Update { id, config } => {
-                    let child = self.state.lock().unwrap().children.get(id).cloned();
+                    let child = lock(&self.state).children.get(id).cloned();
                     if let Some(fiber) = child {
                         let boxed: Arc<dyn Any + Send + Sync> = Arc::new(config.clone());
                         let update_fut = fiber.update(boxed);
                         let signal = CompletionSignal::new();
                         let update_id = {
-                            let mut state = self.state.lock().unwrap();
+                            let mut state = lock(&self.state);
                             let uid = state.next_update_id;
                             state.next_update_id += 1;
                             state.pending_updates.insert(uid, signal.clone());
@@ -407,7 +401,7 @@ impl Group {
                         self.ctx.spawn(Box::pin(async move {
                             let result = update_fut.await;
                             {
-                                let mut guard = update_state.lock().unwrap();
+                                let mut guard = lock(&update_state);
                                 guard.pending_updates.remove(&update_id);
                                 if let Err(err) = result {
                                     if !matches!(err, CoreError::UpdateSuperseded(_)) {
@@ -420,7 +414,7 @@ impl Group {
                     }
                 }
                 GroupAction::Remove { id } => {
-                    let removed = self.state.lock().unwrap().children.remove(id);
+                    let removed = lock(&self.state).children.remove(id);
                     if let Some(fiber) = removed {
                         self.track_disposal(fiber);
                     }
@@ -434,7 +428,7 @@ impl Group {
     fn make_commit_hook(&self, id: String) -> CommitHook {
         let state = Arc::clone(&self.state);
         Arc::new(move |caller: &Fiber, next: ConfigValue| {
-            let mut guard = state.lock().unwrap();
+            let mut guard = lock(&state);
             // A child that has been removed or replaced is not written back.
             let Some(current) = guard.children.get(&id) else {
                 return;
@@ -456,7 +450,7 @@ impl Group {
     fn track_disposal(&self, fiber: Fiber) {
         let signal = CompletionSignal::new();
         let dying_id = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = lock(&self.state);
             let id = guard.next_dying_id;
             guard.next_dying_id += 1;
             guard.dying.insert(id, signal.clone());
@@ -466,7 +460,7 @@ impl Group {
         let cleanup_state = Arc::clone(&self.state);
         self.ctx.spawn(Box::pin(async move {
             let _ = fiber.dispose().await;
-            cleanup_state.lock().unwrap().dying.remove(&dying_id);
+            lock(&cleanup_state).dying.remove(&dying_id);
             signal.complete();
         }));
     }
@@ -488,7 +482,7 @@ impl Group {
     /// Dispose all currently managed children and wait for every in-flight disposal to complete.
     pub async fn dispose(&self) {
         let children: Vec<Fiber> = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock(&self.state);
             state.disposed = true;
             state.children.drain().map(|(_, f)| f).collect()
         };
@@ -497,7 +491,7 @@ impl Group {
         }
         loop {
             let (dying, updates): (Vec<CompletionSignal>, Vec<CompletionSignal>) = {
-                let state = self.state.lock().unwrap();
+                let state = lock(&self.state);
                 (
                     state.dying.values().cloned().collect(),
                     state.pending_updates.values().cloned().collect(),
@@ -521,17 +515,13 @@ impl Group {
                 continue;
             }
 
-            let dying: Vec<CompletionSignal> =
-                self.state.lock().unwrap().dying.values().cloned().collect();
+            let dying: Vec<CompletionSignal> = lock(&self.state).dying.values().cloned().collect();
             if !dying.is_empty() {
                 self.drive_signals(dying).await;
                 continue;
             }
 
-            let pending_updates: Vec<CompletionSignal> = self
-                .state
-                .lock()
-                .unwrap()
+            let pending_updates: Vec<CompletionSignal> = lock(&self.state)
                 .pending_updates
                 .values()
                 .cloned()
@@ -542,7 +532,7 @@ impl Group {
             }
 
             let (revision, children): (u64, Vec<Fiber>) = {
-                let state = self.state.lock().unwrap();
+                let state = lock(&self.state);
                 (state.revision, state.children.values().cloned().collect())
             };
 
@@ -555,7 +545,7 @@ impl Group {
 
             // Check whether the group changed while awaiting child convergence.
             let changed = {
-                let state = self.state.lock().unwrap();
+                let state = lock(&self.state);
                 if group_fiber.has_inertia()
                     || state.revision != revision
                     || !state.dying.is_empty()
@@ -581,7 +571,7 @@ impl Group {
                     errors.push(reason);
                 }
             }
-            let update_errors = std::mem::take(&mut self.state.lock().unwrap().update_errors);
+            let update_errors = std::mem::take(&mut lock(&self.state).update_errors);
             errors.extend(update_errors);
             if !errors.is_empty() {
                 return Err(AggregateError::new(
@@ -712,10 +702,7 @@ mod tests {
                 Component::with_config::<ConfigValue, _>(|_child_ctx, _cfg| Ok(EffectOutput::None));
             let fiber =
                 parent_ctx.use_component_with(comp, Arc::new(decl), FiberOptions::default())?;
-            hooks_ref
-                .lock()
-                .unwrap()
-                .insert(id, (fiber.clone(), commit));
+            lock(&hooks_ref).insert(id, (fiber.clone(), commit));
             Ok(fiber)
         });
 
@@ -724,7 +711,7 @@ mod tests {
         group.settle().await.unwrap();
         let rev_before = group.revision();
 
-        let (fiber_a, hook_a) = hooks.lock().unwrap().get("a").cloned().unwrap();
+        let (fiber_a, hook_a) = lock(&hooks).get("a").cloned().unwrap();
         let mutated = make_decl("a", "comp", 99);
         hook_a(&fiber_a, mutated.clone());
         assert_eq!(group.revision(), rev_before + 1);
@@ -825,7 +812,7 @@ mod tests {
                 let tx = Arc::clone(&tx);
                 Ok(EffectOutput::sync(move || {
                     ed.fetch_add(1, Ordering::SeqCst);
-                    if let Some(sender) = tx.lock().unwrap().take() {
+                    if let Some(sender) = lock(&tx).take() {
                         let _ = sender.send(());
                     }
                     Ok(())
@@ -867,7 +854,7 @@ mod tests {
                             Some(ConfigValue::Int(v)) => *v,
                             _ => 0,
                         };
-                        applied.lock().unwrap().push(val);
+                        lock(&applied).push(val);
                         Ok(())
                     })
                 })?;
@@ -908,7 +895,7 @@ mod tests {
         group.reconcile(vec![make_decl("a", "comp", 20)]).unwrap();
         group.reconcile(vec![make_decl("a", "comp", 30)]).unwrap();
         group.settle().await.unwrap();
-        assert!(applied.lock().unwrap().contains(&30));
+        assert!(lock(&applied).contains(&30));
     }
 
     #[tokio::test]
@@ -974,10 +961,7 @@ mod tests {
             });
             let fiber =
                 parent_ctx.use_component_with(comp, Arc::new(decl), FiberOptions::default())?;
-            hooks_ref
-                .lock()
-                .unwrap()
-                .insert(id, (fiber.clone(), commit));
+            lock(&hooks_ref).insert(id, (fiber.clone(), commit));
             Ok(fiber)
         });
 
@@ -1018,8 +1002,8 @@ mod tests {
         group.settle().await.unwrap();
 
         // Commit hook on moved elements "c" and "d" must update their exact slots in O(1).
-        let (fiber_c, hook_c) = hooks.lock().unwrap().get("c").cloned().unwrap();
-        let (fiber_d, hook_d) = hooks.lock().unwrap().get("d").cloned().unwrap();
+        let (fiber_c, hook_c) = lock(&hooks).get("c").cloned().unwrap();
+        let (fiber_d, hook_d) = lock(&hooks).get("d").cloned().unwrap();
         hook_c(&fiber_c, make_decl("c", "comp", 300));
         hook_d(&fiber_d, make_decl("d", "comp", 400));
 
@@ -1029,7 +1013,7 @@ mod tests {
         assert!(cfg.contains(&make_decl("d", "comp", 400)));
 
         // Verify internal index matches config positions exactly.
-        let state = group.state.lock().unwrap();
+        let state = lock(&group.state);
         assert_eq!(state.config_index.len(), state.config.len());
         for (id, &idx) in &state.config_index {
             assert_eq!(decl_id(&state.config[idx]), Some(id.as_str()));

@@ -1257,6 +1257,7 @@ impl FsProvider for MemoryFs {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use cordis_core::lock::{lock, read};
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Mutex;
 
@@ -1335,7 +1336,7 @@ mod tests {
         }
 
         // Still no roots materialized until a write occurs.
-        assert!(mem.state.read().unwrap().roots.is_empty());
+        assert!(read(&mem.state).roots.is_empty());
 
         // Writing a top-level file on a fresh root succeeds and materializes the root.
         mem.write(
@@ -1345,7 +1346,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(mem.state.read().unwrap().roots.len(), 1);
+        assert_eq!(read(&mem.state).roots.len(), 1);
     }
 
     #[test]
@@ -1414,7 +1415,7 @@ mod tests {
             let seen_cb = Arc::clone(&seen);
             let watcher = fs.watch(path, opts).unwrap();
             let unsub = watcher.on_change(move |url| {
-                seen_cb.lock().unwrap().push(url.to_string());
+                lock(&seen_cb).push(url.to_string());
             });
             (watcher, unsub, seen)
         };
@@ -1438,7 +1439,7 @@ mod tests {
         fs.rename("src", "dst").await.unwrap();
 
         assert_eq!(
-            *seen_root.lock().unwrap(),
+            *lock(&seen_root),
             vec![
                 "memory:///dst/other/c.txt",
                 "memory:///dst/sub/a.txt",
@@ -1446,20 +1447,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            *seen_dst.lock().unwrap(),
+            *lock(&seen_dst),
             vec![
                 "memory:///dst/other/c.txt",
                 "memory:///dst/sub/a.txt",
                 "memory:///dst/sub/b.log",
             ]
         );
-        assert_eq!(
-            *seen_dst_sub_txt.lock().unwrap(),
-            vec!["memory:///dst/sub/a.txt"]
-        );
-        assert_eq!(*seen_exact.lock().unwrap(), vec!["memory:///dst/sub/a.txt"]);
-        assert!(seen_unrelated.lock().unwrap().is_empty());
-        assert!(seen_other_root.lock().unwrap().is_empty());
+        assert_eq!(*lock(&seen_dst_sub_txt), vec!["memory:///dst/sub/a.txt"]);
+        assert_eq!(*lock(&seen_exact), vec!["memory:///dst/sub/a.txt"]);
+        assert!(lock(&seen_unrelated).is_empty());
+        assert!(lock(&seen_other_root).is_empty());
 
         // Dispose w_dst and w_exact; remaining watchers still receive notifications.
         w_dst.dispose();
@@ -1471,10 +1469,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(seen_root.lock().unwrap().len(), 4);
-        assert_eq!(seen_dst.lock().unwrap().len(), 3);
-        assert_eq!(seen_dst_sub_txt.lock().unwrap().len(), 2);
-        assert_eq!(seen_exact.lock().unwrap().len(), 1);
+        assert_eq!(lock(&seen_root).len(), 4);
+        assert_eq!(lock(&seen_dst).len(), 3);
+        assert_eq!(lock(&seen_dst_sub_txt).len(), 2);
+        assert_eq!(lock(&seen_exact).len(), 1);
 
         // Dispose remaining watchers and verify full trie cleanup.
         w_root.dispose();
@@ -1482,7 +1480,7 @@ mod tests {
         w_unrelated.dispose();
         w_other_root.dispose();
 
-        let state = mem.state.read().unwrap();
+        let state = read(&mem.state);
         assert_eq!(state.subscription_count, 0);
         assert!(state.watch_roots.is_empty());
         assert!(state.subscription_paths.is_empty());

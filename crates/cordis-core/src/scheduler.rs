@@ -1,4 +1,5 @@
 use crate::error::CoreError;
+use crate::lock::lock;
 use futures_util::future::BoxFuture;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -66,7 +67,7 @@ impl Scheduler {
             return;
         }
         let waiters = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock(&self.inner);
             inner.tasks.push(fut);
             std::mem::take(&mut inner.waiters)
         };
@@ -78,7 +79,7 @@ impl Scheduler {
     /// Wake any waiters waiting on scheduler progress.
     pub(crate) fn wake_all(&self) {
         let waiters = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock(&self.inner);
             std::mem::take(&mut inner.waiters)
         };
         for waker in waiters {
@@ -88,7 +89,7 @@ impl Scheduler {
 
     /// Register a waker to be notified when new tasks are scheduled or state changes.
     pub(crate) fn register_waker(&self, waker: &Waker) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         push_waker_dedup(&mut inner.waiters, waker);
     }
 
@@ -103,7 +104,7 @@ impl Scheduler {
         let mut made_progress = false;
         loop {
             let batch = {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = lock(&self.inner);
                 if inner.tasks.is_empty() {
                     break;
                 }
@@ -134,7 +135,7 @@ impl Scheduler {
             }
 
             let has_new_tasks = {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = lock(&self.inner);
                 let new_tasks = !inner.tasks.is_empty();
                 // Preserve newly spawned tasks after existing pending tasks.
                 let newly_added = std::mem::take(&mut inner.tasks);
@@ -152,7 +153,7 @@ impl Scheduler {
 
     /// Returns true if there are queued tasks still pending.
     pub(crate) fn has_pending(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = lock(&self.inner);
         !inner.tasks.is_empty()
     }
 
@@ -252,7 +253,7 @@ pub(crate) struct OneshotSender<T> {
 impl<T> OneshotSender<T> {
     pub(crate) fn send(self, value: T) -> Result<(), T> {
         let waker = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock(&self.state);
             if state.closed {
                 return Err(value);
             }
@@ -269,7 +270,7 @@ impl<T> OneshotSender<T> {
 impl<T> Drop for OneshotSender<T> {
     fn drop(&mut self) {
         let waker = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock(&self.state);
             state.closed = true;
             state.waker.take()
         };
@@ -288,7 +289,7 @@ impl<T> Future for OneshotReceiver<T> {
     type Output = Result<T, ()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         if let Some(val) = state.value.take() {
             Poll::Ready(Ok(val))
         } else if state.closed {
@@ -334,7 +335,7 @@ mod tests {
         for _ in 0..100 {
             scheduler.register_waker(&waker);
         }
-        assert_eq!(scheduler.inner.lock().unwrap().waiters.len(), 1);
+        assert_eq!(lock(&scheduler.inner).waiters.len(), 1);
     }
 
     #[test]
@@ -345,7 +346,7 @@ mod tests {
         let reported: Arc<Mutex<Vec<CoreError>>> = Arc::new(Mutex::new(Vec::new()));
         let reported_cb = Arc::clone(&reported);
         scheduler.set_panic_hook(Arc::new(move |err| {
-            reported_cb.lock().unwrap().push(err);
+            lock(&reported_cb).push(err);
         }));
 
         let ran_before = Arc::new(AtomicBool::new(false));
@@ -397,7 +398,7 @@ mod tests {
         assert!(pending_polls.load(Ordering::SeqCst) >= 1);
         assert!(scheduler.has_pending());
 
-        let errs = reported.lock().unwrap();
+        let errs = lock(&reported);
         assert_eq!(errs.len(), 1);
         assert!(
             matches!(&errs[0], CoreError::Panic(msg) if msg.contains("boom inside scheduler task"))
@@ -407,6 +408,65 @@ mod tests {
         // SchedulerInner must not be poisoned and pending task completes once released.
         release_pending.store(true, Ordering::SeqCst);
         assert!(scheduler.poll_pending(&mut cx));
+        assert!(!scheduler.has_pending());
+    }
+
+    #[test]
+    fn oneshot_sender_drop_recovers_from_poisoned_state_during_unwind() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (tx, mut rx) = oneshot::<u32>();
+        let wake_counter = Arc::new(CountingWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_counter));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        // Register a waker on the receiver before poisoning the mutex.
+        assert_eq!(Pin::new(&mut rx).poll(&mut cx), Poll::Pending);
+
+        // Deliberately poison the shared oneshot mutex.
+        let poisoned_state = Arc::clone(&tx.state);
+        let poison_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = lock(&poisoned_state);
+            panic!("poison oneshot mutex");
+        }));
+        assert!(poison_res.is_err());
+        assert!(tx.state.is_poisoned());
+
+        // Drop OneshotSender during panic unwinding: must recover without double-panic abort.
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _tx = tx;
+            panic!("unwind while dropping OneshotSender on poisoned mutex");
+        }));
+        assert!(unwind_res.is_err());
+
+        assert_eq!(wake_counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(Pin::new(&mut rx).poll(&mut cx), Poll::Ready(Err(())));
+    }
+
+    #[test]
+    fn scheduler_recovers_from_poisoned_inner_mutex() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let scheduler = Scheduler::new(None);
+        let inner = Arc::clone(&scheduler.inner);
+        let poison_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = lock(&inner);
+            panic!("poison scheduler mutex");
+        }));
+        assert!(poison_res.is_err());
+        assert!(scheduler.inner.is_poisoned());
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+        scheduler.spawn(Box::pin(async move {
+            ran_clone.store(true, Ordering::SeqCst);
+        }));
+        assert!(scheduler.has_pending());
+
+        let waker = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(scheduler.poll_pending(&mut cx));
+        assert!(ran.load(Ordering::SeqCst));
         assert!(!scheduler.has_pending());
     }
 }

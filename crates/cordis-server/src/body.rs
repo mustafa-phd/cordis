@@ -1,6 +1,7 @@
 //! HTTP `Headers`, `FormData`, streaming `BodyStream` with `bodyLimit` enforcement,
 //! `Request`, `Response`, and `HttpResponseData` matching `packages/server/core/src/body.ts`.
 
+use cordis_core::lock::{lock, read, write};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -636,13 +637,13 @@ impl Request {
 
     /// Sets the default body limit on the underlying request.
     pub fn set_body_limit(&self, limit: BodyLimit) {
-        *self.inner.body_limit.lock().unwrap() = limit;
+        *lock(&self.inner.body_limit) = limit;
     }
 
     /// Returns the effective [`BodyLimit`] for this request.
     pub fn body_limit(&self) -> BodyLimit {
         self.override_body_limit
-            .unwrap_or_else(|| *self.inner.body_limit.lock().unwrap())
+            .unwrap_or_else(|| *lock(&self.inner.body_limit))
     }
 
     /// Raw request target URL (path + optional query string).
@@ -676,7 +677,7 @@ impl Request {
 
     /// Returns a snapshot of the request [`Headers`].
     pub fn headers(&self) -> Headers {
-        self.inner.headers.read().unwrap().clone()
+        read(&self.inner.headers).clone()
     }
 
     /// Borrows the request [`Headers`] for read-only inspection without cloning.
@@ -684,13 +685,13 @@ impl Request {
     where
         F: FnOnce(&Headers) -> R,
     {
-        let guard = self.inner.headers.read().unwrap();
+        let guard = read(&self.inner.headers);
         f(&guard)
     }
 
     /// Gets a single request header value (case-insensitive).
     pub fn header(&self, name: &str) -> Option<String> {
-        self.inner.headers.read().unwrap().get(name)
+        read(&self.inner.headers).get(name)
     }
 
     /// Mutates the request headers (for example removing `Accept` in middleware/handlers).
@@ -698,7 +699,7 @@ impl Request {
     where
         F: FnOnce(&mut Headers) -> R,
     {
-        let mut guard = self.inner.headers.write().unwrap();
+        let mut guard = write(&self.inner.headers);
         f(&mut guard)
     }
 
@@ -1103,29 +1104,29 @@ impl Response {
 
     /// Records the matched [`RouteDescriptor`] for this response.
     pub fn set_matched_route(&self, route: Arc<RouteDescriptor>) {
-        self.inner.lock().unwrap().matched_route = Some(route);
+        lock(&self.inner).matched_route = Some(route);
     }
 
     /// Returns the last matched [`RouteDescriptor`] for this response, if any.
     pub fn matched_route(&self) -> Option<Arc<RouteDescriptor>> {
-        self.inner.lock().unwrap().matched_route.clone()
+        lock(&self.inner).matched_route.clone()
     }
 
     /// Records the matched route's precompiled lifecycle hooks (if any).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_matched_hooks(&self, hooks: Option<Arc<crate::server::CompiledHooks>>) {
-        self.inner.lock().unwrap().matched_hooks = hooks;
+        lock(&self.inner).matched_hooks = hooks;
     }
 
     /// Returns the matched route's precompiled lifecycle hooks (if any).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn matched_hooks(&self) -> Option<Arc<crate::server::CompiledHooks>> {
-        self.inner.lock().unwrap().matched_hooks.clone()
+        lock(&self.inner).matched_hooks.clone()
     }
 
     /// Merges a per-route [`CompressionOptions`] override onto this response.
     pub fn apply_compression_override(&self, overrides: &CompressionOptions) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         match &mut guard.compression {
             Some(existing) => existing.merge_overrides(overrides),
             None => guard.compression = Some(overrides.clone()),
@@ -1134,12 +1135,12 @@ impl Response {
 
     /// Returns the current HTTP status code.
     pub fn status(&self) -> u16 {
-        self.inner.lock().unwrap().status
+        lock(&self.inner).status
     }
 
     /// Sets the HTTP status code and marks the response as claimed.
     pub fn set_status(&self, status: u16) -> &Self {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         guard.status = status;
         guard.claimed = true;
         self
@@ -1147,12 +1148,12 @@ impl Response {
 
     /// Returns the custom HTTP status reason phrase.
     pub fn status_text(&self) -> String {
-        self.inner.lock().unwrap().status_text.clone()
+        lock(&self.inner).status_text.clone()
     }
 
     /// Sets the HTTP status reason phrase.
     pub fn set_status_text(&self, text: impl Into<String>) -> &Self {
-        self.inner.lock().unwrap().status_text = text.into();
+        lock(&self.inner).status_text = text.into();
         self
     }
 
@@ -1168,13 +1169,13 @@ impl Response {
 
     /// Returns whether a handler has set `status`, `body`, or written via a body helper.
     pub fn claimed(&self) -> bool {
-        self.inner.lock().unwrap().claimed
+        lock(&self.inner).claimed
     }
 
     /// Resets status, body, headers, and claimed state so an error handler can cleanly
     /// populate an error response (e.g. after a request timeout or post-handler middleware error).
     pub fn reset(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         guard.status = 200;
         guard.status_text.clear();
         guard.headers = Headers::new();
@@ -1185,7 +1186,7 @@ impl Response {
 
     /// Returns a snapshot of the response headers.
     pub fn headers(&self) -> Headers {
-        self.inner.lock().unwrap().headers.clone()
+        lock(&self.inner).headers.clone()
     }
 
     /// Borrows the response headers for read-only inspection without cloning.
@@ -1193,7 +1194,7 @@ impl Response {
     where
         F: FnOnce(&Headers) -> R,
     {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock(&self.inner);
         f(&guard.headers)
     }
 
@@ -1202,26 +1203,26 @@ impl Response {
     where
         F: FnOnce(&mut Headers) -> R,
     {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         f(&mut guard.headers)
     }
 
     /// Sets a response header, replacing existing values for `name`.
     pub fn set_header(&self, name: impl Into<String>, value: impl Into<String>) -> &Self {
-        self.inner.lock().unwrap().headers.set(name, value);
+        lock(&self.inner).headers.set(name, value);
         self
     }
 
     /// Appends a response header, preserving multiple values (e.g. `set-cookie`).
     pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> &Self {
-        self.inner.lock().unwrap().headers.append(name, value);
+        lock(&self.inner).headers.append(name, value);
         self
     }
 
     /// Sets the response body to UTF-8 text, defaulting `content-type` to `text/plain;charset=UTF-8`
     /// if not already set, and marks the response as claimed.
     pub fn text(&self, data: impl Into<String>) -> &Self {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         if !guard.headers.has("content-type") {
             guard
                 .headers
@@ -1235,7 +1236,7 @@ impl Response {
     /// Sets the response body to raw bytes (without overwriting existing `content-type`)
     /// and marks the response as claimed.
     pub fn bytes(&self, data: impl Into<Vec<u8>>) -> &Self {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         guard.body = ResponseBody::Bytes(data.into());
         guard.claimed = true;
         self
@@ -1246,7 +1247,7 @@ impl Response {
     pub fn json<T: Serialize>(&self, data: &T) -> Result<&Self, ServerError> {
         let encoded = crate::http_util::to_json_vec(data)
             .map_err(|err| ServerError::internal(format!("json encode failed: {err}")))?;
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         if !guard.headers.has("content-type") {
             guard.headers.set("content-type", "application/json");
         }
@@ -1262,7 +1263,7 @@ impl Response {
         let encoded = problem
             .to_json_bytes()
             .map_err(|err| ServerError::internal(format!("problem json encode failed: {err}")))?;
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         guard.status = problem.status;
         if !guard.headers.has("content-type") {
             guard
@@ -1278,7 +1279,7 @@ impl Response {
     /// (replacing a previous form-data content-type if unchanged), and marks the response as claimed.
     pub fn form_data(&self, data: &FormData) -> &Self {
         let (ct, encoded) = encode_form_data(data);
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         if let Some(prev) = &guard.form_type {
             if guard.headers.get("content-type").as_deref() == Some(prev.as_str()) {
                 guard.headers.delete("content-type");
@@ -1295,7 +1296,7 @@ impl Response {
 
     /// Sets the response body to a replayable/teeable async stream and marks the response as claimed.
     pub fn set_body_stream(&self, stream: BoxByteStream) -> &Self {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         guard.body = ResponseBody::Stream(TeeBodyStream::new(stream));
         guard.claimed = true;
         self
@@ -1317,7 +1318,7 @@ impl Response {
         options: cordis_ssr::RenderOptions,
     ) -> &Self {
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock(&self.inner);
             if !guard.headers.has("content-type") {
                 guard
                     .headers
@@ -1331,7 +1332,7 @@ impl Response {
 
     /// Applies an owned [`HttpResponseData`] onto this response builder.
     pub fn apply(&self, data: HttpResponseData) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         guard.status = data.status;
         guard.status_text = data.status_text;
         for (k, vals) in data.headers.entries {
@@ -1364,7 +1365,7 @@ impl Response {
     /// Reads the current response body as raw bytes (teeing if backed by a stream).
     pub async fn read_bytes(&self) -> Result<Vec<u8>, ServerError> {
         let stream = {
-            let guard = self.inner.lock().unwrap();
+            let guard = lock(&self.inner);
             match &guard.body {
                 ResponseBody::Empty => return Ok(Vec::new()),
                 ResponseBody::Bytes(b) => return Ok(b.clone()),
@@ -1383,7 +1384,7 @@ impl Response {
     /// Finalizes this response into `(status, status_text, headers, body_bytes)`.
     pub async fn into_parts(&self) -> Result<(u16, String, Headers, Vec<u8>), ServerError> {
         let body = self.read_bytes().await?;
-        let guard = self.inner.lock().unwrap();
+        let guard = lock(&self.inner);
         Ok((
             guard.status,
             guard.status_text.clone(),
@@ -1424,7 +1425,7 @@ impl Response {
         ResponseBody,
         Option<CompressionOptions>,
     ) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         let status = guard.status;
         let status_text = std::mem::take(&mut guard.status_text);
         let headers = std::mem::take(&mut guard.headers);

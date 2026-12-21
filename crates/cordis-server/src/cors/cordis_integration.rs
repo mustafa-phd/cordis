@@ -1,5 +1,6 @@
 //! `cordis-server` integration (`server:cors`) hooking `server/request`.
 
+use cordis_core::lock::{lock, read, write};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -21,7 +22,7 @@ pub struct CorsHandle {
 impl CorsHandle {
     /// Unregisters the CORS middleware listener (idempotent).
     pub fn dispose(&self) {
-        if let Some(d) = self.request_disposable.lock().unwrap().take() {
+        if let Some(d) = lock(&self.request_disposable).take() {
             let _ = d.dispose_sync();
         }
     }
@@ -77,7 +78,7 @@ impl CorsPolicyCache {
             _ => return Ok(Some(Arc::clone(&self.base))),
         }
 
-        if let Some(cached) = self.custom.read().unwrap().get(&descriptor.id) {
+        if let Some(cached) = read(&self.custom).get(&descriptor.id) {
             return Ok(Some(Arc::clone(cached)));
         }
 
@@ -91,7 +92,7 @@ impl CorsPolicyCache {
                 .map_err(|err| ServerError::internal(err.to_string()))?,
         );
 
-        let mut guard = self.custom.write().unwrap();
+        let mut guard = write(&self.custom);
         if guard.len() >= MAX_POLICY_CACHE_ENTRIES {
             guard.clear();
         }

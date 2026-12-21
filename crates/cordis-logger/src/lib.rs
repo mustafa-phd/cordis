@@ -11,6 +11,28 @@
 //! - Error expansion (`cause`, `AggregateError`, `SuppressedError`) with cycle deduplication
 //! - Per-exporter failure suppression ordered by `sn`
 
+mod lock {
+    use std::sync::PoisonError;
+    use std::sync::{Mutex, MutexGuard};
+
+    #[inline]
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    #[inline]
+    pub(crate) fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+        lock.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    pub(crate) fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+        lock.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+use lock::{lock, read, write};
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -2891,7 +2913,7 @@ impl BatchSettlement {
 
         if self.max_ok_sn > 0 || !self.errors.is_empty() {
             let callbacks = {
-                let guard = settlement.lock().unwrap();
+                let guard = lock(settlement);
                 guard
                     .as_ref()
                     .map(|cb| (Arc::clone(&cb.on_resolve), Arc::clone(&cb.on_reject)))
@@ -3005,9 +3027,9 @@ impl BackgroundConsoleWriter {
         sn: u64,
         is_report: bool,
     ) -> ExportOutcome {
-        let has_settlement = self.settlement.lock().unwrap().is_some();
+        let has_settlement = lock(&self.settlement).is_some();
         let sent = {
-            let guard = self.sender.lock().unwrap();
+            let guard = lock(&self.sender);
             match guard.as_ref() {
                 Some(tx) => tx.try_send(ConsoleWriteOp::Write {
                     stream,
@@ -3036,7 +3058,7 @@ impl BackgroundConsoleWriter {
     }
 
     fn flush(&self) {
-        let tx = self.sender.lock().unwrap().clone();
+        let tx = lock(&self.sender).clone();
         if let Some(tx) = tx {
             let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
             if tx.send(ConsoleWriteOp::Flush(ack_tx)).is_ok() {
@@ -3054,18 +3076,18 @@ impl BackgroundConsoleWriter {
         on_resolve: Arc<dyn Fn(u64) + Send + Sync>,
         on_reject: Arc<dyn Fn(u64, LogError) + Send + Sync>,
     ) {
-        *self.settlement.lock().unwrap() = Some(SettlementCallbacks {
+        *lock(&self.settlement) = Some(SettlementCallbacks {
             on_resolve,
             on_reject,
         });
     }
 
     fn shutdown_and_join(&self) {
-        if let Some(tx) = self.sender.lock().unwrap().take() {
+        if let Some(tx) = lock(&self.sender).take() {
             let _ = tx.try_send(ConsoleWriteOp::Shutdown);
             drop(tx);
         }
-        if let Some(handle) = self.worker.lock().unwrap().take() {
+        if let Some(handle) = lock(&self.worker).take() {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();
             }
@@ -3255,7 +3277,7 @@ impl ConsoleExporter {
 
     /// Seeds the previous timestamp used for `show_diff` calculations.
     pub fn with_initial_timestamp(self, ts_ms: u64) -> Self {
-        *self.last_timestamp.lock().unwrap() = Some(ts_ms);
+        *lock(&self.last_timestamp) = Some(ts_ms);
         self
     }
 
@@ -3270,11 +3292,11 @@ impl ConsoleExporter {
             match &self.target {
                 ConsoleTarget::Stdio => {}
                 ConsoleTarget::SingleWriter(writer) => {
-                    let _ = writer.lock().unwrap().flush();
+                    let _ = lock(writer).flush();
                 }
                 ConsoleTarget::SplitWriters { stdout, stderr } => {
-                    let _ = stdout.lock().unwrap().flush();
-                    let _ = stderr.lock().unwrap().flush();
+                    let _ = lock(stdout).flush();
+                    let _ = lock(stderr).flush();
                 }
             }
         }
@@ -3311,7 +3333,7 @@ impl ConsoleExporter {
     fn render_pre_redacted_into(&self, message: &Message, output: &mut String) {
         if self.config.meta.format == OutputFormat::Json {
             if self.show_diff {
-                *self.last_timestamp.lock().unwrap() = Some(message.ts);
+                *lock(&self.last_timestamp) = Some(message.ts);
             }
             Logger::format_json_redacted_into(&self.config, message, output);
             return;
@@ -3368,7 +3390,7 @@ impl ConsoleExporter {
 
         if self.show_diff {
             let prev_ts = {
-                let mut guard = self.last_timestamp.lock().unwrap();
+                let mut guard = lock(&self.last_timestamp);
                 guard.replace(message.ts)
             };
             if let Some(prev) = prev_ts {
@@ -3411,12 +3433,12 @@ impl ConsoleExporter {
                     ExportOutcome::Delivered
                 }
                 ConsoleTarget::SingleWriter(writer) => {
-                    let mut guard = writer.lock().unwrap();
+                    let mut guard = lock(writer);
                     handle_write_result(guard.write_all(bytes))
                 }
                 ConsoleTarget::SplitWriters { stdout, stderr } => {
                     let target = if to_stderr { stderr } else { stdout };
-                    let mut guard = target.lock().unwrap();
+                    let mut guard = lock(target);
                     handle_write_result(guard.write_all(bytes))
                 }
             }
@@ -3438,11 +3460,11 @@ impl ConsoleExporter {
                     ExportOutcome::Delivered
                 }
                 ConsoleTarget::SingleWriter(writer) => {
-                    let mut guard = writer.lock().unwrap();
+                    let mut guard = lock(writer);
                     handle_write_result(guard.write_all(&bytes))
                 }
                 ConsoleTarget::SplitWriters { stdout, .. } => {
-                    let mut guard = stdout.lock().unwrap();
+                    let mut guard = lock(stdout);
                     handle_write_result(guard.write_all(&bytes))
                 }
             }
@@ -4468,7 +4490,7 @@ impl LoggerService {
         );
         let console_id = service.register_exporter_inner(Arc::new(ConsoleExporter::new()), false);
         {
-            let mut guard = service.state.registry.write().unwrap();
+            let mut guard = write(&service.state.registry);
             guard.buffer_exporter_id = Some(buffer_id);
             guard.console_exporter_id = Some(console_id);
         }
@@ -4477,7 +4499,7 @@ impl LoggerService {
 
     /// Flushes all registered exporters (including the built-in [`ConsoleExporter`]).
     pub fn flush(&self) {
-        let exporters = Arc::clone(&self.state.registry.read().unwrap().exporters);
+        let exporters = Arc::clone(&read(&self.state.registry).exporters);
         for entry in exporters.iter() {
             entry.exporter.flush();
         }
@@ -4516,7 +4538,7 @@ impl LoggerService {
     }
 
     fn apply_env_log_filter(&self, next: Option<LogLevelFilter>) -> Option<LogLevelFilter> {
-        let mut guard = self.state.registry.write().unwrap();
+        let mut guard = write(&self.state.registry);
         guard.env_filter = next.clone().map(Arc::new);
         let max_level = recompute_max_active_level(&guard.exporters, guard.env_filter.as_deref());
         self.state
@@ -4528,7 +4550,7 @@ impl LoggerService {
     /// Returns `true` if at least one external log exporter (excluding the built-in
     /// in-memory buffer exporter) is currently registered.
     pub fn has_external_exporter(&self) -> bool {
-        let guard = self.state.registry.read().unwrap();
+        let guard = read(&self.state.registry);
         guard
             .exporters
             .iter()
@@ -4538,7 +4560,7 @@ impl LoggerService {
     /// Returns the numeric exporter ID of the default [`ConsoleExporter`] if it is still
     /// registered, or `None` if it has been removed or cleared.
     pub fn console_exporter_id(&self) -> Option<u64> {
-        self.state.registry.read().unwrap().console_exporter_id
+        read(&self.state.registry).console_exporter_id
     }
 
     /// Configures service-wide declarative path redaction applied before dispatch to all
@@ -4548,7 +4570,7 @@ impl LoggerService {
             .as_ref()
             .and_then(CompiledRedact::from_config)
             .map(Arc::new);
-        self.state.registry.write().unwrap().redact = compiled;
+        write(&self.state.registry).redact = compiled;
     }
 
     /// Creates a named [`Logger`] backed by this service.
@@ -4580,7 +4602,7 @@ impl LoggerService {
 
     /// Sets the maximum number of messages retained in the built-in ring buffer.
     pub fn set_buffer_size(&self, size: usize) {
-        let mut guard = self.state.buffer.lock().unwrap();
+        let mut guard = lock(&self.state.buffer);
         guard.limit = size;
         while guard.messages.len() > size {
             guard.messages.pop_front();
@@ -4589,10 +4611,7 @@ impl LoggerService {
 
     /// Returns a snapshot of the bounded ring buffer in chronological order.
     pub fn buffer_snapshot(&self) -> Vec<Message> {
-        self.state
-            .buffer
-            .lock()
-            .unwrap()
+        lock(&self.state.buffer)
             .messages
             .iter()
             .map(|msg| (**msg).clone())
@@ -4622,7 +4641,7 @@ impl LoggerService {
         });
 
         let (id, registered) = {
-            let mut guard = self.state.registry.write().unwrap();
+            let mut guard = write(&self.state.registry);
             guard.sn_exporter += 1;
             let id = guard.sn_exporter;
             let entry = Arc::new(RegisteredExporter {
@@ -4650,7 +4669,7 @@ impl LoggerService {
             registered.exporter.attach_settlement(
                 Arc::new(move |sn| {
                     if let Some(state) = weak_resolve.upgrade() {
-                        let guard = state.registry.read().unwrap();
+                        let guard = read(&state.registry);
                         if let Some(entry) = guard.exporter_index.get(&id) {
                             entry.success.fetch_max(sn, Ordering::AcqRel);
                         }
@@ -4669,7 +4688,7 @@ impl LoggerService {
 
     /// Removes a previously registered exporter by ID. Returns `true` if removed.
     pub fn remove_exporter(&self, id: u64) -> bool {
-        let mut guard = self.state.registry.write().unwrap();
+        let mut guard = write(&self.state.registry);
         let removed = guard.exporter_index.remove(&id).is_some();
         if removed {
             let mut next = (*guard.exporters).clone();
@@ -4691,7 +4710,7 @@ impl LoggerService {
 
     /// Removes all registered exporters (including the default buffer and console exporters).
     pub fn clear_exporters(&self) {
-        let mut guard = self.state.registry.write().unwrap();
+        let mut guard = write(&self.state.registry);
         guard.exporters = Arc::new(Vec::new());
         guard.exporter_index.clear();
         guard.buffer_exporter_id = None;
@@ -4704,7 +4723,7 @@ impl LoggerService {
         if is_report {
             return;
         }
-        let guard = self.state.registry.read().unwrap();
+        let guard = read(&self.state.registry);
         if let Some(entry) = guard.exporter_index.get(&exporter_id) {
             entry.success.fetch_max(sn, Ordering::AcqRel);
         }
@@ -4717,7 +4736,7 @@ impl LoggerService {
             return;
         }
         let entry = {
-            let guard = self.state.registry.read().unwrap();
+            let guard = read(&self.state.registry);
             guard.exporter_index.get(&exporter_id).cloned()
         };
         let should_report = entry.is_some_and(|entry| reject_entry(&entry, sn));
@@ -4759,7 +4778,7 @@ impl LoggerService {
     ) {
         if args.len() == 1 {
             if let LogValue::Error(err) = &args[0] {
-                let service_redact = self.state.registry.read().unwrap().redact.clone();
+                let service_redact = read(&self.state.registry).redact.clone();
                 let effective_err = match &service_redact {
                     Some(compiled) => {
                         let refs = compiled.pattern_refs();
@@ -4842,7 +4861,7 @@ impl LoggerService {
         // cached env level filter under a shared read lock so exporters execute without
         // holding the registry lock.
         let (exporters, service_redact, env_filter) = {
-            let guard = self.state.registry.read().unwrap();
+            let guard = read(&self.state.registry);
             (
                 Arc::clone(&guard.exporters),
                 guard.redact.clone(),
@@ -4998,7 +5017,7 @@ impl LoggerService {
 }
 
 fn push_ring_buffer(buffer: &Mutex<RingBuffer>, message: Arc<Message>) {
-    let mut guard = buffer.lock().unwrap();
+    let mut guard = lock(buffer);
     let limit = guard.limit;
     guard.messages.push_back(message);
     while guard.messages.len() > limit {
@@ -5007,7 +5026,7 @@ fn push_ring_buffer(buffer: &Mutex<RingBuffer>, message: Arc<Message>) {
 }
 
 fn reject_entry(entry: &RegisteredExporter, sn: u64) -> bool {
-    let mut reported_guard = entry.reported.lock().unwrap();
+    let mut reported_guard = lock(&entry.reported);
     let success = entry.success.load(Ordering::Acquire);
     if let Some(reported) = *reported_guard {
         if !(reported < success && success < sn) {

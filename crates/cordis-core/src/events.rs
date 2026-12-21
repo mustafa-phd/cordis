@@ -1,6 +1,7 @@
 use crate::context::{Context, ContextFilter};
 use crate::error::{AggregateError, CoreError};
 use crate::fiber::{AbortSignal, Disposable, EffectOutput};
+use crate::lock::{lock, read, write};
 use futures_util::future::{join_all, BoxFuture};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -546,36 +547,36 @@ impl EventEmitterInner {
     }
 
     pub(crate) fn has_hooks(&self, name: &str) -> bool {
-        let hooks = self.hooks.read().unwrap();
+        let hooks = read(&self.hooks);
         hooks.get(name).is_some_and(|bucket| !bucket.is_empty())
     }
 
     pub(crate) fn bucket_count(&self, name: &str) -> usize {
-        let hooks = self.hooks.read().unwrap();
+        let hooks = read(&self.hooks);
         hooks.get(name).map_or(0, HookBucket::len)
     }
 
     pub(crate) fn has_bucket(&self, name: &str) -> bool {
-        let hooks = self.hooks.read().unwrap();
+        let hooks = read(&self.hooks);
         hooks.contains_key(name)
     }
 
     fn snapshot_hooks(&self, name: &str) -> Option<Arc<[Arc<HookEntry>]>> {
         {
-            let hooks = self.hooks.read().unwrap();
+            let hooks = read(&self.hooks);
             let bucket = hooks.get(name)?;
             if let Some(snap) = &bucket.snapshot {
                 return Some(Arc::clone(snap));
             }
         }
-        let mut hooks = self.hooks.write().unwrap();
+        let mut hooks = write(&self.hooks);
         let bucket = hooks.get_mut(name)?;
         Some(bucket.get_or_build_snapshot())
     }
 
     fn unregister(&self, name: &str, hook: &Arc<HookEntry>) {
         hook.removed.store(true, Ordering::SeqCst);
-        let mut hooks = self.hooks.write().unwrap();
+        let mut hooks = write(&self.hooks);
         if let Some(bucket) = hooks.get_mut(name) {
             bucket.remove(hook.id);
             if bucket.is_empty() {
@@ -610,7 +611,7 @@ impl EventEmitterInner {
                     callback,
                 });
                 {
-                    let mut hooks = inner.hooks.write().unwrap();
+                    let mut hooks = write(&inner.hooks);
                     let bucket = hooks
                         .entry(name_owned.clone())
                         .or_insert_with(HookBucket::new);
@@ -748,7 +749,7 @@ impl EventEmitter {
                 if called_clone.swap(true, Ordering::SeqCst) {
                     return Err(CoreError::custom("__cordis_once_skip__"));
                 }
-                if let Some(d) = holder_clone.lock().unwrap().take() {
+                if let Some(d) = lock(&holder_clone).take() {
                     let _ = d.dispose_sync();
                 }
                 listener(payload)
@@ -759,7 +760,7 @@ impl EventEmitter {
         if called.load(Ordering::SeqCst) {
             let _ = dispose.dispose_sync();
         } else {
-            *holder.lock().unwrap() = Some(dispose.clone());
+            *lock(&holder) = Some(dispose.clone());
         }
         Ok(dispose)
     }
@@ -788,7 +789,7 @@ impl EventEmitter {
                 if called_clone.swap(true, Ordering::SeqCst) {
                     return Box::pin(async { Err(CoreError::custom("__cordis_once_skip__")) });
                 }
-                if let Some(d) = holder_clone.lock().unwrap().take() {
+                if let Some(d) = lock(&holder_clone).take() {
                     let _ = d.dispose_sync();
                 }
                 listener(payload)
@@ -799,7 +800,7 @@ impl EventEmitter {
         if called.load(Ordering::SeqCst) {
             let _ = dispose.dispose_sync();
         } else {
-            *holder.lock().unwrap() = Some(dispose.clone());
+            *lock(&holder) = Some(dispose.clone());
         }
         Ok(dispose)
     }
@@ -1661,9 +1662,7 @@ fn dispatch_cascade_async(
             if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
                 return Err(CoreError::Aborted);
             }
-            let f = inner
-                .lock()
-                .unwrap()
+            let f = lock(&inner)
                 .take()
                 .ok_or_else(|| CoreError::custom("next() called multiple times"))?;
             return match std::panic::catch_unwind(AssertUnwindSafe(f)) {

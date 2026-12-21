@@ -3,6 +3,7 @@ use crate::diagnostics::{Place, Timestamp};
 use crate::error::{AccessError, CoreError, FiberErrorCode};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberState};
+use crate::lock::{lock, read, write};
 use crate::scheduler::push_waker_dedup;
 use crate::scoped::Scoped;
 use crate::service::Service;
@@ -80,25 +81,25 @@ impl ServiceImpl {
         self.registered_at
     }
     pub(crate) fn value(&self) -> Arc<dyn Any + Send + Sync> {
-        Arc::clone(&self.value.read().unwrap())
+        Arc::clone(&read(&self.value))
     }
 
     pub(crate) fn set_value(&self, val: Arc<dyn Any + Send + Sync>) {
-        *self.value.write().unwrap() = val;
+        *write(&self.value) = val;
     }
 
     pub(crate) fn add_dependent(&self, fiber: Fiber) {
-        let mut deps = self.dependents.lock().unwrap();
+        let mut deps = lock(&self.dependents);
         deps.entry(fiber.id()).or_insert(fiber);
     }
 
     pub(crate) fn remove_dependent(&self, fiber_id: u64) -> bool {
         let (removed, now_empty, waiters) = {
-            let mut deps = self.dependents.lock().unwrap();
+            let mut deps = lock(&self.dependents);
             let removed = deps.remove(&fiber_id).is_some();
             let now_empty = deps.is_empty();
             let waiters = if removed && now_empty {
-                std::mem::take(&mut *self.release_waiters.lock().unwrap())
+                std::mem::take(&mut *lock(&self.release_waiters))
             } else {
                 Vec::new()
             };
@@ -115,7 +116,7 @@ impl ServiceImpl {
     }
 
     pub(crate) fn has_dependents(&self) -> bool {
-        !self.dependents.lock().unwrap().is_empty()
+        !lock(&self.dependents).is_empty()
     }
 
     pub(crate) fn wait_until_released(self: &Arc<Self>) -> WaitImplReleased {
@@ -137,7 +138,7 @@ impl Future for WaitImplReleased {
             return Poll::Ready(());
         }
         {
-            let mut waiters = self.impl_.release_waiters.lock().unwrap();
+            let mut waiters = lock(&self.impl_.release_waiters);
             push_waker_dedup(&mut waiters, cx.waker());
         }
         if !self.impl_.has_dependents() {
@@ -245,7 +246,7 @@ impl ServiceRegistryInner {
     ) -> Option<Arc<ServiceImpl>> {
         let key = ctx.realm_of(name)?;
         let impl_ = {
-            let store = self.store.read().unwrap();
+            let store = read(&self.store);
             store.get(&key).cloned()?
         };
         if strict && !impl_.ctx.fiber().is_ready() {
@@ -261,11 +262,11 @@ impl ServiceRegistryInner {
     ) -> Option<Arc<ServiceImpl>> {
         let key = ctx.realm_of_typed::<S>()?;
         let impl_ = {
-            let typed = self.typed_store.read().unwrap();
+            let typed = read(&self.typed_store);
             typed.get(&(TypeId::of::<S>(), key)).cloned()
         }
         .or_else(|| {
-            let store = self.store.read().unwrap();
+            let store = read(&self.store);
             store.get(&key).cloned()
         })?;
         if strict && !impl_.ctx.fiber().is_ready() {
@@ -275,7 +276,7 @@ impl ServiceRegistryInner {
     }
 
     pub(crate) fn track(&self, fiber: &Fiber, name: &str) {
-        let mut deps = self.dependents.lock().unwrap();
+        let mut deps = lock(&self.dependents);
         deps.entry(name.to_owned())
             .or_default()
             .entry(fiber.id())
@@ -283,7 +284,7 @@ impl ServiceRegistryInner {
     }
 
     pub(crate) fn untrack(&self, fiber_id: u64, name: &str) {
-        let mut deps = self.dependents.lock().unwrap();
+        let mut deps = lock(&self.dependents);
         if let Some(map) = deps.get_mut(name) {
             map.remove(&fiber_id);
             if map.is_empty() {
@@ -440,7 +441,7 @@ impl ServiceRegistry {
 
     /// Returns whether a property or service `name` is declared on the registry.
     pub fn has_property(&self, name: &str) -> bool {
-        let props = self.inner.props.read().unwrap();
+        let props = read(&self.inner.props);
         props.contains_key(name)
     }
 
@@ -460,7 +461,7 @@ impl ServiceRegistry {
             .realm_of(name)
             .ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
         let impl_ = {
-            let store = self.inner.store.read().unwrap();
+            let store = read(&self.inner.store);
             store
                 .get(&key)
                 .cloned()
@@ -535,7 +536,7 @@ impl ServiceRegistry {
                 }
 
                 {
-                    let mut props = inner.props.write().unwrap();
+                    let mut props = write(&inner.props);
                     if let Some(existing) = props.get(&name) {
                         if *existing != PropertyKind::Service {
                             return Err(
@@ -570,23 +571,21 @@ impl ServiceRegistry {
                 });
 
                 let stale_typed = {
-                    let mut store = inner.store.write().unwrap();
+                    let mut store = write(&inner.store);
                     let stale = if let Some(existing) = store.get(&key) {
                         let holder_state = existing.ctx.fiber().state();
                         if matches!(holder_state, FiberState::Unloading | FiberState::Disposed) {
                             let mut transferred =
-                                std::mem::take(&mut *existing.contenders.lock().unwrap());
+                                std::mem::take(&mut *lock(&existing.contenders));
                             transferred.remove(&owner_ctx.fiber().id());
                             if !transferred.is_empty() {
-                                impl_.contenders.lock().unwrap().extend(transferred);
+                                lock(&impl_.contenders).extend(transferred);
                             }
                             (existing.type_id != type_id).then_some((existing.type_id, existing.id))
                         } else {
                             if existing.ctx.fiber().id() != owner_ctx.fiber().id() {
-                                existing
-                                    .contenders
-                                    .lock()
-                                    .unwrap()
+                                lock(&existing
+                                    .contenders)
                                     .entry(owner_ctx.fiber().id())
                                     .or_insert_with(|| owner_ctx.fiber().clone());
                             }
@@ -606,7 +605,7 @@ impl ServiceRegistry {
                     stale
                 };
                 {
-                    let mut typed_store = inner.typed_store.write().unwrap();
+                    let mut typed_store = write(&inner.typed_store);
                     if let Some((stale_type_id, stale_id)) = stale_typed {
                         if typed_store
                             .get(&(stale_type_id, key))
@@ -630,7 +629,7 @@ impl ServiceRegistry {
                 Ok(EffectOutput::async_disposer(move || {
                     Box::pin(async move {
                         let removed_from_store = {
-                            let mut store = inner_dispose.store.write().unwrap();
+                            let mut store = write(&inner_dispose.store);
                             if store
                                 .get(&impl_dispose.isolate)
                                 .is_some_and(|cur| cur.id == impl_dispose.id)
@@ -642,7 +641,7 @@ impl ServiceRegistry {
                             }
                         };
                         {
-                            let mut typed_store = inner_dispose.typed_store.write().unwrap();
+                            let mut typed_store = write(&inner_dispose.typed_store);
                             if typed_store
                                 .get(&(impl_dispose.type_id, impl_dispose.isolate))
                                 .is_some_and(|cur| cur.id == impl_dispose.id)
@@ -662,7 +661,7 @@ impl ServiceRegistry {
                         );
                         if removed_from_store {
                             let contenders: Vec<Fiber> = {
-                                let mut map = impl_dispose.contenders.lock().unwrap();
+                                let mut map = lock(&impl_dispose.contenders);
                                 map.drain().map(|(_, fiber)| fiber).collect()
                             };
                             for contender in contenders {
@@ -692,7 +691,7 @@ impl ServiceRegistry {
             &owner_ctx,
             move || {
                 {
-                    let mut props = inner.props.write().unwrap();
+                    let mut props = write(&inner.props);
                     if let Some(existing) = props.get(&name) {
                         return Err(AccessError::already_declared(&name, existing.as_str()).into());
                     }
@@ -701,7 +700,7 @@ impl ServiceRegistry {
                 let inner_dispose = Arc::clone(&inner);
                 let name_dispose = name.clone();
                 Ok(EffectOutput::sync(move || {
-                    inner_dispose.props.write().unwrap().remove(&name_dispose);
+                    write(&inner_dispose.props).remove(&name_dispose);
                     Ok(())
                 }))
             },
@@ -724,7 +723,7 @@ impl ServiceRegistry {
     {
         let mut fibers: Vec<Fiber> = Vec::new();
         {
-            let deps = self.inner.dependents.lock().unwrap();
+            let deps = lock(&self.inner.dependents);
             let mut seen = HashSet::new();
             for &name in names {
                 if let Some(map) = deps.get(name) {
@@ -796,6 +795,6 @@ mod tests {
         for _ in 0..100 {
             assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
         }
-        assert_eq!(impl_.release_waiters.lock().unwrap().len(), 1);
+        assert_eq!(lock(&impl_.release_waiters).len(), 1);
     }
 }

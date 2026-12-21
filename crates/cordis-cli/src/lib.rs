@@ -9,6 +9,7 @@
 //! - Explicit read-only introspection methods on [`Cli`] and [`Command`] for help rendering
 //! - Isolated `execute_argv` adapter on native targets keeping the core 100% pure and WASM-compatible.
 
+use cordis_core::lock::lock;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod builtin_registry;
 #[cfg(feature = "runtime")]
@@ -149,7 +150,7 @@ impl CommandHandle {
     /// Registers an alias for this command. Dot-prefixed aliases are local to the command.
     pub fn alias(&self, name: impl Into<String>, alias: CommandAlias) -> &Self {
         let name = name.into();
-        let mut guard = self.cli.inner.lock().unwrap();
+        let mut guard = lock(&self.cli.inner);
         if let Some(cmd) = guard.commands.get_mut(&self.id) {
             cmd.add_alias(name.clone(), alias);
             if !name.starts_with('.') {
@@ -166,7 +167,7 @@ impl CommandHandle {
         description: &str,
         config: OptionConfig,
     ) -> Result<&Self, DefinitionError> {
-        let mut guard = self.cli.inner.lock().unwrap();
+        let mut guard = lock(&self.cli.inner);
         let builtins = guard.builtins.clone();
         let resolve = |raw: Option<&str>| resolve_type_from_map(&builtins, raw);
         let cmd = guard
@@ -182,7 +183,7 @@ impl CommandHandle {
     where
         F: Fn(&Argv) -> Result<Option<String>, String> + Send + Sync + 'static,
     {
-        let mut guard = self.cli.inner.lock().unwrap();
+        let mut guard = lock(&self.cli.inner);
         if let Some(cmd) = guard.commands.get_mut(&self.id) {
             cmd.set_action(Arc::new(handler));
         }
@@ -193,7 +194,7 @@ impl CommandHandle {
     where
         F: Fn(&Argv) -> Result<Option<String>, CliError> + Send + Sync + 'static,
     {
-        let mut guard = self.cli.inner.lock().unwrap();
+        let mut guard = lock(&self.cli.inner);
         if let Some(cmd) = guard.commands.get_mut(&self.id) {
             cmd.set_cli_action(Arc::new(handler));
         }
@@ -202,7 +203,7 @@ impl CommandHandle {
 
     /// Returns a cloned read-only snapshot of this [`Command`].
     pub fn snapshot(&self) -> Option<Command> {
-        let guard = self.cli.inner.lock().unwrap();
+        let guard = lock(&self.cli.inner);
         guard.commands.get(&self.id).cloned()
     }
 
@@ -292,21 +293,21 @@ impl Cli {
     // ---- Explicit read-only introspection methods ----
 
     pub fn config(&self) -> CliConfig {
-        self.inner.lock().unwrap().config.clone()
+        lock(&self.inner).config.clone()
     }
 
     pub fn builtin_type(&self, name: &str) -> Option<ParamType> {
-        self.inner.lock().unwrap().builtins.get(name).cloned()
+        lock(&self.inner).builtins.get(name).cloned()
     }
 
     pub fn resolve_alias(&self, alias: &str) -> Option<Command> {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock(&self.inner);
         let id = guard.aliases.get(alias)?;
         guard.commands.get(id).cloned()
     }
 
     pub fn commands(&self) -> Vec<Command> {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock(&self.inner);
         let mut entries: Vec<(u64, &Command)> =
             guard.commands.iter().map(|(&id, cmd)| (id, cmd)).collect();
         entries.sort_by_key(|(id, _)| *id);
@@ -320,7 +321,7 @@ impl Cli {
         show_hidden: bool,
         include_root: bool,
     ) -> Vec<(String, Command)> {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock(&self.inner);
         let prefix = if parent_name.is_empty() {
             String::new()
         } else {
@@ -361,7 +362,7 @@ impl Cli {
 
     /// Returns visible direct child command/alias names under `parent_name`, sorted alphabetically.
     pub fn subcommand_names(&self, parent_name: &str) -> Vec<String> {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock(&self.inner);
         let prefix = if parent_name.is_empty() {
             String::new()
         } else {
@@ -399,16 +400,12 @@ impl Cli {
 
     /// Registers a named parameter type for command arguments and options.
     pub fn define(&self, name: impl Into<String>, param_type: ParamType) {
-        self.inner
-            .lock()
-            .unwrap()
-            .builtins
-            .insert(name.into(), param_type);
+        lock(&self.inner).builtins.insert(name.into(), param_type);
     }
 
     /// Removes a named parameter type.
     pub fn remove_type(&self, name: &str) -> Option<ParamType> {
-        self.inner.lock().unwrap().builtins.remove(name)
+        lock(&self.inner).builtins.remove(name)
     }
 
     /// Registers a command (or dot-separated subcommand) with optional positional argument syntax.
@@ -424,7 +421,7 @@ impl Cli {
         let path = hyphenate(&source[..split_at]);
         let rest = source[split_at..].trim_start();
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         let builtins = guard.builtins.clone();
         let resolve = |raw: Option<&str>| resolve_type_from_map(&builtins, raw);
         let arguments = parse_params(rest, ParamKind::Argument, &resolve)?;
@@ -442,7 +439,7 @@ impl Cli {
     }
 
     fn dispose_command(&self, target_id: u64) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         if let Some(cmd) = guard.commands.remove(&target_id) {
             for alias in cmd.aliases() {
                 if guard.aliases.get(alias) == Some(&target_id) {
@@ -551,7 +548,7 @@ impl Cli {
         let stderr_is_tty = std::io::stderr().is_terminal();
         let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
         let prev_ansi = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock(&self.inner);
             let prev = guard.config.ansi;
             guard.config.ansi = Self::resolve_ansi(prev, stdout_is_tty, stderr_is_tty, no_color);
             prev
@@ -562,7 +559,7 @@ impl Cli {
         }
         impl Drop for RestoreAnsi<'_> {
             fn drop(&mut self) {
-                self.cli.inner.lock().unwrap().config.ansi = self.prev;
+                lock(&self.cli.inner).config.ansi = self.prev;
             }
         }
         let _restore = RestoreAnsi {

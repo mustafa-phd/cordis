@@ -5,6 +5,7 @@ use crate::diagnostics::{
 use crate::error::{AggregateError, CoreError, FiberError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
+use crate::lock::{lock, read, write};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
 use std::any::Any;
@@ -349,16 +350,16 @@ impl ComponentRuntime {
 
     /// Returns a snapshot of live fibers associated with this runtime.
     pub fn fibers(&self) -> Vec<Fiber> {
-        self.fibers.lock().unwrap().values().cloned().collect()
+        lock(&self.fibers).values().cloned().collect()
     }
 
     pub(crate) fn add_fiber(&self, fiber: Fiber) {
-        let mut fibers = self.fibers.lock().unwrap();
+        let mut fibers = lock(&self.fibers);
         fibers.entry(fiber.id()).or_insert(fiber);
     }
 
     pub(crate) fn remove_fiber(&self, fiber_id: u64) -> bool {
-        let mut fibers = self.fibers.lock().unwrap();
+        let mut fibers = lock(&self.fibers);
         fibers.remove(&fiber_id);
         fibers.is_empty()
     }
@@ -768,7 +769,7 @@ impl ComponentRegistryInner {
     }
 
     fn forward(&self, mut component: Component) -> Component {
-        let aliases = self.aliases.read().unwrap();
+        let aliases = read(&self.aliases);
         let mut hops = 0;
         while let Some(next) = aliases.get(&component.id()) {
             component = next.clone();
@@ -781,11 +782,11 @@ impl ComponentRegistryInner {
     }
 
     pub(crate) fn unregister(&self, runtime_id: u64) {
-        self.runtimes.write().unwrap().remove(&runtime_id);
+        write(&self.runtimes).remove(&runtime_id);
     }
 
     pub(crate) fn runtimes_snapshot(&self) -> Vec<Arc<ComponentRuntime>> {
-        self.runtimes.read().unwrap().values().cloned().collect()
+        read(&self.runtimes).values().cloned().collect()
     }
 
     pub(crate) fn register_fiber_deps(
@@ -800,26 +801,18 @@ impl ComponentRegistryInner {
         let declared_provides =
             resolve_service_keys(base_ctx, runtime.provide().iter().map(String::as_str));
         let display_name = fiber.name();
-        self.dep_graph.write().unwrap().register_fiber(
-            fiber.id(),
-            display_name,
-            injects,
-            declared_provides,
-        );
+        write(&self.dep_graph).register_fiber(fiber.id(), display_name, injects, declared_provides);
     }
 
     pub(crate) fn unregister_fiber_deps(&self, fiber_id: u64) {
-        self.dep_graph.write().unwrap().remove_fiber(fiber_id);
+        write(&self.dep_graph).remove_fiber(fiber_id);
     }
 
     pub(crate) fn update_fiber_injects(&self, fiber: &Fiber, inject: &Inject) {
         let base_ctx = fiber.base_ctx();
         let inject_names = inject.names();
         let injects = resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
-        self.dep_graph
-            .write()
-            .unwrap()
-            .set_fiber_injects(fiber.id(), injects);
+        write(&self.dep_graph).set_fiber_injects(fiber.id(), injects);
     }
 
     pub(crate) fn update_fiber_runtime(&self, fiber: &Fiber, runtime: &ComponentRuntime) {
@@ -827,25 +820,15 @@ impl ComponentRegistryInner {
         let declared_provides =
             resolve_service_keys(base_ctx, runtime.provide().iter().map(String::as_str));
         let display_name = fiber.name();
-        self.dep_graph.write().unwrap().update_fiber_runtime(
-            fiber.id(),
-            display_name,
-            declared_provides,
-        );
+        write(&self.dep_graph).update_fiber_runtime(fiber.id(), display_name, declared_provides);
     }
 
     pub(crate) fn add_fiber_live_provision(&self, fiber_id: u64, realm: RealmId, name: String) {
-        self.dep_graph
-            .write()
-            .unwrap()
-            .add_live_provision(fiber_id, (realm, name));
+        write(&self.dep_graph).add_live_provision(fiber_id, (realm, name));
     }
 
     pub(crate) fn remove_fiber_live_provision(&self, fiber_id: u64, realm: RealmId, name: &str) {
-        self.dep_graph
-            .write()
-            .unwrap()
-            .remove_live_provision(fiber_id, &(realm, name.to_owned()));
+        write(&self.dep_graph).remove_live_provision(fiber_id, &(realm, name.to_owned()));
     }
 
     pub(crate) fn validate_new_component(
@@ -875,7 +858,7 @@ impl ComponentRegistryInner {
             },
         );
 
-        let graph = self.dep_graph.read().unwrap();
+        let graph = read(&self.dep_graph);
         if let Some((comp, chain)) = graph.detect_cycle_with_overlay(&overlay, &[virtual_id]) {
             return Err(FiberError::circular_dependency(Some(comp), chain));
         }
@@ -894,7 +877,7 @@ impl ComponentRegistryInner {
             return Ok(());
         }
         let fiber_id = fiber.id();
-        let graph = self.dep_graph.read().unwrap();
+        let graph = read(&self.dep_graph);
         let Some(node) = graph.nodes.get(&fiber_id) else {
             return Ok(());
         };
@@ -928,7 +911,7 @@ impl ComponentRegistryInner {
             return Ok(());
         }
         let fiber_id = fiber.id();
-        let graph = self.dep_graph.read().unwrap();
+        let graph = read(&self.dep_graph);
         let Some(node) = graph.nodes.get(&fiber_id) else {
             return Ok(());
         };
@@ -1031,12 +1014,7 @@ impl ComponentRegistry {
     /// Returns the runtime record for `component` (following replacement aliases), if registered.
     pub fn get(&self, component: &Component) -> Option<Arc<ComponentRuntime>> {
         let forwarded = self.inner.forward(component.clone());
-        self.inner
-            .runtimes
-            .read()
-            .unwrap()
-            .get(&forwarded.id())
-            .cloned()
+        read(&self.inner.runtimes).get(&forwarded.id()).cloned()
     }
 
     /// Returns whether `component` (or its replacement alias) has a registered runtime.
@@ -1046,7 +1024,7 @@ impl ComponentRegistry {
 
     /// Returns the number of currently registered component runtimes.
     pub fn len(&self) -> usize {
-        self.inner.runtimes.read().unwrap().len()
+        read(&self.inner.runtimes).len()
     }
 
     /// Returns whether there are no registered component runtimes.
@@ -1089,13 +1067,13 @@ impl ComponentRegistry {
             .validate_new_component(&parent_ctx, &target.spec)?;
 
         let existing = {
-            let runtimes = self.inner.runtimes.read().unwrap();
+            let runtimes = read(&self.inner.runtimes);
             runtimes.get(&target.id()).cloned()
         };
         let runtime = match existing {
             Some(rt) => rt,
             None => {
-                let mut runtimes = self.inner.runtimes.write().unwrap();
+                let mut runtimes = write(&self.inner.runtimes);
                 runtimes
                     .entry(target.id())
                     .or_insert_with(|| Arc::new(ComponentRuntime::new(Arc::clone(&target.spec))))
@@ -1140,7 +1118,7 @@ impl ComponentRegistry {
         let new_id = new_component.id();
 
         {
-            let mut aliases = self.inner.aliases.write().unwrap();
+            let mut aliases = write(&self.inner.aliases);
             // `new_component` is an implementation of its own again.
             aliases.remove(&new_id);
             if old_id != new_id {
@@ -1149,7 +1127,7 @@ impl ComponentRegistry {
         }
 
         let (fibers, target_runtime) = {
-            let mut runtimes = self.inner.runtimes.write().unwrap();
+            let mut runtimes = write(&self.inner.runtimes);
             let old_runtime = if old_id != new_id {
                 runtimes.remove(&old_id)
             } else {
@@ -1217,7 +1195,7 @@ impl ComponentRegistry {
         let mut overlay = GraphOverlay::new();
         let mut start_ids: Vec<u64> = Vec::new();
         {
-            let runtimes = self.inner.runtimes.read().unwrap();
+            let runtimes = read(&self.inner.runtimes);
             for (old_id, new_comp) in &resolved {
                 let Some(old_rt) = runtimes.get(old_id) else {
                     continue;
@@ -1253,7 +1231,7 @@ impl ComponentRegistry {
 
         // Validate combined replacement graph before any mutation.
         if !start_ids.is_empty() {
-            let graph = self.inner.dep_graph.read().unwrap();
+            let graph = read(&self.inner.dep_graph);
             if let Some((comp, chain)) = graph.detect_cycle_with_overlay(&overlay, &start_ids) {
                 return Err(FiberError::circular_dependency(Some(comp), chain).into());
             }
@@ -1261,7 +1239,7 @@ impl ComponentRegistry {
 
         // All checks passed: commit alias rewrites, runtime swaps, and fiber reloads.
         {
-            let mut aliases = self.inner.aliases.write().unwrap();
+            let mut aliases = write(&self.inner.aliases);
             for (old_id, new_comp) in &resolved {
                 let new_id = new_comp.id();
                 aliases.remove(&new_id);
@@ -1273,7 +1251,7 @@ impl ComponentRegistry {
 
         let mut planned: Vec<(Fiber, Arc<ComponentRuntime>, Inject)> = Vec::new();
         {
-            let mut runtimes = self.inner.runtimes.write().unwrap();
+            let mut runtimes = write(&self.inner.runtimes);
             for (old_id, new_comp) in &resolved {
                 let new_id = new_comp.id();
                 let old_runtime = if *old_id != new_id {

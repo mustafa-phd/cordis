@@ -1,6 +1,7 @@
 //! Typed `cordis-core` [`EventKey`] definitions for `http/fetch` and `http/websocket`,
 //! plus cooperative `AbortController` / `AbortSignal` and `ClientWebSocket` abstractions.
 
+use cordis_core::lock::lock;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -131,7 +132,7 @@ pub struct HttpFetchPayload {
 impl HttpFetchPayload {
     /// Reads a snapshot of the current [`FetchInit`].
     pub fn init(&self) -> FetchInit {
-        self.init.lock().unwrap().clone()
+        lock(&self.init).clone()
     }
 }
 
@@ -206,7 +207,7 @@ impl ClientWebSocket {
     /// Closes the WebSocket connection with `code` and `reason` (idempotent).
     pub fn close(&self, code: u16, reason: &str) {
         self.backend.close(code, reason);
-        let callbacks = std::mem::take(&mut *self.on_close.lock().unwrap());
+        let callbacks = std::mem::take(&mut *lock(&self.on_close));
         for cb in callbacks {
             cb();
         }
@@ -231,7 +232,7 @@ impl ClientWebSocket {
             cb();
             return;
         }
-        self.on_close.lock().unwrap().push(Box::new(cb));
+        lock(&self.on_close).push(Box::new(cb));
     }
 }
 
@@ -251,7 +252,7 @@ impl WsHandleBackend for MockWsBackend {
 
     fn close(&self, code: u16, reason: &str) {
         if !self.closed.swap(true, Ordering::SeqCst) {
-            *self.close_info.lock().unwrap() = Some((code, reason.to_owned()));
+            *lock(&self.close_info) = Some((code, reason.to_owned()));
         }
     }
 
@@ -260,7 +261,7 @@ impl WsHandleBackend for MockWsBackend {
     }
 
     fn close_info(&self) -> Option<(u16, String)> {
-        self.close_info.lock().unwrap().clone()
+        lock(&self.close_info).clone()
     }
 
     fn recv_box(
@@ -280,7 +281,7 @@ pub struct HttpWebSocketPayload {
 impl HttpWebSocketPayload {
     /// Reads a snapshot of the current [`WebSocketInit`].
     pub fn init(&self) -> WebSocketInit {
-        self.init.lock().unwrap().clone()
+        lock(&self.init).clone()
     }
 }
 

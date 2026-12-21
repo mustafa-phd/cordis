@@ -1,5 +1,6 @@
 //! Request/response bodies, streaming abstractions, and decoded HTTP responses.
 
+use cordis_core::lock::lock;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -173,7 +174,7 @@ impl RequestBody {
     /// Takes the inner stream if this is a [`RequestBody::Stream`].
     pub fn take_stream(&self) -> Option<BoxByteStream> {
         match self {
-            Self::Stream(cell) => cell.lock().unwrap().take(),
+            Self::Stream(cell) => lock(cell).take(),
             _ => None,
         }
     }
@@ -253,7 +254,7 @@ impl ResponseBody {
 
     /// Cancels and drops any unread stream or buffer.
     pub fn cancel(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         match &mut *guard {
             ResponseBodyInner::Buffered(b) => {
                 b.take();
@@ -266,7 +267,7 @@ impl ResponseBody {
 
     /// Takes the body as a [`BoxByteStream`].
     pub fn into_stream(&self) -> BoxByteStream {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock(&self.inner);
         match &mut *guard {
             ResponseBodyInner::Buffered(b) => match b.take() {
                 Some(bytes) if !bytes.is_empty() => {
@@ -281,7 +282,7 @@ impl ResponseBody {
     /// Reads the entire response body into memory.
     pub async fn read_all(&self) -> Result<Bytes, HttpError> {
         let taken = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock(&self.inner);
             match &mut *guard {
                 ResponseBodyInner::Buffered(b) => {
                     return Ok(b.take().unwrap_or_default());

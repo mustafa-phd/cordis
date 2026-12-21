@@ -1,5 +1,6 @@
 //! Native `cordis-server` and `cordis-http` integration for `cordis-server-proxy`.
 
+use cordis_core::lock::{read, write};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -45,13 +46,13 @@ impl ProxyHandle {
     /// In-flight HTTP requests and already-open WebSockets continue using the policy captured when they started.
     pub fn update(&self, config: ProxyConfig) -> Result<(), ProxyError> {
         let next = Arc::new(Policy::new(&config)?);
-        *self.policy.write().unwrap() = next;
+        *write(&self.policy) = next;
         Ok(())
     }
 
     /// Returns a snapshot of the currently active [`Policy`].
     pub fn policy(&self) -> Arc<Policy> {
-        Arc::clone(&self.policy.read().unwrap())
+        Arc::clone(&read(&self.policy))
     }
 
     /// Unregisters both HTTP and WebSocket proxy routes (idempotent).
@@ -86,7 +87,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
         let prefix = http_prefix.clone();
         let http = http_client.clone();
         Box::pin(async move {
-            let policy = Arc::clone(&policy_cell.read().unwrap());
+            let policy = Arc::clone(&read(&policy_cell));
             let Some(url) = policy.locate(req.path(), req.url(), &prefix, &["http", "https"])
             else {
                 return Ok(Some(
@@ -204,7 +205,7 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
         let prefix = ws_prefix.clone();
         let http = ws_http.clone();
         Box::pin(async move {
-            let policy = Arc::clone(&policy_cell.read().unwrap());
+            let policy = Arc::clone(&read(&policy_cell));
             let Some(mut ws_url) = policy.locate(
                 req.path(),
                 req.url(),

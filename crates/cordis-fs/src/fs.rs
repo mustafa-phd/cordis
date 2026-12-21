@@ -1497,6 +1497,7 @@ impl Fs {
 mod tests {
     use super::*;
     use crate::watcher::WatchDisposer;
+    use cordis_core::lock::lock;
 
     struct MockProvider {
         ops: SupportedOps,
@@ -1698,7 +1699,7 @@ mod tests {
         let errors = Arc::new(Mutex::new(Vec::new()));
         let errors_clone = Arc::clone(&errors);
         let _unsub = watcher.on_error(move |err| {
-            errors_clone.lock().unwrap().push(err);
+            lock(&errors_clone).push(err);
         });
 
         first_guard.unmount();
@@ -1706,7 +1707,7 @@ mod tests {
         let no_watch_provider = MockProvider::with_ops(SupportedOps::default());
         let _second_guard = fs.mount("mock:", no_watch_provider).unwrap();
 
-        let captured = errors.lock().unwrap();
+        let captured = lock(&errors);
         assert_eq!(captured.len(), 1);
         assert_not_supported(captured[0].clone(), "mock:///watched", "mock:", "watch");
     }
@@ -1798,7 +1799,7 @@ mod tests {
         fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
             Box::pin(async move {
                 let mut key = Self::norm(&url);
-                let state = self.state.lock().unwrap();
+                let state = lock(&self.state);
                 if let Some(target) = state.links.get(&key) {
                     if !follow {
                         return Ok(Stats {
@@ -1840,7 +1841,7 @@ mod tests {
         fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<crate::provider::DirEntryStream>> {
             Box::pin(async move {
                 let raw = Self::norm(&url);
-                let state = self.state.lock().unwrap();
+                let state = lock(&self.state);
                 let resolved = Self::resolve_link_path(&state, &raw);
                 let prefix = format!("{}/", resolved.trim_end_matches('/'));
                 let mut items = Vec::new();
@@ -1876,7 +1877,7 @@ mod tests {
         fn mkdir(&self, url: Url, _recursive: bool) -> BoxFuture<'_, FsResult<()>> {
             Box::pin(async move {
                 let key = Self::norm(&url);
-                self.state.lock().unwrap().entries.insert(key, None);
+                lock(&self.state).entries.insert(key, None);
                 Ok(())
             })
         }
@@ -1920,7 +1921,7 @@ mod tests {
                     ));
                 }
 
-                let mut state = self.state.lock().unwrap();
+                let mut state = lock(&self.state);
                 if exclusive && state.entries.contains_key(&dest_key) {
                     return Err(FsError::new(
                         FsErrorCode::AlreadyExists,
@@ -1942,16 +1943,9 @@ mod tests {
         fn readlink(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::ReadlinkResult>> {
             Box::pin(async move {
                 let key = Self::norm(&url);
-                let target = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .links
-                    .get(&key)
-                    .cloned()
-                    .ok_or_else(|| {
-                        FsError::new(FsErrorCode::NotFound, Some(url), "missing link")
-                    })?;
+                let target = lock(&self.state).links.get(&key).cloned().ok_or_else(|| {
+                    FsError::new(FsErrorCode::NotFound, Some(url), "missing link")
+                })?;
                 Ok(crate::entry::ReadlinkResult { target })
             })
         }
@@ -1959,7 +1953,7 @@ mod tests {
         fn symlink(&self, target: String, url: Url) -> BoxFuture<'_, FsResult<()>> {
             Box::pin(async move {
                 let key = Self::norm(&url);
-                self.state.lock().unwrap().links.insert(key, target);
+                lock(&self.state).links.insert(key, target);
                 Ok(())
             })
         }
@@ -2001,7 +1995,7 @@ mod tests {
             provider.peak()
         );
         {
-            let state = provider.state.lock().unwrap();
+            let state = lock(&provider.state);
             for i in 0..40 {
                 assert_eq!(
                     state.entries.get(&format!("/dest/f{i:02}.txt")),
@@ -2049,7 +2043,7 @@ mod tests {
             "nested peak {} exceeded {COPY_DIRECTORY_CONCURRENCY}",
             nested_provider.peak()
         );
-        let nested_state = nested_provider.state.lock().unwrap();
+        let nested_state = lock(&nested_provider.state);
         for d in 0..20 {
             for f in 0..3 {
                 assert_eq!(
@@ -2098,7 +2092,7 @@ mod tests {
         .unwrap();
 
         {
-            let state = provider.state.lock().unwrap();
+            let state = lock(&provider.state);
             assert_eq!(
                 state.entries.get("/dest/plain.txt"),
                 Some(&Some("plain".to_owned()))
@@ -2400,7 +2394,7 @@ mod tests {
 
         fn stat(&self, url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
             Box::pin(async move {
-                let files = self.files.lock().unwrap();
+                let files = lock(&self.files);
                 match files.get(url.path()) {
                     Some(bytes) => Ok(Stats {
                         entry_type: EntryType::File,
@@ -2440,17 +2434,14 @@ mod tests {
                     }
                 }
                 let data = crate::provider::collect_stream(body).await?;
-                self.files
-                    .lock()
-                    .unwrap()
-                    .insert(url.path().to_owned(), data);
+                lock(&self.files).insert(url.path().to_owned(), data);
                 Ok(WriteResult::default())
             })
         }
 
         fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
             Box::pin(async move {
-                let mut files = self.files.lock().unwrap();
+                let mut files = lock(&self.files);
                 let data = files
                     .remove(src.path())
                     .ok_or_else(|| FsError::new(FsErrorCode::NotFound, Some(src), "missing"))?;
@@ -2461,7 +2452,7 @@ mod tests {
 
         fn remove(&self, url: Url, _recursive: bool) -> BoxFuture<'_, FsResult<()>> {
             Box::pin(async move {
-                self.files.lock().unwrap().remove(url.path());
+                lock(&self.files).remove(url.path());
                 Ok(())
             })
         }
@@ -2486,7 +2477,7 @@ mod tests {
             direct.write_calls.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        assert_eq!(direct.files.lock().unwrap().get("/out.bin"), Some(&payload));
+        assert_eq!(lock(&direct.files).get("/out.bin"), Some(&payload));
 
         // 2. Native atomic write (caps.atomic == true) is also non-staged.
         let native_atomic = StagingWriteProvider::new(true, 0);
@@ -2510,10 +2501,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        assert_eq!(
-            native_atomic.files.lock().unwrap().get("/out.bin"),
-            Some(&payload)
-        );
+        assert_eq!(lock(&native_atomic.files).get("/out.bin"), Some(&payload));
 
         // 3. Staged atomic fallback (options.atomic && !caps.atomic) retries a collision and preserves payload.
         let staged = StagingWriteProvider::new(false, 1);
@@ -2536,6 +2524,6 @@ mod tests {
             2,
             "expected 1 simulated collision + 1 successful staged write"
         );
-        assert_eq!(staged.files.lock().unwrap().get("/out.bin"), Some(&payload));
+        assert_eq!(lock(&staged.files).get("/out.bin"), Some(&payload));
     }
 }

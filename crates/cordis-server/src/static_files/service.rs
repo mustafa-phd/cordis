@@ -1,5 +1,6 @@
 //! Native `std:server` + `std:fs` static file middleware implementation.
 
+use cordis_core::lock::{lock, read, write};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -293,14 +294,14 @@ where
                     return;
                 }
                 let task = {
-                    let mut guard = slots.lock().unwrap();
+                    let mut guard = lock(&slots);
                     guard[idx].take()
                 };
                 let Some(task) = task else {
                     return;
                 };
                 let value = task().await;
-                let mut res_guard = results.lock().unwrap();
+                let mut res_guard = lock(&results);
                 res_guard[idx] = Some(value);
                 if !stopped.load(Ordering::Acquire) && should_stop(&res_guard) {
                     stopped.store(true, Ordering::Release);
@@ -311,7 +312,7 @@ where
     }
 
     futures_util::future::join_all(workers).await;
-    let mut guard = results.lock().unwrap();
+    let mut guard = lock(&results);
     std::mem::take(&mut *guard)
 }
 
@@ -347,7 +348,7 @@ impl StaticState {
     }
 
     fn invalidate_canonical_root(&self, expected_gen: Option<u64>) {
-        let mut cache = self.canonical_root_cache.write().unwrap();
+        let mut cache = write(&self.canonical_root_cache);
         match expected_gen {
             None => cache.entry = None,
             Some(gen_id) => {
@@ -360,7 +361,7 @@ impl StaticState {
 
     fn get_canonical_root(self: &Arc<Self>) -> (u64, CanonicalRootLookup) {
         {
-            let cache = self.canonical_root_cache.read().unwrap();
+            let cache = read(&self.canonical_root_cache);
             if let Some((gen_id, ref entry)) = cache.entry {
                 return match entry {
                     CanonicalRootEntry::Ready(url) => {
@@ -372,7 +373,7 @@ impl StaticState {
                 };
             }
         }
-        let mut cache = self.canonical_root_cache.write().unwrap();
+        let mut cache = write(&self.canonical_root_cache);
         if let Some((gen_id, ref entry)) = cache.entry {
             return match entry {
                 CanonicalRootEntry::Ready(url) => {
@@ -396,7 +397,7 @@ impl StaticState {
                     }
                     canonical.set_path(&p);
                     let arc_url = Arc::new(canonical);
-                    let mut guard = state.canonical_root_cache.write().unwrap();
+                    let mut guard = write(&state.canonical_root_cache);
                     if guard.entry.as_ref().is_some_and(|(g, _)| *g == gen_id) {
                         guard.entry =
                             Some((gen_id, CanonicalRootEntry::Ready(Arc::clone(&arc_url))));
@@ -603,11 +604,7 @@ impl StaticState {
         }
 
         let now = Instant::now();
-        let cached_entry =
-            self.sidecar_cache
-                .read()
-                .unwrap()
-                .get_valid(url.as_str(), base_stats, now);
+        let cached_entry = read(&self.sidecar_cache).get_valid(url.as_str(), base_stats, now);
 
         let mut to_probe: [Option<PrecompressedEncoding>; 2] = [None, None];
         let mut probe_len = 0usize;
@@ -652,12 +649,7 @@ impl StaticState {
         }
 
         let store_now = Instant::now();
-        self.sidecar_cache.write().unwrap().upsert(
-            url.as_str().to_owned(),
-            base_stats,
-            store_now,
-            &probed,
-        );
+        write(&self.sidecar_cache).upsert(url.as_str().to_owned(), base_stats, store_now, &probed);
 
         for &enc in &candidates {
             if let Some((_, SidecarSlot::Present { canonical, stats })) =
@@ -693,7 +685,7 @@ impl StaticState {
             Err(err) if err.code == FsErrorCode::VersionMismatch => {
                 let mut last_err = err;
                 for _ in 0..MAX_VERSION_MISMATCH_RETRIES {
-                    self.sidecar_cache.write().unwrap().invalidate(url.as_str());
+                    write(&self.sidecar_cache).invalidate(url.as_str());
                     let fresh_stats = match self.fs.stat(url.clone(), StatOptions::default()).await
                     {
                         Ok(s) => s,

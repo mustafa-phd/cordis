@@ -4,6 +4,7 @@
 //! `Accept`-negotiated `application/x-postcard` / `application/json` serialization for
 //! [`HealthReport`].
 
+use cordis_core::lock::{read, write};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -43,7 +44,7 @@ impl HealthRegistry {
     /// Registers a named readiness indicator and returns its unique registration ID.
     pub fn register(&self, name: impl Into<String>, check: HealthIndicatorFn) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.indicators.write().unwrap().insert(
+        write(&self.indicators).insert(
             id,
             HealthIndicatorEntry {
                 name: name.into(),
@@ -55,17 +56,17 @@ impl HealthRegistry {
 
     /// Unregisters a previously registered indicator by ID.
     pub fn unregister(&self, id: u64) -> bool {
-        self.indicators.write().unwrap().remove(&id).is_some()
+        write(&self.indicators).remove(&id).is_some()
     }
 
     /// Returns the number of currently registered readiness indicators.
     pub fn len(&self) -> usize {
-        self.indicators.read().unwrap().len()
+        read(&self.indicators).len()
     }
 
     /// Returns `true` when no readiness indicators are registered.
     pub fn is_empty(&self) -> bool {
-        self.indicators.read().unwrap().is_empty()
+        read(&self.indicators).is_empty()
     }
 
     /// Evaluates all registered readiness indicators concurrently with an optional per-indicator
@@ -75,7 +76,7 @@ impl HealthRegistry {
         use std::time::{Duration, Instant};
 
         let mut snapshot: Vec<(u64, String, HealthIndicatorFn)> = {
-            let guard = self.indicators.read().unwrap();
+            let guard = read(&self.indicators);
             guard
                 .iter()
                 .map(|(&id, entry)| (id, entry.name.clone(), Arc::clone(&entry.check)))
@@ -126,7 +127,7 @@ impl HealthRegistry {
     #[cfg(target_arch = "wasm32")]
     pub async fn evaluate_all(&self, _timeout_ms: u64) -> HealthReport {
         let mut snapshot: Vec<(u64, String, HealthIndicatorFn)> = {
-            let guard = self.indicators.read().unwrap();
+            let guard = read(&self.indicators);
             guard
                 .iter()
                 .map(|(&id, entry)| (id, entry.name.clone(), Arc::clone(&entry.check)))

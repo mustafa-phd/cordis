@@ -4,6 +4,7 @@ use crate::events::{
     EventEmitter, EventEmitterInner, EventKey, EventOptions, SupportsSyncListener, SyncMode,
 };
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, SleepFn};
+use crate::lock::{read, write};
 use crate::reflect::{ServiceRegistry, ServiceRegistryInner};
 use crate::scheduler::{FlushFuture, Scheduler, Spawner, TickFuture};
 use crate::scoped::Scoped;
@@ -126,30 +127,30 @@ impl RootState {
     }
     pub(crate) fn get_or_create_root_realm(&self, name: &str) -> RealmId {
         {
-            let realms = self.root_realms.read().unwrap();
+            let realms = read(&self.root_realms);
             if let Some(&realm) = realms.get(name) {
                 return realm;
             }
         }
-        let mut realms = self.root_realms.write().unwrap();
+        let mut realms = write(&self.root_realms);
         *realms.entry(name.to_owned()).or_default()
     }
 
     pub(crate) fn get_root_realm(&self, name: &str) -> Option<RealmId> {
-        let realms = self.root_realms.read().unwrap();
+        let realms = read(&self.root_realms);
         realms.get(name).copied()
     }
 
     pub(crate) fn get_or_create_root_realm_typed<S: Service>(&self) -> RealmId {
         let type_id = TypeId::of::<S>();
         {
-            let typed = self.root_realms_typed.read().unwrap();
+            let typed = read(&self.root_realms_typed);
             if let Some(&realm) = typed.get(&type_id) {
                 return realm;
             }
         }
         let realm = self.get_or_create_root_realm(S::NAME);
-        let mut typed = self.root_realms_typed.write().unwrap();
+        let mut typed = write(&self.root_realms_typed);
         typed.insert(type_id, realm);
         realm
     }
@@ -157,7 +158,7 @@ impl RootState {
     pub(crate) fn get_root_realm_typed<S: Service>(&self) -> Option<RealmId> {
         let type_id = TypeId::of::<S>();
         {
-            let typed = self.root_realms_typed.read().unwrap();
+            let typed = read(&self.root_realms_typed);
             if let Some(&realm) = typed.get(&type_id) {
                 return Some(realm);
             }
@@ -171,7 +172,7 @@ impl RootState {
     /// - `Some(Duration::ZERO)` explicitly disables the timeout for this fiber.
     /// - `Some(d)` with `d > 0` overrides the root default.
     pub(crate) fn resolve_fiber_options(&self, mut options: FiberOptions) -> FiberOptions {
-        let cfg = self.timeouts.read().unwrap();
+        let cfg = read(&self.timeouts);
         options.apply_timeout = match options.apply_timeout {
             None => cfg.apply_timeout,
             Some(d) if d.is_zero() => None,
@@ -282,39 +283,39 @@ impl Context {
 
     /// Returns the root default component activation (`apply`) timeout, or `None` if disabled.
     pub fn apply_timeout(&self) -> Option<Duration> {
-        self.inner.root.timeouts.read().unwrap().apply_timeout
+        read(&self.inner.root.timeouts).apply_timeout
     }
 
     /// Sets the root default component activation (`apply`) timeout for newly spawned fibers.
     /// Passing `None` or `Some(Duration::ZERO)` disables the default `apply` timeout.
     pub fn set_apply_timeout(&self, timeout: Option<Duration>) {
-        self.inner.root.timeouts.write().unwrap().apply_timeout = normalize_timeout(timeout);
+        write(&self.inner.root.timeouts).apply_timeout = normalize_timeout(timeout);
     }
 
     /// Returns the root default fiber teardown (`dispose`) timeout, or `None` if disabled.
     pub fn dispose_timeout(&self) -> Option<Duration> {
-        self.inner.root.timeouts.read().unwrap().dispose_timeout
+        read(&self.inner.root.timeouts).dispose_timeout
     }
 
     /// Sets the root default fiber teardown (`dispose`) timeout for newly spawned fibers.
     /// Passing `None` or `Some(Duration::ZERO)` disables the default `dispose` timeout.
     pub fn set_dispose_timeout(&self, timeout: Option<Duration>) {
-        self.inner.root.timeouts.write().unwrap().dispose_timeout = normalize_timeout(timeout);
+        write(&self.inner.root.timeouts).dispose_timeout = normalize_timeout(timeout);
     }
 
     /// Returns the root default [`SleepFn`] timer factory, if configured.
     pub fn sleep(&self) -> Option<SleepFn> {
-        self.inner.root.timeouts.read().unwrap().sleep.clone()
+        read(&self.inner.root.timeouts).sleep.clone()
     }
 
     /// Sets the root default [`SleepFn`] timer factory inherited by child fibers.
     pub fn set_sleep(&self, sleep: Option<SleepFn>) {
-        self.inner.root.timeouts.write().unwrap().sleep = sleep;
+        write(&self.inner.root.timeouts).sleep = sleep;
     }
 
     /// Disables both default `apply` and `dispose` timeouts on this root context.
     pub fn disable_timeouts(&self) {
-        let mut cfg = self.inner.root.timeouts.write().unwrap();
+        let mut cfg = write(&self.inner.root.timeouts);
         cfg.apply_timeout = None;
         cfg.dispose_timeout = None;
     }
