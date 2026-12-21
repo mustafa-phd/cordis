@@ -1,0 +1,260 @@
+use std::time::Duration;
+
+use cordis_cli::{NativeRuntime, WorkerConfig};
+use cordis_core::FiberState;
+use cordis_logger::LoggerService;
+use cordis_wasm_host::encode_postcard;
+
+use crate::harness::{BuildMeta, TempWorkspace, build_config_echo_wasm, build_static_wasm};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_dir_watcher_refcounting_and_parallel_wasm_reloads() {
+    use cordis_wasm_host::encode_postcard;
+
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+    struct RevPayload {
+        rev: u32,
+    }
+
+    let ws = TempWorkspace::new("shared-dir-parallel");
+    let plugins_dir = ws.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    const PLUGIN_COUNT: usize = 8;
+    let mut yml = String::new();
+    let mut wasm_paths = Vec::with_capacity(PLUGIN_COUNT);
+    for idx in 0..PLUGIN_COUNT {
+        let wasm_path = plugins_dir.join(format!("mod_{idx}.wasm"));
+        let bytes = build_static_wasm(&encode_postcard(&RevPayload { rev: 1 }).unwrap());
+        std::fs::write(&wasm_path, &bytes).unwrap();
+        wasm_paths.push(std::fs::canonicalize(&wasm_path).unwrap());
+        yml.push_str(&format!(
+            "- id: mod_{idx}\n  name: ./plugins/mod_{idx}.wasm\n"
+        ));
+    }
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, &yml).unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("shared-watch");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot 8 plugins in shared directory");
+    assert_eq!(runtime.watched_wasm_count(), PLUGIN_COUNT);
+    assert_eq!(
+        runtime.watched_dir_count(),
+        1,
+        "all 8 plugins in the same directory must share exactly 1 directory watcher"
+    );
+
+    let read_rev = |rt: &NativeRuntime, path: &std::path::Path| -> u32 {
+        let obs = rt.latest_wasm_observer(path).expect("tracked observer");
+        let payload: RevPayload = obs
+            .latest_handle()
+            .expect("live handle")
+            .decode_init_output()
+            .expect("decode rev");
+        payload.rev
+    };
+    for path in &wasm_paths {
+        assert_eq!(read_rev(&runtime, path), 1);
+    }
+
+    // Update all 8 plugins in one batch to exercise bounded parallel reloads.
+    let v2_bytes = build_static_wasm(&encode_postcard(&RevPayload { rev: 2 }).unwrap());
+    for path in &wasm_paths {
+        std::fs::write(path, &v2_bytes).unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline
+        && wasm_paths.iter().any(|p| read_rev(&runtime, p) != 2)
+    {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    for (idx, path) in wasm_paths.iter().enumerate() {
+        assert_eq!(
+            read_rev(&runtime, path),
+            2,
+            "plugin mod_{idx} should hot-reload to rev 2"
+        );
+    }
+    assert!(
+        runtime.wasm_reload_count() >= PLUGIN_COUNT as u64,
+        "expected at least {PLUGIN_COUNT} reloads, got {}",
+        runtime.wasm_reload_count()
+    );
+
+    // Rapid same-path writes coalesce cleanly to the latest revision (rev 4).
+    let v3_bytes = build_static_wasm(&encode_postcard(&RevPayload { rev: 3 }).unwrap());
+    let v4_bytes = build_static_wasm(&encode_postcard(&RevPayload { rev: 4 }).unwrap());
+    std::fs::write(&wasm_paths[0], &v3_bytes).unwrap();
+    std::fs::write(&wasm_paths[0], &v4_bytes).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && read_rev(&runtime, &wasm_paths[0]) != 4 {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    assert_eq!(read_rev(&runtime, &wasm_paths[0]), 4);
+
+    // Removing all plugins from cordis.yml must release the shared directory watcher (refcount -> 0).
+    std::fs::write(&config_path, "[]\n").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && runtime.watched_wasm_count() > 0 {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    assert_eq!(runtime.watched_wasm_count(), 0);
+    assert_eq!(
+        runtime.watched_dir_count(),
+        0,
+        "shared directory watcher must be disposed once the last plugin in that directory is removed"
+    );
+
+    runtime.shutdown(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_shutdown_delivers_sigterm_and_orders_two_phase_hooks() {
+    let ws = TempWorkspace::new("shutdown-hooks");
+    let echo_path = ws.path().join("echo.wasm");
+    let preload_path = ws.path().join("preload.wasm");
+    let config_path = ws.path().join("cordis.yml");
+
+    let preload_meta = BuildMeta {
+        tag: "preloaded".to_owned(),
+        rev: 2,
+    };
+    std::fs::write(&echo_path, build_config_echo_wasm()).unwrap();
+    std::fs::write(
+        &preload_path,
+        build_static_wasm(&encode_postcard(&preload_meta).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        &config_path,
+        "- id: echo\n  name: ./echo.wasm\n  config:\n    greeting: shutdown-test\n",
+    )
+    .unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test");
+
+    let config = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: false,
+        wasm_plugins: vec!["./preload.wasm".to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&config, &logger)
+        .await
+        .expect("runtime should boot cleanly");
+
+    let canonical_echo = std::fs::canonicalize(&echo_path).unwrap();
+    let decl_tracker = runtime
+        .include()
+        .wasm_plugins()
+        .get(&canonical_echo)
+        .expect("declarative wasm plugin recorded")
+        .observer
+        .drop_tracker()
+        .clone();
+    let preloaded = &runtime.preloaded_plugins()[0];
+    let preload_tracker = preloaded.observer.drop_tracker().clone();
+    let preloaded_fiber = preloaded.fiber.clone();
+
+    let trace: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let trace_before = std::sync::Arc::clone(&trace);
+    let decl_before = decl_tracker.clone();
+    let preload_before = preload_tracker.clone();
+    let fiber_before = preloaded_fiber.clone();
+    runtime
+        .ctx()
+        .before_shutdown(move |sig| {
+            let sig_owned = sig.map(str::to_owned);
+            async move {
+                assert_eq!(sig_owned.as_deref(), Some("SIGTERM"));
+                assert_eq!(
+                    fiber_before.state(),
+                    FiberState::Active,
+                    "preloaded fiber must still be Active during before_shutdown"
+                );
+                assert!(
+                    !preload_before.all_dropped(),
+                    "preloaded Wasmtime Store must still be alive during before_shutdown"
+                );
+                assert!(
+                    !decl_before.all_dropped(),
+                    "declarative Wasmtime Store must still be alive during before_shutdown"
+                );
+                trace_before
+                    .lock()
+                    .unwrap()
+                    .push(format!("before:{}", sig_owned.unwrap_or_default()));
+                Ok(())
+            }
+        })
+        .expect("register before_shutdown");
+
+    let trace_on = std::sync::Arc::clone(&trace);
+    let decl_on = decl_tracker.clone();
+    let preload_on = preload_tracker.clone();
+    let fiber_on = preloaded_fiber.clone();
+    runtime
+        .ctx()
+        .on_shutdown(move |sig| {
+            let sig_owned = sig.map(str::to_owned);
+            async move {
+                assert_eq!(sig_owned.as_deref(), Some("SIGTERM"));
+                assert_eq!(
+                    fiber_on.state(),
+                    FiberState::Disposed,
+                    "preloaded fiber must be Disposed before on_shutdown runs"
+                );
+                assert!(
+                    preload_on.all_dropped(),
+                    "preloaded Wasmtime Store must be dropped before on_shutdown runs"
+                );
+                assert!(
+                    decl_on.all_dropped(),
+                    "declarative Wasmtime Store must be dropped before on_shutdown runs"
+                );
+                trace_on
+                    .lock()
+                    .unwrap()
+                    .push(format!("on:{}", sig_owned.unwrap_or_default()));
+                Ok(())
+            }
+        })
+        .expect("register on_shutdown");
+
+    runtime
+        .shutdown(Some(cordis_cli::SignalKind::SigTerm))
+        .await;
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["before:SIGTERM".to_owned(), "on:SIGTERM".to_owned()]
+    );
+}

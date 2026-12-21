@@ -1,0 +1,408 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Instant;
+
+use cordis_core::integrity::MlDsa65SecretKey;
+use cordis_wasm_host::WasmSignatureEnvelope;
+use futures_util::stream::{self, StreamExt};
+use tokio::process::Command;
+
+use super::types::{
+    BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
+    ResolvedPluginBuild, canonicalize_best_effort, default_build_concurrency,
+    load_plugin_builds_from_file, next_cordis_tmp_name,
+};
+use crate::cli::BuildOptions;
+use crate::config::validate_wasm_plugin_path;
+use crate::diagnostics::WASM_MAGIC_HEADER;
+use crate::integrity_cli::load_secret_key;
+
+/// Validates and atomically writes `bytes` to `dest` (`.wasm` only, `\0asm` header required).
+///
+/// Writes to a `.cordis-<12 hex>.tmp` staging file in `dest`'s parent directory (automatically
+/// ignored by `cordis-fs` watchers) and atomically renames it into place so `WasmHmr` observes
+/// a complete, rollback-safe `.wasm` artifact.
+pub async fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> Result<(), BuildError> {
+    let dest_str = dest.to_string_lossy();
+    validate_wasm_plugin_path(&dest_str)?;
+
+    if bytes.len() < WASM_MAGIC_HEADER.len() || bytes[..4] != WASM_MAGIC_HEADER {
+        return Err(BuildError::InvalidArtifact {
+            plugin_id: dest_str.into_owned(),
+            path: dest.to_path_buf(),
+            reason: "artifact does not start with valid WebAssembly \\0asm magic header"
+                .to_string(),
+        });
+    }
+
+    atomic_write_bytes(dest, bytes, "WASM artifact").await
+}
+
+async fn atomic_write_bytes(dest: &Path, bytes: &[u8], label: &str) -> Result<(), BuildError> {
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        tokio::fs::create_dir_all(dir).await.map_err(|err| {
+            BuildError::Io(format!(
+                "failed to create output directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+    }
+
+    let tmp_name = next_cordis_tmp_name();
+    let tmp_path = match parent {
+        Some(dir) => dir.join(&tmp_name),
+        None => PathBuf::from(&tmp_name),
+    };
+
+    if let Err(err) = tokio::fs::write(&tmp_path, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(BuildError::Io(format!(
+            "failed to write temporary {label} {}: {err}",
+            tmp_path.display()
+        )));
+    }
+
+    if let Err(err) = tokio::fs::rename(&tmp_path, dest).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(BuildError::Io(format!(
+            "failed to atomically replace {label} {}: {err}",
+            dest.display()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Signs `wasm_bytes` with `secret_key` and atomically writes the `postcard`-encoded
+/// detached `.wasm.sig` sidecar alongside `wasm_path`.
+pub async fn atomic_write_wasm_signature(
+    wasm_path: &Path,
+    wasm_bytes: &[u8],
+    secret_key: &MlDsa65SecretKey,
+    plugin_name: Option<String>,
+) -> Result<PathBuf, BuildError> {
+    let envelope =
+        WasmSignatureEnvelope::sign(secret_key, wasm_bytes, plugin_name).map_err(|err| {
+            BuildError::Io(format!(
+                "failed to sign WASM artifact {}: {err}",
+                wasm_path.display()
+            ))
+        })?;
+    let sig_bytes = envelope.to_postcard().map_err(|err| {
+        BuildError::Io(format!(
+            "failed to encode ML-DSA-65 signature envelope for {}: {err}",
+            wasm_path.display()
+        ))
+    })?;
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(wasm_path);
+    atomic_write_bytes(&sig_path, &sig_bytes, "WASM signature sidecar").await?;
+    Ok(sig_path)
+}
+
+/// Compiles a single resolved plugin using `tokio::process::Command` with explicit `argv`
+/// (never a shell) and validates/replaces its `.wasm` output atomically.
+pub async fn build_single_plugin(spec: &ResolvedPluginBuild) -> PluginBuildOutcome {
+    build_single_plugin_with_signing(spec, None).await
+}
+
+/// Compiles a single resolved plugin and, when `signing_key` is provided, atomically writes
+/// a detached `postcard`-encoded ML-DSA-65 `.wasm.sig` sidecar alongside the `.wasm` output.
+pub async fn build_single_plugin_with_signing(
+    spec: &ResolvedPluginBuild,
+    signing_key: Option<&MlDsa65SecretKey>,
+) -> PluginBuildOutcome {
+    // Re-enforce WASM-only policy right before spawning any compiler process.
+    validate_wasm_plugin_path(&spec.output_path.to_string_lossy())?;
+    if let Some(ref art) = spec.artifact_path {
+        validate_wasm_plugin_path(&art.to_string_lossy())?;
+    }
+
+    let Some(program) = spec.command_argv.first() else {
+        return Err(BuildError::Config(format!(
+            "plugin {:?} has an empty build command argv",
+            spec.id
+        )));
+    };
+    if program.trim().is_empty() {
+        return Err(BuildError::Config(format!(
+            "plugin {:?} build command program (argv[0]) cannot be empty",
+            spec.id
+        )));
+    }
+
+    let started = Instant::now();
+    let mut cmd = Command::new(program);
+    cmd.args(&spec.command_argv[1..])
+        .current_dir(&spec.source_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = cmd.output().await.map_err(|err| BuildError::Spawn {
+        plugin_id: spec.id.clone(),
+        program: program.clone(),
+        message: err.to_string(),
+    })?;
+
+    if !output.status.success() {
+        return Err(BuildError::CompileFailed {
+            plugin_id: spec.id.clone(),
+            exit_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    let bytes_written = finalize_wasm_artifact(spec, signing_key).await?;
+
+    Ok(PluginBuildSuccess {
+        plugin_id: spec.id.clone(),
+        output_path: spec.output_path.clone(),
+        duration: started.elapsed(),
+        bytes_written,
+    })
+}
+
+async fn finalize_wasm_artifact(
+    spec: &ResolvedPluginBuild,
+    signing_key: Option<&MlDsa65SecretKey>,
+) -> Result<usize, BuildError> {
+    let produced_path = if let Some(ref art) = spec.artifact_path {
+        art.clone()
+    } else if spec.uses_default_cargo {
+        discover_cargo_wasm_artifact(spec).await?
+    } else {
+        spec.output_path.clone()
+    };
+
+    validate_wasm_plugin_path(&produced_path.to_string_lossy())?;
+
+    let bytes =
+        tokio::fs::read(&produced_path)
+            .await
+            .map_err(|err| BuildError::InvalidArtifact {
+                plugin_id: spec.id.clone(),
+                path: produced_path.clone(),
+                reason: format!("failed to read compiled .wasm artifact: {err}"),
+            })?;
+
+    if bytes.len() < WASM_MAGIC_HEADER.len() || bytes[..4] != WASM_MAGIC_HEADER {
+        return Err(BuildError::InvalidArtifact {
+            plugin_id: spec.id.clone(),
+            path: produced_path,
+            reason:
+                "compiled output is not a valid WebAssembly binary (missing \\0asm magic header)"
+                    .to_string(),
+        });
+    }
+
+    // Write the detached `.wasm.sig` sidecar atomically BEFORE replacing the `.wasm` artifact
+    // so hot-reload watchers never observe a `.wasm` binary with a missing or stale signature.
+    if let Some(secret_key) = signing_key {
+        atomic_write_wasm_signature(&spec.output_path, &bytes, secret_key, Some(spec.id.clone()))
+            .await?;
+    }
+
+    let same_file =
+        canonicalize_best_effort(&produced_path) == canonicalize_best_effort(&spec.output_path);
+    if !same_file {
+        atomic_write_wasm(&spec.output_path, &bytes).await?;
+    }
+
+    Ok(bytes.len())
+}
+
+async fn discover_cargo_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<PathBuf, BuildError> {
+    let profile = if spec.release { "release" } else { "debug" };
+    let target_dir = spec
+        .source_dir
+        .join("target")
+        .join(&spec.target)
+        .join(profile);
+
+    if let Some(crate_name) = read_cargo_lib_or_package_name(&spec.source_dir.join("Cargo.toml")) {
+        let candidate = target_dir.join(format!("{}.wasm", crate_name.replace('-', "_")));
+        if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+            return Ok(candidate);
+        }
+    }
+
+    if let Ok(mut entries) = tokio::fs::read_dir(&target_dir).await {
+        let mut wasm_files = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wasm"))
+            {
+                wasm_files.push(path);
+            }
+        }
+        wasm_files.sort();
+        if wasm_files.len() == 1 {
+            return Ok(wasm_files.remove(0));
+        }
+    }
+
+    if tokio::fs::try_exists(&spec.output_path)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(spec.output_path.clone());
+    }
+
+    Err(BuildError::InvalidArtifact {
+        plugin_id: spec.id.clone(),
+        path: target_dir,
+        reason: "could not locate compiled .wasm artifact in Cargo target directory; set `artifact` if your crate outputs to a custom path".to_string(),
+    })
+}
+
+/// Zero-regex parser for `[lib] name = "..."` or `[package] name = "..."` in `Cargo.toml`.
+fn read_cargo_lib_or_package_name(manifest_path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(manifest_path).ok()?;
+    let mut section = "";
+    let mut package_name: Option<String> = None;
+    let mut lib_name: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim();
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            let trimmed = val.trim();
+            if let Some(unquoted) = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                && !unquoted.is_empty()
+            {
+                if section == "lib" {
+                    lib_name = Some(unquoted.to_string());
+                } else if section == "package" {
+                    package_name = Some(unquoted.to_string());
+                }
+            }
+        }
+    }
+
+    lib_name.or(package_name)
+}
+
+/// Compiles all resolved plugins in bounded parallel batches and returns outcomes in
+/// deterministic declaration order.
+pub async fn build_all_plugins(specs: &[ResolvedPluginBuild], jobs: Option<usize>) -> BuildSummary {
+    build_all_plugins_with_signing(specs, jobs, None).await
+}
+
+/// Compiles all resolved plugins in bounded parallel batches, optionally signing each output
+/// `.wasm` atomically with `signing_key`.
+pub async fn build_all_plugins_with_signing(
+    specs: &[ResolvedPluginBuild],
+    jobs: Option<usize>,
+    signing_key: Option<Arc<MlDsa65SecretKey>>,
+) -> BuildSummary {
+    if specs.is_empty() {
+        return BuildSummary {
+            results: Vec::new(),
+        };
+    }
+
+    let concurrency = jobs.unwrap_or_else(default_build_concurrency).max(1);
+    let mut indexed: Vec<(usize, PluginBuildOutcome)> = stream::iter(specs.iter().enumerate())
+        .map(|(idx, spec)| {
+            let signing_key = signing_key.clone();
+            async move {
+                (
+                    idx,
+                    build_single_plugin_with_signing(spec, signing_key.as_deref()).await,
+                )
+            }
+        })
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+
+    indexed.sort_by_key(|(idx, _)| *idx);
+    BuildSummary {
+        results: indexed.into_iter().map(|(_, outcome)| outcome).collect(),
+    }
+}
+
+/// Executes `cordis build [path]`, compiling all declared source plugins in parallel,
+/// optionally signing them with `--sign-key`, printing status/diagnostics, and returning
+/// an exit code (`0` on success, `1` on failure).
+pub async fn run_build(
+    options: &BuildOptions,
+    env_map: &BTreeMap<String, String>,
+) -> Result<i32, BuildError> {
+    let signing_key = match options.sign_key.as_deref() {
+        Some(key_path) => {
+            let sk = load_secret_key(Path::new(key_path)).map_err(BuildError::Config)?;
+            Some(Arc::new(sk))
+        }
+        None => None,
+    };
+    let run_opts = BuildRunOptions {
+        release: options.release,
+        target: options.target.clone(),
+        jobs: options.jobs,
+        ..BuildRunOptions::default()
+    };
+    let specs = load_plugin_builds_from_file(Path::new(&options.path), env_map, &[], &run_opts)?;
+    if specs.is_empty() {
+        println!(
+            "No source-backed WASM plugins declared in {}.",
+            options.path
+        );
+        return Ok(0);
+    }
+
+    let summary = build_all_plugins_with_signing(&specs, options.jobs, signing_key).await;
+    for outcome in &summary.results {
+        match outcome {
+            Ok(success) => {
+                println!(
+                    "Built {} -> {} ({} bytes in {}ms)",
+                    success.plugin_id,
+                    success.output_path.display(),
+                    success.bytes_written,
+                    success.duration.as_millis()
+                );
+            }
+            Err(err) => {
+                eprintln!("cordis build error: {err}");
+            }
+        }
+    }
+
+    if summary.is_ok() {
+        println!(
+            "Build succeeded: {} WASM plugin(s) compiled.",
+            summary.succeeded_count()
+        );
+        Ok(0)
+    } else {
+        eprintln!(
+            "Build failed: {} succeeded, {} failed.",
+            summary.succeeded_count(),
+            summary.failed_count()
+        );
+        Ok(1)
+    }
+}
