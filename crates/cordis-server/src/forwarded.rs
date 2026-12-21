@@ -282,4 +282,68 @@ mod tests {
         assert_eq!(decoded_res.protocol, "https");
         assert_eq!(decoded_res.hostname, "example.org");
     }
+
+    #[test]
+    fn forwarded_quoted_pair_handles_multibyte_utf8_trailing_backslash_and_ascii_escapes() {
+        let policy =
+            CompiledTrustProxy::compile(&TrustProxyConfig::Ranges(vec!["loopback".to_string()]))
+                .expect("policy should compile");
+
+        // 2-byte UTF-8 character after backslash must not panic and falls back safely.
+        let res_2byte = evaluate(
+            &policy,
+            Some("127.0.0.1"),
+            false,
+            [
+                ("host", "example.com"),
+                ("forwarded", "for=\"\\\u{00e9}\";proto=https"),
+            ],
+        );
+        assert_eq!(res_2byte.ip, "127.0.0.1");
+        assert_eq!(res_2byte.protocol, "https");
+        assert_eq!(res_2byte.hostname, "example.com");
+
+        // 4-byte UTF-8 character after backslash must not panic and keeps subsequent params aligned.
+        let res_4byte = evaluate(
+            &policy,
+            Some("127.0.0.1"),
+            false,
+            [
+                ("host", "example.com"),
+                ("forwarded", "for=\"\\\u{1f600}\";proto=https"),
+            ],
+        );
+        assert_eq!(res_4byte.ip, "127.0.0.1");
+        assert_eq!(res_4byte.protocol, "https");
+        assert_eq!(res_4byte.hostname, "example.com");
+
+        // Trailing unclosed backslash terminates cleanly as an unclosed quote (`None`).
+        let res_trailing = evaluate(
+            &policy,
+            Some("127.0.0.1"),
+            false,
+            [("host", "example.com"), ("forwarded", "for=\"\\")],
+        );
+        assert_eq!(res_trailing.ip, "127.0.0.1");
+        assert_eq!(res_trailing.protocol, "http");
+        assert_eq!(res_trailing.hostname, "example.com");
+
+        // Valid ASCII `\"` and `\\` escapes inside quoted strings preserve parser alignment.
+        let res_ascii = evaluate(
+            &policy,
+            Some("127.0.0.1"),
+            false,
+            [
+                ("host", "internal.local"),
+                (
+                    "forwarded",
+                    r#"by="proxy\\\"node";for="203.0.113.10";proto="https";host="edge.example.com""#,
+                ),
+            ],
+        );
+        assert_eq!(res_ascii.ip, "203.0.113.10");
+        assert_eq!(res_ascii.ips, vec!["127.0.0.1", "203.0.113.10"]);
+        assert_eq!(res_ascii.protocol, "https");
+        assert_eq!(res_ascii.hostname, "edge.example.com");
+    }
 }

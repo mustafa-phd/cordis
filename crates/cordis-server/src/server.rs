@@ -3654,9 +3654,27 @@ enum UpgradeAction {
 async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
     let url = ntex_req.uri().path_and_query().as_str().to_owned();
     let method = ntex_req.method().as_str().to_owned();
+    let body_limit = state.config.body_limit;
+
+    if state.config.max_header_bytes > 0
+        && request_header_bytes(&ntex_req) > state.config.max_header_bytes
+    {
+        if let Some((io, _codec)) = ntex_req.head().take_io() {
+            let err = ServerError::from(
+                HttpError::new(431, Some("Request Header Fields Too Large"))
+                    .with_code("REQUEST_HEADER_FIELDS_TOO_LARGE"),
+            );
+            let req = Request::new(method, url, Headers::new(), None, body_limit);
+            let (resp, _, _) = state.map_error(&req, &err);
+            let mut resp = resp.with_status_text("Request Header Fields Too Large");
+            resp.headers.set("connection", "close");
+            write_upgrade_rejection(io, &resp).await;
+        }
+        return;
+    }
+
     let headers = ntex_headers_to_headers(&ntex_req);
     let (req_id, _) = state.resolve_request_id(&headers);
-    let body_limit = state.config.body_limit;
     let req = Request::new(method, url, headers, None, body_limit).with_id(req_id);
     let ws_config = state.ws_config();
 

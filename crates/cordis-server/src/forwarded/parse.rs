@@ -101,16 +101,21 @@ fn parse_rfc7239_forwarded(headers: &[&str]) -> Vec<ParsedForwardedElement> {
                     while i < len {
                         let b = bytes[i];
                         if b == b'\\' && i + 1 < len {
-                            i += 1;
-                            out.push(bytes[i] as char);
-                            i += 1;
+                            if let Some(ch) = header[i + 1..].chars().next() {
+                                out.push(ch);
+                                i += 1 + ch.len_utf8();
+                            } else {
+                                break;
+                            }
                         } else if b == b'"' {
                             i += 1;
                             closed = true;
                             break;
                         } else {
                             // Preserve valid UTF-8 characters.
-                            let ch = header[i..].chars().next().unwrap();
+                            let Some(ch) = header[i..].chars().next() else {
+                                break;
+                            };
                             out.push(ch);
                             i += ch.len_utf8();
                         }
