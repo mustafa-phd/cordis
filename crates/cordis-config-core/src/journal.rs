@@ -1014,6 +1014,9 @@ impl TreeIndex {
         let id = item.spec_id();
         if let Some(id_str) = id {
             self.remove_node(id_str, parent);
+            if !self.tombstones.is_empty() {
+                self.tombstones.remove(&Some(id_str.to_string()));
+            }
         }
         if let Some(children) = item.group_members()
             && id.is_some()
@@ -2315,5 +2318,98 @@ mod tests {
         assert_eq!(journal.ledger().len(), 2_000);
         journal.verify_head().unwrap();
         journal.verify_ledger().unwrap();
+    }
+
+    fn sample_group(id: &str, members: Vec<ConfigValue>) -> ConfigValue {
+        ConfigValue::object(vec![
+            ("id".to_string(), ConfigValue::String(id.to_string())),
+            (
+                "name".to_string(),
+                ConfigValue::String(crate::value::GROUP_NAME.to_string()),
+            ),
+            (
+                "config".to_string(),
+                ConfigValue::RawValue(Box::new(ConfigValue::Array(members))),
+            ),
+        ])
+    }
+
+    #[test]
+    fn unindex_subtree_clears_stale_tombstones_on_group_remove_and_same_id_reinsert() {
+        let mut data = vec![sample_group(
+            "g1",
+            vec![sample_entry("c1", 80), sample_entry("c2", 81)],
+        )];
+        let mut index = TreeIndex::build(&data);
+
+        // Detach child c1 (records tombstone index 0 for group g1), then detach group g1.
+        assert!(index.detach_deferred(&mut data, "c1").is_some());
+        assert!(index.has_tombstones_in(Some("g1")));
+        assert!(index.detach_deferred(&mut data, "g1").is_some());
+        assert!(!index.has_tombstones_in(Some("g1")));
+
+        // Reinsert a fresh group with the same ID and live children before compaction.
+        let replacement = sample_group(
+            "g1",
+            vec![sample_entry("live1", 90), sample_entry("live2", 91)],
+        );
+        index.place(&mut data, replacement, None, None).unwrap();
+
+        // Compacting must not replay the stale slot-0 tombstone against the new group g1.
+        index.compact(&mut data);
+        assert_eq!(data.len(), 1);
+        let members = data[0].group_members().expect("g1 should remain a group");
+        let member_ids: Vec<Option<&str>> = members.iter().map(ConfigValue::spec_id).collect();
+        assert_eq!(member_ids, vec![Some("live1"), Some("live2")]);
+        assert_eq!(index.position_of("live1"), Some(0));
+        assert_eq!(index.position_of("live2"), Some(1));
+    }
+
+    #[test]
+    fn unindex_subtree_clears_descendant_tombstones_on_ancestor_remove_and_same_id_reinsert() {
+        let mut data = vec![sample_group(
+            "outer",
+            vec![sample_group(
+                "inner",
+                vec![sample_entry("gc1", 80), sample_entry("gc2", 81)],
+            )],
+        )];
+
+        // In a single journal: remove grandchild gc1 (tombstones slot 0 in "inner"),
+        // remove ancestor "outer" (unindexes "outer" and descendant "inner"),
+        // then reinsert "inner" at root with new live children.
+        let mut journal = Journal::new();
+        journal.set("gc1", JournalRecord::Remove);
+        journal.set("outer", JournalRecord::Remove);
+        journal.set(
+            "inner",
+            JournalRecord::Upsert {
+                created: true,
+                parent: ParentTarget::Root,
+                position: None,
+                changes: vec![
+                    (
+                        "name".to_string(),
+                        ChangeValue::Set(ConfigValue::String(crate::value::GROUP_NAME.to_string())),
+                    ),
+                    (
+                        "config".to_string(),
+                        ChangeValue::Set(ConfigValue::RawValue(Box::new(ConfigValue::Array(
+                            vec![sample_entry("fresh1", 100), sample_entry("fresh2", 101)],
+                        )))),
+                    ),
+                ],
+            },
+        );
+
+        let warnings = apply_journal(&mut data, &journal, |_, _| true);
+        assert!(warnings.is_empty());
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].spec_id(), Some("inner"));
+        let members = data[0]
+            .group_members()
+            .expect("reinserted inner should be a group");
+        let member_ids: Vec<Option<&str>> = members.iter().map(ConfigValue::spec_id).collect();
+        assert_eq!(member_ids, vec![Some("fresh1"), Some("fresh2")]);
     }
 }
