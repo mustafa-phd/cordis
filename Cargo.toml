@@ -41,6 +41,7 @@ futures-util = "0.3.34"
 getrandom = "0.4"
 httpdate = "1"
 libc = "0.2"
+memchr = "2"
 ntex = "4.13.2"
 percent-encoding = "2"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
