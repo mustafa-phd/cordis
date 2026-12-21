@@ -49,6 +49,6 @@ pub use policy::{ExitDecision, SupervisorPolicy, WorkerExitStatus};
 pub use supervisor::{Supervisor, SupervisorOutcome, WorkerLaunchSpec, WORKER_IPC_FLAG};
 #[cfg(not(target_arch = "wasm32"))]
 pub use worker::{
-    run_in_process, run_supervised_worker, run_supervised_worker_default, NativeRuntime,
-    PreloadedWasmPlugin,
+    format_startup_error, run_in_process, run_supervised_worker, run_supervised_worker_default,
+    NativeRuntime, PreloadedWasmPlugin,
 };

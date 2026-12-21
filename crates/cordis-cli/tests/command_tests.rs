@@ -490,3 +490,226 @@ fn resolve_ansi_respects_tty_and_no_color() {
     );
     assert!(String::from_utf8(out2).unwrap().contains('\u{001b}'));
 }
+
+#[test]
+fn single_dash_long_flag_typo_suggestions_and_help_pointer() {
+    let cli = Cli::new(CliConfig {
+        name: Some("cordis".into()),
+        ansi: false,
+    });
+    let run = cli
+        .command("run", "Run app", CommandConfig::default())
+        .unwrap();
+    run.option("-w, --watch", "Watch mode", OptionConfig::default())
+        .unwrap();
+    run.option("--dry-run", "Simulate run", OptionConfig::default())
+        .unwrap();
+    run.option("--in-process", "Run in process", OptionConfig::default())
+        .unwrap();
+
+    // Exact long flag typed with a single dash (`-watch`)
+    let err_watch = run.parse(&mut StringInput::new("-watch")).unwrap_err();
+    assert!(
+        err_watch.message.contains("unknown option: \"-watch\""),
+        "unexpected message: {}",
+        err_watch.message
+    );
+    assert!(
+        err_watch
+            .message
+            .contains("tip: a similar argument exists: '--watch'"),
+        "missing tip in message: {}",
+        err_watch.message
+    );
+    assert!(err_watch.message.contains("--help"));
+    assert_eq!(err_watch.token.as_deref(), Some("-watch"));
+
+    // Close typo of a long flag typed with a single dash (`-dry-rn`)
+    let err_typo = run.parse(&mut StringInput::new("-dry-rn")).unwrap_err();
+    assert!(err_typo
+        .message
+        .contains("tip: a similar argument exists: '--dry-run'"));
+    assert!(err_typo.message.contains("--help"));
+    assert_eq!(err_typo.token.as_deref(), Some("-dry-rn"));
+
+    // format_error does not duplicate the `--help` pointer
+    let formatted = cordis_cli::format_error(&cli, "run", &err_watch.message);
+    assert_eq!(formatted.matches("--help").count(), 1);
+}
+
+#[test]
+fn command_alias_presets_args_options_overrides_negation_variadic_and_multilevel() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let cli = Cli::new(CliConfig {
+        name: Some("cordis".into()),
+        ansi: false,
+    });
+
+    let captured: Arc<Mutex<Option<cordis_cli::Argv>>> = Arc::new(Mutex::new(None));
+    let cap_clone = Arc::clone(&captured);
+
+    let deploy = cli
+        .command(
+            "deploy <env> [...targets]",
+            "Deploy app",
+            CommandConfig::default(),
+        )
+        .unwrap();
+    deploy
+        .option(
+            "-r, --region <region>",
+            "Target region",
+            OptionConfig::default(),
+        )
+        .unwrap();
+    deploy
+        .option(
+            "-p, --port <port:number>",
+            "Port number",
+            OptionConfig::default().with_default(3000_i64),
+        )
+        .unwrap();
+    deploy
+        .option(
+            "-d, --dry-run",
+            "Simulate deploy",
+            OptionConfig::default().with_default(false),
+        )
+        .unwrap();
+    deploy
+        .option("--tags <...tag>", "Deploy tags", OptionConfig::default())
+        .unwrap();
+    deploy.action(move |argv| {
+        *cap_clone.lock().unwrap() = Some(argv.clone());
+        Ok(Some("ok".into()))
+    });
+
+    // Alias with preset positional arg, preset required option, preset overriding default,
+    // kebab-case option key, single-value variadic preset, and unknown preset key.
+    let mut preset_opts = BTreeMap::new();
+    preset_opts.insert("r".into(), Value::String("us-east-1".into()));
+    preset_opts.insert("port".into(), Value::Number(8080.0));
+    preset_opts.insert("dry-run".into(), Value::Bool(true));
+    preset_opts.insert("tags".into(), Value::String("release".into()));
+    preset_opts.insert("customMeta".into(), Value::String("keep".into()));
+    deploy.alias(
+        "prod",
+        CommandAlias {
+            args: vec![Value::String("production".into())],
+            options: preset_opts,
+        },
+    );
+
+    // 1. Invoking alias applies all presets (including required --region and positional <env>).
+    assert_eq!(
+        cli.execute(&mut StringInput::new("prod web worker"))
+            .unwrap(),
+        Some("ok".into())
+    );
+    let argv = captured.lock().unwrap().take().unwrap();
+    assert_eq!(
+        argv.args,
+        vec![
+            Value::String("production".into()),
+            Value::String("web".into()),
+            Value::String("worker".into()),
+        ]
+    );
+    assert_eq!(
+        argv.options.get("region"),
+        Some(&Value::String("us-east-1".into()))
+    );
+    assert_eq!(
+        argv.options.get("r"),
+        Some(&Value::String("us-east-1".into()))
+    );
+    assert_eq!(argv.options.get("port"), Some(&Value::Number(8080.0)));
+    assert_eq!(argv.options.get("dryRun"), Some(&Value::Bool(true)));
+    assert_eq!(argv.options.get("d"), Some(&Value::Bool(true)));
+    assert!(!argv.options.contains_key("dry-run"));
+    assert_eq!(
+        argv.options.get("tags"),
+        Some(&Value::List(vec![Value::String("release".into())]))
+    );
+    assert_eq!(
+        argv.options.get("customMeta"),
+        Some(&Value::String("keep".into()))
+    );
+
+    // 2. Explicit user flags override presets, append to variadic presets, and --no-xxx negates presets cleanly.
+    cli.execute(&mut StringInput::new(
+        "prod --port 9090 --no-dry-run --tags canary",
+    ))
+    .unwrap();
+    let argv2 = captured.lock().unwrap().take().unwrap();
+    assert_eq!(argv2.options.get("port"), Some(&Value::Number(9090.0)));
+    assert!(!argv2.options.contains_key("dryRun"));
+    assert!(!argv2.options.contains_key("d"));
+    assert!(!argv2.options.contains_key("dry-run"));
+    assert_eq!(
+        argv2.options.get("tags"),
+        Some(&Value::List(vec![
+            Value::String("release".into()),
+            Value::String("canary".into()),
+        ]))
+    );
+
+    // 3. --no-tags followed by --tags replaces the variadic preset cleanly.
+    cli.execute(&mut StringInput::new("prod --no-tags --tags fresh"))
+        .unwrap();
+    let argv3 = captured.lock().unwrap().take().unwrap();
+    assert_eq!(
+        argv3.options.get("tags"),
+        Some(&Value::List(vec![Value::String("fresh".into())]))
+    );
+
+    // 4. Multi-level subcommand alias (`pkg.b` and top-level `pb` for `pkg.build`).
+    cli.command("pkg", "Package manager", CommandConfig::default())
+        .unwrap();
+    let build_cap: Arc<Mutex<Option<cordis_cli::Argv>>> = Arc::new(Mutex::new(None));
+    let build_cap_clone = Arc::clone(&build_cap);
+    let build = cli
+        .command("pkg.build <target>", "Build pkg", CommandConfig::default())
+        .unwrap();
+    build
+        .option("-w, --watch", "Watch mode", OptionConfig::default())
+        .unwrap();
+    build.action(move |argv| {
+        *build_cap_clone.lock().unwrap() = Some(argv.clone());
+        Ok(Some("built".into()))
+    });
+    let mut sub_opts = BTreeMap::new();
+    sub_opts.insert("watch".into(), Value::Bool(true));
+    build.alias(
+        "pkg.b",
+        CommandAlias {
+            args: vec![Value::String("core".into())],
+            options: sub_opts.clone(),
+        },
+    );
+    build.alias(
+        "pb",
+        CommandAlias {
+            args: vec![Value::String("all".into())],
+            options: sub_opts,
+        },
+    );
+
+    assert_eq!(
+        cli.execute(&mut StringInput::new("pkg b")).unwrap(),
+        Some("built".into())
+    );
+    let sub_argv = build_cap.lock().unwrap().take().unwrap();
+    assert_eq!(sub_argv.args, vec![Value::String("core".into())]);
+    assert_eq!(sub_argv.options.get("watch"), Some(&Value::Bool(true)));
+
+    assert_eq!(
+        cli.execute(&mut StringInput::new("pb --no-watch")).unwrap(),
+        Some("built".into())
+    );
+    let top_alias_argv = build_cap.lock().unwrap().take().unwrap();
+    assert_eq!(top_alias_argv.args, vec![Value::String("all".into())]);
+    assert!(!top_alias_argv.options.contains_key("watch"));
+}

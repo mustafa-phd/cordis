@@ -16,7 +16,7 @@ pub mod parser;
 pub mod suggest;
 pub mod types;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -63,8 +63,8 @@ impl CliConfig {
 struct CliInner {
     config: CliConfig,
     builtins: BTreeMap<String, ParamType>,
-    commands: Vec<(u64, Command)>,
-    aliases: BTreeMap<String, u64>,
+    commands: HashMap<u64, Command>,
+    aliases: HashMap<String, u64>,
     next_id: u64,
 }
 
@@ -88,7 +88,7 @@ impl CommandHandle {
     pub fn alias(&self, name: impl Into<String>, alias: CommandAlias) -> &Self {
         let name = name.into();
         let mut guard = self.cli.inner.lock().unwrap();
-        if let Some((_, cmd)) = guard.commands.iter_mut().find(|(id, _)| *id == self.id) {
+        if let Some(cmd) = guard.commands.get_mut(&self.id) {
             cmd.add_alias(name.clone(), alias);
             if !name.starts_with('.') {
                 guard.aliases.insert(name, self.id);
@@ -109,9 +109,7 @@ impl CommandHandle {
         let resolve = |raw: Option<&str>| resolve_type_from_map(&builtins, raw);
         let cmd = guard
             .commands
-            .iter_mut()
-            .find(|(id, _)| *id == self.id)
-            .map(|(_, c)| c)
+            .get_mut(&self.id)
             .ok_or_else(|| DefinitionError("command has been disposed".to_string()))?;
         cmd.add_option(source, description, config, &resolve)?;
         Ok(self)
@@ -123,7 +121,7 @@ impl CommandHandle {
         F: Fn(&Argv) -> Result<Option<String>, String> + Send + Sync + 'static,
     {
         let mut guard = self.cli.inner.lock().unwrap();
-        if let Some((_, cmd)) = guard.commands.iter_mut().find(|(id, _)| *id == self.id) {
+        if let Some(cmd) = guard.commands.get_mut(&self.id) {
             cmd.set_action(Arc::new(handler));
         }
         self
@@ -134,7 +132,7 @@ impl CommandHandle {
         F: Fn(&Argv) -> Result<Option<String>, CliError> + Send + Sync + 'static,
     {
         let mut guard = self.cli.inner.lock().unwrap();
-        if let Some((_, cmd)) = guard.commands.iter_mut().find(|(id, _)| *id == self.id) {
+        if let Some(cmd) = guard.commands.get_mut(&self.id) {
             cmd.set_cli_action(Arc::new(handler));
         }
         self
@@ -143,11 +141,7 @@ impl CommandHandle {
     /// Returns a cloned read-only snapshot of this [`Command`].
     pub fn snapshot(&self) -> Option<Command> {
         let guard = self.cli.inner.lock().unwrap();
-        guard
-            .commands
-            .iter()
-            .find(|(id, _)| *id == self.id)
-            .map(|(_, c)| c.clone())
+        guard.commands.get(&self.id).cloned()
     }
 
     /// Parses `input` directly against this command.
@@ -187,8 +181,8 @@ impl Cli {
             inner: Arc::new(Mutex::new(CliInner {
                 config,
                 builtins,
-                commands: Vec::new(),
-                aliases: BTreeMap::new(),
+                commands: HashMap::new(),
+                aliases: HashMap::new(),
                 next_id: 0,
             })),
         };
@@ -245,22 +239,16 @@ impl Cli {
 
     pub fn resolve_alias(&self, alias: &str) -> Option<Command> {
         let guard = self.inner.lock().unwrap();
-        let id = *guard.aliases.get(alias)?;
-        guard
-            .commands
-            .iter()
-            .find(|(cid, _)| *cid == id)
-            .map(|(_, c)| c.clone())
+        let id = guard.aliases.get(alias)?;
+        guard.commands.get(id).cloned()
     }
 
     pub fn commands(&self) -> Vec<Command> {
-        self.inner
-            .lock()
-            .unwrap()
-            .commands
-            .iter()
-            .map(|(_, c)| c.clone())
-            .collect()
+        let guard = self.inner.lock().unwrap();
+        let mut entries: Vec<(u64, &Command)> =
+            guard.commands.iter().map(|(&id, cmd)| (id, cmd)).collect();
+        entries.sort_by_key(|(id, _)| *id);
+        entries.into_iter().map(|(_, cmd)| cmd.clone()).collect()
     }
 
     /// Lists direct child commands of `parent_name`, sorted alphabetically by name.
@@ -277,7 +265,7 @@ impl Cli {
             format!("{parent_name}.")
         };
         let mut results = Vec::new();
-        for (_, cmd) in &guard.commands {
+        for cmd in guard.commands.values() {
             let Some(name) = cmd.aliases().first() else {
                 continue;
             };
@@ -318,7 +306,7 @@ impl Cli {
             format!("{parent_name}.")
         };
         let mut names = BTreeSet::new();
-        for (_, cmd) in &guard.commands {
+        for cmd in guard.commands.values() {
             if cmd.config().hidden {
                 continue;
             }
@@ -382,7 +370,7 @@ impl Cli {
         guard.next_id += 1;
         let id = guard.next_id;
         let cmd = Command::new(path.clone(), description.to_string(), config, arguments);
-        guard.commands.push((id, cmd));
+        guard.commands.insert(id, cmd);
         guard.aliases.insert(path, id);
 
         Ok(CommandHandle {
@@ -393,8 +381,7 @@ impl Cli {
 
     fn dispose_command(&self, target_id: u64) {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(pos) = guard.commands.iter().position(|(id, _)| *id == target_id) {
-            let (_, cmd) = guard.commands.remove(pos);
+        if let Some(cmd) = guard.commands.remove(&target_id) {
             for alias in cmd.aliases() {
                 if guard.aliases.get(alias) == Some(&target_id) {
                     guard.aliases.remove(alias);
@@ -446,7 +433,12 @@ impl Cli {
             ));
         };
 
-        let argv = match cmd.parse(input, Vec::new(), BTreeMap::new()) {
+        let (preset_args, preset_options) = match cmd.alias_config(&name) {
+            Some(alias) => (alias.args.clone(), alias.options.clone()),
+            None => (Vec::new(), BTreeMap::new()),
+        };
+
+        let argv = match cmd.parse(input, preset_args, preset_options) {
             Ok(a) => a,
             Err(mut err) => {
                 if err.message == "too many arguments" {

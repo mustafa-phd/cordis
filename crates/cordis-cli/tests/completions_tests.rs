@@ -163,3 +163,118 @@ fn fish_completions_include_commands_aliases_subcommands_and_flags() {
     assert!(!script.contains("internal"));
     assert!(!script.contains("secret-flag"));
 }
+
+#[test]
+fn completions_sanitize_shell_injection_payloads_across_all_shells() {
+    let cli = Cli::new(CliConfig {
+        name: Some("cordis\ntouch /tmp/pwn; $(id) `uname` 'q'".to_string()),
+        ansi: false,
+    });
+
+    cli.define(
+        "evil_enum",
+        ParamType::from_enum(vec![
+            "safe".to_string(),
+            "$(touch /tmp/enum_pwn)".to_string(),
+            "`id`".to_string(),
+            "a'; touch /tmp/q; '".to_string(),
+            "line1\nline2".to_string(),
+            "close)evil(open".to_string(),
+        ]),
+    );
+
+    let sub = cli
+        .command(
+            "deploy <mode:evil_enum>",
+            "Desc with 'quotes', `ticks`, $(sub), and\nnewline",
+            CommandConfig::default(),
+        )
+        .unwrap();
+    sub.alias("dep'; touch /tmp/alias; (id)", CommandAlias::default());
+    sub.option(
+        "-;, --opt'$(id)`uname` <val:evil_enum>",
+        "Flag desc\ninjected; $(id)",
+        OptionConfig::default(),
+    )
+    .unwrap();
+
+    // --- Bash ---
+    let bash = cli.generate_completions(Shell::Bash);
+    let bash_first_line = bash.lines().next().unwrap();
+    assert!(bash_first_line.starts_with("# Bash completion for "));
+    // Program-name newline must not break out into a top-level command line
+    assert!(!bash.lines().any(|l| l.trim_start().starts_with("touch ")));
+    // Every `opts='...'` line (passed to `compgen -W`) must escape `$(...)` and backticks
+    let opts_lines: Vec<&str> = bash
+        .lines()
+        .filter(|l| l.trim_start().starts_with("opts='"))
+        .collect();
+    assert!(!opts_lines.is_empty());
+    for line in &opts_lines {
+        assert!(
+            !line.contains("$(touch"),
+            "unescaped command substitution in Bash opts: {line}"
+        );
+        assert!(
+            !line.contains("`id`") && !line.contains("`uname`"),
+            "unescaped backticks in Bash opts: {line}"
+        );
+    }
+
+    // --- Zsh ---
+    let zsh = cli.generate_completions(Shell::Zsh);
+    let mut zsh_lines = zsh.lines();
+    let compdef_line = zsh_lines.next().unwrap();
+    assert!(compdef_line.starts_with("#compdef "));
+    assert!(!compdef_line.contains(';'));
+    assert!(!compdef_line.contains("$("));
+    assert!(!compdef_line.contains('`'));
+    let zsh_comment_line = zsh_lines.next().unwrap();
+    assert!(zsh_comment_line.starts_with("# Zsh completion for "));
+    assert!(!zsh.lines().any(|l| l.trim_start().starts_with("touch ")));
+    // Unsafe non-alphanumeric short flag `-;` must be omitted in Zsh
+    assert!(!zsh.contains("'-;["));
+    // Every `$` and backtick in Zsh `_arguments` specs must be backslash-escaped
+    for line in zsh.lines().skip(2) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("compdef ")
+            || trimmed.starts_with("if [")
+            || trimmed.starts_with("case ")
+            || trimmed.starts_with("_cordis")
+        {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'$' || b == b'`' {
+                assert!(
+                    idx > 0 && bytes[idx - 1] == b'\\',
+                    "unescaped shell metacharacter in Zsh spec: {line}"
+                );
+            }
+        }
+    }
+
+    // --- Fish ---
+    let fish = cli.generate_completions(Shell::Fish);
+    let fish_first_line = fish.lines().next().unwrap();
+    assert!(fish_first_line.starts_with("# Fish completion for "));
+    assert!(!fish.lines().any(|l| l.trim_start().starts_with("touch ")));
+    // Unsafe non-alphanumeric short flag `-s ;` must be omitted in Fish
+    assert!(!fish.contains(" -s ;"));
+    // Every non-comment Fish line must be a single `complete` statement
+    for line in fish.lines().skip(1) {
+        assert!(
+            line.starts_with("complete -c '"),
+            "unexpected non-complete line in Fish output: {line}"
+        );
+    }
+    // Fish `-n` condition must quote unsafe alias names so `;` and `(id)` cannot execute
+    assert!(
+        fish.contains(
+            "__fish_seen_subcommand_from deploy \\'dep\\\\\\'\\; touch /tmp/alias\\; (id)\\'"
+        ) || fish.contains(
+            "__fish_seen_subcommand_from deploy \\'dep\\\\\\'; touch /tmp/alias; (id)\\'"
+        )
+    );
+}
