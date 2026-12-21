@@ -4,18 +4,19 @@ use crate::component::{
 use crate::context::{Context, RealmId, RootState};
 use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError};
 use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
-use crate::reflect::{ServiceImpl, ServiceRegistry};
+use crate::reflect::{AdmissionEntry, AdmissionSnapshot, Located, ServiceImpl, ServiceRegistry};
 use crate::scheduler::{oneshot, push_waker_dedup, OneshotReceiver, OneshotSender, YieldNow};
+use crate::service::Service;
 use futures_util::future::{join_all, select, BoxFuture, Either};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
-use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
@@ -675,9 +676,12 @@ struct FiberData {
     staged: HashMap<String, Arc<ServiceImpl>>,
     committed: Option<HashMap<String, Arc<ServiceImpl>>>,
 
-    // Provided services
-    provisions: HashMap<String, Vec<Arc<ServiceImpl>>>,
+    // Provided services indexed by (name, RealmId) for O(1) lookup
+    provisions: HashMap<String, HashMap<RealmId, Vec<Arc<ServiceImpl>>>>,
     release_waiters: Vec<Waker>,
+
+    // Child fibers tracked weakly for admission snapshot invalidation
+    children: HashMap<u64, Weak<FiberInner>>,
 
     // Effects, tasks & abort controller
     disposables: BTreeMap<u64, Arc<EffectEntry>>,
@@ -688,7 +692,6 @@ struct FiberData {
     // Contexts & disposal hook
     ctx: Option<Context>,
     root_ctx: Option<Context>,
-    parent: Option<Context>,
     parent_disposer: Option<Disposable>,
 }
 
@@ -697,7 +700,10 @@ pub(crate) struct FiberInner {
     root: Arc<RootState>,
     events: Arc<EventEmitterInner>,
     options: FiberOptions,
-    data: Mutex<FiberData>,
+    base_ctx: OnceLock<Context>,
+    parent: OnceLock<Context>,
+    admission: RwLock<Arc<AdmissionSnapshot>>,
+    data: RwLock<FiberData>,
 }
 
 /// Represents an instantiation of a component, managing its 7-state lifecycle,
@@ -715,7 +721,10 @@ impl Fiber {
             root,
             events: Arc::new(EventEmitterInner::new("ctx.fiber")),
             options: FiberOptions::default(),
-            data: Mutex::new(FiberData {
+            base_ctx: OnceLock::new(),
+            parent: OnceLock::new(),
+            admission: RwLock::new(Arc::new(AdmissionSnapshot::default())),
+            data: RwLock::new(FiberData {
                 disposed: false,
                 state: FiberState::Active,
                 has_inertia: false,
@@ -736,13 +745,13 @@ impl Fiber {
                 committed: Some(HashMap::new()),
                 provisions: HashMap::new(),
                 release_waiters: Vec::new(),
+                children: HashMap::new(),
                 disposables: BTreeMap::new(),
                 signal: None,
                 active_tasks: 0,
                 task_waiters: Vec::new(),
                 ctx: None,
                 root_ctx: None,
-                parent: None,
                 parent_disposer: None,
             }),
         });
@@ -750,13 +759,17 @@ impl Fiber {
     }
 
     pub(crate) fn attach_root_ctx(&self, ctx: Context) {
-        let mut data = self.inner.data.lock().unwrap();
-        data.ctx = Some(ctx.clone());
-        data.root_ctx = Some(ctx);
+        let _ = self.inner.base_ctx.set(ctx.clone());
+        {
+            let mut data = self.inner.data.write().unwrap();
+            data.ctx = Some(ctx.clone());
+            data.root_ctx = Some(ctx);
+        }
+        self.refresh_admission_subtree();
     }
 
     pub(crate) fn clear_disposables(&self) {
-        self.inner.data.lock().unwrap().disposables.clear();
+        self.inner.data.write().unwrap().disposables.clear();
     }
 
     pub(crate) fn new_child(
@@ -769,13 +782,18 @@ impl Fiber {
         let root = Arc::clone(&parent.inner.root);
         let options = root.resolve_fiber_options(options);
         let id = root.components.allocate_id();
+        let parent_cell = OnceLock::new();
+        let _ = parent_cell.set(parent.clone());
         let fiber = Self {
             inner: Arc::new(FiberInner {
                 id,
                 root: Arc::clone(&root),
                 events: Arc::new(EventEmitterInner::new("ctx.fiber")),
                 options,
-                data: Mutex::new(FiberData {
+                base_ctx: OnceLock::new(),
+                parent: parent_cell,
+                admission: RwLock::new(Arc::new(AdmissionSnapshot::default())),
+                data: RwLock::new(FiberData {
                     disposed: false,
                     state: FiberState::Pending,
                     has_inertia: false,
@@ -796,25 +814,35 @@ impl Fiber {
                     committed: None,
                     provisions: HashMap::new(),
                     release_waiters: Vec::new(),
+                    children: HashMap::new(),
                     disposables: BTreeMap::new(),
                     signal: None,
                     active_tasks: 0,
                     task_waiters: Vec::new(),
                     ctx: None,
                     root_ctx: parent.fiber().root_ctx(),
-                    parent: Some(parent.clone()),
                     parent_disposer: None,
                 }),
             }),
         };
 
         let fiber_ctx = parent.with_fiber(fiber.clone());
-        fiber.inner.data.lock().unwrap().ctx = Some(fiber_ctx);
+        let _ = fiber.inner.base_ctx.set(fiber_ctx.clone());
+        fiber.inner.data.write().unwrap().ctx = Some(fiber_ctx);
 
         let fiber_for_setup = fiber.clone();
+        let parent_for_setup = parent.clone();
         let disposer = parent.fiber().effect_in_context(
             &parent,
             move || {
+                parent_for_setup
+                    .fiber()
+                    .inner
+                    .data
+                    .write()
+                    .unwrap()
+                    .children
+                    .insert(fiber_for_setup.id(), Arc::downgrade(&fiber_for_setup.inner));
                 runtime.add_fiber(fiber_for_setup.clone());
                 fiber_for_setup.set_inject_internal(inject);
                 fiber_for_setup.emit_fiber_event();
@@ -832,13 +860,24 @@ impl Fiber {
             Some("ctx.use()"),
         )?;
 
-        fiber.inner.data.lock().unwrap().parent_disposer = Some(disposer);
+        fiber.inner.data.write().unwrap().parent_disposer = Some(disposer);
         Ok(fiber)
     }
 
     async fn perform_child_dispose(&self) {
+        if let Some(parent_ctx) = self.parent() {
+            parent_ctx
+                .fiber()
+                .inner
+                .data
+                .write()
+                .unwrap()
+                .children
+                .remove(&self.id());
+        }
+
         let (pending, inject_names, runtime_opt) = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             if data.disposed {
                 // Still wait for inertia if already marked disposed.
                 (Vec::new(), Vec::new(), None)
@@ -877,7 +916,7 @@ impl Fiber {
         }
 
         self.wait_inertia().await;
-        self.inner.data.lock().unwrap().failure = None;
+        self.inner.data.write().unwrap().failure = None;
     }
 
     /// Unique identifier within the component registry (`0` for the root fiber).
@@ -890,11 +929,20 @@ impl Fiber {
         self.inner.id == 0
     }
 
+    /// Returns the immutable base context of this fiber without locking.
+    #[inline]
+    pub(crate) fn base_ctx(&self) -> &Context {
+        self.inner
+            .base_ctx
+            .get()
+            .expect("fiber base_ctx not initialized")
+    }
+
     /// Returns the context owned by this fiber.
     pub fn ctx(&self) -> Context {
         self.inner
             .data
-            .lock()
+            .read()
             .unwrap()
             .ctx
             .clone()
@@ -902,17 +950,18 @@ impl Fiber {
     }
 
     pub(crate) fn root_ctx(&self) -> Option<Context> {
-        self.inner.data.lock().unwrap().root_ctx.clone()
+        self.inner.data.read().unwrap().root_ctx.clone()
     }
 
     /// Returns the parent context on which this fiber was instantiated (`None` for root).
+    #[inline]
     pub fn parent(&self) -> Option<Context> {
-        self.inner.data.lock().unwrap().parent.clone()
+        self.inner.parent.get().cloned()
     }
 
     /// Returns the shared [`ComponentRuntime`], or `None` for the root fiber.
     pub fn runtime(&self) -> Option<Arc<ComponentRuntime>> {
-        self.inner.data.lock().unwrap().runtime.clone()
+        self.inner.data.read().unwrap().runtime.clone()
     }
 
     /// Display name inherited from the nearest named ancestor fiber, or `"root"`.
@@ -933,12 +982,12 @@ impl Fiber {
 
     /// Returns the current raw configuration retained for this fiber.
     pub fn config(&self) -> Arc<dyn Any + Send + Sync> {
-        self.inner.data.lock().unwrap().validation.raw()
+        self.inner.data.read().unwrap().validation.raw()
     }
 
     /// Returns the current [`Inject`] declaration of this fiber.
     pub fn inject(&self) -> Inject {
-        self.inner.data.lock().unwrap().inject.clone()
+        self.inner.data.read().unwrap().inject.clone()
     }
 
     pub(crate) fn inject_metadata<M: Clone + Send + Sync + 'static>(
@@ -947,7 +996,7 @@ impl Fiber {
     ) -> Option<M> {
         self.inner
             .data
-            .lock()
+            .read()
             .unwrap()
             .inject
             .get_metadata::<M>(name)
@@ -955,12 +1004,12 @@ impl Fiber {
 
     /// Current [`FiberState`] of this fiber.
     pub fn state(&self) -> FiberState {
-        self.inner.data.lock().unwrap().state
+        self.inner.data.read().unwrap().state
     }
 
     /// Snapshot of the current lifecycle state and associated data.
     pub fn snapshot(&self) -> FiberSnapshot {
-        let data = self.inner.data.lock().unwrap();
+        let data = self.inner.data.read().unwrap();
         match data.state {
             FiberState::Pending => {
                 let mut missing: Vec<String> = data
@@ -989,12 +1038,12 @@ impl Fiber {
 
     /// Returns whether this fiber has a lifecycle phase in flight (`Loading`, `Updating`, or `Unloading`).
     pub fn has_inertia(&self) -> bool {
-        self.inner.data.lock().unwrap().has_inertia
+        self.inner.data.read().unwrap().has_inertia
     }
 
     /// Whether this fiber is in a running state (`Loading`, `Active`, or `Updating`) and not disposed.
     pub fn is_running(&self) -> bool {
-        let data = self.inner.data.lock().unwrap();
+        let data = self.inner.data.read().unwrap();
         !data.disposed
             && matches!(
                 data.state,
@@ -1009,7 +1058,7 @@ impl Fiber {
 
     /// Returns the monotonic activation generation counter of this fiber.
     pub fn generation(&self) -> u64 {
-        self.inner.data.lock().unwrap().generation
+        self.inner.data.read().unwrap().generation
     }
 
     /// Returns `Err(FiberError::new(FiberErrorCode::NotRunning))` if this fiber is not running.
@@ -1023,7 +1072,7 @@ impl Fiber {
 
     /// Verifies that this fiber is running AND its active generation matches `generation`.
     pub fn assert_running_generation(&self, generation: u64) -> Result<(), FiberError> {
-        let data = self.inner.data.lock().unwrap();
+        let data = self.inner.data.read().unwrap();
         let running = !data.disposed
             && matches!(
                 data.state,
@@ -1039,7 +1088,7 @@ impl Fiber {
     }
 
     fn advance_generation(&self) {
-        let mut data = self.inner.data.lock().unwrap();
+        let mut data = self.inner.data.write().unwrap();
         data.generation += 1;
         let next_gen = data.generation;
         if let Some(ctx) = data.ctx.take() {
@@ -1089,7 +1138,7 @@ impl Fiber {
             FiberSnapshot::Failed { reason } => Err(self
                 .inner
                 .data
-                .lock()
+                .read()
                 .unwrap()
                 .failure
                 .clone()
@@ -1125,7 +1174,7 @@ impl Fiber {
                 fiber.settle().await;
                 return Ok(());
             }
-            let disposer = fiber.inner.data.lock().unwrap().parent_disposer.clone();
+            let disposer = fiber.inner.data.read().unwrap().parent_disposer.clone();
             if let Some(d) = disposer {
                 d.dispose().await?;
             } else {
@@ -1139,7 +1188,7 @@ impl Fiber {
     /// Schedules a reload of this fiber with its current configuration.
     pub fn restart(&self) -> Result<(), FiberError> {
         {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             if data.disposed {
                 return Err(FiberError::new(FiberErrorCode::Disposed));
             }
@@ -1154,7 +1203,7 @@ impl Fiber {
     pub fn update(&self, config: Arc<dyn Any + Send + Sync>) -> UpdateFuture {
         let (tx, rx) = oneshot();
         let disposed = {
-            let data = self.inner.data.lock().unwrap();
+            let data = self.inner.data.read().unwrap();
             data.disposed
         };
         if disposed {
@@ -1169,7 +1218,7 @@ impl Fiber {
 
         let update_id = NEXT_UPDATE_ID.fetch_add(1, Ordering::Relaxed);
         let gen = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             data.validation_gen += 1;
             let gen = data.validation_gen;
             data.pending_updates.push(PendingUpdate {
@@ -1191,7 +1240,7 @@ impl Fiber {
 
     /// Replaces the dependency declaration of this fiber.
     pub fn set_inject(&self, inject: impl Into<Inject>) -> Result<(), FiberError> {
-        if self.inner.data.lock().unwrap().disposed {
+        if self.inner.data.read().unwrap().disposed {
             return Err(FiberError::new(FiberErrorCode::Disposed));
         }
         self.set_inject_internal(inject.into());
@@ -1201,7 +1250,7 @@ impl Fiber {
 
     pub(crate) fn replace_runtime(&self, runtime: Arc<ComponentRuntime>, inject: Inject) {
         let old_runtime = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             data.runtime.replace(Arc::clone(&runtime))
         };
         if let Some(old) = old_runtime {
@@ -1214,7 +1263,7 @@ impl Fiber {
         self.emit_replace_event();
 
         let (raw_cfg, pending_to_revalidate) = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             let raw_cfg = data.validation.raw();
             data.validation_gen += 1;
             let cfg_gen = data.validation_gen;
@@ -1305,7 +1354,7 @@ impl Fiber {
                 fiber_for_finalize
                     .inner
                     .data
-                    .lock()
+                    .write()
                     .unwrap()
                     .disposables
                     .remove(&id);
@@ -1313,7 +1362,7 @@ impl Fiber {
         });
 
         {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             for child_id in child_ids {
                 data.disposables.remove(&child_id);
             }
@@ -1330,7 +1379,7 @@ impl Fiber {
     pub fn leak(&self, disposable: &Disposable) {
         self.inner
             .data
-            .lock()
+            .write()
             .unwrap()
             .disposables
             .remove(&disposable.entry.id);
@@ -1341,7 +1390,7 @@ impl Fiber {
         let entries: Vec<Arc<EffectEntry>> = self
             .inner
             .data
-            .lock()
+            .read()
             .unwrap()
             .disposables
             .values()
@@ -1353,7 +1402,7 @@ impl Fiber {
     /// Returns the [`AbortSignal`] for the current execution of this fiber,
     /// aborted as soon as the fiber leaves its running state.
     pub fn signal(&self) -> AbortSignal {
-        let mut data = self.inner.data.lock().unwrap();
+        let mut data = self.inner.data.write().unwrap();
         let running = !data.disposed
             && matches!(
                 data.state,
@@ -1373,14 +1422,14 @@ impl Fiber {
         Fut: Future<Output = T> + Send + 'static,
     {
         self.assert_running()?;
-        self.inner.data.lock().unwrap().active_tasks += 1;
+        self.inner.data.write().unwrap().active_tasks += 1;
         let fiber = self.clone();
         Ok(Box::pin(async move {
             struct TaskGuard(Fiber);
             impl Drop for TaskGuard {
                 fn drop(&mut self) {
                     let waiters = {
-                        let mut data = self.0.inner.data.lock().unwrap();
+                        let mut data = self.0.inner.data.write().unwrap();
                         data.active_tasks = data.active_tasks.saturating_sub(1);
                         if data.active_tasks == 0 {
                             std::mem::take(&mut data.task_waiters)
@@ -1399,24 +1448,192 @@ impl Fiber {
         }))
     }
 
-    // ---- Provision & Dependency Helpers ----
+    // ---- Admission Snapshot & Provision / Dependency Helpers ----
 
-    pub(crate) fn add_provision(&self, impl_: Arc<ServiceImpl>) {
-        let mut data = self.inner.data.lock().unwrap();
-        data.provisions
-            .entry(impl_.name.clone())
-            .or_default()
-            .push(impl_);
+    #[inline]
+    pub(crate) fn lookup_admission_named(&self, name: &str) -> Option<Located> {
+        let snap = self.inner.admission.read().unwrap();
+        snap.entries.get(name).map(AdmissionEntry::to_located)
     }
 
-    pub(crate) fn remove_provision(&self, impl_id: u64, name: &str) {
-        let mut data = self.inner.data.lock().unwrap();
-        if let Some(list) = data.provisions.get_mut(name) {
-            list.retain(|i| i.id != impl_id);
-            if list.is_empty() {
-                data.provisions.remove(name);
+    #[inline]
+    pub(crate) fn lookup_admission_typed<S: Service>(&self, def_site: &Context) -> Option<Located> {
+        let snap = self.inner.admission.read().unwrap();
+        if let Some(realm) = def_site.realm_of_typed::<S>() {
+            if let Some(entry) = snap.typed_entries.get(&(TypeId::of::<S>(), realm)) {
+                if entry.impl_.as_ref().is_some_and(|i| i.name == S::NAME) {
+                    return Some(entry.to_located());
+                }
             }
         }
+        snap.entries.get(S::NAME).map(AdmissionEntry::to_located)
+    }
+
+    fn live_children(&self) -> Vec<Fiber> {
+        let (children, has_dead) = {
+            let data = self.inner.data.read().unwrap();
+            if data.children.is_empty() {
+                return Vec::new();
+            }
+            let mut live = Vec::with_capacity(data.children.len());
+            let mut dead = false;
+            for weak in data.children.values() {
+                if let Some(inner) = weak.upgrade() {
+                    live.push(Fiber { inner });
+                } else {
+                    dead = true;
+                }
+            }
+            (live, dead)
+        };
+        if has_dead {
+            let mut data = self.inner.data.write().unwrap();
+            data.children.retain(|_, weak| weak.strong_count() > 0);
+        }
+        children
+    }
+
+    fn compute_admission_snapshot(&self) -> AdmissionSnapshot {
+        let base_ctx = self.base_ctx();
+        let mut entries: HashMap<String, AdmissionEntry> = if let Some(parent_ctx) = self.parent() {
+            let parent_fiber = parent_ctx.fiber();
+            let mut inherited = parent_fiber.inner.admission.read().unwrap().entries.clone();
+            let parent_base = parent_fiber.base_ctx();
+            if !Arc::ptr_eq(
+                &base_ctx.inner.isolate_named,
+                &parent_base.inner.isolate_named,
+            ) {
+                for (name, f_entry) in base_ctx.inner.isolate_named.iter() {
+                    let p_ver = parent_base.inner.isolate_named.get(name).map(|e| e.version);
+                    if p_ver != Some(f_entry.version) {
+                        if let Some(prov) = parent_fiber.find_provision(name, Some(f_entry.realm)) {
+                            inherited.insert(
+                                name.clone(),
+                                AdmissionEntry {
+                                    fiber: None,
+                                    impl_: Some(prov),
+                                },
+                            );
+                        } else {
+                            inherited.remove(name);
+                        }
+                    }
+                }
+            }
+            inherited
+        } else {
+            HashMap::new()
+        };
+
+        let (committed, inject_names, own_provisions) = {
+            let data = self.inner.data.read().unwrap();
+            let committed = data.committed.clone();
+            let inject_names = if committed.is_none() {
+                data.inject.names()
+            } else {
+                Vec::new()
+            };
+            let own_provisions: Vec<(String, RealmId, Arc<ServiceImpl>)> = data
+                .provisions
+                .iter()
+                .flat_map(|(name, realm_map)| {
+                    realm_map.iter().filter_map(move |(&realm, list)| {
+                        list.last()
+                            .map(|impl_| (name.clone(), realm, Arc::clone(impl_)))
+                    })
+                })
+                .collect();
+            (committed, inject_names, own_provisions)
+        };
+
+        if let Some(committed_map) = committed {
+            for (name, impl_) in committed_map {
+                entries.insert(
+                    name,
+                    AdmissionEntry {
+                        fiber: Some(self.clone()),
+                        impl_: Some(impl_),
+                    },
+                );
+            }
+        } else {
+            for name in inject_names {
+                entries.insert(
+                    name,
+                    AdmissionEntry {
+                        fiber: Some(self.clone()),
+                        impl_: None,
+                    },
+                );
+            }
+        }
+
+        for (name, realm, impl_) in own_provisions {
+            if base_ctx.realm_of(&name) == Some(realm) {
+                entries.insert(
+                    name,
+                    AdmissionEntry {
+                        fiber: None,
+                        impl_: Some(impl_),
+                    },
+                );
+            }
+        }
+
+        let mut typed_entries = HashMap::with_capacity(entries.len());
+        for entry in entries.values() {
+            if let Some(impl_) = &entry.impl_ {
+                typed_entries.insert((impl_.type_id, impl_.isolate), entry.clone());
+            }
+        }
+
+        AdmissionSnapshot {
+            entries,
+            typed_entries,
+        }
+    }
+
+    pub(crate) fn refresh_admission_subtree(&self) {
+        let mut queue = VecDeque::new();
+        queue.push_back(self.clone());
+        while let Some(fiber) = queue.pop_front() {
+            let snap = Arc::new(fiber.compute_admission_snapshot());
+            *fiber.inner.admission.write().unwrap() = snap;
+            for child in fiber.live_children() {
+                queue.push_back(child);
+            }
+        }
+    }
+
+    pub(crate) fn add_provision(&self, impl_: Arc<ServiceImpl>) {
+        {
+            let mut data = self.inner.data.write().unwrap();
+            data.provisions
+                .entry(impl_.name.clone())
+                .or_default()
+                .entry(impl_.isolate)
+                .or_default()
+                .push(impl_);
+        }
+        self.refresh_admission_subtree();
+    }
+
+    pub(crate) fn remove_provision(&self, impl_id: u64, name: &str, isolate: RealmId) {
+        {
+            let mut data = self.inner.data.write().unwrap();
+            if let Some(realm_map) = data.provisions.get_mut(name) {
+                if let Some(list) = realm_map.get_mut(&isolate) {
+                    list.retain(|i| i.id != impl_id);
+                    if list.is_empty() {
+                        realm_map.remove(&isolate);
+                    }
+                }
+                if realm_map.is_empty() {
+                    data.provisions.remove(name);
+                }
+            }
+        }
+        self.refresh_admission_subtree();
     }
 
     pub(crate) fn find_provision(
@@ -1424,18 +1641,14 @@ impl Fiber {
         name: &str,
         key: Option<RealmId>,
     ) -> Option<Arc<ServiceImpl>> {
-        let list = {
-            let data = self.inner.data.lock().unwrap();
-            data.provisions.get(name)?.clone()
-        };
-        list.into_iter()
-            .rev()
-            .find(|prov| prov.ctx.realm_of(name) == key)
+        let key = key?;
+        let data = self.inner.data.read().unwrap();
+        data.provisions.get(name)?.get(&key)?.last().cloned()
     }
 
     /// Returns sorted missing required service names if this fiber is currently `Pending`.
     pub(crate) fn pending_missing(&self) -> Option<Vec<String>> {
-        let data = self.inner.data.lock().unwrap();
+        let data = self.inner.data.read().unwrap();
         if data.state != FiberState::Pending {
             return None;
         }
@@ -1460,7 +1673,7 @@ impl Fiber {
                 return Some(diag.missing);
             }
         }
-        let data = self.inner.data.lock().unwrap();
+        let data = self.inner.data.read().unwrap();
         let mut missing: Vec<String> = data
             .inject
             .names()
@@ -1480,10 +1693,11 @@ impl Fiber {
         let Some(realm) = realm else {
             return false;
         };
-        let data = self.inner.data.lock().unwrap();
+        let data = self.inner.data.read().unwrap();
         data.provisions
             .get(name)
-            .is_some_and(|list| list.iter().any(|impl_| impl_.isolate == realm))
+            .and_then(|realm_map| realm_map.get(&realm))
+            .is_some_and(|list| !list.is_empty())
     }
 
     /// Returns all registered service names visible in this fiber's isolation realm.
@@ -1505,25 +1719,12 @@ impl Fiber {
         names.into_iter().collect()
     }
 
-    pub(crate) fn lookup_committed_or_inject(
-        &self,
-        name: &str,
-    ) -> Option<Option<Arc<ServiceImpl>>> {
-        let data = self.inner.data.lock().unwrap();
-        if let Some(committed) = &data.committed {
-            committed.get(name).map(|i| Some(Arc::clone(i)))
-        } else if data.inject.contains(name) {
-            Some(None)
-        } else {
-            None
-        }
-    }
-
     fn has_provision_dependents(&self) -> bool {
         let provisions: Vec<Arc<ServiceImpl>> = {
-            let data = self.inner.data.lock().unwrap();
+            let data = self.inner.data.read().unwrap();
             data.provisions
                 .values()
+                .flat_map(|realm_map| realm_map.values())
                 .flat_map(|v| v.iter().cloned())
                 .collect()
         };
@@ -1532,7 +1733,7 @@ impl Fiber {
 
     pub(crate) fn wake_release_waiters(&self) {
         let waiters = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             std::mem::take(&mut data.release_waiters)
         };
         for w in waiters {
@@ -1545,7 +1746,7 @@ impl Fiber {
         F: Fn(&Context, &str) -> bool,
     {
         let (disposed, inject, ctx) = {
-            let data = self.inner.data.lock().unwrap();
+            let data = self.inner.data.read().unwrap();
             (data.disposed, data.inject.clone(), data.ctx.clone())
         };
         if disposed {
@@ -1568,7 +1769,7 @@ impl Fiber {
 
     fn set_inject_internal(&self, inject: Inject) {
         let prev_names = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             let prev = data.inject.names();
             data.inject = inject.clone();
             data.staged.clear();
@@ -1585,11 +1786,12 @@ impl Fiber {
             }
             self.stage(&name);
         }
+        self.refresh_admission_subtree();
     }
 
     fn stage(&self, name: &str) -> bool {
         let resolved = self.resolve_impl(name);
-        let mut data = self.inner.data.lock().unwrap();
+        let mut data = self.inner.data.write().unwrap();
         let current_id = data.staged.get(name).map(|i| i.id);
         let new_id = resolved.as_ref().map(|i| i.id);
         if current_id == new_id {
@@ -1616,7 +1818,7 @@ impl Fiber {
 
     fn try_commit(&self) -> bool {
         let (next_opt, prev_opt) = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             for name in data.inject.names() {
                 let Some(impl_) = data.staged.get(&name) else {
                     return false;
@@ -1632,12 +1834,14 @@ impl Fiber {
             (Some(next), prev)
         };
         self.apply_commit_diff(prev_opt, next_opt);
+        self.refresh_admission_subtree();
         true
     }
 
     fn clear_commit(&self) {
-        let prev = self.inner.data.lock().unwrap().committed.take();
+        let prev = self.inner.data.write().unwrap().committed.take();
         self.apply_commit_diff(prev, None);
+        self.refresh_admission_subtree();
     }
 
     fn apply_commit_diff(
@@ -1673,7 +1877,7 @@ impl Fiber {
 
     fn bump(&self) {
         let (old_epoch, waker) = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             let old = data.epoch;
             data.epoch += 1;
             (old, data.config_waker.take())
@@ -1686,7 +1890,7 @@ impl Fiber {
 
     fn advance(&self, epoch_override: Option<u64>) {
         let (has_inertia, has_committed, epoch) = {
-            let data = self.inner.data.lock().unwrap();
+            let data = self.inner.data.read().unwrap();
             (
                 data.has_inertia,
                 data.committed.is_some(),
@@ -1705,7 +1909,7 @@ impl Fiber {
 
     fn advance_active(&self, epoch: u64) {
         let needs_unload = {
-            let data = self.inner.data.lock().unwrap();
+            let data = self.inner.data.read().unwrap();
             data.epoch != epoch || data.failure.is_some()
         };
         if needs_unload || !self.try_commit() {
@@ -1724,7 +1928,7 @@ impl Fiber {
 
     fn advance_inactive(&self) {
         let can_load = {
-            let data = self.inner.data.lock().unwrap();
+            let data = self.inner.data.read().unwrap();
             !data.disposed && data.failure.is_none()
         };
         if can_load && self.try_commit() {
@@ -1736,7 +1940,7 @@ impl Fiber {
                 .scheduler
                 .spawn(Box::pin(async move { fiber.run_load().await }));
         } else if self.accept_update() {
-            self.inner.data.lock().unwrap().failure = None;
+            self.inner.data.write().unwrap().failure = None;
             self.advance_inactive();
         } else {
             self.transition_state(None, false);
@@ -1745,7 +1949,7 @@ impl Fiber {
 
     fn transition_state(&self, explicit_state: Option<FiberState>, has_inertia: bool) {
         let (old_state, new_state, was_ready, is_ready, waiters, provisions) = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             let old_state = data.state;
             let was_ready = matches!(old_state, FiberState::Active | FiberState::Updating);
             data.has_inertia = has_inertia;
@@ -1770,6 +1974,7 @@ impl Fiber {
             let provisions = if was_ready != is_ready {
                 data.provisions
                     .values()
+                    .flat_map(|realm_map| realm_map.values())
                     .flat_map(|v| v.iter().cloned())
                     .collect()
             } else {
@@ -1814,16 +2019,16 @@ impl Fiber {
     }
 
     async fn run_load(&self) {
-        let old_epoch = self.inner.data.lock().unwrap().epoch;
+        let old_epoch = self.inner.data.read().unwrap().epoch;
         let result: Result<(), CoreError> = async {
             YieldNow::new().await;
             loop {
-                if self.inner.data.lock().unwrap().epoch != old_epoch {
+                if self.inner.data.read().unwrap().epoch != old_epoch {
                     break;
                 }
                 self.accept_update();
                 let (has_pending, runtime_opt, validation) = {
-                    let data = self.inner.data.lock().unwrap();
+                    let data = self.inner.data.read().unwrap();
                     (
                         !data.pending_updates.is_empty(),
                         data.runtime.clone(),
@@ -1882,7 +2087,7 @@ impl Fiber {
 
         if let Err(reason) = result {
             self.report_error(reason.clone());
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             if data.epoch == old_epoch {
                 data.failure = Some(reason);
             }
@@ -1893,7 +2098,7 @@ impl Fiber {
     async fn run_unload(&self) {
         YieldNow::new().await;
 
-        let signal = self.inner.data.lock().unwrap().signal.take();
+        let signal = self.inner.data.write().unwrap().signal.take();
         if let Some(sig) = signal {
             sig.trigger();
         }
@@ -1933,7 +2138,7 @@ impl Fiber {
 
         // Disposers are started in reverse registration order (LIFO) and run concurrently.
         let disposables: Vec<Arc<EffectEntry>> = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             std::mem::take(&mut data.disposables)
                 .into_values()
                 .rev()
@@ -1963,7 +2168,7 @@ impl Fiber {
         }
 
         if let Some(err) = timeout_err {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             if !data.disposed && data.failure.is_none() {
                 data.failure = Some(err);
             }
@@ -1975,7 +2180,7 @@ impl Fiber {
 
     fn update_active(&self) {
         let (value, epoch) = {
-            let data = self.inner.data.lock().unwrap();
+            let data = self.inner.data.read().unwrap();
             let value = match &data.validation {
                 ValidationState::Fulfilled { value, .. } => Arc::clone(value),
                 _ => Arc::new(()),
@@ -1990,7 +2195,7 @@ impl Fiber {
                 .events()
                 .cascade_async::<FiberUpdateEvent, _>(Arc::new(value), move || {
                     Box::pin(async move {
-                        if fiber_tail.inner.data.lock().unwrap().epoch == epoch {
+                        if fiber_tail.inner.data.read().unwrap().epoch == epoch {
                             fiber_tail.bump();
                         }
                         Ok(())
@@ -1999,7 +2204,7 @@ impl Fiber {
                 .await;
             if let Err(reason) = res {
                 fiber.report_error(reason.clone());
-                let mut data = fiber.inner.data.lock().unwrap();
+                let mut data = fiber.inner.data.write().unwrap();
                 if data.epoch == epoch {
                     data.failure = Some(reason);
                 }
@@ -2010,7 +2215,7 @@ impl Fiber {
 
     fn accept_update(&self) -> bool {
         let (superseded, winning_tx, committed_raw) = {
-            let mut data = self.inner.data.lock().unwrap();
+            let mut data = self.inner.data.write().unwrap();
             let is_fulfilled = matches!(
                 data.pending_updates.last(),
                 Some(PendingUpdate {
@@ -2050,7 +2255,7 @@ impl Fiber {
 
     fn validate_config(&self) {
         let (raw, gen) = {
-            let data = self.inner.data.lock().unwrap();
+            let data = self.inner.data.read().unwrap();
             match &data.validation {
                 ValidationState::Pending { raw, gen } => (Arc::clone(raw), *gen),
                 _ => return,
@@ -2060,7 +2265,7 @@ impl Fiber {
         self.inner.root.scheduler.spawn(Box::pin(async move {
             let result = fiber.run_validation(Arc::clone(&raw)).await;
             let waker = {
-                let mut data = fiber.inner.data.lock().unwrap();
+                let mut data = fiber.inner.data.write().unwrap();
                 let still_same = !data.disposed
                     && matches!(data.validation, ValidationState::Pending { gen: g, .. } if g == gen);
                 if !still_same {
@@ -2087,7 +2292,7 @@ impl Fiber {
         self.inner.root.scheduler.spawn(Box::pin(async move {
             let result = fiber.run_validation(Arc::clone(&raw)).await;
             let (rejected_tx, should_wake, should_advance) = {
-                let mut data = fiber.inner.data.lock().unwrap();
+                let mut data = fiber.inner.data.write().unwrap();
                 if data.disposed {
                     return;
                 }
@@ -2230,7 +2435,7 @@ impl Future for SettleFuture {
             return Poll::Ready(self.fiber.snapshot());
         }
         {
-            let mut data = self.fiber.inner.data.lock().unwrap();
+            let mut data = self.fiber.inner.data.write().unwrap();
             if !data.has_inertia {
                 return Poll::Ready(self.fiber.snapshot());
             }
@@ -2259,7 +2464,7 @@ impl Future for WaitInertia {
             return Poll::Ready(());
         }
         {
-            let mut data = self.fiber.inner.data.lock().unwrap();
+            let mut data = self.fiber.inner.data.write().unwrap();
             if !data.has_inertia {
                 return Poll::Ready(());
             }
@@ -2302,7 +2507,7 @@ impl Future for WaitConfigWaker {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-        let mut data = self.fiber.inner.data.lock().unwrap();
+        let mut data = self.fiber.inner.data.write().unwrap();
         let ready = if let Some(last) = data.pending_updates.last() {
             !matches!(last.validation, ValidationState::Pending { .. })
         } else {
@@ -2329,7 +2534,7 @@ impl Future for WaitRelease {
             return Poll::Ready(());
         }
         push_waker_dedup(
-            &mut self.fiber.inner.data.lock().unwrap().release_waiters,
+            &mut self.fiber.inner.data.write().unwrap().release_waiters,
             cx.waker(),
         );
         if !self.fiber.has_provision_dependents() {
@@ -2348,7 +2553,7 @@ impl Future for WaitTasks {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-        let mut data = self.fiber.inner.data.lock().unwrap();
+        let mut data = self.fiber.inner.data.write().unwrap();
         if data.active_tasks == 0 {
             Poll::Ready(())
         } else {
@@ -2386,7 +2591,7 @@ mod tests {
         let parent_disposer = child
             .inner
             .data
-            .lock()
+            .read()
             .unwrap()
             .parent_disposer
             .clone()
@@ -2447,13 +2652,13 @@ mod tests {
         for _ in 0..100 {
             assert!(Pin::new(&mut settle_fut).poll(&mut cx).is_pending());
         }
-        assert_eq!(child.inner.data.lock().unwrap().inertia_waiters.len(), 1);
+        assert_eq!(child.inner.data.read().unwrap().inertia_waiters.len(), 1);
 
         let mut wait_inertia = child.wait_inertia();
         for _ in 0..100 {
             assert!(Pin::new(&mut wait_inertia).poll(&mut cx).is_pending());
         }
-        assert_eq!(child.inner.data.lock().unwrap().inertia_waiters.len(), 1);
+        assert_eq!(child.inner.data.read().unwrap().inertia_waiters.len(), 1);
 
         // 4. WaitTasks (fiber with an active task)
         let _task = child
@@ -2465,7 +2670,7 @@ mod tests {
         for _ in 0..100 {
             assert!(Pin::new(&mut wait_tasks).poll(&mut cx).is_pending());
         }
-        assert_eq!(child.inner.data.lock().unwrap().task_waiters.len(), 1);
+        assert_eq!(child.inner.data.read().unwrap().task_waiters.len(), 1);
 
         // 5. WaitRelease (provider fiber with a dependent fiber)
         let provider_root = Context::new();
@@ -2497,7 +2702,7 @@ mod tests {
                 .fiber()
                 .inner
                 .data
-                .lock()
+                .read()
                 .unwrap()
                 .release_waiters
                 .len(),
@@ -2534,7 +2739,7 @@ mod tests {
 
         // Early disposals recorded 3 then 1; remaining keys in BTreeMap are 2, 4, 6.
         assert_eq!(*order.lock().unwrap(), vec![3, 1]);
-        assert_eq!(root.fiber().inner.data.lock().unwrap().disposables.len(), 3);
+        assert_eq!(root.fiber().inner.data.read().unwrap().disposables.len(), 3);
 
         // Unloading root must dispose remaining entries in strict LIFO order: 6, 4, 2.
         root.fiber().dispose().await.unwrap();

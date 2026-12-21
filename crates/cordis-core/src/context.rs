@@ -10,7 +10,7 @@ use crate::scoped::Scoped;
 use crate::service::Service;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +61,7 @@ impl Default for TimeoutConfig {
 }
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ISOLATE_VERSION: AtomicU64 = AtomicU64::new(1);
 
 /// Unique identifier for a service isolation realm (equivalent to a JS `Symbol`
 /// in `ctx[Context.isolate]`).
@@ -88,31 +89,24 @@ impl Default for RealmId {
 /// Filter predicate attached to a [`Context`] for event dispatch filtering.
 pub type ContextFilter = Arc<dyn Fn(&Context) -> bool + Send + Sync>;
 
-/// Immutable `Arc`-linked node in the isolation realm chain.
-pub(crate) struct IsolateNode {
-    pub(crate) service: String,
+/// Isolation realm entry tracking both the effective [`RealmId`] and a unique
+/// boundary version allocated on every `isolate` / `isolate_named` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IsolateEntry {
     pub(crate) realm: RealmId,
-    pub(crate) parent: Option<Arc<IsolateNode>>,
+    pub(crate) version: u64,
 }
 
-/// Immutable `Arc`-linked node in the interception metadata chain.
-pub(crate) struct InterceptNode {
-    pub(crate) service: String,
-    pub(crate) value: Arc<dyn Any + Send + Sync>,
-    pub(crate) parent: Option<Arc<InterceptNode>>,
-}
-
-/// Immutable `Arc`-linked node in the custom context metadata chain.
-pub(crate) struct MetaNode {
-    pub(crate) key: String,
-    pub(crate) value: Arc<dyn Any + Send + Sync>,
-    pub(crate) parent: Option<Arc<MetaNode>>,
-}
+pub(crate) type TypedIsolateMap = HashMap<TypeId, (&'static str, RealmId)>;
+pub(crate) type NamedIsolateMap = HashMap<String, IsolateEntry>;
+pub(crate) type InterceptMap = HashMap<String, Arc<Vec<Arc<dyn Any + Send + Sync>>>>;
+pub(crate) type MetaMap = HashMap<String, Arc<dyn Any + Send + Sync>>;
 
 /// Shared state owned by the root [`Context`] and referenced by all derived contexts.
 pub(crate) struct RootState {
     pub(crate) scheduler: Scheduler,
     pub(crate) root_realms: RwLock<HashMap<String, RealmId>>,
+    pub(crate) root_realms_typed: RwLock<HashMap<TypeId, RealmId>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
     pub(crate) components: Arc<ComponentRegistryInner>,
     pub(crate) events: Arc<EventEmitterInner>,
@@ -134,6 +128,31 @@ impl RootState {
     pub(crate) fn get_root_realm(&self, name: &str) -> Option<RealmId> {
         let realms = self.root_realms.read().unwrap();
         realms.get(name).copied()
+    }
+
+    pub(crate) fn get_or_create_root_realm_typed<S: Service>(&self) -> RealmId {
+        let type_id = TypeId::of::<S>();
+        {
+            let typed = self.root_realms_typed.read().unwrap();
+            if let Some(&realm) = typed.get(&type_id) {
+                return realm;
+            }
+        }
+        let realm = self.get_or_create_root_realm(S::NAME);
+        let mut typed = self.root_realms_typed.write().unwrap();
+        typed.insert(type_id, realm);
+        realm
+    }
+
+    pub(crate) fn get_root_realm_typed<S: Service>(&self) -> Option<RealmId> {
+        let type_id = TypeId::of::<S>();
+        {
+            let typed = self.root_realms_typed.read().unwrap();
+            if let Some(&realm) = typed.get(&type_id) {
+                return Some(realm);
+            }
+        }
+        self.get_root_realm(S::NAME)
     }
 
     /// Resolves per-fiber timeout options against this root's defaults.
@@ -164,11 +183,12 @@ pub(crate) struct ContextNode {
     pub(crate) root: Arc<RootState>,
     pub(crate) fiber: Fiber,
     pub(crate) generation: u64,
-    pub(crate) isolate: Option<Arc<IsolateNode>>,
-    pub(crate) intercept: Option<Arc<InterceptNode>>,
+    pub(crate) isolate_typed: Arc<TypedIsolateMap>,
+    pub(crate) isolate_named: Arc<NamedIsolateMap>,
+    pub(crate) intercept: Arc<InterceptMap>,
     pub(crate) shadow: Option<Arc<ContextNode>>,
     pub(crate) filter: Option<ContextFilter>,
-    pub(crate) meta: Option<Arc<MetaNode>>,
+    pub(crate) meta: Arc<MetaMap>,
 }
 
 /// Immutable, `Arc`-linked scope chain through which a component interacts with
@@ -197,6 +217,7 @@ impl Context {
         let root = Arc::new(RootState {
             scheduler: Scheduler::new(spawner),
             root_realms: RwLock::new(HashMap::new()),
+            root_realms_typed: RwLock::new(HashMap::new()),
             services: Arc::new(ServiceRegistryInner::new()),
             components: Arc::new(ComponentRegistryInner::new()),
             events: Arc::new(EventEmitterInner::new("ctx")),
@@ -210,11 +231,12 @@ impl Context {
                 root: Arc::clone(&root),
                 fiber: root_fiber.clone(),
                 generation: root_gen,
-                isolate: None,
-                intercept: None,
+                isolate_typed: Arc::new(HashMap::new()),
+                isolate_named: Arc::new(HashMap::new()),
+                intercept: Arc::new(HashMap::new()),
                 shadow: None,
                 filter: None,
-                meta: None,
+                meta: Arc::new(HashMap::new()),
             }),
         };
         root_fiber.attach_root_ctx(ctx.clone());
@@ -304,11 +326,12 @@ impl Context {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
                 generation: self.inner.generation,
-                isolate: self.inner.isolate.clone(),
-                intercept: self.inner.intercept.clone(),
+                isolate_typed: Arc::clone(&self.inner.isolate_typed),
+                isolate_named: Arc::clone(&self.inner.isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
                 shadow: None,
                 filter: self.inner.filter.clone(),
-                meta: self.inner.meta.clone(),
+                meta: Arc::clone(&self.inner.meta),
             }),
         }
     }
@@ -343,11 +366,12 @@ impl Context {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
                 generation: self.inner.generation,
-                isolate: self.inner.isolate.clone(),
-                intercept: self.inner.intercept.clone(),
+                isolate_typed: Arc::clone(&self.inner.isolate_typed),
+                isolate_named: Arc::clone(&self.inner.isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
                 shadow: Some(Arc::clone(&resolved_def.inner)),
                 filter: self.inner.filter.clone(),
-                meta: self.inner.meta.clone(),
+                meta: Arc::clone(&self.inner.meta),
             }),
         }
     }
@@ -360,11 +384,12 @@ impl Context {
                 root: Arc::clone(&self.inner.root),
                 fiber,
                 generation,
-                isolate: self.inner.isolate.clone(),
-                intercept: self.inner.intercept.clone(),
+                isolate_typed: Arc::clone(&self.inner.isolate_typed),
+                isolate_named: Arc::clone(&self.inner.isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
                 shadow: None,
                 filter: self.inner.filter.clone(),
-                meta: self.inner.meta.clone(),
+                meta: Arc::clone(&self.inner.meta),
             }),
         }
     }
@@ -376,11 +401,12 @@ impl Context {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
                 generation,
-                isolate: self.inner.isolate.clone(),
-                intercept: self.inner.intercept.clone(),
+                isolate_typed: Arc::clone(&self.inner.isolate_typed),
+                isolate_named: Arc::clone(&self.inner.isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
                 shadow: self.inner.shadow.clone(),
                 filter: self.inner.filter.clone(),
-                meta: self.inner.meta.clone(),
+                meta: Arc::clone(&self.inner.meta),
             }),
         }
     }
@@ -392,11 +418,12 @@ impl Context {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
                 generation: self.inner.generation,
-                isolate: self.inner.isolate.clone(),
-                intercept: self.inner.intercept.clone(),
+                isolate_typed: Arc::clone(&self.inner.isolate_typed),
+                isolate_named: Arc::clone(&self.inner.isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
                 shadow: self.inner.shadow.clone(),
                 filter: self.inner.filter.clone(),
-                meta: self.inner.meta.clone(),
+                meta: Arc::clone(&self.inner.meta),
             }),
         }
     }
@@ -407,35 +434,29 @@ impl Context {
         key: impl Into<String>,
         value: T,
     ) -> Context {
-        let node = Arc::new(MetaNode {
-            key: key.into(),
-            value: Arc::new(value),
-            parent: self.inner.meta.clone(),
-        });
+        let mut meta = (*self.inner.meta).clone();
+        meta.insert(key.into(), Arc::new(value));
         Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
                 generation: self.inner.generation,
-                isolate: self.inner.isolate.clone(),
-                intercept: self.inner.intercept.clone(),
+                isolate_typed: Arc::clone(&self.inner.isolate_typed),
+                isolate_named: Arc::clone(&self.inner.isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
                 shadow: self.inner.shadow.clone(),
                 filter: self.inner.filter.clone(),
-                meta: Some(node),
+                meta: Arc::new(meta),
             }),
         }
     }
 
     /// Looks up a typed metadata entry attached via [`Context::extend_with`].
     pub fn meta<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
-        let mut cursor = self.inner.meta.as_ref();
-        while let Some(node) = cursor {
-            if node.key == key {
-                return Arc::clone(&node.value).downcast::<T>().ok();
-            }
-            cursor = node.parent.as_ref();
-        }
-        None
+        self.inner
+            .meta
+            .get(key)
+            .and_then(|value| Arc::clone(value).downcast::<T>().ok())
     }
 
     /// Creates a child context with an event filter predicate without mutating the parent.
@@ -448,11 +469,12 @@ impl Context {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
                 generation: self.inner.generation,
-                isolate: self.inner.isolate.clone(),
-                intercept: self.inner.intercept.clone(),
+                isolate_typed: Arc::clone(&self.inner.isolate_typed),
+                isolate_named: Arc::clone(&self.inner.isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
                 shadow: self.inner.shadow.clone(),
                 filter: Some(Arc::new(filter)),
-                meta: self.inner.meta.clone(),
+                meta: Arc::clone(&self.inner.meta),
             }),
         }
     }
@@ -465,53 +487,126 @@ impl Context {
     /// Creates a child context with an isolated realm for typed service `S`.
     /// Passing `Some(realm)` joins the specified realm; `None` allocates a fresh unique [`RealmId`].
     pub fn isolate<S: Service>(&self, realm: Option<RealmId>) -> Context {
-        self.isolate_named(S::NAME, realm)
-    }
-
-    /// Creates a child context with an isolated realm for service `name`.
-    pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context {
         let realm = realm.unwrap_or_default();
-        let node = Arc::new(IsolateNode {
-            service: name.into(),
-            realm,
-            parent: self.inner.isolate.clone(),
-        });
+        let version = NEXT_ISOLATE_VERSION.fetch_add(1, Ordering::Relaxed);
+        let mut isolate_typed = (*self.inner.isolate_typed).clone();
+        isolate_typed.insert(TypeId::of::<S>(), (S::NAME, realm));
+        let mut isolate_named = (*self.inner.isolate_named).clone();
+        isolate_named.insert(S::NAME.to_owned(), IsolateEntry { realm, version });
         Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
                 generation: self.inner.generation,
-                isolate: Some(node),
-                intercept: self.inner.intercept.clone(),
+                isolate_typed: Arc::new(isolate_typed),
+                isolate_named: Arc::new(isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
                 shadow: self.inner.shadow.clone(),
                 filter: self.inner.filter.clone(),
-                meta: self.inner.meta.clone(),
+                meta: Arc::clone(&self.inner.meta),
             }),
         }
     }
 
+    /// Creates a child context with an isolated realm for service `name`.
+    pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context {
+        let name = name.into();
+        let realm = realm.unwrap_or_default();
+        let version = NEXT_ISOLATE_VERSION.fetch_add(1, Ordering::Relaxed);
+        let isolate_typed = if self
+            .inner
+            .isolate_typed
+            .values()
+            .any(|(svc_name, _)| *svc_name == name.as_str())
+        {
+            let mut next = (*self.inner.isolate_typed).clone();
+            for (svc_name, existing_realm) in next.values_mut() {
+                if *svc_name == name.as_str() {
+                    *existing_realm = realm;
+                }
+            }
+            Arc::new(next)
+        } else {
+            Arc::clone(&self.inner.isolate_typed)
+        };
+        let mut isolate_named = (*self.inner.isolate_named).clone();
+        isolate_named.insert(name, IsolateEntry { realm, version });
+        Context {
+            inner: Arc::new(ContextNode {
+                root: Arc::clone(&self.inner.root),
+                fiber: self.inner.fiber.clone(),
+                generation: self.inner.generation,
+                isolate_typed,
+                isolate_named: Arc::new(isolate_named),
+                intercept: Arc::clone(&self.inner.intercept),
+                shadow: self.inner.shadow.clone(),
+                filter: self.inner.filter.clone(),
+                meta: Arc::clone(&self.inner.meta),
+            }),
+        }
+    }
+
+    /// Returns the isolation boundary version for `name` on this context, if explicitly isolated.
+    #[inline]
+    pub(crate) fn isolate_version(&self, name: &str) -> Option<u64> {
+        if self.inner.isolate_named.is_empty() {
+            return None;
+        }
+        self.inner
+            .isolate_named
+            .get(name)
+            .map(|entry| entry.version)
+    }
+
     /// Returns the effective [`RealmId`] for service `name` in this context, if any.
     pub fn realm_of(&self, name: &str) -> Option<RealmId> {
-        let mut cursor = self.inner.isolate.as_ref();
-        while let Some(node) = cursor {
-            if node.service == name {
-                return Some(node.realm);
+        if !self.inner.isolate_named.is_empty() {
+            if let Some(entry) = self.inner.isolate_named.get(name) {
+                return Some(entry.realm);
             }
-            cursor = node.parent.as_ref();
         }
         self.inner.root.get_root_realm(name)
     }
 
+    /// Returns the effective [`RealmId`] for typed service `S` in this context, if any.
+    #[inline]
+    pub(crate) fn realm_of_typed<S: Service>(&self) -> Option<RealmId> {
+        if !self.inner.isolate_typed.is_empty() {
+            if let Some(&(_, realm)) = self.inner.isolate_typed.get(&TypeId::of::<S>()) {
+                return Some(realm);
+            }
+        }
+        if !self.inner.isolate_named.is_empty() {
+            if let Some(entry) = self.inner.isolate_named.get(S::NAME) {
+                return Some(entry.realm);
+            }
+        }
+        self.inner.root.get_root_realm_typed::<S>()
+    }
+
     /// Returns the effective [`RealmId`] for service `name`, allocating a root realm if none exists yet.
     pub(crate) fn realm_of_or_init(&self, name: &str) -> RealmId {
-        let mut cursor = self.inner.isolate.as_ref();
-        while let Some(node) = cursor {
-            if node.service == name {
-                return node.realm;
+        if !self.inner.isolate_named.is_empty() {
+            if let Some(entry) = self.inner.isolate_named.get(name) {
+                return entry.realm;
             }
-            cursor = node.parent.as_ref();
         }
         self.inner.root.get_or_create_root_realm(name)
+    }
+
+    /// Returns the effective [`RealmId`] for typed service `S`, allocating a root realm if none exists yet.
+    pub(crate) fn realm_of_or_init_typed<S: Service>(&self) -> RealmId {
+        if !self.inner.isolate_typed.is_empty() {
+            if let Some(&(_, realm)) = self.inner.isolate_typed.get(&TypeId::of::<S>()) {
+                return realm;
+            }
+        }
+        if !self.inner.isolate_named.is_empty() {
+            if let Some(entry) = self.inner.isolate_named.get(S::NAME) {
+                return entry.realm;
+            }
+        }
+        self.inner.root.get_or_create_root_realm_typed::<S>()
     }
 
     /// Creates a child context adding interception metadata for typed service `S`
@@ -527,21 +622,25 @@ impl Context {
         name: impl Into<String>,
         metadata: M,
     ) -> Context {
-        let node = Arc::new(InterceptNode {
-            service: name.into(),
-            value: Arc::new(metadata),
-            parent: self.inner.intercept.clone(),
-        });
+        let name = name.into();
+        let mut intercept = (*self.inner.intercept).clone();
+        let mut stack = intercept
+            .get(&name)
+            .map(|existing| (**existing).clone())
+            .unwrap_or_default();
+        stack.push(Arc::new(metadata));
+        intercept.insert(name, Arc::new(stack));
         Context {
             inner: Arc::new(ContextNode {
                 root: Arc::clone(&self.inner.root),
                 fiber: self.inner.fiber.clone(),
                 generation: self.inner.generation,
-                isolate: self.inner.isolate.clone(),
-                intercept: Some(node),
+                isolate_typed: Arc::clone(&self.inner.isolate_typed),
+                isolate_named: Arc::clone(&self.inner.isolate_named),
+                intercept: Arc::new(intercept),
                 shadow: self.inner.shadow.clone(),
                 filter: self.inner.filter.clone(),
-                meta: self.inner.meta.clone(),
+                meta: Arc::clone(&self.inner.meta),
             }),
         }
     }
@@ -552,23 +651,27 @@ impl Context {
         &self,
         name: &str,
     ) -> Vec<M> {
-        let mut values = Vec::new();
-        let mut cursor = self.inner.intercept.as_ref();
-        while let Some(node) = cursor {
-            if node.service == name {
-                if let Some(val) = node.value.downcast_ref::<M>() {
-                    values.push(val.clone());
-                }
-            }
-            cursor = node.parent.as_ref();
-        }
-        values.reverse();
-        values
+        let Some(stack) = self.inner.intercept.get(name) else {
+            return Vec::new();
+        };
+        stack
+            .iter()
+            .filter_map(|value| value.downcast_ref::<M>().cloned())
+            .collect()
     }
 
     /// Checks whether two contexts point to the exact same underlying `ContextNode`.
     pub fn ptr_eq(&self, other: &Context) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Enqueues a background future on this context's root scheduler.
+    ///
+    /// When an external [`Spawner`] is configured, the task is handed to it immediately;
+    /// otherwise it is queued for cooperative execution via [`Context::tick`],
+    /// [`Context::flush`], or fiber lifecycle futures.
+    pub fn spawn(&self, fut: BoxFuture<'static, ()>) {
+        self.inner.root.scheduler.spawn(fut);
     }
 
     /// Polls all queued fiber lifecycle tasks until quiescent (analogous to `await setImmediate()`).
