@@ -37,6 +37,39 @@ enum RequestBodyState {
     Consumed,
 }
 
+enum QueryIndexEntry {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl QueryIndexEntry {
+    #[inline]
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => {
+                *self = Self::Many(vec![*first, index]);
+            }
+            Self::Many(indices) => indices.push(index),
+        }
+    }
+
+    #[inline]
+    fn first(&self) -> usize {
+        match self {
+            Self::One(i) => *i,
+            Self::Many(indices) => indices[0],
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(i) => std::slice::from_ref(i),
+            Self::Many(indices) => indices.as_slice(),
+        }
+    }
+}
+
 struct RequestInner {
     id: String,
     remote_addr: Option<String>,
@@ -44,7 +77,7 @@ struct RequestInner {
     method: String,
     path: String,
     query: OnceLock<Vec<(String, String)>>,
-    query_index: OnceLock<HashMap<String, usize>>,
+    query_index: OnceLock<HashMap<String, QueryIndexEntry>>,
     headers: RwLock<Headers>,
     cookies: RwLock<Option<Option<HashMap<String, String>>>>,
     body: futures_util::lock::Mutex<RequestBodyState>,
@@ -242,14 +275,22 @@ impl Request {
         &self.inner.path
     }
 
+    /// Returns the raw, unparsed query string without the leading `'?'` (empty if absent).
     #[inline]
-    fn raw_query(&self) -> &str {
+    pub fn raw_query(&self) -> &str {
         let prefix_len = self.inner.path.len();
         if self.inner.url.as_bytes().get(prefix_len) == Some(&b'?') {
             &self.inner.url[prefix_len + 1..]
         } else {
             ""
         }
+    }
+
+    /// Deserializes the URL query string directly into `T` in a single linear pass
+    /// without intermediate JSON DOM allocation, returning `400 INVALID_QUERY` on failure.
+    pub fn query_as<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
+        super::form::from_form_str(self.raw_query())
+            .map_err(|_| ServerError::Http(HttpError::invalid_query()))
     }
 
     /// Parsed query parameters (lazily parsed on first access).
@@ -264,20 +305,47 @@ impl Request {
             .as_slice()
     }
 
+    fn query_index(&self, pairs: &[(String, String)]) -> &HashMap<String, QueryIndexEntry> {
+        self.inner.query_index.get_or_init(|| {
+            let mut map: HashMap<String, QueryIndexEntry> = HashMap::with_capacity(pairs.len());
+            for (i, (k, _)) in pairs.iter().enumerate() {
+                match map.get_mut(k.as_str()) {
+                    Some(entry) => entry.push(i),
+                    None => {
+                        map.insert(k.clone(), QueryIndexEntry::One(i));
+                    }
+                }
+            }
+            map
+        })
+    }
+
     /// Looks up the first query parameter value matching `key` in O(1) average time.
     pub fn query_get(&self, key: &str) -> Option<&str> {
         let pairs = self.query();
         if pairs.is_empty() {
             return None;
         }
-        let index = self.inner.query_index.get_or_init(|| {
-            let mut map = HashMap::with_capacity(pairs.len());
-            for (i, (k, _)) in pairs.iter().enumerate() {
-                map.entry(k.clone()).or_insert(i);
-            }
-            map
-        });
-        index.get(key).map(|&i| pairs[i].1.as_str())
+        self.query_index(pairs)
+            .get(key)
+            .map(|entry| pairs[entry.first()].1.as_str())
+    }
+
+    /// Returns all decoded query parameter values matching `key` in original order
+    /// in O(1) average key lookup time (empty when absent).
+    pub fn query_all(&self, key: &str) -> Vec<&str> {
+        let pairs = self.query();
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        match self.query_index(pairs).get(key) {
+            Some(entry) => entry
+                .as_slice()
+                .iter()
+                .map(|&i| pairs[i].1.as_str())
+                .collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Returns a snapshot of the request [`Headers`].

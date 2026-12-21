@@ -56,6 +56,18 @@ struct ResponseInner {
     matched_hooks: Option<Arc<crate::server::CompiledHooks>>,
 }
 
+fn validate_redirect_target(status: u16, location: &str) -> Result<(), ServerError> {
+    if !(300..400).contains(&status) {
+        return Err(ServerError::internal(format!(
+            "invalid redirect status {status}: must be in 300..400"
+        )));
+    }
+    if location.is_empty() || !crate::http_util::is_valid_header_value(location) {
+        return Err(ServerError::internal("invalid redirect location header"));
+    }
+    Ok(())
+}
+
 /// Standalone HTTP response value that can be returned from route handlers,
 /// `server/route-request`, or `server/upgrade` listeners (matching Fetch `Response`).
 #[derive(Debug, Clone)]
@@ -122,6 +134,41 @@ impl HttpResponseData {
             headers,
             body,
         })
+    }
+
+    /// Creates a validated 3xx redirect [`HttpResponseData`] with `status`, empty body,
+    /// and `location` header.
+    pub fn redirect(status: u16, location: impl Into<String>) -> Result<Self, ServerError> {
+        let location = location.into();
+        validate_redirect_target(status, &location)?;
+        let mut headers = Headers::new();
+        headers.set("location", location);
+        Ok(Self {
+            status,
+            status_text: String::new(),
+            headers,
+            body: Vec::new(),
+        })
+    }
+
+    /// Creates a `302 Found` redirect [`HttpResponseData`].
+    pub fn redirect_found(location: impl Into<String>) -> Result<Self, ServerError> {
+        Self::redirect(302, location)
+    }
+
+    /// Creates a `303 See Other` redirect [`HttpResponseData`].
+    pub fn redirect_see_other(location: impl Into<String>) -> Result<Self, ServerError> {
+        Self::redirect(303, location)
+    }
+
+    /// Creates a `307 Temporary Redirect` [`HttpResponseData`].
+    pub fn redirect_temporary(location: impl Into<String>) -> Result<Self, ServerError> {
+        Self::redirect(307, location)
+    }
+
+    /// Creates a `308 Permanent Redirect` [`HttpResponseData`].
+    pub fn redirect_permanent(location: impl Into<String>) -> Result<Self, ServerError> {
+        Self::redirect(308, location)
     }
 
     /// Appends a response header.
@@ -231,6 +278,42 @@ impl Response {
     /// Returns whether the status code is in the 3xx range (`300..400`).
     pub fn redirected(&self) -> bool {
         (300..400).contains(&self.status())
+    }
+
+    /// Validates `status` (3xx) and `location` (non-empty RFC 9110 field value), then configures
+    /// this response as a redirect with an empty body and marks it as claimed.
+    ///
+    /// Preserves existing non-`location` headers (such as `set-cookie`) and leaves the response
+    /// untouched if validation fails.
+    pub fn redirect(&self, status: u16, location: impl Into<String>) -> Result<&Self, ServerError> {
+        let location = location.into();
+        validate_redirect_target(status, &location)?;
+        let mut guard = lock(&self.inner);
+        guard.status = status;
+        guard.headers.set("location", location);
+        guard.body = ResponseBody::Empty;
+        guard.claimed = true;
+        Ok(self)
+    }
+
+    /// Configures a `302 Found` redirect response.
+    pub fn redirect_found(&self, location: impl Into<String>) -> Result<&Self, ServerError> {
+        self.redirect(302, location)
+    }
+
+    /// Configures a `303 See Other` redirect response.
+    pub fn redirect_see_other(&self, location: impl Into<String>) -> Result<&Self, ServerError> {
+        self.redirect(303, location)
+    }
+
+    /// Configures a `307 Temporary Redirect` redirect response.
+    pub fn redirect_temporary(&self, location: impl Into<String>) -> Result<&Self, ServerError> {
+        self.redirect(307, location)
+    }
+
+    /// Configures a `308 Permanent Redirect` redirect response.
+    pub fn redirect_permanent(&self, location: impl Into<String>) -> Result<&Self, ServerError> {
+        self.redirect(308, location)
     }
 
     /// Returns whether a handler has set `status`, `body`, or written via a body helper.
