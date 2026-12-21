@@ -551,6 +551,7 @@ dependencies = [
  "cordis-fs",
  "cordis-group",
  "cordis-wasm-host",
+ "futures-util",
  "postcard",
  "serde",
  "tokio",

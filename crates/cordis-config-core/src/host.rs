@@ -196,6 +196,10 @@ impl ConfigEngine {
         &self.patch_index
     }
 
+    pub fn patches(&self) -> &[PatchOptions] {
+        &self.patches
+    }
+
     pub fn set_patches(&mut self, patches: Vec<PatchOptions>) {
         self.patches = patches;
     }
@@ -208,7 +212,20 @@ impl ConfigEngine {
         content: &str,
         host: &mut H,
     ) -> Result<ApplySnapshotResult, LoadReconcileError> {
-        let (mut doc, offsets) = parse_yaml_with_offsets(content);
+        let (doc, offsets) = parse_yaml_with_offsets(content);
+        self.load_parsed_and_reconcile(content, doc, offsets, host)
+    }
+
+    /// Reconcile pending journal changes against a pre-parsed YAML/JSON config
+    /// document, apply patches and journal, diff the root group, and dispatch group
+    /// actions through `host` without parsing `content` a second time.
+    pub fn load_parsed_and_reconcile<H: SpecHostBoundary>(
+        &mut self,
+        content: &str,
+        mut doc: ParsedDocument,
+        offsets: OffsetIndex,
+        host: &mut H,
+    ) -> Result<ApplySnapshotResult, LoadReconcileError> {
         if !doc.errors.is_empty() {
             if !self.filename.is_empty() {
                 for err in &mut doc.errors {
@@ -239,7 +256,7 @@ impl ConfigEngine {
         let index = patch_res.index;
 
         let mut next_journal = self.journal.clone();
-        let conflicts = if self.content.is_some() {
+        let conflicts = if self.content.is_some() && !next_journal.is_empty() {
             let base_flat = flatten(&self.base_data);
             let next_flat = flatten(&next_data);
             reconcile(&mut next_journal, &base_flat, &next_flat, |id, key| {
@@ -268,6 +285,51 @@ impl ConfigEngine {
         self.anchor_index = Some(anchor_index);
         self.lazy_parse = OnceLock::new();
         self.base_data = next_data;
+        self.effective_tree = next_tree.clone();
+        self.patch_index = index;
+        self.journal = next_journal;
+
+        Ok(ApplySnapshotResult {
+            effective_tree: next_tree,
+            group_actions,
+            conflicts,
+            warnings,
+        })
+    }
+
+    /// Re-apply the engine's current patches and pending journal directly against
+    /// cached `base_data` in memory without re-parsing YAML/JSON or clearing cached
+    /// syntax trees and expression indices.
+    pub fn reapply_patches_and_reconcile<H: SpecHostBoundary>(
+        &mut self,
+        host: &mut H,
+    ) -> Result<ApplySnapshotResult, HostError> {
+        let patch_res = apply_patches(&self.base_data, &self.patches);
+        let mut warnings = patch_res.warnings;
+        let index = patch_res.index;
+
+        let mut next_journal = self.journal.clone();
+        let conflicts = if self.content.is_some() && !next_journal.is_empty() {
+            let base_flat = flatten(&self.base_data);
+            reconcile(&mut next_journal, &base_flat, &base_flat, |id, key| {
+                index.file_owned(id, key)
+            })
+        } else {
+            Vec::new()
+        };
+
+        let mut next_tree = patch_res.data;
+        warnings.extend(apply_journal(&mut next_tree, &next_journal, |_, _| true));
+
+        for w in &warnings {
+            host.report_warning(w);
+        }
+
+        let group_actions = diff_group(&self.effective_tree, &next_tree);
+        if !group_actions.is_empty() {
+            host.apply_group_actions(&group_actions)?;
+        }
+
         self.effective_tree = next_tree.clone();
         self.patch_index = index;
         self.journal = next_journal;
@@ -739,5 +801,162 @@ mod tests {
             !engine.journal().is_empty(),
             "concurrent journal entry must remain queued for the next flush"
         );
+    }
+
+    #[test]
+    fn load_parsed_and_reconcile_matches_load_and_reconcile_and_handles_errors() {
+        let yaml = [
+            "- id: a",
+            "  name: ./svc",
+            "  config:",
+            "    expr: !!js \"1 + 2\"",
+            "    value: 10",
+            "",
+        ]
+        .join("\n");
+
+        let mut engine_direct = ConfigEngine::new("cordis.yml");
+        let mut host_direct = RecordingHost::new(None);
+        let expected = engine_direct
+            .load_and_reconcile(&yaml, &mut host_direct)
+            .expect("load_and_reconcile should succeed");
+
+        let (doc, offsets) = parse_yaml_with_offsets(&yaml);
+        let mut engine_parsed = ConfigEngine::new("cordis.yml");
+        let mut host_parsed = RecordingHost::new(None);
+        let actual = engine_parsed
+            .load_parsed_and_reconcile(&yaml, doc, offsets, &mut host_parsed)
+            .expect("load_parsed_and_reconcile should succeed");
+
+        assert_eq!(actual, expected);
+        assert_eq!(engine_parsed.base_data(), engine_direct.base_data());
+        assert_eq!(
+            engine_parsed.effective_tree(),
+            engine_direct.effective_tree()
+        );
+        assert!(engine_parsed.document.is_some());
+        assert!(engine_parsed.offset_index.is_some());
+        assert!(engine_parsed.anchor_index.is_some());
+
+        let path = vec![
+            PathSegment::Index(0),
+            PathSegment::Key("config".into()),
+            PathSegment::Key("expr".into()),
+        ];
+        assert_eq!(
+            engine_parsed.locate_expr(&path, "1 + 2", 0),
+            engine_direct.locate_expr(&path, "1 + 2", 0)
+        );
+
+        // Non-array root error must populate filename and location identically.
+        let bad_yaml = "not_an_array: true\n";
+        let (bad_doc, bad_offsets) = parse_yaml_with_offsets(bad_yaml);
+        let err_parsed = engine_parsed
+            .load_parsed_and_reconcile(bad_yaml, bad_doc, bad_offsets, &mut host_parsed)
+            .expect_err("non-array root must fail");
+        let err_direct = engine_direct
+            .load_and_reconcile(bad_yaml, &mut host_direct)
+            .expect_err("non-array root must fail");
+        assert_eq!(err_parsed, err_direct);
+    }
+
+    #[test]
+    fn reapply_patches_and_reconcile_updates_in_memory_without_reparsing() {
+        let yaml = [
+            "- id: a",
+            "  name: ./svc",
+            "  config:",
+            "    value: 1",
+            "    expr: !!js \"2 + 2\"",
+            "",
+        ]
+        .join("\n");
+
+        let mut engine = ConfigEngine::new("cordis.yml");
+        let mut host = RecordingHost::new(None);
+        engine
+            .load_and_reconcile(&yaml, &mut host)
+            .expect("initial load should succeed");
+
+        // Re-applying patches against cached base_data must preserve syntax caches
+        // and match a full load_and_reconcile with the same patches.
+        let patch = PatchOptions {
+            id: Some("a".to_owned()),
+            insert: None,
+            name: None,
+            overrides: vec![(
+                "config".to_owned(),
+                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(77))]),
+            )],
+        };
+        engine.set_patches(vec![patch.clone()]);
+        let in_memory = engine
+            .reapply_patches_and_reconcile(&mut host)
+            .expect("reapply_patches_and_reconcile should succeed");
+
+        assert_eq!(
+            in_memory.effective_tree[0]
+                .get("config")
+                .and_then(|c| c.get("value")),
+            Some(&ConfigValue::Int(77))
+        );
+        assert!(engine.document.is_some());
+        assert!(engine.offset_index.is_some());
+        assert!(engine.anchor_index.is_some());
+        assert!(engine.lazy_parse.get().is_none());
+
+        let path = vec![
+            PathSegment::Index(0),
+            PathSegment::Key("config".into()),
+            PathSegment::Key("expr".into()),
+        ];
+        assert!(engine.locate_expr(&path, "2 + 2", 0).is_some());
+
+        // After commit_direct clears syntax caches, reapply_patches_and_reconcile must
+        // perform zero YAML parsing (document and lazy_parse both remain empty).
+        let base_data = engine.base_data().to_vec();
+        engine
+            .commit_direct(base_data, Some(vec![patch]), yaml.clone(), &mut host)
+            .expect("commit_direct should succeed");
+        assert!(engine.document.is_none());
+        assert!(engine.lazy_parse.get().is_none());
+
+        let patch2 = PatchOptions {
+            id: Some("a".to_owned()),
+            insert: None,
+            name: None,
+            overrides: vec![(
+                "config".to_owned(),
+                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(88))]),
+            )],
+        };
+        engine.set_patches(vec![patch2.clone()]);
+        let res2 = engine
+            .reapply_patches_and_reconcile(&mut host)
+            .expect("reapply after commit_direct should succeed");
+        assert_eq!(
+            res2.effective_tree[0]
+                .get("config")
+                .and_then(|c| c.get("value")),
+            Some(&ConfigValue::Int(88))
+        );
+        assert!(
+            engine.document.is_none(),
+            "reapply_patches_and_reconcile must not parse YAML into document"
+        );
+        assert!(
+            engine.lazy_parse.get().is_none(),
+            "reapply_patches_and_reconcile must not trigger lazy YAML parse"
+        );
+
+        // Compare against a fresh load_and_reconcile with the same patch.
+        let mut reference = ConfigEngine::new("cordis.yml");
+        reference.set_patches(vec![patch2]);
+        let ref_res = reference
+            .load_and_reconcile(&yaml, &mut host)
+            .expect("reference load should succeed");
+        assert_eq!(res2.effective_tree, ref_res.effective_tree);
+        assert_eq!(res2.conflicts, ref_res.conflicts);
+        assert_eq!(res2.warnings, ref_res.warnings);
     }
 }

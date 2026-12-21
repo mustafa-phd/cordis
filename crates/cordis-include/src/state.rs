@@ -141,7 +141,6 @@ pub(crate) struct IncludeInner {
     pub(crate) ledger: IntegrityLedger,
     pub(crate) overlay_patches: Vec<PatchOptions>,
     pub(crate) programmatic_patches: Vec<PatchOptions>,
-    pub(crate) patches: Vec<PatchOptions>,
     pub(crate) conflicts: Vec<Conflict>,
     pub(crate) warnings: Vec<DiagnosticWarning>,
     pub(crate) watcher: Option<Arc<Watcher>>,

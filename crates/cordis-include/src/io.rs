@@ -3,11 +3,12 @@ use std::sync::atomic::Ordering;
 use cordis_config_core::{
     ConfigValue, Journal, LoadReconcileError, SpecHostBoundary as _, apply_journal_with_ledger,
     apply_patches, dump_json, dump_yaml, merge_journal, overlay_layers_to_patches,
-    parse_overlay_yaml,
+    parse_overlay_yaml, parse_yaml_with_offsets,
 };
 use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use cordis_core::lock::lock;
 use cordis_fs::{AccessMode, FsErrorCode, PathInput, StatOptions, WriteOptions};
+use futures_util::future::join_all;
 
 use crate::error::IncludeError;
 use crate::state::{ConfigFormat, Include, IncludeInner, compute_composite_digest};
@@ -51,39 +52,87 @@ impl Include {
             .await?;
 
         let base_digest = blake3_hash(content.as_bytes());
+        let overlay_futures =
+            self.state
+                .overlay_urls
+                .iter()
+                .enumerate()
+                .map(|(idx, maybe_url)| async move {
+                    let Some(overlay_url) = maybe_url else {
+                        return Ok((idx, None));
+                    };
+                    match self
+                        .state
+                        .fs
+                        .stat(PathInput::from(overlay_url.clone()), StatOptions::default())
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(err) if err.code == FsErrorCode::NotFound => return Ok((idx, None)),
+                        Err(err) => return Err(IncludeError::Fs(err)),
+                    }
+                    match self
+                        .state
+                        .fs
+                        .file(PathInput::from(overlay_url.clone()))?
+                        .text(None)
+                        .await
+                    {
+                        Ok(text) => {
+                            let digest = blake3_hash(text.as_bytes());
+                            Ok((idx, Some((overlay_url.as_str().to_owned(), text, digest))))
+                        }
+                        Err(err) if err.code == FsErrorCode::NotFound => Ok((idx, None)),
+                        Err(err) => Err(IncludeError::Fs(err)),
+                    }
+                });
+        let overlay_results = join_all(overlay_futures).await;
         let mut overlay_texts: [Option<(String, String)>; 3] = [None, None, None];
         let mut overlay_digests: [Option<Blake3Hash>; 3] = [None, None, None];
-        for (idx, maybe_url) in self.state.overlay_urls.iter().enumerate() {
-            let Some(overlay_url) = maybe_url else {
-                continue;
-            };
-            match self
-                .state
-                .fs
-                .stat(PathInput::from(overlay_url.clone()), StatOptions::default())
-                .await
-            {
-                Ok(_) => {}
-                Err(err) if err.code == FsErrorCode::NotFound => continue,
-                Err(err) => return Err(IncludeError::Fs(err)),
-            }
-            match self
-                .state
-                .fs
-                .file(PathInput::from(overlay_url.clone()))?
-                .text(None)
-                .await
-            {
-                Ok(text) => {
-                    overlay_digests[idx] = Some(blake3_hash(text.as_bytes()));
-                    overlay_texts[idx] = Some((overlay_url.as_str().to_owned(), text));
-                }
-                Err(err) if err.code == FsErrorCode::NotFound => {}
-                Err(err) => return Err(IncludeError::Fs(err)),
+        for res in overlay_results {
+            let (idx, entry) = res?;
+            if let Some((name, text, digest)) = entry {
+                overlay_digests[idx] = Some(digest);
+                overlay_texts[idx] = Some((name, text));
             }
         }
 
         let composite_digest = compute_composite_digest(base_digest, &overlay_digests);
+
+        // Early digest short-circuit under lock before doing any YAML parsing.
+        {
+            let mut inner = lock(&self.state.inner);
+            inner.engine.journal().verify_head()?;
+            if inner.cached_digest == Some(composite_digest)
+                && inner.cached_base_digest == Some(base_digest)
+                && inner.cached_content.as_deref() == Some(content.as_str())
+            {
+                inner.cached_version = version;
+                return Ok(());
+            }
+        }
+
+        // Parse base YAML once and compute overlay patches off-lock so concurrent
+        // `effective_tree()` readers are never blocked by YAML parsing.
+        let (base_doc, base_offsets) = parse_yaml_with_offsets(&content);
+        let base_valid =
+            base_doc.errors.is_empty() && matches!(base_doc.value, ConfigValue::Array(_));
+        let next_overlay_patches = if overlay_texts.iter().all(Option::is_none) {
+            Vec::new()
+        } else if base_valid && let ConfigValue::Array(base_items) = &base_doc.value {
+            let mut parsed_layers: Vec<Vec<ConfigValue>> = Vec::with_capacity(3);
+            for (overlay_name, overlay_text) in overlay_texts.iter().flatten() {
+                let layer_items = parse_overlay_yaml(overlay_name, overlay_text)
+                    .map_err(LoadReconcileError::Yaml)?;
+                parsed_layers.push(layer_items);
+            }
+            let layer_slices: Vec<&[ConfigValue]> =
+                parsed_layers.iter().map(Vec::as_slice).collect();
+            overlay_layers_to_patches(base_items, &layer_slices)
+        } else {
+            Vec::new()
+        };
+
         let should_write_after = {
             let mut inner = lock(&self.state.inner);
             inner.engine.journal().verify_head()?;
@@ -95,25 +144,14 @@ impl Include {
                 return Ok(());
             }
 
-            let next_overlay_patches = if overlay_texts.iter().all(Option::is_none) {
-                Vec::new()
-            } else {
-                let base_items = parse_overlay_yaml(self.state.url.as_str(), &content)
-                    .map_err(LoadReconcileError::Yaml)?;
-                let mut parsed_layers: Vec<Vec<ConfigValue>> = Vec::with_capacity(3);
-                for (overlay_name, overlay_text) in overlay_texts.iter().flatten() {
-                    let layer_items = parse_overlay_yaml(overlay_name, overlay_text)
-                        .map_err(LoadReconcileError::Yaml)?;
-                    parsed_layers.push(layer_items);
-                }
-                let layer_slices: Vec<&[ConfigValue]> =
-                    parsed_layers.iter().map(Vec::as_slice).collect();
-                overlay_layers_to_patches(&base_items, &layer_slices)
-            };
-
-            let mut combined_patches = next_overlay_patches.clone();
-            combined_patches.extend(inner.programmatic_patches.iter().cloned());
-            inner.engine.set_patches(combined_patches.clone());
+            if base_valid {
+                let mut combined_patches = Vec::with_capacity(
+                    next_overlay_patches.len() + inner.programmatic_patches.len(),
+                );
+                combined_patches.extend(next_overlay_patches.iter().cloned());
+                combined_patches.extend(inner.programmatic_patches.iter().cloned());
+                inner.engine.set_patches(combined_patches);
+            }
 
             let IncludeInner {
                 engine,
@@ -126,12 +164,11 @@ impl Include {
                 cached_version,
                 ledger,
                 overlay_patches,
-                patches,
                 conflicts,
                 warnings,
                 ..
             } = &mut *inner;
-            let res = engine.load_and_reconcile(&content, host)?;
+            let res = engine.load_parsed_and_reconcile(&content, base_doc, base_offsets, host)?;
             active_tree.rebuild(res.effective_tree);
             *cached_content = Some(content);
             *cached_base_digest = Some(base_digest);
@@ -139,7 +176,6 @@ impl Include {
             *cached_digest = Some(composite_digest);
             *cached_version = version;
             *overlay_patches = next_overlay_patches;
-            *patches = combined_patches;
 
             let mut layer_digests: Vec<(&str, Option<Blake3Hash>)> = Vec::with_capacity(4);
             layer_digests.push((self.state.url.as_str(), Some(base_digest)));
@@ -186,8 +222,7 @@ impl Include {
     }
 
     pub(crate) fn rebuild_in_memory_locked(inner: &mut IncludeInner) -> Result<(), IncludeError> {
-        let base = inner.engine.base_data().to_vec();
-        let patch_res = apply_patches(&base, &inner.patches);
+        let patch_res = apply_patches(inner.engine.base_data(), inner.engine.patches());
         inner.warnings.extend(patch_res.warnings);
         let mut next_tree = patch_res.data;
         let journal_warnings =
@@ -239,9 +274,8 @@ impl Include {
                 let split_at = inner.overlay_patches.len().min(routed_patches.len());
                 inner.overlay_patches = routed_patches[..split_at].to_vec();
                 inner.programmatic_patches = routed_patches[split_at..].to_vec();
-                inner.patches = routed_patches.clone();
                 inner.engine.set_patches(routed_patches);
-                if let Some(content) = inner.cached_content.clone() {
+                if inner.cached_content.is_some() {
                     let IncludeInner {
                         engine,
                         host,
@@ -250,7 +284,7 @@ impl Include {
                         warnings,
                         ..
                     } = &mut *inner;
-                    let res = engine.load_and_reconcile(&content, host)?;
+                    let res = engine.reapply_patches_and_reconcile(host)?;
                     active_tree.rebuild(res.effective_tree);
                     conflicts.extend(res.conflicts);
                     warnings.extend(res.warnings);
@@ -313,21 +347,20 @@ impl Include {
                     ledger,
                     overlay_patches,
                     programmatic_patches,
-                    patches,
                     warnings,
                     ..
                 } = &mut *inner;
                 let res = engine.commit_direct(
                     routed_data,
-                    patched.then(|| routed_patches.clone()),
+                    patched.then_some(routed_patches),
                     text.clone(),
                     host,
                 )?;
                 if patched {
-                    let split_at = overlay_patches.len().min(routed_patches.len());
-                    *overlay_patches = routed_patches[..split_at].to_vec();
-                    *programmatic_patches = routed_patches[split_at..].to_vec();
-                    *patches = routed_patches;
+                    let next_patches = engine.patches();
+                    let split_at = overlay_patches.len().min(next_patches.len());
+                    *overlay_patches = next_patches[..split_at].to_vec();
+                    *programmatic_patches = next_patches[split_at..].to_vec();
                 }
                 active_tree.rebuild(res.effective_tree);
                 *cached_content = Some(text);

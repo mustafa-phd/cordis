@@ -615,3 +615,318 @@ async fn mode_overlays_ledger_verifies_and_journal_writes_only_modify_base_file(
 
     include.dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn overlay_files_are_fetched_concurrently_during_reload() {
+    /// Provider that places a 3-party barrier on overlay `stat()` calls.
+    /// Sequential overlay reads would deadlock and time out; concurrent `join_all`
+    /// reads reach the barrier together and complete immediately.
+    struct BarrierOverlayFs {
+        inner: Arc<MemoryFs>,
+        overlay_barrier: Arc<tokio::sync::Barrier>,
+        overlay_stats_started: AtomicUsize,
+    }
+
+    impl FsProvider for BarrierOverlayFs {
+        fn capabilities(&self) -> cordis_fs::Capabilities {
+            self.inner.capabilities()
+        }
+        fn supported_ops(&self) -> cordis_fs::SupportedOps {
+            self.inner.supported_ops()
+        }
+        fn read(
+            &self,
+            url: Url,
+            options: cordis_fs::ReadOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::ReadResult>> {
+            self.inner.read(url, options)
+        }
+        fn write(
+            &self,
+            url: Url,
+            data: cordis_fs::ByteStream,
+            options: cordis_fs::TransferOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+            self.inner.write(url, data, options)
+        }
+        fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.remove(url, recursive)
+        }
+        fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.rename(src, dest)
+        }
+        fn access(&self, url: Url, mode: AccessMode) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.access(url, mode)
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<cordis_fs::Stats>> {
+            let is_overlay = url.path().ends_with(".local.yml")
+                || url.path().ends_with(".staging.yml")
+                || url.path().ends_with(".staging.local.yml");
+            let barrier = Arc::clone(&self.overlay_barrier);
+            if is_overlay {
+                self.overlay_stats_started.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                if is_overlay {
+                    barrier.wait().await;
+                }
+                self.inner.stat(url, follow).await
+            })
+        }
+    }
+
+    let mem = Arc::new(MemoryFs::new());
+    let tree: BTreeMap<String, MemoryTree> = [
+        (
+            "cordis.yml".to_owned(),
+            MemoryTree::text("- id: app\n  name: demo\n  config:\n    value: 1\n"),
+        ),
+        (
+            "cordis.local.yml".to_owned(),
+            MemoryTree::text("- id: app\n  config:\n    from_local: true\n    value: 2\n"),
+        ),
+        (
+            "cordis.staging.yml".to_owned(),
+            MemoryTree::text("- id: app\n  config:\n    from_staging: true\n    value: 3\n"),
+        ),
+        (
+            "cordis.staging.local.yml".to_owned(),
+            MemoryTree::text("- id: app\n  config:\n    from_staging_local: true\n    value: 4\n"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    mem.populate("memory:///", &tree).unwrap();
+
+    let barrier_fs = Arc::new(BarrierOverlayFs {
+        inner: Arc::clone(&mem),
+        overlay_barrier: Arc::new(tokio::sync::Barrier::new(3)),
+        overlay_stats_started: AtomicUsize::new(0),
+    });
+    let fs = Fs::new();
+    let _guard = fs.mount("memory:", Arc::clone(&barrier_fs) as Arc<dyn FsProvider>);
+    std::mem::forget(_guard);
+
+    let components = ComponentMap::new();
+    components.register(
+        "demo",
+        Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+            .with_name("demo"),
+    );
+
+    let include = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Include::start(
+            Context::new(),
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                mode: Some("staging".to_owned()),
+                ..IncludeConfig::default()
+            },
+            components,
+        ),
+    )
+    .await
+    .expect("concurrent overlay stat calls must not deadlock")
+    .unwrap();
+    include.settle().await.unwrap();
+
+    assert_eq!(barrier_fs.overlay_stats_started.load(Ordering::SeqCst), 3);
+    let tree = include.effective_tree();
+    let cfg = tree[0].get("config").unwrap();
+    assert_eq!(cfg.get("value"), Some(&ConfigValue::Int(4)));
+    assert_eq!(cfg.get("from_local"), Some(&ConfigValue::Bool(true)));
+    assert_eq!(cfg.get("from_staging"), Some(&ConfigValue::Bool(true)));
+    assert_eq!(
+        cfg.get("from_staging_local"),
+        Some(&ConfigValue::Bool(true))
+    );
+    include.verify_ledger().unwrap();
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn off_lock_single_parse_overlay_reload_preserves_locate_expr_and_digest_short_circuit() {
+    let base_yaml = [
+        "- id: app",
+        "  name: demo",
+        "  config:",
+        "    value: 1",
+        "    expr: !!js \"10 + 20\"",
+        "",
+    ]
+    .join("\n");
+    let overlay_v1 = "- id: app\n  config:\n    value: 2\n";
+    let (fs, _mem) = setup_memory_fs(vec![
+        ("cordis.yml", &base_yaml),
+        ("cordis.local.yml", overlay_v1),
+    ]);
+
+    let components = ComponentMap::new();
+    components.register(
+        "demo",
+        Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+            .with_name("demo"),
+    );
+
+    let include = Include::start(
+        Context::new(),
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            ..IncludeConfig::default()
+        },
+        components,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    let ledger_len_after_start = include.ledger_snapshot().entries().len();
+    let digest_v1 = include.cached_digest().unwrap();
+
+    // Unchanged refresh must short-circuit on the early digest check without appending ledger entries.
+    include.refresh().await.unwrap();
+    assert_eq!(
+        include.ledger_snapshot().entries().len(),
+        ledger_len_after_start
+    );
+    assert_eq!(include.cached_digest(), Some(digest_v1));
+
+    // Update overlay file and refresh -> single-parse off-lock reload commits new effective tree
+    // and preserves accurate source location metadata from the pre-parsed base AST.
+    fs.file(PathInput::from("memory:///cordis.local.yml"))
+        .unwrap()
+        .write(
+            "- id: app\n  config:\n    value: 99\n",
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    include.refresh().await.unwrap();
+    include.settle().await.unwrap();
+
+    assert_ne!(include.cached_digest(), Some(digest_v1));
+    assert_eq!(
+        include.effective_tree()[0]
+            .get("config")
+            .and_then(|c| c.get("value")),
+        Some(&ConfigValue::Int(99))
+    );
+
+    let path = vec![
+        cordis_config_core::PathSegment::Index(0),
+        cordis_config_core::PathSegment::Key("config".into()),
+        cordis_config_core::PathSegment::Key("expr".into()),
+    ];
+    let loc = lock(&include.state.inner)
+        .engine
+        .locate_expr(&path, "10 + 20", 0)
+        .expect("locate_expr should resolve from pre-parsed base AST");
+    assert_eq!(loc.filename, "memory:///cordis.yml");
+    assert_eq!(loc.line, 5);
+
+    include.verify_ledger().unwrap();
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_patches_and_unchanged_patched_flush_reapply_in_memory_without_reparsing() {
+    let base_yaml = [
+        "- id: app",
+        "  name: demo",
+        "  config:",
+        "    value: 1",
+        "    keep: true",
+        "",
+    ]
+    .join("\n");
+    let overlay_yaml = "- id: app\n  config:\n    from_overlay: true\n";
+    let (fs, _mem) = setup_memory_fs(vec![
+        ("cordis.yml", &base_yaml),
+        ("cordis.local.yml", overlay_yaml),
+    ]);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let components = ComponentMap::new();
+    components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+    let include = Include::start(
+        Context::new(),
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            ..IncludeConfig::default()
+        },
+        components,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    // 1. Update programmatic patches via set_patches() (zero YAML parse path).
+    let prog_patch = PatchOptions {
+        id: Some("app".to_owned()),
+        insert: None,
+        name: None,
+        overrides: vec![(
+            "config".to_owned(),
+            ConfigValue::object(vec![
+                ("value".to_owned(), ConfigValue::Int(42)),
+                ("from_prog".to_owned(), ConfigValue::Bool(true)),
+            ]),
+        )],
+    };
+    include.set_patches(vec![prog_patch]).unwrap();
+    include.settle().await.unwrap();
+
+    let cfg_after_set = include.effective_tree()[0].get("config").unwrap().clone();
+    assert_eq!(cfg_after_set.get("value"), Some(&ConfigValue::Int(42)));
+    assert_eq!(
+        cfg_after_set.get("from_prog"),
+        Some(&ConfigValue::Bool(true))
+    );
+    assert_eq!(lock(&seen).last(), Some(&42));
+
+    // 2. Mutate the patch-owned `config` key via runtime journal and flush ->
+    // `write_pending_journal` takes the `unchanged && patched` branch, routing the
+    // update into patches in memory without rewriting disk or re-parsing YAML.
+    include
+        .update(
+            "app",
+            vec![(
+                "config".to_owned(),
+                ChangeValue::Set(ConfigValue::object(vec![
+                    ("value".to_owned(), ConfigValue::Int(77)),
+                    ("from_prog".to_owned(), ConfigValue::Bool(true)),
+                ])),
+            )],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .unwrap();
+    include.flush().await.unwrap();
+    include.settle().await.unwrap();
+
+    assert_eq!(
+        include.effective_tree()[0]
+            .get("config")
+            .and_then(|c| c.get("value")),
+        Some(&ConfigValue::Int(77))
+    );
+    assert_eq!(lock(&seen).last(), Some(&77));
+
+    // Base file on disk must remain untouched because `route.data == base_data`.
+    let base_on_disk = fs
+        .file(PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .text(None)
+        .await
+        .unwrap();
+    assert_eq!(base_on_disk, base_yaml);
+
+    include.verify_ledger().unwrap();
+    include.dispose().await.unwrap();
+}
