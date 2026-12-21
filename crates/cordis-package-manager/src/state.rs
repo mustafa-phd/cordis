@@ -302,6 +302,7 @@ impl PackageIndex {
         let mut touched: Vec<usize> = Vec::new();
         let mut queue: VecDeque<usize> = VecDeque::new();
         let mut paths: Vec<WhyPath> = Vec::new();
+        let mut seen_paths: HashSet<WhyPath> = HashSet::new();
 
         for target_id in target_ids {
             for &id in &touched {
@@ -365,7 +366,7 @@ impl PackageIndex {
                     nodes,
                     reaches_root,
                 };
-                if !paths.contains(&path) {
+                if seen_paths.insert(path.clone()) {
                     paths.push(path);
                 }
             }

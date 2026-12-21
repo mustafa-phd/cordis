@@ -927,6 +927,23 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
         }
     }
 
+    // Remap root dependencies (e.g. raw symlinks from `filteredInstall: true`) to canonical
+    // `.pnpm` store keys when present in `state`, preserving fallback locations for `link:`
+    // workspace deps and missing filtered-out symlinks, and deduplicate in O(1) amortized time.
+    let mut seen_roots: HashSet<String> = HashSet::with_capacity(root_dependencies.len());
+    let mut canonical_roots: Vec<String> = Vec::with_capacity(root_dependencies.len());
+    for loc in root_dependencies {
+        let resolved = state
+            .get(&loc)
+            .map(|pkg| relative_posix(&real_root, Path::new(&pkg.realpath)))
+            .filter(|canonical| state.contains_key(canonical))
+            .unwrap_or(loc);
+        if seen_roots.insert(resolved.clone()) {
+            canonical_roots.push(resolved);
+        }
+    }
+    let root_dependencies = canonical_roots;
+
     Ok(InstallGraph {
         state,
         root_dependencies,
@@ -1176,5 +1193,147 @@ mod tests {
             .collect();
         assert_eq!(isolated_names, vec!["beta", "alpha"]);
         let _ = std::fs::remove_dir_all(&isolated_dir);
+    }
+
+    async fn create_dir_symlink(original: &Path, link: &Path) {
+        #[cfg(unix)]
+        tokio::fs::symlink(original, link).await.unwrap();
+        #[cfg(windows)]
+        tokio::fs::symlink_dir(original, link).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remaps_filtered_pnpm_root_dependencies_to_canonical_store_locations() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-pnpm-filtered-graph-{}-{seq}",
+            std::process::id()
+        ));
+
+        let alpha_store = dir.join("node_modules/.pnpm/alpha@1.0.0/node_modules/alpha");
+        let beta_store = dir.join("node_modules/.pnpm/beta@2.0.0/node_modules/beta");
+        let local_pkg_dir = dir.join("packages/local-pkg");
+        std::fs::create_dir_all(&alpha_store).unwrap();
+        std::fs::create_dir_all(&beta_store).unwrap();
+        std::fs::create_dir_all(&local_pkg_dir).unwrap();
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","dependencies":{"alpha":"^1.0.0","alpha-alias":"npm:alpha@^1.0.0","gamma":"^1.0.0","local-pkg":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            alpha_store.join("package.json"),
+            r#"{"name":"alpha","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            beta_store.join("package.json"),
+            r#"{"name":"beta","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            local_pkg_dir.join("package.json"),
+            r#"{"name":"local-pkg","version":"0.1.0"}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("node_modules/.modules.yaml"),
+            "packageManager: pnpm@10.33.0\nvirtualStoreDirMaxLength: 120\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/.pnpm-workspace-state-v1.json"),
+            r#"{"filteredInstall":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/.pnpm/lock.yaml"),
+            concat!(
+                "importers:\n",
+                "  '.':\n",
+                "    dependencies:\n",
+                "      alpha:\n",
+                "        version: 1.0.0\n",
+                "      alpha-alias:\n",
+                "        version: alpha@1.0.0\n",
+                "      gamma:\n",
+                "        version: 1.0.0\n",
+                "      local-pkg:\n",
+                "        version: link:packages/local-pkg\n",
+                "snapshots:\n",
+                "  alpha@1.0.0:\n",
+                "    dependencies:\n",
+                "      beta: 2.0.0\n",
+                "  beta@2.0.0: {}\n",
+                "  gamma@1.0.0: {}\n",
+            ),
+        )
+        .unwrap();
+
+        // Create real symlinks for alpha, duplicate alias alpha-alias, and local-pkg;
+        // intentionally omit node_modules/gamma to simulate a filtered-out root symlink.
+        create_dir_symlink(
+            Path::new(".pnpm/alpha@1.0.0/node_modules/alpha"),
+            &dir.join("node_modules/alpha"),
+        )
+        .await;
+        create_dir_symlink(
+            Path::new(".pnpm/alpha@1.0.0/node_modules/alpha"),
+            &dir.join("node_modules/alpha-alias"),
+        )
+        .await;
+        create_dir_symlink(
+            Path::new("../packages/local-pkg"),
+            &dir.join("node_modules/local-pkg"),
+        )
+        .await;
+
+        let graph = read_pnpm_isolated_graph(&dir).await.unwrap();
+
+        // Canonical store location appears once (deduplicated across alpha and alpha-alias),
+        // missing filtered-out symlink and link: workspace dep preserve fallback locations.
+        assert_eq!(
+            graph.root_dependencies,
+            vec![
+                "node_modules/.pnpm/alpha@1.0.0/node_modules/alpha",
+                "node_modules/gamma",
+                "node_modules/local-pkg",
+            ]
+        );
+        assert!(!graph.state.contains_key("node_modules/gamma"));
+        assert!(graph.state.contains_key("node_modules/local-pkg"));
+
+        let idx = crate::state::PackageIndex::from_graph(graph);
+
+        // Transitive dependency beta traces back to canonical root dependency alpha.
+        let beta_why = idx.why("beta");
+        assert_eq!(beta_why.paths.len(), 1);
+        assert!(beta_why.paths[0].reaches_root);
+        let beta_names: Vec<&str> = beta_why.paths[0]
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(beta_names, vec!["beta", "alpha"]);
+
+        // Local link: workspace dependency remains a valid root dependency.
+        let local_why = idx.why("local-pkg");
+        assert_eq!(local_why.paths.len(), 1);
+        assert!(local_why.paths[0].reaches_root);
+        let local_names: Vec<&str> = local_why.paths[0]
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(local_names, vec!["local-pkg"]);
+
+        // Filtered-out root symlink gamma is safely ignored (not marked as a root node).
+        let gamma_why = idx.why("gamma");
+        assert_eq!(gamma_why.paths.len(), 1);
+        assert!(!gamma_why.paths[0].reaches_root);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
