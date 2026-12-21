@@ -1,0 +1,353 @@
+use futures_util::{StreamExt, stream};
+use url::Url;
+
+use crate::entry::{
+    AccessMode, EntryType, MkdirOptions, ReadOptions, RemoveOptions, StatOptions, Stats,
+    WriteOptions, WriteResult,
+};
+use crate::error::{FsError, FsErrorCode, FsResult};
+use crate::intercept::FsPermissionSet;
+use crate::path::{PathInput, is_hierarchical, resolve_path};
+use crate::provider::{ByteStream, FsProvider, RangeCapability};
+use crate::ref_::{DirEntryRef, DirRef, EntryRef, FileRef, WriteSource};
+use crate::slice::{SliceRange, resolve_slices, slice_stream};
+use crate::version::match_version;
+
+use super::mount::FsOp;
+use super::policy::{canonicalize_for_policy, is_root_path};
+use super::service::Fs;
+
+pub(super) fn has_versioned_stat(provider: &dyn FsProvider) -> bool {
+    provider.capabilities().conditional.stat && provider.supported_ops().stat
+}
+
+fn file_size(stats: &Stats) -> Option<u64> {
+    if stats.entry_type == EntryType::File {
+        Some(stats.size)
+    } else {
+        None
+    }
+}
+
+impl Fs {
+    /// Append data to the end of a file, creating it if it does not exist.
+    pub async fn append_file(
+        &self,
+        path: impl Into<PathInput>,
+        data: impl Into<WriteSource>,
+        options: WriteOptions,
+    ) -> FsResult<WriteResult> {
+        self.file(path)?.append(data, options).await
+    }
+
+    /// Internal read pipeline implementing range resolution, stream slicing, and conditional read fallbacks.
+    pub(crate) fn read_stream(
+        &self,
+        url: &Url,
+        slices: &[SliceRange],
+        if_match: Option<String>,
+    ) -> FsResult<ByteStream> {
+        self.check_policy(url, FsPermissionSet::READ, "read")?;
+        let mount = self.route(url)?;
+        mount.require_op(FsOp::Read, url)?;
+        let ops = mount.provider.supported_ops();
+        let caps = mount.provider.capabilities();
+        let versioned = has_versioned_stat(mount.provider.as_ref());
+        let native = if_match.is_some() && caps.conditional.read;
+        if if_match.is_some() && !native && !versioned {
+            return Err(FsError::new(
+                FsErrorCode::NotSupported,
+                Some(url.clone()),
+                format!(
+                    "the provider mounted at {} cannot read {} conditionally",
+                    mount.prefix, url
+                ),
+            ));
+        }
+
+        let url = url.clone();
+        let slices = slices.to_vec();
+        let policy = self.policy.clone();
+        let open_fut = async move {
+            let provider = mount.provider.as_ref();
+            let prefix = mount.prefix.as_str();
+
+            let url = if let Some(ref policy) = policy {
+                if ops.realpath {
+                    let canonical = canonicalize_for_policy(provider, &url).await?;
+                    if !policy.permits(&canonical, FsPermissionSet::READ) {
+                        return Err(FsError::intercept_denied(
+                            Some(canonical.clone()),
+                            format!("intercept policy denied read() for {canonical}"),
+                        ));
+                    }
+                    canonical
+                } else {
+                    url
+                }
+            } else {
+                url
+            };
+
+            let check_stat = || async {
+                let stats = provider.stat(url.clone(), true).await?;
+                if let Some(ref expected) = if_match {
+                    match_version(&url, Some(&stats), expected, prefix)?;
+                }
+                Ok::<Stats, FsError>(stats)
+            };
+
+            let do_read = |mut options: ReadOptions, rest: Vec<SliceRange>| {
+                let url = url.clone();
+                let if_match = if_match.clone();
+                async move {
+                    if native {
+                        options.if_match = if_match;
+                    }
+                    let result = provider.read(url, options).await?;
+                    let mut stream = result.stream;
+                    for slice in rest {
+                        stream = slice_stream(stream, slice);
+                    }
+                    Ok::<ByteStream, FsError>(stream)
+                }
+            };
+
+            let precheck = if_match.is_some() && !native;
+            if caps.range.is_none() || slices.is_empty() {
+                if precheck {
+                    check_stat().await?;
+                }
+                return do_read(ReadOptions::default(), slices).await;
+            }
+
+            let first = slices[0];
+            let rest = slices[1..].to_vec();
+            let can_read_first = caps.range == Some(RangeCapability::Signed)
+                || (first.start.unwrap_or(0) >= 0 && first.end.unwrap_or(0) >= 0);
+
+            if can_read_first && rest.is_empty() {
+                if precheck {
+                    check_stat().await?;
+                }
+                return do_read(first.into_read_options(), Vec::new()).await;
+            }
+
+            let size = if if_match.is_some() {
+                if versioned {
+                    file_size(&check_stat().await?)
+                } else {
+                    None
+                }
+            } else if ops.stat {
+                check_stat().await.ok().and_then(|s| file_size(&s))
+            } else {
+                None
+            };
+
+            if let Some(size) = size {
+                let resolved = resolve_slices(&slices, size);
+                return do_read(resolved.into_read_options(), Vec::new()).await;
+            }
+
+            if can_read_first {
+                do_read(first.into_read_options(), rest).await
+            } else {
+                do_read(ReadOptions::default(), slices).await
+            }
+        };
+
+        // Defer opening into a stream so routing/capability errors are synchronous while I/O errors surface on stream poll.
+        let deferred = stream::once(open_fut).flat_map(|res| match res {
+            Ok(s) => s,
+            Err(err) => Box::pin(stream::once(async move { Err(err) })),
+        });
+        Ok(Box::pin(deferred))
+    }
+
+    /// Check whether `mode` access is permitted on `path`.
+    pub async fn access(&self, path: impl Into<PathInput>, mode: AccessMode) -> FsResult<()> {
+        let url = self.resolve(path)?;
+        let required = match mode {
+            AccessMode::Write => FsPermissionSet::WRITE,
+        };
+        self.check_policy(&url, required, "access")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::Access, &url)?;
+        let canonical = self
+            .resolve_policy_url(&mount, &url, required, "access", true)
+            .await?;
+        mount.provider.access(canonical, mode).await
+    }
+
+    /// Rename an entry within the same mount.
+    pub async fn rename(
+        &self,
+        src: impl Into<PathInput>,
+        dest: impl Into<PathInput>,
+    ) -> FsResult<()> {
+        let from = self.resolve(src)?;
+        let to = self.resolve(dest)?;
+        self.check_policy(&from, FsPermissionSet::WRITE, "rename")?;
+        self.check_policy(&to, FsPermissionSet::WRITE, "rename")?;
+        let mount = self.route(&from)?;
+        if self.route(&to)?.id != mount.id {
+            return Err(FsError::new(
+                FsErrorCode::CrossesDevices,
+                Some(from.clone()),
+                format!("cannot rename {from} to {to} of another mount"),
+            ));
+        }
+        mount.require_op(FsOp::Rename, &from)?;
+        let canonical_from = self
+            .resolve_policy_url(&mount, &from, FsPermissionSet::WRITE, "rename", false)
+            .await?;
+        let canonical_to = self
+            .resolve_policy_url(&mount, &to, FsPermissionSet::WRITE, "rename", false)
+            .await?;
+        mount.provider.rename(canonical_from, canonical_to).await
+    }
+
+    /// Remove a file, empty directory, or recursively a directory tree.
+    pub async fn remove(&self, path: impl Into<PathInput>, options: RemoveOptions) -> FsResult<()> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "remove")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::Remove, &url)?;
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "remove", false)
+            .await?;
+        match mount.provider.remove(canonical, options.recursive).await {
+            Ok(()) => Ok(()),
+            Err(err) if options.force && err.code == FsErrorCode::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Report metadata for an entry.
+    pub async fn stat(&self, path: impl Into<PathInput>, options: StatOptions) -> FsResult<Stats> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::READ, "stat")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::Stat, &url)?;
+        let follow_leaf = options.follow
+            || (is_hierarchical(&url) && !is_root_path(&url) && url.path().ends_with('/'));
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::READ, "stat", follow_leaf)
+            .await?;
+        mount.provider.stat(canonical, options.follow).await
+    }
+
+    /// Returns `true` if `stat()` succeeds, `false` on `NotFound` or `NotADirectory`, and propagates other errors.
+    pub async fn exists(&self, path: impl Into<PathInput>) -> FsResult<bool> {
+        match self.stat(path, StatOptions::default()).await {
+            Ok(_) => Ok(true),
+            Err(err) if matches!(err.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// List entries of a directory.
+    pub async fn readdir(&self, path: impl Into<PathInput>) -> FsResult<Vec<DirEntryRef>> {
+        self.dir(path)?.list().await
+    }
+
+    pub(crate) async fn list_dir(&self, url: &Url) -> FsResult<Vec<DirEntryRef>> {
+        self.check_policy(url, FsPermissionSet::READ, "readdir")?;
+        let mount = self.route(url)?;
+        mount.require_op(FsOp::Readdir, url)?;
+        let canonical = self
+            .resolve_policy_url(&mount, url, FsPermissionSet::READ, "readdir", true)
+            .await?;
+        let mut stream = mount.provider.readdir(canonical).await?;
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            let entry = item?;
+            let location = resolve_path(vec![entry.name], Some(url))?;
+            let entry_ref = match entry.entry_type {
+                EntryType::File => DirEntryRef::File(FileRef::new(self.clone(), location, None)),
+                EntryType::Directory => {
+                    DirEntryRef::Directory(DirRef::new(self.clone(), location)?)
+                }
+                other => DirEntryRef::Other {
+                    entry: EntryRef {
+                        fs: self.clone(),
+                        url: location,
+                    },
+                    entry_type: other,
+                },
+            };
+            out.push(entry_ref);
+        }
+        Ok(out)
+    }
+
+    /// Create a directory (and optionally missing parents with `recursive: true`).
+    pub async fn mkdir(&self, path: impl Into<PathInput>, options: MkdirOptions) -> FsResult<()> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "mkdir")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::Mkdir, &url)?;
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "mkdir", true)
+            .await?;
+        mount.provider.mkdir(canonical, options.recursive).await
+    }
+
+    /// Create a symbolic link at `path` storing `target` as given.
+    pub async fn symlink(
+        &self,
+        target: impl Into<String>,
+        path: impl Into<PathInput>,
+    ) -> FsResult<()> {
+        let target = target.into();
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "symlink")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::Symlink, &url)?;
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "symlink", false)
+            .await?;
+        self.validate_symlink_target(&mount, &canonical, &target, "symlink")
+            .await?;
+        mount.provider.symlink(target, canonical).await
+    }
+
+    /// Read the stored target of a symbolic link.
+    pub async fn readlink(&self, path: impl Into<PathInput>) -> FsResult<String> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::READ, "readlink")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::Readlink, &url)?;
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::READ, "readlink", false)
+            .await?;
+        Ok(mount.provider.readlink(canonical).await?.target)
+    }
+
+    /// Resolve all symbolic links in `path`, or return the resolved URL as-is if the provider has no `realpath`.
+    pub async fn realpath(&self, path: impl Into<PathInput>) -> FsResult<Url> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::READ, "realpath")?;
+        let mount = self.route(&url)?;
+        if !mount.provider.supported_ops().realpath {
+            return Ok(url);
+        }
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::READ, "realpath", true)
+            .await?;
+        let resolved = mount.provider.realpath(canonical).await?.url;
+        self.check_policy(&resolved, FsPermissionSet::READ, "realpath")?;
+        Ok(resolved)
+    }
+
+    pub(super) async fn stat_if_exists(&self, url: &Url, follow: bool) -> FsResult<Option<Stats>> {
+        match self.stat(url.clone(), StatOptions { follow }).await {
+            Ok(stats) => Ok(Some(stats)),
+            Err(err) if err.code == FsErrorCode::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
