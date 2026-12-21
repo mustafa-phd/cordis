@@ -112,6 +112,7 @@ pub(super) fn build_interpolated_expr(parts: &[AttrPart]) -> String {
             AttrPart::Expr { expr, .. } => {
                 out.push('(');
                 out.push_str(expr);
+                out.push('\n');
                 out.push(')');
             }
         }

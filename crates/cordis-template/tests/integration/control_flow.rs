@@ -370,7 +370,7 @@ fn url_attribute_sanitization_blocks_dangerous_schemes_in_dynamic_and_interpolat
     assert!(bad_html.contains("<video poster=\"about:blank\"></video>"));
     assert!(bad_html.contains("<blockquote cite=\"about:blank\"></blockquote>"));
     assert!(bad_html.contains("<object data=\"about:blank\"></object>"));
-    assert!(bad_html.contains("<use xlink:href=\"about:blank\">"));
+    assert!(bad_html.contains("<use xlink:href=\"about:blank\" />"));
 
     // 2. Safe URLs (https, http, mailto, tel, relative) preserved and attribute-escaped
     let mut safe_props = HashMap::new();
@@ -400,7 +400,7 @@ fn url_attribute_sanitization_blocks_dangerous_schemes_in_dynamic_and_interpolat
     assert!(safe_html.contains("<video poster=\"poster.jpg\"></video>"));
     assert!(safe_html.contains("<blockquote cite=\"#ref:1\"></blockquote>"));
     assert!(safe_html.contains("<object data=\"?item=1:2\"></object>"));
-    assert!(safe_html.contains("<use xlink:href=\"tel:+15551234\">"));
+    assert!(safe_html.contains("<use xlink:href=\"tel:+15551234\" />"));
 }
 
 #[tokio::test]
@@ -457,4 +457,83 @@ const list = props.usePrimary === true ? props.primary : props.secondary;
             ..
         }
     ));
+}
+
+#[test]
+fn html5_self_closing_lowering_handles_non_void_void_and_foreign_elements() {
+    let compiler = TemplateCompiler::new();
+    let src = concat!(
+        "<div />",
+        "<script src=\"/app.js\" />",
+        "<style />",
+        "<br />",
+        "<svg><use href=\"#icon\" /></svg>",
+        "<math><mspace width=\"1em\" /></math>",
+    );
+    let compiled = compiler
+        .compile(src)
+        .expect("compile self-closing template");
+    let html = render_to_string(&compiled, &HashMap::new(), &RenderContext::new()).expect("render");
+    assert_eq!(
+        html,
+        concat!(
+            "<div></div>",
+            "<script src=\"/app.js\"></script>",
+            "<style></style>",
+            "<br>",
+            "<svg><use href=\"#icon\" /></svg>",
+            "<math><mspace width=\"1em\" /></math>",
+        )
+    );
+}
+
+#[test]
+fn comment_and_multiline_string_aware_scanners_parse_and_render_correctly() {
+    let compiler = TemplateCompiler::new();
+
+    // Register a child component to exercise `build_interpolated_expr` on component props too.
+    let mut badge_schema = PropSchema::new();
+    badge_schema.define("label");
+    let badge = Arc::new(
+        compiler
+            .compile_with_props("<span>{label}</span>", badge_schema)
+            .expect("compile Badge"),
+    );
+    let mut lib = ComponentLibrary::new();
+    lib.register("Badge", badge);
+    let ctx = RenderContext::new().with_components(Arc::new(lib));
+
+    let src = "---\n\
+/*\n\
+---\n\
+*/\n\
+const banner = \"line1\n\
+---\n\
+line3\";\n\
+const single = 'a\n\
+---\n\
+b';\n\
+const a = \"ok\";\n\
+const slug = \"hello\";\n\
+const items = [\"x\", \"y\"];\n\
+---\n\
+<p>{ a /* } */ }</p>\n\
+<p>{ a // }\n }</p>\n\
+<a href=\"/posts/{slug // trailing comment\n}\">Link</a>\n\
+<Badge label=\"hi-{slug // prop comment\n}\" />\n\
+<ul>{#each items /* as x */ as item}<li>{item}</li>{/each}</ul>\n\
+<pre>{banner}</pre>\n\
+<pre>{single}</pre>";
+
+    let compiled = compiler
+        .compile(src)
+        .expect("compile template with comments/multiline");
+    let html = render_to_string(&compiled, &HashMap::new(), &ctx).expect("render");
+
+    assert!(html.contains("<p>ok</p>"));
+    assert!(html.contains("<a href=\"/posts/hello\">Link</a>"));
+    assert!(html.contains("<span>hi-hello</span>"));
+    assert!(html.contains("<ul><li>x</li><li>y</li></ul>"));
+    assert!(html.contains("<pre>line1\n---\nline3</pre>"));
+    assert!(html.contains("<pre>a\n---\nb</pre>"));
 }

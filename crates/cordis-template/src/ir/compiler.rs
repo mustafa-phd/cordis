@@ -124,6 +124,7 @@ impl TemplateCompiler {
             slot_schema: &mut slot_schema,
             limits: self.limits,
             in_template_depth: 0,
+            foreign_depth: 0,
             depth: 0,
             scope_attr,
         };

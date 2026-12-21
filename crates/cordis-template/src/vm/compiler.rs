@@ -21,6 +21,7 @@ pub(super) struct Compiler<'a> {
     imports: Vec<TemplateImport>,
     limits: VmLimits,
     depth: usize,
+    max_jump_target: u32,
 }
 
 impl<'a> Compiler<'a> {
@@ -56,6 +57,7 @@ impl<'a> Compiler<'a> {
             imports: Vec::new(),
             limits,
             depth: 0,
+            max_jump_target: 0,
         })
     }
 
@@ -86,6 +88,7 @@ impl<'a> Compiler<'a> {
             imports: Vec::new(),
             limits,
             depth: 0,
+            max_jump_target: 0,
         })
     }
 
@@ -161,6 +164,13 @@ impl<'a> Compiler<'a> {
         self.ops.push(op);
         self.spans.push(span);
         idx
+    }
+
+    #[inline]
+    fn record_jump_target(&mut self, target: u32) {
+        if target > self.max_jump_target {
+            self.max_jump_target = target;
+        }
     }
 
     fn add_const(&mut self, val: TemplateValue, span: SourceSpan) -> Result<u16, TemplateError> {
@@ -328,6 +338,7 @@ impl<'a> Compiler<'a> {
             let jump_end = self.emit(Op::Jump(0), span);
             let else_start = self.ops.len() as u32;
             self.ops[jump_false as usize] = Op::JumpIfFalse(else_start);
+            self.record_jump_target(else_start);
             if self.peek().kind == TokenKind::If {
                 self.compile_if()?;
             } else {
@@ -335,9 +346,11 @@ impl<'a> Compiler<'a> {
             }
             let after_else = self.ops.len() as u32;
             self.ops[jump_end as usize] = Op::Jump(after_else);
+            self.record_jump_target(after_else);
         } else {
             let after_then = self.ops.len() as u32;
             self.ops[jump_false as usize] = Op::JumpIfFalse(after_then);
+            self.record_jump_target(after_then);
         }
         self.leave_depth();
         Ok(())
@@ -392,6 +405,7 @@ impl<'a> Compiler<'a> {
 
         self.compile_block()?;
         self.emit(Op::Jump(loop_start), span);
+        self.record_jump_target(loop_start);
         let loop_end = self.ops.len() as u32;
         self.ops[iter_next_idx as usize] = Op::IterNext {
             iter_slot,
@@ -399,6 +413,7 @@ impl<'a> Compiler<'a> {
             item_slot,
             jump_end: loop_end,
         };
+        self.record_jump_target(loop_end);
 
         // Restore any shadowed outer binding
         if let Some(prev) = prev_binding {
@@ -442,9 +457,11 @@ impl<'a> Compiler<'a> {
             let jump_end = self.emit(Op::Jump(0), span);
             let else_start = self.ops.len() as u32;
             self.ops[jump_false as usize] = Op::JumpIfFalse(else_start);
+            self.record_jump_target(else_start);
             self.compile_expr()?;
             let end = self.ops.len() as u32;
             self.ops[jump_end as usize] = Op::Jump(end);
+            self.record_jump_target(end);
         }
         Ok(())
     }
@@ -458,6 +475,7 @@ impl<'a> Compiler<'a> {
             self.compile_and()?;
             let end = self.ops.len() as u32;
             self.ops[jump_true as usize] = Op::JumpIfTruePeek(end);
+            self.record_jump_target(end);
         }
         Ok(())
     }
@@ -471,6 +489,7 @@ impl<'a> Compiler<'a> {
             self.compile_equality()?;
             let end = self.ops.len() as u32;
             self.ops[jump_false as usize] = Op::JumpIfFalsePeek(end);
+            self.record_jump_target(end);
         }
         Ok(())
     }
@@ -587,7 +606,9 @@ impl<'a> Compiler<'a> {
                         }
                     };
                     let idx = self.add_const(TemplateValue::String(field), span)?;
-                    if let Some(&Op::LoadLocal(slot)) = self.ops.last() {
+                    if (self.ops.len() as u32) > self.max_jump_target
+                        && let Some(&Op::LoadLocal(slot)) = self.ops.last()
+                    {
                         self.ops.pop();
                         self.spans.pop();
                         self.emit(

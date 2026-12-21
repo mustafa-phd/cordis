@@ -8,6 +8,7 @@ mod ast;
 mod blocks;
 mod frontmatter;
 mod html;
+mod scan;
 
 pub use ast::{
     AttrPart, DEFAULT_MAX_HTML_DEPTH, DEFAULT_MAX_PARSE_DEPTH, IfBranch, ParsedAttr, RawTextPart,

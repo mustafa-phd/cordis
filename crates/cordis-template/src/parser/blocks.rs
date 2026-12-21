@@ -2,6 +2,7 @@ use crate::error::{SourceSpan, TemplateError};
 
 use super::ast::{IfBranch, TemplateNode};
 use super::html::{BlockStop, HtmlParser, StopReason};
+use super::scan::ScriptScanState;
 
 impl<'a> HtmlParser<'a> {
     pub(super) fn parse_braced_directive_or_expr(
@@ -370,26 +371,14 @@ impl<'a> HtmlParser<'a> {
         self.pos += 1; // '{'
         let content_start = self.pos;
         let mut depth = 1usize;
-        let mut in_quote: Option<u8> = None;
+        let mut state = ScriptScanState::Code;
 
         while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if let Some(q) = in_quote {
-                if b == b'\\' && self.pos + 1 < self.bytes.len() {
-                    self.pos += 2;
-                    continue;
-                }
-                if b == q {
-                    in_quote = None;
-                }
-                self.pos += 1;
+            if let Some(next) = state.try_advance_non_code(self.bytes, self.pos) {
+                self.pos = next;
                 continue;
             }
-            match b {
-                b'"' | b'\'' => {
-                    in_quote = Some(b);
-                    self.pos += 1;
-                }
+            match self.bytes[self.pos] {
                 b'{' => {
                     depth += 1;
                     self.pos += 1;
@@ -433,31 +422,22 @@ fn is_valid_ident(name: &str) -> bool {
 }
 
 /// Splits `<iterable> as <item[, index]>` on the last top-level ` as ` keyword outside
-/// quotes, parentheses, and brackets.
+/// quotes, comments, parentheses, and brackets.
 fn split_each_header(header: &str) -> Option<(&str, &str)> {
     let bytes = header.as_bytes();
     let mut i = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
-    let mut in_quote: Option<u8> = None;
+    let mut state = ScriptScanState::Code;
     let mut last_as: Option<usize> = None;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
+        if let Some(next) = state.try_advance_non_code(bytes, i) {
+            i = next;
             continue;
         }
-        match b {
-            b'"' | b'\'' => in_quote = Some(b),
+        match bytes[i] {
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
             b'[' => bracket += 1,

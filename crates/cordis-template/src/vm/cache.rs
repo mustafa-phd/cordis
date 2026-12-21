@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use cordis_core::integrity::{Blake3Hash, blake3_hash};
+use cordis_core::integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
 
 use crate::error::{SourceSpan, TemplateError};
 
@@ -39,10 +39,16 @@ pub fn normalize_frontmatter(source: &str) -> String {
     out
 }
 
+/// Domain separator for BLAKE3 frontmatter bytecode cache keys binding normalized source
+/// and prebound local names.
+pub const FRONTMATTER_CACHE_KEY_DOMAIN: &[u8] = b"cordis-template-frontmatter-v1";
+
 /// Computes the BLAKE3 digest of normalized frontmatter source.
+///
+/// Matches the cache key used by [`BytecodeCache::get_or_compile`] and [`BytecodeCache::get`]
+/// for frontmatter compiled without prebound locals.
 pub fn hash_frontmatter(source: &str) -> Blake3Hash {
-    let normalized = normalize_frontmatter(source);
-    blake3_hash(normalized.as_bytes())
+    compute_frontmatter_cache_key(source, &[])
 }
 
 /// Default maximum number of compiled frontmatter bytecode chunks retained by [`BytecodeCache`].
@@ -193,17 +199,18 @@ impl BytecodeCache {
     }
 }
 
-fn compute_frontmatter_cache_key(source: &str, prebound_locals: &[String]) -> Blake3Hash {
+pub(crate) fn compute_frontmatter_cache_key(
+    source: &str,
+    prebound_locals: &[String],
+) -> Blake3Hash {
     let normalized = normalize_frontmatter(source);
-    if prebound_locals.is_empty() {
-        return blake3_hash(normalized.as_bytes());
-    }
-    let mut hasher = cordis_core::integrity::Blake3Hasher::new();
-    hasher.update(normalized.as_bytes());
+    let mut hasher = Blake3Hasher::new();
+    hasher.update(FRONTMATTER_CACHE_KEY_DOMAIN);
     hasher.update(&[0u8]);
+    hasher.update_len_prefixed(normalized.as_bytes());
+    hasher.update(&(prebound_locals.len() as u64).to_le_bytes());
     for name in prebound_locals {
-        hasher.update(name.as_bytes());
-        hasher.update(&[0u8]);
+        hasher.update_len_prefixed(name.as_bytes());
     }
     hasher.finalize()
 }
