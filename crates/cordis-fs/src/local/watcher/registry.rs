@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
+use url::Url;
 
-use crate::{FsResult, Watcher};
+use crate::{FsError, FsResult};
 
 use super::super::error::{Operation, to_fs_error};
 use super::error::{
@@ -175,10 +176,11 @@ pub(super) fn register_dir_tree(
     start_logical: &Path,
     parent_logical: Option<&Path>,
     filter: Option<&CompiledFilter>,
-    watcher: &Watcher,
+    watcher_url: &Url,
     strict_start: bool,
     collect_files: bool,
     stop_flag: &AtomicBool,
+    errors: &mut Vec<FsError>,
 ) -> FsResult<Vec<PathBuf>> {
     if stop_flag.load(Ordering::Acquire) {
         return Ok(Vec::new());
@@ -187,14 +189,14 @@ pub(super) fn register_dir_tree(
     let start_canonical = match std::fs::canonicalize(start_logical) {
         Ok(canon) => canon,
         Err(err) if strict_start => {
-            return Err(to_fs_error(err, watcher.url(), Operation::Stat));
+            return Err(to_fs_error(err, watcher_url, Operation::Stat));
         }
         Err(err) if is_symlink_loop_or_not_found(&err) => {
             return Ok(Vec::new());
         }
         Err(err) => {
-            let dir_url = path_to_dir_url(start_logical, watcher.url());
-            watcher.emit_error(to_fs_error(err, &dir_url, Operation::Stat));
+            let dir_url = path_to_dir_url(start_logical, watcher_url);
+            errors.push(to_fs_error(err, &dir_url, Operation::Stat));
             return Ok(Vec::new());
         }
     };
@@ -206,10 +208,11 @@ pub(super) fn register_dir_tree(
         start_canonical,
         parent_logical,
         filter,
-        watcher,
+        watcher_url,
         strict_start,
         collect_files,
         stop_flag,
+        errors,
     )
 }
 
@@ -221,10 +224,11 @@ pub(super) fn register_dir_tree_with_canonical(
     start_canonical: PathBuf,
     parent_logical: Option<&Path>,
     filter: Option<&CompiledFilter>,
-    watcher: &Watcher,
+    watcher_url: &Url,
     strict_start: bool,
     collect_files: bool,
     stop_flag: &AtomicBool,
+    errors: &mut Vec<FsError>,
 ) -> FsResult<Vec<PathBuf>> {
     if stop_flag.load(Ordering::Acquire) {
         return Ok(Vec::new());
@@ -265,14 +269,14 @@ pub(super) fn register_dir_tree_with_canonical(
                 match registry.register_dir(logical.clone(), canonical.clone(), parent.as_deref()) {
                     Ok(_) => {}
                     Err(err) if strict_start && is_start => {
-                        return Err(notify_error_to_fs_error(err, watcher.url()));
+                        return Err(notify_error_to_fs_error(err, watcher_url));
                     }
                     Err(err) if is_transient_not_found(&err) => {
                         continue;
                     }
                     Err(err) => {
-                        let dir_url = path_to_dir_url(&logical, watcher.url());
-                        watcher.emit_error(notify_error_to_fs_error(err, &dir_url));
+                        let dir_url = path_to_dir_url(&logical, watcher_url);
+                        errors.push(notify_error_to_fs_error(err, &dir_url));
                         continue;
                     }
                 }
@@ -281,8 +285,8 @@ pub(super) fn register_dir_tree_with_canonical(
                     Ok(entries) => entries,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                     Err(err) => {
-                        let dir_url = path_to_dir_url(&logical, watcher.url());
-                        watcher.emit_error(to_fs_error(err, &dir_url, Operation::Readdir));
+                        let dir_url = path_to_dir_url(&logical, watcher_url);
+                        errors.push(to_fs_error(err, &dir_url, Operation::Readdir));
                         continue;
                     }
                 };
@@ -349,13 +353,8 @@ pub(super) fn register_dir_tree_with_canonical(
                                     }
                                     Err(err) if is_symlink_loop_or_not_found(&err) => continue,
                                     Err(err) => {
-                                        let dir_url =
-                                            path_to_dir_url(&child_logical, watcher.url());
-                                        watcher.emit_error(to_fs_error(
-                                            err,
-                                            &dir_url,
-                                            Operation::Stat,
-                                        ));
+                                        let dir_url = path_to_dir_url(&child_logical, watcher_url);
+                                        errors.push(to_fs_error(err, &dir_url, Operation::Stat));
                                     }
                                 }
                             }
@@ -374,8 +373,8 @@ pub(super) fn register_dir_tree_with_canonical(
                             Ok(_) => {}
                             Err(err) if is_symlink_loop_or_not_found(&err) => continue,
                             Err(err) => {
-                                let dir_url = path_to_dir_url(&child_logical, watcher.url());
-                                watcher.emit_error(to_fs_error(err, &dir_url, Operation::Stat));
+                                let dir_url = path_to_dir_url(&child_logical, watcher_url);
+                                errors.push(to_fs_error(err, &dir_url, Operation::Stat));
                             }
                         }
                     } else if collect_files && ft.is_file() {

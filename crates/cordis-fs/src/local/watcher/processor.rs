@@ -1,7 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use notify::{Event, EventKind};
 use url::Url;
@@ -25,7 +25,7 @@ pub(super) enum WatchMsg {
 }
 
 pub(super) struct EventProcessor {
-    pub(super) watcher: Arc<Watcher>,
+    pub(super) watcher: Weak<Watcher>,
     pub(super) registry: Arc<Mutex<WatchRegistry>>,
     pub(super) canonical_root: PathBuf,
     pub(super) target_file: PathBuf,
@@ -36,6 +36,14 @@ pub(super) struct EventProcessor {
 
 impl EventProcessor {
     pub(super) fn process(&self, event: Event) -> Vec<(PathBuf, WatchEvent)> {
+        let Some(watcher) = self.watcher.upgrade() else {
+            self.stop_flag.store(true, Ordering::Release);
+            return Vec::new();
+        };
+        if watcher.is_closed() {
+            self.stop_flag.store(true, Ordering::Release);
+            return Vec::new();
+        }
         let Some(kind) = map_event_kind(&event.kind) else {
             return Vec::new();
         };
@@ -155,6 +163,7 @@ impl EventProcessor {
                                 if !kept {
                                     continue;
                                 }
+                                let mut scan_errors = Vec::new();
                                 let discovered_files = {
                                     let canon_now = std::fs::canonicalize(&path).ok();
                                     let mut reg =
@@ -181,10 +190,11 @@ impl EventProcessor {
                                                 canon,
                                                 path.parent(),
                                                 self.keep.as_deref(),
-                                                &self.watcher,
+                                                watcher.url(),
                                                 false,
                                                 true,
                                                 &self.stop_flag,
+                                                &mut scan_errors,
                                             )
                                             .unwrap_or_default()
                                         } else {
@@ -194,10 +204,11 @@ impl EventProcessor {
                                                 &path,
                                                 path.parent(),
                                                 self.keep.as_deref(),
-                                                &self.watcher,
+                                                watcher.url(),
                                                 false,
                                                 true,
                                                 &self.stop_flag,
+                                                &mut scan_errors,
                                             )
                                             .unwrap_or_default()
                                         }
@@ -205,6 +216,13 @@ impl EventProcessor {
                                         Vec::new()
                                     }
                                 };
+                                for err in scan_errors {
+                                    if self.stop_flag.load(Ordering::Acquire) || watcher.is_closed()
+                                    {
+                                        break;
+                                    }
+                                    watcher.emit_error(err);
+                                }
                                 for file_path in discovered_files {
                                     if is_temporary_path(&file_path) {
                                         continue;
@@ -274,12 +292,8 @@ impl EventProcessor {
                                 if classify_io_error(&err, Operation::Stat)
                                     != FsErrorCode::InvalidPath
                                 {
-                                    let err_url = path_to_dir_url(&path, self.watcher.url());
-                                    self.watcher.emit_error(to_fs_error(
-                                        err,
-                                        &err_url,
-                                        Operation::Stat,
-                                    ));
+                                    let err_url = path_to_dir_url(&path, watcher.url());
+                                    watcher.emit_error(to_fs_error(err, &err_url, Operation::Stat));
                                 }
                                 continue;
                             }
