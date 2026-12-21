@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 /// Maximum byte length of a single expanded variable value.
@@ -14,6 +13,16 @@ pub(super) const MAX_EXPANDED_VALUE_BYTES: usize = 1024 * 1024;
 /// long acyclic variable chains (e.g. `V0=$V1`, `V1=$V2`, ...) from
 /// overflowing the thread call stack.
 pub const MAX_EXPANSION_DEPTH: usize = 64;
+
+/// Maximum cache-miss recursive variable evaluations allowed while expanding a
+/// single top-level variable.
+///
+/// Caps adversarial multi-cycle graphs whose active-ancestor combinations could
+/// otherwise trigger exponential re-evaluation while leaving flat repeated
+/// lookups unaffected.
+const MAX_EXPANSION_STEPS: usize = 4_096;
+
+const _: () = assert!(MAX_EXPANSION_DEPTH <= u64::BITS as usize);
 
 /// Sentinel stored in [`BraceIndex`] for `${` openers that have no matching `}`.
 const UNMATCHED_BRACE: usize = usize::MAX;
@@ -82,15 +91,59 @@ struct BraceCursor<'a> {
     base_offset: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Taint {
+    depth_capped: bool,
+    cycle_mask: u64,
+}
+
+impl Taint {
+    fn is_tainted(self) -> bool {
+        self.depth_capped || self.cycle_mask != 0
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.depth_capped |= other.depth_capped;
+        self.cycle_mask |= other.cycle_mask;
+    }
+}
+
+struct TaintedEntry {
+    value: String,
+    taint: Taint,
+}
+
 enum ExpandState {
-    Expanding,
+    Expanding(usize),
     Expanded(String),
+}
+
+enum ExpandLookup<'a> {
+    Memo,
+    TaintedMemo(&'a str, usize),
+    ProcessEnv,
+    Empty,
+    Missing,
 }
 
 struct ExpandContext<'a> {
     process_env: &'a BTreeMap<String, String>,
     raw_map: HashMap<&'a str, &'a str>,
     memo: HashMap<&'a str, ExpandState>,
+    tainted_memo: HashMap<(&'a str, usize), TaintedEntry>,
+    tainted_buckets: [Vec<(&'a str, usize)>; MAX_EXPANSION_DEPTH],
+    remaining_steps: usize,
+}
+
+impl ExpandContext<'_> {
+    fn clear_tainted(&mut self) {
+        if !self.tainted_memo.is_empty() {
+            self.tainted_memo.clear();
+        }
+        for bucket in &mut self.tainted_buckets {
+            bucket.clear();
+        }
+    }
 }
 
 /// Expands variable references in `parsed` entries against `process_env` and
@@ -111,6 +164,9 @@ pub fn expand_env(
         process_env,
         raw_map,
         memo: HashMap::with_capacity(parsed.len()),
+        tainted_memo: HashMap::new(),
+        tainted_buckets: [const { Vec::new() }; MAX_EXPANSION_DEPTH],
+        remaining_steps: MAX_EXPANSION_STEPS,
     };
 
     for (key, _) in parsed {
@@ -126,11 +182,13 @@ pub fn expand_env(
             continue;
         }
         let raw_value = ctx.raw_map[key_str];
-        ctx.memo.insert(key_str, ExpandState::Expanding);
+        ctx.remaining_steps = MAX_EXPANSION_STEPS;
+        ctx.memo.insert(key_str, ExpandState::Expanding(0));
         let mut out = String::with_capacity(raw_value.len().min(MAX_EXPANDED_VALUE_BYTES));
-        let mut tainted = false;
-        expand_value_into(raw_value, &mut out, &mut ctx, &mut tainted, None, 0);
+        let mut taint = Taint::default();
+        expand_value_into(raw_value, &mut out, &mut ctx, &mut taint, None, 0);
         ctx.memo.insert(key_str, ExpandState::Expanded(out));
+        ctx.clear_tainted();
     }
 
     // Start from process_env so even empty-string process environment variables
@@ -168,19 +226,22 @@ fn push_capped(out: &mut String, s: &str) -> bool {
 ///
 /// Recursion across nested fallbacks (e.g. `${V0:-${V1:-...}}`) and referenced
 /// variable chains is capped at [`MAX_EXPANSION_DEPTH`]. When the limit is
-/// reached, `*tainted` is set so [`ExpandContext::memo`] never caches a
-/// depth-truncated intermediate value.
+/// reached, `taint.depth_capped` is set so [`ExpandContext::memo`] never caches
+/// a depth-truncated intermediate value, while returning `false` so callers
+/// continue scanning trailing literals.
+///
+/// Returns `true` only when `out` has reached [`MAX_EXPANDED_VALUE_BYTES`].
 fn expand_value_into(
     input: &str,
     out: &mut String,
     ctx: &mut ExpandContext<'_>,
-    tainted: &mut bool,
+    taint: &mut Taint,
     mut brace: Option<BraceCursor<'_>>,
     depth: usize,
 ) -> bool {
     if depth >= MAX_EXPANSION_DEPTH {
-        *tainted = true;
-        return true;
+        taint.depth_capped = true;
+        return false;
     }
 
     let bytes = input.as_bytes();
@@ -218,7 +279,7 @@ fn expand_value_into(
                     &input[i..],
                     out,
                     ctx,
-                    tainted,
+                    taint,
                     Some(BraceCursor {
                         index: &index,
                         cursor: &mut local_cursor,
@@ -238,7 +299,7 @@ fn expand_value_into(
                     cursor: brace.cursor,
                     base_offset: brace.base_offset + i + 2,
                 };
-                if resolve_braced_expr(expr, out, ctx, tainted, expr_brace, depth) {
+                if resolve_braced_expr(expr, out, ctx, taint, expr_brace, depth) {
                     return true;
                 }
                 i = close + 1;
@@ -258,8 +319,8 @@ fn expand_value_into(
                 end += 1;
             }
             let var_name = &input[start..end];
-            if let Some(val) = lookup_var(var_name, ctx, tainted, depth)
-                && push_capped(out, &val)
+            if let Some(val) = lookup_var(var_name, ctx, taint, depth)
+                && push_capped(out, val)
             {
                 return true;
             }
@@ -282,7 +343,7 @@ fn resolve_braced_expr(
     expr: &str,
     out: &mut String,
     ctx: &mut ExpandContext<'_>,
-    tainted: &mut bool,
+    taint: &mut Taint,
     brace: BraceCursor<'_>,
     depth: usize,
 ) -> bool {
@@ -311,15 +372,15 @@ fn resolve_braced_expr(
         let var_name = &expr[..pos];
         let fallback_start = pos + op.len();
         let fallback_raw = &expr[fallback_start..];
-        let use_fallback = match lookup_var(var_name, ctx, tainted, depth) {
+        let use_fallback = match lookup_var(var_name, ctx, taint, depth) {
             Some(v) => match op {
                 ":-" => {
                     if !v.is_empty() {
-                        return push_capped(out, &v);
+                        return push_capped(out, v);
                     }
                     true
                 }
-                "-" => return push_capped(out, &v),
+                "-" => return push_capped(out, v),
                 ":+" => !v.is_empty(),
                 "+" => true,
                 _ => return false,
@@ -336,79 +397,121 @@ fn resolve_braced_expr(
                 fallback_raw,
                 out,
                 ctx,
-                tainted,
+                taint,
                 Some(fallback_brace),
                 depth + 1,
             )
         } else {
             false
         }
-    } else if let Some(val) = lookup_var(expr, ctx, tainted, depth) {
-        push_capped(out, &val)
+    } else if let Some(val) = lookup_var(expr, ctx, taint, depth) {
+        push_capped(out, val)
     } else {
         false
     }
 }
 
 /// Ensures `name` is expanded in `ctx.memo` when acyclic and within
-/// [`MAX_EXPANSION_DEPTH`], returning an owned value only for cycle back-edges
-/// or cycle-/depth-tainted intermediate evaluations that must not be cached for
-/// other entry points.
-fn expand_if_needed(
+/// [`MAX_EXPANSION_DEPTH`], caching cycle-/depth-tainted intermediate results in
+/// `ctx.tainted_memo` for the active top-level pass and invalidating them as
+/// their depended-on ancestor frames unwind.
+fn expand_if_needed<'a>(
     name: &str,
-    ctx: &mut ExpandContext<'_>,
-    tainted: &mut bool,
+    ctx: &mut ExpandContext<'a>,
+    taint: &mut Taint,
     depth: usize,
-) -> Option<String> {
+) -> ExpandLookup<'a> {
     match ctx.memo.get(name) {
-        Some(ExpandState::Expanded(_)) => return None,
-        Some(ExpandState::Expanding) => {
-            *tainted = true;
-            return Some(String::new());
+        Some(ExpandState::Expanded(_)) => return ExpandLookup::Memo,
+        Some(ExpandState::Expanding(active_depth)) => {
+            taint.cycle_mask |= 1u64 << *active_depth;
+            return ExpandLookup::Empty;
         }
         None => {}
     }
 
     if ctx.process_env.contains_key(name) {
-        return None;
+        return ExpandLookup::ProcessEnv;
     }
 
-    let (&key_ref, &raw) = ctx.raw_map.get_key_value(name)?;
-    if depth >= MAX_EXPANSION_DEPTH {
-        *tainted = true;
-        return Some(String::new());
+    let Some((&key_ref, &raw)) = ctx.raw_map.get_key_value(name) else {
+        return ExpandLookup::Missing;
+    };
+    let frame_depth = depth + 1;
+    if frame_depth >= MAX_EXPANSION_DEPTH {
+        taint.depth_capped = true;
+        return ExpandLookup::Empty;
     }
 
-    ctx.memo.insert(key_ref, ExpandState::Expanding);
+    if let Some(entry) = ctx.tainted_memo.get(&(key_ref, frame_depth)) {
+        taint.merge(entry.taint);
+        return ExpandLookup::TaintedMemo(key_ref, frame_depth);
+    }
+
+    if ctx.remaining_steps == 0 {
+        taint.depth_capped = true;
+        return ExpandLookup::Empty;
+    }
+    ctx.remaining_steps -= 1;
+
+    ctx.memo
+        .insert(key_ref, ExpandState::Expanding(frame_depth));
     let mut out = String::with_capacity(raw.len().min(MAX_EXPANDED_VALUE_BYTES));
-    let mut child_tainted = false;
-    expand_value_into(raw, &mut out, ctx, &mut child_tainted, None, depth + 1);
-    if child_tainted {
-        *tainted = true;
+    let mut child_taint = Taint::default();
+    expand_value_into(raw, &mut out, ctx, &mut child_taint, None, frame_depth);
+
+    for stale_key in ctx.tainted_buckets[frame_depth].drain(..) {
+        ctx.tainted_memo.remove(&stale_key);
+    }
+
+    if child_taint.is_tainted() {
+        let self_bit = 1u64 << frame_depth;
+        let ancestor_mask = child_taint.cycle_mask & !self_bit;
+        let propagated_taint = Taint {
+            depth_capped: child_taint.depth_capped,
+            cycle_mask: ancestor_mask,
+        };
+        taint.merge(propagated_taint);
         ctx.memo.remove(key_ref);
-        Some(out)
+        ctx.tainted_memo.insert(
+            (key_ref, frame_depth),
+            TaintedEntry {
+                value: out,
+                taint: propagated_taint,
+            },
+        );
+        if child_taint.cycle_mask & self_bit != 0 {
+            ctx.tainted_buckets[frame_depth - 1].push((key_ref, frame_depth));
+        } else if ancestor_mask != 0 {
+            let deepest_ancestor = (u64::BITS - 1 - ancestor_mask.leading_zeros()) as usize;
+            ctx.tainted_buckets[deepest_ancestor].push((key_ref, frame_depth));
+        }
+        ExpandLookup::TaintedMemo(key_ref, frame_depth)
     } else {
         ctx.memo.insert(key_ref, ExpandState::Expanded(out));
-        None
+        ExpandLookup::Memo
     }
 }
 
-fn lookup_var<'a>(
+fn lookup_var<'ctx, 'a>(
     name: &str,
-    ctx: &'a mut ExpandContext<'_>,
-    tainted: &mut bool,
+    ctx: &'ctx mut ExpandContext<'a>,
+    taint: &mut Taint,
     depth: usize,
-) -> Option<Cow<'a, str>> {
-    if let Some(owned) = expand_if_needed(name, ctx, tainted, depth) {
-        return Some(Cow::Owned(owned));
+) -> Option<&'ctx str> {
+    match expand_if_needed(name, ctx, taint, depth) {
+        ExpandLookup::Memo => match ctx.memo.get(name) {
+            Some(ExpandState::Expanded(val)) => Some(val.as_str()),
+            _ => None,
+        },
+        ExpandLookup::TaintedMemo(key_ref, frame_depth) => ctx
+            .tainted_memo
+            .get(&(key_ref, frame_depth))
+            .map(|entry| entry.value.as_str()),
+        ExpandLookup::ProcessEnv => ctx.process_env.get(name).map(String::as_str),
+        ExpandLookup::Empty => Some(""),
+        ExpandLookup::Missing => None,
     }
-    if let Some(ExpandState::Expanded(val)) = ctx.memo.get(name) {
-        return Some(Cow::Borrowed(val.as_str()));
-    }
-    if let Some(val) = ctx.process_env.get(name) {
-        return Some(Cow::Borrowed(val.as_str()));
-    }
-    None
 }
 
 fn is_var_start(b: u8) -> bool {
