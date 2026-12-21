@@ -312,11 +312,45 @@ pub fn blake3_derive_key(context: &str, key_material: &[u8]) -> Blake3Hash {
     Blake3Hash(blake3::derive_key(context, key_material))
 }
 
-/// Serialize `value` using binary `postcard` and return its BLAKE3 digest.
+struct Blake3Flavor {
+    hasher: blake3::Hasher,
+}
+
+impl Blake3Flavor {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            hasher: blake3::Hasher::new(),
+        }
+    }
+}
+
+impl postcard::ser_flavors::Flavor for Blake3Flavor {
+    type Output = Blake3Hash;
+
+    #[inline]
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+        self.hasher.update(&[data]);
+        Ok(())
+    }
+
+    #[inline]
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        self.hasher.update(data);
+        Ok(())
+    }
+
+    #[inline]
+    fn finalize(self) -> postcard::Result<Self::Output> {
+        Ok(Blake3Hash(*self.hasher.finalize().as_bytes()))
+    }
+}
+
+/// Serialize `value` using binary `postcard` and return its BLAKE3 digest by streaming
+/// directly into `blake3::Hasher` without allocating an intermediate `Vec<u8>`.
 pub fn blake3_hash_postcard<T: Serialize>(value: &T) -> Result<Blake3Hash, IntegrityError> {
-    let bytes = postcard::to_allocvec(value)
-        .map_err(|err| IntegrityError::Serialization(err.to_string()))?;
-    Ok(blake3_hash(&bytes))
+    postcard::serialize_with_flavor(value, Blake3Flavor::new())
+        .map_err(|err| IntegrityError::Serialization(err.to_string()))
 }
 
 /// Computes a FIPS 180-4 SHA-256 digest of `data` without external crate dependencies.
@@ -1185,5 +1219,64 @@ mod tests {
         let bytes = sha256_bytes(b"abc");
         assert_eq!(bytes[0], 0xba);
         assert_eq!(bytes[31], 0xad);
+    }
+
+    #[test]
+    fn blake3_hash_postcard_matches_allocvec_across_payload_shapes() {
+        #[derive(Serialize)]
+        enum NestedEnum {
+            Unit,
+            Tuple(u64, String),
+            Struct { flag: bool, items: Vec<i32> },
+        }
+
+        #[derive(Serialize)]
+        struct ComplexPayload {
+            id: String,
+            numbers: Vec<u64>,
+            optional: Option<String>,
+            variants: Vec<NestedEnum>,
+            blob: Vec<u8>,
+        }
+
+        let assert_equiv = |value: &dyn erased_check::Checkable| {
+            value.assert_matches_allocvec();
+        };
+
+        mod erased_check {
+            use super::*;
+            pub trait Checkable {
+                fn assert_matches_allocvec(&self);
+            }
+            impl<T: Serialize> Checkable for T {
+                fn assert_matches_allocvec(&self) {
+                    let streamed = blake3_hash_postcard(self).unwrap();
+                    let allocated = blake3_hash(&postcard::to_allocvec(self).unwrap());
+                    assert_eq!(streamed, allocated);
+                }
+            }
+        }
+
+        assert_equiv(&());
+        assert_equiv(&0u8);
+        assert_equiv(&u64::MAX);
+        assert_equiv(&"");
+        assert_equiv(&"cordis streaming postcard blake3 digest");
+        assert_equiv(&Vec::<u8>::new());
+        assert_equiv(&(0..4096u32).collect::<Vec<_>>());
+        assert_equiv(&ComplexPayload {
+            id: "entry-42".to_string(),
+            numbers: vec![0, 1, 127, 128, 16_384, u64::MAX],
+            optional: Some("nested value".to_string()),
+            variants: vec![
+                NestedEnum::Unit,
+                NestedEnum::Tuple(99, "tuple-str".to_string()),
+                NestedEnum::Struct {
+                    flag: true,
+                    items: vec![-1, 0, 1, i32::MIN, i32::MAX],
+                },
+            ],
+            blob: (0..2048).map(|i| (i % 251) as u8).collect(),
+        });
     }
 }
