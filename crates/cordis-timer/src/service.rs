@@ -1,0 +1,349 @@
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::{Duration, SystemTime};
+
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
+
+use crate::cron::{CronSchedule, system_time_to_unix_millis};
+use crate::interval::IntervalStream;
+use crate::lock::lock;
+use crate::registry::NamedTimerRegistry;
+use crate::scheduled::Scheduled;
+use crate::scope::DisposeCallback;
+use crate::{CancellationScope, TimerError};
+
+pub(crate) const NO_NEXT_RUN: i64 = i64::MIN;
+
+pub(crate) fn current_utc_ms() -> i64 {
+    system_time_to_unix_millis(SystemTime::now()).unwrap_or(0)
+}
+
+pub(crate) fn spawn_cron_task<F>(
+    scope: CancellationScope,
+    schedule: CronSchedule,
+    start_utc_ms: i64,
+    next_run_atom: Option<Arc<AtomicI64>>,
+    callback: F,
+) -> AbortHandle
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let cb = Arc::new(callback);
+    let mut anchor_instant = Instant::now();
+    let join = tokio::spawn(async move {
+        let Some(mut next_run_ms) = schedule.next_utc_millis_after(start_utc_ms) else {
+            if let Some(ref atom) = next_run_atom {
+                atom.store(NO_NEXT_RUN, Ordering::Release);
+            }
+            return;
+        };
+        let mut virtual_base_ms = start_utc_ms;
+
+        loop {
+            let wall_ms = current_utc_ms();
+            let now_ms = if wall_ms > virtual_base_ms {
+                anchor_instant = Instant::now();
+                wall_ms
+            } else {
+                virtual_base_ms
+            };
+            if now_ms < next_run_ms {
+                let wait_ms = (next_run_ms - now_ms) as u64;
+                let deadline = anchor_instant + Duration::from_millis(wait_ms);
+                tokio::time::sleep_until(deadline).await;
+                anchor_instant = deadline;
+            }
+            if scope.is_disposed() {
+                break;
+            }
+            let fired_at_ms = next_run_ms;
+            let wall_after = current_utc_ms();
+            let advance_base = if wall_after > fired_at_ms {
+                anchor_instant = Instant::now();
+                wall_after
+            } else {
+                fired_at_ms
+            };
+            match schedule.next_utc_millis_after(advance_base) {
+                Some(upcoming) => {
+                    next_run_ms = upcoming;
+                    virtual_base_ms = advance_base;
+                    if let Some(ref atom) = next_run_atom {
+                        atom.store(upcoming, Ordering::Release);
+                    }
+                }
+                None => {
+                    if let Some(ref atom) = next_run_atom {
+                        atom.store(NO_NEXT_RUN, Ordering::Release);
+                    }
+                    cb();
+                    break;
+                }
+            }
+            cb();
+        }
+    });
+    join.abort_handle()
+}
+
+pub(crate) fn normalize_interval_delay(delay: Duration) -> Duration {
+    if delay.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        delay
+    }
+}
+
+/// Disposer handle returned by callback-based timers (`timeout_cb`, `interval_cb`).
+#[derive(Clone)]
+pub struct TimerHandle {
+    dispose_fn: Arc<Mutex<Option<DisposeCallback>>>,
+}
+
+impl TimerHandle {
+    pub(crate) fn new<F: FnOnce() + Send + 'static>(f: F) -> Self {
+        Self {
+            dispose_fn: Arc::new(Mutex::new(Some(Box::new(f)))),
+        }
+    }
+
+    /// Cancels the timer immediately (idempotent).
+    pub fn dispose(&self) {
+        if let Some(f) = lock(&self.dispose_fn).take() {
+            f();
+        }
+    }
+}
+
+struct TimeoutDisposerState {
+    completed: bool,
+    disposer_id: Option<u64>,
+}
+
+/// Scoped timer service backed by `tokio::time` with an O(1) named timer registry.
+#[derive(Clone)]
+pub struct TimerService {
+    pub(crate) scope: CancellationScope,
+    pub(crate) registry: Arc<Mutex<NamedTimerRegistry>>,
+}
+
+impl TimerService {
+    pub fn new(scope: CancellationScope) -> Self {
+        Self {
+            scope,
+            registry: Arc::new(Mutex::new(NamedTimerRegistry::default())),
+        }
+    }
+
+    pub fn scope(&self) -> &CancellationScope {
+        &self.scope
+    }
+
+    /// Invoke `callback` once after `delay`, returning a [`TimerHandle`] that cancels it.
+    pub fn timeout_cb<F>(&self, delay: Duration, callback: F) -> TimerHandle
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if self.scope.is_disposed() {
+            return TimerHandle::new(|| {});
+        }
+
+        let cb = Arc::new(Mutex::new(Some(callback)));
+        let scope = self.scope.clone();
+        let cb_task = Arc::clone(&cb);
+        let disposer_state = Arc::new(Mutex::new(TimeoutDisposerState {
+            completed: false,
+            disposer_id: None,
+        }));
+        let disposer_state_task = Arc::clone(&disposer_state);
+
+        let deadline = Instant::now() + delay;
+        let join = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let id = {
+                let mut state = lock(&disposer_state_task);
+                state.completed = true;
+                state.disposer_id.take()
+            };
+            if let Some(id) = id {
+                scope.remove_disposer(id);
+            }
+            if scope.is_disposed() {
+                return;
+            }
+            if let Some(f) = lock(&cb_task).take() {
+                f();
+            }
+        });
+
+        let abort = join.abort_handle();
+        let abort_scope = abort.clone();
+        let cb_scope = Arc::clone(&cb);
+        let id = self.scope.on_dispose(move || {
+            abort_scope.abort();
+            lock(&cb_scope).take();
+        });
+        if let Some(id) = id {
+            let already_completed = {
+                let mut state = lock(&disposer_state);
+                if state.completed {
+                    true
+                } else {
+                    state.disposer_id = Some(id);
+                    false
+                }
+            };
+            if already_completed {
+                self.scope.remove_disposer(id);
+            }
+        }
+
+        let scope_handle = self.scope.clone();
+        let disposer_state_handle = Arc::clone(&disposer_state);
+        TimerHandle::new(move || {
+            abort.abort();
+            lock(&cb).take();
+            let id = {
+                let mut state = lock(&disposer_state_handle);
+                state.completed = true;
+                state.disposer_id.take()
+            };
+            if let Some(id) = id {
+                scope_handle.remove_disposer(id);
+            }
+        })
+    }
+
+    /// Resolve after `delay`, returning `Err(TimerError::Disposed)` if the scope is disposed first.
+    pub async fn timeout(&self, delay: Duration) -> Result<(), TimerError> {
+        if self.scope.is_disposed() {
+            return Err(TimerError::Disposed);
+        }
+
+        let deadline = Instant::now() + delay;
+        let mut notified = pin!(self.scope.notify.notified());
+        notified.as_mut().enable();
+
+        if self.scope.is_disposed() {
+            return Err(TimerError::Disposed);
+        }
+
+        let mut sleep = pin!(tokio::time::sleep_until(deadline));
+        let result = poll_fn(|cx| {
+            if notified.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(TimerError::Disposed));
+            }
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        })
+        .await;
+
+        if result.is_err() || self.scope.is_disposed() {
+            Err(TimerError::Disposed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Invoke `callback` repeatedly every `delay`, returning a [`TimerHandle`] that stops it.
+    pub fn interval_cb<F>(&self, delay: Duration, callback: F) -> TimerHandle
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if self.scope.is_disposed() {
+            return TimerHandle::new(|| {});
+        }
+
+        let cb = Arc::new(callback);
+        let scope = self.scope.clone();
+        let delay = normalize_interval_delay(delay);
+        let start = Instant::now() + delay;
+        let join = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(start, delay);
+            loop {
+                ticker.tick().await;
+                if scope.is_disposed() {
+                    break;
+                }
+                cb();
+            }
+        });
+
+        let abort = join.abort_handle();
+        let abort_scope = abort.clone();
+        let disposer_id = self.scope.on_dispose(move || {
+            abort_scope.abort();
+        });
+
+        let scope_handle = self.scope.clone();
+        TimerHandle::new(move || {
+            abort.abort();
+            if let Some(id) = disposer_id {
+                scope_handle.remove_disposer(id);
+            }
+        })
+    }
+
+    /// Yield every `delay` as an async [`IntervalStream`], supporting concurrent reads,
+    /// `return_stream()`, `throw_stream()`, and scope disposal cancellation.
+    pub fn interval(&self, delay: Duration) -> IntervalStream {
+        IntervalStream::new(self.scope.clone(), delay)
+    }
+
+    /// Wrap `callback` so it executes at most once per `delay`, scheduling a trailing call
+    /// unless `no_trailing` is `true`. Uses monotonic `tokio::time::Instant`.
+    pub fn throttle<A, F>(&self, delay: Duration, no_trailing: bool, callback: F) -> Scheduled<A>
+    where
+        A: Send + 'static,
+        F: Fn(A) + Send + Sync + 'static,
+    {
+        Scheduled::new_throttle(self.scope.clone(), delay, no_trailing, Arc::new(callback))
+    }
+
+    /// Wrap `callback` so it executes `delay` after the most recent invocation.
+    pub fn debounce<A, F>(&self, delay: Duration, callback: F) -> Scheduled<A>
+    where
+        A: Send + 'static,
+        F: Fn(A) + Send + Sync + 'static,
+    {
+        Scheduled::new_debounce(self.scope.clone(), delay, Arc::new(callback))
+    }
+
+    /// Invoke `callback` repeatedly according to a UTC [`CronSchedule`], returning a
+    /// [`TimerHandle`] that cancels it.
+    pub fn cron_cb<F>(&self, schedule: &CronSchedule, callback: F) -> TimerHandle
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if self.scope.is_disposed() {
+            return TimerHandle::new(|| {});
+        }
+
+        let start_utc_ms = current_utc_ms();
+        let abort = spawn_cron_task(
+            self.scope.clone(),
+            schedule.clone(),
+            start_utc_ms,
+            None,
+            callback,
+        );
+        let abort_scope = abort.clone();
+        let disposer_id = self.scope.on_dispose(move || {
+            abort_scope.abort();
+        });
+
+        let scope_handle = self.scope.clone();
+        TimerHandle::new(move || {
+            abort.abort();
+            if let Some(id) = disposer_id {
+                scope_handle.remove_disposer(id);
+            }
+        })
+    }
+}
