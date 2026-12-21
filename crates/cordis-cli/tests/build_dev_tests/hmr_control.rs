@@ -401,6 +401,7 @@ fi
     let mut coordinator =
         DevWatchCoordinator::start(runtime.fs(), specs, Duration::from_millis(30))
             .expect("start DevWatchCoordinator");
+    coordinator.wait_ready().await;
     let hmr_server = DevHmrServer::start_for_runtime(&runtime, 0)
         .await
         .expect("start loopback DevHmrServer on ephemeral port");
@@ -703,6 +704,7 @@ fi
     let mut coordinator =
         DevWatchCoordinator::start(runtime.fs(), specs, Duration::from_millis(30))
             .expect("start DevWatchCoordinator");
+    coordinator.wait_ready().await;
     let hmr_server = DevHmrServer::start_for_runtime(&runtime, 0)
         .await
         .expect("start loopback DevHmrServer");
