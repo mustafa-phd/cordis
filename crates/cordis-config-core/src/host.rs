@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -138,6 +139,13 @@ pub struct ApplySnapshotResult {
     pub warnings: Vec<DiagnosticWarning>,
 }
 
+#[derive(Debug)]
+struct ParsedLocationCache {
+    document: ParsedDocument,
+    offset_index: OffsetIndex,
+    anchor_index: AnchorIndex,
+}
+
 /// Stateful pure-Rust configuration engine that coordinates YAML parsing,
 /// patching, 3-way journal reconciliation, group diffing, and isolate planning,
 /// delegating dynamic operations to a [`SpecHostBoundary`].
@@ -148,6 +156,7 @@ pub struct ConfigEngine {
     document: Option<ParsedDocument>,
     offset_index: Option<OffsetIndex>,
     anchor_index: Option<AnchorIndex>,
+    lazy_parse: OnceLock<ParsedLocationCache>,
     base_data: Vec<ConfigValue>,
     effective_tree: Vec<ConfigValue>,
     patches: Vec<PatchOptions>,
@@ -257,6 +266,7 @@ impl ConfigEngine {
         self.document = Some(doc);
         self.offset_index = Some(offsets);
         self.anchor_index = Some(anchor_index);
+        self.lazy_parse = OnceLock::new();
         self.base_data = next_data;
         self.effective_tree = next_tree.clone();
         self.patch_index = index;
@@ -266,6 +276,57 @@ impl ConfigEngine {
             effective_tree: next_tree,
             group_actions,
             conflicts,
+            warnings,
+        })
+    }
+
+    /// Directly commit already-routed base data, optional updated patches, and serialized
+    /// text into the engine without re-parsing YAML/JSON or running 3-way reconciliation.
+    ///
+    /// Any concurrent journal entries currently queued on the engine are applied on top of
+    /// the patched `base_data`, resulting [`GroupAction`] items are dispatched through `host`,
+    /// and cached syntax trees/indices are cleared so [`Self::locate_expr`] parses `content`
+    /// lazily only when expression location lookup is requested.
+    pub fn commit_direct<H: SpecHostBoundary>(
+        &mut self,
+        base_data: Vec<ConfigValue>,
+        patches: Option<Vec<PatchOptions>>,
+        content: String,
+        host: &mut H,
+    ) -> Result<ApplySnapshotResult, HostError> {
+        let effective_patches = patches.as_deref().unwrap_or(&self.patches);
+        let patch_res = apply_patches(&base_data, effective_patches);
+        let mut warnings = patch_res.warnings;
+        let index = patch_res.index;
+
+        let mut next_tree = patch_res.data;
+        warnings.extend(apply_journal(&mut next_tree, &self.journal, |_, _| true));
+
+        for w in &warnings {
+            host.report_warning(w);
+        }
+
+        let group_actions = diff_group(&self.effective_tree, &next_tree);
+        if !group_actions.is_empty() {
+            host.apply_group_actions(&group_actions)?;
+        }
+
+        if let Some(next_patches) = patches {
+            self.patches = next_patches;
+        }
+        self.content = Some(content);
+        self.document = None;
+        self.offset_index = None;
+        self.anchor_index = None;
+        self.lazy_parse = OnceLock::new();
+        self.base_data = base_data;
+        self.effective_tree = next_tree.clone();
+        self.patch_index = index;
+
+        Ok(ApplySnapshotResult {
+            effective_tree: next_tree,
+            group_actions,
+            conflicts: Vec::new(),
             warnings,
         })
     }
@@ -326,14 +387,39 @@ impl ConfigEngine {
         offset: usize,
     ) -> Option<SourceLocation> {
         let content = self.content.as_deref()?;
-        let doc = self.document.as_ref()?;
-        let pos = match (self.anchor_index.as_ref(), self.offset_index.as_ref()) {
-            (Some(anchors), Some(offsets)) => {
-                seek_expr_indexed(content, doc, path, expr, offset, anchors, offsets)?
+        if let Some(doc) = self.document.as_ref() {
+            let pos = match (self.anchor_index.as_ref(), self.offset_index.as_ref()) {
+                (Some(anchors), Some(offsets)) => {
+                    seek_expr_indexed(content, doc, path, expr, offset, anchors, offsets)?
+                }
+                _ => seek_expr(content, doc, path, expr, offset)?,
+            };
+            let (line, column) = doc.lines.line_pos(pos);
+            return Some(SourceLocation {
+                filename: self.filename.clone(),
+                line,
+                column,
+            });
+        }
+        let cached = self.lazy_parse.get_or_init(|| {
+            let (document, offset_index) = parse_yaml_with_offsets(content);
+            let anchor_index = AnchorIndex::from_doc(&document);
+            ParsedLocationCache {
+                document,
+                offset_index,
+                anchor_index,
             }
-            _ => seek_expr(content, doc, path, expr, offset)?,
-        };
-        let (line, column) = doc.lines.line_pos(pos);
+        });
+        let pos = seek_expr_indexed(
+            content,
+            &cached.document,
+            path,
+            expr,
+            offset,
+            &cached.anchor_index,
+            &cached.offset_index,
+        )?;
+        let (line, column) = cached.document.lines.line_pos(pos);
         Some(SourceLocation {
             filename: self.filename.clone(),
             line,
@@ -513,5 +599,145 @@ mod tests {
         engine.anchor_index = None;
         let fallback_loc = engine.locate_expr(&path, expr, offset);
         assert_eq!(indexed_loc, fallback_loc);
+    }
+
+    #[test]
+    fn commit_direct_clears_syntax_caches_and_lazily_parses_on_locate_expr() {
+        let initial_yaml = "- id: a\n  name: ./svc\n  config:\n    expr: !!js \"1 + 1\"\n";
+        let mut engine = ConfigEngine::new("cordis.yml");
+        let mut host = RecordingHost::new(None);
+        engine
+            .load_and_reconcile(initial_yaml, &mut host)
+            .expect("initial load should succeed");
+
+        assert!(engine.document.is_some());
+        assert!(engine.offset_index.is_some());
+        assert!(engine.anchor_index.is_some());
+
+        let next_yaml = [
+            "- id: a",
+            "  name: ./svc",
+            "  config:",
+            "    extra: 42",
+            "    expr: !!js \"2 + 3\"",
+            "",
+        ]
+        .join("\n");
+        let next_data = vec![ConfigValue::object(vec![
+            ("id".to_owned(), ConfigValue::String("a".to_owned())),
+            ("name".to_owned(), ConfigValue::String("./svc".to_owned())),
+            (
+                "config".to_owned(),
+                ConfigValue::object(vec![
+                    ("extra".to_owned(), ConfigValue::Int(42)),
+                    ("expr".to_owned(), ConfigValue::JsExpr("2 + 3".to_owned())),
+                ]),
+            ),
+        ])];
+
+        let res = engine
+            .commit_direct(next_data.clone(), None, next_yaml, &mut host)
+            .expect("commit_direct should succeed");
+        assert_eq!(res.effective_tree, next_data);
+        assert!(engine.document.is_none());
+        assert!(engine.offset_index.is_none());
+        assert!(engine.anchor_index.is_none());
+        assert!(
+            engine.lazy_parse.get().is_none(),
+            "commit_direct must not eagerly parse YAML"
+        );
+
+        let path = vec![
+            PathSegment::Index(0),
+            PathSegment::Key("config".into()),
+            PathSegment::Key("expr".into()),
+        ];
+        let loc = engine
+            .locate_expr(&path, "2 + 3", 0)
+            .expect("lazy locate_expr should resolve location after commit_direct");
+        assert_eq!(
+            loc,
+            SourceLocation {
+                filename: "cordis.yml".into(),
+                line: 5,
+                column: 17,
+            }
+        );
+        assert!(
+            engine.lazy_parse.get().is_some(),
+            "lazy_parse cache should be populated after locate_expr"
+        );
+        // Subsequent lookup reuses cached parse and returns identical location.
+        assert_eq!(engine.locate_expr(&path, "2 + 3", 0), Some(loc));
+    }
+
+    #[test]
+    fn commit_direct_applies_concurrent_journal_entries_and_preserves_journal() {
+        let initial_yaml = "- id: a\n  name: ./svc\n  config:\n    value: 1\n";
+        let mut engine = ConfigEngine::new("cordis.yml");
+        let mut host = RecordingHost::new(None);
+        engine
+            .load_and_reconcile(initial_yaml, &mut host)
+            .expect("initial load should succeed");
+
+        // Simulate a concurrent journal mutation arriving while write_atomic was in flight.
+        crate::journal::merge_journal(
+            engine.journal_mut(),
+            "b",
+            crate::journal::JournalRecord::Upsert {
+                created: true,
+                parent: crate::journal::ParentTarget::Root,
+                position: None,
+                changes: vec![
+                    (
+                        "name".to_owned(),
+                        crate::journal::ChangeValue::Set(ConfigValue::String("./svc".to_owned())),
+                    ),
+                    (
+                        "config".to_owned(),
+                        crate::journal::ChangeValue::Set(ConfigValue::object(vec![(
+                            "value".to_owned(),
+                            ConfigValue::Int(99),
+                        )])),
+                    ),
+                ],
+            },
+        );
+
+        let routed_data = vec![ConfigValue::object(vec![
+            ("id".to_owned(), ConfigValue::String("a".to_owned())),
+            ("name".to_owned(), ConfigValue::String("./svc".to_owned())),
+            (
+                "config".to_owned(),
+                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(2))]),
+            ),
+        ])];
+        let written_yaml = "- id: a\n  name: ./svc\n  config:\n    value: 2\n".to_owned();
+
+        let res = engine
+            .commit_direct(routed_data.clone(), None, written_yaml, &mut host)
+            .expect("commit_direct should succeed");
+        assert_eq!(engine.base_data(), routed_data.as_slice());
+        assert_eq!(
+            res.effective_tree.len(),
+            2,
+            "concurrent journal entry must be applied on top of routed_data"
+        );
+        assert_eq!(
+            res.effective_tree[0]
+                .get("config")
+                .and_then(|c| c.get("value")),
+            Some(&ConfigValue::Int(2))
+        );
+        assert_eq!(
+            res.effective_tree[1]
+                .get("config")
+                .and_then(|c| c.get("value")),
+            Some(&ConfigValue::Int(99))
+        );
+        assert!(
+            !engine.journal().is_empty(),
+            "concurrent journal entry must remain queued for the next flush"
+        );
     }
 }

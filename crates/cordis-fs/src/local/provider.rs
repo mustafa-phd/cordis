@@ -626,8 +626,14 @@ impl FsProvider for LocalFs {
                                 format!("path contains NUL byte: {url}"),
                             )
                         })?;
-                        super::sys::check_write_access(&c_path)
-                            .map_err(|err| to_fs_error(err, &url, Operation::Access))?;
+                        tokio::task::spawn_blocking(move || {
+                            super::sys::check_write_access(&c_path)
+                        })
+                        .await
+                        .map_err(|err| {
+                            FsError::new(FsErrorCode::Unknown, Some(url.clone()), err.to_string())
+                        })?
+                        .map_err(|err| to_fs_error(err, &url, Operation::Access))?;
                         Ok(())
                     }
                     #[cfg(not(unix))]
