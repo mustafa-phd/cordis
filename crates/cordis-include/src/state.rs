@@ -1,0 +1,227 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cordis_config_core::{
+    ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, JournalRecord, ParentTarget,
+    PatchOptions, merge_journal, resolve_overlay_paths,
+};
+use cordis_core::Context;
+use cordis_core::integrity::{Blake3Hash, IntegrityLedger, blake3_hash};
+use cordis_core::lock::lock;
+use cordis_fs::{Fs, Watcher};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::error::IncludeError;
+use crate::host::NativeSpecHost;
+use crate::tree::{ActiveTree, IncrementalOutcome};
+
+/// Supported on-disk configuration file formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    Yaml,
+    Json,
+}
+
+impl ConfigFormat {
+    pub(crate) fn from_url(url: &Url) -> Result<Self, IncludeError> {
+        let path = url.path();
+        if path.ends_with(".yml") || path.ends_with(".yaml") {
+            Ok(Self::Yaml)
+        } else if path.ends_with(".json") {
+            Ok(Self::Json)
+        } else {
+            Err(IncludeError::UnsupportedExtension(path.to_owned()))
+        }
+    }
+}
+
+/// Configuration options for [`Include`].
+#[derive(Debug, Clone, Default)]
+pub struct IncludeConfig {
+    /// Path or URL of the configuration file, resolved against `Fs`.
+    pub path: String,
+    /// Optional mode name for Vite-style config overlays
+    /// (`<stem>.local.<ext>`, `<stem>.<mode>.<ext>`, `<stem>.<mode>.local.<ext>`).
+    pub mode: Option<String>,
+    /// Optional initial declarations written to disk if the file does not yet exist.
+    pub initial: Option<Vec<ConfigValue>>,
+    /// Overlay patches applied on top of file declarations without modifying disk.
+    pub patches: Vec<PatchOptions>,
+    /// Whether to watch the file for external changes via [`cordis_fs::Watcher`].
+    pub watch: bool,
+}
+
+/// Structured diagnostic record for a declarative spec currently in [`cordis_core::FiberState::Pending`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSpecDiagnostic {
+    /// Declaration id from the config entry.
+    pub id: String,
+    /// Declared component/module name from the config entry.
+    pub name: String,
+    /// Component display name from the pending fiber.
+    pub component: String,
+    /// Required service tokens currently unavailable.
+    pub missing: Vec<String>,
+    /// Closest registered service names for missing tokens (Levenshtein <= 2).
+    pub suggestions: BTreeMap<String, Vec<String>>,
+    /// Detected circular dependency chain, if any.
+    pub cycle: Option<Vec<String>>,
+    /// Human-readable formatted details (`missing ...; dependency cycle: ...`).
+    pub details: String,
+}
+
+pub(crate) fn resolve_overlay_urls(
+    base_url: &Url,
+    mode: Option<&str>,
+) -> Result<[Option<Url>; 3], IncludeError> {
+    let paths = resolve_overlay_paths(base_url.path(), mode)
+        .map_err(|err| IncludeError::InvalidConfig(err.to_string()))?;
+    let mut urls: [Option<Url>; 3] = [None, None, None];
+    for (idx, maybe_path) in paths.into_iter().enumerate() {
+        if let Some(path) = maybe_path {
+            let mut overlay_url = base_url.clone();
+            overlay_url.set_path(&path);
+            urls[idx] = Some(overlay_url);
+        }
+    }
+    Ok(urls)
+}
+
+pub(crate) fn compute_composite_digest(
+    base_digest: Blake3Hash,
+    overlay_digests: &[Option<Blake3Hash>; 3],
+) -> Blake3Hash {
+    if overlay_digests.iter().all(Option::is_none) {
+        return base_digest;
+    }
+    let mut buf = [0u8; 32 + 3 * 33];
+    buf[..32].copy_from_slice(base_digest.as_bytes());
+    for (idx, maybe_digest) in overlay_digests.iter().enumerate() {
+        let offset = 32 + idx * 33;
+        if let Some(digest) = maybe_digest {
+            buf[offset] = 1;
+            buf[offset + 1..offset + 33].copy_from_slice(digest.as_bytes());
+        }
+    }
+    blake3_hash(&buf)
+}
+
+pub(crate) fn config_watched_names(
+    base_url: &Url,
+    overlay_urls: &[Option<Url>; 3],
+) -> HashSet<String> {
+    let mut names = HashSet::with_capacity(4);
+    if let Some(name) = base_url.path().rsplit('/').next().filter(|s| !s.is_empty()) {
+        names.insert(name.to_owned());
+    }
+    for overlay_url in overlay_urls.iter().flatten() {
+        if let Some(name) = overlay_url
+            .path()
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+pub(crate) struct IncludeInner {
+    pub(crate) engine: ConfigEngine,
+    pub(crate) host: NativeSpecHost,
+    pub(crate) active_tree: ActiveTree,
+    pub(crate) cached_content: Option<String>,
+    pub(crate) cached_base_digest: Option<Blake3Hash>,
+    pub(crate) cached_overlay_digests: [Option<Blake3Hash>; 3],
+    pub(crate) cached_digest: Option<Blake3Hash>,
+    pub(crate) cached_version: Option<String>,
+    pub(crate) ledger: IntegrityLedger,
+    pub(crate) overlay_patches: Vec<PatchOptions>,
+    pub(crate) programmatic_patches: Vec<PatchOptions>,
+    pub(crate) patches: Vec<PatchOptions>,
+    pub(crate) conflicts: Vec<Conflict>,
+    pub(crate) warnings: Vec<DiagnosticWarning>,
+    pub(crate) watcher: Option<Arc<Watcher>>,
+    pub(crate) watch_unsub: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watch_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) disposed: bool,
+}
+
+pub(crate) struct IncludeState {
+    pub(crate) ctx: Context,
+    pub(crate) fs: Fs,
+    pub(crate) url: Url,
+    pub(crate) overlay_urls: [Option<Url>; 3],
+    pub(crate) format: ConfigFormat,
+    pub(crate) dirty_read: AtomicBool,
+    pub(crate) dirty_write: AtomicBool,
+    pub(crate) stale_retries: AtomicU64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watch_notify: Arc<tokio::sync::Notify>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) flush_lock: tokio::sync::Mutex<()>,
+    pub(crate) inner: Mutex<IncludeInner>,
+}
+
+impl IncludeState {
+    pub(crate) fn handle_spec_commit(&self, id: &str, next: &ConfigValue) {
+        let changed = {
+            let mut inner = lock(&self.inner);
+            if inner.disposed || !inner.active_tree.contains(id) {
+                return;
+            }
+            let Some(changes) = inner.active_tree.diff_entry_changes(id, next) else {
+                return;
+            };
+            if changes.is_empty() {
+                return;
+            }
+            let record = JournalRecord::Upsert {
+                created: false,
+                parent: ParentTarget::Unchanged,
+                position: None,
+                changes: changes.clone(),
+            };
+            merge_journal(inner.engine.journal_mut(), id, record);
+            let outcome =
+                inner
+                    .active_tree
+                    .apply_upsert(id, &changes, &ParentTarget::Unchanged, None);
+            if let IncrementalOutcome::Applied { warnings, .. } = outcome {
+                inner.warnings.extend(warnings);
+            }
+            true
+        };
+        if changed {
+            self.dirty_write.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for IncludeState {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.disposed = true;
+        if let Some(unsub) = inner.watch_unsub.take() {
+            unsub();
+        }
+        if let Some(watcher) = inner.watcher.take() {
+            watcher.dispose();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(task) = inner.watch_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Native Rust `Include` orchestrator backed by `cordis-config-core::ConfigEngine`,
+/// `cordis-fs::Fs`, `cordis-group::Group`, and `cordis-core::Context`.
+#[derive(Clone)]
+pub struct Include {
+    pub(crate) state: Arc<IncludeState>,
+}
