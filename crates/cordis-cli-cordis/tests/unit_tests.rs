@@ -439,3 +439,48 @@ async fn async_ipc_stream_reads_and_rejects_oversized_frames() {
         }
     ));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn startup_error_formatting_includes_actionable_recovery_hints() {
+    use cordis_cli_cordis::format_startup_error;
+
+    // 1. Missing config file (ErrorKind::NotFound)
+    let missing_err = IpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "failed to load config \"./cordis.yml\": file not found",
+    ));
+    let missing_msg = format_startup_error("cordis error", &missing_err, Some("./cordis.yml"));
+    assert!(missing_msg.contains("cordis error:"));
+    assert!(missing_msg.contains("create-cordis"));
+    assert!(missing_msg.contains("cordis run <path/to/cordis.yml>"));
+    assert!(missing_msg.contains("cordis doctor"));
+
+    // 2. Port bind / AddrInUse error
+    let bind_err = IpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "failed to bind 127.0.0.1:5140: Address already in use",
+    ));
+    let bind_msg = format_startup_error("cordis error", &bind_err, Some("./cordis.yml"));
+    assert!(bind_msg.contains("already in use"));
+    assert!(bind_msg.contains("max_port"));
+    assert!(bind_msg.contains("cordis doctor"));
+
+    // 3. Invalid YAML / config load failure
+    let yaml_err = IpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "failed to load config \"./broken.yml\": invalid YAML syntax",
+    ));
+    let yaml_msg = format_startup_error("cordis error", &yaml_err, Some("./broken.yml"));
+    assert!(yaml_msg.contains("cordis check ./broken.yml"));
+    assert!(yaml_msg.contains("cordis doctor"));
+
+    // 4. Permission denied
+    let perm_err = IpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "permission denied opening socket",
+    ));
+    let perm_msg = format_startup_error("cordis supervisor error", &perm_err, None);
+    assert!(perm_msg.contains("permissions"));
+    assert!(perm_msg.contains("cordis doctor"));
+}

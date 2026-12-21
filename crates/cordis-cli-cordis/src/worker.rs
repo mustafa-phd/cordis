@@ -191,9 +191,11 @@ impl NativeRuntime {
             Ok(inc) => inc,
             Err(err) => {
                 dispose_preloaded_and_root(&preloaded, &ctx).await;
+                let detail = err.to_string();
+                let kind = classify_io_error_kind(&detail, std::io::ErrorKind::InvalidInput);
                 return Err(io_err(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("failed to load config {:?}: {err}", config.path),
+                    kind,
+                    format!("failed to load config {:?}: {detail}", config.path),
                 ));
             }
         };
@@ -201,9 +203,11 @@ impl NativeRuntime {
         if let Err(err) = include.settle().await {
             let _ = include.dispose().await;
             dispose_preloaded_and_root(&preloaded, &ctx).await;
+            let detail = err.to_string();
+            let kind = classify_io_error_kind(&detail, std::io::ErrorKind::InvalidInput);
             return Err(io_err(
-                std::io::ErrorKind::InvalidInput,
-                format!("failed to settle config {:?}: {err}", config.path),
+                kind,
+                format!("failed to settle config {:?}: {detail}", config.path),
             ));
         }
 
@@ -712,6 +716,86 @@ pub async fn run_supervised_worker_default(socket_path: &Path) -> Result<i32, Ip
 
 fn io_err(kind: std::io::ErrorKind, message: impl Into<String>) -> IpcError {
     IpcError::Io(std::io::Error::new(kind, message.into()))
+}
+
+fn classify_io_error_kind(detail: &str, default_kind: std::io::ErrorKind) -> std::io::ErrorKind {
+    let lower = detail.to_ascii_lowercase();
+    if is_not_found_message(&lower) {
+        std::io::ErrorKind::NotFound
+    } else if is_addr_in_use_message(&lower) {
+        std::io::ErrorKind::AddrInUse
+    } else if is_permission_denied_message(&lower) {
+        std::io::ErrorKind::PermissionDenied
+    } else {
+        default_kind
+    }
+}
+
+fn is_not_found_message(lower: &str) -> bool {
+    lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("enoent")
+        || lower.contains("does not exist")
+        || lower.contains("cannot find the file")
+}
+
+fn is_addr_in_use_message(lower: &str) -> bool {
+    lower.contains("address already in use")
+        || lower.contains("eaddrinuse")
+        || lower.contains("addrinuse")
+        || lower.contains("port already in use")
+        || lower.contains("failed to bind")
+}
+
+fn is_permission_denied_message(lower: &str) -> bool {
+    lower.contains("permission denied") || lower.contains("eacces")
+}
+
+/// Formats a CLI startup or worker error with concise, actionable next-step recovery hints.
+pub fn format_startup_error(prefix: &str, err: &IpcError, config_path: Option<&str>) -> String {
+    let message = err.to_string();
+    let lower = message.to_ascii_lowercase();
+    let io_kind = match err {
+        IpcError::Io(io) => Some(io.kind()),
+        _ => None,
+    };
+
+    let mut out = format!("{prefix}: {message}");
+
+    if io_kind == Some(std::io::ErrorKind::AddrInUse) || is_addr_in_use_message(&lower) {
+        out.push_str(
+            "\nhint: the configured port is already in use.\n  - Stop the process using that port or choose a different port in your config\n  - Configure `max_port` to allow automatic port fallback\n  - Run `cordis doctor` to inspect your environment",
+        );
+    } else if io_kind == Some(std::io::ErrorKind::NotFound) || is_not_found_message(&lower) {
+        match config_path {
+            Some(target) => out.push_str(&format!(
+                "\nhint: configuration file \"{target}\" was not found."
+            )),
+            None => out.push_str("\nhint: configuration file was not found."),
+        }
+        out.push_str(
+            "\n  - Run `create-cordis` to scaffold a new project\n  - Pass an explicit config path: `cordis run <path/to/cordis.yml>`\n  - Run `cordis doctor` to diagnose your workspace",
+        );
+    } else if io_kind == Some(std::io::ErrorKind::PermissionDenied)
+        || is_permission_denied_message(&lower)
+    {
+        out.push_str(
+            "\nhint: permission denied while accessing a required file or socket.\n  - Check file and directory permissions\n  - Run `cordis doctor` to verify workspace and IPC temp directory access",
+        );
+    } else if lower.contains("failed to load config")
+        || lower.contains("failed to settle config")
+        || lower.contains("yaml")
+    {
+        let check_cmd = match config_path {
+            Some(path) => format!("cordis check {path}"),
+            None => "cordis check".to_string(),
+        };
+        out.push_str(&format!(
+            "\nhint: run `{check_cmd}` or `cordis doctor` to validate configuration syntax and plugin paths."
+        ));
+    }
+
+    out
 }
 
 fn resolve_base_url(base_url: Option<&str>) -> Result<Url, IpcError> {

@@ -327,9 +327,11 @@ pub fn format_error(cli: &Cli, command: &str, message: &str) -> String {
         }
     }
 
-    output.push_str("\n\nFor more information, try ");
-    output.push_str(&style_bold_cyan("'--help'", ansi));
-    output.push('.');
+    if !message.contains("--help") {
+        output.push_str("\n\nFor more information, try ");
+        output.push_str(&style_bold_cyan("'--help'", ansi));
+        output.push('.');
+    }
     output
 }
 

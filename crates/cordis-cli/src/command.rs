@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -228,9 +228,9 @@ pub struct Command {
     config: CommandConfig,
     arguments: Vec<Param>,
     options: Vec<OptionDef>,
-    option_dict: BTreeMap<String, usize>,
+    option_dict: HashMap<String, usize>,
     alias_order: Vec<String>,
-    aliases: BTreeMap<String, CommandAlias>,
+    aliases: HashMap<String, CommandAlias>,
     action: Option<StoredAction>,
 }
 
@@ -241,7 +241,7 @@ impl Command {
         config: CommandConfig,
         arguments: Vec<Param>,
     ) -> Self {
-        let mut aliases = BTreeMap::new();
+        let mut aliases = HashMap::new();
         aliases.insert(name.clone(), CommandAlias::default());
         Self {
             alias_order: vec![name.clone()],
@@ -250,7 +250,7 @@ impl Command {
             config,
             arguments,
             options: Vec::new(),
-            option_dict: BTreeMap::new(),
+            option_dict: HashMap::new(),
             aliases,
             action: None,
         }
@@ -430,9 +430,33 @@ impl Command {
         mut args: Vec<Value>,
         mut options: BTreeMap<String, Value>,
     ) -> Result<Argv, CliSyntaxError> {
-        let mut variadic: Option<&Param> = None;
+        let mut variadic: Option<&Param> =
+            self.arguments.iter().take(args.len()).find(|p| p.variadic);
         // Maps option.source -> Some(value) or None (explicitly negated via `--no-xxx`).
-        let mut parsed_options: BTreeMap<String, Option<Value>> = BTreeMap::new();
+        let mut parsed_options: HashMap<String, Option<Value>> = HashMap::new();
+
+        if !options.is_empty() {
+            let mut unmatched = BTreeMap::new();
+            for (key, value) in std::mem::take(&mut options) {
+                let matched_opt = self
+                    .option_by_name(&key)
+                    .or_else(|| self.option_by_name(&camelize(&key)));
+                if let Some(opt) = matched_opt {
+                    let seeded = if opt.param.as_ref().is_some_and(|p| p.variadic) {
+                        match value {
+                            Value::List(items) => Value::List(items),
+                            other => Value::List(vec![other]),
+                        }
+                    } else {
+                        value
+                    };
+                    parsed_options.insert(opt.source.clone(), Some(seeded));
+                } else {
+                    unmatched.insert(key, value);
+                }
+            }
+            options = unmatched;
+        }
 
         let is_param = |content: &str, quotes: &Option<(String, String)>| -> bool {
             if !content.starts_with('-') {
@@ -568,8 +592,9 @@ impl Command {
                         let entry = parsed_options
                             .entry(opt.source.clone())
                             .or_insert_with(|| Some(Value::List(Vec::new())));
-                        if let Some(Value::List(list)) = entry {
-                            list.push(value);
+                        match entry {
+                            Some(Value::List(list)) => list.push(value),
+                            slot => *slot = Some(Value::List(vec![value])),
                         }
                     } else {
                         parsed_options.insert(opt.source.clone(), Some(value));
@@ -582,17 +607,34 @@ impl Command {
                     };
                     options.insert(name.clone(), val);
                 } else {
+                    let long_candidates = || -> Vec<String> {
+                        self.option_flag_candidates()
+                            .into_iter()
+                            .filter_map(|c| c.strip_prefix("--").map(ToString::to_string))
+                            .collect()
+                    };
+                    if i == 1 && raw_name.chars().count() > 1 {
+                        let candidates = long_candidates();
+                        let matched_long = candidates
+                            .iter()
+                            .find(|c| c.eq_ignore_ascii_case(raw_name))
+                            .cloned()
+                            .or_else(|| find_closest_match(raw_name, &candidates));
+                        if let Some(s) = matched_long {
+                            let display_flag = format!("-{raw_name}");
+                            return Err(CliSyntaxError::new(format!(
+                                "unknown option: \"{display_flag}\"\n\n  tip: a similar argument exists: '--{s}'\n\nFor more information, try '--help'."
+                            ))
+                            .with_token(display_flag));
+                        }
+                    }
                     let display_flag = if i > 1 {
                         format!("--{raw_name}")
                     } else {
                         format!("-{name}")
                     };
                     let suggestion = if i > 1 {
-                        let candidates: Vec<String> = self
-                            .option_flag_candidates()
-                            .into_iter()
-                            .filter_map(|c| c.strip_prefix("--").map(ToString::to_string))
-                            .collect();
+                        let candidates = long_candidates();
                         find_closest_match(raw_name, &candidates)
                     } else {
                         None

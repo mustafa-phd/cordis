@@ -9,9 +9,9 @@ async fn main() {
     use cordis_cli::{format_error, Cli, CliError};
     use cordis_cli_cordis::{
         build_cli, collect_info, format_check_report, format_doctor_report, format_info,
-        parse_args, render_completions, run_check, run_doctor, run_in_process,
-        run_supervised_worker_default, CliAction, Supervisor, WorkerConfig, WorkerLaunchSpec,
-        WORKER_IPC_FLAG,
+        format_startup_error, parse_args, render_completions, run_check, run_doctor,
+        run_in_process, run_supervised_worker_default, CliAction, Supervisor, WorkerConfig,
+        WorkerLaunchSpec, WORKER_IPC_FLAG,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,7 +27,10 @@ async fn main() {
                 return;
             }
             Err(err) => {
-                eprintln!("cordis worker error: {err}");
+                eprintln!(
+                    "{}",
+                    format_startup_error("cordis worker error", &err, None)
+                );
                 std::process::exit(1);
             }
         }
@@ -68,12 +71,16 @@ async fn main() {
         }
         Ok(CliAction::None) => {}
         Ok(CliAction::Run(run)) => {
+            let config_path = run.config.path.clone();
             if run.in_process {
                 match run_in_process(run.config).await {
                     Ok(code) if code != 0 => std::process::exit(code),
                     Ok(_) => {}
                     Err(err) => {
-                        eprintln!("cordis error: {err}");
+                        eprintln!(
+                            "{}",
+                            format_startup_error("cordis error", &err, Some(&config_path))
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -92,7 +99,14 @@ async fn main() {
                         }
                     }
                     Err(err) => {
-                        eprintln!("cordis supervisor error: {err}");
+                        eprintln!(
+                            "{}",
+                            format_startup_error(
+                                "cordis supervisor error",
+                                &err,
+                                Some(&config_path)
+                            )
+                        );
                         std::process::exit(1);
                     }
                 }
