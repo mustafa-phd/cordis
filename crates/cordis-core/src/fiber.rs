@@ -2,21 +2,24 @@ use crate::component::{
     ComponentRuntime, FiberLifecycleEvent, Inject, ReplaceEvent, StatusChange, StatusEvent,
 };
 use crate::context::{Context, RealmId, RootState};
+use crate::diagnostics::{Place, Timestamp};
 use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError};
 use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
-use crate::reflect::{AdmissionEntry, AdmissionSnapshot, Located, ServiceImpl, ServiceRegistry};
+use crate::reflect::{
+    AdmissionCache, AdmissionEntry, LocalAdmission, Located, ServiceImpl, ServiceRegistry,
+};
 use crate::scheduler::{oneshot, push_waker_dedup, OneshotReceiver, OneshotSender, YieldNow};
 use crate::service::Service;
 use futures_util::future::{join_all, select, BoxFuture, Either};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
@@ -75,6 +78,12 @@ impl FiberSnapshot {
 pub struct EffectMetadata {
     pub label: Option<String>,
     pub children: Vec<EffectMetadata>,
+    /// Source call-site location (`file:line:col`) where this effect was registered.
+    #[serde(default)]
+    pub place: Option<String>,
+    /// Timestamp when this effect was registered.
+    #[serde(default)]
+    pub registered_at: Option<Timestamp>,
 }
 
 /// Disposer callback invoked during effect teardown.
@@ -139,6 +148,8 @@ impl From<Vec<Disposable>> for EffectOutput {
 struct EffectEntry {
     id: u64,
     label: Option<String>,
+    place: Place,
+    registered_at: Timestamp,
     children: Mutex<Vec<Arc<EffectEntry>>>,
     disposer: Mutex<Option<DisposerFn>>,
     disposed: AtomicBool,
@@ -157,6 +168,8 @@ impl EffectEntry {
         EffectMetadata {
             label: self.label.clone(),
             children,
+            place: Some(self.place.to_string()),
+            registered_at: Some(self.registered_at),
         }
     }
 
@@ -810,9 +823,6 @@ struct FiberData {
     provisions: HashMap<String, HashMap<RealmId, Vec<Arc<ServiceImpl>>>>,
     release_waiters: Vec<Waker>,
 
-    // Child fibers tracked weakly for admission snapshot invalidation
-    children: HashMap<u64, Weak<FiberInner>>,
-
     // Effects, tasks & abort controller
     disposables: BTreeMap<u64, Arc<EffectEntry>>,
     signal: Option<AbortSignal>,
@@ -832,7 +842,8 @@ pub(crate) struct FiberInner {
     options: FiberOptions,
     base_ctx: OnceLock<Context>,
     parent: OnceLock<Context>,
-    admission: RwLock<Arc<AdmissionSnapshot>>,
+    local_admission: RwLock<LocalAdmission>,
+    admission_cache: RwLock<AdmissionCache>,
     data: RwLock<FiberData>,
 }
 
@@ -853,7 +864,8 @@ impl Fiber {
             options: FiberOptions::default(),
             base_ctx: OnceLock::new(),
             parent: OnceLock::new(),
-            admission: RwLock::new(Arc::new(AdmissionSnapshot::default())),
+            local_admission: RwLock::new(LocalAdmission::default()),
+            admission_cache: RwLock::new(AdmissionCache::default()),
             data: RwLock::new(FiberData {
                 disposed: false,
                 state: FiberState::Active,
@@ -875,7 +887,6 @@ impl Fiber {
                 committed: Some(HashMap::new()),
                 provisions: HashMap::new(),
                 release_waiters: Vec::new(),
-                children: HashMap::new(),
                 disposables: BTreeMap::new(),
                 signal: None,
                 active_tasks: 0,
@@ -895,7 +906,7 @@ impl Fiber {
             data.ctx = Some(ctx.clone());
             data.root_ctx = Some(ctx);
         }
-        self.refresh_admission_subtree();
+        self.rebuild_local_admission();
     }
 
     pub(crate) fn clear_disposables(&self) {
@@ -922,7 +933,8 @@ impl Fiber {
                 options,
                 base_ctx: OnceLock::new(),
                 parent: parent_cell,
-                admission: RwLock::new(Arc::new(AdmissionSnapshot::default())),
+                local_admission: RwLock::new(LocalAdmission::default()),
+                admission_cache: RwLock::new(AdmissionCache::default()),
                 data: RwLock::new(FiberData {
                     disposed: false,
                     state: FiberState::Pending,
@@ -944,7 +956,6 @@ impl Fiber {
                     committed: None,
                     provisions: HashMap::new(),
                     release_waiters: Vec::new(),
-                    children: HashMap::new(),
                     disposables: BTreeMap::new(),
                     signal: None,
                     active_tasks: 0,
@@ -961,18 +972,9 @@ impl Fiber {
         fiber.inner.data.write().unwrap().ctx = Some(fiber_ctx);
 
         let fiber_for_setup = fiber.clone();
-        let parent_for_setup = parent.clone();
         let disposer = parent.fiber().effect_in_context(
             &parent,
             move || {
-                parent_for_setup
-                    .fiber()
-                    .inner
-                    .data
-                    .write()
-                    .unwrap()
-                    .children
-                    .insert(fiber_for_setup.id(), Arc::downgrade(&fiber_for_setup.inner));
                 runtime.add_fiber(fiber_for_setup.clone());
                 fiber_for_setup.inner.root.components.register_fiber_deps(
                     &fiber_for_setup,
@@ -1000,17 +1002,6 @@ impl Fiber {
     }
 
     async fn perform_child_dispose(&self) {
-        if let Some(parent_ctx) = self.parent() {
-            parent_ctx
-                .fiber()
-                .inner
-                .data
-                .write()
-                .unwrap()
-                .children
-                .remove(&self.id());
-        }
-
         let (pending, inject_names, runtime_opt) = {
             let mut data = self.inner.data.write().unwrap();
             if data.disposed {
@@ -1443,6 +1434,7 @@ impl Fiber {
     }
 
     /// Registers a revertible effect on this fiber.
+    #[track_caller]
     pub fn effect<F>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError>
     where
         F: FnOnce() -> Result<EffectOutput, CoreError>,
@@ -1457,6 +1449,7 @@ impl Fiber {
 
     /// Registers a revertible effect on this fiber after validating that `ctx` matches
     /// the fiber's current activation generation.
+    #[track_caller]
     pub fn effect_in_context<F>(
         &self,
         ctx: &Context,
@@ -1474,7 +1467,10 @@ impl Fiber {
         Ok(self.register_effect_output(output, label.map(str::to_owned)))
     }
 
+    #[track_caller]
     fn register_effect_output(&self, output: EffectOutput, label: Option<String>) -> Disposable {
+        let place = Place::caller();
+        let registered_at = Timestamp::now();
         let (disposer, children, child_ids) = match output {
             EffectOutput::None => (None, Vec::new(), Vec::new()),
             EffectOutput::Disposer(d) => (Some(d), Vec::new(), Vec::new()),
@@ -1494,6 +1490,8 @@ impl Fiber {
         let entry = Arc::new(EffectEntry {
             id,
             label,
+            place,
+            registered_at,
             children: Mutex::new(children),
             disposer: Mutex::new(disposer),
             disposed: AtomicBool::new(false),
@@ -1595,84 +1593,127 @@ impl Fiber {
         }))
     }
 
-    // ---- Admission Snapshot & Provision / Dependency Helpers ----
+    // ---- Lazy Epoch-Validated Admission Overlay & Provision / Dependency Helpers ----
+
+    /// Resolves `name` by walking up per-fiber `LocalAdmission` overlays, stopping at the
+    /// first matching own provision, own `committed`/`inject` entry, or isolation boundary.
+    fn resolve_admission_named(&self, name: &str) -> Option<AdmissionEntry> {
+        let mut cursor = self.clone();
+        loop {
+            let boundary_realm = {
+                let local = cursor.inner.local_admission.read().unwrap();
+                if let Some(entry) = local.own_provisions.get(name) {
+                    return Some(entry.clone());
+                }
+                if let Some(entry) = local.own_inject.get(name) {
+                    return Some(entry.clone());
+                }
+                local.isolated_from_parent.get(name).copied()
+            };
+
+            let parent_ctx = cursor.parent()?;
+            let parent_fiber = parent_ctx.fiber();
+            if let Some(realm) = boundary_realm {
+                return parent_fiber
+                    .find_provision(name, Some(realm))
+                    .map(|prov| AdmissionEntry {
+                        fiber: None,
+                        impl_: Some(prov),
+                    });
+            }
+            cursor = parent_fiber.clone();
+        }
+    }
 
     #[inline]
     pub(crate) fn lookup_admission_named(&self, name: &str) -> Option<Located> {
-        let snap = self.inner.admission.read().unwrap();
-        snap.entries.get(name).map(AdmissionEntry::to_located)
+        let epoch_before = self.inner.root.admission_epoch();
+        {
+            let cache = self.inner.admission_cache.read().unwrap();
+            if cache.epoch == epoch_before {
+                if let Some(entry_opt) = cache.named.get(name) {
+                    return entry_opt.as_ref().map(AdmissionEntry::to_located);
+                }
+            }
+        }
+
+        let resolved = self.resolve_admission_named(name);
+        let located = resolved.as_ref().map(AdmissionEntry::to_located);
+        if self.inner.root.admission_epoch() == epoch_before {
+            let mut cache = self.inner.admission_cache.write().unwrap();
+            if self.inner.root.admission_epoch() == epoch_before {
+                if cache.epoch != epoch_before {
+                    cache.named.clear();
+                    cache.typed.clear();
+                    cache.epoch = epoch_before;
+                }
+                cache.named.insert(name.to_owned(), resolved);
+            }
+        }
+        located
     }
 
     #[inline]
     pub(crate) fn lookup_admission_typed<S: Service>(&self, def_site: &Context) -> Option<Located> {
-        let snap = self.inner.admission.read().unwrap();
-        if let Some(realm) = def_site.realm_of_typed::<S>() {
-            if let Some(entry) = snap.typed_entries.get(&(TypeId::of::<S>(), realm)) {
-                if entry.impl_.as_ref().is_some_and(|i| i.name == S::NAME) {
-                    return Some(entry.to_located());
-                }
-            }
-        }
-        snap.entries.get(S::NAME).map(AdmissionEntry::to_located)
-    }
-
-    fn live_children(&self) -> Vec<Fiber> {
-        let (children, has_dead) = {
-            let data = self.inner.data.read().unwrap();
-            if data.children.is_empty() {
-                return Vec::new();
-            }
-            let mut live = Vec::with_capacity(data.children.len());
-            let mut dead = false;
-            for weak in data.children.values() {
-                if let Some(inner) = weak.upgrade() {
-                    live.push(Fiber { inner });
-                } else {
-                    dead = true;
-                }
-            }
-            (live, dead)
+        // Hoist `realm_of_typed::<S>()` BEFORE acquiring any admission lock so
+        // `root_realms_typed` is never locked inside an admission read guard.
+        let Some(realm) = def_site.realm_of_typed::<S>() else {
+            return self.lookup_admission_named(S::NAME);
         };
-        if has_dead {
-            let mut data = self.inner.data.write().unwrap();
-            data.children.retain(|_, weak| weak.strong_count() > 0);
+        let key = (TypeId::of::<S>(), realm);
+        let epoch_before = self.inner.root.admission_epoch();
+        {
+            let cache = self.inner.admission_cache.read().unwrap();
+            if cache.epoch == epoch_before {
+                if let Some(entry_opt) = cache.typed.get(&key) {
+                    return entry_opt.as_ref().map(AdmissionEntry::to_located);
+                }
+            }
         }
-        children
+
+        let resolved = self.resolve_admission_named(S::NAME);
+        let located = resolved.as_ref().map(AdmissionEntry::to_located);
+        if self.inner.root.admission_epoch() == epoch_before {
+            let mut cache = self.inner.admission_cache.write().unwrap();
+            if self.inner.root.admission_epoch() == epoch_before {
+                if cache.epoch != epoch_before {
+                    cache.named.clear();
+                    cache.typed.clear();
+                    cache.epoch = epoch_before;
+                }
+                cache.typed.insert(key, resolved);
+            }
+        }
+        located
     }
 
-    fn compute_admission_snapshot(&self) -> AdmissionSnapshot {
+    fn compute_isolated_from_parent(&self) -> HashMap<String, RealmId> {
+        let Some(parent_ctx) = self.parent() else {
+            return HashMap::new();
+        };
         let base_ctx = self.base_ctx();
-        let mut entries: HashMap<String, AdmissionEntry> = if let Some(parent_ctx) = self.parent() {
-            let parent_fiber = parent_ctx.fiber();
-            let mut inherited = parent_fiber.inner.admission.read().unwrap().entries.clone();
-            let parent_base = parent_fiber.base_ctx();
-            if !Arc::ptr_eq(
-                &base_ctx.inner.isolate_named,
-                &parent_base.inner.isolate_named,
-            ) {
-                for (name, f_entry) in base_ctx.inner.isolate_named.iter() {
-                    let p_ver = parent_base.inner.isolate_named.get(name).map(|e| e.version);
-                    if p_ver != Some(f_entry.version) {
-                        if let Some(prov) = parent_fiber.find_provision(name, Some(f_entry.realm)) {
-                            inherited.insert(
-                                name.clone(),
-                                AdmissionEntry {
-                                    fiber: None,
-                                    impl_: Some(prov),
-                                },
-                            );
-                        } else {
-                            inherited.remove(name);
-                        }
-                    }
-                }
+        let parent_base = parent_ctx.fiber().base_ctx();
+        if Arc::ptr_eq(
+            &base_ctx.inner.isolate_named,
+            &parent_base.inner.isolate_named,
+        ) {
+            return HashMap::new();
+        }
+        let mut isolated = HashMap::new();
+        for (name, f_entry) in base_ctx.inner.isolate_named.iter() {
+            let p_ver = parent_base.inner.isolate_named.get(name).map(|e| e.version);
+            if p_ver != Some(f_entry.version) {
+                isolated.insert(name.clone(), f_entry.realm);
             }
-            inherited
-        } else {
-            HashMap::new()
-        };
+        }
+        isolated
+    }
 
-        let (committed, inject_names, own_provisions) = {
+    fn rebuild_local_admission(&self) {
+        let base_ctx = self.base_ctx();
+        let isolated_from_parent = self.compute_isolated_from_parent();
+
+        let (committed, inject_names, own_provisions_raw) = {
             let data = self.inner.data.read().unwrap();
             let committed = data.committed.clone();
             let inject_names = if committed.is_none() {
@@ -1680,7 +1721,7 @@ impl Fiber {
             } else {
                 Vec::new()
             };
-            let own_provisions: Vec<(String, RealmId, Arc<ServiceImpl>)> = data
+            let own_provisions_raw: Vec<(String, RealmId, Arc<ServiceImpl>)> = data
                 .provisions
                 .iter()
                 .flat_map(|(name, realm_map)| {
@@ -1690,12 +1731,14 @@ impl Fiber {
                     })
                 })
                 .collect();
-            (committed, inject_names, own_provisions)
+            (committed, inject_names, own_provisions_raw)
         };
 
+        let mut own_inject = HashMap::new();
         if let Some(committed_map) = committed {
+            own_inject.reserve(committed_map.len());
             for (name, impl_) in committed_map {
-                entries.insert(
+                own_inject.insert(
                     name,
                     AdmissionEntry {
                         fiber: Some(self.clone()),
@@ -1704,8 +1747,9 @@ impl Fiber {
                 );
             }
         } else {
+            own_inject.reserve(inject_names.len());
             for name in inject_names {
-                entries.insert(
+                own_inject.insert(
                     name,
                     AdmissionEntry {
                         fiber: Some(self.clone()),
@@ -1715,9 +1759,10 @@ impl Fiber {
             }
         }
 
-        for (name, realm, impl_) in own_provisions {
+        let mut own_provisions = HashMap::new();
+        for (name, realm, impl_) in own_provisions_raw {
             if base_ctx.realm_of(&name) == Some(realm) {
-                entries.insert(
+                own_provisions.insert(
                     name,
                     AdmissionEntry {
                         fiber: None,
@@ -1727,29 +1772,13 @@ impl Fiber {
             }
         }
 
-        let mut typed_entries = HashMap::with_capacity(entries.len());
-        for entry in entries.values() {
-            if let Some(impl_) = &entry.impl_ {
-                typed_entries.insert((impl_.type_id, impl_.isolate), entry.clone());
-            }
+        {
+            let mut local = self.inner.local_admission.write().unwrap();
+            local.own_provisions = own_provisions;
+            local.own_inject = own_inject;
+            local.isolated_from_parent = isolated_from_parent;
         }
-
-        AdmissionSnapshot {
-            entries,
-            typed_entries,
-        }
-    }
-
-    pub(crate) fn refresh_admission_subtree(&self) {
-        let mut queue = VecDeque::new();
-        queue.push_back(self.clone());
-        while let Some(fiber) = queue.pop_front() {
-            let snap = Arc::new(fiber.compute_admission_snapshot());
-            *fiber.inner.admission.write().unwrap() = snap;
-            for child in fiber.live_children() {
-                queue.push_back(child);
-            }
-        }
+        self.inner.root.bump_admission_epoch();
     }
 
     pub(crate) fn add_provision(&self, impl_: Arc<ServiceImpl>) {
@@ -1758,25 +1787,37 @@ impl Fiber {
         {
             let mut data = self.inner.data.write().unwrap();
             data.provisions
-                .entry(impl_.name.clone())
+                .entry(name.clone())
                 .or_default()
-                .entry(impl_.isolate)
+                .entry(realm)
                 .or_default()
-                .push(impl_);
+                .push(Arc::clone(&impl_));
         }
+        if self.base_ctx().realm_of(&name) == Some(realm) {
+            let mut local = self.inner.local_admission.write().unwrap();
+            local.own_provisions.insert(
+                name.clone(),
+                AdmissionEntry {
+                    fiber: None,
+                    impl_: Some(impl_),
+                },
+            );
+        }
+        self.inner.root.bump_admission_epoch();
         self.inner
             .root
             .components
             .add_fiber_live_provision(self.id(), realm, name);
-        self.refresh_admission_subtree();
     }
 
     pub(crate) fn remove_provision(&self, impl_id: u64, name: &str, isolate: RealmId) {
-        {
+        let remaining = {
             let mut data = self.inner.data.write().unwrap();
+            let mut next_last = None;
             if let Some(realm_map) = data.provisions.get_mut(name) {
                 if let Some(list) = realm_map.get_mut(&isolate) {
                     list.retain(|i| i.id != impl_id);
+                    next_last = list.last().cloned();
                     if list.is_empty() {
                         realm_map.remove(&isolate);
                     }
@@ -1785,12 +1826,27 @@ impl Fiber {
                     data.provisions.remove(name);
                 }
             }
+            next_last
+        };
+        if self.base_ctx().realm_of(name) == Some(isolate) {
+            let mut local = self.inner.local_admission.write().unwrap();
+            if let Some(impl_) = remaining {
+                local.own_provisions.insert(
+                    name.to_owned(),
+                    AdmissionEntry {
+                        fiber: None,
+                        impl_: Some(impl_),
+                    },
+                );
+            } else {
+                local.own_provisions.remove(name);
+            }
         }
+        self.inner.root.bump_admission_epoch();
         self.inner
             .root
             .components
             .remove_fiber_live_provision(self.id(), isolate, name);
-        self.refresh_admission_subtree();
     }
 
     pub(crate) fn find_provision(
@@ -1801,6 +1857,30 @@ impl Fiber {
         let key = key?;
         let data = self.inner.data.read().unwrap();
         data.provisions.get(name)?.get(&key)?.last().cloned()
+    }
+
+    /// Collects all live `(service_name, RealmId)` provision pairs under a single read lock.
+    pub(crate) fn live_provisions(&self) -> Vec<(String, RealmId)> {
+        let data = self.inner.data.read().unwrap();
+        let mut out = Vec::new();
+        for (name, realm_map) in &data.provisions {
+            for (&realm, list) in realm_map {
+                if !list.is_empty() {
+                    out.push((name.clone(), realm));
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshots all registered `(service_name, RealmId)` pairs from the root service store
+    /// under a single read lock.
+    pub(crate) fn registered_services_snapshot(&self) -> Vec<(String, RealmId)> {
+        let store = self.inner.root.services.store.read().unwrap();
+        store
+            .values()
+            .map(|impl_| (impl_.name.clone(), impl_.isolate))
+            .collect()
     }
 
     /// Returns sorted missing required service names if this fiber is currently `Pending`.
@@ -1843,25 +1923,6 @@ impl Fiber {
             missing.sort();
             Some(missing)
         }
-    }
-
-    /// Returns all registered service names visible in this fiber's isolation realm.
-    pub(crate) fn registered_services_in_realm(&self) -> Vec<String> {
-        let entries: Vec<(String, RealmId)> = {
-            let store = self.inner.root.services.store.read().unwrap();
-            store
-                .values()
-                .map(|impl_| (impl_.name.clone(), impl_.isolate))
-                .collect()
-        };
-        let ctx = self.ctx();
-        let mut names = std::collections::BTreeSet::new();
-        for (name, isolate) in entries {
-            if ctx.realm_of(&name) == Some(isolate) {
-                names.insert(name);
-            }
-        }
-        names.into_iter().collect()
     }
 
     fn has_provision_dependents(&self) -> bool {
@@ -1937,7 +1998,7 @@ impl Fiber {
                 .components
                 .update_fiber_injects(self, &inject);
         }
-        self.refresh_admission_subtree();
+        self.rebuild_local_admission();
     }
 
     fn stage(&self, name: &str) -> bool {
@@ -1985,14 +2046,14 @@ impl Fiber {
             (Some(next), prev)
         };
         self.apply_commit_diff(prev_opt, next_opt);
-        self.refresh_admission_subtree();
+        self.rebuild_local_admission();
         true
     }
 
     fn clear_commit(&self) {
         let prev = self.inner.data.write().unwrap().committed.take();
         self.apply_commit_diff(prev, None);
-        self.refresh_admission_subtree();
+        self.rebuild_local_admission();
     }
 
     fn apply_commit_diff(

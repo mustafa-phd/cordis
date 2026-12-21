@@ -58,24 +58,27 @@ async fn effect_trees_leak_and_reverse_disposal_order() {
 
     fiber.await_active().await.unwrap();
 
-    // Verify nested EffectMetadata tree
+    // Verify nested EffectMetadata tree including caller provenance
     let effects = fiber.get_effects();
-    assert_eq!(
-        effects,
-        vec![EffectMetadata {
-            label: Some("apply".to_owned()),
-            children: vec![
-                EffectMetadata {
-                    label: Some("effect-a".to_owned()),
-                    children: vec![],
-                },
-                EffectMetadata {
-                    label: Some("effect-b".to_owned()),
-                    children: vec![],
-                },
-            ],
-        }]
-    );
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].label.as_deref(), Some("apply"));
+    assert!(effects[0].place.is_some());
+    assert!(effects[0].registered_at.is_some());
+    assert_eq!(effects[0].children.len(), 2);
+    assert_eq!(effects[0].children[0].label.as_deref(), Some("effect-a"));
+    assert!(effects[0].children[0]
+        .place
+        .as_deref()
+        .is_some_and(|p| p.contains("effect_config_replace.rs")));
+    assert!(effects[0].children[0].registered_at.is_some());
+    assert!(effects[0].children[0].children.is_empty());
+    assert_eq!(effects[0].children[1].label.as_deref(), Some("effect-b"));
+    assert!(effects[0].children[1]
+        .place
+        .as_deref()
+        .is_some_and(|p| p.contains("effect_config_replace.rs")));
+    assert!(effects[0].children[1].registered_at.is_some());
+    assert!(effects[0].children[1].children.is_empty());
 
     // Disposing fiber tears down b then a (LIFO), while leaked effect stays alive!
     fiber.dispose().await.unwrap();
@@ -285,11 +288,12 @@ async fn component_registry_replace_and_namespaces() {
     );
 
     // Built-in `std` namespace and reserved name protection
-    assert_eq!(
-        root.provide_named("std", Arc::new(1i32))
-            .unwrap_err()
-            .to_string(),
-        "property \"std\" is already declared as accessor"
+    let std_err = root.provide_named("std", Arc::new(1i32)).unwrap_err();
+    assert!(
+        std_err
+            .to_string()
+            .starts_with("property \"std\" is already declared as accessor (at "),
+        "unexpected error: {std_err}"
     );
     root.use_component(Component::new(|ctx| {
         ctx.provide_named("std:counter", Arc::new(42i32))?;
@@ -335,7 +339,14 @@ fn postcard_binary_serde_round_trip_for_core_metadata_types() {
         children: vec![EffectMetadata {
             label: Some("ctx.on(\"ping\")".to_owned()),
             children: vec![],
+            place: Some("tests/effect_config_replace.rs:10:5".to_owned()),
+            registered_at: Some(cordis_core::Timestamp::from_unix(
+                1_700_000_000,
+                123_000_000,
+            )),
         }],
+        place: Some("tests/effect_config_replace.rs:5:1".to_owned()),
+        registered_at: Some(cordis_core::Timestamp::from_unix(1_700_000_000, 0)),
     };
     let bytes = postcard::to_allocvec(&effects).unwrap();
     let decoded: EffectMetadata = postcard::from_bytes(&bytes).unwrap();

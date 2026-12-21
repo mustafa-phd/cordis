@@ -30,10 +30,11 @@ pub use component::{
 pub use context::{
     Context, ContextFilter, RealmId, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT,
 };
-pub use diagnostics::{format_pending_details, PendingDiagnostic};
+pub use diagnostics::{format_pending_details, format_utc, PendingDiagnostic, Place, Timestamp};
 pub use error::{
-    AccessError, AccessErrorKind, AggregateError, CoreError, FiberError, FiberErrorCode,
-    FiberTimeoutDetails, UpdateSupersededError, ValidationError, ValidationIssue,
+    AccessError, AccessErrorKind, AggregateError, CoreError, ErrorOrigin, FiberError,
+    FiberErrorCode, FiberErrorDetails, FiberTimeoutDetails, UpdateSupersededError, ValidationError,
+    ValidationIssue,
 };
 pub use events::{
     AsyncCascadeMode, AsyncMode, CascadeMode, CascadeOptions, EventEmitter, EventKey, EventMode,

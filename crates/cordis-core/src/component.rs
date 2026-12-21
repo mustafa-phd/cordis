@@ -419,12 +419,10 @@ impl EventKey for ErrorEvent {
 pub(crate) type ServiceKey = (RealmId, String);
 
 struct FiberDepNode {
-    fiber: Fiber,
     display_name: String,
     injects: HashSet<ServiceKey>,
     declared_provides: HashSet<ServiceKey>,
     live_provides: HashMap<ServiceKey, usize>,
-    lowercase_name: Option<String>,
 }
 
 struct OverlayNode {
@@ -474,7 +472,6 @@ pub(crate) struct DependencyGraph {
     nodes: HashMap<u64, FiberDepNode>,
     providers: HashMap<ServiceKey, BTreeSet<u64>>,
     consumers: HashMap<ServiceKey, BTreeSet<u64>>,
-    name_providers: HashMap<String, BTreeSet<u64>>,
 }
 
 impl DependencyGraph {
@@ -504,31 +501,13 @@ impl DependencyGraph {
         }
     }
 
-    fn add_name_provider(&mut self, lower: String, fiber_id: u64) {
-        self.name_providers
-            .entry(lower)
-            .or_default()
-            .insert(fiber_id);
-    }
-
-    fn remove_name_provider(&mut self, lower: &str, fiber_id: u64) {
-        if let Some(set) = self.name_providers.get_mut(lower) {
-            set.remove(&fiber_id);
-            if set.is_empty() {
-                self.name_providers.remove(lower);
-            }
-        }
-    }
-
     fn register_fiber(
         &mut self,
-        fiber: Fiber,
+        fiber_id: u64,
         display_name: String,
         injects: HashSet<ServiceKey>,
         declared_provides: HashSet<ServiceKey>,
-        lowercase_name: Option<String>,
     ) {
-        let fiber_id = fiber.id();
         self.remove_fiber(fiber_id);
         for key in &injects {
             self.add_consumer_edge(key.clone(), fiber_id);
@@ -536,18 +515,13 @@ impl DependencyGraph {
         for key in &declared_provides {
             self.add_provider_edge(key.clone(), fiber_id);
         }
-        if let Some(lower) = &lowercase_name {
-            self.add_name_provider(lower.clone(), fiber_id);
-        }
         self.nodes.insert(
             fiber_id,
             FiberDepNode {
-                fiber,
                 display_name,
                 injects,
                 declared_provides,
                 live_provides: HashMap::new(),
-                lowercase_name,
             },
         );
     }
@@ -564,9 +538,6 @@ impl DependencyGraph {
         }
         for key in node.live_provides.keys() {
             self.remove_provider_edge(key, fiber_id);
-        }
-        if let Some(lower) = &node.lowercase_name {
-            self.remove_name_provider(lower, fiber_id);
         }
     }
 
@@ -592,17 +563,14 @@ impl DependencyGraph {
         fiber_id: u64,
         display_name: String,
         new_declared: HashSet<ServiceKey>,
-        new_lowercase: Option<String>,
     ) {
-        let (prev_declared, live_keys, prev_lowercase) = match self.nodes.get_mut(&fiber_id) {
+        let (prev_declared, live_keys) = match self.nodes.get_mut(&fiber_id) {
             Some(node) => {
                 node.display_name = display_name;
                 let prev_declared =
                     std::mem::replace(&mut node.declared_provides, new_declared.clone());
                 let live_keys: HashSet<ServiceKey> = node.live_provides.keys().cloned().collect();
-                let prev_lowercase =
-                    std::mem::replace(&mut node.lowercase_name, new_lowercase.clone());
-                (prev_declared, live_keys, prev_lowercase)
+                (prev_declared, live_keys)
             }
             None => return,
         };
@@ -614,14 +582,6 @@ impl DependencyGraph {
         for key in &new_declared {
             if !prev_declared.contains(key) {
                 self.add_provider_edge(key.clone(), fiber_id);
-            }
-        }
-        if prev_lowercase != new_lowercase {
-            if let Some(old) = prev_lowercase {
-                self.remove_name_provider(&old, fiber_id);
-            }
-            if let Some(new) = new_lowercase {
-                self.add_name_provider(new, fiber_id);
             }
         }
     }
@@ -772,37 +732,6 @@ impl DependencyGraph {
         }
         None
     }
-
-    /// O(1) indexed lookup of candidate provider fibers for `service_name` in `consumer`'s realm
-    /// (including exact realm/service providers and case-insensitive component-name providers).
-    pub(crate) fn pending_cycle_candidates(
-        &self,
-        consumer: &Fiber,
-        service_name: &str,
-    ) -> Vec<Fiber> {
-        let consumer_realm = consumer.ctx().realm_of(service_name);
-        let mut candidate_ids = BTreeSet::new();
-        if let Some(realm) = consumer_realm {
-            let key = (realm, service_name.to_owned());
-            if let Some(ids) = self.providers.get(&key) {
-                candidate_ids.extend(ids.iter().copied());
-            }
-        }
-        let lower = service_name.to_lowercase();
-        if let Some(ids) = self.name_providers.get(&lower) {
-            for &id in ids {
-                if let Some(node) = self.nodes.get(&id) {
-                    if node.fiber.ctx().realm_of(service_name) == consumer_realm {
-                        candidate_ids.insert(id);
-                    }
-                }
-            }
-        }
-        candidate_ids
-            .into_iter()
-            .filter_map(|id| self.nodes.get(&id).map(|n| n.fiber.clone()))
-            .collect()
-    }
 }
 
 fn resolve_service_keys<'a, I>(ctx: &Context, names: I) -> HashSet<ServiceKey>
@@ -870,14 +799,12 @@ impl ComponentRegistryInner {
         let injects = resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
         let declared_provides =
             resolve_service_keys(base_ctx, runtime.provide().iter().map(String::as_str));
-        let lowercase_name = runtime.name().map(str::to_lowercase);
         let display_name = fiber.name();
         self.dep_graph.write().unwrap().register_fiber(
-            fiber.clone(),
+            fiber.id(),
             display_name,
             injects,
             declared_provides,
-            lowercase_name,
         );
     }
 
@@ -899,13 +826,11 @@ impl ComponentRegistryInner {
         let base_ctx = fiber.base_ctx();
         let declared_provides =
             resolve_service_keys(base_ctx, runtime.provide().iter().map(String::as_str));
-        let lowercase_name = runtime.name().map(str::to_lowercase);
         let display_name = fiber.name();
         self.dep_graph.write().unwrap().update_fiber_runtime(
             fiber.id(),
             display_name,
             declared_provides,
-            lowercase_name,
         );
     }
 

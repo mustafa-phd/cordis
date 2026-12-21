@@ -105,6 +105,7 @@ pub(crate) type MetaMap = HashMap<String, Arc<dyn Any + Send + Sync>>;
 /// Shared state owned by the root [`Context`] and referenced by all derived contexts.
 pub(crate) struct RootState {
     pub(crate) scheduler: Scheduler,
+    pub(crate) admission_epoch: AtomicU64,
     pub(crate) root_realms: RwLock<HashMap<String, RealmId>>,
     pub(crate) root_realms_typed: RwLock<HashMap<TypeId, RealmId>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
@@ -114,6 +115,15 @@ pub(crate) struct RootState {
 }
 
 impl RootState {
+    #[inline]
+    pub(crate) fn bump_admission_epoch(&self) {
+        self.admission_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn admission_epoch(&self) -> u64 {
+        self.admission_epoch.load(Ordering::Acquire)
+    }
     pub(crate) fn get_or_create_root_realm(&self, name: &str) -> RealmId {
         {
             let realms = self.root_realms.read().unwrap();
@@ -216,6 +226,7 @@ impl Context {
     fn create(spawner: Option<Arc<dyn Spawner>>) -> Self {
         let root = Arc::new(RootState {
             scheduler: Scheduler::new(spawner),
+            admission_epoch: AtomicU64::new(1),
             root_realms: RwLock::new(HashMap::new()),
             root_realms_typed: RwLock::new(HashMap::new()),
             services: Arc::new(ServiceRegistryInner::new()),
@@ -240,6 +251,13 @@ impl Context {
             }),
         };
         root_fiber.attach_root_ctx(ctx.clone());
+        let weak_ctx = Arc::downgrade(&ctx.inner);
+        root.scheduler.set_panic_hook(Arc::new(move |err| {
+            if let Some(inner) = weak_ctx.upgrade() {
+                let root_ctx = Context { inner };
+                root_ctx.components().report_error(root_ctx.fiber(), err);
+            }
+        }));
         // Register the built-in `std` namespace and clear initial root disposables
         // (mirrors `packages/core/src/context.ts:L97-L98`).
         let _ = ctx.services().namespace("std");
@@ -720,11 +738,13 @@ impl Context {
 
     /// Registers a typed [`Service`] implementation on this context, automatically
     /// withdrawing it when the owning fiber unloads.
+    #[track_caller]
     pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
         self.services().provide::<S>(service)
     }
 
     /// Registers a named service value on this context.
+    #[track_caller]
     pub fn provide_named<T: Any + Send + Sync + 'static>(
         &self,
         name: impl Into<String>,
@@ -783,6 +803,7 @@ impl Context {
     }
 
     /// Registers a revertible effect on this context's fiber.
+    #[track_caller]
     pub fn effect<F>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError>
     where
         F: FnOnce() -> Result<EffectOutput, CoreError>,

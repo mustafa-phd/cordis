@@ -244,5 +244,13 @@ async fn releases_dependencies_after_cleanup_error_and_keeps_provider_listeners_
         *timeline.lock().unwrap(),
         vec!["consumer read: open", "provider closed"]
     );
-    assert_eq!(*reported.lock().unwrap(), vec!["cleanup failed"]);
+    {
+        let items = reported.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].starts_with("cleanup failed (at "),
+            "unexpected reported error: {}",
+            items[0]
+        );
+    }
 }

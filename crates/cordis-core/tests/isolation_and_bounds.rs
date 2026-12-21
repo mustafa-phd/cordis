@@ -905,3 +905,85 @@ fn default_native_sleep_falls_back_cleanly_without_tokio_runtime() {
     }
     panic!("non-tokio future did not complete within 100 polls");
 }
+
+#[tokio::test]
+async fn scheduler_isolates_spawned_task_panic_and_reports_via_on_error() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+
+    struct YieldOnce {
+        yielded: bool,
+        done: Arc<AtomicBool>,
+    }
+
+    impl Future for YieldOnce {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+            if !self.yielded {
+                self.yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                self.done.store(true, Ordering::SeqCst);
+                Poll::Ready(())
+            }
+        }
+    }
+
+    let root = Context::new();
+    let reported = Arc::new(Mutex::new(Vec::<CoreError>::new()));
+    let reported_cb = Arc::clone(&reported);
+    root.components()
+        .on_error(move |report| {
+            reported_cb.lock().unwrap().push(report.error.clone());
+            Ok(())
+        })
+        .unwrap();
+
+    let immediate_done = Arc::new(AtomicBool::new(false));
+    let pending_done = Arc::new(AtomicBool::new(false));
+
+    // 1. Panicking task
+    root.spawn(Box::pin(async {
+        panic!("spawned scheduler boom");
+    }));
+
+    // 2. Healthy immediate task
+    let imm = Arc::clone(&immediate_done);
+    root.spawn(Box::pin(async move {
+        imm.store(true, Ordering::SeqCst);
+    }));
+
+    // 3. Healthy multi-poll pending task
+    let pend = Arc::clone(&pending_done);
+    root.spawn(Box::pin(YieldOnce {
+        yielded: false,
+        done: pend,
+    }));
+
+    root.flush().await;
+
+    assert!(immediate_done.load(Ordering::SeqCst));
+    assert!(pending_done.load(Ordering::SeqCst));
+
+    {
+        let errs = reported.lock().unwrap();
+        assert_eq!(errs.len(), 1, "expected exactly 1 reported panic: {errs:?}");
+        assert!(
+            matches!(&errs[0], CoreError::Panic(msg) if msg.contains("spawned scheduler boom")),
+            "unexpected reported error: {:?}",
+            errs[0]
+        );
+    }
+
+    // Subsequent tasks continue to execute cleanly after a panic.
+    let followup_done = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&followup_done);
+    root.spawn(Box::pin(async move {
+        f.store(true, Ordering::SeqCst);
+    }));
+    root.flush().await;
+    assert!(followup_done.load(Ordering::SeqCst));
+}

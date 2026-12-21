@@ -1,4 +1,5 @@
 use crate::context::{Context, RealmId};
+use crate::diagnostics::{Place, Timestamp};
 use crate::error::{AccessError, CoreError, FiberErrorCode};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberState};
@@ -57,6 +58,8 @@ pub struct ServiceImpl {
     pub(crate) type_id: TypeId,
     pub(crate) ctx: Context,
     pub(crate) isolate: RealmId,
+    pub(crate) place: Place,
+    pub(crate) registered_at: Timestamp,
     pub(crate) value: RwLock<Arc<dyn Any + Send + Sync>>,
     pub(crate) check: Option<CheckFn>,
     pub(crate) dependents: Mutex<HashMap<u64, Fiber>>,
@@ -65,6 +68,17 @@ pub struct ServiceImpl {
 }
 
 impl ServiceImpl {
+    /// Returns the source call-site location where this service was registered.
+    #[inline]
+    pub fn place(&self) -> Place {
+        self.place
+    }
+
+    /// Returns the timestamp when this service was registered.
+    #[inline]
+    pub fn registered_at(&self) -> Timestamp {
+        self.registered_at
+    }
     pub(crate) fn value(&self) -> Arc<dyn Any + Send + Sync> {
         Arc::clone(&self.value.read().unwrap())
     }
@@ -158,11 +172,24 @@ impl AdmissionEntry {
     }
 }
 
-/// Immutable copy-on-write admission snapshot maintained per [`Fiber`].
-#[derive(Clone, Default)]
-pub(crate) struct AdmissionSnapshot {
-    pub(crate) entries: HashMap<String, AdmissionEntry>,
-    pub(crate) typed_entries: HashMap<(TypeId, RealmId), AdmissionEntry>,
+/// Per-fiber local admission overrides (no inherited ancestor entries).
+#[derive(Default)]
+pub(crate) struct LocalAdmission {
+    /// Own provisions matching `base_ctx.realm_of(name)`.
+    pub(crate) own_provisions: HashMap<String, AdmissionEntry>,
+    /// Own `committed` (when active) or `inject` (when inactive) entries.
+    pub(crate) own_inject: HashMap<String, AdmissionEntry>,
+    /// Service names where this fiber introduced an isolation boundary relative to its parent,
+    /// mapping `service_name -> isolated RealmId`.
+    pub(crate) isolated_from_parent: HashMap<String, RealmId>,
+}
+
+/// Lazy epoch-validated per-fiber admission lookup cache (including negative hits).
+#[derive(Default)]
+pub(crate) struct AdmissionCache {
+    pub(crate) epoch: u64,
+    pub(crate) named: HashMap<String, Option<AdmissionEntry>>,
+    pub(crate) typed: HashMap<(TypeId, RealmId), Option<AdmissionEntry>>,
 }
 
 /// Resolves an access to service `name` from the def-site `ctx` in O(1) time.
@@ -447,6 +474,7 @@ impl ServiceRegistry {
     }
 
     /// Registers a typed [`Service`] implementation (automatically using [`Service::check`]).
+    #[track_caller]
     pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
         let svc_for_check = Arc::clone(&service);
         let check: CheckFn = Arc::new(move |dep_ctx: &Context| svc_for_check.check(dep_ctx));
@@ -456,6 +484,7 @@ impl ServiceRegistry {
     }
 
     /// Registers a named service value without a custom availability check.
+    #[track_caller]
     pub fn provide_named<T: Any + Send + Sync + 'static>(
         &self,
         name: impl Into<String>,
@@ -465,6 +494,7 @@ impl ServiceRegistry {
     }
 
     /// Registers a named service value with an optional availability predicate.
+    #[track_caller]
     pub fn provide_named_with_check<T: Any + Send + Sync + 'static>(
         &self,
         name: impl Into<String>,
@@ -474,6 +504,7 @@ impl ServiceRegistry {
         self.provide_internal(name.into(), value, check, None)
     }
 
+    #[track_caller]
     fn provide_internal<T: Any + Send + Sync + 'static>(
         &self,
         name: String,
@@ -481,6 +512,8 @@ impl ServiceRegistry {
         check: Option<CheckFn>,
         resolved_key: Option<RealmId>,
     ) -> Result<Disposable, CoreError> {
+        let caller_place = Place::caller();
+        let registered_at = Timestamp::now();
         let owner_ctx = self.ctx.use_site();
         let label = format!("ctx.provide({name:?})");
         let inner = Arc::clone(&self.inner);
@@ -527,6 +560,8 @@ impl ServiceRegistry {
                     type_id,
                     ctx: owner_ctx.clone(),
                     isolate: key,
+                    place: caller_place,
+                    registered_at,
                     value: RwLock::new(value),
                     check,
                     dependents: Mutex::new(HashMap::new()),
@@ -555,10 +590,13 @@ impl ServiceRegistry {
                                     .entry(owner_ctx.fiber().id())
                                     .or_insert_with(|| owner_ctx.fiber().clone());
                             }
-                            return Err(AccessError::already_registered(
+                            return Err(AccessError::already_registered_at(
                                 &name,
                                 &existing.ctx.fiber().name(),
+                                existing.place,
+                                existing.registered_at,
                             )
+                            .with_place(caller_place)
                             .into());
                         }
                     } else {

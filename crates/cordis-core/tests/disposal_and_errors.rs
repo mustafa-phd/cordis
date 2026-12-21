@@ -333,10 +333,15 @@ async fn report_error_suppresses_stderr_when_listener_succeeds_and_falls_back_af
         .unwrap();
     root.flush().await;
     assert_eq!(f1.state(), FiberState::Failed);
-    assert_eq!(
-        *captured.lock().unwrap(),
-        vec!["handled-plugin: handled error"]
-    );
+    {
+        let items = captured.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].starts_with("handled-plugin: handled error (at "),
+            "unexpected captured error: {}",
+            items[0]
+        );
+    }
 
     // Dispose the on_error listener; subsequent errors must fall back to stderr.
     err_disp.dispose_sync().unwrap();
