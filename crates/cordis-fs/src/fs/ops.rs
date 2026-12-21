@@ -2,8 +2,8 @@ use futures_util::{StreamExt, stream};
 use url::Url;
 
 use crate::entry::{
-    AccessMode, EntryType, MkdirOptions, ReadOptions, RemoveOptions, StatOptions, Stats,
-    WriteOptions, WriteResult,
+    AccessMode, EntryType, MkdirOptions, ReadOptions, RemoveOptions, ResolveAndStatResult,
+    StatOptions, Stats, WriteOptions, WriteResult,
 };
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::intercept::FsPermissionSet;
@@ -341,6 +341,36 @@ impl Fs {
         let resolved = mount.provider.realpath(canonical).await?.url;
         self.check_policy(&resolved, FsPermissionSet::READ, "realpath")?;
         Ok(resolved)
+    }
+
+    /// Resolve all symbolic links in `path` (when the mounted provider supports `realpath`) and
+    /// report metadata for the resolved entry in a single provider call.
+    pub async fn resolve_and_stat(
+        &self,
+        path: impl Into<PathInput>,
+        options: StatOptions,
+    ) -> FsResult<ResolveAndStatResult> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::READ, "resolve_and_stat")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::Stat, &url)?;
+        let follow_leaf = options.follow
+            || (is_hierarchical(&url) && !is_root_path(&url) && url.path().ends_with('/'));
+        let canonical = self
+            .resolve_policy_url(
+                &mount,
+                &url,
+                FsPermissionSet::READ,
+                "resolve_and_stat",
+                follow_leaf,
+            )
+            .await?;
+        let result = mount
+            .provider
+            .resolve_and_stat(canonical, options.follow)
+            .await?;
+        self.check_policy(&result.url, FsPermissionSet::READ, "resolve_and_stat")?;
+        Ok(result)
     }
 
     pub(super) async fn stat_if_exists(&self, url: &Url, follow: bool) -> FsResult<Option<Stats>> {

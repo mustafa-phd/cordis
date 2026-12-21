@@ -10,8 +10,8 @@ use url::Url;
 use crate::{
     AccessMode, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry,
     DirEntryStream, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability, ReadOptions,
-    ReadResult, ReadlinkResult, RealpathResult, Stats, SupportedOps, TransferOptions,
-    WatchDisposer, Watcher, WriteResult,
+    ReadResult, ReadlinkResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps,
+    TransferOptions, WatchDisposer, Watcher, WriteResult,
 };
 
 use super::super::error::{Operation, to_fs_error};
@@ -181,6 +181,53 @@ fn read_next_chunk(
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return NextChunk::Err(to_fs_error(err, url, Operation::Read)),
+        }
+    }
+}
+
+fn resolve_missing_canonical_url(
+    path: &std::path::Path,
+    trailing_sep: bool,
+    url: &Url,
+) -> Option<Url> {
+    let mut entry = to_entry(path);
+    let mut directory = trailing_sep;
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut links = 0usize;
+
+    loop {
+        match std::fs::symlink_metadata(&entry) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if links >= MAX_LINKS {
+                    return None;
+                }
+                links += 1;
+                let raw_target = std::fs::read_link(&entry).ok()?;
+                let target = decode_os_str(raw_target.as_os_str(), url).ok()?;
+                if suffix.is_empty() && has_trailing_sep_str(&target) {
+                    directory = true;
+                }
+                let mut next = to_entry(&link_target(&entry, &target));
+                for seg in suffix.drain(..).rev() {
+                    next.push(seg);
+                }
+                entry = next;
+            }
+            Ok(_) => {
+                let mut canon = std::fs::canonicalize(&entry).ok()?;
+                for seg in suffix.iter().rev() {
+                    let s = decode_os_str(seg, url).ok()?;
+                    canon.push(s);
+                }
+                return decode_path_to_url(&canon, directory, url).ok();
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let leaf = entry.file_name()?.to_os_string();
+                let parent = entry.parent()?.to_path_buf();
+                suffix.push(leaf);
+                entry = parent;
+            }
+            Err(_) => return None,
         }
     }
 }
@@ -941,6 +988,51 @@ impl FsProvider for LocalFs {
         let entry = to_entry(&resolved.path);
         watch_path(watcher, entry)
     }
+
+    fn resolve_and_stat(
+        &self,
+        url: Url,
+        follow: bool,
+    ) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+        Box::pin(async move {
+            let resolved = to_path(&url)?;
+            let fast_path = resolved.path;
+            let trailing_sep = resolved.trailing_sep;
+            let fast_url = url.clone();
+            tokio::task::spawn_blocking(move || -> FsResult<ResolveAndStatResult> {
+                let canon = match std::fs::canonicalize(&fast_path) {
+                    Ok(canon) => canon,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        let err_url =
+                            resolve_missing_canonical_url(&fast_path, trailing_sep, &fast_url)
+                                .unwrap_or(fast_url);
+                        return Err(to_fs_error(err, &err_url, Operation::Stat));
+                    }
+                    Err(err) => return Err(to_fs_error(err, &fast_url, Operation::Stat)),
+                };
+                let meta = if follow || trailing_sep {
+                    std::fs::metadata(&canon)
+                } else {
+                    std::fs::symlink_metadata(&canon)
+                }
+                .map_err(|err| to_fs_error(err, &fast_url, Operation::Stat))?;
+                if trailing_sep && !meta.is_dir() {
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(fast_url.clone()),
+                        format!("expected a directory at {fast_url}"),
+                    ));
+                }
+                let result_url = decode_path_to_url(&canon, false, &fast_url)?;
+                Ok(ResolveAndStatResult {
+                    url: result_url,
+                    stats: to_stats(&meta),
+                })
+            })
+            .await
+            .map_err(|err| FsError::new(FsErrorCode::Unknown, Some(url), err.to_string()))?
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1167,5 +1259,79 @@ mod tests {
             Url::parse(&format!("{}/", Url::from_file_path(&file_path).unwrap())).unwrap();
         let err = fs.realpath(file_with_slash).await.unwrap_err();
         assert_eq!(err.code, FsErrorCode::NotADirectory);
+    }
+
+    #[tokio::test]
+    async fn resolve_and_stat_fuses_canonicalize_and_metadata() {
+        let dir = UnitTempDir::new("resolve-and-stat");
+        let sub_dir = dir.0.join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let file_path = sub_dir.join("hello.txt");
+        std::fs::write(&file_path, b"hello world").unwrap();
+
+        let fs = LocalFs::new();
+        let file_url = Url::from_file_path(&file_path).unwrap();
+        let res = fs.resolve_and_stat(file_url.clone(), true).await.unwrap();
+        assert_eq!(
+            res.url.to_file_path().unwrap(),
+            std::fs::canonicalize(&file_path).unwrap()
+        );
+        assert_eq!(res.stats.entry_type, crate::EntryType::File);
+        assert_eq!(res.stats.size, 11);
+        assert!(res.stats.version.is_some());
+
+        // Directory with trailing slash succeeds
+        let dir_url = Url::from_directory_path(&sub_dir).unwrap();
+        let dir_res = fs.resolve_and_stat(dir_url, true).await.unwrap();
+        assert_eq!(
+            dir_res.url.to_file_path().unwrap(),
+            std::fs::canonicalize(&sub_dir).unwrap()
+        );
+        assert_eq!(dir_res.stats.entry_type, crate::EntryType::Directory);
+
+        // File with trailing slash fails with NotADirectory
+        let file_with_slash = Url::parse(&format!("{file_url}/")).unwrap();
+        let err = fs
+            .resolve_and_stat(file_with_slash, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, FsErrorCode::NotADirectory);
+
+        // Missing file returns NotFound with canonical parent in error URL
+        let missing_path = sub_dir.join("missing.txt");
+        let missing_url = Url::from_file_path(&missing_path).unwrap();
+        let err = fs.resolve_and_stat(missing_url, true).await.unwrap_err();
+        assert_eq!(err.code, FsErrorCode::NotFound);
+        assert_eq!(
+            err.url.unwrap().to_file_path().unwrap(),
+            std::fs::canonicalize(&sub_dir).unwrap().join("missing.txt")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = dir.0.join("alias.txt");
+            symlink("sub/hello.txt", &link_path).unwrap();
+            let link_url = Url::from_file_path(&link_path).unwrap();
+            let link_res = fs.resolve_and_stat(link_url, true).await.unwrap();
+            assert_eq!(
+                link_res.url.to_file_path().unwrap(),
+                std::fs::canonicalize(&file_path).unwrap()
+            );
+            assert_eq!(link_res.stats.size, 11);
+
+            let dir_link = dir.0.join("sub-link");
+            symlink("sub", &dir_link).unwrap();
+            let missing_in_link = Url::from_file_path(dir_link.join("nope.txt")).unwrap();
+            let err = fs
+                .resolve_and_stat(missing_in_link, true)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, FsErrorCode::NotFound);
+            assert_eq!(
+                err.url.unwrap().to_file_path().unwrap(),
+                std::fs::canonicalize(&sub_dir).unwrap().join("nope.txt")
+            );
+        }
     }
 }

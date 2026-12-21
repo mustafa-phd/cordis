@@ -223,7 +223,7 @@ pub(super) enum ProbeOutcome {
 }
 
 pub(super) enum ResolveOutcome {
-    Target(Url),
+    Target { canonical: Url, stats: Stats },
     Excluded,
     Denied,
 }

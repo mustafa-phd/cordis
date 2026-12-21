@@ -658,3 +658,182 @@ async fn static_version_mismatch_retries_once_for_known_and_probed_mime() {
 
     env.dispose().await;
 }
+
+#[tokio::test]
+async fn static_72_fused_local_fs_hops_for_warm_get_head_304_range_and_sidecar() {
+    #[derive(Default)]
+    struct HopCounters {
+        resolve_and_stat: AtomicUsize,
+        realpath: AtomicUsize,
+        stat: AtomicUsize,
+        read: AtomicUsize,
+    }
+
+    impl HopCounters {
+        fn reset(&self) {
+            self.resolve_and_stat.store(0, Ordering::SeqCst);
+            self.realpath.store(0, Ordering::SeqCst);
+            self.stat.store(0, Ordering::SeqCst);
+            self.read.store(0, Ordering::SeqCst);
+        }
+
+        fn total(&self) -> usize {
+            self.resolve_and_stat.load(Ordering::SeqCst)
+                + self.realpath.load(Ordering::SeqCst)
+                + self.stat.load(Ordering::SeqCst)
+                + self.read.load(Ordering::SeqCst)
+        }
+    }
+
+    struct CountingLocalFs {
+        inner: LocalFs,
+        counters: Arc<HopCounters>,
+    }
+
+    impl FsProvider for CountingLocalFs {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        fn supported_ops(&self) -> SupportedOps {
+            self.inner.supported_ops()
+        }
+        fn resolve_and_stat(
+            &self,
+            url: Url,
+            follow: bool,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::ResolveAndStatResult>> {
+            self.counters
+                .resolve_and_stat
+                .fetch_add(1, Ordering::SeqCst);
+            self.inner.resolve_and_stat(url, follow)
+        }
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+            self.counters.realpath.fetch_add(1, Ordering::SeqCst);
+            self.inner.realpath(url)
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            self.counters.stat.fetch_add(1, Ordering::SeqCst);
+            self.inner.stat(url, follow)
+        }
+        fn read(&self, url: Url, options: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+            self.counters.read.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(url, options)
+        }
+    }
+
+    let tmp = TempDirGuard(make_temp_dir("fused-hops"));
+    let payload = "console.log('hello');\n".repeat(200);
+    let br_payload = b"BROTLI-COMPRESSED-APP-JS".to_vec();
+    std::fs::write(tmp.0.join("app.js"), &payload).unwrap();
+    std::fs::write(tmp.0.join("app.js.br"), &br_payload).unwrap();
+
+    let counters = Arc::new(HopCounters::default());
+    let provider = Arc::new(CountingLocalFs {
+        inner: LocalFs::new(),
+        counters: Arc::clone(&counters),
+    });
+
+    let ctx = Context::new();
+    let root_url = Url::from_directory_path(&tmp.0).unwrap();
+    let fs = Fs::with_base_url(root_url.as_str()).unwrap();
+    let _mount = fs.mount("file:", provider).unwrap();
+    let _ = ctx.provide_named("std:fs", Arc::new(fs));
+
+    let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+    let base_url = server.public_url();
+    let mut cfg = StaticConfig::new(root_url.as_str());
+    cfg.precompressed = true;
+    register(&ctx, cfg).unwrap();
+    let client = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    let req = |method: &str, path: &str, headers: &[(&str, &str)]| {
+        let client = client.clone();
+        let url = format!("{base_url}{path}");
+        let mut rcfg = RequestConfig::new();
+        rcfg.method = Some(method.to_owned());
+        rcfg.redirect = RedirectMode::Manual;
+        for &(k, v) in headers {
+            rcfg.config.headers = rcfg.config.headers.set(k, v);
+        }
+        async move { client.request(&url, rcfg).await.unwrap() }
+    };
+
+    // Warm canonical root cache without probing precompressed sidecars.
+    let warmup = req("GET", "/app.js", &[("accept-encoding", "identity")]).await;
+    assert_eq!(warmup.status, 200);
+    assert_eq!(warmup.text().await.unwrap(), payload);
+
+    // 1. Warm GET /app.js without precompressed encoding: at most 2 blocking hops (1 resolve_and_stat + 1 read).
+    counters.reset();
+    let r_get = req("GET", "/app.js", &[("accept-encoding", "identity")]).await;
+    assert_eq!(r_get.status, 200);
+    let etag = r_get.headers.get("etag").unwrap().to_owned();
+    assert_eq!(r_get.text().await.unwrap(), payload);
+    assert_eq!(counters.resolve_and_stat.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.read.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.realpath.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.stat.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.total(), 2);
+
+    // 2. Warm HEAD /app.js: 1 blocking hop (1 resolve_and_stat, 0 reads).
+    counters.reset();
+    let r_head = req("HEAD", "/app.js", &[("accept-encoding", "identity")]).await;
+    assert_eq!(r_head.status, 200);
+    assert_eq!(counters.resolve_and_stat.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.read.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.total(), 1);
+
+    // 3. Conditional 304 Not Modified: 1 blocking hop (1 resolve_and_stat, 0 reads).
+    counters.reset();
+    let r_304 = req(
+        "GET",
+        "/app.js",
+        &[("accept-encoding", "identity"), ("if-none-match", &etag)],
+    )
+    .await;
+    assert_eq!(r_304.status, 304);
+    assert_eq!(counters.resolve_and_stat.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.read.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.total(), 1);
+
+    // 4. Byte-range 206 Partial Content: 2 blocking hops (1 resolve_and_stat + 1 ranged read).
+    counters.reset();
+    let r_range = req("GET", "/app.js", &[("range", "bytes=0-15")]).await;
+    assert_eq!(r_range.status, 206);
+    assert_eq!(r_range.text().await.unwrap(), &payload[..16]);
+    assert_eq!(counters.resolve_and_stat.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.read.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.total(), 2);
+
+    // 5. Cold sidecar GET /app.js (Accept-Encoding: br): 3 blocking hops (1 base + 1 sidecar + 1 read).
+    counters.reset();
+    let r_br_cold = req("GET", "/app.js", &[("accept-encoding", "br")]).await;
+    assert_eq!(r_br_cold.status, 200);
+    assert_eq!(r_br_cold.headers.get("content-encoding"), Some("br"));
+    assert_eq!(
+        r_br_cold.bytes().await.unwrap().as_ref(),
+        br_payload.as_slice()
+    );
+    assert_eq!(counters.resolve_and_stat.load(Ordering::SeqCst), 2);
+    assert_eq!(counters.read.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.realpath.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.stat.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.total(), 3);
+
+    // 6. Warm sidecar GET /app.js (Accept-Encoding: br, sidecar_cache hit): 2 blocking hops (1 base + 1 read).
+    counters.reset();
+    let r_br_warm = req("GET", "/app.js", &[("accept-encoding", "br")]).await;
+    assert_eq!(r_br_warm.status, 200);
+    assert_eq!(r_br_warm.headers.get("content-encoding"), Some("br"));
+    assert_eq!(
+        r_br_warm.bytes().await.unwrap().as_ref(),
+        br_payload.as_slice()
+    );
+    assert_eq!(counters.resolve_and_stat.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.read.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.realpath.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.stat.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.total(), 2);
+
+    let _ = ctx.fiber().dispose().await;
+}
