@@ -1,12 +1,13 @@
 //! Configuration, header merging, URL resolution, credential sanitization,
 //! `noProxy` matching, declarative `ProxyDescriptor` types, and binary `postcard` helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
 use cordis_config_core::{ConfigValue, SchemaError, SchemaType};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
 use crate::body::RequestBody;
@@ -127,39 +128,105 @@ where
     }
 }
 
+const STACK_HEADER_KEY_LEN: usize = 64;
+
+#[inline]
+fn with_lower_header_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(name);
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() <= STACK_HEADER_KEY_LEN {
+        let mut buf = [0u8; STACK_HEADER_KEY_LEN];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower =
+            std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII lowercasing preserves UTF-8");
+        f(lower)
+    } else {
+        let lower = name.to_ascii_lowercase();
+        f(&lower)
+    }
+}
+
+type HeaderEntries = HashMap<String, (String, Vec<String>)>;
+
+fn serialize_header_entries<S>(entries: &HeaderEntries, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut sorted: Vec<(&String, &(String, Vec<String>))> = entries.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut map = serializer.serialize_map(Some(sorted.len()))?;
+    for (k, v) in sorted {
+        map.serialize_entry(k, v)?;
+    }
+    map.end()
+}
+
+fn deserialize_header_entries<'de, D>(deserializer: D) -> Result<HeaderEntries, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    HeaderEntries::deserialize(deserializer)
+}
+
 /// Resolved case-insensitive multi-value HTTP header map preserving insertion order
 /// per header name and original casing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpHeaders {
     /// Keyed by lowercase header name -> `(original_name, values)` (values is always non-empty).
-    entries: BTreeMap<String, (String, Vec<String>)>,
+    #[serde(
+        serialize_with = "serialize_header_entries",
+        deserialize_with = "deserialize_header_entries"
+    )]
+    entries: HeaderEntries,
 }
 
 impl HttpHeaders {
     /// Creates an empty header map.
     pub fn new() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            entries: HashMap::new(),
         }
     }
 
     /// Sets a header (case-insensitively replacing any previous values for `name`).
     pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
-        let lower = name.to_ascii_lowercase();
-        self.entries.insert(lower, (name, vec![value.into()]));
+        let value = value.into();
+        let updated = with_lower_header_key(&name, |lower| {
+            if let Some((orig, values)) = self.entries.get_mut(lower) {
+                *orig = name.clone();
+                values.clear();
+                values.push(value.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if !updated {
+            let lower = name.to_ascii_lowercase();
+            self.entries.insert(lower, (name, vec![value]));
+        }
     }
 
     /// Appends a header value without removing existing values for `name`.
     pub fn append(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
-        let lower = name.to_ascii_lowercase();
         let value = value.into();
-        match self.entries.get_mut(&lower) {
-            Some((_, values)) => values.push(value),
-            None => {
-                self.entries.insert(lower, (name, vec![value]));
+        let appended = with_lower_header_key(&name, |lower| {
+            if let Some((_, values)) = self.entries.get_mut(lower) {
+                values.push(value.clone());
+                true
+            } else {
+                false
             }
+        });
+        if !appended {
+            let lower = name.to_ascii_lowercase();
+            self.entries.insert(lower, (name, vec![value]));
         }
     }
 
@@ -177,28 +244,34 @@ impl HttpHeaders {
 
     /// Removes all values for `name` case-insensitively, returning the first removed value if present.
     pub fn remove(&mut self, name: &str) -> Option<String> {
-        self.entries
-            .remove(&name.to_ascii_lowercase())
-            .and_then(|(_, values)| values.into_iter().next())
+        with_lower_header_key(name, |lower| {
+            self.entries
+                .remove(lower)
+                .and_then(|(_, values)| values.into_iter().next())
+        })
     }
 
-    /// Looks up the first header value case-insensitively in O(log N) time.
+    /// Looks up the first header value case-insensitively in O(1) time.
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.entries
-            .get(&name.to_ascii_lowercase())
-            .and_then(|(_, values)| values.first().map(String::as_str))
+        with_lower_header_key(name, |lower| {
+            self.entries
+                .get(lower)
+                .and_then(|(_, values)| values.first().map(String::as_str))
+        })
     }
 
-    /// Looks up all header values case-insensitively in O(log N) time.
+    /// Looks up all header values case-insensitively in O(1) time.
     pub fn get_all(&self, name: &str) -> &[String] {
-        self.entries
-            .get(&name.to_ascii_lowercase())
-            .map_or(&[], |(_, values)| values.as_slice())
+        with_lower_header_key(name, |lower| {
+            self.entries
+                .get(lower)
+                .map_or(&[][..], |(_, values)| values.as_slice())
+        })
     }
 
-    /// Returns true if a header exists (case-insensitive).
+    /// Returns true if a header exists (case-insensitive) in O(1) time.
     pub fn contains(&self, name: &str) -> bool {
-        self.entries.contains_key(&name.to_ascii_lowercase())
+        with_lower_header_key(name, |lower| self.entries.contains_key(lower))
     }
 
     /// Returns true if no headers are stored.
@@ -226,19 +299,36 @@ impl HttpHeaders {
     }
 
     /// Converts into a [`HeaderPatch`], emitting `Set` for the first value and `Append`
-    /// for subsequent values of each header name.
+    /// for subsequent values of each header name in deterministic sorted key order.
     pub fn to_patch(&self) -> HeaderPatch {
+        let mut keys: Vec<&String> = self.entries.keys().collect();
+        keys.sort_unstable();
         let mut patch = HeaderPatch::new();
-        for (k, values) in self.entries.values() {
-            let mut iter = values.iter();
-            if let Some(first) = iter.next() {
-                patch.insert(k.clone(), Some(first.clone()));
-                for extra in iter {
-                    patch.push_append(k.clone(), extra.clone());
+        for key in keys {
+            if let Some((k, values)) = self.entries.get(key) {
+                let mut iter = values.iter();
+                if let Some(first) = iter.next() {
+                    patch.insert(k.clone(), Some(first.clone()));
+                    for extra in iter {
+                        patch.push_append(k.clone(), extra.clone());
+                    }
                 }
             }
         }
         patch
+    }
+}
+
+/// Applies a single [`HeaderPatch`] onto `headers` in place.
+pub(crate) fn apply_header_patch(headers: &mut HttpHeaders, patch: &HeaderPatch) {
+    for (key, op) in &patch.entries {
+        match op {
+            HeaderPatchOp::Set(v) => headers.set(key.clone(), v.clone()),
+            HeaderPatchOp::Append(v) => headers.append(key.clone(), v.clone()),
+            HeaderPatchOp::Omit => {
+                headers.remove(key);
+            }
+        }
     }
 }
 
@@ -534,6 +624,86 @@ impl HttpConfig {
         self
     }
 
+    /// Returns `true` when no configuration fields or header patches are set.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.base_url.is_none()
+            && self.headers.is_empty()
+            && self.timeout.is_none()
+            && self.connect_timeout.is_none()
+            && self.headers_timeout.is_none()
+            && self.body_timeout.is_none()
+            && self.redirect.is_none()
+            && self.max_redirects.is_none()
+            && self.max_body_bytes.is_none()
+            && self.max_sse_event_bytes.is_none()
+            && self.keep_alive.is_none()
+            && self.proxy_agent.is_none()
+            && self.no_proxy.is_none()
+            && self.retry.is_none()
+            && self.tls.is_none()
+            && self.cookie_store.is_none()
+    }
+
+    /// Applies overrides from `ov` onto `self` in place, skipping header merging/cloning
+    /// when `ov.headers` is empty.
+    pub(crate) fn apply_override(&mut self, ov: &HttpConfig) {
+        if ov.base_url.is_some() {
+            self.base_url = ov.base_url.clone();
+        }
+        if ov.timeout.is_some() {
+            self.timeout = ov.timeout;
+        }
+        if ov.connect_timeout.is_some() {
+            self.connect_timeout = ov.connect_timeout;
+        }
+        if ov.headers_timeout.is_some() {
+            self.headers_timeout = ov.headers_timeout;
+        }
+        if ov.body_timeout.is_some() {
+            self.body_timeout = ov.body_timeout;
+        }
+        if ov.redirect.is_some() {
+            self.redirect = ov.redirect;
+        }
+        if ov.max_redirects.is_some() {
+            self.max_redirects = ov.max_redirects;
+        }
+        if ov.max_body_bytes.is_some() {
+            self.max_body_bytes = ov.max_body_bytes;
+        }
+        if ov.max_sse_event_bytes.is_some() {
+            self.max_sse_event_bytes = ov.max_sse_event_bytes;
+        }
+        if ov.keep_alive.is_some() {
+            self.keep_alive = ov.keep_alive;
+        }
+        if ov.proxy_agent.is_some() {
+            self.proxy_agent = ov.proxy_agent.clone();
+        }
+        if let Some(ref entries) = ov.no_proxy {
+            self.no_proxy = Some(entries.clone());
+            self.compiled_no_proxy = Some(match ov.compiled_no_proxy.as_ref() {
+                Some(c) if c.matches_source(entries) => Arc::clone(c),
+                _ => Arc::new(CachedNoProxy::compile(entries)),
+            });
+        }
+        if !ov.headers.is_empty() {
+            self.headers = merge_headers([&self.headers, &ov.headers]).to_patch();
+        }
+        if let Some(ref r) = ov.retry {
+            self.retry = Some(match self.retry.take() {
+                None => r.clone(),
+                Some(prev) => prev.merge(r),
+            });
+        }
+        if ov.tls.is_some() {
+            self.tls = ov.tls.clone();
+        }
+        if ov.cookie_store.is_some() {
+            self.cookie_store = ov.cookie_store.clone();
+        }
+    }
+
     /// Merges `configs` from lowest to highest precedence.
     pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a HttpConfig>) -> HttpConfig {
         let list: Vec<&'a HttpConfig> = configs.into_iter().collect();
@@ -604,7 +774,9 @@ impl HttpConfig {
             });
         }
 
-        merged.headers = merge_headers(header_sources).to_patch();
+        if !header_sources.is_empty() {
+            merged.headers = merge_headers(header_sources).to_patch();
+        }
         merged.retry = retry;
         merged
     }
@@ -1983,5 +2155,70 @@ mod tests {
         let cfg_err = validate_raw_config_json(&invalid, true).unwrap_err();
         assert_eq!(cfg_err.field, "headers.x-count");
         assert_eq!(cfg_err.message, "expected string, got number");
+    }
+
+    #[test]
+    fn http_headers_case_insensitive_o1_lookups_long_keys_and_deterministic_serde() {
+        let mut h1 = HttpHeaders::new();
+        h1.set("X-Custom-Header", "first");
+        h1.append("x-custom-header", "second");
+        h1.set("Content-Type", "application/json");
+        h1.set("Accept", "*/*");
+
+        // Header name exceeding the 64-byte stack buffer exercises the heap fallback path.
+        let long_name = format!("X-{}", "Very-Long-Header-Segment-".repeat(4));
+        assert!(long_name.len() > STACK_HEADER_KEY_LEN);
+        h1.set(long_name.clone(), "long-val");
+
+        assert_eq!(h1.get("x-custom-header"), Some("first"));
+        assert_eq!(h1.get("X-CUSTOM-HEADER"), Some("first"));
+        assert_eq!(
+            h1.get_all("X-Custom-Header"),
+            &["first".to_owned(), "second".to_owned()]
+        );
+        assert!(h1.contains("CONTENT-TYPE"));
+        assert!(h1.contains("content-type"));
+        assert!(h1.contains(&long_name.to_ascii_lowercase()));
+        assert_eq!(h1.get(&long_name.to_ascii_uppercase()), Some("long-val"));
+
+        // Overwriting an existing key in place updates original casing and replaces values.
+        h1.set("CONTENT-TYPE", "text/plain");
+        assert_eq!(h1.get("content-type"), Some("text/plain"));
+        assert_eq!(h1.get_all("content-type"), &["text/plain".to_owned()]);
+
+        // Insert the exact same headers in a different order and verify identical postcard,
+        // JSON, and `to_patch()` output.
+        let mut h2 = HttpHeaders::new();
+        h2.set("Accept", "*/*");
+        h2.set(long_name.clone(), "long-val");
+        h2.set("CONTENT-TYPE", "text/plain");
+        h2.set("X-Custom-Header", "first");
+        h2.append("X-CUSTOM-HEADER", "second");
+
+        assert_eq!(h1, h2);
+        assert_eq!(h1.to_patch(), h2.to_patch());
+
+        let bytes1 = to_postcard_bytes(&h1).expect("postcard encode h1");
+        let bytes2 = to_postcard_bytes(&h2).expect("postcard encode h2");
+        assert_eq!(bytes1, bytes2, "postcard output must be deterministic");
+
+        let decoded: HttpHeaders = from_postcard_bytes(&bytes1).expect("postcard decode");
+        assert_eq!(decoded, h1);
+
+        let json1 = serde_json::to_string(&h1).expect("json encode h1");
+        let json2 = serde_json::to_string(&h2).expect("json encode h2");
+        assert_eq!(json1, json2, "JSON output must be deterministic");
+
+        let decoded_json: HttpHeaders = serde_json::from_str(&json1).expect("json decode");
+        assert_eq!(decoded_json, h1);
+
+        // Case-insensitive remove works for both standard and >64-byte names.
+        assert_eq!(h1.remove("x-custom-header"), Some("first".to_owned()));
+        assert!(!h1.contains("X-Custom-Header"));
+        assert_eq!(
+            h1.remove(&long_name.to_ascii_lowercase()),
+            Some("long-val".to_owned())
+        );
+        assert!(!h1.contains(&long_name));
     }
 }

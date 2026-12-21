@@ -595,7 +595,7 @@ impl HttpResponse {
     }
 }
 
-fn parse_content_length_header(headers: &HttpHeaders) -> Option<u64> {
+pub(crate) fn parse_content_length_header(headers: &HttpHeaders) -> Option<u64> {
     let raw = headers.get("content-length")?.trim();
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
