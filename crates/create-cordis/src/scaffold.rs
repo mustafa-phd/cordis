@@ -139,7 +139,7 @@ pub(crate) fn run_scaffold_with_reader<R: BufRead>(
         return 1;
     }
 
-    print_next_steps(&root_dir, cwd, template);
+    print_next_steps(&root_dir, cwd, &project, template);
     0
 }
 
@@ -594,7 +594,7 @@ fn print_cd_step(root_dir: &Path, cwd: &Path) {
     }
 }
 
-fn print_next_steps(root_dir: &Path, cwd: &Path, template: BuiltinTemplate) {
+fn print_next_steps(root_dir: &Path, cwd: &Path, project: &str, template: BuiltinTemplate) {
     match template {
         BuiltinTemplate::RustApp => {
             println!("  You can build and run it with:\n");
@@ -608,6 +608,7 @@ fn print_next_steps(root_dir: &Path, cwd: &Path, template: BuiltinTemplate) {
             println!();
         }
         BuiltinTemplate::WasmPlugin => {
+            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
             println!("  You can test, build, and run it with:\n");
             print_cd_step(root_dir, cwd);
             println!("  cargo test");
@@ -615,6 +616,8 @@ fn print_next_steps(root_dir: &Path, cwd: &Path, template: BuiltinTemplate) {
             println!("  cordis check");
             println!("  cordis doctor");
             println!("  cordis run");
+            println!("  # or preload the compiled component directly:");
+            println!("  cordis run --wasm ./target/wasm32-wasip2/release/{crate_ident}.wasm");
             println!();
         }
     }
