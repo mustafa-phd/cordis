@@ -68,14 +68,16 @@ impl From<GuestError> for String {
     }
 }
 
-struct BoundedAllocVec<'a> {
-    buf: Vec<u8>,
+const INITIAL_ENCODE_CAPACITY: usize = 256;
+
+struct BoundedMutVec<'a> {
+    buf: &'a mut Vec<u8>,
     limit: usize,
     overflow_size: &'a mut Option<usize>,
 }
 
-impl Flavor for BoundedAllocVec<'_> {
-    type Output = Vec<u8>;
+impl Flavor for BoundedMutVec<'_> {
+    type Output = ();
 
     fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
         let next_len = self.buf.len().saturating_add(1);
@@ -98,7 +100,41 @@ impl Flavor for BoundedAllocVec<'_> {
     }
 
     fn finalize(self) -> Result<Self::Output, postcard::Error> {
-        Ok(self.buf)
+        Ok(())
+    }
+}
+
+/// Clears `buf` and encodes `value` into it as a `postcard` binary frame, rejecting payloads
+/// larger than `max_bytes` before writing beyond the limit.
+pub(crate) fn encode_into_bounded<T: Serialize + ?Sized>(
+    value: &T,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<(), GuestError> {
+    buf.clear();
+    let mut overflow_size = None;
+    let flavor = BoundedMutVec {
+        buf,
+        limit: max_bytes,
+        overflow_size: &mut overflow_size,
+    };
+    match postcard::serialize_with_flavor(value, flavor) {
+        Ok(()) => Ok(()),
+        Err(postcard::Error::SerializeBufferFull) => {
+            buf.clear();
+            if let Some(size) = overflow_size {
+                Err(GuestError::PayloadTooLarge {
+                    size,
+                    limit: max_bytes,
+                })
+            } else {
+                Err(GuestError::Postcard(postcard::Error::SerializeBufferFull))
+            }
+        }
+        Err(err) => {
+            buf.clear();
+            Err(GuestError::Postcard(err))
+        }
     }
 }
 
@@ -121,26 +157,9 @@ pub fn encode_bounded<T: Serialize + ?Sized>(
     value: &T,
     max_bytes: usize,
 ) -> Result<Vec<u8>, GuestError> {
-    let mut overflow_size = None;
-    let flavor = BoundedAllocVec {
-        buf: Vec::new(),
-        limit: max_bytes,
-        overflow_size: &mut overflow_size,
-    };
-    match postcard::serialize_with_flavor(value, flavor) {
-        Ok(bytes) => Ok(bytes),
-        Err(postcard::Error::SerializeBufferFull) => {
-            if let Some(size) = overflow_size {
-                Err(GuestError::PayloadTooLarge {
-                    size,
-                    limit: max_bytes,
-                })
-            } else {
-                Err(GuestError::Postcard(postcard::Error::SerializeBufferFull))
-            }
-        }
-        Err(err) => Err(GuestError::Postcard(err)),
-    }
+    let mut buf = Vec::with_capacity(INITIAL_ENCODE_CAPACITY.min(max_bytes));
+    encode_into_bounded(value, &mut buf, max_bytes)?;
+    Ok(buf)
 }
 
 /// Decodes a `postcard` binary frame into `T`, rejecting frames larger than `max_bytes`
@@ -174,4 +193,51 @@ pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, GuestError> {
 /// rejecting any trailing unread bytes.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
     decode_bounded(bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn encode_into_bounded_clears_buffer_and_enforces_exact_boundary() {
+        let payload = vec![0x5Au8; 15];
+        let expected = encode(&payload).unwrap();
+        assert_eq!(expected.len(), 16); // 1-byte varint length (15) + 15 bytes
+
+        // Pre-existing contents are cleared before encoding.
+        let mut buf = vec![0xFFu8; 32];
+        encode_into_bounded(&payload, &mut buf, expected.len()).unwrap();
+        assert_eq!(buf, expected);
+
+        // One byte smaller than encoded length returns PayloadTooLarge and clears buf.
+        let err = encode_into_bounded(&payload, &mut buf, expected.len() - 1).unwrap_err();
+        assert_eq!(
+            err,
+            GuestError::PayloadTooLarge {
+                size: expected.len(),
+                limit: expected.len() - 1,
+            }
+        );
+        assert!(buf.is_empty());
+
+        // Zero-byte limit permits unit `()` and rejects any non-empty payload.
+        buf.extend_from_slice(&[1, 2, 3]);
+        encode_into_bounded(&(), &mut buf, 0).unwrap();
+        assert!(buf.is_empty());
+
+        let err = encode_into_bounded(&1u8, &mut buf, 0).unwrap_err();
+        assert_eq!(err, GuestError::PayloadTooLarge { size: 1, limit: 0 });
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn encode_bounded_presizes_buffer_capacity() {
+        let large_limit = encode_bounded(&42u32, 1024).unwrap();
+        assert!(large_limit.capacity() >= INITIAL_ENCODE_CAPACITY);
+
+        let small_limit = encode_bounded(&42u32, 16).unwrap();
+        assert!(small_limit.capacity() >= 16);
+    }
 }
