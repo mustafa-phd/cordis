@@ -437,6 +437,10 @@ pub struct WorkerConfig {
     pub log_level: Option<String>,
     /// Optional list of WASM plugin module paths (strictly `.wasm` only; native addons rejected).
     pub wasm_plugins: Vec<String>,
+    /// Optional explicit manifest file paths aligned positionally with `wasm_plugins`
+    /// (binary `postcard` sidecars by default; explicit `.json` parsed via `sonic-rs`).
+    #[serde(default)]
+    pub wasm_manifests: Vec<String>,
     /// Optional host service capability names injected into preloaded `--wasm` plugins
     /// (e.g. `"logger"`, `"timer"`, `"env"`, `"http"`, `"server"`).
     #[serde(default)]
@@ -459,6 +463,7 @@ impl Default for WorkerConfig {
             watch: false,
             log_level: None,
             wasm_plugins: Vec::new(),
+            wasm_manifests: Vec::new(),
             wasm_inject: Vec::new(),
             env_allow: Vec::new(),
             plugin_builds: Vec::new(),
@@ -523,4 +528,63 @@ pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
         });
     }
     Ok(())
+}
+
+/// Default binary `postcard` sidecar suffix for `--wasm` plugin manifests
+/// (e.g., `plugin.wasm` -> `plugin.wasm.postcard` or `plugin.manifest.postcard`).
+pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
+
+/// Discovers an adjacent binary `postcard` sidecar manifest for a `.wasm` plugin path.
+///
+/// Checks `<path>.postcard` (e.g. `foo.wasm.postcard`) first, then `<stem>.manifest.postcard`
+/// (e.g. `foo.manifest.postcard`). Never auto-loads JSON sidecars; JSON manifests are only
+/// parsed when explicitly supplied via `--wasm-manifest` / `WorkerConfig::wasm_manifests`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find_wasm_sidecar_manifest(wasm_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut appended = wasm_path.as_os_str().to_os_string();
+    appended.push(".");
+    appended.push(WASM_MANIFEST_SIDECAR_EXT);
+    let direct = std::path::PathBuf::from(appended);
+    if direct.is_file() {
+        return Some(direct);
+    }
+
+    let stem = wasm_path.file_stem()?.to_str()?;
+    let alt = wasm_path.with_file_name(format!("{stem}.manifest.{WASM_MANIFEST_SIDECAR_EXT}"));
+    if alt.is_file() { Some(alt) } else { None }
+}
+
+/// Loads and validates a [`cordis_wasm_host::WasmPluginManifest`] from disk.
+///
+/// Uses binary `postcard` decoding by default; uses `sonic-rs` only when an explicit
+/// `.json` manifest file path is supplied.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_wasm_manifest_file(
+    path: &std::path::Path,
+) -> Result<cordis_wasm_host::WasmPluginManifest, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("failed to read wasm manifest {}: {err}", path.display()))?;
+    let is_json = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    let manifest: cordis_wasm_host::WasmPluginManifest = if is_json {
+        sonic_rs::from_slice(&bytes).map_err(|err| {
+            format!(
+                "failed to parse JSON wasm manifest {}: {err}",
+                path.display()
+            )
+        })?
+    } else {
+        cordis_wasm_host::decode_postcard(&bytes).map_err(|err| {
+            format!(
+                "failed to decode postcard wasm manifest {}: {err}",
+                path.display()
+            )
+        })?
+    };
+    manifest
+        .validate()
+        .map_err(|err| format!("invalid wasm manifest {}: {err}", path.display()))?;
+    Ok(manifest)
 }

@@ -142,6 +142,10 @@ pub enum WasmHostError {
     /// Capability check failed (e.g., calling a service not declared in `Inject`
     /// or escaping the virtual filesystem root).
     CapabilityDenied(String),
+    /// A per-plugin [`crate::WasmPluginManifest`] is malformed or contains out-of-range fields.
+    InvalidManifest(String),
+    /// A `.wasm` binary failed manifest SHA-256 digest or post-quantum signature verification.
+    IntegrityMismatch { plugin_name: String, reason: String },
     /// A background host task (such as blocking WASM compilation) failed to join.
     TaskJoin(String),
     /// A `cordis-core` runtime error occurred.
@@ -217,6 +221,14 @@ impl fmt::Display for WasmHostError {
             Self::Wasmtime(err) => write!(f, "wasmtime runtime error: {err}"),
             Self::GuestError(msg) => write!(f, "wasm guest error: {msg}"),
             Self::CapabilityDenied(msg) => write!(f, "capability denied: {msg}"),
+            Self::InvalidManifest(msg) => write!(f, "invalid wasm plugin manifest: {msg}"),
+            Self::IntegrityMismatch {
+                plugin_name,
+                reason,
+            } => write!(
+                f,
+                "integrity verification failed for plugin \"{plugin_name}\": {reason}"
+            ),
             Self::TaskJoin(msg) => write!(f, "wasm host task join error: {msg}"),
             Self::Core(err) => write!(f, "cordis core error: {err}"),
             Self::Plugin { context, source } => {

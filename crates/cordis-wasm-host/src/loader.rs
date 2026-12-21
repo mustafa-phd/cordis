@@ -2,6 +2,10 @@ use crate::abi::{WasmPluginConfig, decode_postcard, encode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::host::{Plugin, PluginPre, SharedWasmEvent, WasmFsScope, WasmStoreState};
 use crate::limits::{StoreDropTracker, WasmResourceLimits};
+use crate::manifest::{
+    WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, format_sha256_hex,
+    parse_sha256_hex,
+};
 use cordis_core::{
     Component, ComponentRegistry, Context, CoreError, EffectOutput, ErrorEvent, EventKey, Fiber,
     FiberErrorReport, Inject,
@@ -28,6 +32,10 @@ pub type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 
 /// Callback invoked whenever asynchronous event delivery fails with a [`WasmHostError`].
 pub type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
+
+/// Pluggable verifier for post-quantum manifest signatures (such as ML-DSA) over raw `.wasm` bytes.
+pub type WasmSignatureVerifier =
+    Arc<dyn Fn(&[u8], &WasmManifestSignature) -> Result<(), String> + Send + Sync + 'static>;
 
 /// Rejects forbidden native addon file paths.
 fn reject_native_addon_path(path: &Path) -> Result<(), WasmHostError> {
@@ -734,6 +742,7 @@ pub struct WasmPluginLoader {
     limits: WasmResourceLimits,
     fs_scope: Option<WasmFsScope>,
     allowed_events: Arc<HashSet<String>>,
+    signature_verifier: Option<WasmSignatureVerifier>,
     component_cache: Arc<Mutex<ComponentLruCache>>,
     tick_epoch: Arc<AtomicU64>,
 }
@@ -790,6 +799,7 @@ impl WasmPluginLoader {
             limits,
             fs_scope: None,
             allowed_events: Arc::new(HashSet::new()),
+            signature_verifier: None,
             component_cache: Arc::new(Mutex::new(ComponentLruCache::new(cache_capacity))),
             tick_epoch,
         })
@@ -819,6 +829,90 @@ impl WasmPluginLoader {
         allowed.extend(topics.into_iter().map(Into::into));
         self.allowed_events = Arc::new(allowed);
         self
+    }
+
+    /// Attaches a post-quantum signature verifier used to validate [`WasmManifestSignature`]
+    /// pins before compiling or reloading `.wasm` artifacts.
+    pub fn with_signature_verifier(mut self, verifier: WasmSignatureVerifier) -> Self {
+        self.signature_verifier = Some(verifier);
+        self
+    }
+
+    /// Returns the configured workspace-level [`WasmFsScope`], if any.
+    pub fn fs_scope(&self) -> Option<&WasmFsScope> {
+        self.fs_scope.as_ref()
+    }
+
+    /// Resolves and clamps per-plugin [`WasmResourceLimits`] from `manifest` against this
+    /// loader's host-level ceilings.
+    pub fn resolve_manifest_limits(
+        &self,
+        manifest: &WasmPluginManifest,
+    ) -> Result<WasmResourceLimits, WasmHostError> {
+        match &manifest.limits {
+            Some(overrides) => self.limits.apply_manifest_limits(overrides),
+            None => Ok(self.limits.clone()),
+        }
+    }
+
+    /// Resolves a per-plugin [`WasmFsScope`] confined strictly inside this loader's workspace
+    /// [`WasmFsScope`].
+    pub fn resolve_manifest_fs_scope(
+        &self,
+        manifest: &WasmPluginManifest,
+    ) -> Result<Option<WasmFsScope>, WasmHostError> {
+        match &manifest.fs_root {
+            Some(sub_root) => {
+                let base = self.fs_scope.as_ref().ok_or_else(|| {
+                    WasmHostError::CapabilityDenied(format!(
+                        "manifest for plugin {:?} requests fs_root {sub_root:?} but loader has no workspace WasmFsScope",
+                        manifest.name
+                    ))
+                })?;
+                Ok(Some(base.sub_scope(sub_root)?))
+            }
+            None => Ok(self.fs_scope.clone()),
+        }
+    }
+
+    /// Verifies optional SHA-256 content hash and optional post-quantum signature declared in
+    /// `manifest` against raw `.wasm` bytes before compiling or reloading.
+    pub fn verify_manifest_integrity(
+        &self,
+        manifest: &WasmPluginManifest,
+        wasm_bytes: &[u8],
+    ) -> Result<(), WasmHostError> {
+        manifest.validate()?;
+        if let Some(ref expected_hex) = manifest.expected_sha256 {
+            let expected = parse_sha256_hex(expected_hex)?;
+            let actual = content_hash(wasm_bytes);
+            if !constant_time_eq_32(&actual, &expected) {
+                return Err(WasmHostError::IntegrityMismatch {
+                    plugin_name: manifest.name.clone(),
+                    reason: format!(
+                        "sha256 mismatch: expected {}, got {}",
+                        format_sha256_hex(&expected),
+                        format_sha256_hex(&actual)
+                    ),
+                });
+            }
+        }
+        if let Some(ref sig) = manifest.signature {
+            let verifier = self.signature_verifier.as_ref().ok_or_else(|| {
+                WasmHostError::IntegrityMismatch {
+                    plugin_name: manifest.name.clone(),
+                    reason: format!(
+                        "manifest requires {} signature verification but no signature verifier is configured",
+                        sig.algorithm
+                    ),
+                }
+            })?;
+            verifier(wasm_bytes, sig).map_err(|reason| WasmHostError::IntegrityMismatch {
+                plugin_name: manifest.name.clone(),
+                reason,
+            })?;
+        }
+        Ok(())
     }
 
     /// Returns the number of compiled components currently stored in the content-addressed cache.
@@ -1008,6 +1102,128 @@ impl WasmPluginLoader {
         self.compile_bytes_async(name, bytes).await
     }
 
+    /// Verifies `manifest` integrity pins (SHA-256 and optional post-quantum signature) before
+    /// compiling raw `.wasm` bytes into a [`CompiledWasmPlugin`].
+    pub fn compile_bytes_with_manifest(
+        &self,
+        manifest: &WasmPluginManifest,
+        bytes: &[u8],
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        self.verify_manifest_integrity(manifest, bytes)?;
+        let name = if manifest.name.trim().is_empty() {
+            "wasm-plugin".to_owned()
+        } else {
+            manifest.name.clone()
+        };
+        self.compile_bytes(name, bytes)
+    }
+
+    /// Async version of [`WasmPluginLoader::compile_bytes_with_manifest`].
+    pub async fn compile_bytes_with_manifest_async(
+        &self,
+        manifest: &WasmPluginManifest,
+        bytes: Vec<u8>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        self.verify_manifest_integrity(manifest, &bytes)?;
+        let name = if manifest.name.trim().is_empty() {
+            "wasm-plugin".to_owned()
+        } else {
+            manifest.name.clone()
+        };
+        self.compile_bytes_async(name, bytes).await
+    }
+
+    /// Reads a `.wasm` file from disk, verifies `manifest` integrity pins BEFORE compiling,
+    /// and compiles it into a [`CompiledWasmPlugin`].
+    pub fn compile_file_with_manifest(
+        &self,
+        path: impl AsRef<Path>,
+        manifest: &WasmPluginManifest,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let path = path.as_ref();
+        reject_native_addon_path(path)?;
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if ext.as_deref() != Some("wasm") {
+            return Err(WasmHostError::InvalidArtifact {
+                message: format!("expected a .wasm component file, got {}", path.display()),
+            });
+        }
+
+        let bytes = std::fs::read(path).map_err(|source| WasmHostError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !bytes.starts_with(b"\0asm") {
+            return Err(WasmHostError::InvalidArtifact {
+                message: format!(
+                    "file {} does not start with WebAssembly magic header",
+                    path.display()
+                ),
+            });
+        }
+
+        self.verify_manifest_integrity(manifest, &bytes)?;
+        let name = if manifest.name.trim().is_empty() {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("wasm-plugin")
+                .to_owned()
+        } else {
+            manifest.name.clone()
+        };
+        self.compile_bytes(name, &bytes)
+    }
+
+    /// Async version of [`WasmPluginLoader::compile_file_with_manifest`] using `tokio::fs`.
+    pub async fn compile_file_with_manifest_async(
+        &self,
+        path: impl AsRef<Path>,
+        manifest: &WasmPluginManifest,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let path = path.as_ref();
+        reject_native_addon_path(path)?;
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if ext.as_deref() != Some("wasm") {
+            return Err(WasmHostError::InvalidArtifact {
+                message: format!("expected a .wasm component file, got {}", path.display()),
+            });
+        }
+
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|source| WasmHostError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if !bytes.starts_with(b"\0asm") {
+            return Err(WasmHostError::InvalidArtifact {
+                message: format!(
+                    "file {} does not start with WebAssembly magic header",
+                    path.display()
+                ),
+            });
+        }
+
+        self.verify_manifest_integrity(manifest, &bytes)?;
+        let name = if manifest.name.trim().is_empty() {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("wasm-plugin")
+                .to_owned()
+        } else {
+            manifest.name.clone()
+        };
+        self.compile_bytes_async(name, bytes).await
+    }
+
     /// Wraps a [`CompiledWasmPlugin`] into a `cordis-core::Component` compatible with
     /// [`ComponentRegistry::use_component_with`] and [`ComponentRegistry::replace`].
     pub fn into_component(&self, compiled: CompiledWasmPlugin, inject: Inject) -> Component {
@@ -1022,10 +1238,49 @@ impl WasmPluginLoader {
         inject: Inject,
         observer: Option<WasmPluginObserver>,
     ) -> Component {
+        self.build_component(
+            compiled,
+            inject,
+            self.limits.clone(),
+            self.fs_scope.clone(),
+            Arc::clone(&self.allowed_events),
+            observer,
+        )
+    }
+
+    /// Wraps a [`CompiledWasmPlugin`] into a `cordis-core::Component` bound to its own
+    /// per-plugin [`WasmPluginManifest`] rather than cloning loader-wide globals.
+    ///
+    /// - `allowed_events` is strictly taken from `manifest.allowed_events` (deny-by-default).
+    /// - `limits` is clamped against this loader's host-level ceilings.
+    /// - `fs_root` (if specified) is confined strictly inside this loader's workspace `WasmFsScope`.
+    pub fn into_component_with_manifest(
+        &self,
+        mut compiled: CompiledWasmPlugin,
+        manifest: &WasmPluginManifest,
+        observer: Option<WasmPluginObserver>,
+    ) -> Result<Component, WasmHostError> {
+        manifest.validate()?;
+        let limits = self.resolve_manifest_limits(manifest)?;
+        let fs_scope = self.resolve_manifest_fs_scope(manifest)?;
+        let allowed_events = Arc::new(manifest.allowed_events.clone());
+        let inject = manifest.to_inject();
+        if !manifest.name.trim().is_empty() {
+            compiled.name = manifest.name.clone();
+        }
+        Ok(self.build_component(compiled, inject, limits, fs_scope, allowed_events, observer))
+    }
+
+    fn build_component(
+        &self,
+        compiled: CompiledWasmPlugin,
+        inject: Inject,
+        limits: WasmResourceLimits,
+        fs_scope: Option<WasmFsScope>,
+        allowed_events: Arc<HashSet<String>>,
+        observer: Option<WasmPluginObserver>,
+    ) -> Component {
         let engine = self.engine.clone();
-        let limits = self.limits.clone();
-        let fs_scope = self.fs_scope.clone();
-        let allowed_events = Arc::clone(&self.allowed_events);
         let tick_epoch = Arc::clone(&self.tick_epoch);
         let plugin_name: Arc<str> = Arc::from(compiled.name.as_str());
         let component_name = compiled.name;
@@ -1246,6 +1501,24 @@ impl WasmPluginLoader {
         let fibers = registry.replace(old_component, new_component.clone());
         (new_component, fibers)
     }
+
+    /// Hot-reloads a live `.wasm` plugin in place while preserving its per-plugin
+    /// [`WasmPluginManifest`] (`inject`, `allowed_events`, `fs_scope`, and clamped `limits`).
+    ///
+    /// Validates and resolves the manifest BEFORE invoking [`ComponentRegistry::replace`]
+    /// so any manifest error leaves `old_component` running untouched.
+    pub fn reload_with_manifest(
+        &self,
+        registry: &ComponentRegistry,
+        old_component: &Component,
+        new_compiled: CompiledWasmPlugin,
+        manifest: &WasmPluginManifest,
+        observer: Option<WasmPluginObserver>,
+    ) -> Result<(Component, Vec<Fiber>), WasmHostError> {
+        let new_component = self.into_component_with_manifest(new_compiled, manifest, observer)?;
+        let fibers = registry.replace(old_component, new_component.clone());
+        Ok((new_component, fibers))
+    }
 }
 
 fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
@@ -1365,6 +1638,17 @@ fn extract_postcard_config(raw: &Arc<dyn Any + Send + Sync>) -> Result<Vec<u8>, 
     Err(CoreError::custom(
         "WASM plugin config must be WasmPluginConfig, Vec<u8>, or () (postcard binary only)",
     ))
+}
+
+/// Computes a FIPS 180-4 SHA-256 content hash for `.wasm` integrity pinning and component
+/// caching without external crate dependencies.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    content_hash(data)
+}
+
+/// Computes a lowercase 64-character hexadecimal FIPS 180-4 SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    format_sha256_hex(&content_hash(data))
 }
 
 /// Computes a FIPS 180-4 SHA-256 content hash for keying compiled `.wasm` components

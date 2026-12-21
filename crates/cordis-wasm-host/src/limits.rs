@@ -134,6 +134,114 @@ impl WasmResourceLimits {
             .trap_on_grow_failure(true)
             .build()
     }
+
+    /// Clamps every per-plugin resource limit in `self` against the host `ceiling` so a
+    /// plugin manifest can tighten limits but can never exceed host maximums.
+    ///
+    /// Engine-wide allocator settings (`max_wasm_stack_bytes`, `max_cached_components`,
+    /// `enable_pooling_allocator`, `pool_total_*`, `epoch_tick_interval`) are inherited
+    /// directly from `ceiling`.
+    pub fn clamp_to(&self, ceiling: &Self) -> Self {
+        Self {
+            max_memory_bytes: self.max_memory_bytes.min(ceiling.max_memory_bytes),
+            max_wasm_stack_bytes: ceiling.max_wasm_stack_bytes,
+            max_payload_bytes: self.max_payload_bytes.min(ceiling.max_payload_bytes),
+            max_subscriptions: self.max_subscriptions.min(ceiling.max_subscriptions),
+            max_event_hops: self.max_event_hops.min(ceiling.max_event_hops),
+            max_routes_per_plugin: self
+                .max_routes_per_plugin
+                .min(ceiling.max_routes_per_plugin),
+            max_active_timers: self.max_active_timers.min(ceiling.max_active_timers),
+            min_timer_interval_ms: self
+                .min_timer_interval_ms
+                .max(ceiling.min_timer_interval_ms),
+            event_queue_capacity: self.event_queue_capacity.min(ceiling.event_queue_capacity),
+            max_cached_components: ceiling.max_cached_components,
+            max_concurrent_instances: self
+                .max_concurrent_instances
+                .min(ceiling.max_concurrent_instances),
+            enable_pooling_allocator: ceiling.enable_pooling_allocator,
+            pool_total_component_instances: ceiling.pool_total_component_instances,
+            pool_total_memories: ceiling.pool_total_memories,
+            pool_total_tables: ceiling.pool_total_tables,
+            max_table_elements: self.max_table_elements.min(ceiling.max_table_elements),
+            max_instances: self.max_instances.min(ceiling.max_instances),
+            max_tables: self.max_tables.min(ceiling.max_tables),
+            max_memories: self.max_memories.min(ceiling.max_memories),
+            initial_fuel: clamp_optional_budget(self.initial_fuel, ceiling.initial_fuel),
+            dispose_fuel: clamp_optional_budget(self.dispose_fuel, ceiling.dispose_fuel),
+            epoch_deadline: clamp_optional_budget(self.epoch_deadline, ceiling.epoch_deadline),
+            epoch_tick_interval: ceiling.epoch_tick_interval,
+        }
+    }
+
+    /// Validates per-plugin [`crate::WasmManifestLimits`] overrides, overlays them onto
+    /// `self`, and clamps the result against `self` as the host ceiling.
+    pub fn apply_manifest_limits(
+        &self,
+        overrides: &crate::manifest::WasmManifestLimits,
+    ) -> Result<Self, crate::error::WasmHostError> {
+        overrides.validate()?;
+        let mut merged = self.clone();
+        if let Some(v) = overrides.max_memory_bytes {
+            merged.max_memory_bytes = v;
+        }
+        if let Some(v) = overrides.max_payload_bytes {
+            merged.max_payload_bytes = v;
+        }
+        if let Some(v) = overrides.max_subscriptions {
+            merged.max_subscriptions = v;
+        }
+        if let Some(v) = overrides.max_event_hops {
+            merged.max_event_hops = v;
+        }
+        if let Some(v) = overrides.max_routes_per_plugin {
+            merged.max_routes_per_plugin = v;
+        }
+        if let Some(v) = overrides.max_active_timers {
+            merged.max_active_timers = v;
+        }
+        if let Some(v) = overrides.min_timer_interval_ms {
+            merged.min_timer_interval_ms = v;
+        }
+        if let Some(v) = overrides.event_queue_capacity {
+            merged.event_queue_capacity = v;
+        }
+        if let Some(v) = overrides.max_concurrent_instances {
+            merged.max_concurrent_instances = v;
+        }
+        if let Some(v) = overrides.max_table_elements {
+            merged.max_table_elements = v;
+        }
+        if let Some(v) = overrides.max_instances {
+            merged.max_instances = v;
+        }
+        if let Some(v) = overrides.max_tables {
+            merged.max_tables = v;
+        }
+        if let Some(v) = overrides.max_memories {
+            merged.max_memories = v;
+        }
+        if let Some(v) = overrides.initial_fuel {
+            merged.initial_fuel = Some(v);
+        }
+        if let Some(v) = overrides.dispose_fuel {
+            merged.dispose_fuel = Some(v);
+        }
+        if let Some(v) = overrides.epoch_deadline {
+            merged.epoch_deadline = Some(v);
+        }
+        Ok(merged.clamp_to(self))
+    }
+}
+
+fn clamp_optional_budget(requested: Option<u64>, ceiling: Option<u64>) -> Option<u64> {
+    match (requested, ceiling) {
+        (Some(req), Some(max)) => Some(req.min(max)),
+        (None, Some(max)) => Some(max),
+        (Some(req), None) => Some(req),
+        (None, None) => None,
+    }
 }
 
 /// Tracks the lifetime of a Wasmtime `Store` so callers and tests can observe

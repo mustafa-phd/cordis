@@ -25,6 +25,7 @@ pub mod http;
 pub mod limits;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loader;
+pub mod manifest;
 
 pub use abi::{
     AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
@@ -77,4 +78,10 @@ pub use limits::{
 pub use loader::{
     CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmEventDropHook, WasmPluginErrorHook,
     WasmPluginHandle, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginObserver,
+    WasmSignatureVerifier, sha256_bytes, sha256_hex,
+};
+pub use manifest::{
+    WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
+    WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, decode_hex_bytes,
+    format_sha256_hex, parse_sha256_hex,
 };

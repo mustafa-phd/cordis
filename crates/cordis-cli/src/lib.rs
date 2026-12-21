@@ -65,8 +65,11 @@ pub use completions::{SUPPORTED_SHELLS, Shell, generate_completions};
 pub use config::{
     DEFAULT_CONFIG_PATH, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DaemonConfig,
     EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, PluginBuildConfig, PluginBuildConfigError,
-    PluginPolicyError, SignalKind, WorkerConfig, extract_plugin_builds, validate_wasm_plugin_path,
+    PluginPolicyError, SignalKind, WASM_MANIFEST_SIDECAR_EXT, WorkerConfig, extract_plugin_builds,
+    validate_wasm_plugin_path,
 };
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
     CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, DoctorCheck, DoctorReport,
@@ -103,7 +106,7 @@ pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunc
 pub use types::{CliSyntaxError, ParamType, TypeParser, Value, builtin_types, parse_js_number};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use worker::{
-    NativeRuntime, PreloadedWasmPlugin, format_startup_error, run_in_process,
+    NativeRuntime, PreloadedWasmPlugin, WatchedWasmEntry, format_startup_error, run_in_process,
     run_supervised_worker, run_supervised_worker_default,
 };
 
