@@ -25,6 +25,7 @@ pub mod proxy_pool;
 pub mod retry;
 pub mod service;
 pub mod socks;
+pub mod tls;
 pub mod transport;
 pub mod wire;
 
@@ -45,7 +46,7 @@ pub use event_stream::{EventStream, ServerSentEvent, parse_event_stream};
 pub use events::{
     AbortController, AbortFuture, AbortSignal, ClientWebSocket, FetchInit, HttpFetchEvent,
     HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit, WsHandleBackend,
-    WsMessage,
+    WsMessage, WsOpenInfo, WsReadyFuture,
 };
 pub use protocol::{handle_data_url, handle_file_url};
 pub use proxy_pool::{
@@ -68,6 +69,9 @@ pub use socks::{
     ProxyConnector, ProxyConnectorKind, negotiate_http_connect, negotiate_socks4, negotiate_socks5,
     open_http_connect_stream, open_socks_stream,
 };
+pub use tls::{DEFAULT_TLS_SESSION_CACHE_CAPACITY, HttpTlsConfig};
+#[cfg(not(target_arch = "wasm32"))]
+pub use tls::{build_rustls_client_config, pq_crypto_provider};
 pub use transport::HttpTransport;
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::NtexHttpTransport;

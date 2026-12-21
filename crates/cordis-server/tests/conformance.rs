@@ -3295,6 +3295,7 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
             indicator_timeout_ms: 1_500,
         },
         error_format: cordis_server::ErrorFormat::ProblemDetails,
+        tls: None,
     };
     let encoded_cfg = cfg.to_postcard().expect("encode config");
     assert_eq!(ServerConfig::from_postcard(&encoded_cfg).unwrap(), cfg);

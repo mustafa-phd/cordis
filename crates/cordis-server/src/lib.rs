@@ -40,9 +40,13 @@ pub mod static_files;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compression;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod inject;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod listen;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tls;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod websocket;
 
@@ -77,7 +81,7 @@ pub use protocol::{
     HealthReport, HealthStatus, HttpRequestEnvelope, HttpResponseEnvelope, IndicatorReport,
     POSTCARD_CONTENT_TYPE, ProblemDetails, RouteDescriptor, RouteKind, RouteOptionValue,
     RouteOptions, RoutePatternDescriptor, SecurityHeadersConfig, ServerConfig, ServerIntercept,
-    WasmRequestEnvelope, WasmResponseEnvelope, WsAcceptOptions,
+    ServerTlsConfig, WasmRequestEnvelope, WasmResponseEnvelope, WsAcceptOptions,
 };
 pub use route::{
     CompiledRoute, MAX_COMBINATIONS, RouteIndex, RouteMatch, RouteParams, RoutePath,
@@ -90,6 +94,8 @@ pub use wasm::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use inject::{InjectRequest, InjectResponse};
+#[cfg(not(target_arch = "wasm32"))]
 pub use listen::{BindError, bind_port_range, bind_port_range_with};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
@@ -97,6 +103,11 @@ pub use server::{
     NotFoundHandler, OnErrorHook, OnResponseHook, OnSendHook, PreHandlerHook, RequestLogEntry,
     ResponseHookInfo, RouteGroup, RouteHooks, RouteNext, Server, ServerLogger, WsAcceptFn,
     WsAcceptWithOptionsFn, WsHandler, WsOptionsHandler, WsRoute, resolve_worker_count,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use tls::{
+    DEFAULT_SERVER_ALPN, build_ntex_tls_server_config, build_rustls_server_config,
+    pq_crypto_provider,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use websocket::{

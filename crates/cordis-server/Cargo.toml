@@ -38,13 +38,16 @@ wasm-bindgen = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 brotli = { version = "9", default-features = false, features = ["std"] }
 flate2 = "1"
-ntex = { workspace = true, features = ["tokio"] }
+ntex = { workspace = true, features = ["tokio", "rustls"] }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 sonic-rs = "0.5"
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-fs = { path = "../cordis-fs" }
 cordis-http = { path = "../cordis-http" }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
 
 [lints]

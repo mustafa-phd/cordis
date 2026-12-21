@@ -43,6 +43,18 @@ fn errno_code(err: &io::Error) -> &'static str {
     }
 }
 
+fn recovery_hint(err: &io::Error) -> Option<&'static str> {
+    match err.kind() {
+        io::ErrorKind::AddrInUse => Some(
+            "Hint: choose another port, increase max_port, or stop the process using that port.",
+        ),
+        io::ErrorKind::PermissionDenied => {
+            Some("Hint: bind an unprivileged port above 1024 or check host permissions.")
+        }
+        _ => None,
+    }
+}
+
 /// Binds a [`TcpListener`] on `host` trying ports sequentially from `port` through `max_port`
 /// (defaulting to `port`), retrying on `EADDRINUSE` and `EACCES`.
 pub fn bind_port_range(
@@ -100,15 +112,72 @@ where
                     } else {
                         format!("{start_port}-{end_port}")
                     };
+                    let message = match recovery_hint(&err) {
+                        Some(hint) => format!("Failed to bind {host}:{range} ({code}). {hint}"),
+                        None => format!("Failed to bind {host}:{range} ({code})"),
+                    };
                     return Err(BindError {
                         host: host.to_owned(),
-                        range: range.clone(),
+                        range,
                         code: code.to_owned(),
-                        message: format!("Failed to bind {host}:{range} ({code})"),
+                        message,
                         cause: err,
                     });
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addr_in_use_includes_actionable_recovery_hint() {
+        let err = bind_port_range_with::<(), _>("127.0.0.1", 8080, Some(8082), |_, _| {
+            Err(io::Error::new(io::ErrorKind::AddrInUse, "address in use"))
+        })
+        .expect_err("expected EADDRINUSE error");
+
+        assert_eq!(err.code(), "EADDRINUSE");
+        assert_eq!(err.host, "127.0.0.1");
+        assert_eq!(err.range, "8080-8082");
+        assert!(
+            err.message
+                .contains("Failed to bind 127.0.0.1:8080-8082 (EADDRINUSE)"),
+            "message={}",
+            err.message
+        );
+        assert!(
+            err.message.contains("max_port") && err.message.contains("another port"),
+            "missing AddrInUse recovery hint: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn permission_denied_includes_actionable_recovery_hint() {
+        let err = bind_port_range_with::<(), _>("0.0.0.0", 80, None, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "permission denied",
+            ))
+        })
+        .expect_err("expected EACCES error");
+
+        assert_eq!(err.code(), "EACCES");
+        assert_eq!(err.host, "0.0.0.0");
+        assert_eq!(err.range, "80");
+        assert!(
+            err.message.contains("Failed to bind 0.0.0.0:80 (EACCES)"),
+            "message={}",
+            err.message
+        );
+        assert!(
+            err.message.contains("1024") && err.message.contains("permissions"),
+            "missing PermissionDenied recovery hint: {}",
+            err.message
+        );
     }
 }

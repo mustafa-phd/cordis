@@ -811,21 +811,45 @@ impl Http {
         raw_url: &str,
         override_cfg: Option<HttpConfig>,
     ) -> Result<ClientWebSocket, WsOpenError> {
+        self.ws_with_init(raw_url, WebSocketInit::default(), override_cfg)
+    }
+
+    /// Opens a context-scoped WebSocket connection with explicit [`WebSocketInit`] parameters
+    /// (such as `protocols`, `max_payload`, and `channel_capacity`) merged with resolved
+    /// [`HttpConfig`] headers, proxy settings (`proxy_agent` / `no_proxy`), timeouts, and
+    /// `http/websocket` cascade interceptors.
+    pub fn ws_with_init(
+        &self,
+        raw_url: &str,
+        mut init: WebSocketInit,
+        override_cfg: Option<HttpConfig>,
+    ) -> Result<ClientWebSocket, WsOpenError> {
         let config = self.resolve_config(override_cfg.as_ref());
         let url = resolve_url(raw_url, config.base_url.as_deref(), &[], true)
             .map_err(WsOpenError::Http)?;
-        let headers = merge_headers([&config.headers]);
-        let resolved_proxy = self
-            .shared
-            .resolve_proxy(&url, &config)
-            .map_err(WsOpenError::Http)?;
-
-        let init = WebSocketInit {
-            headers,
-            protocols: Vec::new(),
-            proxy: resolved_proxy.as_ref().map(|(p, _)| p.clone()),
-            timeout: config.connect_timeout.or(config.timeout),
+        let config_headers = merge_headers([&config.headers]);
+        let headers = if init.headers.is_empty() {
+            config_headers
+        } else {
+            let init_patch = init.headers.to_patch();
+            let cfg_patch = config_headers.to_patch();
+            merge_headers([&cfg_patch, &init_patch])
         };
+        let resolved_proxy = if init.proxy.is_some() {
+            None
+        } else {
+            self.shared
+                .resolve_proxy(&url, &config)
+                .map_err(WsOpenError::Http)?
+        };
+
+        init.headers = headers;
+        if init.proxy.is_none() {
+            init.proxy = resolved_proxy.as_ref().map(|(p, _)| p.clone());
+        }
+        if init.timeout.is_none() {
+            init.timeout = config.connect_timeout.or(config.timeout);
+        }
 
         let socket_slot: Arc<Mutex<Option<ClientWebSocket>>> = Arc::new(Mutex::new(None));
         let error_slot: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));

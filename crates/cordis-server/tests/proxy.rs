@@ -2327,3 +2327,188 @@ async fn proxy_35_streams_delete_body_and_ws_handshake_timeout_504() {
     stall_task.abort();
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn proxy_36_ws_executes_http_websocket_interceptor_and_honors_proxy_agent_and_no_proxy() {
+    use cordis_core::EventOptions;
+    use cordis_http::HttpWebSocketEvent;
+
+    // Upstream WebSocket server that echoes the received `x-ws-interceptor` header + message.
+    let upstream_ctx = Context::new();
+    let upstream = Server::start(&upstream_ctx, ServerConfig::new(0))
+        .await
+        .unwrap();
+    let ws_handler: WsHandler = Arc::new(|req, accept| {
+        Box::pin(async move {
+            let tag = req
+                .header("x-ws-interceptor")
+                .unwrap_or_else(|| "missing".to_owned());
+            let ws = accept().await?;
+            let ws_echo = ws.clone();
+            ws.on_message(move |msg| {
+                if let cordis_server::WsMessage::Text(t) = msg {
+                    ws_echo.send_text(format!("{tag}:{t}"));
+                }
+            });
+            Ok(None)
+        })
+    });
+    upstream
+        .ws(&upstream_ctx, "/ws", Some(ws_handler), RouteOptions::new())
+        .unwrap();
+
+    // Minimal HTTP CONNECT tunnel proxy to verify `proxy_agent` / `no_proxy` on WS upgrades.
+    let connect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connect_port = connect_listener.local_addr().unwrap().port();
+    let connect_hits = Arc::new(AtomicUsize::new(0));
+    let connect_hits_task = Arc::clone(&connect_hits);
+    let connect_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = connect_listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&connect_hits_task);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 1];
+                while buf.len() < 8192 {
+                    match client.read(&mut b).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            buf.push(b[0]);
+                            if buf.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if target.is_empty() {
+                    return;
+                }
+                let Ok(mut target_stream) = TcpStream::connect(target).await else {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let _ = client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut target_stream).await;
+            });
+        }
+    });
+
+    // 1. Proxy with `proxy_agent` and an `HttpWebSocketEvent` cascade interceptor.
+    let proxy_ctx = Context::new();
+    let proxy_srv = Server::start(&proxy_ctx, ServerConfig::new(0))
+        .await
+        .unwrap();
+    let _proxy_http = Http::register(
+        &proxy_ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{connect_port}")),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    let intercepted_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let urls_ref = Arc::clone(&intercepted_urls);
+    proxy_ctx
+        .events()
+        .on_cascade::<HttpWebSocketEvent, _>(
+            move |payload, next| {
+                urls_ref.lock().unwrap().push(payload.url.to_string());
+                payload
+                    .init
+                    .lock()
+                    .unwrap()
+                    .headers
+                    .set("x-ws-interceptor", "active");
+                next()
+            },
+            EventOptions::prepend(),
+        )
+        .unwrap();
+
+    let _proxy_handle = register(
+        &proxy_ctx,
+        ProxyConfig::new(format!("{}/", upstream.public_url())),
+    )
+    .unwrap();
+
+    let client_ctx = Context::new();
+    let client = Http::register(&client_ctx, HttpConfig::default()).unwrap();
+    let ws1 = client
+        .ws(&format!("ws://127.0.0.1:{}/ws", proxy_srv.port()), None)
+        .unwrap();
+    ws1.ready()
+        .await
+        .expect("proxied WS through CONNECT tunnel");
+    ws1.send(WsMessage::Text("ping1".to_owned())).unwrap();
+    let msg1 = tokio::time::timeout(Duration::from_secs(3), ws1.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg1, WsMessage::Text("active:ping1".to_owned()));
+    ws1.close(1000, "done");
+    assert_eq!(
+        connect_hits.load(Ordering::SeqCst),
+        1,
+        "expected proxied WS upgrade to tunnel through HttpConfig::proxy_agent"
+    );
+    assert_eq!(intercepted_urls.lock().unwrap().len(), 1);
+    proxy_ctx.fiber().dispose().await.unwrap();
+
+    // 2. Proxy with `proxy_agent` + matching `no_proxy` bypasses the CONNECT tunnel.
+    let bypass_ctx = Context::new();
+    let bypass_srv = Server::start(&bypass_ctx, ServerConfig::new(0))
+        .await
+        .unwrap();
+    let _bypass_http = Http::register(
+        &bypass_ctx,
+        HttpConfig {
+            proxy_agent: Some(format!("http://127.0.0.1:{connect_port}")),
+            no_proxy: Some(vec!["127.0.0.1".to_owned()]),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+    let _bypass_handle = register(
+        &bypass_ctx,
+        ProxyConfig::new(format!("{}/", upstream.public_url())),
+    )
+    .unwrap();
+
+    let ws2 = client
+        .ws(&format!("ws://127.0.0.1:{}/ws", bypass_srv.port()), None)
+        .unwrap();
+    ws2.ready()
+        .await
+        .expect("proxied WS bypassing CONNECT via no_proxy");
+    ws2.send(WsMessage::Text("ping2".to_owned())).unwrap();
+    let msg2 = tokio::time::timeout(Duration::from_secs(3), ws2.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg2, WsMessage::Text("missing:ping2".to_owned()));
+    ws2.close(1000, "done");
+    assert_eq!(
+        connect_hits.load(Ordering::SeqCst),
+        1,
+        "expected no_proxy to bypass proxy_agent for proxied WS upgrade"
+    );
+
+    connect_task.abort();
+    client_ctx.fiber().dispose().await.unwrap();
+    bypass_ctx.fiber().dispose().await.unwrap();
+    upstream_ctx.fiber().dispose().await.unwrap();
+}
