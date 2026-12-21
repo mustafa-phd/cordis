@@ -1,6 +1,8 @@
 //! Package manifest validation, dependency updates, and format-preserving serialization.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
@@ -74,6 +76,15 @@ impl ManifestValue {
     }
 }
 
+/// Objects at or below this size use a linear deduplication scan to avoid `HashMap` allocation.
+const SMALL_OBJECT_DEDUP_THRESHOLD: usize = 16;
+
+/// Change batches at or below this size use a direct linear scan instead of building hash indices.
+const SMALL_CHANGES_THRESHOLD: usize = 4;
+
+/// Combined section entry + change count at or below this threshold avoids hash index setup.
+const SMALL_INDEXED_WORK_THRESHOLD: usize = 256;
+
 fn write_indent(out: &mut String, indent: &str, depth: usize) {
     for _ in 0..depth {
         out.push_str(indent);
@@ -123,18 +134,33 @@ fn write_manifest_value(
             out.push(']');
         }
         ManifestValue::Object(entries) => {
-            // Deduplicate keys (last occurrence wins, keeping first position like JS objects)
-            let mut deduped: Vec<(&str, &ManifestValue)> = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                if let Some((_, existing)) = deduped.iter_mut().find(|(ek, _)| *ek == k) {
-                    *existing = v;
-                } else {
-                    deduped.push((k.as_str(), v));
-                }
-            }
-            if deduped.is_empty() {
+            if entries.is_empty() {
                 out.push_str("{}");
                 return;
+            }
+            // Deduplicate keys (last occurrence wins, keeping first position like JS objects)
+            let mut deduped: Vec<(&str, &ManifestValue)> = Vec::with_capacity(entries.len());
+            if entries.len() <= SMALL_OBJECT_DEDUP_THRESHOLD {
+                for (k, v) in entries {
+                    if let Some((_, existing)) = deduped.iter_mut().find(|(ek, _)| *ek == k) {
+                        *existing = v;
+                    } else {
+                        deduped.push((k.as_str(), v));
+                    }
+                }
+            } else {
+                let mut seen: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+                for (k, v) in entries {
+                    match seen.entry(k.as_str()) {
+                        Entry::Occupied(entry) => {
+                            deduped[*entry.get()].1 = v;
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(deduped.len());
+                            deduped.push((k.as_str(), v));
+                        }
+                    }
+                }
             }
             out.push('{');
             out.push_str(eol);
@@ -280,25 +306,6 @@ fn is_sorted(entries: &[(String, ManifestValue)]) -> bool {
     true
 }
 
-fn obj_get<'a>(entries: &'a [(String, ManifestValue)], key: &str) -> Option<&'a ManifestValue> {
-    entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn obj_get_mut<'a>(
-    entries: &'a mut [(String, ManifestValue)],
-    key: &str,
-) -> Option<&'a mut ManifestValue> {
-    entries
-        .iter_mut()
-        .rev()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v)
-}
-
-fn obj_contains_key(entries: &[(String, ManifestValue)], key: &str) -> bool {
-    entries.iter().any(|(k, _)| k == key)
-}
-
 fn obj_remove(entries: &mut Vec<(String, ManifestValue)>, key: &str) {
     entries.retain(|(k, _)| k != key);
 }
@@ -311,66 +318,224 @@ fn obj_insert(entries: &mut Vec<(String, ManifestValue)>, key: String, value: Ma
     }
 }
 
+fn ensure_dependencies_section(root: &mut Vec<(String, ManifestValue)>) -> Option<usize> {
+    obj_insert(
+        root,
+        "dependencies".to_string(),
+        ManifestValue::Object(Vec::new()),
+    );
+    root.iter()
+        .rposition(|(k, _)| k == "dependencies")
+        .filter(|&idx| root[idx].1.as_object().is_some())
+}
+
+struct IndexedSection {
+    entries: Vec<(String, ManifestValue)>,
+    tombstones: Vec<bool>,
+    /// Maps each active key to its first occurrence index in `entries`.
+    index: HashMap<String, usize>,
+    /// Tracks additional occurrence indices when the input section contains duplicate keys.
+    duplicate_indices: HashMap<String, Vec<usize>>,
+    has_removals: bool,
+}
+
+impl IndexedSection {
+    fn new(entries: Vec<(String, ManifestValue)>) -> Self {
+        let len = entries.len();
+        let mut index = HashMap::with_capacity(len);
+        let mut duplicate_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, (k, _)) in entries.iter().enumerate() {
+            match index.entry(k.clone()) {
+                Entry::Occupied(_) => {
+                    duplicate_indices.entry(k.clone()).or_default().push(idx);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(idx);
+                }
+            }
+        }
+        Self {
+            entries,
+            tombstones: vec![false; len],
+            index,
+            duplicate_indices,
+            has_removals: false,
+        }
+    }
+
+    fn update_if_present(&mut self, name: &str, spec: &str) -> bool {
+        if let Some(&idx) = self.index.get(name) {
+            self.entries[idx].1 = ManifestValue::String(spec.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert_or_update(&mut self, name: &str, spec: &str) {
+        if !self.update_if_present(name, spec) {
+            let idx = self.entries.len();
+            self.entries
+                .push((name.to_owned(), ManifestValue::String(spec.to_owned())));
+            self.tombstones.push(false);
+            self.index.insert(name.to_owned(), idx);
+        }
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Some(idx) = self.index.remove(name) {
+            self.tombstones[idx] = true;
+            self.has_removals = true;
+            if let Some(dups) = self.duplicate_indices.remove(name) {
+                for dup_idx in dups {
+                    self.tombstones[dup_idx] = true;
+                }
+            }
+        }
+    }
+
+    fn into_compacted_entries(mut self) -> Vec<(String, ManifestValue)> {
+        if self.has_removals {
+            let mut idx = 0;
+            self.entries.retain(|_| {
+                let keep = !self.tombstones[idx];
+                idx += 1;
+                keep
+            });
+        }
+        self.entries
+    }
+}
+
 /// Apply the changes directly to a [`ManifestValue`] object. A dependency is updated in every
 /// field of `FIELDS` that declares it (`peerDependencies` is omitted), and is added to
 /// `dependencies` otherwise. A removed dependency is removed from every field of `FIELDS`.
 /// A field whose keys were sorted stays sorted.
 pub fn apply_changes(manifest: &mut ManifestValue, changes: &[(String, Option<String>)]) {
+    if changes.is_empty() {
+        return;
+    }
     let Some(root) = manifest.as_object_mut() else {
         return;
     };
 
-    let mut sorted = [false; 3];
-    for (i, field) in FIELDS.iter().enumerate() {
-        if let Some(obj) = obj_get(root, field).and_then(ManifestValue::as_object) {
-            sorted[i] = is_sorted(obj);
+    // Locate the last-occurring entry in `root` for each dependency section in a single pass.
+    let mut section_root_idx: [Option<usize>; 3] = [None; 3];
+    for (idx, (k, _)) in root.iter().enumerate() {
+        for (field_idx, &field) in FIELDS.iter().enumerate() {
+            if k == field {
+                section_root_idx[field_idx] = Some(idx);
+            }
         }
     }
 
-    for (name, spec) in changes {
-        let Some(spec) = spec else {
-            for field in FIELDS {
-                if let Some(obj) = obj_get_mut(root, field).and_then(ManifestValue::as_object_mut) {
-                    obj_remove(obj, name);
+    let mut sorted = [false; 3];
+    let mut total_entries = 0usize;
+    for (i, slot) in section_root_idx.iter_mut().enumerate() {
+        if let Some(root_idx) = *slot {
+            if let Some(obj) = root[root_idx].1.as_object() {
+                sorted[i] = is_sorted(obj);
+                total_entries += obj.len();
+            } else {
+                *slot = None;
+            }
+        }
+    }
+
+    let use_indexed = changes.len() > SMALL_CHANGES_THRESHOLD
+        && total_entries.saturating_add(changes.len()) > SMALL_INDEXED_WORK_THRESHOLD;
+
+    if use_indexed {
+        let mut sections: [Option<IndexedSection>; 3] = [None, None, None];
+        for (i, &slot) in section_root_idx.iter().enumerate() {
+            if let Some(root_idx) = slot
+                && let Some(obj) = root[root_idx].1.as_object_mut()
+            {
+                sections[i] = Some(IndexedSection::new(std::mem::take(obj)));
+            }
+        }
+
+        for (name, spec) in changes {
+            let Some(spec) = spec else {
+                for section in sections.iter_mut().flatten() {
+                    section.remove(name);
+                }
+                continue;
+            };
+
+            let mut updated = false;
+            for section in sections.iter_mut().flatten() {
+                if section.update_if_present(name, spec) {
+                    updated = true;
                 }
             }
-            continue;
-        };
 
-        let mut target_fields: Vec<&str> = FIELDS
-            .iter()
-            .copied()
-            .filter(|field| {
-                obj_get(root, field)
-                    .and_then(ManifestValue::as_object)
-                    .is_some_and(|obj| obj_contains_key(obj, name))
-            })
-            .collect();
-
-        if target_fields.is_empty() {
-            if !obj_get(root, "dependencies").is_some_and(|v| v.as_object().is_some()) {
-                obj_insert(
-                    root,
-                    "dependencies".to_string(),
-                    ManifestValue::Object(Vec::new()),
-                );
-            }
-            target_fields.push("dependencies");
-        }
-
-        for field in target_fields {
-            if let Some(obj) = obj_get_mut(root, field).and_then(ManifestValue::as_object_mut) {
-                obj_insert(obj, name.clone(), ManifestValue::String(spec.clone()));
+            if !updated {
+                if sections[0].is_none()
+                    && let Some(deps_idx) = ensure_dependencies_section(root)
+                {
+                    section_root_idx[0] = Some(deps_idx);
+                    sections[0] = Some(IndexedSection::new(Vec::new()));
+                }
+                if let Some(deps) = sections[0].as_mut() {
+                    deps.insert_or_update(name, spec);
+                }
             }
         }
-    }
 
-    for (i, field) in FIELDS.iter().enumerate() {
-        if !sorted[i] {
-            continue;
+        for (i, slot) in section_root_idx.iter().enumerate() {
+            if let (Some(root_idx), Some(section)) = (*slot, sections[i].take())
+                && let Some(obj) = root[root_idx].1.as_object_mut()
+            {
+                let mut entries = section.into_compacted_entries();
+                if sorted[i] {
+                    entries.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
+                }
+                *obj = entries;
+            }
         }
-        if let Some(obj) = obj_get_mut(root, field).and_then(ManifestValue::as_object_mut) {
-            obj.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
+    } else {
+        for (name, spec) in changes {
+            let Some(spec) = spec else {
+                for root_idx in section_root_idx.into_iter().flatten() {
+                    if let Some(obj) = root[root_idx].1.as_object_mut() {
+                        obj_remove(obj, name);
+                    }
+                }
+                continue;
+            };
+
+            let mut updated = false;
+            for root_idx in section_root_idx.into_iter().flatten() {
+                if let Some(obj) = root[root_idx].1.as_object_mut()
+                    && let Some((_, existing)) = obj.iter_mut().find(|(k, _)| k == name)
+                {
+                    *existing = ManifestValue::String(spec.clone());
+                    updated = true;
+                }
+            }
+
+            if !updated {
+                if section_root_idx[0].is_none() {
+                    section_root_idx[0] = ensure_dependencies_section(root);
+                }
+                if let Some(deps_idx) = section_root_idx[0]
+                    && let Some(obj) = root[deps_idx].1.as_object_mut()
+                {
+                    obj_insert(obj, name.clone(), ManifestValue::String(spec.clone()));
+                }
+            }
+        }
+
+        for (i, slot) in section_root_idx.iter().enumerate() {
+            if !sorted[i] {
+                continue;
+            }
+            if let Some(root_idx) = *slot
+                && let Some(obj) = root[root_idx].1.as_object_mut()
+            {
+                obj.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
+            }
         }
     }
 }
@@ -618,5 +783,277 @@ mod tests {
         assert!(normalize_changes(vec![("a".into(), Some("   ".into()))]).is_err());
         let too_long = "a".repeat(215);
         assert!(normalize_changes(vec![(too_long, Some("1".into()))]).is_err());
+    }
+
+    fn apply_changes_reference(manifest: &mut ManifestValue, changes: &[(String, Option<String>)]) {
+        fn ref_get<'a>(
+            entries: &'a [(String, ManifestValue)],
+            key: &str,
+        ) -> Option<&'a ManifestValue> {
+            entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+        }
+        let Some(root) = manifest.as_object_mut() else {
+            return;
+        };
+        let mut sorted = [false; 3];
+        for (i, field) in FIELDS.iter().enumerate() {
+            if let Some(obj) = ref_get(root, field).and_then(ManifestValue::as_object) {
+                sorted[i] = is_sorted(obj);
+            }
+        }
+        for (name, spec) in changes {
+            let Some(spec) = spec else {
+                for field in FIELDS {
+                    if let Some(obj) = root
+                        .iter_mut()
+                        .rev()
+                        .find(|(k, _)| k == field)
+                        .and_then(|(_, v)| v.as_object_mut())
+                    {
+                        obj.retain(|(k, _)| k != name);
+                    }
+                }
+                continue;
+            };
+            let mut targets: Vec<&str> = FIELDS
+                .iter()
+                .copied()
+                .filter(|field| {
+                    ref_get(root, field)
+                        .and_then(ManifestValue::as_object)
+                        .is_some_and(|obj| obj.iter().any(|(k, _)| k == name))
+                })
+                .collect();
+            if targets.is_empty() {
+                if !ref_get(root, "dependencies").is_some_and(|v| v.as_object().is_some()) {
+                    obj_insert(
+                        root,
+                        "dependencies".to_string(),
+                        ManifestValue::Object(Vec::new()),
+                    );
+                }
+                targets.push("dependencies");
+            }
+            for field in targets {
+                if let Some(obj) = root
+                    .iter_mut()
+                    .rev()
+                    .find(|(k, _)| k == field)
+                    .and_then(|(_, v)| v.as_object_mut())
+                {
+                    obj_insert(obj, name.clone(), ManifestValue::String(spec.clone()));
+                }
+            }
+        }
+        for (i, field) in FIELDS.iter().enumerate() {
+            if !sorted[i] {
+                continue;
+            }
+            if let Some(obj) = root
+                .iter_mut()
+                .rev()
+                .find(|(k, _)| k == field)
+                .and_then(|(_, v)| v.as_object_mut())
+            {
+                obj.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
+            }
+        }
+    }
+
+    #[test]
+    fn stringify_deduplicates_keys_below_and_above_threshold() {
+        for unique_count in [5usize, SMALL_OBJECT_DEDUP_THRESHOLD, 40] {
+            let mut entries = Vec::new();
+            for i in 0..unique_count {
+                entries.push((format!("pkg-{i:03}"), s(&format!("1.{i}.0"))));
+            }
+            // Overwrite first, middle, and last keys with duplicate entries
+            entries.push(("pkg-000".into(), s("9.0.0")));
+            entries.push((format!("pkg-{:03}", unique_count / 2), s("9.mid.0")));
+            entries.push((format!("pkg-{:03}", unique_count - 1), s("9.last.0")));
+            // Overwrite first key a second time to verify last occurrence wins
+            entries.push(("pkg-000".into(), s("10.0.0")));
+
+            let manifest = ManifestValue::Object(entries);
+            let out = stringify_manifest(&manifest, "{\n  \"a\": 1\n}\n").unwrap();
+            let parsed = ManifestValue::parse_json(&out).unwrap();
+            let parsed_entries = parsed.as_object().unwrap();
+
+            assert_eq!(parsed_entries.len(), unique_count);
+            assert_eq!(parsed_entries[0], ("pkg-000".into(), s("10.0.0")));
+            assert_eq!(
+                parsed_entries[unique_count / 2],
+                (format!("pkg-{:03}", unique_count / 2), s("9.mid.0"))
+            );
+            assert_eq!(
+                parsed_entries[unique_count - 1],
+                (format!("pkg-{:03}", unique_count - 1), s("9.last.0"))
+            );
+        }
+    }
+
+    #[test]
+    fn apply_changes_duplicate_keys_below_and_above_threshold() {
+        for padding in [0usize, 300] {
+            let mut deps: Vec<(String, ManifestValue)> = vec![
+                ("dup-update".into(), s("1.0.0")),
+                ("dup-remove".into(), s("1.0.0")),
+                ("keep".into(), s("1.0.0")),
+                ("dup-update".into(), s("2.0.0")),
+                ("dup-remove".into(), s("2.0.0")),
+                ("dup-remove".into(), s("3.0.0")),
+            ];
+            for i in 0..padding {
+                deps.push((format!("pad-{i:04}"), s("1.0.0")));
+            }
+            let base = obj(vec![
+                ("name", s("test-pkg")),
+                ("dependencies", ManifestValue::Object(deps)),
+                (
+                    "devDependencies",
+                    obj(vec![
+                        ("dup-remove", s("0.1.0")),
+                        ("dup-remove", s("0.2.0")),
+                        ("dev-only", s("1.0.0")),
+                    ]),
+                ),
+            ]);
+
+            let changes = vec![
+                ("dup-update".into(), Some("9.0.0".into())),
+                ("dup-remove".into(), None),
+                ("dup-readd".into(), Some("1.0.0".into())),
+                ("dup-readd".into(), None),
+                ("dup-readd".into(), Some("2.0.0".into())),
+                ("dev-only".into(), Some("2.0.0".into())),
+            ];
+
+            let mut actual = base.clone();
+            let mut expected = base;
+            apply_changes(&mut actual, &changes);
+            apply_changes_reference(&mut expected, &changes);
+            assert_eq!(actual, expected, "mismatch for padding={padding}");
+
+            let actual_deps = actual.get("dependencies").unwrap().as_object().unwrap();
+            assert_eq!(actual_deps[0], ("dup-update".into(), s("9.0.0")));
+            assert_eq!(actual_deps[2], ("dup-update".into(), s("2.0.0")));
+            assert!(!actual_deps.iter().any(|(k, _)| k == "dup-remove"));
+            assert_eq!(
+                actual_deps.last().unwrap(),
+                &("dup-readd".into(), s("2.0.0"))
+            );
+        }
+    }
+
+    #[test]
+    fn creates_missing_dependencies_and_preserves_peer_and_sort_state() {
+        for change_count in [3usize, 300] {
+            let mut manifest = obj(vec![
+                ("name", s("no-deps")),
+                (
+                    "devDependencies",
+                    obj(vec![("alpha", s("1")), ("zeta", s("1"))]),
+                ),
+                (
+                    "optionalDependencies",
+                    obj(vec![("z-opt", s("1")), ("a-opt", s("1"))]),
+                ),
+                ("peerDependencies", obj(vec![("peer-a", s("1"))])),
+            ]);
+
+            let mut changes = vec![
+                ("zeta".into(), Some("2".into())),
+                ("z-opt".into(), Some("2".into())),
+                ("peer-a".into(), None),
+            ];
+            for i in 0..change_count {
+                changes.push((format!("new-{i:04}"), Some("1.0.0".into())));
+            }
+
+            let mut expected = manifest.clone();
+            apply_changes(&mut manifest, &changes);
+            apply_changes_reference(&mut expected, &changes);
+            assert_eq!(
+                manifest, expected,
+                "mismatch for change_count={change_count}"
+            );
+
+            // peerDependencies must remain untouched
+            assert_eq!(
+                manifest.get("peerDependencies"),
+                Some(&obj(vec![("peer-a", s("1"))]))
+            );
+            // dependencies was created with all newly added packages in insertion order (unsorted)
+            let deps = manifest.get("dependencies").unwrap().as_object().unwrap();
+            assert_eq!(deps.len(), change_count);
+            // optionalDependencies stays unsorted
+            let opt_keys: Vec<&str> = manifest
+                .get("optionalDependencies")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect();
+            assert_eq!(opt_keys, vec!["z-opt", "a-opt"]);
+        }
+    }
+
+    #[test]
+    fn large_manifest_apply_changes_and_stringify_equivalence() {
+        let mut deps = Vec::with_capacity(2000);
+        for i in 0..1400 {
+            deps.push((format!("pkg-{i:04}"), s("1.0.0")));
+        }
+        let mut dev_deps = Vec::with_capacity(400);
+        for i in 0..400 {
+            dev_deps.push((format!("dev-{i:04}"), s("1.0.0")));
+        }
+        // Unsorted optionalDependencies
+        let mut opt_deps = Vec::with_capacity(200);
+        for i in (0..200).rev() {
+            opt_deps.push((format!("opt-{i:04}"), s("1.0.0")));
+        }
+
+        let base = obj(vec![
+            ("name", s("large-monorepo")),
+            ("dependencies", ManifestValue::Object(deps)),
+            ("devDependencies", ManifestValue::Object(dev_deps)),
+            ("optionalDependencies", ManifestValue::Object(opt_deps)),
+            ("peerDependencies", obj(vec![("pkg-0000", s("^1.0.0"))])),
+        ]);
+
+        let mut changes = Vec::with_capacity(500);
+        // 150 updates across all three sections
+        for i in 0..100 {
+            changes.push((format!("pkg-{:04}", i * 10), Some("2.0.0".into())));
+        }
+        for i in 0..30 {
+            changes.push((format!("dev-{:04}", i * 10), Some("2.0.0".into())));
+        }
+        for i in 0..20 {
+            changes.push((format!("opt-{:04}", i * 5), Some("2.0.0".into())));
+        }
+        // 150 removals
+        for i in 0..100 {
+            changes.push((format!("pkg-{:04}", i * 10 + 1), None));
+        }
+        for i in 0..50 {
+            changes.push((format!("dev-{:04}", i * 5 + 1), None));
+        }
+        // 200 additions (including re-adding removed packages)
+        for i in 0..200 {
+            changes.push((format!("added-{i:04}"), Some("^3.0.0".into())));
+        }
+
+        let mut actual = base.clone();
+        let mut expected = base;
+        apply_changes(&mut actual, &changes);
+        apply_changes_reference(&mut expected, &changes);
+        assert_eq!(actual, expected);
+
+        let actual_json = stringify_manifest(&actual, "{\n  \"name\": \"x\"\n}\n").unwrap();
+        let expected_json = stringify_manifest(&expected, "{\n  \"name\": \"x\"\n}\n").unwrap();
+        assert_eq!(actual_json, expected_json);
     }
 }
