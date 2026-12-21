@@ -5,7 +5,7 @@ use crate::manifest::{
     WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, format_sha256_hex,
     parse_blake3_hex, parse_sha256_hex,
 };
-use crate::signature::{WasmTrustStore, verify_manifest_ml_dsa_65_signature};
+use crate::signature::{WasmTrustStore, verify_manifest_ml_dsa_65_signature_with_digest};
 use cordis_core::{
     Blake3Hash, Blake3Hasher, Context, CoreError, ErrorEvent, EventKey, FiberErrorReport,
     IntegrityLedger, MlDsa65PublicKey, blake3_hash,
@@ -28,9 +28,14 @@ pub type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 /// Callback invoked whenever asynchronous event delivery fails with a [`WasmHostError`].
 pub type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 
-/// Pluggable verifier for post-quantum manifest signatures (such as ML-DSA) over raw `.wasm` bytes.
-pub type WasmSignatureVerifier =
-    Arc<dyn Fn(&[u8], &WasmManifestSignature) -> Result<(), String> + Send + Sync + 'static>;
+/// Pluggable verifier for post-quantum manifest signatures (such as ML-DSA) over `.wasm` bytes
+/// and bound [`WasmPluginManifest`] metadata.
+pub type WasmSignatureVerifier = Arc<
+    dyn Fn(&[u8], &WasmPluginManifest, &WasmManifestSignature) -> Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// Rejects forbidden native addon file paths.
 pub(super) fn reject_native_addon_path(path: &Path) -> Result<(), WasmHostError> {
@@ -259,7 +264,7 @@ pub(super) fn verify_manifest_integrity_with_digest(
     }
     if let Some(ref sig) = manifest.signature {
         if let Some(verifier) = signature_verifier {
-            verifier(wasm_bytes, sig).map_err(|reason| {
+            verifier(wasm_bytes, manifest, sig).map_err(|reason| {
                 record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
                 WasmHostError::IntegrityMismatch {
                     plugin_name: manifest.name.clone(),
@@ -267,15 +272,19 @@ pub(super) fn verify_manifest_integrity_with_digest(
                 }
             })?;
         } else if sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
-            verify_manifest_ml_dsa_65_signature(wasm_bytes, sig, Some(trust_store)).map_err(
-                |reason| {
-                    record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
-                    WasmHostError::IntegrityMismatch {
-                        plugin_name: manifest.name.clone(),
-                        reason,
-                    }
-                },
-            )?;
+            verify_manifest_ml_dsa_65_signature_with_digest(
+                digest,
+                manifest,
+                sig,
+                Some(trust_store),
+            )
+            .map_err(|reason| {
+                record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
+                WasmHostError::IntegrityMismatch {
+                    plugin_name: manifest.name.clone(),
+                    reason,
+                }
+            })?;
         } else {
             record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
             return Err(WasmHostError::IntegrityMismatch {

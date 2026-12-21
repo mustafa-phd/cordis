@@ -537,11 +537,10 @@ mod tests {
             fibers.push(fiber);
         }
 
-        // Evict compile cache and delete `.wasm.sig` for unchanged `alpha` and `gamma`.
+        // Evict compile cache while keeping valid `.wasm.sig` for unchanged `alpha` and `gamma`
+        // so trust reverification succeeds and Cranelift JIT compilation is still skipped.
         loader.clear_component_cache();
         assert_eq!(loader.cached_component_count(), 0);
-        std::fs::remove_file(WasmSignatureEnvelope::sidecar_path_for(&paths[0])).unwrap();
-        std::fs::remove_file(WasmSignatureEnvelope::sidecar_path_for(&paths[2])).unwrap();
 
         // Modify `beta` with a valid v2 signature.
         let beta_v2 = minimal_component_wasm(42);
@@ -594,8 +593,41 @@ mod tests {
         // Only `beta` (changed) and `delta` (registered with Blake3Hash::ZERO) were compiled.
         assert_eq!(loader.cached_component_count(), 2);
 
-        // Forced reload (`skip_unchanged = false`) on `alpha` must NOT skip and must fail closed
-        // because `alpha.wasm.sig` was removed.
+        // Deleting `alpha.wasm.sig` or replacing `gamma.wasm.sig` with an untrusted/revoked key
+        // MUST fail closed even with `skip_unchanged = true` and unchanged `.wasm` bytes.
+        std::fs::remove_file(WasmSignatureEnvelope::sidecar_path_for(&paths[0])).unwrap();
+        let revoked_kp = MlDsa65Keypair::generate().unwrap();
+        let gamma_bytes = std::fs::read(&paths[2]).unwrap();
+        let revoked_gamma_env = WasmSignatureEnvelope::sign(
+            revoked_kp.secret_key(),
+            &gamma_bytes,
+            Some("gamma".to_owned()),
+        )
+        .unwrap();
+        std::fs::write(
+            WasmSignatureEnvelope::sidecar_path_for(&paths[2]),
+            revoked_gamma_env.to_postcard().unwrap(),
+        )
+        .unwrap();
+
+        let _guard = hmr.inner.reload_lock.lock().await;
+        let fail_events = hmr
+            .reload_batch_locked(vec![paths[0].clone(), paths[2].clone()], true)
+            .await;
+        drop(_guard);
+
+        assert_eq!(fail_events.len(), 2);
+        assert!(matches!(
+            &fail_events[0],
+            ReloadEvent::Failed { error, .. } if error.phase == ReloadErrorPhase::Compile
+        ));
+        assert!(matches!(
+            &fail_events[1],
+            ReloadEvent::Failed { error, .. } if error.phase == ReloadErrorPhase::Compile
+        ));
+        assert_eq!(loader.cached_component_count(), 2);
+
+        // Forced reload (`skip_unchanged = false`) on `alpha` also fails closed.
         let forced_ev = hmr.reload_path(&paths[0]).await;
         assert!(matches!(
             forced_ev,

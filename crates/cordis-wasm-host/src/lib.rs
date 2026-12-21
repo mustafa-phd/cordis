@@ -102,13 +102,14 @@ pub use manifest::{
     WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, decode_hex_bytes,
     format_sha256_hex, parse_blake3_hex, parse_sha256_hex,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use signature::ml_dsa_65_signature_verifier;
 pub use signature::{
     VerifiedWasmArtifact, WASM_SIGNATURE_CONTEXT, WASM_SIGNATURE_ENVELOPE_VERSION,
     WASM_SIGNATURE_SIDECAR_EXT, WasmSignatureEnvelope, WasmTrustBundle, WasmTrustPolicy,
-    WasmTrustStore, blake3_bytes, blake3_hex, verify_manifest_ml_dsa_65_signature,
+    WasmTrustStore, blake3_bytes, blake3_hex, manifest_signing_payload,
+    sign_manifest_ml_dsa_65_signature_deterministic, verify_manifest_ml_dsa_65_signature,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use signature::{ml_dsa_65_signature_verifier, sign_manifest_ml_dsa_65_signature};
 pub use wasm_policy::{
     FORBIDDEN_NATIVE_EXTENSION_STEMS, find_forbidden_native_extension,
     is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment,

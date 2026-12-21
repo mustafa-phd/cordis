@@ -4,7 +4,7 @@
 //! Compiles cleanly on both native targets and `wasm32-unknown-unknown` with zero
 //! `unsafe` code, zero JSON, and binary `postcard` framing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
@@ -15,7 +15,9 @@ use cordis_core::integrity::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::WasmHostError;
-use crate::manifest::constant_time_eq_32;
+use crate::manifest::{
+    WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, constant_time_eq_32,
+};
 
 /// Current binary format version of [`WasmSignatureEnvelope`].
 pub const WASM_SIGNATURE_ENVELOPE_VERSION: u16 = 1;
@@ -27,6 +29,7 @@ pub const WASM_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:plugin:v1";
 pub const WASM_SIGNATURE_SIDECAR_EXT: &str = "sig";
 
 const SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:sig-envelope:v1\0";
+const MANIFEST_SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:manifest-sig:v1\0";
 
 /// Enforcement policy governing whether unsigned `.wasm` plugins are permitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -445,24 +448,184 @@ fn is_trusted_key_dir_entry(path: &Path) -> bool {
     lower.ends_with(".pk") || lower.ends_with(".pub") || lower.ends_with(".trust.postcard")
 }
 
+fn hash_sorted_set(hasher: &mut Blake3Hasher, set: &HashSet<String>) {
+    let mut items: Vec<&str> = set.iter().map(String::as_str).collect();
+    items.sort_unstable();
+    hasher.update(&(items.len() as u64).to_le_bytes());
+    for item in items {
+        hasher.update_len_prefixed(item.as_bytes());
+    }
+}
+
+fn hash_opt_u64(hasher: &mut Blake3Hasher, value: Option<u64>) {
+    match value {
+        Some(v) => {
+            hasher.update(&[1u8]).update(&v.to_le_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+}
+
+/// Computes the canonical domain-separated BLAKE3 payload signed by ML-DSA-65 for an inline
+/// [`WasmManifestSignature`], binding `key_id`, `artifact_digest`, `manifest.name`, and all
+/// sorted capability and resource limit grants.
+pub fn manifest_signing_payload(
+    key_id: &Blake3Hash,
+    artifact_digest: &Blake3Hash,
+    manifest: &WasmPluginManifest,
+) -> Blake3Hash {
+    let mut hasher = Blake3Hasher::new();
+    hasher
+        .update(MANIFEST_SIGNING_PAYLOAD_DOMAIN)
+        .update(key_id.as_bytes())
+        .update(artifact_digest.as_bytes())
+        .update_len_prefixed(manifest.name.as_bytes());
+    hash_sorted_set(&mut hasher, &manifest.inject);
+    hash_sorted_set(&mut hasher, &manifest.allowed_events);
+    hash_sorted_set(&mut hasher, &manifest.allowed_outbound_hosts);
+    hash_sorted_set(&mut hasher, &manifest.allowed_env);
+    hash_sorted_set(&mut hasher, &manifest.allowed_kv_stores);
+    hash_sorted_set(&mut hasher, &manifest.allowed_variables);
+    match manifest.fs_root.as_deref() {
+        Some(root) => {
+            hasher.update(&[1u8]).update_len_prefixed(root.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    match manifest.limits.as_ref() {
+        Some(WasmManifestLimits {
+            max_memory_bytes,
+            max_payload_bytes,
+            max_subscriptions,
+            max_event_hops,
+            max_routes_per_plugin,
+            max_head_hooks_per_plugin,
+            max_active_timers,
+            min_timer_interval_ms,
+            event_queue_capacity,
+            max_concurrent_instances,
+            max_table_elements,
+            max_instances,
+            max_tables,
+            max_memories,
+            initial_fuel,
+            dispose_fuel,
+            epoch_deadline,
+        }) => {
+            hasher.update(&[1u8]);
+            hash_opt_u64(&mut hasher, max_memory_bytes.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_payload_bytes.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_subscriptions.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_event_hops.map(u64::from));
+            hash_opt_u64(&mut hasher, max_routes_per_plugin.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_head_hooks_per_plugin.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_active_timers.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, *min_timer_interval_ms);
+            hash_opt_u64(&mut hasher, event_queue_capacity.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_concurrent_instances.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_table_elements.map(u64::from));
+            hash_opt_u64(&mut hasher, max_instances.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_tables.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, max_memories.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, *initial_fuel);
+            hash_opt_u64(&mut hasher, *dispose_fuel);
+            hash_opt_u64(&mut hasher, *epoch_deadline);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    hasher.finalize()
+}
+
+/// Signs `wasm_bytes` and `manifest` metadata into an inline [`WasmManifestSignature`]
+/// using hedged FIPS 204 ML-DSA-65 and [`WASM_SIGNATURE_CONTEXT`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sign_manifest_ml_dsa_65_signature(
+    secret_key: &MlDsa65SecretKey,
+    wasm_bytes: &[u8],
+    manifest: &WasmPluginManifest,
+) -> Result<WasmManifestSignature, WasmHostError> {
+    let public_key = secret_key.public_key();
+    let key_id = public_key.key_id();
+    let artifact_digest = blake3_hash(wasm_bytes);
+    let payload = manifest_signing_payload(&key_id, &artifact_digest, manifest);
+    let signature = secret_key
+        .sign(payload.as_bytes(), WASM_SIGNATURE_CONTEXT)
+        .map_err(|err| WasmHostError::InvalidSignatureEnvelope {
+            reason: err.to_string(),
+        })?;
+    Ok(WasmManifestSignature {
+        algorithm: "ml-dsa-65".to_owned(),
+        public_key: public_key.to_bytes().to_vec(),
+        signature: signature.as_bytes().to_vec(),
+    })
+}
+
+/// Signs `wasm_bytes` and `manifest` metadata into an inline [`WasmManifestSignature`]
+/// using deterministic FIPS 204 ML-DSA-65 and [`WASM_SIGNATURE_CONTEXT`].
+pub fn sign_manifest_ml_dsa_65_signature_deterministic(
+    secret_key: &MlDsa65SecretKey,
+    wasm_bytes: &[u8],
+    manifest: &WasmPluginManifest,
+) -> Result<WasmManifestSignature, WasmHostError> {
+    let public_key = secret_key.public_key();
+    let key_id = public_key.key_id();
+    let artifact_digest = blake3_hash(wasm_bytes);
+    let payload = manifest_signing_payload(&key_id, &artifact_digest, manifest);
+    let signature = secret_key
+        .sign_deterministic(payload.as_bytes(), WASM_SIGNATURE_CONTEXT)
+        .map_err(|err| WasmHostError::InvalidSignatureEnvelope {
+            reason: err.to_string(),
+        })?;
+    Ok(WasmManifestSignature {
+        algorithm: "ml-dsa-65".to_owned(),
+        public_key: public_key.to_bytes().to_vec(),
+        signature: signature.as_bytes().to_vec(),
+    })
+}
+
 /// Builds a [`crate::WasmSignatureVerifier`] backed by FIPS 204 ML-DSA-65 and an O(1)
 /// [`WasmTrustStore`] for verifying [`crate::WasmManifestSignature`] pins.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn ml_dsa_65_signature_verifier(
     trust_store: Arc<WasmTrustStore>,
 ) -> crate::loader::WasmSignatureVerifier {
-    Arc::new(move |wasm_bytes, manifest_sig| {
-        verify_manifest_ml_dsa_65_signature(wasm_bytes, manifest_sig, Some(&trust_store))
+    Arc::new(move |wasm_bytes, manifest, manifest_sig| {
+        verify_manifest_ml_dsa_65_signature(wasm_bytes, manifest, manifest_sig, Some(&trust_store))
     })
 }
 
-/// Verifies a [`crate::WasmManifestSignature`] using FIPS 204 ML-DSA-65.
+/// Verifies a [`crate::WasmManifestSignature`] using FIPS 204 ML-DSA-65 over the canonical
+/// [`manifest_signing_payload`] binding `wasm_bytes` and `manifest`.
 ///
 /// When `trust_store` is `Some(store)`, the public key's BLAKE3 `key_id` must be present
 /// in `store` (O(1) lookup).
 pub fn verify_manifest_ml_dsa_65_signature(
     wasm_bytes: &[u8],
-    manifest_sig: &crate::manifest::WasmManifestSignature,
+    manifest: &WasmPluginManifest,
+    manifest_sig: &WasmManifestSignature,
+    trust_store: Option<&WasmTrustStore>,
+) -> Result<(), String> {
+    let artifact_digest = blake3_hash(wasm_bytes);
+    verify_manifest_ml_dsa_65_signature_with_digest(
+        artifact_digest,
+        manifest,
+        manifest_sig,
+        trust_store,
+    )
+}
+
+/// Verifies a [`crate::WasmManifestSignature`] using a precomputed BLAKE3 `artifact_digest`
+/// so callers never hash `.wasm` bytes twice.
+pub(crate) fn verify_manifest_ml_dsa_65_signature_with_digest(
+    artifact_digest: Blake3Hash,
+    manifest: &WasmPluginManifest,
+    manifest_sig: &WasmManifestSignature,
     trust_store: Option<&WasmTrustStore>,
 ) -> Result<(), String> {
     if !manifest_sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
@@ -481,8 +644,8 @@ pub fn verify_manifest_ml_dsa_65_signature(
     }
     let sig = MlDsa65Signature::try_from_slice(&manifest_sig.signature)
         .map_err(|err| format!("invalid ML-DSA-65 signature: {err}"))?;
-    let digest = blake3_hash(wasm_bytes);
-    if pk.verify(digest.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
+    let payload = manifest_signing_payload(&key_id, &artifact_digest, manifest);
+    if pk.verify(payload.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
         Ok(())
     } else {
         Err(format!(
@@ -609,26 +772,205 @@ mod tests {
     }
 
     #[test]
-    fn verify_manifest_ml_dsa_65_signature_accepts_only_canonical_blake3_with_context() {
+    fn verify_manifest_ml_dsa_65_signature_accepts_only_canonical_manifest_payload_with_context() {
         let kp = MlDsa65Keypair::from_seed(&[0x44u8; ML_DSA_65_SEED_LEN]);
         let wasm = b"\0asm\x01\x00\x00\x00canonical-manifest-test";
         let store = WasmTrustStore::new().with_key(kp.public_key().clone());
         let pk_bytes = kp.public_key().to_bytes().to_vec();
+        let key_id = kp.public_key().key_id();
 
-        // Canonical: BLAKE3 digest with WASM_SIGNATURE_CONTEXT -> succeeds.
+        let manifest = WasmPluginManifest::new("alpha-plugin")
+            .with_inject(["kv", "logger"])
+            .with_allowed_events(["evt.b", "evt.a"])
+            .with_allowed_outbound_hosts(["https://api.example.com"])
+            .with_allowed_env(["APP_ENV"])
+            .with_allowed_kv_stores(["cache"])
+            .with_allowed_variables(["region"])
+            .with_fs_root("data")
+            .with_limits(WasmManifestLimits {
+                max_memory_bytes: Some(4 * 1024 * 1024),
+                initial_fuel: Some(500_000),
+                ..WasmManifestLimits::default()
+            });
+
+        // Deterministic payload is independent of HashSet insertion order.
+        let reordered_manifest = WasmPluginManifest::new("alpha-plugin")
+            .with_inject(["logger", "kv"])
+            .with_allowed_events(["evt.a", "evt.b"])
+            .with_allowed_outbound_hosts(["https://api.example.com"])
+            .with_allowed_env(["APP_ENV"])
+            .with_allowed_kv_stores(["cache"])
+            .with_allowed_variables(["region"])
+            .with_fs_root("data")
+            .with_limits(WasmManifestLimits {
+                max_memory_bytes: Some(4 * 1024 * 1024),
+                initial_fuel: Some(500_000),
+                ..WasmManifestLimits::default()
+            });
         let digest = blake3_hash(wasm);
-        let canonical_sig = kp
+        assert_eq!(
+            manifest_signing_payload(&key_id, &digest, &manifest),
+            manifest_signing_payload(&key_id, &digest, &reordered_manifest)
+        );
+
+        // Canonical: manifest_signing_payload with WASM_SIGNATURE_CONTEXT -> succeeds.
+        let canonical_manifest_sig =
+            sign_manifest_ml_dsa_65_signature_deterministic(kp.secret_key(), wasm, &manifest)
+                .unwrap();
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &manifest,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &reordered_manifest,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_ok()
+        );
+
+        // Cross-manifest replay: changing name or any capability/limit grant must fail.
+        let mut renamed = manifest.clone();
+        renamed.name = "beta-plugin".to_owned();
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &renamed,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        let mut escalated_inject = manifest.clone();
+        escalated_inject.inject.insert("http".to_owned());
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &escalated_inject,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        let mut escalated_events = manifest.clone();
+        escalated_events
+            .allowed_events
+            .insert("evt.admin".to_owned());
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &escalated_events,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        let mut escalated_hosts = manifest.clone();
+        escalated_hosts
+            .allowed_outbound_hosts
+            .insert("https://evil.example.com".to_owned());
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &escalated_hosts,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        let mut escalated_env = manifest.clone();
+        escalated_env.allowed_env.insert("SECRET_KEY".to_owned());
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &escalated_env,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        let mut escalated_kv = manifest.clone();
+        escalated_kv.allowed_kv_stores.insert("secrets".to_owned());
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &escalated_kv,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        let mut escalated_vars = manifest.clone();
+        escalated_vars.allowed_variables.insert("token".to_owned());
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &escalated_vars,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        let mut changed_fs_root = manifest.clone();
+        changed_fs_root.fs_root = Some("other".to_owned());
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &changed_fs_root,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        let mut changed_limits = manifest.clone();
+        changed_limits.limits = Some(WasmManifestLimits {
+            max_memory_bytes: Some(8 * 1024 * 1024),
+            initial_fuel: Some(500_000),
+            ..WasmManifestLimits::default()
+        });
+        assert!(
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &changed_limits,
+                &canonical_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
+        );
+
+        // Legacy raw BLAKE3 digest with WASM_SIGNATURE_CONTEXT -> must fail.
+        let raw_digest_sig = kp
             .secret_key()
             .sign_deterministic(digest.as_bytes(), WASM_SIGNATURE_CONTEXT)
             .unwrap();
-        let canonical_manifest_sig = crate::manifest::WasmManifestSignature {
+        let raw_digest_manifest_sig = WasmManifestSignature {
             algorithm: "ml-dsa-65".to_owned(),
             public_key: pk_bytes.clone(),
-            signature: canonical_sig.as_bytes().to_vec(),
+            signature: raw_digest_sig.as_bytes().to_vec(),
         };
         assert!(
-            verify_manifest_ml_dsa_65_signature(wasm, &canonical_manifest_sig, Some(&store))
-                .is_ok()
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &manifest,
+                &raw_digest_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
         );
 
         // Raw bytes with WASM_SIGNATURE_CONTEXT -> must fail.
@@ -636,47 +978,51 @@ mod tests {
             .secret_key()
             .sign_deterministic(wasm, WASM_SIGNATURE_CONTEXT)
             .unwrap();
-        let raw_ctx_manifest_sig = crate::manifest::WasmManifestSignature {
+        let raw_ctx_manifest_sig = WasmManifestSignature {
             algorithm: "ml-dsa-65".to_owned(),
             public_key: pk_bytes.clone(),
             signature: raw_ctx_sig.as_bytes().to_vec(),
         };
         assert!(
-            verify_manifest_ml_dsa_65_signature(wasm, &raw_ctx_manifest_sig, Some(&store)).is_err()
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &manifest,
+                &raw_ctx_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
         );
 
-        // Raw bytes with empty context b"" -> must fail.
-        let raw_empty_ctx_sig = kp.secret_key().sign_deterministic(wasm, b"").unwrap();
-        let raw_empty_ctx_manifest_sig = crate::manifest::WasmManifestSignature {
-            algorithm: "ml-dsa-65".to_owned(),
-            public_key: pk_bytes.clone(),
-            signature: raw_empty_ctx_sig.as_bytes().to_vec(),
-        };
-        assert!(
-            verify_manifest_ml_dsa_65_signature(wasm, &raw_empty_ctx_manifest_sig, Some(&store))
-                .is_err()
-        );
-
-        // BLAKE3 digest with empty context b"" -> must fail.
-        let digest_empty_ctx_sig = kp
+        // Canonical payload with empty context b"" -> must fail.
+        let payload = manifest_signing_payload(&key_id, &digest, &manifest);
+        let empty_ctx_sig = kp
             .secret_key()
-            .sign_deterministic(digest.as_bytes(), b"")
+            .sign_deterministic(payload.as_bytes(), b"")
             .unwrap();
-        let digest_empty_ctx_manifest_sig = crate::manifest::WasmManifestSignature {
+        let empty_ctx_manifest_sig = WasmManifestSignature {
             algorithm: "ml-dsa-65".to_owned(),
             public_key: pk_bytes,
-            signature: digest_empty_ctx_sig.as_bytes().to_vec(),
+            signature: empty_ctx_sig.as_bytes().to_vec(),
         };
         assert!(
-            verify_manifest_ml_dsa_65_signature(wasm, &digest_empty_ctx_manifest_sig, Some(&store))
-                .is_err()
+            verify_manifest_ml_dsa_65_signature(
+                wasm,
+                &manifest,
+                &empty_ctx_manifest_sig,
+                Some(&store)
+            )
+            .is_err()
         );
 
         // Empty trust store rejects even a valid canonical signature.
         let empty_store = WasmTrustStore::new();
-        let err =
-            verify_manifest_ml_dsa_65_signature(wasm, &canonical_manifest_sig, Some(&empty_store))
-                .unwrap_err();
+        let err = verify_manifest_ml_dsa_65_signature(
+            wasm,
+            &manifest,
+            &canonical_manifest_sig,
+            Some(&empty_store),
+        )
+        .unwrap_err();
         assert!(err.contains("untrusted"));
     }
 
