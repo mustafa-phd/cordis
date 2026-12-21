@@ -1,0 +1,365 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use url::Url;
+
+use crate::{EntryType, FsError, FsErrorCode, FsResult, Watcher, resolve_path};
+
+use super::types::{
+    DirNode, Entry, EntryRef, FileNode, Location, Subscription, WatchTrieNode, match_entry,
+};
+
+pub(super) struct MemoryState {
+    pub(super) roots: BTreeMap<String, DirNode>,
+    pub(super) revision: u64,
+    pub(super) next_sub_id: u64,
+    pub(super) subscription_count: usize,
+    pub(super) watch_roots: HashMap<String, WatchTrieNode>,
+    pub(super) subscription_paths: HashMap<u64, (String, Vec<String>)>,
+}
+
+impl MemoryState {
+    pub(super) fn create_file(&mut self, content: Arc<Vec<u8>>, mtime_ms: i64) -> FileNode {
+        self.revision += 1;
+        FileNode {
+            content,
+            mtime_ms,
+            version: self.revision.to_string(),
+        }
+    }
+
+    pub(super) fn ensure_root(&mut self, root: &str, now: i64) -> &mut DirNode {
+        self.roots
+            .entry(root.to_owned())
+            .or_insert_with(|| DirNode {
+                children: BTreeMap::new(),
+                mtime_ms: now,
+            })
+    }
+
+    pub(super) fn lookup_parent_mut<'a>(
+        &'a mut self,
+        location: &Location,
+        create: bool,
+        now: i64,
+    ) -> FsResult<Option<(&'a mut DirNode, String)>> {
+        let root = self.ensure_root(&location.root, now);
+        if location.names.is_empty() {
+            return Ok(None);
+        }
+        let mut dir = root;
+        for name in &location.names[..location.names.len() - 1] {
+            if !dir.children.contains_key(name) {
+                if create {
+                    dir.children.insert(
+                        name.clone(),
+                        Entry::Directory(DirNode {
+                            children: BTreeMap::new(),
+                            mtime_ms: now,
+                        }),
+                    );
+                    dir.mtime_ms = now;
+                } else {
+                    return Err(FsError::new(
+                        FsErrorCode::NotFound,
+                        Some(location.url.clone()),
+                        format!("no such file or directory: {}", location.url),
+                    ));
+                }
+            }
+            match dir.children.get_mut(name) {
+                Some(Entry::Directory(sub)) => dir = sub,
+                Some(Entry::File(_)) => {
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(location.url.clone()),
+                        format!("not a directory: {}", location.url),
+                    ));
+                }
+                None => unreachable!(),
+            }
+        }
+        let leaf = location.names[location.names.len() - 1].clone();
+        Ok(Some((dir, leaf)))
+    }
+
+    pub(super) fn lookup_entry<'a>(
+        &'a self,
+        location: &Location,
+        now: i64,
+    ) -> FsResult<Option<EntryRef<'a>>> {
+        let Some(root) = self.roots.get(&location.root) else {
+            if location.names.is_empty() {
+                return Ok(Some(EntryRef::EmptyDir(now)));
+            }
+            if location.names.len() == 1 {
+                return Ok(None);
+            }
+            return Err(FsError::new(
+                FsErrorCode::NotFound,
+                Some(location.url.clone()),
+                format!("no such file or directory: {}", location.url),
+            ));
+        };
+        if location.names.is_empty() {
+            return Ok(Some(EntryRef::Directory(root)));
+        }
+        let mut dir = root;
+        for name in &location.names[..location.names.len() - 1] {
+            match dir.children.get(name) {
+                Some(Entry::Directory(sub)) => dir = sub,
+                Some(Entry::File(_)) => {
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(location.url.clone()),
+                        format!("not a directory: {}", location.url),
+                    ));
+                }
+                None => {
+                    return Err(FsError::new(
+                        FsErrorCode::NotFound,
+                        Some(location.url.clone()),
+                        format!("no such file or directory: {}", location.url),
+                    ));
+                }
+            }
+        }
+        let leaf = &location.names[location.names.len() - 1];
+        Ok(dir.children.get(leaf).map(Entry::as_ref))
+    }
+
+    pub(super) fn find_entry(&self, location: &Location, now: i64) -> FsResult<EntryRef<'_>> {
+        let entry = self.lookup_entry(location, now)?.ok_or_else(|| {
+            FsError::new(
+                FsErrorCode::NotFound,
+                Some(location.url.clone()),
+                format!("no such file or directory: {}", location.url),
+            )
+        })?;
+        if location.directory && entry.entry_type() != EntryType::Directory {
+            return Err(FsError::new(
+                FsErrorCode::NotADirectory,
+                Some(location.url.clone()),
+                format!("not a directory: {}", location.url),
+            ));
+        }
+        Ok(entry)
+    }
+
+    pub(super) fn check_write_target(
+        &self,
+        location: &Location,
+        exclusive: bool,
+        if_match: Option<&str>,
+        now: i64,
+    ) -> FsResult<()> {
+        if let Some(expected) = if_match {
+            let entry = match self.lookup_entry(location, now) {
+                Ok(opt) => opt,
+                Err(err) if err.code == FsErrorCode::NotFound => None,
+                Err(err) => return Err(err),
+            };
+            match_entry(location, entry, expected)?;
+        }
+        if location.names.is_empty() {
+            return Err(FsError::new(
+                FsErrorCode::IsADirectory,
+                Some(location.url.clone()),
+                format!("is a directory: {}", location.url),
+            ));
+        }
+        let entry = self.lookup_entry(location, now)?;
+        if matches!(entry, Some(EntryRef::Directory(_) | EntryRef::EmptyDir(_))) {
+            return Err(FsError::new(
+                FsErrorCode::IsADirectory,
+                Some(location.url.clone()),
+                format!("is a directory: {}", location.url),
+            ));
+        }
+        if exclusive && entry.is_some() {
+            return Err(FsError::new(
+                FsErrorCode::AlreadyExists,
+                Some(location.url.clone()),
+                format!("file already exists: {}", location.url),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_subscription(&mut self, sub: Subscription) {
+        let id = sub.id;
+        let root = sub.location.root.clone();
+        let names = sub.location.names.clone();
+        self.subscription_count += 1;
+        self.subscription_paths
+            .insert(id, (root.clone(), names.clone()));
+        let mut node = self.watch_roots.entry(root).or_default();
+        node.subtree_count += 1;
+        for seg in &names {
+            node = node.children.entry(seg.clone()).or_default();
+            node.subtree_count += 1;
+        }
+        node.subscriptions.push(sub);
+    }
+
+    pub(super) fn remove_subscription(&mut self, id: u64) {
+        let Some((root, names)) = self.subscription_paths.remove(&id) else {
+            return;
+        };
+        if let Some(root_node) = self.watch_roots.get_mut(&root) {
+            if root_node.remove_by_id(&names, id) {
+                self.subscription_count -= 1;
+            }
+            if root_node.subtree_count == 0 {
+                self.watch_roots.remove(&root);
+            }
+        }
+    }
+
+    pub(super) fn collect_notifications(
+        &self,
+        root: &str,
+        names: &[String],
+        is_directory: bool,
+    ) -> Vec<(Arc<Watcher>, Url)> {
+        if self.subscription_count == 0 {
+            return Vec::new();
+        }
+        let Some(mut node) = self.watch_roots.get(root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut cached_url: Option<Url> = None;
+        collect_node_matches(
+            &node.subscriptions,
+            root,
+            names,
+            is_directory,
+            &mut cached_url,
+            &mut out,
+        );
+        for seg in names {
+            let Some(child) = node.children.get(seg) else {
+                break;
+            };
+            node = child;
+            collect_node_matches(
+                &node.subscriptions,
+                root,
+                names,
+                is_directory,
+                &mut cached_url,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    pub(super) fn collect_tree_notifications(
+        &self,
+        root: &str,
+        names: &[String],
+        entry: &Entry,
+        out: &mut Vec<(Arc<Watcher>, Url)>,
+    ) {
+        if self.subscription_count == 0 {
+            return;
+        }
+        let Some(root_node) = self.watch_roots.get(root) else {
+            return;
+        };
+        let mut ancestors: Vec<&Subscription> = Vec::new();
+        let mut node = Some(root_node);
+        for seg in names {
+            let Some(curr) = node else {
+                break;
+            };
+            ancestors.extend(curr.subscriptions.iter());
+            node = curr.children.get(seg);
+        }
+        if let Some(curr) = node {
+            ancestors.extend(curr.subscriptions.iter());
+        }
+        if ancestors.is_empty() && node.is_none_or(|n| n.children.is_empty()) {
+            return;
+        }
+        let base_url = Url::parse(&format!("{root}/")).expect("valid root URL");
+        let mut path_buf = names.to_vec();
+        collect_tree_walk(&base_url, &mut path_buf, entry, &mut ancestors, node, out);
+    }
+}
+
+fn subscription_matches(sub: &Subscription, names: &[String], is_directory: bool) -> bool {
+    let Some(ref filter) = sub.keep else {
+        return true;
+    };
+    let base = sub.location.names.len();
+    if base >= names.len() {
+        return true;
+    }
+    let rel = names[base..].join("/");
+    filter.matches(&rel, is_directory)
+}
+
+fn collect_node_matches(
+    subs: &[Subscription],
+    root: &str,
+    names: &[String],
+    is_directory: bool,
+    cached_url: &mut Option<Url>,
+    out: &mut Vec<(Arc<Watcher>, Url)>,
+) {
+    for sub in subs {
+        if !subscription_matches(sub, names, is_directory) {
+            continue;
+        }
+        let url = cached_url.get_or_insert_with(|| {
+            let base = Url::parse(&format!("{root}/")).expect("valid root URL");
+            resolve_path(names.to_vec(), Some(&base)).expect("valid entry URL")
+        });
+        out.push((Arc::clone(&sub.watcher), url.clone()));
+    }
+}
+
+fn collect_tree_walk<'a>(
+    base_url: &Url,
+    path_buf: &mut Vec<String>,
+    entry: &Entry,
+    ancestors: &mut Vec<&'a Subscription>,
+    node: Option<&'a WatchTrieNode>,
+    out: &mut Vec<(Arc<Watcher>, Url)>,
+) {
+    match entry {
+        Entry::File(_) => {
+            let mut cached_url: Option<Url> = None;
+            for sub in ancestors.iter() {
+                if !subscription_matches(sub, path_buf, false) {
+                    continue;
+                }
+                let url = cached_url.get_or_insert_with(|| {
+                    resolve_path(path_buf.clone(), Some(base_url)).expect("valid entry URL")
+                });
+                out.push((Arc::clone(&sub.watcher), url.clone()));
+            }
+        }
+        Entry::Directory(dir) => {
+            if ancestors.is_empty() && node.is_none_or(|n| n.children.is_empty()) {
+                return;
+            }
+            for (name, child) in &dir.children {
+                let child_node = node.and_then(|n| n.children.get(name));
+                if ancestors.is_empty() && child_node.is_none() {
+                    continue;
+                }
+                path_buf.push(name.clone());
+                let prev_len = ancestors.len();
+                if let Some(cn) = child_node {
+                    ancestors.extend(cn.subscriptions.iter());
+                }
+                collect_tree_walk(base_url, path_buf, child, ancestors, child_node, out);
+                ancestors.truncate(prev_len);
+                path_buf.pop();
+            }
+        }
+    }
+}
