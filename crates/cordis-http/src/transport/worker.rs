@@ -605,6 +605,20 @@ impl NtexHttpTransport {
         let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         &self.workers[idx]
     }
+
+    /// Atomically marks the transport closed, signals every worker thread to shut down,
+    /// and takes ownership of the OS thread join handles.
+    ///
+    /// Subsequent calls perform an O(1) atomic check and return an empty `Vec`.
+    fn initiate_shutdown(&self) -> Vec<std::thread::JoinHandle<()>> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Vec::new();
+        }
+        for tx in &self.workers {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        std::mem::take(&mut *lock(&self.threads))
+    }
 }
 
 impl Default for NtexHttpTransport {
@@ -615,7 +629,21 @@ impl Default for NtexHttpTransport {
 
 impl Drop for NtexHttpTransport {
     fn drop(&mut self) {
-        self.close();
+        let handles = self.initiate_shutdown();
+        if handles.is_empty() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            drop(rt.spawn_blocking(move || {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            }));
+        } else {
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -665,15 +693,30 @@ impl HttpTransport for NtexHttpTransport {
     }
 
     fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            for tx in &self.workers {
-                let _ = tx.send(WorkerCmd::Shutdown);
-            }
-            let handles = std::mem::take(&mut *lock(&self.threads));
-            for handle in handles {
-                let _ = handle.join();
-            }
+        for handle in self.initiate_shutdown() {
+            let _ = handle.join();
         }
+    }
+
+    fn close_async(&self) -> BoxFuture<'static, ()> {
+        let handles = self.initiate_shutdown();
+        if handles.is_empty() {
+            return Box::pin(std::future::ready(()));
+        }
+        Box::pin(async move {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                })
+                .await;
+            } else {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            }
+        })
     }
 }
 
@@ -709,6 +752,21 @@ mod tests {
         assert_eq!(tmax.worker_count(), MAX_WORKERS);
         tmax.close();
         assert!(lock(&tmax.threads).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_async_is_idempotent_and_empties_threads() {
+        let transport = NtexHttpTransport::with_workers(2);
+        assert_eq!(lock(&transport.threads).len(), 2);
+
+        transport.close_async().await;
+        assert!(lock(&transport.threads).is_empty());
+        assert!(transport.closed.load(Ordering::SeqCst));
+
+        // Second close_async and subsequent Drop are O(1) no-ops.
+        transport.close_async().await;
+        assert!(lock(&transport.threads).is_empty());
+        drop(transport);
     }
 
     #[tokio::test]

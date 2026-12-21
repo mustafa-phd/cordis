@@ -52,6 +52,13 @@ pub trait HttpTransport: Send + Sync + 'static {
 
     /// Closes all pooled connections and shuts down the transport.
     fn close(&self) {}
+
+    /// Asynchronously closes all pooled connections and shuts down the transport without
+    /// blocking an async executor thread.
+    fn close_async(&self) -> BoxFuture<'static, ()> {
+        self.close();
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// Stub transport used on `wasm32` targets when no custom transport is supplied.
