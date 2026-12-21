@@ -441,6 +441,22 @@ async fn async_ipc_stream_reads_and_rejects_oversized_frames() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn async_ipc_read_frame_rejects_zero_length_frame() {
+    use cordis_cli_cordis::ipc::async_io::read_frame;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut client, mut server) = tokio::io::duplex(64);
+    client.write_all(&0u32.to_be_bytes()).await.unwrap();
+    drop(client);
+
+    let err = read_frame(&mut server, DEFAULT_MAX_FRAME_SIZE)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, IpcError::EmptyFrame));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn startup_error_formatting_includes_actionable_recovery_hints() {
     use cordis_cli_cordis::format_startup_error;

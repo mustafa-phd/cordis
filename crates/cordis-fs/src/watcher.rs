@@ -21,14 +21,30 @@ pub struct WatchOptions {
 /// Kind of filesystem change reported by a [`Watcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WatchEventKind {
-    /// Entry was created.
+    /// File entry was created.
     Create,
-    /// Entry content or metadata was modified.
+    /// File entry content or metadata was modified.
     Modify,
-    /// Entry was removed.
+    /// File entry was removed.
     Remove,
-    /// Generic or platform-unspecified change.
+    /// Generic or platform-unspecified file change.
     Any,
+    /// Directory was created.
+    CreateDir,
+    /// Directory was removed.
+    RemoveDir,
+}
+
+impl WatchEventKind {
+    /// Returns `true` if this event represents a directory lifecycle event.
+    pub const fn is_dir(self) -> bool {
+        matches!(self, Self::CreateDir | Self::RemoveDir)
+    }
+
+    /// Returns `true` if this event represents a file event.
+    pub const fn is_file(self) -> bool {
+        !self.is_dir()
+    }
 }
 
 /// Typed filesystem watch event carrying the affected [`Url`] and [`WatchEventKind`].
@@ -38,6 +54,18 @@ pub struct WatchEvent {
     pub url: Url,
     /// Kind of filesystem change.
     pub kind: WatchEventKind,
+}
+
+impl WatchEvent {
+    /// Returns `true` if this event represents a directory lifecycle event.
+    pub const fn is_dir(&self) -> bool {
+        self.kind.is_dir()
+    }
+
+    /// Returns `true` if this event represents a file event.
+    pub const fn is_file(&self) -> bool {
+        self.kind.is_file()
+    }
 }
 
 /// Callback invoked when a watched file changes.
@@ -203,11 +231,16 @@ impl Watcher {
         })
     }
 
-    /// Emit a typed [`WatchEvent`], notifying both `on_event` and legacy `on_change` listeners.
+    /// Emit a typed [`WatchEvent`].
+    ///
+    /// All non-temporary events are delivered to `on_event` listeners, while legacy
+    /// `on_change` listeners only receive file events (directory lifecycle events such as
+    /// [`WatchEventKind::CreateDir`] and [`WatchEventKind::RemoveDir`] are excluded).
     pub fn emit_event(&self, event: WatchEvent) {
         if self.is_temporary(&event.url) {
             return;
         }
+        let notify_change = event.is_file();
         let (event_listeners, change_listeners): (Vec<EventListener>, Vec<ChangeListener>) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed {
@@ -219,11 +252,15 @@ impl Watcher {
                     .iter()
                     .map(|(_, cb)| Arc::clone(cb))
                     .collect(),
-                state
-                    .change_hooks
-                    .iter()
-                    .map(|(_, cb)| Arc::clone(cb))
-                    .collect(),
+                if notify_change {
+                    state
+                        .change_hooks
+                        .iter()
+                        .map(|(_, cb)| Arc::clone(cb))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             )
         };
         for listener in event_listeners {
@@ -376,5 +413,54 @@ mod tests {
             kind: WatchEventKind::Create,
         });
         assert_eq!(changes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn emit_event_excludes_directory_lifecycle_events_from_on_change() {
+        let root = Url::parse("file:///workspace/").unwrap();
+        let watcher = Arc::new(Watcher::new(root, WatchOptions::default()));
+
+        let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+        let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+
+        let ev_cb = Arc::clone(&events);
+        let _unsub_ev = watcher.on_event(move |ev| ev_cb.lock().unwrap().push(ev));
+        let ch_cb = Arc::clone(&changes);
+        let _unsub_ch = watcher.on_change(move |url| ch_cb.lock().unwrap().push(url));
+
+        let dir_url = Url::parse("file:///workspace/subdir").unwrap();
+        let file_url = Url::parse("file:///workspace/subdir/file.txt").unwrap();
+
+        let create_dir = WatchEvent {
+            url: dir_url.clone(),
+            kind: WatchEventKind::CreateDir,
+        };
+        let create_file = WatchEvent {
+            url: file_url.clone(),
+            kind: WatchEventKind::Create,
+        };
+        let remove_dir = WatchEvent {
+            url: dir_url,
+            kind: WatchEventKind::RemoveDir,
+        };
+
+        assert!(create_dir.is_dir());
+        assert!(!create_dir.is_file());
+        assert!(create_file.is_file());
+        assert!(!create_file.is_dir());
+        assert!(remove_dir.is_dir());
+
+        watcher.emit_event(create_dir.clone());
+        watcher.emit_event(create_file.clone());
+        watcher.emit_event(remove_dir.clone());
+
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[create_dir, create_file, remove_dir]
+        );
+        assert_eq!(
+            changes.lock().unwrap().as_slice(),
+            std::slice::from_ref(&file_url)
+        );
     }
 }

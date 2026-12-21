@@ -2,7 +2,7 @@
 
 //! Pure-Rust virtual filesystem core for Cordis.
 //!
-//! Defines the 13-method [`FsProvider`] trait, [`Capabilities`] flags, all 14 [`FsErrorCode`]
+//! Defines the 13-method [`FsProvider`] trait, [`Capabilities`] flags, all 15 [`FsErrorCode`]
 //! variants, URL/POSIX/Windows/UNC path normalization, Blob-style range slicing, POSIX glob
 //! watch filters, and the [`Fs`] routing service with composed fallbacks for range reads,
 //! staged atomic writes, conditional versioning, and cross-mount copies.

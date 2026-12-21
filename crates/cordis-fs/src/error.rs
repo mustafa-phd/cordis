@@ -6,7 +6,8 @@ use url::Url;
 
 /// Error code classifying a virtual filesystem failure.
 ///
-/// Matches all 14 codes defined in `packages/fs/core/src/error.ts`.
+/// Matches all 14 core codes defined in `packages/fs/core/src/error.ts` plus
+/// [`FsErrorCode::InterceptDenied`] for intercept policy rejections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FsErrorCode {
     /// No provider is mounted for the location.
@@ -27,6 +28,8 @@ pub enum FsErrorCode {
     DirectoryNotEmpty,
     /// The storage denies the operation.
     PermissionDenied,
+    /// An intercept policy rejected the operation.
+    InterceptDenied,
     /// The entry is in use; the operation may succeed later.
     Busy,
     /// The two locations are not in the same provider or device, so the operation cannot be performed as one.
@@ -51,6 +54,7 @@ impl fmt::Display for FsErrorCode {
             Self::NotALink => "NotALink",
             Self::DirectoryNotEmpty => "DirectoryNotEmpty",
             Self::PermissionDenied => "PermissionDenied",
+            Self::InterceptDenied => "InterceptDenied",
             Self::Busy => "Busy",
             Self::CrossesDevices => "CrossesDevices",
             Self::VersionMismatch => "VersionMismatch",
@@ -115,6 +119,11 @@ impl FsError {
     /// Convenience constructor for [`FsErrorCode::InvalidPath`].
     pub fn invalid_path(url: Option<Url>, message: impl Into<String>) -> Self {
         Self::new(FsErrorCode::InvalidPath, url, message)
+    }
+
+    /// Convenience constructor for [`FsErrorCode::InterceptDenied`].
+    pub fn intercept_denied(url: Option<Url>, message: impl Into<String>) -> Self {
+        Self::new(FsErrorCode::InterceptDenied, url, message)
     }
 }
 
@@ -182,5 +191,25 @@ mod tests {
             err.to_string(),
             "FsError(VersionMismatch, memory:///a.txt): expected version \"v1\" at memory:///a.txt, found no entry"
         );
+    }
+
+    #[test]
+    fn intercept_denied_display_serialization_and_distinction_from_permission_denied() {
+        assert_ne!(FsErrorCode::InterceptDenied, FsErrorCode::PermissionDenied);
+        assert_eq!(FsErrorCode::InterceptDenied.to_string(), "InterceptDenied");
+
+        let url = Url::parse("file:///workspace/secret.env").unwrap();
+        let err = FsError::intercept_denied(Some(url.clone()), "blocked by intercept policy");
+        assert_eq!(err.code, FsErrorCode::InterceptDenied);
+        assert_eq!(err.url(), Some(&url));
+        assert_eq!(
+            err.to_string(),
+            "FsError(InterceptDenied, file:///workspace/secret.env): blocked by intercept policy"
+        );
+
+        let encoded = postcard::to_allocvec(&err).unwrap();
+        let decoded: FsError = postcard::from_bytes(&encoded).unwrap();
+        assert_eq!(decoded, err);
+        assert_eq!(decoded.code, FsErrorCode::InterceptDenied);
     }
 }

@@ -1,14 +1,14 @@
-use crate::context::Context;
+use crate::context::{Context, RealmId};
 use crate::diagnostics::{
     collect_pending_diagnostic, collect_pending_diagnostics, PendingDiagnostic,
 };
-use crate::error::{AggregateError, CoreError};
+use crate::error::{AggregateError, CoreError, FiberError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -416,10 +416,410 @@ impl EventKey for ErrorEvent {
     type Output = ();
 }
 
+pub(crate) type ServiceKey = (RealmId, String);
+
+struct FiberDepNode {
+    fiber: Fiber,
+    display_name: String,
+    injects: HashSet<ServiceKey>,
+    declared_provides: HashSet<ServiceKey>,
+    live_provides: HashMap<ServiceKey, usize>,
+    lowercase_name: Option<String>,
+}
+
+struct OverlayNode {
+    display_name: String,
+    injects: HashSet<ServiceKey>,
+    provides: HashSet<ServiceKey>,
+}
+
+struct GraphOverlay {
+    overrides: HashMap<u64, OverlayNode>,
+    overlay_providers: HashMap<ServiceKey, BTreeSet<u64>>,
+}
+
+impl GraphOverlay {
+    fn new() -> Self {
+        Self {
+            overrides: HashMap::new(),
+            overlay_providers: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, fiber_id: u64, node: OverlayNode) {
+        if let Some(prev) = self.overrides.remove(&fiber_id) {
+            for key in &prev.provides {
+                if let Some(set) = self.overlay_providers.get_mut(key) {
+                    set.remove(&fiber_id);
+                    if set.is_empty() {
+                        self.overlay_providers.remove(key);
+                    }
+                }
+            }
+        }
+        for key in &node.provides {
+            self.overlay_providers
+                .entry(key.clone())
+                .or_default()
+                .insert(fiber_id);
+        }
+        self.overrides.insert(fiber_id, node);
+    }
+}
+
+/// Realm-aware indexed dependency graph mapping `(RealmId, service_name)` to
+/// provider and consumer fiber IDs in O(1) amortized time.
+#[derive(Default)]
+pub(crate) struct DependencyGraph {
+    nodes: HashMap<u64, FiberDepNode>,
+    providers: HashMap<ServiceKey, BTreeSet<u64>>,
+    consumers: HashMap<ServiceKey, BTreeSet<u64>>,
+    name_providers: HashMap<String, BTreeSet<u64>>,
+}
+
+impl DependencyGraph {
+    fn add_provider_edge(&mut self, key: ServiceKey, fiber_id: u64) {
+        self.providers.entry(key).or_default().insert(fiber_id);
+    }
+
+    fn remove_provider_edge(&mut self, key: &ServiceKey, fiber_id: u64) {
+        if let Some(set) = self.providers.get_mut(key) {
+            set.remove(&fiber_id);
+            if set.is_empty() {
+                self.providers.remove(key);
+            }
+        }
+    }
+
+    fn add_consumer_edge(&mut self, key: ServiceKey, fiber_id: u64) {
+        self.consumers.entry(key).or_default().insert(fiber_id);
+    }
+
+    fn remove_consumer_edge(&mut self, key: &ServiceKey, fiber_id: u64) {
+        if let Some(set) = self.consumers.get_mut(key) {
+            set.remove(&fiber_id);
+            if set.is_empty() {
+                self.consumers.remove(key);
+            }
+        }
+    }
+
+    fn add_name_provider(&mut self, lower: String, fiber_id: u64) {
+        self.name_providers
+            .entry(lower)
+            .or_default()
+            .insert(fiber_id);
+    }
+
+    fn remove_name_provider(&mut self, lower: &str, fiber_id: u64) {
+        if let Some(set) = self.name_providers.get_mut(lower) {
+            set.remove(&fiber_id);
+            if set.is_empty() {
+                self.name_providers.remove(lower);
+            }
+        }
+    }
+
+    fn register_fiber(
+        &mut self,
+        fiber: Fiber,
+        display_name: String,
+        injects: HashSet<ServiceKey>,
+        declared_provides: HashSet<ServiceKey>,
+        lowercase_name: Option<String>,
+    ) {
+        let fiber_id = fiber.id();
+        self.remove_fiber(fiber_id);
+        for key in &injects {
+            self.add_consumer_edge(key.clone(), fiber_id);
+        }
+        for key in &declared_provides {
+            self.add_provider_edge(key.clone(), fiber_id);
+        }
+        if let Some(lower) = &lowercase_name {
+            self.add_name_provider(lower.clone(), fiber_id);
+        }
+        self.nodes.insert(
+            fiber_id,
+            FiberDepNode {
+                fiber,
+                display_name,
+                injects,
+                declared_provides,
+                live_provides: HashMap::new(),
+                lowercase_name,
+            },
+        );
+    }
+
+    fn remove_fiber(&mut self, fiber_id: u64) {
+        let Some(node) = self.nodes.remove(&fiber_id) else {
+            return;
+        };
+        for key in &node.injects {
+            self.remove_consumer_edge(key, fiber_id);
+        }
+        for key in &node.declared_provides {
+            self.remove_provider_edge(key, fiber_id);
+        }
+        for key in node.live_provides.keys() {
+            self.remove_provider_edge(key, fiber_id);
+        }
+        if let Some(lower) = &node.lowercase_name {
+            self.remove_name_provider(lower, fiber_id);
+        }
+    }
+
+    fn set_fiber_injects(&mut self, fiber_id: u64, new_injects: HashSet<ServiceKey>) {
+        let prev_injects = match self.nodes.get_mut(&fiber_id) {
+            Some(node) => std::mem::replace(&mut node.injects, new_injects.clone()),
+            None => return,
+        };
+        for key in &prev_injects {
+            if !new_injects.contains(key) {
+                self.remove_consumer_edge(key, fiber_id);
+            }
+        }
+        for key in &new_injects {
+            if !prev_injects.contains(key) {
+                self.add_consumer_edge(key.clone(), fiber_id);
+            }
+        }
+    }
+
+    fn update_fiber_runtime(
+        &mut self,
+        fiber_id: u64,
+        display_name: String,
+        new_declared: HashSet<ServiceKey>,
+        new_lowercase: Option<String>,
+    ) {
+        let (prev_declared, live_keys, prev_lowercase) = match self.nodes.get_mut(&fiber_id) {
+            Some(node) => {
+                node.display_name = display_name;
+                let prev_declared =
+                    std::mem::replace(&mut node.declared_provides, new_declared.clone());
+                let live_keys: HashSet<ServiceKey> = node.live_provides.keys().cloned().collect();
+                let prev_lowercase =
+                    std::mem::replace(&mut node.lowercase_name, new_lowercase.clone());
+                (prev_declared, live_keys, prev_lowercase)
+            }
+            None => return,
+        };
+        for key in &prev_declared {
+            if !new_declared.contains(key) && !live_keys.contains(key) {
+                self.remove_provider_edge(key, fiber_id);
+            }
+        }
+        for key in &new_declared {
+            if !prev_declared.contains(key) {
+                self.add_provider_edge(key.clone(), fiber_id);
+            }
+        }
+        if prev_lowercase != new_lowercase {
+            if let Some(old) = prev_lowercase {
+                self.remove_name_provider(&old, fiber_id);
+            }
+            if let Some(new) = new_lowercase {
+                self.add_name_provider(new, fiber_id);
+            }
+        }
+    }
+
+    fn add_live_provision(&mut self, fiber_id: u64, key: ServiceKey) {
+        let Some(node) = self.nodes.get_mut(&fiber_id) else {
+            return;
+        };
+        let count = node.live_provides.entry(key.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            self.add_provider_edge(key, fiber_id);
+        }
+    }
+
+    fn remove_live_provision(&mut self, fiber_id: u64, key: &ServiceKey) {
+        let should_remove = {
+            let Some(node) = self.nodes.get_mut(&fiber_id) else {
+                return;
+            };
+            if let Some(count) = node.live_provides.get_mut(key) {
+                if *count > 1 {
+                    *count -= 1;
+                    false
+                } else {
+                    node.live_provides.remove(key);
+                    !node.declared_provides.contains(key)
+                }
+            } else {
+                false
+            }
+        };
+        if should_remove {
+            self.remove_provider_edge(key, fiber_id);
+        }
+    }
+
+    fn node_display_name<'a>(&'a self, overlay: &'a GraphOverlay, id: u64) -> &'a str {
+        if let Some(ov) = overlay.overrides.get(&id) {
+            return &ov.display_name;
+        }
+        self.nodes
+            .get(&id)
+            .map(|n| n.display_name.as_str())
+            .unwrap_or("unknown")
+    }
+
+    fn node_injects<'a>(
+        &'a self,
+        overlay: &'a GraphOverlay,
+        id: u64,
+    ) -> Option<&'a HashSet<ServiceKey>> {
+        if let Some(ov) = overlay.overrides.get(&id) {
+            return Some(&ov.injects);
+        }
+        self.nodes.get(&id).map(|n| &n.injects)
+    }
+
+    fn providers_for_key(&self, overlay: &GraphOverlay, key: &ServiceKey) -> Vec<u64> {
+        let mut out = BTreeSet::new();
+        if let Some(base) = self.providers.get(key) {
+            for &id in base {
+                if !overlay.overrides.contains_key(&id) {
+                    out.insert(id);
+                }
+            }
+        }
+        if let Some(ov) = overlay.overlay_providers.get(key) {
+            for &id in ov {
+                out.insert(id);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Bounded O(V + E) reachability over the indexed subgraph (with virtual overlay)
+    /// starting from `start_ids`. Returns `(component_name, cycle_chain)` on the first cycle found.
+    fn detect_cycle_with_overlay(
+        &self,
+        overlay: &GraphOverlay,
+        start_ids: &[u64],
+    ) -> Option<(String, Vec<String>)> {
+        let mut visited: HashSet<u64> = HashSet::new();
+
+        #[allow(clippy::too_many_arguments)]
+        fn dfs(
+            graph: &DependencyGraph,
+            overlay: &GraphOverlay,
+            current: u64,
+            path: &mut Vec<u64>,
+            path_index: &mut HashMap<u64, usize>,
+            visited: &mut HashSet<u64>,
+        ) -> Option<Vec<String>> {
+            let injects = graph.node_injects(overlay, current)?;
+            if injects.is_empty() {
+                visited.insert(current);
+                return None;
+            }
+            let mut sorted_keys: Vec<&ServiceKey> = injects.iter().collect();
+            sorted_keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            for key in sorted_keys {
+                for provider_id in graph.providers_for_key(overlay, key) {
+                    if let Some(&idx) = path_index.get(&provider_id) {
+                        let chain = path[idx..]
+                            .iter()
+                            .copied()
+                            .chain(std::iter::once(provider_id))
+                            .map(|id| graph.node_display_name(overlay, id).to_owned())
+                            .collect();
+                        return Some(chain);
+                    }
+                    if visited.contains(&provider_id) {
+                        continue;
+                    }
+                    path_index.insert(provider_id, path.len());
+                    path.push(provider_id);
+                    if let Some(chain) = dfs(graph, overlay, provider_id, path, path_index, visited)
+                    {
+                        return Some(chain);
+                    }
+                    path.pop();
+                    path_index.remove(&provider_id);
+                }
+            }
+            visited.insert(current);
+            None
+        }
+
+        for &start_id in start_ids {
+            if visited.contains(&start_id) {
+                continue;
+            }
+            let mut path = vec![start_id];
+            let mut path_index = HashMap::new();
+            path_index.insert(start_id, 0);
+            if let Some(chain) = dfs(
+                self,
+                overlay,
+                start_id,
+                &mut path,
+                &mut path_index,
+                &mut visited,
+            ) {
+                let start_name = self.node_display_name(overlay, start_id).to_owned();
+                return Some((start_name, chain));
+            }
+        }
+        None
+    }
+
+    /// O(1) indexed lookup of candidate provider fibers for `service_name` in `consumer`'s realm
+    /// (including exact realm/service providers and case-insensitive component-name providers).
+    pub(crate) fn pending_cycle_candidates(
+        &self,
+        consumer: &Fiber,
+        service_name: &str,
+    ) -> Vec<Fiber> {
+        let consumer_realm = consumer.ctx().realm_of(service_name);
+        let mut candidate_ids = BTreeSet::new();
+        if let Some(realm) = consumer_realm {
+            let key = (realm, service_name.to_owned());
+            if let Some(ids) = self.providers.get(&key) {
+                candidate_ids.extend(ids.iter().copied());
+            }
+        }
+        let lower = service_name.to_lowercase();
+        if let Some(ids) = self.name_providers.get(&lower) {
+            for &id in ids {
+                if let Some(node) = self.nodes.get(&id) {
+                    if node.fiber.ctx().realm_of(service_name) == consumer_realm {
+                        candidate_ids.insert(id);
+                    }
+                }
+            }
+        }
+        candidate_ids
+            .into_iter()
+            .filter_map(|id| self.nodes.get(&id).map(|n| n.fiber.clone()))
+            .collect()
+    }
+}
+
+fn resolve_service_keys<'a, I>(ctx: &Context, names: I) -> HashSet<ServiceKey>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    names
+        .into_iter()
+        .map(|name| (ctx.realm_of_or_init(name), name.to_owned()))
+        .collect()
+}
+
 pub(crate) struct ComponentRegistryInner {
     counter: AtomicU64,
     runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
     aliases: RwLock<HashMap<u64, Component>>,
+    pub(crate) dep_graph: RwLock<DependencyGraph>,
     pub(crate) events: Arc<EventEmitterInner>,
 }
 
@@ -429,6 +829,7 @@ impl ComponentRegistryInner {
             counter: AtomicU64::new(0),
             runtimes: RwLock::new(HashMap::new()),
             aliases: RwLock::new(HashMap::new()),
+            dep_graph: RwLock::new(DependencyGraph::default()),
             events: Arc::new(EventEmitterInner::new("ctx[Context.components]")),
         }
     }
@@ -456,6 +857,175 @@ impl ComponentRegistryInner {
 
     pub(crate) fn runtimes_snapshot(&self) -> Vec<Arc<ComponentRuntime>> {
         self.runtimes.read().unwrap().values().cloned().collect()
+    }
+
+    pub(crate) fn register_fiber_deps(
+        &self,
+        fiber: &Fiber,
+        inject: &Inject,
+        runtime: &ComponentRuntime,
+    ) {
+        let base_ctx = fiber.base_ctx();
+        let inject_names = inject.names();
+        let injects = resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
+        let declared_provides =
+            resolve_service_keys(base_ctx, runtime.provide().iter().map(String::as_str));
+        let lowercase_name = runtime.name().map(str::to_lowercase);
+        let display_name = fiber.name();
+        self.dep_graph.write().unwrap().register_fiber(
+            fiber.clone(),
+            display_name,
+            injects,
+            declared_provides,
+            lowercase_name,
+        );
+    }
+
+    pub(crate) fn unregister_fiber_deps(&self, fiber_id: u64) {
+        self.dep_graph.write().unwrap().remove_fiber(fiber_id);
+    }
+
+    pub(crate) fn update_fiber_injects(&self, fiber: &Fiber, inject: &Inject) {
+        let base_ctx = fiber.base_ctx();
+        let inject_names = inject.names();
+        let injects = resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
+        self.dep_graph
+            .write()
+            .unwrap()
+            .set_fiber_injects(fiber.id(), injects);
+    }
+
+    pub(crate) fn update_fiber_runtime(&self, fiber: &Fiber, runtime: &ComponentRuntime) {
+        let base_ctx = fiber.base_ctx();
+        let declared_provides =
+            resolve_service_keys(base_ctx, runtime.provide().iter().map(String::as_str));
+        let lowercase_name = runtime.name().map(str::to_lowercase);
+        let display_name = fiber.name();
+        self.dep_graph.write().unwrap().update_fiber_runtime(
+            fiber.id(),
+            display_name,
+            declared_provides,
+            lowercase_name,
+        );
+    }
+
+    pub(crate) fn add_fiber_live_provision(&self, fiber_id: u64, realm: RealmId, name: String) {
+        self.dep_graph
+            .write()
+            .unwrap()
+            .add_live_provision(fiber_id, (realm, name));
+    }
+
+    pub(crate) fn remove_fiber_live_provision(&self, fiber_id: u64, realm: RealmId, name: &str) {
+        self.dep_graph
+            .write()
+            .unwrap()
+            .remove_live_provision(fiber_id, &(realm, name.to_owned()));
+    }
+
+    pub(crate) fn validate_new_component(
+        &self,
+        parent_ctx: &Context,
+        spec: &ComponentSpec,
+    ) -> Result<(), FiberError> {
+        if spec.inject.entries.is_empty() || spec.provide.is_empty() {
+            return Ok(());
+        }
+        let inject_names = spec.inject.names();
+        let injects = resolve_service_keys(parent_ctx, inject_names.iter().map(String::as_str));
+        let provides = resolve_service_keys(parent_ctx, spec.provide.iter().map(String::as_str));
+        let display_name = spec
+            .name
+            .clone()
+            .unwrap_or_else(|| parent_ctx.fiber().name());
+
+        let virtual_id = u64::MAX;
+        let mut overlay = GraphOverlay::new();
+        overlay.insert(
+            virtual_id,
+            OverlayNode {
+                display_name: display_name.clone(),
+                injects,
+                provides,
+            },
+        );
+
+        let graph = self.dep_graph.read().unwrap();
+        if let Some((comp, chain)) = graph.detect_cycle_with_overlay(&overlay, &[virtual_id]) {
+            return Err(FiberError::circular_dependency(Some(comp), chain));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_set_inject(
+        &self,
+        fiber: &Fiber,
+        inject: &Inject,
+    ) -> Result<(), FiberError> {
+        let base_ctx = fiber.base_ctx();
+        let inject_names = inject.names();
+        let injects = resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
+        if injects.is_empty() {
+            return Ok(());
+        }
+        let fiber_id = fiber.id();
+        let graph = self.dep_graph.read().unwrap();
+        let Some(node) = graph.nodes.get(&fiber_id) else {
+            return Ok(());
+        };
+        let mut provides = node.declared_provides.clone();
+        provides.extend(node.live_provides.keys().cloned());
+        if provides.is_empty() {
+            return Ok(());
+        }
+        let mut overlay = GraphOverlay::new();
+        overlay.insert(
+            fiber_id,
+            OverlayNode {
+                display_name: node.display_name.clone(),
+                injects,
+                provides,
+            },
+        );
+        if let Some((comp, chain)) = graph.detect_cycle_with_overlay(&overlay, &[fiber_id]) {
+            return Err(FiberError::circular_dependency(Some(comp), chain));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_provide(
+        &self,
+        fiber: &Fiber,
+        realm: RealmId,
+        name: &str,
+    ) -> Result<(), FiberError> {
+        if fiber.is_root() {
+            return Ok(());
+        }
+        let fiber_id = fiber.id();
+        let graph = self.dep_graph.read().unwrap();
+        let Some(node) = graph.nodes.get(&fiber_id) else {
+            return Ok(());
+        };
+        if node.injects.is_empty() {
+            return Ok(());
+        }
+        let mut provides = node.declared_provides.clone();
+        provides.extend(node.live_provides.keys().cloned());
+        provides.insert((realm, name.to_owned()));
+        let mut overlay = GraphOverlay::new();
+        overlay.insert(
+            fiber_id,
+            OverlayNode {
+                display_name: node.display_name.clone(),
+                injects: node.injects.clone(),
+                provides,
+            },
+        );
+        if let Some((comp, chain)) = graph.detect_cycle_with_overlay(&overlay, &[fiber_id]) {
+            return Err(FiberError::circular_dependency(Some(comp), chain));
+        }
+        Ok(())
     }
 }
 
@@ -590,6 +1160,9 @@ impl ComponentRegistry {
             .assert_running_generation(parent_ctx.generation())?;
 
         let target = self.inner.forward(component);
+        self.inner
+            .validate_new_component(&parent_ctx, &target.spec)?;
+
         let existing = {
             let runtimes = self.inner.runtimes.read().unwrap();
             runtimes.get(&target.id()).cloned()
@@ -673,6 +1246,137 @@ impl ComponentRegistry {
             fiber.replace_runtime(Arc::clone(&target_runtime), new_inject.clone());
         }
         fibers
+    }
+
+    /// Validates that replacing `old_component` with `new_component` does not introduce
+    /// a circular dependency before rewriting aliases or unloading any live fiber.
+    pub fn try_replace(
+        &self,
+        old_component: &Component,
+        new_component: Component,
+    ) -> Result<Vec<Fiber>, CoreError> {
+        self.try_replace_batch([(old_component.clone(), new_component)])
+    }
+
+    /// Atomically validates a batch of `(old_component, new_component)` replacements
+    /// against a virtual overlay over the indexed dependency graph before rewriting
+    /// any aliases or calling [`Fiber::replace_runtime`].
+    ///
+    /// If any circular dependency would be introduced by the combined batch, returns
+    /// `Err(CoreError::Fiber(err))` with [`crate::FiberErrorCode::CircularDependency`]
+    /// and leaves all live fibers and aliases untouched.
+    pub fn try_replace_batch<I>(&self, replacements: I) -> Result<Vec<Fiber>, CoreError>
+    where
+        I: IntoIterator<Item = (Component, Component)>,
+    {
+        let raw_pairs: Vec<(Component, Component)> = replacements.into_iter().collect();
+        if raw_pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Resolve source component IDs through current aliases without mutating state.
+        let mut resolved: Vec<(u64, Component)> = Vec::with_capacity(raw_pairs.len());
+        let mut index_by_old: HashMap<u64, usize> = HashMap::new();
+        for (old_comp, new_comp) in raw_pairs {
+            let source = self.inner.forward(old_comp);
+            let old_id = source.id();
+            if let Some(&idx) = index_by_old.get(&old_id) {
+                resolved[idx].1 = new_comp;
+            } else {
+                index_by_old.insert(old_id, resolved.len());
+                resolved.push((old_id, new_comp));
+            }
+        }
+
+        // Build virtual overlay for all affected live fibers.
+        let mut overlay = GraphOverlay::new();
+        let mut start_ids: Vec<u64> = Vec::new();
+        {
+            let runtimes = self.inner.runtimes.read().unwrap();
+            for (old_id, new_comp) in &resolved {
+                let Some(old_rt) = runtimes.get(old_id) else {
+                    continue;
+                };
+                let inject_names = new_comp.spec.inject.names();
+                for fiber in old_rt.fibers() {
+                    let base_ctx = fiber.base_ctx();
+                    let injects =
+                        resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
+                    let provides = resolve_service_keys(
+                        base_ctx,
+                        new_comp.spec.provide.iter().map(String::as_str),
+                    );
+                    let display_name = new_comp.spec.name.clone().unwrap_or_else(|| {
+                        fiber
+                            .parent()
+                            .map(|p| p.fiber().name())
+                            .unwrap_or_else(|| "root".to_owned())
+                    });
+                    let fid = fiber.id();
+                    overlay.insert(
+                        fid,
+                        OverlayNode {
+                            display_name,
+                            injects,
+                            provides,
+                        },
+                    );
+                    start_ids.push(fid);
+                }
+            }
+        }
+
+        // Validate combined replacement graph before any mutation.
+        if !start_ids.is_empty() {
+            let graph = self.inner.dep_graph.read().unwrap();
+            if let Some((comp, chain)) = graph.detect_cycle_with_overlay(&overlay, &start_ids) {
+                return Err(FiberError::circular_dependency(Some(comp), chain).into());
+            }
+        }
+
+        // All checks passed: commit alias rewrites, runtime swaps, and fiber reloads.
+        {
+            let mut aliases = self.inner.aliases.write().unwrap();
+            for (old_id, new_comp) in &resolved {
+                let new_id = new_comp.id();
+                aliases.remove(&new_id);
+                if *old_id != new_id {
+                    aliases.insert(*old_id, new_comp.clone());
+                }
+            }
+        }
+
+        let mut planned: Vec<(Fiber, Arc<ComponentRuntime>, Inject)> = Vec::new();
+        {
+            let mut runtimes = self.inner.runtimes.write().unwrap();
+            for (old_id, new_comp) in &resolved {
+                let new_id = new_comp.id();
+                let old_runtime = if *old_id != new_id {
+                    runtimes.remove(old_id)
+                } else {
+                    runtimes.get(old_id).cloned()
+                };
+                let fibers = old_runtime.as_ref().map(|r| r.fibers()).unwrap_or_default();
+                if fibers.is_empty() {
+                    continue;
+                }
+                let target = runtimes
+                    .entry(new_id)
+                    .or_insert_with(|| Arc::new(ComponentRuntime::new(Arc::clone(&new_comp.spec))))
+                    .clone();
+                let new_inject = new_comp.spec.inject.clone();
+                for fiber in fibers {
+                    planned.push((fiber, Arc::clone(&target), new_inject.clone()));
+                }
+            }
+        }
+
+        let mut all_fibers = Vec::with_capacity(planned.len());
+        for (fiber, target_runtime, new_inject) in planned {
+            fiber.replace_runtime(target_runtime, new_inject);
+            all_fibers.push(fiber);
+        }
+        Ok(all_fibers)
     }
 }
 

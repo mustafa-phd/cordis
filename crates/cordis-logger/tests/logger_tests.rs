@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use cordis_logger::{
     detect_color_depth_from, encode_message_postcard, expand_error, format_duration_ms,
-    format_timestamp_template, hyphenate, parse_log_level, redact_message, redact_message_postcard,
-    redact_value, redact_value_postcard, resolve_env_log_level_from, sanitize_for_json,
-    ConsoleExporter, EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta,
-    LabelAlign, LabelStyle, LogError, LogValue, Logger, LoggerLevel, LoggerService, LoggerType,
-    Message, OutputFormat, RedactConfig, SanitizeOptions, DEFAULT_REDACT_MAX_DEPTH,
-    DEFAULT_SHOW_TIME,
+    format_timestamp_template, hyphenate, parse_log_level, parse_log_level_filter, redact_message,
+    redact_message_postcard, redact_value, redact_value_postcard, resolve_env_log_filter_from,
+    resolve_env_log_level_from, sanitize_for_json, ConsoleExporter, EncodedRecord, ExportOutcome,
+    Exporter, ExporterConfig, ExporterMeta, LabelAlign, LabelStyle, LogError, LogLevelFilter,
+    LogValue, Logger, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RedactConfig,
+    SanitizeOptions, DEFAULT_REDACT_MAX_DEPTH, DEFAULT_SHOW_TIME,
 };
 
 struct CaptureExporter {
@@ -2235,6 +2235,436 @@ fn single_pass_formatter_preserves_exact_parity_across_edge_cases() {
         format!(
             "parity [I] 12345...\n{}789 {{\"env\":\"prod\"}}",
             " ".repeat(11)
+        )
+    );
+}
+
+#[test]
+fn ansi_aware_streaming_truncation_colors_osc8_split_writes_and_edge_cases() {
+    let mk = |args: Vec<LogValue>| Message {
+        sn: 1,
+        ts: 1_700_000_000_000,
+        name: "ansi".into(),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args,
+        fiber: None,
+        bindings: BTreeMap::new(),
+    };
+
+    // 1. %C colored output: exact visible length does not truncate; overflow closes SGR before "...".
+    let code = Logger::code("ansi", Some(2)).unwrap();
+    let prefix = format!("\u{001b}[38;5;{code}m");
+    let c2_max5 = ExporterConfig::new()
+        .with_colors(Some(2))
+        .with_max_length(5);
+    assert_eq!(
+        Logger::format(&c2_max5, &mk(vec!["%C".into(), "hello".into()])),
+        format!("{prefix}hello\u{001b}[0m")
+    );
+    assert_eq!(
+        Logger::format(&c2_max5, &mk(vec!["%C".into(), "hello world".into()])),
+        format!("{prefix}hello\u{001b}[0m...")
+    );
+
+    // 2. 256-color index 0 (\x1b[38;5;0m) stays active and closes on truncation, while
+    //    explicit \x1b[0m or \x1b[m resets SGR so later truncation does not add a redundant reset.
+    let max4 = ExporterConfig::new().with_max_length(4);
+    assert_eq!(
+        Logger::format(&max4, &mk(vec!["\u{001b}[38;5;0mabcdef\u{001b}[0m".into()])),
+        "\u{001b}[38;5;0mabcd\u{001b}[0m..."
+    );
+    assert_eq!(
+        Logger::format(&max4, &mk(vec!["\u{001b}[31mab\u{001b}[mcdef".into()])),
+        "\u{001b}[31mab\u{001b}[mcd..."
+    );
+    assert_eq!(
+        Logger::format(&max4, &mk(vec!["\u{001b}[31mab\u{001b}[0mcdef".into()])),
+        "\u{001b}[31mab\u{001b}[0mcd..."
+    );
+
+    // 3. OSC 8 hyperlinks (ST and BEL terminators, with params, and combined with SGR).
+    let max5 = ExporterConfig::new().with_max_length(5);
+    assert_eq!(
+        Logger::format(
+            &max5,
+            &mk(vec![
+                "\u{001b}]8;;https://example.com\u{001b}\\hello world\u{001b}]8;;\u{001b}\\".into()
+            ])
+        ),
+        "\u{001b}]8;;https://example.com\u{001b}\\hello\u{001b}]8;;\u{001b}\\..."
+    );
+    assert_eq!(
+        Logger::format(
+            &max5,
+            &mk(vec![
+                "\u{001b}]8;id=1;https://example.com\u{0007}hello world\u{001b}]8;;\u{0007}".into()
+            ])
+        ),
+        "\u{001b}]8;id=1;https://example.com\u{0007}hello\u{001b}]8;;\u{001b}\\..."
+    );
+    assert_eq!(
+        Logger::format(
+            &max5,
+            &mk(vec![
+                "\u{001b}]8;;https://example.com\u{001b}\\\u{001b}[31mhello world\u{001b}[0m\u{001b}]8;;\u{001b}\\".into()
+            ])
+        ),
+        "\u{001b}]8;;https://example.com\u{001b}\\\u{001b}[31mhello\u{001b}]8;;\u{001b}\\\u{001b}[0m..."
+    );
+    // Closed OSC 8 before truncation should not emit a duplicate OSC 8 terminator.
+    assert_eq!(
+        Logger::format(
+            &max5,
+            &mk(vec![
+                "\u{001b}]8;;https://example.com\u{001b}\\hi\u{001b}]8;;\u{001b}\\ 12345".into()
+            ])
+        ),
+        "\u{001b}]8;;https://example.com\u{001b}\\hi\u{001b}]8;;\u{001b}\\ 12..."
+    );
+
+    // 4. Split escape sequences across multiple push_str / %s calls.
+    assert_eq!(
+        Logger::format(
+            &max4,
+            &mk(vec![
+                "%s%s%s%s".into(),
+                "\u{001b}".into(),
+                "[32".into(),
+                "mabc".into(),
+                "def\u{001b}[0m".into(),
+            ])
+        ),
+        "\u{001b}[32mabcd\u{001b}[0m..."
+    );
+    assert_eq!(
+        Logger::format(
+            &max4,
+            &mk(vec![
+                "%s%s%s%s".into(),
+                "\u{001b}]8;;https://ex".into(),
+                "ample.com\u{001b}".into(),
+                "\\abc".into(),
+                "def".into(),
+            ])
+        ),
+        "\u{001b}]8;;https://example.com\u{001b}\\abcd\u{001b}]8;;\u{001b}\\..."
+    );
+
+    // 5. max_length = 0 with styled text vs escape-only text.
+    let max0 = ExporterConfig::new().with_max_length(0);
+    assert_eq!(
+        Logger::format(&max0, &mk(vec!["\u{001b}[31mabc\u{001b}[0m".into()])),
+        "\u{001b}[31m\u{001b}[0m..."
+    );
+    assert_eq!(
+        Logger::format(&max0, &mk(vec!["\u{001b}[31m\u{001b}[0m".into()])),
+        "\u{001b}[31m\u{001b}[0m"
+    );
+
+    // 6. Multibyte UTF-8 combined with ANSI escapes.
+    let max2 = ExporterConfig::new().with_max_length(2);
+    assert_eq!(
+        Logger::format(&max2, &mk(vec!["\u{001b}[36m你好世界\u{001b}[0m".into()])),
+        "\u{001b}[36m你好\u{001b}[0m..."
+    );
+
+    // 7. %o checkpoint rollback restores ANSI state cleanly when stringify fails midway.
+    let rollback_val = LogValue::Array(vec![
+        LogValue::String("\u{001b}[31mred".into()),
+        LogValue::Unformattable,
+    ]);
+    assert_eq!(
+        Logger::format(
+            &ExporterConfig::new().with_max_length(6),
+            &mk(vec!["%o".into(), rollback_val])
+        ),
+        "[objec..."
+    );
+
+    // 8. Unterminated escapes: trailing ESC at EOF, non-CSI/OSC ESC, and newline resets.
+    assert_eq!(
+        Logger::format(&max5, &mk(vec!["abc\u{001b}".into()])),
+        "abc\u{001b}"
+    );
+    assert_eq!(
+        Logger::format(
+            &ExporterConfig::new().with_max_length(3),
+            &mk(vec!["abc\u{001b}".into()])
+        ),
+        "abc..."
+    );
+    assert_eq!(
+        Logger::format(&max5, &mk(vec!["a\u{001b}Xbc".into()])),
+        "a\u{001b}Xbc"
+    );
+    assert_eq!(
+        Logger::format(&max4, &mk(vec!["\u{001b}[31\nabcdef".into()])),
+        "\u{001b}[31\nabcd..."
+    );
+    assert_eq!(
+        Logger::format(&max4, &mk(vec!["\u{001b}]8;;https://a\nabcdef".into()])),
+        "\u{001b}]8;;https://a\nabcd..."
+    );
+
+    // 9. Multiline \r\n resets truncation; active SGR across non-truncated newline closes on line 2.
+    assert_eq!(
+        Logger::format(
+            &max4,
+            &mk(vec!["\u{001b}[31mhi\r\nabcdef\u{001b}[0m".into()])
+        ),
+        "\u{001b}[31mhi\nabcd\u{001b}[0m..."
+    );
+    assert_eq!(
+        Logger::format(&max4, &mk(vec!["\u{001b}[31mabcdef\r\n12345".into()])),
+        "\u{001b}[31mabcd\u{001b}[0m...\n1234..."
+    );
+}
+
+#[test]
+fn log_level_filter_parsing_directives_whitespace_and_invalid_handling() {
+    // Scalar levels (names & numeric).
+    let scalar = parse_log_level_filter("debug").unwrap();
+    assert_eq!(scalar.default_level(), Some(LoggerLevel::Debug.as_u8()));
+    assert_eq!(scalar.max_level(), Some(3));
+    assert_eq!(scalar.resolve("anything"), Some(3));
+
+    let numeric = parse_log_level_filter(" 1 ").unwrap();
+    assert_eq!(numeric.default_level(), Some(1));
+
+    // Multi-directive with whitespace and trailing/empty commas.
+    let multi =
+        LogLevelFilter::parse(" info , http = debug , db::pool = warn , app:auth = error , , ")
+            .unwrap();
+    assert_eq!(multi.default_level(), Some(LoggerLevel::Info.as_u8()));
+    assert_eq!(multi.resolve("http"), Some(LoggerLevel::Debug.as_u8()));
+    assert_eq!(multi.resolve("db::pool"), Some(LoggerLevel::Warn.as_u8()));
+    assert_eq!(multi.resolve("app:auth"), Some(LoggerLevel::Error.as_u8()));
+    assert_eq!(multi.resolve("other"), Some(LoggerLevel::Info.as_u8()));
+    assert_eq!(multi.max_level(), Some(LoggerLevel::Debug.as_u8()));
+
+    // Target-only directive (no default level).
+    let target_only = LogLevelFilter::parse("http=debug").unwrap();
+    assert_eq!(target_only.default_level(), None);
+    assert_eq!(target_only.resolve("http"), Some(3));
+    assert_eq!(target_only.resolve("other"), None);
+
+    // `default=...` and last-write-wins for duplicates.
+    let dup = LogLevelFilter::parse("default=warn,http=error,http=debug").unwrap();
+    assert_eq!(dup.default_level(), Some(LoggerLevel::Warn.as_u8()));
+    assert_eq!(dup.resolve("http"), Some(LoggerLevel::Debug.as_u8()));
+
+    // Lenient parsing skips malformed tokens when valid directives exist, and returns None when none are valid.
+    let lenient = LogLevelFilter::parse("info,bad=nope,=debug,http=,http=debug,bogus").unwrap();
+    assert_eq!(lenient.default_level(), Some(LoggerLevel::Info.as_u8()));
+    assert_eq!(lenient.resolve("http"), Some(LoggerLevel::Debug.as_u8()));
+    assert_eq!(lenient.resolve_target("bad"), None);
+
+    assert!(LogLevelFilter::parse("").is_none());
+    assert!(LogLevelFilter::parse("   , , ").is_none());
+    assert!(LogLevelFilter::parse("invalid").is_none());
+    assert!(LogLevelFilter::parse("=debug").is_none());
+    assert!(LogLevelFilter::parse("http=").is_none());
+    assert!(LogLevelFilter::parse("http=trace").is_none());
+    assert!(LogLevelFilter::parse("a=b=c").is_none());
+
+    // Strict parsing (FromStr) rejects any malformed directive.
+    assert!("info,http=debug".parse::<LogLevelFilter>().is_ok());
+    assert!("".parse::<LogLevelFilter>().is_err());
+    assert!("info,bogus".parse::<LogLevelFilter>().is_err());
+    assert!("info,=debug".parse::<LogLevelFilter>().is_err());
+    assert!("info,http=".parse::<LogLevelFilter>().is_err());
+    assert!("info,http=trace".parse::<LogLevelFilter>().is_err());
+
+    // to_levels_map and ExporterConfig::with_level_filter round-trip.
+    let map = multi.to_levels_map();
+    assert_eq!(map.get("default"), Some(&2));
+    assert_eq!(map.get("http"), Some(&3));
+    assert_eq!(map.get("db::pool"), Some(&1));
+    assert_eq!(map.get("app:auth"), Some(&0));
+
+    let cfg = ExporterConfig::new().with_level_filter(&multi);
+    assert_eq!(cfg.meta.levels.as_ref(), Some(&map));
+}
+
+#[test]
+fn hierarchical_prefix_inheritance_colon_and_double_colon_in_filter_and_dispatch() {
+    // 1. Direct LogLevelFilter longest-prefix matching for `:` and `::`.
+    let filter = LogLevelFilter::parse(
+        "error,http=debug,http:client=warn,db=info,db::pool=error,app:auth=debug",
+    )
+    .unwrap();
+
+    assert_eq!(filter.resolve("http"), Some(3));
+    assert_eq!(filter.resolve("http:server"), Some(3));
+    assert_eq!(filter.resolve("http::server"), Some(3));
+    assert_eq!(filter.resolve("http:client"), Some(1));
+    assert_eq!(filter.resolve("http:client:pool"), Some(1));
+    assert_eq!(filter.resolve("http:client::retry"), Some(1));
+    assert_eq!(filter.resolve("db"), Some(2));
+    assert_eq!(filter.resolve("db::query"), Some(2));
+    assert_eq!(filter.resolve("db::pool"), Some(0));
+    assert_eq!(filter.resolve("db::pool::conn"), Some(0));
+    assert_eq!(filter.resolve("app:auth:jwt"), Some(3));
+    // Non-boundary names must NOT inherit `http` or `db`.
+    assert_eq!(filter.resolve("https"), Some(0));
+    assert_eq!(filter.resolve("http_server"), Some(0));
+    assert_eq!(filter.resolve("db2"), Some(0));
+    assert_eq!(filter.resolve(":http"), Some(0));
+    assert_eq!(filter.resolve("http:"), Some(3));
+
+    // 2. CORDIS_LOG_LEVEL vs LOG_LEVEL precedence with directives.
+    let resolved = resolve_env_log_filter_from(|k| match k {
+        "CORDIS_LOG_LEVEL" => Some("warn,http=debug".into()),
+        "LOG_LEVEL" => Some("error".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(resolved.default_level(), Some(1));
+    assert_eq!(resolved.resolve("http:client"), Some(3));
+
+    let fallback = resolve_env_log_filter_from(|k| match k {
+        "CORDIS_LOG_LEVEL" => Some("not-a-level".into()),
+        "LOG_LEVEL" => Some("error,db::pool=debug".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(fallback.default_level(), Some(0));
+    assert_eq!(fallback.resolve("db::pool::conn"), Some(3));
+
+    // 3. LoggerService::dispatch with env directive filter + atomic fast path.
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_clone = Arc::clone(&clock_calls);
+    let service = LoggerService::with_clock(Arc::new(move || {
+        clock_clone.fetch_add(1, Ordering::SeqCst);
+        1_700_000_000_500
+    }));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        writer.clone(),
+    )));
+
+    let applied = service
+        .refresh_env_log_filter_from(|k| {
+            (k == "CORDIS_LOG_LEVEL").then(|| "error,http=debug,http:client=warn".into())
+        })
+        .unwrap();
+    assert_eq!(applied.default_level(), Some(0));
+
+    service.logger("http:server").debug(vec!["srv-dbg".into()]);
+    service.logger("http::ws").debug(vec!["ws-dbg".into()]);
+    service
+        .logger("http:client:v2")
+        .info(vec!["cli-info-filtered".into()]);
+    service
+        .logger("http:client:v2")
+        .warn(vec!["cli-warn".into()]);
+    service.logger("https").info(vec!["https-filtered".into()]);
+    service.logger("other").warn(vec!["other-filtered".into()]);
+    service.logger("other").error(vec!["other-err".into()]);
+    service.flush();
+
+    assert_eq!(service.sequence_number(), 4);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        writer.take_string(),
+        "[D] http:server srv-dbg\n[D] http::ws ws-dbg\n[W] http:client:v2 cli-warn\n[E] other other-err\n"
+    );
+
+    // 4. ExporterMeta.levels hierarchical prefix matching & precedence over env filter.
+    let exp_writer = SharedWriter::default();
+    let exp_cfg = ExporterConfig::new()
+        .with_default_level(LoggerLevel::Error.as_u8())
+        .with_level("db", LoggerLevel::Info.as_u8())
+        .with_level("db::pool", LoggerLevel::Debug.as_u8());
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        exp_cfg,
+        exp_writer.clone(),
+    )));
+
+    service.logger("db::query").info(vec!["q-info".into()]);
+    service
+        .logger("db::query")
+        .debug(vec!["q-dbg-filtered".into()]);
+    service
+        .logger("db::pool::conn")
+        .debug(vec!["pool-dbg".into()]);
+    // Env has http=debug, but exp_cfg has default=error so exp_writer suppresses http:server debug.
+    service
+        .logger("http:server")
+        .debug(vec!["srv-only-env".into()]);
+    service.flush();
+
+    assert_eq!(
+        exp_writer.take_string(),
+        "[I] db::query q-info\n[D] db::pool::conn pool-dbg\n"
+    );
+    assert_eq!(writer.take_string(), "[D] http:server srv-only-env\n");
+}
+
+#[test]
+fn child_logger_level_overrides_without_mutating_parent() {
+    let service = LoggerService::with_clock(Arc::new(|| 1_700_000_000_900));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+    service.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "warn".into()));
+
+    let writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        writer.clone(),
+    )));
+
+    let parent = service.logger("api");
+    let verbose_child = parent.child_with_level(
+        [("reqId", LogValue::from("r1"))],
+        Some(LoggerLevel::Debug.as_u8()),
+    );
+    let quiet_grandchild = verbose_child.child_with_level(
+        [("step", LogValue::from("auth"))],
+        Some(LoggerLevel::Error.as_u8()),
+    );
+    let inherited_env_child =
+        verbose_child.child_with_level([("mode", LogValue::from("env"))], None);
+    let cloned_info = parent.with_level(Some(LoggerLevel::Info.as_u8()));
+
+    // Parent stays unchanged (env=warn -> debug/info suppressed).
+    assert_eq!(parent.level, None);
+    parent.debug(vec!["parent-dbg-filtered".into()]);
+    parent.warn(vec!["parent-warn".into()]);
+
+    // Verbose child overrides env=warn to debug and merges bindings.
+    assert_eq!(verbose_child.level, Some(LoggerLevel::Debug.as_u8()));
+    verbose_child.debug(vec!["child-dbg".into()]);
+
+    // Quiet grandchild overrides verbose child to error and merges both bindings.
+    assert_eq!(quiet_grandchild.level, Some(LoggerLevel::Error.as_u8()));
+    quiet_grandchild.warn(vec!["grandchild-warn-filtered".into()]);
+    quiet_grandchild.error(vec!["grandchild-err".into()]);
+
+    // Clearing level override with None falls back to env=warn.
+    assert_eq!(inherited_env_child.level, None);
+    inherited_env_child.info(vec!["env-child-info-filtered".into()]);
+    inherited_env_child.warn(vec!["env-child-warn".into()]);
+
+    // with_level clones without mutating parent.
+    assert_eq!(cloned_info.level, Some(LoggerLevel::Info.as_u8()));
+    cloned_info.info(vec!["cloned-info".into()]);
+    cloned_info.debug(vec!["cloned-dbg-filtered".into()]);
+
+    service.flush();
+    assert_eq!(
+        writer.take_string(),
+        concat!(
+            "[W] api parent-warn\n",
+            "[D] api child-dbg {\"reqId\":\"r1\"}\n",
+            "[E] api grandchild-err {\"reqId\":\"r1\",\"step\":\"auth\"}\n",
+            "[W] api env-child-warn {\"mode\":\"env\",\"reqId\":\"r1\"}\n",
+            "[I] api cloned-info\n",
         )
     );
 }

@@ -5,7 +5,7 @@ Shared WebAssembly host boundary error and serialization helpers for Cordis Rust
 ## Highlights
 
 - `format_op_error(op, err)` — Formats operation-scoped error messages on all targets.
-- Under `cfg(target_arch = "wasm32")`, provides `from_js`, `to_js`, `to_js_with_nulls`, `js_error`, `js_type_error`, and `postcard_error`, converting `serde-wasm-bindgen`, binary `postcard`, and domain errors into JavaScript `Error` and `TypeError` instances with operation context.
+- Under `cfg(target_arch = "wasm32")`, provides `js_error`, `js_type_error`, and `postcard_error`, converting binary `postcard` and domain errors into JavaScript `Error` and `TypeError` instances with operation context.
 
 ## Related
 

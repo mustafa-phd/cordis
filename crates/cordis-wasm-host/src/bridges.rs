@@ -13,9 +13,10 @@ use crate::abi::{
     WasmEventEnvelope, SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER,
 };
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
-use crate::host::{WasmEvent, WasmRpcService};
+use crate::host::{WasmEvent, WasmRpcCallerContext, WasmRpcService};
+use crate::limits::{DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES};
 use crate::loader::WasmPluginHandle;
-use cordis_core::Context;
+use cordis_core::{Context, EffectOutput};
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use cordis_timer::{CancellationScope, TimerHandle, TimerService};
 use futures_util::future::BoxFuture;
@@ -26,6 +27,13 @@ use std::time::Duration;
 
 type MethodFn =
     Arc<dyn Fn(Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>;
+
+type ContextMethodFn = Arc<
+    dyn Fn(&WasmRpcCallerContext, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 fn build_routed_service(
     service_name: &'static str,
@@ -38,6 +46,26 @@ fn build_routed_service(
         Box::pin(async move {
             match handler {
                 Some(func) => func(payload).await,
+                None => Err(format!(
+                    "unknown method \"{method_owned}\" on service \"{service_name}\""
+                )),
+            }
+        })
+    })
+}
+
+fn build_context_routed_service(
+    service_name: &'static str,
+    routes: HashMap<&'static str, ContextMethodFn>,
+) -> WasmRpcService {
+    let routes = Arc::new(routes);
+    WasmRpcService::new_with_context(service_name, move |caller, method, payload| {
+        let handler = routes.get(method).cloned();
+        let method_owned = method.to_owned();
+        let caller = caller.clone();
+        Box::pin(async move {
+            match handler {
+                Some(func) => func(&caller, payload).await,
                 None => Err(format!(
                     "unknown method \"{method_owned}\" on service \"{service_name}\""
                 )),
@@ -82,42 +110,257 @@ where
     build_routed_service(SERVICE_HTTP, routes)
 }
 
+struct OwnedTimer {
+    owner_id: Option<u64>,
+    handle: Option<TimerHandle>,
+}
+
+#[derive(Default)]
+struct TimerRegistryInner {
+    by_id: HashMap<u64, OwnedTimer>,
+    by_owner: HashMap<u64, HashSet<u64>>,
+    hooked_owners: HashSet<u64>,
+}
+
+struct TimerRegistryState {
+    next_id: AtomicU64,
+    max_global_timers: usize,
+    inner: Mutex<TimerRegistryInner>,
+}
+
+impl TimerRegistryState {
+    fn new(max_global_timers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            max_global_timers,
+            inner: Mutex::new(TimerRegistryInner::default()),
+        })
+    }
+
+    fn ensure_owner_teardown(
+        self: &Arc<Self>,
+        caller: &WasmRpcCallerContext,
+    ) -> Result<(), String> {
+        let (Some(owner_id), Some(ctx)) = (caller.owner_id(), caller.ctx()) else {
+            return Ok(());
+        };
+        let needs_hook = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.hooked_owners.insert(owner_id)
+        };
+        if !needs_hook {
+            return Ok(());
+        }
+        let state = Arc::clone(self);
+        if let Err(err) = ctx.effect(
+            move || {
+                let state = Arc::clone(&state);
+                Ok(EffectOutput::sync(move || {
+                    state.cancel_owner(owner_id);
+                    Ok(())
+                }))
+            },
+            Some("wasm:timer:owner"),
+        ) {
+            self.inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .hooked_owners
+                .remove(&owner_id);
+            return Err(format!(
+                "failed to bind timer cleanup to plugin fiber: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, caller: &WasmRpcCallerContext) -> Result<u64, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.by_id.len() >= self.max_global_timers {
+            return Err(format!(
+                "timer limit exceeded: global max {} active timers reached",
+                self.max_global_timers
+            ));
+        }
+        let owner_id = caller.owner_id();
+        if let Some(oid) = owner_id {
+            let owned = guard.by_owner.get(&oid).map_or(0, HashSet::len);
+            if owned >= caller.max_active_timers() {
+                return Err(format!(
+                    "timer limit exceeded: max {} active timers allowed per plugin",
+                    caller.max_active_timers()
+                ));
+            }
+        }
+        let timer_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        guard.by_id.insert(
+            timer_id,
+            OwnedTimer {
+                owner_id,
+                handle: None,
+            },
+        );
+        if let Some(oid) = owner_id {
+            guard.by_owner.entry(oid).or_default().insert(timer_id);
+        }
+        Ok(timer_id)
+    }
+
+    fn attach_handle(&self, timer_id: u64, handle: TimerHandle) {
+        let disposed_early = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = guard.by_id.get_mut(&timer_id) {
+                entry.handle = Some(handle);
+                None
+            } else {
+                Some(handle)
+            }
+        };
+        if let Some(handle) = disposed_early {
+            handle.dispose();
+        }
+    }
+
+    fn remove_fired(&self, timer_id: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.by_id.remove(&timer_id) {
+            if let Some(oid) = entry.owner_id {
+                let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
+                    set.remove(&timer_id);
+                    set.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    guard.by_owner.remove(&oid);
+                }
+            }
+        }
+    }
+
+    fn cancel_for_caller(
+        &self,
+        caller: &WasmRpcCallerContext,
+        timer_id: u64,
+    ) -> Result<bool, String> {
+        let handle = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = guard.by_id.get(&timer_id) else {
+                return Ok(false);
+            };
+            if caller.owner_id().is_some() && entry.owner_id != caller.owner_id() {
+                return Err(format!(
+                    "permission denied: timer {timer_id} is owned by another plugin"
+                ));
+            }
+            let entry = guard.by_id.remove(&timer_id).expect("timer present");
+            if let Some(oid) = entry.owner_id {
+                let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
+                    set.remove(&timer_id);
+                    set.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    guard.by_owner.remove(&oid);
+                }
+            }
+            entry.handle
+        };
+        if let Some(handle) = handle {
+            handle.dispose();
+        }
+        Ok(true)
+    }
+
+    fn cancel_owner(&self, owner_id: u64) {
+        let handles: Vec<TimerHandle> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.hooked_owners.remove(&owner_id);
+            let Some(ids) = guard.by_owner.remove(&owner_id) else {
+                return;
+            };
+            ids.into_iter()
+                .filter_map(|id| guard.by_id.remove(&id).and_then(|entry| entry.handle))
+                .collect()
+        };
+        for handle in handles {
+            handle.dispose();
+        }
+    }
+
+    fn clear_all(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.by_id.clear();
+        guard.by_owner.clear();
+        guard.hooked_owners.clear();
+    }
+}
+
 /// Creates a pre-wired `timer` [`WasmRpcService`] bridge backed by [`cordis_timer::TimerService`].
 ///
-/// Timers scheduled through this bridge are bound to `scope`: when `scope.dispose()` runs
-/// (for example on fiber teardown), every pending timeout and interval is cancelled automatically.
-/// When a timer fires, it emits a [`WasmEvent`] carrying the scheduled `(event_name, payload)`
-/// onto `ctx.events()`.
+/// Timers scheduled through this bridge are bound to `scope` and to each calling plugin's
+/// `cordis-core` fiber: when either `scope.dispose()` or the owning plugin fiber is disposed,
+/// pending timeouts and intervals are cancelled automatically.
+///
+/// Enforces:
+/// - Caller deny-by-default `allowed_events` capability check on `event_name`
+/// - Event hop-depth limit (`active_event_hops + 1 <= max_event_hops`) propagated on emitted events
+/// - Per-plugin and global active timer quotas
+/// - Minimum repeating timer interval (`min_timer_interval_ms`) to prevent 0ms interval DoS
+/// - Caller ownership verification on `cancel`
 ///
 /// Supported methods:
 /// - `"schedule"`: [`ScheduleTimerRequest`] -> [`ScheduleTimerResponse`]
 /// - `"cancel"`: [`CancelTimerRequest`] -> [`CancelTimerResponse`]
 pub fn timer_rpc_service(scope: CancellationScope, ctx: Context) -> WasmRpcService {
-    let timer = Arc::new(TimerService::new(scope));
-    let handles: Arc<Mutex<HashMap<u64, TimerHandle>>> = Arc::new(Mutex::new(HashMap::new()));
-    let next_id = Arc::new(AtomicU64::new(1));
+    timer_rpc_service_with_global_limit(scope, ctx, DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS)
+}
 
-    let mut routes: HashMap<&'static str, MethodFn> = HashMap::with_capacity(2);
+/// Creates a pre-wired `timer` [`WasmRpcService`] bridge with an explicit global active timer cap.
+pub fn timer_rpc_service_with_global_limit(
+    scope: CancellationScope,
+    ctx: Context,
+    max_global_timers: usize,
+) -> WasmRpcService {
+    let state = TimerRegistryState::new(max_global_timers);
+    let state_for_scope = Arc::clone(&state);
+    scope.on_dispose(move || {
+        state_for_scope.clear_all();
+    });
+
+    let timer = Arc::new(TimerService::new(scope));
+    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(2);
 
     {
         let timer = Arc::clone(&timer);
-        let handles = Arc::clone(&handles);
-        let next_id = Arc::clone(&next_id);
+        let state = Arc::clone(&state);
         let ctx = ctx.clone();
         routes.insert(
             "schedule",
-            Arc::new(move |payload| {
+            Arc::new(move |caller, payload| {
                 let timer = Arc::clone(&timer);
-                let handles = Arc::clone(&handles);
-                let next_id = Arc::clone(&next_id);
+                let state = Arc::clone(&state);
                 let ctx = ctx.clone();
+                let caller = caller.clone();
                 Box::pin(async move {
                     let req: ScheduleTimerRequest =
                         decode_postcard(&payload).map_err(|err| err.to_string())?;
                     if timer.scope().is_disposed() {
                         return Err("timer scope has been disposed".to_owned());
                     }
-                    let timer_id = next_id.fetch_add(1, Ordering::Relaxed);
+                    caller.check_event_capability(&req.event_name)?;
+                    let next_hops = caller.next_event_hops(&req.event_name)?;
+                    if req.repeat && req.delay_ms < caller.min_timer_interval_ms() {
+                        return Err(format!(
+                            "timer interval {}ms is below minimum allowed {}ms",
+                            req.delay_ms,
+                            caller.min_timer_interval_ms()
+                        ));
+                    }
+                    state.ensure_owner_teardown(&caller)?;
+                    let timer_id = state.reserve(&caller)?;
+
                     let delay = Duration::from_millis(req.delay_ms);
                     let handle = if req.repeat {
                         let event_name = req.event_name;
@@ -126,31 +369,25 @@ pub fn timer_rpc_service(scope: CancellationScope, ctx: Context) -> WasmRpcServi
                             let envelope = WasmEventEnvelope {
                                 event_name: event_name.clone(),
                                 payload: event_payload.clone(),
-                                hops: 0,
+                                hops: next_hops,
                             };
                             let _ = ctx.events().emit::<WasmEvent>(&envelope);
                         })
                     } else {
-                        let handles_cleanup = Arc::clone(&handles);
+                        let state_cleanup = Arc::clone(&state);
                         let event_name = req.event_name;
                         let event_payload = req.payload;
                         timer.timeout_cb(delay, move || {
-                            handles_cleanup
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(&timer_id);
+                            state_cleanup.remove_fired(timer_id);
                             let envelope = WasmEventEnvelope {
                                 event_name,
                                 payload: event_payload,
-                                hops: 0,
+                                hops: next_hops,
                             };
                             let _ = ctx.events().emit::<WasmEvent>(&envelope);
                         })
                     };
-                    handles
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(timer_id, handle);
+                    state.attach_handle(timer_id, handle);
                     encode_postcard(&ScheduleTimerResponse { timer_id })
                         .map_err(|err| err.to_string())
                 })
@@ -159,24 +396,16 @@ pub fn timer_rpc_service(scope: CancellationScope, ctx: Context) -> WasmRpcServi
     }
 
     {
-        let handles = Arc::clone(&handles);
+        let state = Arc::clone(&state);
         routes.insert(
             "cancel",
-            Arc::new(move |payload| {
-                let handles = Arc::clone(&handles);
+            Arc::new(move |caller, payload| {
+                let state = Arc::clone(&state);
+                let caller = caller.clone();
                 Box::pin(async move {
                     let req: CancelTimerRequest =
                         decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    let removed = handles
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&req.timer_id);
-                    let cancelled = if let Some(handle) = removed {
-                        handle.dispose();
-                        true
-                    } else {
-                        false
-                    };
+                    let cancelled = state.cancel_for_caller(&caller, req.timer_id)?;
                     encode_postcard(&CancelTimerResponse { cancelled })
                         .map_err(|err| err.to_string())
                 })
@@ -184,7 +413,7 @@ pub fn timer_rpc_service(scope: CancellationScope, ctx: Context) -> WasmRpcServi
         );
     }
 
-    build_routed_service(SERVICE_TIMER, routes)
+    build_context_routed_service(SERVICE_TIMER, routes)
 }
 
 /// Creates a pre-wired `logger` [`WasmRpcService`] bridge forwarding structured log entries
@@ -332,6 +561,8 @@ where
 pub struct RegisteredWasmRoute {
     /// Unique host-assigned route ID.
     pub route_id: u64,
+    /// Owning plugin fiber ID (`None` for routes registered directly by trusted host code).
+    pub owner_id: Option<u64>,
     /// Uppercase HTTP method (e.g. `"GET"`, `"POST"`).
     pub method: String,
     /// Route path (e.g. `"/api/v1/echo"`).
@@ -343,26 +574,87 @@ pub struct RegisteredWasmRoute {
 #[derive(Default)]
 struct RouteRegistryInner {
     by_id: HashMap<u64, RegisteredWasmRoute>,
-    by_key: HashMap<(String, String), RegisteredWasmRoute>,
+    by_key: HashMap<(String, String), u64>,
+    by_owner: HashMap<u64, HashSet<u64>>,
+    hooked_owners: HashSet<u64>,
 }
 
 /// O(1) thread-safe HTTP route registry shared between [`server_rpc_service`] and host dispatchers.
-#[derive(Clone, Default)]
+///
+/// Tracks owning plugin/fiber identity per route, prevents cross-plugin route hijacking and
+/// cross-plugin deletion, enforces per-plugin and global route limits, and automatically
+/// cleans up routes on plugin/fiber teardown.
+#[derive(Clone)]
 pub struct ServerRouteRegistry {
     next_id: Arc<AtomicU64>,
+    max_routes_per_plugin: Option<usize>,
+    max_global_routes: usize,
     inner: Arc<RwLock<RouteRegistryInner>>,
 }
 
+impl Default for ServerRouteRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ServerRouteRegistry {
-    /// Creates an empty [`ServerRouteRegistry`].
+    /// Creates an empty [`ServerRouteRegistry`] with default route limits.
     pub fn new() -> Self {
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
+            max_routes_per_plugin: None,
+            max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
             inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
         }
     }
 
-    /// Registers `(method, path) -> event_name` in O(1) time and returns its assigned `route_id`.
+    /// Creates an empty [`ServerRouteRegistry`] with explicit per-plugin and global route caps.
+    pub fn with_limits(max_routes_per_plugin: usize, max_global_routes: usize) -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            max_routes_per_plugin: Some(max_routes_per_plugin),
+            max_global_routes,
+            inner: Arc::new(RwLock::new(RouteRegistryInner::default())),
+        }
+    }
+
+    fn ensure_owner_teardown(&self, caller: &WasmRpcCallerContext) -> Result<(), String> {
+        let (Some(owner_id), Some(ctx)) = (caller.owner_id(), caller.ctx()) else {
+            return Ok(());
+        };
+        let needs_hook = {
+            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            guard.hooked_owners.insert(owner_id)
+        };
+        if !needs_hook {
+            return Ok(());
+        }
+        let registry = self.clone();
+        if let Err(err) = ctx.effect(
+            move || {
+                let registry = registry.clone();
+                Ok(EffectOutput::sync(move || {
+                    registry.unregister_owner(owner_id);
+                    Ok(())
+                }))
+            },
+            Some("wasm:server:routes"),
+        ) {
+            self.inner
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .hooked_owners
+                .remove(&owner_id);
+            return Err(format!(
+                "failed to bind route cleanup to plugin fiber: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers `(method, path) -> event_name` directly as trusted host code in O(1) time
+    /// and returns its assigned `route_id`.
     pub fn register(
         &self,
         method: impl Into<String>,
@@ -372,37 +664,191 @@ impl ServerRouteRegistry {
         let route_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let route = RegisteredWasmRoute {
             route_id,
+            owner_id: None,
             method: method.into().to_ascii_uppercase(),
             path: path.into(),
             event_name: event_name.into(),
         };
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
         let key = (route.method.clone(), route.path.clone());
-        if let Some(prev) = guard.by_key.insert(key, route.clone()) {
-            guard.by_id.remove(&prev.route_id);
+        if let Some(prev_id) = guard.by_key.insert(key, route_id) {
+            if let Some(prev) = guard.by_id.remove(&prev_id) {
+                if let Some(prev_owner) = prev.owner_id {
+                    let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
+                        set.remove(&prev_id);
+                        set.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        guard.by_owner.remove(&prev_owner);
+                    }
+                }
+            }
         }
         guard.by_id.insert(route_id, route);
         route_id
     }
 
-    /// Removes a route by `route_id` in O(1) time. Returns `true` if it existed.
-    pub fn unregister(&self, route_id: u64) -> bool {
+    /// Registers `(method, path) -> event_name` enforcing caller ownership isolation,
+    /// per-plugin and global route caps, and fiber-scoped teardown cleanup in O(1) time.
+    pub fn register_for_caller(
+        &self,
+        caller: &WasmRpcCallerContext,
+        method: impl Into<String>,
+        path: impl Into<String>,
+        event_name: impl Into<String>,
+    ) -> Result<u64, String> {
+        let method = method.into().to_ascii_uppercase();
+        let path = path.into();
+        let event_name = event_name.into();
+        let owner_id = caller.owner_id();
+
+        self.ensure_owner_teardown(caller)?;
+
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(route) = guard.by_id.remove(&route_id) {
-            guard.by_key.remove(&(route.method, route.path));
-            true
+        let key = (method.clone(), path.clone());
+
+        let replacing_id = if let Some(&existing_id) = guard.by_key.get(&key) {
+            if let Some(existing) = guard.by_id.get(&existing_id) {
+                if owner_id.is_some() && existing.owner_id != owner_id {
+                    return Err(format!(
+                        "permission denied: route \"{method} {path}\" is already owned by another plugin"
+                    ));
+                }
+            }
+            Some(existing_id)
         } else {
-            false
+            None
+        };
+
+        if replacing_id.is_none() {
+            if guard.by_id.len() >= self.max_global_routes {
+                return Err(format!(
+                    "route limit exceeded: global max {} routes reached",
+                    self.max_global_routes
+                ));
+            }
+            if let Some(oid) = owner_id {
+                let effective_cap = self
+                    .max_routes_per_plugin
+                    .map_or(caller.max_routes_per_plugin(), |cap| {
+                        cap.min(caller.max_routes_per_plugin())
+                    });
+                let owned = guard.by_owner.get(&oid).map_or(0, HashSet::len);
+                if owned >= effective_cap {
+                    return Err(format!(
+                        "route limit exceeded: max {effective_cap} routes allowed per plugin"
+                    ));
+                }
+            }
         }
+
+        let route_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Some(prev_id) = replacing_id {
+            if let Some(prev) = guard.by_id.remove(&prev_id) {
+                if let Some(prev_owner) = prev.owner_id {
+                    let empty = if let Some(set) = guard.by_owner.get_mut(&prev_owner) {
+                        set.remove(&prev_id);
+                        set.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        guard.by_owner.remove(&prev_owner);
+                    }
+                }
+            }
+        }
+
+        let route = RegisteredWasmRoute {
+            route_id,
+            owner_id,
+            method,
+            path,
+            event_name,
+        };
+        guard.by_key.insert(key, route_id);
+        guard.by_id.insert(route_id, route);
+        if let Some(oid) = owner_id {
+            guard.by_owner.entry(oid).or_default().insert(route_id);
+        }
+        Ok(route_id)
+    }
+
+    /// Removes a route by `route_id` directly as trusted host code in O(1) time.
+    /// Returns `true` if it existed.
+    pub fn unregister(&self, route_id: u64) -> bool {
+        self.unregister_for_caller(&WasmRpcCallerContext::host(), route_id)
+            .unwrap_or(false)
+    }
+
+    /// Removes a route by `route_id` in O(1) time after verifying caller ownership.
+    pub fn unregister_for_caller(
+        &self,
+        caller: &WasmRpcCallerContext,
+        route_id: u64,
+    ) -> Result<bool, String> {
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        let Some(route) = guard.by_id.get(&route_id) else {
+            return Ok(false);
+        };
+        if caller.owner_id().is_some() && route.owner_id != caller.owner_id() {
+            return Err(format!(
+                "permission denied: route {route_id} is owned by another plugin"
+            ));
+        }
+        let route = guard.by_id.remove(&route_id).expect("route present");
+        guard.by_key.remove(&(route.method, route.path));
+        if let Some(oid) = route.owner_id {
+            let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
+                set.remove(&route_id);
+                set.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                guard.by_owner.remove(&oid);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Removes all routes owned by `owner_id` (e.g. on plugin/fiber teardown) and returns
+    /// the number of routes removed.
+    pub fn unregister_owner(&self, owner_id: u64) -> usize {
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        guard.hooked_owners.remove(&owner_id);
+        let Some(route_ids) = guard.by_owner.remove(&owner_id) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for route_id in route_ids {
+            if let Some(route) = guard.by_id.remove(&route_id) {
+                guard.by_key.remove(&(route.method, route.path));
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Returns the number of routes currently owned by `owner_id` in O(1) time.
+    pub fn owner_route_count(&self, owner_id: u64) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_owner
+            .get(&owner_id)
+            .map_or(0, HashSet::len)
     }
 
     /// Looks up a registered route by `(method, path)` in O(1) time.
     pub fn lookup(&self, method: &str, path: &str) -> Option<RegisteredWasmRoute> {
         let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        guard
+        let route_id = guard
             .by_key
-            .get(&(method.to_ascii_uppercase(), path.to_owned()))
-            .cloned()
+            .get(&(method.to_ascii_uppercase(), path.to_owned()))?;
+        guard.by_id.get(route_id).cloned()
     }
 
     /// Returns the number of currently registered routes.
@@ -446,14 +892,15 @@ impl ServerRouteRegistry {
 /// - `"register_route"`: [`RegisterRouteRequest`] -> [`RegisterRouteResponse`]
 /// - `"unregister_route"`: [`UnregisterRouteRequest`] -> [`UnregisterRouteResponse`]
 pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
-    let mut routes: HashMap<&'static str, MethodFn> = HashMap::with_capacity(2);
+    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(2);
 
     {
         let registry = registry.clone();
         routes.insert(
             "register_route",
-            Arc::new(move |payload| {
+            Arc::new(move |caller, payload| {
                 let registry = registry.clone();
+                let caller = caller.clone();
                 Box::pin(async move {
                     let req: RegisterRouteRequest =
                         decode_postcard(&payload).map_err(|err| err.to_string())?;
@@ -465,7 +912,12 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
                             "route method, path, and event_name must be non-empty".to_owned()
                         );
                     }
-                    let route_id = registry.register(req.method, req.path, req.event_name);
+                    let route_id = registry.register_for_caller(
+                        &caller,
+                        req.method,
+                        req.path,
+                        req.event_name,
+                    )?;
                     encode_postcard(&RegisterRouteResponse { route_id })
                         .map_err(|err| err.to_string())
                 })
@@ -475,16 +927,17 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
 
     routes.insert(
         "unregister_route",
-        Arc::new(move |payload| {
+        Arc::new(move |caller, payload| {
             let registry = registry.clone();
+            let caller = caller.clone();
             Box::pin(async move {
                 let req: UnregisterRouteRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let removed = registry.unregister(req.route_id);
+                let removed = registry.unregister_for_caller(&caller, req.route_id)?;
                 encode_postcard(&UnregisterRouteResponse { removed }).map_err(|err| err.to_string())
             })
         }),
     );
 
-    build_routed_service(SERVICE_SERVER, routes)
+    build_context_routed_service(SERVICE_SERVER, routes)
 }
