@@ -114,7 +114,8 @@ pub struct EnvConfig {
 /// Error returned while reading or validating `.env` files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvError {
-    /// File does not exist; skipped during `.env` cascade loading.
+    /// File does not exist; skipped during default `.env` cascade loading, or returned when an
+    /// explicit `env_file_path` entry is missing.
     NotFound(String),
     /// Access to the file was denied.
     PermissionDenied(String),
@@ -597,13 +598,20 @@ pub fn validate_env(
 /// Loads `.env` files in priority order using `reader`, merges them with `process_env`,
 /// and applies optional prefix filtering, schema validation, and type coercion from `config`.
 ///
-/// Missing files (`EnvError::NotFound`) are skipped. Any other error aborts loading.
+/// Missing files (`EnvError::NotFound`) are skipped for the default cascade, but returned as
+/// errors when explicit `env_file_path` entries are configured. Any other error aborts loading.
 pub fn load_env_with_config(
     reader: &dyn FileReader,
     process_env: &BTreeMap<String, String>,
     config: &EnvConfig,
 ) -> Result<LoadedEnv, EnvError> {
+    let explicit_files = !config.env_file_path.is_empty();
     let files = resolve_env_files(config, process_env);
+    if explicit_files && files.is_empty() {
+        return Err(EnvError::Config(
+            "env_file_path must contain at least one non-empty file path".to_string(),
+        ));
+    }
 
     let mut merged_entries: Vec<(String, String)> = Vec::new();
     let mut entry_indices: HashMap<String, usize> = HashMap::new();
@@ -632,7 +640,7 @@ pub fn load_env_with_config(
                     }
                 }
             }
-            Err(EnvError::NotFound(_)) => continue,
+            Err(EnvError::NotFound(_)) if !explicit_files => continue,
             Err(err) => return Err(err),
         }
     }
