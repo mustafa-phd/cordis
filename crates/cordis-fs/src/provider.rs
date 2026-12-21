@@ -11,6 +11,8 @@ use crate::entry::{
     TransferOptions, WriteResult,
 };
 use crate::error::{FsError, FsErrorCode, FsResult};
+use crate::fs::{append_encoded_segments, is_root_path, split_parent_leaf};
+use crate::path::is_hierarchical;
 use crate::watcher::{WatchDisposer, Watcher};
 
 /// Boxed future used by the object-safe [`FsProvider`] trait.
@@ -316,8 +318,11 @@ pub trait FsProvider: Send + Sync {
         })
     }
 
-    /// Resolve all symbolic links in `url` (when `SupportedOps::realpath` is true) and report
+    /// Resolve symbolic links in `url` (when `SupportedOps::realpath` is true) and report
     /// metadata for the resolved entry.
+    ///
+    /// Leaf symbolic links are resolved only when `follow` is `true` or `url` ends with `/`;
+    /// otherwise only ancestor directories are canonicalized via [`Self::realpath`].
     ///
     /// Defaults to calling [`Self::realpath`] (when supported) followed by [`Self::stat`].
     /// Local providers can override this to perform canonicalization and metadata lookup in a
@@ -328,8 +333,17 @@ pub trait FsProvider: Send + Sync {
         follow: bool,
     ) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
         Box::pin(async move {
+            let follow_leaf = follow
+                || (is_hierarchical(&url) && !is_root_path(&url) && url.path().ends_with('/'));
             let canonical = if self.supported_ops().realpath {
-                self.realpath(url).await?.url
+                if follow_leaf {
+                    self.realpath(url).await?.url
+                } else if let Some((parent, leaf, trailing_slash)) = split_parent_leaf(&url) {
+                    let canon_parent = self.realpath(parent).await?.url;
+                    append_encoded_segments(&canon_parent, &[leaf], trailing_slash)
+                } else {
+                    self.realpath(url).await?.url
+                }
             } else {
                 url
             };

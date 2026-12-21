@@ -612,3 +612,182 @@ async fn local_validate_symlink_target_fails_closed_on_loop_and_permission_denie
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn local_fs_resolve_and_stat_respects_follow_and_policy() {
+    let unique = format!(
+        "cordis-fs-resolve-and-stat-policy-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let raw_root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
+    std::fs::create_dir_all(raw_root.join("secret")).unwrap();
+    let root = std::fs::canonicalize(&raw_root).unwrap();
+
+    let allowed_dir = root.join("allowed");
+    let secret_dir = root.join("secret");
+    std::fs::write(secret_dir.join("marker.txt"), "top-secret").unwrap();
+
+    let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+
+    let fs = Fs::new();
+    let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+
+    fs.symlink(
+        "../secret/marker.txt",
+        allowed_url.join("escape_marker").unwrap(),
+    )
+    .await
+    .unwrap();
+    fs.symlink("../secret", allowed_url.join("dir_escape").unwrap())
+        .await
+        .unwrap();
+    fs.symlink(
+        "../secret/dangling_new.txt",
+        allowed_url.join("dangling_escape").unwrap(),
+    )
+    .await
+    .unwrap();
+    fs.symlink(
+        "../secret/missing_dir/deep.txt",
+        allowed_url.join("dangling_deep").unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let scoped = fs
+        .with_intercept(FsIntercept::allow(
+            allowed_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .unwrap();
+
+    // follow: true on symlinks to existing or missing targets in denied subtree must be denied.
+    for name in [
+        "escape_marker",
+        "dir_escape",
+        "dangling_escape",
+        "dangling_deep",
+        "dir_escape/marker.txt",
+        "dir_escape/missing.txt",
+    ] {
+        let err = scoped
+            .resolve_and_stat(
+                allowed_url.join(name).unwrap(),
+                StatOptions { follow: true },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            FsErrorCode::InterceptDenied,
+            "resolve_and_stat({name}, follow: true) must be denied"
+        );
+    }
+
+    // follow: false on symlinks inside allowed subtree returns EntryType::Symlink without leaking target.
+    for name in [
+        "escape_marker",
+        "dir_escape",
+        "dangling_escape",
+        "dangling_deep",
+    ] {
+        let link_url = allowed_url.join(name).unwrap();
+        let res = scoped
+            .resolve_and_stat(link_url.clone(), StatOptions { follow: false })
+            .await
+            .unwrap_or_else(|e| panic!("resolve_and_stat({name}, follow: false) failed: {e}"));
+        assert_eq!(res.stats.entry_type, EntryType::Symlink);
+        assert_eq!(res.url, link_url);
+        assert!(
+            !res.url.as_str().contains("/secret"),
+            "resolved URL must not leak denied target: {}",
+            res.url
+        );
+    }
+
+    // follow: false through an ancestor symlink into a denied subtree must still be denied.
+    for name in ["dir_escape/marker.txt", "dir_escape/missing.txt"] {
+        let err = scoped
+            .resolve_and_stat(
+                allowed_url.join(name).unwrap(),
+                StatOptions { follow: false },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            FsErrorCode::InterceptDenied,
+            "resolve_and_stat({name}, follow: false) must be denied"
+        );
+    }
+
+    // Trailing slash forces follow_leaf: true, so a symlink to a denied directory is denied even with follow: false.
+    let err = scoped
+        .resolve_and_stat(
+            allowed_url.join("dir_escape/").unwrap(),
+            StatOptions { follow: false },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn resolve_and_stat_redacts_denied_provider_error_url() {
+    struct LeakingErrorProvider;
+
+    impl FsProvider for LeakingErrorProvider {
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                stat: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn resolve_and_stat(
+            &self,
+            _url: Url,
+            _follow: bool,
+        ) -> BoxFuture<'_, FsResult<crate::entry::ResolveAndStatResult>> {
+            Box::pin(async move {
+                Err(FsError::new(
+                    FsErrorCode::NotFound,
+                    Some(Url::parse("custom:///secret/hidden.txt").unwrap()),
+                    "missing custom:///secret/hidden.txt",
+                ))
+            })
+        }
+    }
+
+    let fs = Fs::new();
+    let _guard = fs.mount("custom:", Arc::new(LeakingErrorProvider)).unwrap();
+    let scoped = fs
+        .with_intercept(FsIntercept::allow(
+            "custom:///allowed/",
+            FsPermissionSet::ALL,
+        ))
+        .unwrap();
+
+    let requested = Url::parse("custom:///allowed/entry").unwrap();
+    let err = scoped
+        .resolve_and_stat(
+            requested.clone(),
+            crate::entry::StatOptions { follow: false },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert_eq!(err.url.as_deref(), Some(&requested));
+    assert!(
+        !err.message.contains("secret"),
+        "error message must not leak denied canonical path: {}",
+        err.message
+    );
+}

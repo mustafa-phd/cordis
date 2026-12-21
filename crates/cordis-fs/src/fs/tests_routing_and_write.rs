@@ -615,7 +615,9 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
     struct AliasProvider {
         inner: Arc<crate::MemoryFs>,
         realpath_calls: Arc<AtomicUsize>,
+        realpath_urls: Arc<std::sync::Mutex<Vec<String>>>,
         stat_calls: Arc<AtomicUsize>,
+        stat_args: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
     }
     impl FsProvider for AliasProvider {
         fn capabilities(&self) -> crate::Capabilities {
@@ -628,10 +630,19 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
         }
         fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::RealpathResult>> {
             self.realpath_calls.fetch_add(1, Ordering::SeqCst);
+            self.realpath_urls
+                .lock()
+                .unwrap()
+                .push(url.as_str().to_owned());
             Box::pin(async move {
                 if url.path() == "/alias.txt" {
                     return Ok(crate::RealpathResult {
                         url: Url::parse("custom:///real.txt").unwrap(),
+                    });
+                }
+                if url.path() == "/dir-alias/" {
+                    return Ok(crate::RealpathResult {
+                        url: Url::parse("custom:///real-dir/").unwrap(),
                     });
                 }
                 Ok(crate::RealpathResult { url })
@@ -639,6 +650,10 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
         }
         fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
             self.stat_calls.fetch_add(1, Ordering::SeqCst);
+            self.stat_args
+                .lock()
+                .unwrap()
+                .push((url.as_str().to_owned(), follow));
             let mapped = Url::parse(&format!("memory://{}", url.path())).unwrap();
             let inner = Arc::clone(&self.inner);
             Box::pin(async move { inner.stat(mapped, follow).await })
@@ -650,12 +665,24 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
         .write("canonical", WriteOptions::default())
         .await
         .unwrap();
+    fs.mkdir("memory:///real-dir", MkdirOptions::default())
+        .await
+        .unwrap();
+    fs.file("memory:///real-dir/leaf-link")
+        .unwrap()
+        .write("leaf", WriteOptions::default())
+        .await
+        .unwrap();
     let rp_calls = Arc::new(AtomicUsize::new(0));
+    let rp_urls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let st_calls = Arc::new(AtomicUsize::new(0));
+    let st_args = Arc::new(std::sync::Mutex::new(Vec::new()));
     let custom = Arc::new(AliasProvider {
         inner: mem,
         realpath_calls: Arc::clone(&rp_calls),
+        realpath_urls: Arc::clone(&rp_urls),
         stat_calls: Arc::clone(&st_calls),
+        stat_args: Arc::clone(&st_args),
     });
     let _g2 = fs.mount("custom:", custom).unwrap();
 
@@ -667,6 +694,28 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
     assert_eq!(res.stats.size, 9);
     assert_eq!(rp_calls.load(Ordering::SeqCst), 1);
     assert_eq!(st_calls.load(Ordering::SeqCst), 1);
+
+    // 3. When follow is false, default FsProvider::resolve_and_stat calls realpath on the parent
+    //    directory instead of the leaf entry and passes follow: false to stat().
+    rp_urls.lock().unwrap().clear();
+    st_args.lock().unwrap().clear();
+    let res = fs
+        .resolve_and_stat(
+            "custom:///dir-alias/leaf-link",
+            StatOptions { follow: false },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.url.as_str(), "custom:///real-dir/leaf-link");
+    assert_eq!(res.stats.size, 4);
+    assert_eq!(
+        *rp_urls.lock().unwrap(),
+        vec!["custom:///dir-alias/".to_owned()]
+    );
+    assert_eq!(
+        *st_args.lock().unwrap(),
+        vec![("custom:///real-dir/leaf-link".to_owned(), false)]
+    );
 }
 
 #[cfg(feature = "memory")]
