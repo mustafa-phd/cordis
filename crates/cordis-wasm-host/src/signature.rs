@@ -618,16 +618,17 @@ pub fn verify_manifest_ml_dsa_65_signature(
         manifest_sig,
         trust_store,
     )
+    .map(|_| ())
 }
 
 /// Verifies a [`crate::WasmManifestSignature`] using a precomputed BLAKE3 `artifact_digest`
-/// so callers never hash `.wasm` bytes twice.
-pub(crate) fn verify_manifest_ml_dsa_65_signature_with_digest(
+/// so callers never hash `.wasm` bytes twice, returning the verified signer's BLAKE3 `key_id`.
+pub fn verify_manifest_ml_dsa_65_signature_with_digest(
     artifact_digest: Blake3Hash,
     manifest: &WasmPluginManifest,
     manifest_sig: &WasmManifestSignature,
     trust_store: Option<&WasmTrustStore>,
-) -> Result<(), String> {
+) -> Result<Blake3Hash, String> {
     if !manifest_sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
         return Err(format!(
             "unsupported signature algorithm {:?} (expected \"ml-dsa-65\")",
@@ -646,7 +647,7 @@ pub(crate) fn verify_manifest_ml_dsa_65_signature_with_digest(
         .map_err(|err| format!("invalid ML-DSA-65 signature: {err}"))?;
     let payload = manifest_signing_payload(&key_id, &artifact_digest, manifest);
     if pk.verify(payload.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
-        Ok(())
+        Ok(key_id)
     } else {
         Err(format!(
             "ML-DSA-65 signature verification failed for key {key_id}"
@@ -1077,5 +1078,50 @@ mod tests {
         assert!(single_bundle.contains(&kp3.public_key().key_id()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_manifest_ml_dsa_65_signature_with_digest_returns_signer_key_id_and_rejects_tamper() {
+        let kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
+        let wasm = b"\0asm\x0d\x00\x01\x00single-pass-digest-payload";
+        let digest = blake3_hash(wasm);
+        let manifest = WasmPluginManifest::new("single-pass-plugin")
+            .with_inject(["logger"])
+            .with_allowed_events(["ping"]);
+        let sig = sign_manifest_ml_dsa_65_signature_deterministic(kp.secret_key(), wasm, &manifest)
+            .unwrap();
+
+        let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+        let expected_key_id = kp.public_key().key_id();
+
+        let verified_key_id =
+            verify_manifest_ml_dsa_65_signature_with_digest(digest, &manifest, &sig, Some(&store))
+                .unwrap();
+        assert_eq!(verified_key_id, expected_key_id);
+
+        // Backwards-compatible wrapper agrees.
+        verify_manifest_ml_dsa_65_signature(wasm, &manifest, &sig, Some(&store)).unwrap();
+
+        // Tampered precomputed digest fails verification.
+        let tampered_digest = blake3_hash(b"\0asm\x0d\x00\x01\x00tampered-payload");
+        let err = verify_manifest_ml_dsa_65_signature_with_digest(
+            tampered_digest,
+            &manifest,
+            &sig,
+            Some(&store),
+        )
+        .unwrap_err();
+        assert!(err.contains("signature verification failed"));
+
+        // Untrusted key fails O(1) trust store check.
+        let empty_store = WasmTrustStore::new();
+        let err = verify_manifest_ml_dsa_65_signature_with_digest(
+            digest,
+            &manifest,
+            &sig,
+            Some(&empty_store),
+        )
+        .unwrap_err();
+        assert!(err.contains("untrusted"));
     }
 }

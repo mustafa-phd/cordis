@@ -9,7 +9,7 @@ use crate::host::{
 use crate::limits::WasmResourceLimits;
 use cordis_core::{Context, Inject};
 use cordis_logger::LoggerService;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Semaphore, mpsc};
@@ -19,7 +19,6 @@ pub(super) struct LivePluginInstance {
     pub(super) store: Store<WasmStoreState>,
     pub(super) bindings: VersionedPlugin,
     pub(super) limits: WasmResourceLimits,
-    pub(super) aborted: Arc<AtomicBool>,
     pub(super) tick_epoch: Arc<AtomicU64>,
     pub(super) deadline_tick: Arc<AtomicU64>,
     pub(super) disposed: bool,
@@ -235,7 +234,6 @@ impl InstanceFactory {
                 store,
                 bindings,
                 limits: self.limits.clone(),
-                aborted: Arc::clone(&self.aborted),
                 tick_epoch: Arc::clone(&self.tick_epoch),
                 deadline_tick,
                 disposed: false,
@@ -248,14 +246,14 @@ impl InstanceFactory {
 pub(super) struct InstancePool {
     pub(super) max_instances: usize,
     pub(super) permits: Arc<Semaphore>,
-    pub(super) idle: Mutex<VecDeque<LivePluginInstance>>,
+    pub(super) idle: Mutex<Vec<LivePluginInstance>>,
     pub(super) disposed: AtomicBool,
     pub(super) resources: Arc<PluginResourceRegistry>,
     pub(super) factory: InstanceFactory,
 }
 
 impl InstancePool {
-    pub(super) fn lock_idle(&self) -> MutexGuard<'_, VecDeque<LivePluginInstance>> {
+    pub(super) fn lock_idle(&self) -> MutexGuard<'_, Vec<LivePluginInstance>> {
         self.idle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

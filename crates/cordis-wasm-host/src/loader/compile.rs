@@ -445,7 +445,7 @@ impl WasmPluginLoader {
         &self,
         manifest: &WasmPluginManifest,
         bytes: &[u8],
-    ) -> Result<Blake3Hash, WasmHostError> {
+    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
         verify_manifest_integrity_with_digest(
             manifest,
             bytes,
@@ -460,7 +460,7 @@ impl WasmPluginLoader {
         name: &str,
         manifest: &WasmPluginManifest,
         bytes: Vec<u8>,
-    ) -> Result<(Vec<u8>, Blake3Hash), WasmHostError> {
+    ) -> Result<(Vec<u8>, VerifiedWasmArtifact), WasmHostError> {
         let manifest_owned = manifest.clone();
         let signature_verifier = self.signature_verifier.clone();
         let trust_store = Arc::clone(&self.trust_store);
@@ -480,23 +480,49 @@ impl WasmPluginLoader {
             WasmHostError::from(err)
                 .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
         })?;
-        let digest = verify_res?;
-        Ok((bytes, digest))
+        let verified = verify_res?;
+        Ok((bytes, verified))
     }
 
     fn prepare_manifest_bytes(
         &self,
         manifest: &WasmPluginManifest,
         name: &str,
-        digest: Blake3Hash,
+        verified: VerifiedWasmArtifact,
     ) -> Result<Option<Blake3Hash>, WasmHostError> {
         if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
-            self.record_ledger_event("wasm.rejected", name, digest, None);
+            self.record_ledger_event("wasm.rejected", name, verified.digest, None);
             return Err(WasmHostError::UnsignedPluginRejected {
                 plugin_name: name.to_owned(),
             });
         }
-        Ok(extract_manifest_signer_key_id(manifest))
+        Ok(verified.signer_key_id)
+    }
+
+    fn canonical_module_root_sync(&self, root: &Path) -> Result<PathBuf, WasmHostError> {
+        if let Some(cached) = self.canonical_module_root.get() {
+            return Ok(cached.clone());
+        }
+        let canonical = std::fs::canonicalize(root).map_err(|err| {
+            WasmHostError::CapabilityDenied(format!(
+                "failed to canonicalize wasm module root {}: {err}",
+                root.display()
+            ))
+        })?;
+        Ok(self.canonical_module_root.get_or_init(|| canonical).clone())
+    }
+
+    async fn canonical_module_root_async(&self, root: &Path) -> Result<PathBuf, WasmHostError> {
+        if let Some(cached) = self.canonical_module_root.get() {
+            return Ok(cached.clone());
+        }
+        let canonical = tokio::fs::canonicalize(root).await.map_err(|err| {
+            WasmHostError::CapabilityDenied(format!(
+                "failed to canonicalize wasm module root {}: {err}",
+                root.display()
+            ))
+        })?;
+        Ok(self.canonical_module_root.get_or_init(|| canonical).clone())
     }
 
     fn resolve_confined_file_path(&self, path: &Path) -> Result<PathBuf, WasmHostError> {
@@ -504,12 +530,7 @@ impl WasmPluginLoader {
         let Some(ref root) = self.module_root else {
             return Ok(path.to_path_buf());
         };
-        let canonical_root = std::fs::canonicalize(root).map_err(|err| {
-            WasmHostError::CapabilityDenied(format!(
-                "failed to canonicalize wasm module root {}: {err}",
-                root.display()
-            ))
-        })?;
+        let canonical_root = self.canonical_module_root_sync(root)?;
         let candidate = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -542,12 +563,7 @@ impl WasmPluginLoader {
         let Some(ref root) = self.module_root else {
             return Ok(path.to_path_buf());
         };
-        let canonical_root = tokio::fs::canonicalize(root).await.map_err(|err| {
-            WasmHostError::CapabilityDenied(format!(
-                "failed to canonicalize wasm module root {}: {err}",
-                root.display()
-            ))
-        })?;
+        let canonical_root = self.canonical_module_root_async(root).await?;
         let candidate = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -582,12 +598,7 @@ impl WasmPluginLoader {
         let Some(ref root) = self.module_root else {
             return Ok(sig_path.to_path_buf());
         };
-        let canonical_root = std::fs::canonicalize(root).map_err(|err| {
-            WasmHostError::CapabilityDenied(format!(
-                "failed to canonicalize wasm module root {}: {err}",
-                root.display()
-            ))
-        })?;
+        let canonical_root = self.canonical_module_root_sync(root)?;
         let candidate = if sig_path.is_absolute() {
             sig_path.to_path_buf()
         } else {
@@ -648,12 +659,7 @@ impl WasmPluginLoader {
         let Some(ref root) = self.module_root else {
             return Ok(sig_path.to_path_buf());
         };
-        let canonical_root = tokio::fs::canonicalize(root).await.map_err(|err| {
-            WasmHostError::CapabilityDenied(format!(
-                "failed to canonicalize wasm module root {}: {err}",
-                root.display()
-            ))
-        })?;
+        let canonical_root = self.canonical_module_root_async(root).await?;
         let candidate = if sig_path.is_absolute() {
             sig_path.to_path_buf()
         } else {
@@ -761,10 +767,10 @@ impl WasmPluginLoader {
         manifest: &WasmPluginManifest,
         bytes: &[u8],
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let digest = self.verify_manifest_integrity_sync(manifest, bytes)?;
+        let verified = self.verify_manifest_integrity_sync(manifest, bytes)?;
         let name = resolve_manifest_plugin_name(manifest, None);
-        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, digest)?;
-        self.compile_verified_bytes_inner(name, bytes, digest, signer_key_id)
+        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, verified)?;
+        self.compile_verified_bytes_inner(name, bytes, verified.digest, signer_key_id)
     }
 
     /// Async version of [`WasmPluginLoader::compile_bytes_with_manifest`] that offloads
@@ -776,11 +782,11 @@ impl WasmPluginLoader {
         bytes: Vec<u8>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = resolve_manifest_plugin_name(manifest, None);
-        let (bytes, digest) = self
+        let (bytes, verified) = self
             .verify_manifest_integrity_async(&name, manifest, bytes)
             .await?;
-        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, digest)?;
-        self.compile_verified_bytes_async_inner(name, bytes, digest, signer_key_id)
+        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, verified)?;
+        self.compile_verified_bytes_async_inner(name, bytes, verified.digest, signer_key_id)
             .await
     }
 
@@ -797,16 +803,16 @@ impl WasmPluginLoader {
         let bytes = read_file_bounded(&path, self.limits.max_wasm_module_bytes)?;
         validate_wasm_component_header(Some(&path), &bytes)?;
 
-        let digest = self.verify_manifest_integrity_sync(manifest, &bytes)?;
+        let verified = self.verify_manifest_integrity_sync(manifest, &bytes)?;
         let name = resolve_manifest_plugin_name(manifest, Some(&path));
 
         if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
-            let envelope = self.load_sidecar_envelope(&path, &name, &bytes, Some(digest))?;
-            return self.compile_signed_bytes_with_digest(name, &bytes, digest, &envelope);
+            let envelope =
+                self.load_sidecar_envelope(&path, &name, &bytes, Some(verified.digest))?;
+            return self.compile_signed_bytes_with_digest(name, &bytes, verified.digest, &envelope);
         }
 
-        let signer_key_id = extract_manifest_signer_key_id(manifest);
-        self.compile_verified_bytes_inner(name, &bytes, digest, signer_key_id)
+        self.compile_verified_bytes_inner(name, &bytes, verified.digest, verified.signer_key_id)
     }
 
     /// Reads a `.wasm` file from disk, validates its WebAssembly magic header, and computes its
@@ -832,7 +838,7 @@ impl WasmPluginLoader {
         manifest: &WasmPluginManifest,
         bytes: Vec<u8>,
         digest: Blake3Hash,
-    ) -> Result<Vec<u8>, WasmHostError> {
+    ) -> Result<(Vec<u8>, VerifiedWasmArtifact), WasmHostError> {
         manifest.validate()?;
         if let Some(ref expected_hex) = manifest.expected_blake3 {
             let expected = parse_blake3_hex(expected_hex)?;
@@ -845,7 +851,13 @@ impl WasmPluginLoader {
             }
         }
         if manifest.expected_sha256.is_none() && manifest.signature.is_none() {
-            return Ok(bytes);
+            return Ok((
+                bytes,
+                VerifiedWasmArtifact {
+                    digest,
+                    signer_key_id: None,
+                },
+            ));
         }
 
         let manifest_owned = manifest.clone();
@@ -853,7 +865,7 @@ impl WasmPluginLoader {
         let trust_store = Arc::clone(&self.trust_store);
         let ledger = Arc::clone(&self.ledger);
         let (bytes, verify_res) = tokio::task::spawn_blocking(move || {
-            let res = (|| -> Result<(), WasmHostError> {
+            let res = (|| -> Result<VerifiedWasmArtifact, WasmHostError> {
                 if let Some(ref expected_hex) = manifest_owned.expected_sha256 {
                     let expected = parse_sha256_hex(expected_hex)?;
                     let actual = sha256_bytes(&bytes);
@@ -875,6 +887,7 @@ impl WasmPluginLoader {
                         });
                     }
                 }
+                let mut signer_key_id = None;
                 if let Some(ref sig) = manifest_owned.signature {
                     if let Some(ref verifier) = signature_verifier {
                         verifier(&bytes, &manifest_owned, sig).map_err(|reason| {
@@ -890,8 +903,9 @@ impl WasmPluginLoader {
                                 reason,
                             }
                         })?;
+                        signer_key_id = extract_manifest_signer_key_id(&manifest_owned);
                     } else if sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
-                        verify_manifest_ml_dsa_65_signature_with_digest(
+                        let key_id = verify_manifest_ml_dsa_65_signature_with_digest(
                             digest,
                             &manifest_owned,
                             sig,
@@ -910,6 +924,7 @@ impl WasmPluginLoader {
                                 reason,
                             }
                         })?;
+                        signer_key_id = Some(key_id);
                     } else {
                         record_wasm_ledger_event(
                             ledger.as_ref(),
@@ -927,7 +942,10 @@ impl WasmPluginLoader {
                         });
                     }
                 }
-                Ok(())
+                Ok(VerifiedWasmArtifact {
+                    digest,
+                    signer_key_id,
+                })
             })();
             (bytes, res)
         })
@@ -936,8 +954,8 @@ impl WasmPluginLoader {
             WasmHostError::from(err)
                 .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
         })?;
-        verify_res?;
-        Ok(bytes)
+        let verified = verify_res?;
+        Ok((bytes, verified))
     }
 
     /// Async version of [`WasmPluginLoader::compile_file_with_manifest`] that reads the `.wasm`
@@ -962,7 +980,7 @@ impl WasmPluginLoader {
             .read_and_hash_wasm_file_async(path.as_ref(), manifest)
             .await?;
 
-        let bytes = self
+        let (bytes, verified) = self
             .verify_manifest_integrity_with_digest_async(&name, manifest, bytes, digest)
             .await?;
 
@@ -971,12 +989,12 @@ impl WasmPluginLoader {
                 let (bytes, envelope) = self
                     .load_sidecar_envelope_async(&path, &name, bytes, Some(digest))
                     .await?;
-                let verified = self
+                let sidecar_verified = self
                     .verify_envelope_with_digest_async(&name, digest, envelope)
                     .await?;
-                (bytes, verified.signer_key_id)
+                (bytes, sidecar_verified.signer_key_id)
             } else {
-                (bytes, extract_manifest_signer_key_id(manifest))
+                (bytes, verified.signer_key_id)
             };
 
         if let Some(active_digest) = skip_if_digest

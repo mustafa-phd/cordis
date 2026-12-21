@@ -1009,3 +1009,202 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn single_pass_manifest_verification_propagates_signer_key_id_and_rejects_tamper_and_untrusted()
+ {
+    use crate::signature::sign_manifest_ml_dsa_65_signature;
+    use cordis_core::integrity::MlDsa65Keypair;
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let expected_key_id = kp.public_key().key_id();
+    let wasm_bytes = minimal_component_bytes(42);
+    let expected_digest = blake3_hash(&wasm_bytes);
+
+    let base_manifest = WasmPluginManifest::new("single-pass-manifest-plugin")
+        .with_inject(["logger"])
+        .with_allowed_events(["ping"]);
+    let sig = sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_bytes, &base_manifest)
+        .expect("sign manifest");
+    let signed_manifest = base_manifest.with_signature(sig);
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trusted_key(kp.public_key().clone());
+
+    // 1. Sync bytes path propagates digest and signer_key_id without duplicate decode.
+    let compiled_sync = loader
+        .compile_bytes_with_manifest(&signed_manifest, &wasm_bytes)
+        .unwrap();
+    assert_eq!(compiled_sync.digest(), expected_digest);
+    assert_eq!(compiled_sync.signer_key_id(), Some(expected_key_id));
+
+    // 2. Async bytes path propagates digest and signer_key_id.
+    let compiled_async = loader
+        .compile_bytes_with_manifest_async(&signed_manifest, wasm_bytes.clone())
+        .await
+        .unwrap();
+    assert_eq!(compiled_async.digest(), expected_digest);
+    assert_eq!(compiled_async.signer_key_id(), Some(expected_key_id));
+
+    // 3. Sync & async file paths propagate digest and signer_key_id.
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-single-pass-manifest-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wasm_path = dir.join("plugin.wasm");
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let file_loader = loader.clone().with_module_root(&dir);
+    let compiled_file_sync = file_loader
+        .compile_file_with_manifest(&wasm_path, &signed_manifest)
+        .unwrap();
+    assert_eq!(compiled_file_sync.digest(), expected_digest);
+    assert_eq!(compiled_file_sync.signer_key_id(), Some(expected_key_id));
+
+    let compiled_file_async = file_loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &signed_manifest, None)
+        .await
+        .unwrap()
+        .expect("must compile when skip_if_digest is None");
+    assert_eq!(compiled_file_async.digest(), expected_digest);
+    assert_eq!(compiled_file_async.signer_key_id(), Some(expected_key_id));
+
+    // 4. Tampered bytes fail with IntegrityMismatch and record wasm.rejected on ledger.
+    let mut tampered_bytes = wasm_bytes.clone();
+    tampered_bytes.push(0x00);
+    let ledger_before = loader.ledger_len();
+    assert!(matches!(
+        loader.compile_bytes_with_manifest(&signed_manifest, &tampered_bytes),
+        Err(WasmHostError::IntegrityMismatch { .. })
+    ));
+    assert_eq!(loader.ledger_len(), ledger_before + 1);
+    assert!(matches!(
+        loader
+            .compile_bytes_with_manifest_async(&signed_manifest, tampered_bytes)
+            .await,
+        Err(WasmHostError::IntegrityMismatch { .. })
+    ));
+    assert_eq!(loader.ledger_len(), ledger_before + 2);
+
+    // 5. Untrusted key fails with IntegrityMismatch and records wasm.rejected.
+    let untrusted_loader = WasmPluginLoader::with_defaults().unwrap();
+    assert!(matches!(
+        untrusted_loader.compile_bytes_with_manifest(&signed_manifest, &wasm_bytes),
+        Err(WasmHostError::IntegrityMismatch { .. })
+    ));
+    assert_eq!(untrusted_loader.ledger_len(), 1);
+    assert!(untrusted_loader.verify_ledger().is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lazy_module_root_cache_shares_across_clones_does_not_cache_missing_root_and_blocks_escapes()
+ {
+    let base = std::env::temp_dir().join(format!(
+        "cordis-lazy-module-root-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let missing_root = base.join("delayed-root");
+    let other_root = base.join("other-root");
+    let outside_dir = base.join("outside");
+    std::fs::create_dir_all(&other_root).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let wasm_bytes = minimal_component_bytes(77);
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_module_root(&missing_root);
+    let cloned_loader = loader.clone();
+
+    // 1. Before any load, cache is empty and clones share the same Arc<OnceLock<PathBuf>>.
+    assert!(loader.canonical_module_root.get().is_none());
+    assert!(Arc::ptr_eq(
+        &loader.canonical_module_root,
+        &cloned_loader.canonical_module_root
+    ));
+
+    // 2. Missing root fails with CapabilityDenied and MUST NOT cache the error.
+    let plugin_path = missing_root.join("ok.wasm");
+    assert!(matches!(
+        loader.compile_file(&plugin_path),
+        Err(WasmHostError::CapabilityDenied(_))
+    ));
+    assert!(loader.canonical_module_root.get().is_none());
+    assert!(matches!(
+        cloned_loader.compile_file_async(&plugin_path).await,
+        Err(WasmHostError::CapabilityDenied(_))
+    ));
+    assert!(cloned_loader.canonical_module_root.get().is_none());
+
+    // 3. Creating the root directory later allows retry to succeed and populates the shared cache.
+    std::fs::create_dir_all(&missing_root).unwrap();
+    std::fs::write(&plugin_path, &wasm_bytes).unwrap();
+    let expected_canonical = std::fs::canonicalize(&missing_root).unwrap();
+
+    loader.compile_file(&plugin_path).unwrap();
+    assert_eq!(
+        loader.canonical_module_root.get(),
+        Some(&expected_canonical)
+    );
+    assert_eq!(
+        cloned_loader.canonical_module_root.get(),
+        Some(&expected_canonical)
+    );
+
+    // Async load reuses the cached canonical root cleanly.
+    cloned_loader
+        .compile_file_async(&plugin_path)
+        .await
+        .unwrap();
+
+    // 4. Calling with_module_root resets the cache on the new loader without mutating the original.
+    let rebound_loader = loader.clone().with_module_root(&other_root);
+    assert!(rebound_loader.canonical_module_root.get().is_none());
+    assert!(!Arc::ptr_eq(
+        &loader.canonical_module_root,
+        &rebound_loader.canonical_module_root
+    ));
+    assert_eq!(
+        loader.canonical_module_root.get(),
+        Some(&expected_canonical)
+    );
+
+    let other_plugin = other_root.join("other.wasm");
+    std::fs::write(&other_plugin, &wasm_bytes).unwrap();
+    rebound_loader
+        .compile_file_async(&other_plugin)
+        .await
+        .unwrap();
+    assert_eq!(
+        rebound_loader.canonical_module_root.get(),
+        Some(&std::fs::canonicalize(&other_root).unwrap())
+    );
+
+    // 5. Symlink escape outside module_root is STILL rejected even after canonical_module_root is cached.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside_wasm = outside_dir.join("escape.wasm");
+        std::fs::write(&outside_wasm, &wasm_bytes).unwrap();
+        let escape_link = missing_root.join("escape.wasm");
+        symlink(&outside_wasm, &escape_link).unwrap();
+
+        assert!(matches!(
+            loader.compile_file(&escape_link),
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            cloned_loader.compile_file_async(&escape_link).await,
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

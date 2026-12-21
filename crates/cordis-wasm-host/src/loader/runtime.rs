@@ -13,7 +13,7 @@ use cordis_logger::LoggerService;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use wasmtime::component::Linker;
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
 
@@ -28,6 +28,7 @@ pub struct WasmPluginLoader {
     pub(super) fs_scope: Option<WasmFsScope>,
     pub(super) logger: Option<Arc<LoggerService>>,
     pub(super) module_root: Option<PathBuf>,
+    pub(super) canonical_module_root: Arc<OnceLock<PathBuf>>,
     pub(super) allowed_events: Arc<HashSet<String>>,
     pub(super) signature_verifier: Option<WasmSignatureVerifier>,
     pub(super) trust_policy: WasmTrustPolicy,
@@ -96,6 +97,7 @@ impl WasmPluginLoader {
             fs_scope: None,
             logger: None,
             module_root: None,
+            canonical_module_root: Arc::new(OnceLock::new()),
             allowed_events: Arc::new(HashSet::new()),
             signature_verifier: None,
             trust_policy: WasmTrustPolicy::Strict,
@@ -209,6 +211,7 @@ impl WasmPluginLoader {
     /// inside `root`.
     pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.module_root = Some(root.into());
+        self.canonical_module_root = Arc::new(OnceLock::new());
         self
     }
 
