@@ -7,6 +7,7 @@ use super::rpc::{WasmRpcCallerContext, WasmRpcService};
 use crate::abi::{SERVICE_LOGGER, encode_postcard};
 use crate::limits::{StoreDropGuard, StoreDropTracker, WasmResourceLimits};
 use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver};
+use crate::manifest::WasmWasiPolicy;
 use cordis_core::{Context, Inject};
 use cordis_fs::{DirEntry, MkdirOptions, RemoveOptions, StatOptions, WriteOptions, WriteSource};
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
@@ -16,36 +17,78 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::io::{self, AsyncWrite};
 use tokio::sync::mpsc;
 use wasmtime::StoreLimits;
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
+use wasmtime_wasi::clocks::{HostMonotonicClock, HostWallClock};
 use wasmtime_wasi::p2::OutputStream;
 use wasmtime_wasi::p2::pipe::{AsyncWriteStream, SinkOutputStream};
 
 /// Per-write budget reported by WASI output streams backed by [`BoundedStdioStream`].
 const STDIO_WRITE_BUDGET: usize = 64 * 1024;
 
-/// Draining, capacity-bounded WASI stdio capture stream.
+/// Denied wall clock attached to `WasiCtx` when `WasmWasiPolicy::allow_wall_clock` is `false`.
+struct DeniedWallClock;
+
+impl HostWallClock for DeniedWallClock {
+    fn resolution(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// Denied monotonic clock attached to `WasiCtx` when `WasmWasiPolicy::allow_monotonic_clock` is `false`.
+struct DeniedMonotonicClock;
+
+impl HostMonotonicClock for DeniedMonotonicClock {
+    fn resolution(&self) -> u64 {
+        1_000_000_000
+    }
+
+    fn now(&self) -> u64 {
+        0
+    }
+}
+
+#[derive(Default)]
+struct BoundedStdioBuffer {
+    bytes: Vec<u8>,
+    current_line_len: usize,
+}
+
+/// Draining, line- and capacity-bounded WASI stdio capture stream.
 ///
 /// Unlike `wasmtime_wasi::p2::pipe::MemoryOutputPipe`, which retains all historical bytes and
 /// permanently transitions to `StreamError::Closed` once cumulative output reaches `capacity`,
-/// [`BoundedStdioStream`] silently drops excess bytes beyond `capacity` for the current flush
-/// window and resets cleanly on [`Self::drain_bytes`] via `std::mem::take`.
+/// [`BoundedStdioStream`] enforces both `max_line_bytes` (truncating overlong lines without
+/// regex) and `max_buffer_bytes` (silently dropping excess bytes for the current flush window),
+/// resetting cleanly on [`Self::drain_bytes`] via `std::mem::take`.
 #[derive(Clone)]
 struct BoundedStdioStream {
-    buffer: Arc<Mutex<Vec<u8>>>,
-    capacity: usize,
+    buffer: Arc<Mutex<BoundedStdioBuffer>>,
+    max_line_bytes: usize,
+    max_buffer_bytes: usize,
     non_empty: Arc<AtomicBool>,
 }
 
 impl BoundedStdioStream {
-    fn new(capacity: usize) -> Self {
+    fn new(max_line_bytes: usize, max_buffer_bytes: usize) -> Self {
+        let effective_line = max_line_bytes.min(max_buffer_bytes);
         Self {
-            buffer: Arc::new(Mutex::new(Vec::new())),
-            capacity,
+            buffer: Arc::new(Mutex::new(BoundedStdioBuffer::default())),
+            max_line_bytes: effective_line,
+            max_buffer_bytes,
             non_empty: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn disabled() -> Self {
+        Self::new(0, 0)
     }
 
     #[inline]
@@ -54,15 +97,38 @@ impl BoundedStdioStream {
     }
 
     fn write_bytes(&self, bytes: &[u8]) {
-        if self.capacity == 0 || bytes.is_empty() {
+        if self.max_buffer_bytes == 0 || self.max_line_bytes == 0 || bytes.is_empty() {
             return;
         }
         let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-        let remaining = self.capacity.saturating_sub(guard.len());
-        if remaining > 0 {
-            let take = remaining.min(bytes.len());
-            guard.extend_from_slice(&bytes[..take]);
-            self.non_empty.store(true, Ordering::Release);
+        if guard.bytes.len() >= self.max_buffer_bytes {
+            return;
+        }
+        let mut cursor = bytes;
+        while !cursor.is_empty() && guard.bytes.len() < self.max_buffer_bytes {
+            let newline_pos = cursor.iter().position(|&b| b == b'\n');
+            let (segment, has_newline, rest) = match newline_pos {
+                Some(pos) => (&cursor[..pos], true, &cursor[pos + 1..]),
+                None => (cursor, false, &[][..]),
+            };
+            if !segment.is_empty() {
+                let line_remaining = self.max_line_bytes.saturating_sub(guard.current_line_len);
+                let buf_remaining = self.max_buffer_bytes.saturating_sub(guard.bytes.len());
+                let take = segment.len().min(line_remaining).min(buf_remaining);
+                if take > 0 {
+                    guard.bytes.extend_from_slice(&segment[..take]);
+                    guard.current_line_len = guard.current_line_len.saturating_add(take);
+                    self.non_empty.store(true, Ordering::Release);
+                }
+            }
+            if has_newline {
+                if guard.bytes.len() < self.max_buffer_bytes {
+                    guard.bytes.push(b'\n');
+                    self.non_empty.store(true, Ordering::Release);
+                }
+                guard.current_line_len = 0;
+            }
+            cursor = rest;
         }
     }
 
@@ -72,7 +138,8 @@ impl BoundedStdioStream {
         }
         let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
         self.non_empty.store(false, Ordering::Release);
-        std::mem::take(&mut *guard)
+        guard.current_line_len = 0;
+        std::mem::take(&mut guard.bytes)
     }
 }
 
@@ -89,8 +156,8 @@ impl AsyncWrite for BoundedStdioStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.write_bytes(buf);
-        // Always accept all bytes and silently drop excess beyond `capacity` so guests never
-        // observe a broken pipe or closed stream across pooled reuse.
+        // Always accept all bytes and silently drop excess beyond `max_buffer_bytes` so guests
+        // never observe a broken pipe or closed stream across pooled reuse.
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -109,7 +176,7 @@ impl StdoutStream for BoundedStdioStream {
     }
 
     fn p2_stream(&self) -> Box<dyn OutputStream> {
-        if self.capacity == 0 {
+        if self.max_buffer_bytes == 0 || self.max_line_bytes == 0 {
             return Box::new(SinkOutputStream);
         }
         Box::new(AsyncWriteStream::new(
@@ -133,7 +200,8 @@ pub struct WasmStoreState {
     wasi_table: wasmtime_wasi::ResourceTable,
     stdout_stream: BoundedStdioStream,
     stderr_stream: BoundedStdioStream,
-    max_stdio_bytes: usize,
+    max_stdio_line_bytes: usize,
+    max_stdio_buffer_bytes: usize,
     logger: Option<Arc<LoggerService>>,
     plugin_name: Arc<str>,
     ctx: Context,
@@ -161,14 +229,23 @@ impl wasmtime_wasi::WasiView for WasmStoreState {
     }
 }
 
+impl Drop for WasmStoreState {
+    fn drop(&mut self) {
+        // Flush any remaining buffered or partial trailing stdio lines on store teardown.
+        self.flush_stdio();
+    }
+}
+
 impl WasmStoreState {
-    /// Creates a new [`WasmStoreState`] bound to a plugin's `Context` and `Inject`.
+    /// Creates a new [`WasmStoreState`] bound to a plugin's `Context`, `Inject`, and resolved
+    /// [`WasmWasiPolicy`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         plugin_name: Arc<str>,
         ctx: Context,
         inject: Inject,
         limits: &WasmResourceLimits,
+        wasi_policy: &WasmWasiPolicy,
         fs_scope: Option<WasmFsScope>,
         allowed_events: Arc<HashSet<String>>,
         allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
@@ -183,12 +260,53 @@ impl WasmStoreState {
         logger: Option<Arc<LoggerService>>,
     ) -> Self {
         let slot_id = resources.alloc_slot_id();
-        let stdout_stream = BoundedStdioStream::new(limits.max_stdio_bytes);
-        let stderr_stream = BoundedStdioStream::new(limits.max_stdio_bytes);
-        let wasi_ctx = wasmtime_wasi::WasiCtxBuilder::new()
+        let max_stdio_buffer_bytes = wasi_policy
+            .max_stdio_buffer_bytes
+            .unwrap_or(limits.effective_max_stdio_buffer_bytes())
+            .min(limits.effective_max_stdio_buffer_bytes());
+        let max_stdio_line_bytes = wasi_policy
+            .max_stdio_line_bytes
+            .unwrap_or(limits.effective_max_stdio_line_bytes())
+            .min(limits.effective_max_stdio_line_bytes())
+            .min(max_stdio_buffer_bytes);
+
+        let stdout_stream = if wasi_policy.effective_allow_stdout() {
+            BoundedStdioStream::new(max_stdio_line_bytes, max_stdio_buffer_bytes)
+        } else {
+            BoundedStdioStream::disabled()
+        };
+        let stderr_stream = if wasi_policy.effective_allow_stderr() {
+            BoundedStdioStream::new(max_stdio_line_bytes, max_stdio_buffer_bytes)
+        } else {
+            BoundedStdioStream::disabled()
+        };
+
+        // Build WasiCtx strictly from the resolved policy: never inherit host env, host args,
+        // host stdin, or host filesystem preopens.
+        let mut wasi_builder = wasmtime_wasi::WasiCtxBuilder::new();
+        wasi_builder
             .stdout(stdout_stream.clone())
-            .stderr(stderr_stream.clone())
-            .build();
+            .stderr(stderr_stream.clone());
+        if !wasi_policy.args.is_empty() {
+            wasi_builder.args(&wasi_policy.args);
+        }
+        if !wasi_policy.env.is_empty() {
+            let mut sorted_env: Vec<(&str, &str)> = wasi_policy
+                .env
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            sorted_env.sort_unstable_by_key(|(k, _)| *k);
+            wasi_builder.envs(&sorted_env);
+        }
+        if !wasi_policy.allow_wall_clock {
+            wasi_builder.wall_clock(DeniedWallClock);
+        }
+        if !wasi_policy.allow_monotonic_clock {
+            wasi_builder.monotonic_clock(DeniedMonotonicClock);
+        }
+        let wasi_ctx = wasi_builder.build();
+
         let caller_context = Arc::new(WasmRpcCallerContext {
             owner_id: Some(ctx.fiber().id()),
             plugin_name: Some(Arc::clone(&plugin_name)),
@@ -213,7 +331,8 @@ impl WasmStoreState {
             wasi_table: wasmtime_wasi::ResourceTable::new(),
             stdout_stream,
             stderr_stream,
-            max_stdio_bytes: limits.max_stdio_bytes,
+            max_stdio_line_bytes,
+            max_stdio_buffer_bytes,
             logger,
             plugin_name,
             ctx,
@@ -252,11 +371,11 @@ impl WasmStoreState {
         kind: LoggerType,
         level: u8,
         bytes: &[u8],
+        max_line_bytes: usize,
     ) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || max_line_bytes == 0 {
             return;
         }
-        let text = String::from_utf8_lossy(bytes);
         let mut bindings = BTreeMap::new();
         bindings.insert(
             "plugin".to_owned(),
@@ -266,16 +385,31 @@ impl WasmStoreState {
             "stream".to_owned(),
             LogValue::String(stream_name.to_owned()),
         );
-        for line in text.lines() {
+
+        // Split strictly on newline bytes without regex, preserving any trailing partial line.
+        let mut start = 0usize;
+        while start < bytes.len() {
+            let (line_end, next_start) = match bytes[start..].iter().position(|&b| b == b'\n') {
+                Some(rel) => (start + rel, start + rel + 1),
+                None => (bytes.len(), bytes.len()),
+            };
+            let mut slice = &bytes[start..line_end];
+            if slice.last() == Some(&b'\r') {
+                slice = &slice[..slice.len() - 1];
+            }
+            let lossy = String::from_utf8_lossy(slice);
+            let end = lossy.floor_char_boundary(max_line_bytes);
+            let bounded = &lossy[..end];
             logger.log_with_bindings(
                 kind,
                 level,
-                vec![LogValue::String(line.to_owned())],
+                vec![LogValue::String(bounded.to_owned())],
                 plugin_name,
                 None,
                 None,
                 &bindings,
             );
+            start = next_start;
         }
     }
 
@@ -300,6 +434,7 @@ impl WasmStoreState {
                 LoggerType::Info,
                 LoggerLevel::Info.as_u8(),
                 &stdout_bytes,
+                self.max_stdio_line_bytes,
             );
             Self::emit_stdio_lines(
                 &logger,
@@ -308,6 +443,7 @@ impl WasmStoreState {
                 LoggerType::Error,
                 LoggerLevel::Error.as_u8(),
                 &stderr_bytes,
+                self.max_stdio_line_bytes,
             );
         }
     }
@@ -321,7 +457,7 @@ impl WasmStoreState {
         let stdout_bytes = self.stdout_stream.drain_bytes();
         let stderr_bytes = self.stderr_stream.drain_bytes();
 
-        let excerpt = if stderr_bytes.is_empty() || self.max_stdio_bytes == 0 {
+        let excerpt = if stderr_bytes.is_empty() || self.max_stdio_buffer_bytes == 0 {
             None
         } else {
             let lossy = String::from_utf8_lossy(&stderr_bytes);
@@ -329,7 +465,7 @@ impl WasmStoreState {
             if trimmed.is_empty() {
                 None
             } else {
-                let end = trimmed.floor_char_boundary(self.max_stdio_bytes);
+                let end = trimmed.floor_char_boundary(self.max_stdio_buffer_bytes);
                 let bounded = trimmed[..end].trim_end();
                 (!bounded.is_empty()).then(|| bounded.to_owned())
             }
@@ -345,6 +481,7 @@ impl WasmStoreState {
                 LoggerType::Info,
                 LoggerLevel::Info.as_u8(),
                 &stdout_bytes,
+                self.max_stdio_line_bytes,
             );
             Self::emit_stdio_lines(
                 &logger,
@@ -353,6 +490,7 @@ impl WasmStoreState {
                 LoggerType::Error,
                 LoggerLevel::Error.as_u8(),
                 &stderr_bytes,
+                self.max_stdio_line_bytes,
             );
         }
 

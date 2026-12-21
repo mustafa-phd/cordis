@@ -15,7 +15,8 @@ use cordis_fs::{Fs, FsProvider};
 use cordis_wasm_host::{
     WasmFsScope, WasmHostError, WasmManifestLimits, WasmManifestSignature, WasmPluginConfig,
     WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmRpcService,
-    WasmSignatureVerifier, WasmTrustPolicy, decode_postcard, encode_postcard, sha256_hex,
+    WasmSignatureVerifier, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard,
+    encode_postcard, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -975,4 +976,199 @@ async fn guest_config_schema_roundtrips_and_inspect_guest_schema_works_with_lega
             .expect("legacy plugin without config-schema must succeed")
             .is_none()
     );
+}
+
+#[test]
+fn wasi_policy_validation_rejects_zero_stdio_limits_and_invalid_entries() {
+    // Default WasmWasiPolicy is strictly deny-by-default.
+    let default_policy = WasmWasiPolicy::default();
+    assert_eq!(default_policy.stdio_mode, WasmWasiStdioMode::Drop);
+    assert!(!default_policy.allow_stdout);
+    assert!(!default_policy.allow_stderr);
+    assert!(!default_policy.effective_allow_stdout());
+    assert!(!default_policy.effective_allow_stderr());
+    assert!(default_policy.env.is_empty());
+    assert!(default_policy.args.is_empty());
+    assert!(!default_policy.allow_wall_clock);
+    assert!(!default_policy.allow_monotonic_clock);
+    assert!(default_policy.validate().is_ok());
+
+    // Zero-byte stdio limits on WasmWasiPolicy fail with InvalidManifest.
+    let bad_policies = [
+        WasmWasiPolicy::bounded_logger().with_max_stdio_line_bytes(0),
+        WasmWasiPolicy::bounded_logger().with_max_stdio_buffer_bytes(0),
+        WasmWasiPolicy::bounded_logger()
+            .with_max_stdio_line_bytes(1024)
+            .with_max_stdio_buffer_bytes(512),
+        WasmWasiPolicy::new().with_env("   ", "val"),
+        WasmWasiPolicy::new().with_env("BAD=KEY", "val"),
+        WasmWasiPolicy::new().with_env("BAD\0KEY", "val"),
+        WasmWasiPolicy::new().with_env("OK_KEY", "bad\0val"),
+        WasmWasiPolicy::new().with_arg("bad\0arg"),
+    ];
+    for policy in bad_policies {
+        let manifest = WasmPluginManifest::new("bad-wasi").with_wasi(policy);
+        assert!(
+            matches!(manifest.validate(), Err(WasmHostError::InvalidManifest(_))),
+            "expected invalid WASI policy to be rejected"
+        );
+    }
+
+    // Zero-byte and inconsistent stdio limits on WasmManifestLimits fail with InvalidManifest.
+    for limits in [
+        WasmManifestLimits {
+            max_stdio_line_bytes: Some(0),
+            ..WasmManifestLimits::default()
+        },
+        WasmManifestLimits {
+            max_stdio_buffer_bytes: Some(0),
+            ..WasmManifestLimits::default()
+        },
+        WasmManifestLimits {
+            max_stdio_line_bytes: Some(2048),
+            max_stdio_buffer_bytes: Some(1024),
+            ..WasmManifestLimits::default()
+        },
+    ] {
+        let manifest = WasmPluginManifest::new("bad-stdio-limits").with_limits(limits);
+        assert!(matches!(
+            manifest.validate(),
+            Err(WasmHostError::InvalidManifest(_))
+        ));
+    }
+
+    // Postcard round-trip preserves both `wasi: None` and explicit `wasi: Some(...)`.
+    let legacy_manifest = WasmPluginManifest::new("legacy-plugin").with_inject(["logger"]);
+    assert!(legacy_manifest.wasi.is_none());
+    let encoded_legacy = encode_postcard(&legacy_manifest).unwrap();
+    let decoded_legacy: WasmPluginManifest = decode_postcard(&encoded_legacy).unwrap();
+    assert_eq!(decoded_legacy, legacy_manifest);
+
+    let full_manifest = WasmPluginManifest::new("wasi-plugin").with_wasi(
+        WasmWasiPolicy::bounded_logger()
+            .with_env("MODE", "prod")
+            .with_arg("--strict")
+            .with_wall_clock(true)
+            .with_monotonic_clock(true)
+            .with_max_stdio_line_bytes(512)
+            .with_max_stdio_buffer_bytes(4096),
+    );
+    assert!(full_manifest.validate().is_ok());
+    let encoded_full = encode_postcard(&full_manifest).unwrap();
+    let decoded_full: WasmPluginManifest = decode_postcard(&encoded_full).unwrap();
+    assert_eq!(decoded_full, full_manifest);
+}
+
+#[test]
+fn wasi_policy_clamps_manifest_capabilities_and_limits_to_host_ceilings() {
+    let host_limits = WasmResourceLimits {
+        max_stdio_line_bytes: 256,
+        max_stdio_buffer_bytes: 1024,
+        max_wasi_env_entries: 2,
+        max_wasi_args: 2,
+        wasi_allow_stdout: true,
+        wasi_allow_stderr: true,
+        wasi_allow_env: true,
+        wasi_allow_args: true,
+        wasi_allow_wall_clock: true,
+        wasi_allow_monotonic_clock: false,
+        ..WasmResourceLimits::default()
+    };
+    let host_policy = WasmWasiPolicy::bounded_logger()
+        .with_env("ALLOWED_A", "host-a")
+        .with_env("ALLOWED_B", "host-b")
+        .with_args(["--ok", "--verbose"])
+        .with_wall_clock(true)
+        .with_monotonic_clock(true) // clamped to false by host_limits.wasi_allow_monotonic_clock
+        .with_max_stdio_line_bytes(128)
+        .with_max_stdio_buffer_bytes(512);
+
+    let loader = WasmPluginLoader::new(host_limits)
+        .unwrap()
+        .with_wasi_policy(host_policy);
+
+    assert!(loader.wasi_policy().allow_wall_clock);
+    assert!(!loader.wasi_policy().allow_monotonic_clock);
+    assert_eq!(loader.wasi_policy().max_stdio_line_bytes, Some(128));
+    assert_eq!(loader.wasi_policy().max_stdio_buffer_bytes, Some(512));
+
+    // Manifest trying to exceed every ceiling is clamped down.
+    let escalating_manifest = WasmPluginManifest::new("escalate").with_wasi(
+        WasmWasiPolicy::bounded_logger()
+            .with_env("ALLOWED_A", "plugin-a")
+            .with_env("FORBIDDEN_KEY", "secret")
+            .with_args(["--ok", "--forbidden", "--verbose"])
+            .with_wall_clock(true)
+            .with_monotonic_clock(true)
+            .with_max_stdio_line_bytes(8192)
+            .with_max_stdio_buffer_bytes(65536),
+    );
+    let resolved = loader
+        .resolve_manifest_wasi_policy(&escalating_manifest)
+        .unwrap();
+    assert_eq!(resolved.stdio_mode, WasmWasiStdioMode::BoundedLogger);
+    assert!(resolved.effective_allow_stdout());
+    assert!(resolved.effective_allow_stderr());
+    assert!(resolved.allow_wall_clock);
+    assert!(!resolved.allow_monotonic_clock);
+    assert_eq!(resolved.max_stdio_line_bytes, Some(128));
+    assert_eq!(resolved.max_stdio_buffer_bytes, Some(512));
+    assert_eq!(resolved.env.len(), 1);
+    assert_eq!(
+        resolved.env.get("ALLOWED_A").map(String::as_str),
+        Some("plugin-a")
+    );
+    assert!(!resolved.env.contains_key("FORBIDDEN_KEY"));
+    assert_eq!(
+        resolved.args,
+        vec!["--ok".to_owned(), "--verbose".to_owned()]
+    );
+
+    // Manifest tightening below host ceiling is respected.
+    let tighter_manifest = WasmPluginManifest::new("tighter").with_wasi(
+        WasmWasiPolicy::bounded_logger()
+            .with_stdout(false)
+            .with_stderr(true)
+            .with_wall_clock(false)
+            .with_max_stdio_line_bytes(64)
+            .with_max_stdio_buffer_bytes(256),
+    );
+    let resolved_tight = loader
+        .resolve_manifest_wasi_policy(&tighter_manifest)
+        .unwrap();
+    assert!(!resolved_tight.effective_allow_stdout());
+    assert!(resolved_tight.effective_allow_stderr());
+    assert!(!resolved_tight.allow_wall_clock);
+    assert_eq!(resolved_tight.max_stdio_line_bytes, Some(64));
+    assert_eq!(resolved_tight.max_stdio_buffer_bytes, Some(256));
+
+    // Host policy set to Drop prevents any manifest from enabling stdio capture.
+    let drop_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_wasi_policy(WasmWasiPolicy::default());
+    let wants_logs =
+        WasmPluginManifest::new("wants-logs").with_wasi(WasmWasiPolicy::bounded_logger());
+    let resolved_drop = drop_loader
+        .resolve_manifest_wasi_policy(&wants_logs)
+        .unwrap();
+    assert_eq!(resolved_drop.stdio_mode, WasmWasiStdioMode::Drop);
+    assert!(!resolved_drop.effective_allow_stdout());
+    assert!(!resolved_drop.effective_allow_stderr());
+
+    // Manifest omitting `wasi` inherits safe backward-compatible defaults from default loader.
+    let default_loader = WasmPluginLoader::with_defaults().unwrap();
+    let no_wasi_manifest = WasmPluginManifest::new("no-wasi");
+    let resolved_default = default_loader
+        .resolve_manifest_wasi_policy(&no_wasi_manifest)
+        .unwrap();
+    assert_eq!(
+        resolved_default.stdio_mode,
+        WasmWasiStdioMode::BoundedLogger
+    );
+    assert!(resolved_default.effective_allow_stdout());
+    assert!(resolved_default.effective_allow_stderr());
+    assert!(!resolved_default.allow_wall_clock);
+    assert!(!resolved_default.allow_monotonic_clock);
+    assert!(resolved_default.env.is_empty());
+    assert!(resolved_default.args.is_empty());
 }

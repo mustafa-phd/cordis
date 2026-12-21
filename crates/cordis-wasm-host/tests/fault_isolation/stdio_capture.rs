@@ -4,8 +4,8 @@ use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_logger::{LogValue, LoggerService, LoggerType};
 use cordis_wasm_host::{
     FsWatchEvent, FsWatchEventKind, HttpRequestEnvelope, SERVICE_LOGGER, WasmLifecycleStage,
-    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmTrapKind,
-    WasmTrustPolicy,
+    WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits,
+    WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode,
 };
 
 fn escape_wat_bytes(bytes: &[u8]) -> String {
@@ -1075,4 +1075,412 @@ async fn zero_max_stdio_bytes_discards_writes_without_closing_or_trapping() {
     assert!(logger.buffer_snapshot().is_empty());
 
     fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn manifest_wasi_policy_enforces_stdio_mode_per_line_truncation_and_partial_trailing_line() {
+    let logger = Arc::new(LoggerService::new());
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_logger(Arc::clone(&logger));
+
+    // 1. Long line without newline + second line + partial trailing line (no final newline).
+    let long_line = "A".repeat(120);
+    let init_stdout = format!("{long_line}\nsecond-line\ntrailing-partial");
+    let wasm = build_wasi_stdio_v1_plugin(
+        init_stdout.as_bytes(),
+        b"stderr-partial-no-newline",
+        false,
+        b"",
+        b"",
+        false,
+        b"",
+        false,
+    );
+
+    let manifest = WasmPluginManifest::new("line-trunc-plugin").with_wasi(
+        WasmWasiPolicy::bounded_logger()
+            .with_max_stdio_line_bytes(16)
+            .with_max_stdio_buffer_bytes(128),
+    );
+    let compiled = loader
+        .compile_bytes_with_manifest(&manifest, &wasm)
+        .expect("compile");
+    let comp = loader
+        .into_component_with_manifest(compiled, &manifest, None)
+        .expect("component");
+
+    let ctx = Context::new();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .expect("mount");
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let records = logger.buffer_snapshot();
+    assert_eq!(
+        records.len(),
+        4,
+        "expected 3 stdout lines (including partial trailing) + 1 stderr line"
+    );
+    assert_eq!(records[0].kind, LoggerType::Info);
+    assert_eq!(records[0].args, vec![LogValue::String("A".repeat(16))]);
+    assert_eq!(
+        records[0].bindings.get("plugin"),
+        Some(&LogValue::String("line-trunc-plugin".to_owned()))
+    );
+    assert_eq!(
+        records[0].bindings.get("stream"),
+        Some(&LogValue::String("stdout".to_owned()))
+    );
+    assert_eq!(
+        records[1].args,
+        vec![LogValue::String("second-line".to_owned())]
+    );
+    assert_eq!(
+        records[2].args,
+        vec![LogValue::String("trailing-partial".to_owned())]
+    );
+    assert_eq!(records[3].kind, LoggerType::Error);
+    assert_eq!(
+        records[3].args,
+        vec![LogValue::String("stderr-partial-n".to_owned())]
+    );
+    assert_eq!(
+        records[3].bindings.get("stream"),
+        Some(&LogValue::String("stderr".to_owned()))
+    );
+    fiber.dispose().await.unwrap();
+
+    // 2. StdioMode::Drop suppresses all stdout/stderr records cleanly without blocking.
+    let drop_logger = Arc::new(LoggerService::new());
+    let drop_loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_logger(Arc::clone(&drop_logger));
+    let drop_manifest = WasmPluginManifest::new("drop-stdio-plugin")
+        .with_wasi(WasmWasiPolicy::new().with_stdio_mode(WasmWasiStdioMode::Drop));
+    let compiled_drop = drop_loader
+        .compile_bytes_with_manifest(&drop_manifest, &wasm)
+        .expect("compile");
+    let comp_drop = drop_loader
+        .into_component_with_manifest(compiled_drop, &drop_manifest, None)
+        .expect("component");
+    let fiber_drop = ctx
+        .components()
+        .use_component_with(
+            comp_drop,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .expect("mount");
+    assert_eq!(fiber_drop.settle().await, FiberSnapshot::Active);
+    assert!(
+        drop_logger.buffer_snapshot().is_empty(),
+        "Drop stdio mode must not forward stdout or stderr to LoggerService"
+    );
+    fiber_drop.dispose().await.unwrap();
+}
+
+/// Builds a Component Model v0.1.0 plugin that queries `wasi:cli/environment@0.2.0`
+/// (`get-environment`, `get-arguments`), `wasi:clocks/wall-clock@0.2.0` (`now`), and
+/// `wasi:clocks/monotonic-clock@0.2.0` (`now`), returning a 24-byte little-endian struct
+/// from `lifecycle.init`:
+/// - `[0..4]`: env count (`u32`)
+/// - `[4..8]`: arg count (`u32`)
+/// - `[8..16]`: wall-clock seconds (`u64`)
+/// - `[16..24]`: monotonic-clock nanoseconds (`u64`)
+fn build_wasi_env_args_clocks_probe_plugin() -> Vec<u8> {
+    let wat = r#"
+(component
+  (import "wasi:cli/environment@0.2.0" (instance $cli_env
+    (export "get-environment" (func (result (list (tuple string string)))))
+    (export "get-arguments" (func (result (list string))))
+  ))
+  (import "wasi:clocks/wall-clock@0.2.0" (instance $wall_clock
+    (type $datetime (record (field "seconds" u64) (field "nanoseconds" u32)))
+    (export "datetime" (type $datetime_t (eq $datetime)))
+    (export "now" (func (result $datetime_t)))
+  ))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono_clock
+    (export "now" (func (result u64)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 4)
+    (global $bump (mut i32) (i32.const 65536))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $cli_env "get-environment" (func $get_env))
+  (alias export $cli_env "get-arguments" (func $get_args))
+  (alias export $wall_clock "now" (func $wall_now))
+  (alias export $mono_clock "now" (func $mono_now))
+
+  (core func $core_get_env (canon lower (func $get_env) (memory $memory) (realloc $realloc)))
+  (core func $core_get_args (canon lower (func $get_args) (memory $memory) (realloc $realloc)))
+  (core func $core_wall_now (canon lower (func $wall_now) (memory $memory)))
+  (core func $core_mono_now (canon lower (func $mono_now)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 4))
+    (import "env" "get_env" (func $get_env (param i32)))
+    (import "env" "get_args" (func $get_args (param i32)))
+    (import "env" "wall_now" (func $wall_now (param i32)))
+    (import "env" "mono_now" (func $mono_now (result i64)))
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      ;; get_env writes (ptr: i32, len: i32) at 1024
+      (call $get_env (i32.const 1024))
+      ;; get_args writes (ptr: i32, len: i32) at 1040
+      (call $get_args (i32.const 1040))
+      ;; wall_now writes (seconds: i64, nanoseconds: i32) at 1056
+      (call $wall_now (i32.const 1056))
+
+      ;; Output payload at 2048 (24 bytes):
+      ;; [0..4] = env_count, [4..8] = args_count, [8..16] = wall_seconds, [16..24] = mono_ns
+      (i32.store (i32.const 2048) (i32.load (i32.const 1028)))
+      (i32.store (i32.const 2052) (i32.load (i32.const 1044)))
+      (i64.store (i32.const 2056) (i64.load (i32.const 1056)))
+      (i64.store (i32.const 2064) (call $mono_now))
+
+      ;; Return Ok(bytes[2048..2072])
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 2048))
+      (i32.store (i32.const 264) (i32.const 24))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "get_env" (func $core_get_env))
+      (export "get_args" (func $core_get_args))
+      (export "wall_now" (func $core_wall_now))
+      (export "mono_now" (func $core_mono_now))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    wat::parse_str(wat).expect("valid WASI env/args/clocks probe component WAT")
+}
+
+fn decode_probe_output(bytes: &[u8]) -> (u32, u32, u64, u64) {
+    assert_eq!(bytes.len(), 24, "expected 24-byte probe output");
+    let env_count = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let arg_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let wall_secs = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let mono_ns = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    (env_count, arg_count, wall_secs, mono_ns)
+}
+
+#[tokio::test]
+async fn manifest_wasi_policy_enforces_env_args_isolation_and_clock_policy() {
+    let wasm = build_wasi_env_args_clocks_probe_plugin();
+    let ctx = Context::new();
+
+    // 1. Default loader (no host env/args inherited, clocks denied by default).
+    let default_loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let default_manifest = WasmPluginManifest::new("isolated-plugin");
+    let obs1 = WasmPluginObserver::new();
+    let comp1 = default_loader
+        .into_component_with_manifest(
+            default_loader
+                .compile_bytes_with_manifest(&default_manifest, &wasm)
+                .unwrap(),
+            &default_manifest,
+            Some(obs1.clone()),
+        )
+        .unwrap();
+    let f1 = ctx
+        .components()
+        .use_component_with(
+            comp1,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(f1.settle().await, FiberSnapshot::Active);
+    let (env_count, arg_count, wall_secs, mono_ns) =
+        decode_probe_output(obs1.latest_handle().unwrap().init_output_bytes());
+    assert_eq!(env_count, 0, "must never inherit host process env");
+    assert_eq!(arg_count, 0, "must never inherit host process args");
+    assert_eq!(wall_secs, 0, "wall clock must be zeroed when denied");
+    assert_eq!(mono_ns, 0, "monotonic clock must be zeroed when denied");
+    f1.dispose().await.unwrap();
+
+    // 2. Host ceiling permits clocks + manifest supplies explicit env & args.
+    let clock_loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_wasi_policy(
+            WasmWasiPolicy::bounded_logger()
+                .with_wall_clock(true)
+                .with_monotonic_clock(true),
+        );
+    let explicit_manifest = WasmPluginManifest::new("explicit-wasi-plugin").with_wasi(
+        WasmWasiPolicy::bounded_logger()
+            .with_env("APP_MODE", "staging")
+            .with_args(["--mode", "fast"])
+            .with_wall_clock(true)
+            .with_monotonic_clock(true),
+    );
+    let obs2 = WasmPluginObserver::new();
+    let comp2 = clock_loader
+        .into_component_with_manifest(
+            clock_loader
+                .compile_bytes_with_manifest(&explicit_manifest, &wasm)
+                .unwrap(),
+            &explicit_manifest,
+            Some(obs2.clone()),
+        )
+        .unwrap();
+    let f2 = ctx
+        .components()
+        .use_component_with(
+            comp2,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(f2.settle().await, FiberSnapshot::Active);
+    let (env_count, arg_count, wall_secs, mono_ns) =
+        decode_probe_output(obs2.latest_handle().unwrap().init_output_bytes());
+    assert_eq!(env_count, 1, "must expose exact manifest env entries only");
+    assert_eq!(arg_count, 2, "must expose exact manifest args only");
+    assert!(
+        wall_secs > 0,
+        "wall clock must report host time when allowed"
+    );
+    assert!(
+        mono_ns > 0,
+        "monotonic clock must report host time when allowed"
+    );
+    f2.dispose().await.unwrap();
+
+    // 3. Manifest requesting clocks on a loader whose ceiling denies clocks still receives 0.
+    let obs3 = WasmPluginObserver::new();
+    let comp3 = default_loader
+        .into_component_with_manifest(
+            default_loader
+                .compile_bytes_with_manifest(&explicit_manifest, &wasm)
+                .unwrap(),
+            &explicit_manifest,
+            Some(obs3.clone()),
+        )
+        .unwrap();
+    let f3 = ctx
+        .components()
+        .use_component_with(
+            comp3,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(f3.settle().await, FiberSnapshot::Active);
+    let (env_count, arg_count, wall_secs, mono_ns) =
+        decode_probe_output(obs3.latest_handle().unwrap().init_output_bytes());
+    assert_eq!(env_count, 1);
+    assert_eq!(arg_count, 2);
+    assert_eq!(
+        wall_secs, 0,
+        "manifest cannot enable wall clock above host ceiling"
+    );
+    assert_eq!(
+        mono_ns, 0,
+        "manifest cannot enable monotonic clock above host ceiling"
+    );
+    f3.dispose().await.unwrap();
+}
+
+#[test]
+fn selective_wasi_linker_rejects_filesystem_and_sockets_imports() {
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    // Component importing wasi:filesystem/preopens@0.2.0 must fail to link.
+    let fs_wat = r#"
+(component
+  (import "wasi:filesystem/types@0.2.0" (instance $fs_types
+    (export "descriptor" (type $descriptor (sub resource)))
+  ))
+  (alias export $fs_types "descriptor" (type $desc_t))
+  (import "wasi:filesystem/preopens@0.2.0" (instance $preopens
+    (export "descriptor" (type $desc_alias (eq $desc_t)))
+    (export "get-directories" (func (result (list (tuple (own $desc_alias) string)))))
+  ))
+)
+"#;
+    let fs_wasm = wat::parse_str(fs_wat).expect("valid fs-import component WAT");
+    assert!(
+        loader.compile_bytes("raw-wasi-fs", &fs_wasm).is_err(),
+        "wasi:filesystem/* must not be linked"
+    );
+
+    // Component importing wasi:sockets/instance-network@0.2.0 must fail to link.
+    let net_wat = r#"
+(component
+  (import "wasi:sockets/network@0.2.0" (instance $net_types
+    (export "network" (type $network (sub resource)))
+  ))
+  (alias export $net_types "network" (type $net_t))
+  (import "wasi:sockets/instance-network@0.2.0" (instance $inst_net
+    (export "network" (type $net_alias (eq $net_t)))
+    (export "instance-network" (func (result (own $net_alias))))
+  ))
+)
+"#;
+    let net_wasm = wat::parse_str(net_wat).expect("valid sockets-import component WAT");
+    assert!(
+        loader.compile_bytes("raw-wasi-sockets", &net_wasm).is_err(),
+        "wasi:sockets/* must not be linked"
+    );
 }

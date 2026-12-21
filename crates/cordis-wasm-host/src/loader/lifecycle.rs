@@ -16,7 +16,7 @@ use crate::host::{
     WasmStoreState,
 };
 use crate::limits::WasmResourceLimits;
-use crate::manifest::{WasmConfigSchema, WasmPluginManifest};
+use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy};
 use cordis_core::{Component, ComponentRegistry, Context, CoreError, EffectOutput, Fiber, Inject};
 use futures_util::future::join_all;
 use std::collections::HashSet;
@@ -45,6 +45,7 @@ impl WasmPluginLoader {
             schema_ctx,
             Inject::default(),
             &self.limits,
+            &self.wasi_policy,
             None,
             Arc::new(HashSet::new()),
             None,
@@ -204,6 +205,7 @@ impl WasmPluginLoader {
             compiled,
             inject,
             self.limits.clone(),
+            self.wasi_policy.clone(),
             self.fs_scope.clone(),
             Arc::clone(&self.allowed_events),
             None,
@@ -229,6 +231,7 @@ impl WasmPluginLoader {
     ) -> Result<Component, WasmHostError> {
         manifest.validate()?;
         let limits = self.resolve_manifest_limits(manifest)?;
+        let wasi_policy = self.resolve_manifest_wasi_policy_with_limits(manifest, &limits)?;
         let fs_scope = self.resolve_manifest_fs_scope(manifest)?;
         let allowed_events = Arc::new(manifest.allowed_events.clone());
         let allowed_outbound_hosts = Arc::new(OutboundHostMatcher::compile(
@@ -245,6 +248,7 @@ impl WasmPluginLoader {
             compiled,
             inject,
             limits,
+            wasi_policy,
             fs_scope,
             allowed_events,
             Some(allowed_outbound_hosts),
@@ -261,6 +265,7 @@ impl WasmPluginLoader {
         compiled: CompiledWasmPlugin,
         inject: Inject,
         limits: WasmResourceLimits,
+        wasi_policy: WasmWasiPolicy,
         fs_scope: Option<WasmFsScope>,
         allowed_events: Arc<HashSet<String>>,
         allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
@@ -284,6 +289,7 @@ impl WasmPluginLoader {
             let engine = engine.clone();
             let logger = logger.clone();
             let limits = limits.clone();
+            let wasi_policy = wasi_policy.clone();
             let fs_scope = fs_scope.clone();
             let allowed_events = Arc::clone(&allowed_events);
             let allowed_outbound_hosts = allowed_outbound_hosts.clone();
@@ -333,6 +339,7 @@ impl WasmPluginLoader {
                     ctx: ctx.clone(),
                     inject: inject_for_exec,
                     limits: limits.clone(),
+                    wasi_policy,
                     fs_scope,
                     logger,
                     allowed_events,

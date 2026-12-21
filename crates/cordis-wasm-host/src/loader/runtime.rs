@@ -6,7 +6,7 @@ use super::helpers::{
 use crate::error::WasmHostError;
 use crate::host::{Plugin, WasmFsScope, WasmStoreState, v2};
 use crate::limits::WasmResourceLimits;
-use crate::manifest::WasmPluginManifest;
+use crate::manifest::{WasmPluginManifest, WasmWasiPolicy};
 use crate::signature::{WasmTrustPolicy, WasmTrustStore};
 use cordis_core::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
 use cordis_logger::LoggerService;
@@ -17,6 +17,38 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use wasmtime::component::Linker;
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
 
+/// Links the curated WASI Preview 2 interface subset supported by Cordis plugins:
+/// - `wasi:io/{error,poll,streams}`
+/// - `wasi:clocks/{wall-clock,monotonic-clock}`
+/// - `wasi:random/{random,insecure,insecure-seed}`
+/// - `wasi:cli/{stdin,stdout,stderr,environment,exit,terminal-*}`
+///
+/// Deliberately excludes `wasi:filesystem/*` and `wasi:sockets/*` because Cordis mediates
+/// filesystem and network capabilities exclusively through `cordis-fs` and `cordis-http`.
+fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
+    use wasmtime_wasi::cli::{WasiCli, WasiCliView};
+    use wasmtime_wasi::p2::bindings::{cli, random};
+    use wasmtime_wasi::random::{WasiRandom, WasiRandomView};
+
+    // Links wasi:io/{error,poll,streams}, wasi:clocks/{wall-clock,monotonic-clock},
+    // wasi:random/random, and wasi:cli/{stdin,stdout,stderr}.
+    wasmtime_wasi::p2::add_to_linker_proxy_interfaces_async(linker)?;
+
+    random::insecure::add_to_linker::<WasmStoreState, WasiRandom>(linker, WasiRandomView::random)?;
+    random::insecure_seed::add_to_linker::<WasmStoreState, WasiRandom>(
+        linker,
+        WasiRandomView::random,
+    )?;
+    cli::environment::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
+    cli::exit::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
+    cli::terminal_input::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
+    cli::terminal_output::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
+    cli::terminal_stdin::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
+    cli::terminal_stdout::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
+    cli::terminal_stderr::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
+    Ok(())
+}
+
 /// Compiles and loads sandboxed WebAssembly Component Model plugins into
 /// `cordis-core::Component` values compatible with `ComponentRegistry::use_component_with`
 /// and `ComponentRegistry::replace`.
@@ -25,6 +57,7 @@ pub struct WasmPluginLoader {
     pub(super) engine: Engine,
     pub(super) linker: Arc<Linker<WasmStoreState>>,
     pub(super) limits: WasmResourceLimits,
+    pub(super) wasi_policy: WasmWasiPolicy,
     pub(super) fs_scope: Option<WasmFsScope>,
     pub(super) logger: Option<Arc<LoggerService>>,
     pub(super) module_root: Option<PathBuf>,
@@ -78,7 +111,7 @@ impl WasmPluginLoader {
 
         let engine = Engine::new(&config)?;
         let mut linker = Linker::<WasmStoreState>::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        add_selective_wasi_to_linker_async(&mut linker)?;
         Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| state)?;
         v2::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| {
             state
@@ -89,11 +122,27 @@ impl WasmPluginLoader {
             spawn_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
         }
 
+        let default_wasi = WasmWasiPolicy::bounded_logger();
+        let wasi_policy = default_wasi.clamp_to(
+            &default_wasi,
+            limits.wasi_allow_stdout,
+            limits.wasi_allow_stderr,
+            limits.wasi_allow_env,
+            limits.wasi_allow_args,
+            limits.wasi_allow_wall_clock,
+            limits.wasi_allow_monotonic_clock,
+            limits.max_wasi_env_entries,
+            limits.max_wasi_args,
+            limits.effective_max_stdio_line_bytes(),
+            limits.effective_max_stdio_buffer_bytes(),
+        );
+
         let cache_capacity = limits.max_cached_components;
         Ok(Self {
             engine,
             linker: Arc::new(linker),
             limits,
+            wasi_policy,
             fs_scope: None,
             logger: None,
             module_root: None,
@@ -207,6 +256,30 @@ impl WasmPluginLoader {
         self.logger.as_ref()
     }
 
+    /// Configures the default host [`WasmWasiPolicy`] acting as both the fallback policy for
+    /// plugins without `manifest.wasi` and the host capability ceiling for manifest policies.
+    pub fn with_wasi_policy(mut self, policy: WasmWasiPolicy) -> Self {
+        self.wasi_policy = policy.clamp_to(
+            &policy,
+            self.limits.wasi_allow_stdout,
+            self.limits.wasi_allow_stderr,
+            self.limits.wasi_allow_env,
+            self.limits.wasi_allow_args,
+            self.limits.wasi_allow_wall_clock,
+            self.limits.wasi_allow_monotonic_clock,
+            self.limits.max_wasi_env_entries,
+            self.limits.max_wasi_args,
+            self.limits.effective_max_stdio_line_bytes(),
+            self.limits.effective_max_stdio_buffer_bytes(),
+        );
+        self
+    }
+
+    /// Returns the configured default/ceiling host [`WasmWasiPolicy`].
+    pub fn wasi_policy(&self) -> &WasmWasiPolicy {
+        &self.wasi_policy
+    }
+
     /// Constrains file-based `.wasm` compilation to paths whose canonical target resides
     /// inside `root`.
     pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -258,6 +331,43 @@ impl WasmPluginLoader {
             Some(overrides) => self.limits.apply_manifest_limits(overrides),
             None => Ok(self.limits.clone()),
         }
+    }
+
+    /// Resolves and clamps the per-plugin [`WasmWasiPolicy`] from `manifest` against this
+    /// loader's host [`WasmWasiPolicy`] and [`WasmResourceLimits`] ceilings.
+    pub fn resolve_manifest_wasi_policy(
+        &self,
+        manifest: &WasmPluginManifest,
+    ) -> Result<WasmWasiPolicy, WasmHostError> {
+        let resolved_limits = self.resolve_manifest_limits(manifest)?;
+        self.resolve_manifest_wasi_policy_with_limits(manifest, &resolved_limits)
+    }
+
+    pub(super) fn resolve_manifest_wasi_policy_with_limits(
+        &self,
+        manifest: &WasmPluginManifest,
+        limits: &WasmResourceLimits,
+    ) -> Result<WasmWasiPolicy, WasmHostError> {
+        let requested = match &manifest.wasi {
+            Some(policy) => {
+                policy.validate()?;
+                policy
+            }
+            None => &self.wasi_policy,
+        };
+        Ok(requested.clamp_to(
+            &self.wasi_policy,
+            limits.wasi_allow_stdout,
+            limits.wasi_allow_stderr,
+            limits.wasi_allow_env,
+            limits.wasi_allow_args,
+            limits.wasi_allow_wall_clock,
+            limits.wasi_allow_monotonic_clock,
+            limits.max_wasi_env_entries,
+            limits.max_wasi_args,
+            limits.effective_max_stdio_line_bytes(),
+            limits.effective_max_stdio_buffer_bytes(),
+        ))
     }
 
     /// Resolves a per-plugin [`WasmFsScope`] confined strictly inside this loader's workspace
