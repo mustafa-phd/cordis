@@ -5539,3 +5539,164 @@ async fn compression_offloads_large_bodies_and_coalesces_streams() {
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+// ============================================================================
+// Streaming SSR (cordis-ssr -> Response::set_html_stream)
+// ============================================================================
+
+#[tokio::test]
+async fn ssr_html_stream_out_of_order_suspense_and_strict_error_mapping() {
+    use futures_util::StreamExt;
+
+    let (ctx, server) = setup_default().await;
+
+    // 1. Out-of-order Suspense streaming via Response::set_html_stream
+    server
+        .get(
+            &ctx,
+            "/ssr",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    let slow = cordis_ssr::suspense(
+                        cordis_ssr::h("span").text("loading slow..."),
+                        async {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            cordis_ssr::h("p").text("SLOW_SECTION")
+                        },
+                    );
+                    let fast = cordis_ssr::suspense(
+                        cordis_ssr::h("span").text("loading fast..."),
+                        async { cordis_ssr::h("p").text("FAST_SECTION") },
+                    );
+                    let doc = cordis_ssr::document(
+                        "en",
+                        cordis_ssr::h("head").child(cordis_ssr::h("title").text("Cordis SSR")),
+                        cordis_ssr::h("body").child(slow).child(fast),
+                    );
+                    res.set_html_stream(doc);
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    // 2. Custom RenderOptions (CSP nonce) via Response::set_html_stream_with_options
+    server
+        .get(
+            &ctx,
+            "/ssr-nonce",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    let doc = cordis_ssr::document(
+                        "en",
+                        cordis_ssr::h("head"),
+                        cordis_ssr::h("body").child(cordis_ssr::suspense("wait", async {
+                            cordis_ssr::h("em").text("NONCED")
+                        })),
+                    );
+                    res.set_html_stream_with_options(
+                        doc,
+                        cordis_ssr::RenderOptions::new().with_nonce("nonce-42"),
+                    );
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p = server.port();
+
+    let ssr_resp = http_request(p, "GET", "/ssr", &[], None).await;
+    assert_eq!(ssr_resp.status, 200);
+    assert_eq!(
+        ssr_resp.header("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    let body = ssr_resp.text();
+    assert!(body.starts_with(
+        "<!doctype html><html lang=\"en\"><head><title>Cordis SSR</title></head><body>"
+    ));
+    assert!(body.contains(
+        "<template id=\"cordis-s-0\"></template><span>loading slow...</span><!--/cordis-s-0-->"
+    ));
+    assert!(body.contains(
+        "<template id=\"cordis-s-1\"></template><span>loading fast...</span><!--/cordis-s-1-->"
+    ));
+    assert!(body.contains("<script>window.$cordisRC="));
+    assert!(body.contains("document.getElementById"));
+    assert!(body.contains("s.replaceWith(t.content)"));
+    let fast_pos = body
+        .find("<template id=\"cordis-tpl-1\"><p>FAST_SECTION</p></template>")
+        .expect("fast resolved template chunk");
+    let slow_pos = body
+        .find("<template id=\"cordis-tpl-0\"><p>SLOW_SECTION</p></template>")
+        .expect("slow resolved template chunk");
+    assert!(
+        fast_pos < slow_pos,
+        "fast Suspense boundary must stream before slow boundary"
+    );
+    assert!(body.ends_with("</body></html>"));
+
+    let nonce_resp = http_request(p, "GET", "/ssr-nonce", &[], None).await;
+    assert_eq!(nonce_resp.status, 200);
+    assert_eq!(
+        nonce_resp.header("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    let nonce_body = nonce_resp.text();
+    assert!(nonce_body.contains("<script nonce=\"nonce-42\">window.$cordisRC="));
+    assert!(nonce_body.contains("<script nonce=\"nonce-42\">$cordisRC(0)</script>"));
+    assert!(nonce_body.contains("<template id=\"cordis-tpl-0\"><em>NONCED</em></template>"));
+    assert!(nonce_body.ends_with("</body></html>"));
+
+    // 3. Strict mode maps SsrError cleanly into ServerError::Internal after emitting
+    //    terminal cleanup markup (no unclosed document or stuck placeholders).
+    let strict_doc = cordis_ssr::document(
+        "en",
+        cordis_ssr::h("head"),
+        cordis_ssr::h("body").child(cordis_ssr::try_suspense("loading...", async {
+            Err::<cordis_ssr::Html, _>("upstream boom")
+        })),
+    );
+    let strict_res = cordis_server::Response::new();
+    strict_res.set_html_stream_with_options(
+        strict_doc,
+        cordis_ssr::RenderOptions::new().with_error_mode(cordis_ssr::ErrorMode::Strict),
+    );
+    assert_eq!(
+        strict_res.headers().get("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    let (_, _, _, finalized, _) = strict_res.into_finalized_parts().await;
+    let mut stream = match finalized {
+        cordis_server::FinalizedBody::Stream(s) => s,
+        _ => panic!("expected streaming finalized body"),
+    };
+    let mut ok_chunks = Vec::new();
+    let mut mapped_err = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(bytes) => ok_chunks.push(String::from_utf8(bytes.to_vec()).expect("utf8")),
+            Err(err) => {
+                mapped_err = Some(err);
+                break;
+            }
+        }
+    }
+    let joined = ok_chunks.concat();
+    assert!(joined.contains(cordis_ssr::FALLBACK));
+    assert!(joined.ends_with("</body></html>"));
+    match mapped_err.expect("strict mode must yield mapped ServerError") {
+        ServerError::Internal(message) => {
+            assert!(
+                message.contains("upstream boom"),
+                "expected SsrError message in ServerError::Internal, got: {message}"
+            );
+        }
+        other => panic!("expected ServerError::Internal, got: {other:?}"),
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+}

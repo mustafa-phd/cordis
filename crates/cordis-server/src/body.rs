@@ -1167,6 +1167,34 @@ impl Response {
         self
     }
 
+    /// Streams a `cordis_ssr::Html` document directly as zero-copy `bytes::Bytes` chunks
+    /// using default [`cordis_ssr::RenderOptions`], defaulting `content-type` to
+    /// `text/html; charset=utf-8` if not already set, and marks the response as claimed.
+    pub fn set_html_stream(&self, html: cordis_ssr::Html) -> &Self {
+        self.set_html_stream_with_options(html, cordis_ssr::RenderOptions::default())
+    }
+
+    /// Streams a `cordis_ssr::Html` document directly as zero-copy `bytes::Bytes` chunks
+    /// using custom [`cordis_ssr::RenderOptions`], defaulting `content-type` to
+    /// `text/html; charset=utf-8` if not already set, and marks the response as claimed.
+    pub fn set_html_stream_with_options(
+        &self,
+        html: cordis_ssr::Html,
+        options: cordis_ssr::RenderOptions,
+    ) -> &Self {
+        {
+            let mut guard = self.inner.lock().unwrap();
+            if !guard.headers.has("content-type") {
+                guard
+                    .headers
+                    .set("content-type", "text/html; charset=utf-8");
+            }
+        }
+        self.set_body_stream(cordis_ssr::into_box_byte_stream(html, options, |err| {
+            ServerError::internal(err.to_string())
+        }))
+    }
+
     /// Applies an owned [`HttpResponseData`] onto this response builder.
     pub fn apply(&self, data: HttpResponseData) {
         let mut guard = self.inner.lock().unwrap();
@@ -1362,6 +1390,37 @@ mod tests {
         assert_eq!(
             sanitize_content_type("text/plain\x7fbar"),
             "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn response_set_html_stream_sets_content_type_and_preserves_override() {
+        use futures_util::FutureExt;
+
+        let res = Response::new();
+        res.set_html_stream(cordis_ssr::h("p").text("hello <world>"));
+        assert!(res.claimed());
+        assert_eq!(
+            res.headers().get("content-type").as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        let rendered = res
+            .read_text()
+            .now_or_never()
+            .expect("static html stream resolves immediately")
+            .expect("html stream read ok");
+        assert_eq!(rendered, "<p>hello &lt;world&gt;</p>");
+
+        // Preserves an explicitly configured content-type header.
+        let custom = Response::new();
+        custom.set_header("content-type", "application/xhtml+xml; charset=utf-8");
+        custom.set_html_stream_with_options(
+            cordis_ssr::h("div").text("xhtml"),
+            cordis_ssr::RenderOptions::new(),
+        );
+        assert_eq!(
+            custom.headers().get("content-type").as_deref(),
+            Some("application/xhtml+xml; charset=utf-8")
         );
     }
 }

@@ -544,6 +544,7 @@ dependencies = [
  "brotli",
  "bytes",
  "cordis-core",
+ "cordis-ssr",
  "cordis-wasm-bridge",
  "flate2",
  "futures-util",
