@@ -344,13 +344,7 @@ pub fn render_to_ssr_html(
     )?;
 
     if segments.is_empty() {
-        return Ok(raw(String::new()));
-    }
-    if segments.len() == 1
-        && matches!(segments[0], OutputSegment::Ready(_))
-        && let Some(OutputSegment::Ready(s)) = segments.pop()
-    {
-        return Ok(raw(s));
+        return Ok(Html::Empty);
     }
 
     let mut nodes = Vec::with_capacity(segments.len());
@@ -374,7 +368,12 @@ pub fn render_to_ssr_html(
             }
         }
     }
-    Ok(fragment(nodes))
+
+    match nodes.len() {
+        0 => Ok(Html::Empty),
+        1 => Ok(nodes.pop().unwrap_or(Html::Empty)),
+        _ => Ok(fragment(nodes)),
+    }
 }
 
 /// Converts a [`CompiledTemplate`] into a [`cordis_ssr::Html`] fragment that also

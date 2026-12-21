@@ -2541,3 +2541,353 @@ const list = props.usePrimary === true ? props.primary : props.secondary;
         }
     ));
 }
+
+// ===========================================================================
+// Part A & Part B Regression Tests: SSR Suspense Streaming & Cache Hardening
+// ===========================================================================
+
+#[tokio::test]
+async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breakout_escaping() {
+    use cordis_ssr::Html;
+    use cordis_template::render_to_ssr_html;
+
+    let compiler = TemplateCompiler::new();
+
+    // 1. Empty template maps to Html::Empty
+    let empty_tpl = compiler.compile("").expect("compile empty");
+    let empty_html =
+        render_to_ssr_html(&empty_tpl, &HashMap::new(), &RenderContext::new()).expect("empty html");
+    assert!(matches!(empty_html, Html::Empty));
+
+    // 2. Synchronous template emits no swap runtime script
+    let sync_tpl = compiler
+        .compile("<article><h1>Hello {props.name}</h1></article>")
+        .expect("compile sync");
+    let sync_props = HashMap::from([("name".to_owned(), TemplateValue::from("Cordis"))]);
+    let mut sync_stream =
+        render_via_ssr_stream(&sync_tpl, &sync_props, &RenderContext::new()).expect("sync stream");
+    let mut sync_chunks = Vec::new();
+    while let Some(c) = sync_stream.next().await {
+        sync_chunks.push(c.expect("sync chunk"));
+    }
+    let sync_out = sync_chunks.concat();
+    assert_eq!(sync_out, "<article><h1>Hello Cordis</h1></article>");
+    assert!(!sync_out.contains("<script"));
+
+    // 3. TemplateService::render_ssr_stream_with_context:
+    //    - Immediate shell flush before pending async slots resolve
+    //    - Out-of-order async slot streaming (fast slot streams before slow slot)
+    //    - CSP nonce propagation
+    //    - `</template` breakout escaping in deferred async chunks
+    let service = TemplateService::new();
+    service
+        .register_template(
+            "pages/stream.cordis",
+            "<main><header>Shell</header><slot name=\"slow\" /><slot name=\"fast\" /><footer>End</footer></main>",
+        )
+        .expect("register stream template");
+
+    let (slow_tx, slow_rx) = tokio::sync::oneshot::channel::<String>();
+    let (fast_tx, fast_rx) = tokio::sync::oneshot::channel::<String>();
+    let slow_rx = Arc::new(tokio::sync::Mutex::new(Some(slow_rx)));
+    let fast_rx = Arc::new(tokio::sync::Mutex::new(Some(fast_rx)));
+
+    let ctx = service
+        .render_context()
+        .with_options(RenderOptions::default().with_nonce("req-nonce-xyz"))
+        .with_async_slot("slow", move || {
+            let rx = Arc::clone(&slow_rx);
+            async move {
+                let receiver = rx.lock().await.take().expect("slow receiver");
+                Ok(receiver.await.expect("slow send"))
+            }
+        })
+        .with_async_slot("fast", move || {
+            let rx = Arc::clone(&fast_rx);
+            async move {
+                let receiver = rx.lock().await.take().expect("fast receiver");
+                Ok(receiver.await.expect("fast send"))
+            }
+        });
+
+    let mut stream = service
+        .render_ssr_stream_with_context("pages/stream.cordis", &HashMap::new(), &ctx)
+        .expect("service ssr stream");
+
+    // Initial shell flushes immediately before either async slot resolves
+    let shell_chunk = stream
+        .next()
+        .await
+        .expect("shell chunk")
+        .expect("shell chunk ok");
+    assert!(shell_chunk.contains("<header>Shell</header>"));
+    assert!(shell_chunk.contains("<footer>End</footer>"));
+    assert!(!shell_chunk.contains("FAST_PAYLOAD"));
+    assert!(!shell_chunk.contains("SLOW_PAYLOAD"));
+
+    // Resolve fast slot first with a `</template` breakout payload while slow slot is still pending
+    fast_tx
+        .send("<div>FAST_PAYLOAD</template><script>alert(1)</script></div>".to_owned())
+        .expect("send fast");
+
+    // Read swap runtime + fast slot chunk BEFORE resolving slow slot (deterministic out-of-order)
+    let mut before_slow = String::new();
+    while !before_slow.contains("FAST_PAYLOAD") {
+        let chunk = stream
+            .next()
+            .await
+            .expect("fast chunk before slow resolves")
+            .expect("fast chunk ok");
+        before_slow.push_str(&chunk);
+    }
+    assert!(!before_slow.contains("SLOW_PAYLOAD"));
+    assert!(before_slow.contains("nonce=\"req-nonce-xyz\""));
+    assert!(
+        !before_slow.contains("FAST_PAYLOAD</template><script>alert(1)</script>"),
+        "`</template` breakout must be escaped in deferred async chunks: {before_slow}"
+    );
+    assert!(
+        before_slow.contains("FAST_PAYLOAD&lt;/template>"),
+        "expected escaped `&lt;/template>` in deferred chunk: {before_slow}"
+    );
+
+    // Now resolve slow slot after fast has already streamed
+    slow_tx
+        .send("<section>SLOW_PAYLOAD</section>".to_owned())
+        .expect("send slow");
+
+    let mut after_fast = String::new();
+    while let Some(chunk) = stream.next().await {
+        after_fast.push_str(&chunk.expect("slow chunk ok"));
+    }
+    assert!(after_fast.contains("<section>SLOW_PAYLOAD</section>"));
+
+    // 4. ErrorMode::Fallback vs ErrorMode::Strict via render_ssr_stream_with_context
+    let fb_ctx = service
+        .render_context()
+        .with_options(RenderOptions::default().with_error_mode(ErrorMode::Fallback))
+        .with_async_slot("slow", || async {
+            Err(TemplateError::Render("slot-err".to_owned()))
+        });
+    let mut fb_stream = service
+        .render_ssr_stream_with_context("pages/stream.cordis", &HashMap::new(), &fb_ctx)
+        .expect("fallback service stream");
+    let mut fb_out = String::new();
+    while let Some(c) = fb_stream.next().await {
+        fb_out.push_str(&c.expect("fallback chunk ok"));
+    }
+    assert!(fb_out.contains(FALLBACK));
+
+    let strict_ctx = service
+        .render_context()
+        .with_options(RenderOptions::default().with_error_mode(ErrorMode::Strict))
+        .with_async_slot("slow", || async {
+            Err(TemplateError::Render("strict-slot-err".to_owned()))
+        });
+    let mut strict_stream = service
+        .render_ssr_stream_with_context("pages/stream.cordis", &HashMap::new(), &strict_ctx)
+        .expect("strict service stream");
+    let mut saw_strict_err = false;
+    while let Some(c) = strict_stream.next().await {
+        if c.is_err() {
+            saw_strict_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_strict_err,
+        "ErrorMode::Strict must propagate deferred slot error"
+    );
+}
+
+#[test]
+fn automatic_lexical_import_dependencies_across_compile_reload_and_signed_bundles() {
+    let mut cache = TemplateCache::new();
+
+    // 1. Register leaf Child, Parent importing `../components/Child.cordis` + bare specifier,
+    //    GrandParent importing `../Home.cordis`, and unrelated Sibling.
+    let child_id = cache
+        .compile_and_insert("components/Child.cordis", "<span>v1</span>")
+        .expect("compile Child")
+        .id();
+    let home_id = cache
+        .compile_and_insert(
+            "pages/Home.cordis",
+            "---\nimport Child from \"../components/Child.cordis\";\nimport External from \"@cordis/ui\";\n---\n<main><Child /></main>",
+        )
+        .expect("compile Home")
+        .id();
+    let layout_id = cache
+        .compile_and_insert(
+            "pages/nested/Layout.cordis",
+            "---\nimport Home from \"../Home.cordis\";\n---\n<div><Home /></div>",
+        )
+        .expect("compile Layout")
+        .id();
+    let about_id = cache
+        .compile_and_insert("pages/About.cordis", "<p>About</p>")
+        .expect("compile About")
+        .id();
+
+    // Reloading Child automatically invalidates transitive importing parents while leaving About warm
+    let (_, evicted) = cache
+        .reload_source("components/Child.cordis", "<span>v2</span>")
+        .expect("reload Child");
+    assert!(evicted.contains(&child_id));
+    assert!(evicted.contains(&home_id));
+    assert!(evicted.contains(&layout_id));
+    assert!(!evicted.contains(&about_id));
+    assert!(cache.get_by_id(child_id).is_some());
+    assert!(cache.get_by_id(home_id).is_none());
+    assert!(cache.get_by_id(layout_id).is_none());
+    assert!(cache.get_by_id(about_id).is_some());
+
+    // 2. Reloading Home without the import removes the old dependency edge
+    cache
+        .reload_source("pages/Home.cordis", "<main>No imports</main>")
+        .expect("reload Home without imports");
+    let (_, evicted_after_unlink) = cache
+        .reload_source("components/Child.cordis", "<span>v3</span>")
+        .expect("reload Child again");
+    assert!(evicted_after_unlink.contains(&child_id));
+    assert!(!evicted_after_unlink.contains(&home_id));
+    assert!(cache.get_by_id(home_id).is_some());
+
+    // 3. load_signed_bundle also wires relative imports lexically
+    let keypair = MlDsa65Keypair::from_seed(&[7u8; 32]);
+    let compiler = TemplateCompiler::new();
+    let signed_parent_tpl = compiler
+        .compile("---\nimport Child from \"./Child.cordis\";\n---\n<section><Child /></section>")
+        .expect("compile signed parent");
+    let bundle = SignedTemplateBundle::sign(
+        "components/SignedParent.cordis",
+        &signed_parent_tpl,
+        &keypair,
+    )
+    .expect("sign parent");
+    cache.set_public_key(keypair.public_key().clone());
+    let (signed_parent_id, _) = cache
+        .load_signed_bundle(&bundle)
+        .expect("load signed parent");
+    let evicted_signed = cache.invalidate(child_id);
+    assert!(evicted_signed.contains(&child_id));
+    assert!(evicted_signed.contains(&signed_parent_id));
+    assert!(cache.get_by_id(signed_parent_id).is_none());
+    cache.verify_ledger().expect("ledger intact");
+}
+
+#[test]
+fn direct_cache_reload_propagates_child_updates_and_render_context_is_cow_o1() {
+    let service = TemplateService::new();
+
+    // 1. Consecutive render_context() calls perform O(1) Arc::clone for both components and hosts
+    let ctx1 = service.render_context();
+    let ctx2 = service.render_context();
+    assert!(Arc::ptr_eq(&ctx1.components, &ctx2.components));
+    assert!(Arc::ptr_eq(&ctx1.hosts, &ctx2.hosts));
+
+    // 2. register_host_fn copy-on-writes hosts without mutating earlier snapshots
+    service.register_host_fn("shout", |args| match args.first() {
+        Some(TemplateValue::String(s)) => Ok(TemplateValue::String(s.to_ascii_uppercase())),
+        _ => Err("expected string".to_owned()),
+    });
+    let ctx3 = service.render_context();
+    let ctx4 = service.render_context();
+    assert!(!Arc::ptr_eq(&ctx1.hosts, &ctx3.hosts));
+    assert!(Arc::ptr_eq(&ctx3.hosts, &ctx4.hosts));
+    assert!(ctx1.hosts.get("shout").is_none());
+    assert!(ctx3.hosts.get("shout").is_some());
+
+    // 3. Reloading a child component directly through TemplateService::cache() updates parent renders
+    //    from v1 to v2 with preserved PropSchema and without re-calling register_component.
+    let mut badge_schema = PropSchema::new();
+    badge_schema.define("label");
+    service
+        .register_component(
+            "Badge",
+            "components/Badge.cordis",
+            "---\nconst text = shout(label);\n---\n<span class=\"v1\">{text}</span>",
+            badge_schema,
+        )
+        .expect("register Badge");
+    service
+        .register_template("pages/home.cordis", "<main><Badge label=\"live\" /></main>")
+        .expect("register home");
+
+    let v1 = service
+        .render("pages/home.cordis", &HashMap::new())
+        .expect("render v1");
+    assert_eq!(v1.html, "<main><span class=\"v1\">LIVE</span></main>");
+
+    // Reload Badge 5 times directly via service.cache()
+    for version in 2..=6 {
+        let new_src = format!(
+            "---\nconst text = shout(label);\n---\n<span class=\"v{version}\">{{text}}</span>"
+        );
+        service
+            .cache()
+            .write()
+            .unwrap()
+            .reload_source("components/Badge.cordis", &new_src)
+            .expect("direct cache reload");
+    }
+
+    let v6 = service
+        .render("pages/home.cordis", &HashMap::new())
+        .expect("render v6");
+    assert_eq!(v6.html, "<main><span class=\"v6\">LIVE</span></main>");
+
+    // Artifact count stays equal to the 2 active unique templates (Badge + home)
+    assert_eq!(service.cache().read().unwrap().artifact_count(), 2);
+}
+
+#[test]
+fn bytecode_cache_enforces_o1_fifo_eviction_bound_across_frontmatter_edits() {
+    use cordis_template::DEFAULT_BYTECODE_CACHE_CAPACITY;
+
+    let default_cache = BytecodeCache::new();
+    assert_eq!(default_cache.max_entries(), DEFAULT_BYTECODE_CACHE_CAPACITY);
+
+    let bounded = BytecodeCache::with_max_entries(3);
+    assert_eq!(bounded.max_entries(), 3);
+    let limits = VmLimits::default();
+
+    let mut hashes = Vec::new();
+    for i in 0..5 {
+        let chunk = bounded
+            .get_or_compile(&format!("const v = {i};"), &limits)
+            .expect("compile frontmatter");
+        hashes.push(chunk.hash);
+        assert!(bounded.len() <= 3);
+    }
+    assert_eq!(bounded.len(), 3);
+    // Oldest two (0, 1) evicted in FIFO order; newest three (2, 3, 4) retained
+    assert!(bounded.get(&hashes[0]).is_none());
+    assert!(bounded.get(&hashes[1]).is_none());
+    assert!(bounded.get(&hashes[2]).is_some());
+    assert!(bounded.get(&hashes[3]).is_some());
+    assert!(bounded.get(&hashes[4]).is_some());
+
+    // Shrinking max_entries immediately evicts oldest remaining entry (2)
+    bounded.set_max_entries(2);
+    assert_eq!(bounded.max_entries(), 2);
+    assert_eq!(bounded.len(), 2);
+    assert!(bounded.get(&hashes[2]).is_none());
+    assert!(bounded.get(&hashes[3]).is_some());
+    assert!(bounded.get(&hashes[4]).is_some());
+
+    // Repeated frontmatter reloads through TemplateService stay bounded by BytecodeCache limit
+    let service = TemplateService::new();
+    service.bytecode_cache().set_max_entries(3);
+    for i in 0..10 {
+        let src = format!("---\nconst step = {i};\n---\n<p>{{step}}</p>");
+        service
+            .cache()
+            .write()
+            .unwrap()
+            .reload_source("pages/hot.cordis", &src)
+            .expect("reload hot");
+        assert!(service.bytecode_cache().len() <= 3);
+    }
+    assert_eq!(service.bytecode_cache().len(), 3);
+}

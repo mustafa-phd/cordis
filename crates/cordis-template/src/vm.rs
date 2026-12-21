@@ -8,7 +8,7 @@
 //! - Allowlisted typed host function registry (`HostRegistry`) with zero ambient I/O.
 //! - O(1) compiled bytecode cache (`BytecodeCache`) keyed by `Blake3Hash` of normalized source.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -265,18 +265,89 @@ pub fn hash_frontmatter(source: &str) -> Blake3Hash {
     blake3_hash(normalized.as_bytes())
 }
 
-/// O(1) compiled frontmatter bytecode cache keyed by `Blake3Hash`.
-#[derive(Default)]
+/// Default maximum number of compiled frontmatter bytecode chunks retained by [`BytecodeCache`].
+pub const DEFAULT_BYTECODE_CACHE_CAPACITY: usize = 1024;
+
+struct BytecodeCacheState {
+    entries: HashMap<Blake3Hash, Arc<BytecodeChunk>>,
+    order: VecDeque<Blake3Hash>,
+    max_entries: usize,
+}
+
+impl BytecodeCacheState {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn evict_to(&mut self, target_len: usize) {
+        while self.entries.len() > target_len {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn insert(&mut self, key: Blake3Hash, chunk: Arc<BytecodeChunk>) -> Arc<BytecodeChunk> {
+        if let Some(existing) = self.entries.get(&key) {
+            return Arc::clone(existing);
+        }
+        self.evict_to(self.max_entries.saturating_sub(1));
+        self.entries.insert(key, Arc::clone(&chunk));
+        self.order.push_back(key);
+        chunk
+    }
+}
+
+/// Bounded O(1) compiled frontmatter bytecode cache keyed by `Blake3Hash` with FIFO eviction.
 pub struct BytecodeCache {
-    entries: RwLock<HashMap<Blake3Hash, Arc<BytecodeChunk>>>,
+    state: RwLock<BytecodeCacheState>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
 
+impl Default for BytecodeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BytecodeCache {
-    /// Creates an empty [`BytecodeCache`].
+    /// Creates an empty [`BytecodeCache`] bounded by [`DEFAULT_BYTECODE_CACHE_CAPACITY`].
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_entries(DEFAULT_BYTECODE_CACHE_CAPACITY)
+    }
+
+    /// Creates an empty [`BytecodeCache`] with an explicit FIFO capacity bound.
+    ///
+    /// Values less than `1` are clamped to `1` so the most recently compiled chunk can be stored.
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            state: RwLock::new(BytecodeCacheState::new(max_entries)),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the configured maximum entry capacity.
+    pub fn max_entries(&self) -> usize {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_entries
+    }
+
+    /// Updates the maximum entry capacity (clamped to `>= 1`) and immediately evicts
+    /// oldest FIFO entries if the current length exceeds the new bound.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        let cap = max_entries.max(1);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.max_entries = cap;
+        guard.evict_to(cap);
     }
 
     /// Returns a cached [`BytecodeChunk`] in O(1) time, or compiles and caches it on a miss.
@@ -297,8 +368,8 @@ impl BytecodeCache {
     ) -> Result<Arc<BytecodeChunk>, TemplateError> {
         let key = compute_frontmatter_cache_key(source, prebound_locals);
         {
-            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(chunk) = guard.get(&key) {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(chunk) = guard.entries.get(&key) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(Arc::clone(chunk));
             }
@@ -307,20 +378,23 @@ impl BytecodeCache {
         let mut compiled = compile_frontmatter_with_prebound(source, prebound_locals, limits)?;
         compiled.hash = key;
         let arc = Arc::new(compiled);
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(key, Arc::clone(&arc));
-        Ok(arc)
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.insert(key, arc))
     }
 
     /// Looks up a compiled chunk by its exact [`Blake3Hash`] in O(1) time.
     pub fn get(&self, hash: &Blake3Hash) -> Option<Arc<BytecodeChunk>> {
-        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(hash).cloned()
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.entries.get(hash).cloned()
     }
 
     /// Returns the number of cached bytecode chunks.
     pub fn len(&self) -> usize {
-        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     /// Returns `true` if no bytecode chunks are cached.
