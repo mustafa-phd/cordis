@@ -219,12 +219,86 @@ pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
     })
 }
 
+#[derive(Default)]
+pub(crate) struct TestOverrides {
+    by_realm: RwLock<HashMap<RealmId, Arc<ServiceImpl>>>,
+    by_typed: RwLock<HashMap<(TypeId, RealmId), Arc<ServiceImpl>>>,
+}
+
+impl TestOverrides {
+    #[inline]
+    pub(crate) fn get_by_realm(&self, key: RealmId) -> Option<Arc<ServiceImpl>> {
+        read(&self.by_realm).get(&key).cloned()
+    }
+
+    #[inline]
+    pub(crate) fn get_by_typed<S: Service>(&self, key: RealmId) -> Option<Arc<ServiceImpl>> {
+        {
+            let typed = read(&self.by_typed);
+            if let Some(impl_) = typed.get(&(TypeId::of::<S>(), key)) {
+                return Some(Arc::clone(impl_));
+            }
+        }
+        read(&self.by_realm).get(&key).cloned()
+    }
+
+    pub(crate) fn set_override(&self, key: RealmId, type_id: TypeId, impl_: Arc<ServiceImpl>) {
+        let stale_typed = {
+            let mut by_realm = write(&self.by_realm);
+            let stale = by_realm.get(&key).and_then(|existing| {
+                (existing.type_id != type_id).then_some((existing.type_id, existing.id))
+            });
+            by_realm.insert(key, Arc::clone(&impl_));
+            stale
+        };
+        {
+            let mut by_typed = write(&self.by_typed);
+            if let Some((stale_type_id, stale_id)) = stale_typed
+                && by_typed
+                    .get(&(stale_type_id, key))
+                    .is_some_and(|cur| cur.id == stale_id)
+            {
+                by_typed.remove(&(stale_type_id, key));
+            }
+            by_typed.insert((type_id, key), impl_);
+        }
+    }
+
+    pub(crate) fn remove(&self, key: RealmId) -> Option<Arc<ServiceImpl>> {
+        let removed = write(&self.by_realm).remove(&key)?;
+        {
+            let mut by_typed = write(&self.by_typed);
+            if by_typed
+                .get(&(removed.type_id, key))
+                .is_some_and(|cur| cur.id == removed.id)
+            {
+                by_typed.remove(&(removed.type_id, key));
+            }
+        }
+        Some(removed)
+    }
+
+    pub(crate) fn clear(&self) {
+        write(&self.by_realm).clear();
+        write(&self.by_typed).clear();
+    }
+
+    pub(crate) fn snapshot_keys(&self) -> Vec<(String, RealmId)> {
+        let by_realm = read(&self.by_realm);
+        by_realm
+            .values()
+            .map(|impl_| (impl_.name.clone(), impl_.isolate))
+            .collect()
+    }
+}
+
 pub(crate) struct ServiceRegistryInner {
     pub(crate) store: RwLock<HashMap<RealmId, Arc<ServiceImpl>>>,
     pub(crate) typed_store: RwLock<HashMap<(TypeId, RealmId), Arc<ServiceImpl>>>,
     pub(crate) props: RwLock<HashMap<String, PropertyKind>>,
     pub(crate) dependents: Mutex<HashMap<String, HashMap<u64, Fiber>>>,
     pub(crate) events: Arc<EventEmitterInner>,
+    pub(crate) test_overrides: Option<TestOverrides>,
 }
 
 impl ServiceRegistryInner {
@@ -235,6 +309,18 @@ impl ServiceRegistryInner {
             props: RwLock::new(HashMap::new()),
             dependents: Mutex::new(HashMap::new()),
             events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
+            test_overrides: None,
+        }
+    }
+
+    pub(crate) fn new_for_testing() -> Self {
+        Self {
+            store: RwLock::new(HashMap::new()),
+            typed_store: RwLock::new(HashMap::new()),
+            props: RwLock::new(HashMap::new()),
+            dependents: Mutex::new(HashMap::new()),
+            events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
+            test_overrides: Some(TestOverrides::default()),
         }
     }
 
@@ -245,6 +331,14 @@ impl ServiceRegistryInner {
         strict: bool,
     ) -> Option<Arc<ServiceImpl>> {
         let key = ctx.realm_of(name)?;
+        if let Some(overrides) = &self.test_overrides
+            && let Some(impl_) = overrides.get_by_realm(key)
+        {
+            if strict && !impl_.ctx.fiber().is_ready() {
+                return None;
+            }
+            return Some(impl_);
+        }
         let impl_ = {
             let store = read(&self.store);
             store.get(&key).cloned()?
@@ -261,6 +355,14 @@ impl ServiceRegistryInner {
         strict: bool,
     ) -> Option<Arc<ServiceImpl>> {
         let key = ctx.realm_of_typed::<S>()?;
+        if let Some(overrides) = &self.test_overrides
+            && let Some(impl_) = overrides.get_by_typed::<S>(key)
+        {
+            if strict && !impl_.ctx.fiber().is_ready() {
+                return None;
+            }
+            return Some(impl_);
+        }
         let impl_ = {
             let typed = read(&self.typed_store);
             typed.get(&(TypeId::of::<S>(), key)).cloned()
@@ -355,9 +457,14 @@ impl ServiceRegistry {
         };
 
         let located = located.ok_or_else(|| AccessError::not_injected(S::NAME))?;
-        let impl_ = located
+        let mut impl_ = located
             .impl_
             .ok_or_else(|| AccessError::inactive_context(S::NAME))?;
+        if let Some(overrides) = &self.inner.test_overrides
+            && let Some(overridden) = overrides.get_by_typed::<S>(impl_.isolate)
+        {
+            impl_ = overridden;
+        }
         let typed = impl_
             .value()
             .downcast::<S>()
@@ -387,9 +494,14 @@ impl ServiceRegistry {
         }
 
         let located = locate(&def_site, name).ok_or_else(|| AccessError::not_injected(name))?;
-        let impl_ = located
+        let mut impl_ = located
             .impl_
             .ok_or_else(|| AccessError::inactive_context(name))?;
+        if let Some(overrides) = &self.inner.test_overrides
+            && let Some(overridden) = overrides.get_by_realm(impl_.isolate)
+        {
+            impl_ = overridden;
+        }
         let typed = impl_
             .value()
             .downcast::<T>()
@@ -446,11 +558,13 @@ impl ServiceRegistry {
     }
 
     /// Replaces the value of typed service `S` provided by the current fiber.
+    #[track_caller]
     pub fn set<S: Service>(&self, value: Arc<S>) -> Result<(), AccessError> {
         self.set_named(S::NAME, value)
     }
 
     /// Replaces the value of service `name` provided by the current fiber.
+    #[track_caller]
     pub fn set_named<T: Any + Send + Sync + 'static>(
         &self,
         name: &str,
@@ -460,6 +574,31 @@ impl ServiceRegistry {
             .ctx
             .realm_of(name)
             .ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
+        if let Some(overrides) = &self.inner.test_overrides {
+            let existing = overrides.get_by_realm(key).or_else(|| {
+                let store = read(&self.inner.store);
+                store.get(&key).cloned()
+            });
+            let Some(existing) = existing else {
+                return Err(AccessError::cannot_set_without_provide(name));
+            };
+            let impl_ = Arc::new(ServiceImpl {
+                id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
+                name: name.to_owned(),
+                type_id: TypeId::of::<T>(),
+                ctx: self.ctx.root(),
+                isolate: key,
+                place: Place::caller(),
+                registered_at: Timestamp::now(),
+                value: RwLock::new(value),
+                check: existing.check.clone(),
+                dependents: Mutex::new(HashMap::new()),
+                contenders: Mutex::new(HashMap::new()),
+                release_waiters: Mutex::new(Vec::new()),
+            });
+            overrides.set_override(key, TypeId::of::<T>(), impl_);
+            return Ok(());
+        }
         let impl_ = {
             let store = read(&self.inner.store);
             store
@@ -472,6 +611,104 @@ impl ServiceRegistry {
         }
         impl_.set_value(value);
         Ok(())
+    }
+
+    /// Registers or replaces a test-scoped typed [`Service`] override in O(1) time.
+    #[track_caller]
+    pub(crate) fn set_test_override_typed<S: Service>(&self, service: Arc<S>) {
+        let svc_for_check = Arc::clone(&service);
+        let check: CheckFn = Arc::new(move |dep_ctx: &Context| svc_for_check.check(dep_ctx));
+        let owner_ctx = self.ctx.use_site();
+        let key = owner_ctx.realm_of_or_init_typed::<S>();
+        self.set_test_override_internal(S::NAME.to_owned(), service, Some(check), key);
+    }
+
+    /// Registers or replaces a test-scoped named service override in O(1) time.
+    #[track_caller]
+    pub(crate) fn set_test_override_named<T: Any + Send + Sync + 'static>(
+        &self,
+        name: String,
+        value: Arc<T>,
+    ) {
+        let owner_ctx = self.ctx.use_site();
+        let key = owner_ctx.realm_of_or_init(&name);
+        self.set_test_override_internal(name, value, None, key);
+    }
+
+    #[track_caller]
+    fn set_test_override_internal<T: Any + Send + Sync + 'static>(
+        &self,
+        name: String,
+        value: Arc<T>,
+        check: Option<CheckFn>,
+        key: RealmId,
+    ) {
+        let Some(overrides) = &self.inner.test_overrides else {
+            return;
+        };
+        {
+            let mut props = write(&self.inner.props);
+            props.entry(name.clone()).or_insert(PropertyKind::Service);
+        }
+        let was_present =
+            overrides.get_by_realm(key).is_some() || read(&self.inner.store).contains_key(&key);
+        let owner_ctx = self.ctx.use_site();
+        let type_id = TypeId::of::<T>();
+        let impl_ = Arc::new(ServiceImpl {
+            id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
+            name: name.clone(),
+            type_id,
+            ctx: owner_ctx,
+            isolate: key,
+            place: Place::caller(),
+            registered_at: Timestamp::now(),
+            value: RwLock::new(value),
+            check,
+            dependents: Mutex::new(HashMap::new()),
+            contenders: Mutex::new(HashMap::new()),
+            release_waiters: Mutex::new(Vec::new()),
+        });
+        overrides.set_override(key, type_id, impl_);
+        if !was_present {
+            self.notify(&[name.as_str()]);
+        }
+    }
+
+    /// Removes a test-scoped typed service override, returning whether one was present.
+    pub(crate) fn clear_test_override_typed<S: Service>(&self) -> bool {
+        let Some(key) = self.ctx.realm_of_typed::<S>() else {
+            return false;
+        };
+        self.clear_test_override_by_key(S::NAME, key)
+    }
+
+    /// Removes a test-scoped named service override, returning whether one was present.
+    pub(crate) fn clear_test_override_named(&self, name: &str) -> bool {
+        let Some(key) = self.ctx.realm_of(name) else {
+            return false;
+        };
+        self.clear_test_override_by_key(name, key)
+    }
+
+    fn clear_test_override_by_key(&self, name: &str, key: RealmId) -> bool {
+        let Some(overrides) = &self.inner.test_overrides else {
+            return false;
+        };
+        if overrides.remove(key).is_none() {
+            return false;
+        }
+        let still_present = read(&self.inner.store).contains_key(&key);
+        if !still_present {
+            self.notify(&[name]);
+        }
+        true
+    }
+
+    /// Clears all test-scoped service overrides without triggering fiber restarts.
+    pub(crate) fn clear_all_test_overrides(&self) {
+        if let Some(overrides) = &self.inner.test_overrides {
+            overrides.clear();
+        }
     }
 
     /// Registers a typed [`Service`] implementation (automatically using [`Service::check`]).

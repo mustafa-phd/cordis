@@ -1833,11 +1833,17 @@ impl Fiber {
     /// Snapshots all registered `(service_name, RealmId)` pairs from the root service store
     /// under a single read lock.
     pub(crate) fn registered_services_snapshot(&self) -> Vec<(String, RealmId)> {
-        let store = read(&self.inner.root.services.store);
-        store
-            .values()
-            .map(|impl_| (impl_.name.clone(), impl_.isolate))
-            .collect()
+        let mut out: Vec<(String, RealmId)> = {
+            let store = read(&self.inner.root.services.store);
+            store
+                .values()
+                .map(|impl_| (impl_.name.clone(), impl_.isolate))
+                .collect()
+        };
+        if let Some(overrides) = &self.inner.root.services.test_overrides {
+            out.extend(overrides.snapshot_keys());
+        }
+        out
     }
 
     /// Returns sorted missing required service names if this fiber is currently `Pending`.
