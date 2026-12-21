@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -231,15 +231,71 @@ impl FileReader for FsFileReader {
     }
 }
 
+/// Wrapper for sensitive string values that redacts `Debug` and `Display` output as `[REDACTED]`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Wraps a secret string value.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Exposes the underlying secret string slice.
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// Read-only frozen environment map produced by [`load_env_with_reader`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EnvMap {
     values: BTreeMap<String, String>,
+    #[serde(skip)]
+    secret_keys: HashSet<String>,
 }
 
 impl EnvMap {
     pub fn new(values: BTreeMap<String, String>) -> Self {
-        Self { values }
+        let secret_keys = values
+            .keys()
+            .filter(|key| is_sensitive_key(key))
+            .cloned()
+            .collect();
+        Self {
+            values,
+            secret_keys,
+        }
+    }
+
+    /// Returns `true` if `key` is tracked as a secret key or matches sensitive-key heuristics.
+    pub fn is_secret_key(&self, key: &str) -> bool {
+        self.secret_keys.contains(key) || is_sensitive_key(key)
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -277,6 +333,28 @@ impl EnvMap {
     }
 }
 
+impl PartialEq for EnvMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl Eq for EnvMap {}
+
+impl fmt::Debug for EnvMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (key, value) in &self.values {
+            if self.is_secret_key(key) {
+                map.entry(key, &"[REDACTED]");
+            } else {
+                map.entry(key, value);
+            }
+        }
+        map.finish()
+    }
+}
+
 impl AsRef<EnvMap> for EnvMap {
     fn as_ref(&self) -> &EnvMap {
         self
@@ -285,7 +363,7 @@ impl AsRef<EnvMap> for EnvMap {
 
 /// Result of loading `.env` files, separating the final merged map from the keys
 /// that originated from `.env` files (used by `populate`) and any schema-coerced values.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadedEnv {
     /// Final read-only environment map (process env + expanded `.env` files + schema defaults).
     pub env: EnvMap,
@@ -300,6 +378,43 @@ pub struct LoadedEnv {
     /// Winning provenance source (`file:line`, `process_env`, or `schema default`) keyed by variable name.
     #[serde(default)]
     pub sources: BTreeMap<String, EnvValueSource>,
+}
+
+struct RedactedTypedMap<'a> {
+    env: &'a EnvMap,
+    typed: &'a BTreeMap<String, EnvCoercedValue>,
+}
+
+impl fmt::Debug for RedactedTypedMap<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (key, value) in self.typed {
+            if self.env.is_secret_key(key) {
+                map.entry(key, &"[REDACTED]");
+            } else {
+                map.entry(key, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+impl fmt::Debug for LoadedEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedEnv")
+            .field("env", &self.env)
+            .field("file_keys", &self.file_keys)
+            .field(
+                "typed",
+                &RedactedTypedMap {
+                    env: &self.env,
+                    typed: &self.typed,
+                },
+            )
+            .field("diagnostics", &self.diagnostics)
+            .field("sources", &self.sources)
+            .finish()
+    }
 }
 
 impl AsRef<EnvMap> for LoadedEnv {
@@ -674,8 +789,17 @@ pub fn load_env_with_config(
         }
     }
 
+    let mut env = EnvMap::new(expanded);
+    if let Some(schema) = &config.schema {
+        for (key, field) in &schema.fields {
+            if field.secret {
+                env.secret_keys.insert(key.clone());
+            }
+        }
+    }
+
     Ok(LoadedEnv {
-        env: EnvMap::new(expanded),
+        env,
         file_keys,
         typed,
         diagnostics,

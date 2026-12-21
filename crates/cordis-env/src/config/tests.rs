@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Deserialize;
 
 use super::*;
-use crate::loader::{MemoryFileReader, load_env_with_reader};
+use crate::loader::{MemoryFileReader, SecretString, load_env_with_reader};
 
 fn default_retries() -> u32 {
     3
@@ -619,4 +619,66 @@ fn from_env_with_options_returns_error_when_required_vars_absent() {
     )
     .unwrap_err();
     assert!(matches!(err, EnvError::Config(_)));
+}
+
+#[test]
+fn secret_string_deserializes_via_typed_config_and_redacts_debug_output() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct AuthConfig {
+        host: String,
+        api_token: SecretString,
+        #[serde(default)]
+        signing_key: Option<SecretString>,
+    }
+
+    let from_pairs_cfg: AuthConfig = from_pairs([
+        ("host", "api.cordis.local"),
+        ("api_token", "tok-pairs-secret-111"),
+        ("signing_key", "key-pairs-secret-222"),
+    ])
+    .expect("deserialize SecretString from pairs");
+    assert_eq!(from_pairs_cfg.host, "api.cordis.local");
+    assert_eq!(
+        from_pairs_cfg.api_token.expose_secret(),
+        "tok-pairs-secret-111"
+    );
+    assert_eq!(
+        from_pairs_cfg
+            .signing_key
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("key-pairs-secret-222")
+    );
+
+    let pairs_dbg = format!("{from_pairs_cfg:?}");
+    assert!(pairs_dbg.contains("api.cordis.local"));
+    assert!(pairs_dbg.contains("[REDACTED]"));
+    assert!(!pairs_dbg.contains("tok-pairs-secret-111"));
+    assert!(!pairs_dbg.contains("key-pairs-secret-222"));
+
+    let mut reader = MemoryFileReader::new();
+    reader.insert(
+        ".env",
+        "APP_HOST=auth.cordis.local\nAPP_API_TOKEN=tok-loaded-secret-333\n",
+    );
+    let loaded = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+
+    let from_map_cfg: AuthConfig =
+        from_map(&loaded.env, "APP_").expect("deserialize SecretString from EnvMap");
+    let from_loaded_cfg: AuthConfig =
+        from_loaded(&loaded, "APP_").expect("deserialize SecretString from LoadedEnv");
+    assert_eq!(from_map_cfg, from_loaded_cfg);
+    assert_eq!(from_loaded_cfg.host, "auth.cordis.local");
+    assert_eq!(
+        from_loaded_cfg.api_token.expose_secret(),
+        "tok-loaded-secret-333"
+    );
+    assert_eq!(from_loaded_cfg.signing_key, None);
+    assert_eq!(format!("{}", from_loaded_cfg.api_token), "[REDACTED]");
+    assert_eq!(format!("{:?}", from_loaded_cfg.api_token), "[REDACTED]");
+
+    let loaded_cfg_dbg = format!("{from_loaded_cfg:?}");
+    assert!(loaded_cfg_dbg.contains("auth.cordis.local"));
+    assert!(loaded_cfg_dbg.contains("[REDACTED]"));
+    assert!(!loaded_cfg_dbg.contains("tok-loaded-secret-333"));
 }

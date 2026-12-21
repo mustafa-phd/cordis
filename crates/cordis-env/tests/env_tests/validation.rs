@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cordis_env::{
-    EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvSchema, EnvValidationIssue,
-    EnvValueSource, EnvValueType, MemoryFileReader, load_env_with_config,
+    EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,
+    EnvValueSource, EnvValueType, MemoryFileReader, SecretString, load_env_with_config,
     validate_env_with_sources,
 };
 
@@ -294,4 +294,138 @@ fn validate_env_with_sources_attaches_explicit_provenance() {
             line: 12,
         })
     );
+}
+
+#[test]
+fn env_map_debug_redacts_sensitive_keys_and_preserves_postcard_round_trip() {
+    let raw = BTreeMap::from([
+        ("HOST".into(), "127.0.0.1".into()),
+        ("PORT".into(), "8080".into()),
+        ("API_TOKEN".into(), "tok-super-secret-123".into()),
+        ("DB_PASSWORD".into(), "pw-top-secret-456".into()),
+    ]);
+    let env_map = EnvMap::new(raw);
+
+    assert!(env_map.is_secret_key("API_TOKEN"));
+    assert!(env_map.is_secret_key("DB_PASSWORD"));
+    assert!(!env_map.is_secret_key("HOST"));
+
+    let dbg = format!("{env_map:?}");
+    assert!(
+        dbg.contains("\"HOST\": \"127.0.0.1\""),
+        "unexpected debug: {dbg}"
+    );
+    assert!(
+        dbg.contains("\"PORT\": \"8080\""),
+        "unexpected debug: {dbg}"
+    );
+    assert!(
+        dbg.contains("\"API_TOKEN\": \"[REDACTED]\""),
+        "unexpected debug: {dbg}"
+    );
+    assert!(
+        dbg.contains("\"DB_PASSWORD\": \"[REDACTED]\""),
+        "unexpected debug: {dbg}"
+    );
+    assert!(
+        !dbg.contains("tok-super-secret-123"),
+        "secret leaked: {dbg}"
+    );
+    assert!(!dbg.contains("pw-top-secret-456"), "secret leaked: {dbg}");
+
+    let bytes = env_map.to_postcard().expect("encode EnvMap");
+    let decoded = EnvMap::from_postcard(&bytes).expect("decode EnvMap");
+    assert_eq!(decoded, env_map);
+    assert!(decoded.is_secret_key("API_TOKEN"));
+    assert!(decoded.is_secret_key("DB_PASSWORD"));
+    assert!(!decoded.is_secret_key("HOST"));
+
+    let decoded_dbg = format!("{decoded:?}");
+    assert!(decoded_dbg.contains("\"HOST\": \"127.0.0.1\""));
+    assert!(decoded_dbg.contains("\"API_TOKEN\": \"[REDACTED]\""));
+    assert!(decoded_dbg.contains("\"DB_PASSWORD\": \"[REDACTED]\""));
+    assert!(!decoded_dbg.contains("tok-super-secret-123"));
+    assert!(!decoded_dbg.contains("pw-top-secret-456"));
+}
+
+#[test]
+fn loaded_env_debug_redacts_sensitive_and_schema_secret_fields() {
+    let mut reader = MemoryFileReader::new();
+    reader.insert(
+        ".env",
+        "HOST=127.0.0.1\nPORT=9090\nAPI_TOKEN=tok-live-secret\nCUSTOM_PIN=987654\n",
+    );
+
+    let schema = EnvSchema {
+        fields: BTreeMap::from([
+            (
+                "HOST".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::String,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "PORT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "API_TOKEN".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::String,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "CUSTOM_PIN".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+
+    let cfg = EnvConfig {
+        schema: Some(schema),
+        ..Default::default()
+    };
+
+    let loaded = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap();
+    assert!(loaded.env.is_secret_key("API_TOKEN"));
+    assert!(loaded.env.is_secret_key("CUSTOM_PIN"));
+    assert!(!loaded.env.is_secret_key("HOST"));
+    assert!(!loaded.env.is_secret_key("PORT"));
+
+    let dbg = format!("{loaded:?}");
+    assert!(dbg.contains("127.0.0.1"), "non-secret HOST missing: {dbg}");
+    assert!(dbg.contains("9090"), "non-secret PORT missing: {dbg}");
+    assert!(dbg.contains("[REDACTED]"), "redaction missing: {dbg}");
+    assert!(!dbg.contains("tok-live-secret"), "API_TOKEN leaked: {dbg}");
+    assert!(
+        !dbg.contains("987654"),
+        "schema secret CUSTOM_PIN leaked: {dbg}"
+    );
+}
+
+#[test]
+fn secret_string_redacts_debug_and_display_and_round_trips_postcard() {
+    let secret = SecretString::new("s3cr3t-v@lue");
+    assert_eq!(secret.expose_secret(), "s3cr3t-v@lue");
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    assert_eq!(format!("{secret}"), "[REDACTED]");
+
+    let bytes = postcard::to_allocvec(&secret).expect("encode SecretString");
+    let decoded: SecretString = postcard::from_bytes(&bytes).expect("decode SecretString");
+    assert_eq!(decoded, secret);
+    assert_eq!(decoded.expose_secret(), "s3cr3t-v@lue");
+    assert_eq!(format!("{decoded:?}"), "[REDACTED]");
 }
