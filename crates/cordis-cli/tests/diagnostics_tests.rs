@@ -731,7 +731,7 @@ mod native_tests {
     }
 
     #[test]
-    fn populate_guard_applies_and_restores_in_process_env() {
+    fn explicit_env_map_and_extra_env_pairs_propagate_without_mutating_process_env() {
         let dir = create_temp_workspace("in-process-env");
         let cfg = dir.join("cordis.yml");
         std::fs::write(&cfg, "[]\n").unwrap();
@@ -742,13 +742,72 @@ mod native_tests {
         let env_res =
             cordis_cli::load_cli_env_for_config(cfg.to_str().unwrap(), &EnvLoadOptions::default())
                 .unwrap();
-        {
-            let _guard = cordis_env::PopulateGuard::apply(&env_res.loaded);
-            assert_eq!(std::env::var(key).as_deref(), Ok("loaded-from-dotenv"));
-        }
+        assert_eq!(
+            env_res.loaded.env.as_map().get(key).map(String::as_str),
+            Some("loaded-from-dotenv")
+        );
+        let pairs = cordis_cli::extra_env_pairs(&env_res.loaded);
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == key && v == "loaded-from-dotenv"),
+            "expected extra_env_pairs to include {key} for supervised workers"
+        );
+        // Process-global std::env must remain untouched.
         assert!(std::env::var(key).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_startup_error_classifies_ml_dsa_65_signature_failures_before_config_fallback() {
+        use cordis_cli::{IpcError, StartupError, StartupErrorKind, format_startup_error};
+
+        let cases = [
+            "failed to load config \"cordis.yml\": missing detached ML-DSA-65 signature sidecar: ./plugin.wasm.sig",
+            "failed to settle config \"cordis.yml\": untrusted ML-DSA-65 signing key: abcdef1234",
+            "failed to load config \"cordis.yml\": BLAKE3 artifact digest mismatch: expected aaa, got bbb",
+            "failed to load config \"cordis.yml\": invalid ML-DSA-65 signature for key abcdef1234",
+            "failed to load config \"cordis.yml\": invalid ML-DSA-65 signature envelope: corrupt postcard",
+            "unsigned WASM plugin \"demo\" rejected under strict trust policy",
+        ];
+
+        for msg in cases {
+            let err = IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
+            let rendered = format_startup_error("cordis error", &err, Some("cordis.yml"));
+            assert!(
+                rendered.contains("cordis sign-wasm"),
+                "expected `cordis sign-wasm` hint for `{msg}`, got:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("--trust-key"),
+                "expected `--trust-key` hint for `{msg}`, got:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("--allow-unsigned-wasm"),
+                "expected `--allow-unsigned-wasm` hint for `{msg}`, got:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("cordis check"),
+                "signature failure must NOT route to `cordis check` for `{msg}`, got:\n{rendered}"
+            );
+        }
+
+        // Structured StartupErrorKind::WasmSignature must also emit signature hints.
+        let structured = StartupError {
+            kind: StartupErrorKind::WasmSignature {
+                detail: "missing detached ML-DSA-65 signature sidecar: demo.wasm.sig".to_string(),
+            },
+            message:
+                "failed to load config \"cordis.yml\": missing detached ML-DSA-65 signature sidecar"
+                    .to_string(),
+        }
+        .into_ipc_error(std::io::ErrorKind::InvalidInput);
+        let rendered = format_startup_error("cordis error", &structured, Some("cordis.yml"));
+        assert!(rendered.contains("cordis sign-wasm"));
+        assert!(rendered.contains("--trust-key"));
+        assert!(rendered.contains("--allow-unsigned-wasm"));
+        assert!(!rendered.contains("cordis check"));
     }
 }
 

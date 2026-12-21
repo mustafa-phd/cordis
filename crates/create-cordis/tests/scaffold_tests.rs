@@ -117,7 +117,10 @@ fn help_and_version_flags_document_offline_rust_and_wasm_cli() {
             "cargo check",
             "cargo test",
             "cargo run",
-            "cargo build --target wasm32-wasip2",
+            "cordis dev",
+            "cordis keygen",
+            "cordis build --release --sign-key",
+            "cordis run --trust-key",
             "cordis check",
             "cordis doctor",
             "cordis run",
@@ -213,8 +216,13 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(yml2.contains("source: ."));
     assert!(yml2.contains("cordis dev"));
     assert!(yml2.contains("cordis build"));
+    assert!(yml2.contains("cordis keygen"));
+    assert!(yml2.contains("cordis run --trust-key"));
     assert!(readme2.contains("cordis dev"));
     assert!(readme2.contains("cordis build"));
+    assert!(readme2.contains("cordis keygen"));
+    assert!(readme2.contains("cordis build --release --sign-key"));
+    assert!(readme2.contains("cordis run --trust-key"));
     assert!(readme2.contains("cordis check"));
     assert!(readme2.contains("cordis doctor"));
     assert!(readme2.contains("cargo test"));

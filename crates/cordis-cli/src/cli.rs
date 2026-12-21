@@ -58,6 +58,7 @@ pub struct BuildOptions {
     pub release: bool,
     pub target: String,
     pub jobs: Option<usize>,
+    pub sign_key: Option<String>,
     pub env: EnvLoadOptions,
 }
 
@@ -69,6 +70,7 @@ pub struct DevOptions {
     pub target: String,
     pub debounce_ms: u64,
     pub jobs: Option<usize>,
+    pub sign_key: Option<String>,
     pub env: EnvLoadOptions,
 }
 
@@ -915,6 +917,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--jobs option should register");
+    build_cmd
+        .option(
+            "--sign-key [path:string]",
+            "Path to an ML-DSA-65 secret key to sign built .wasm artifacts (.wasm.sig)",
+            OptionConfig::default(),
+        )
+        .expect("--sign-key option should register");
     register_env_options(&build_cmd);
 
     let build_slot = Arc::clone(&pending_action);
@@ -939,6 +948,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         };
         let jobs = extract_posint_option(argv, "jobs", "--jobs")?
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let sign_key = match argv.options.get("signKey") {
+            None => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => return Err("--sign-key requires a non-empty secret key path".to_string()),
+        };
         let env = extract_env_options(argv)?;
 
         *lock(&build_slot) = Some(CliAction::Build(BuildOptions {
@@ -946,6 +960,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             release,
             target,
             jobs,
+            sign_key,
             env,
         }));
         Ok(None)
@@ -1036,6 +1051,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--trust-key option should register");
+    dev_cmd
+        .option(
+            "--sign-key [path:string]",
+            "Path to an ML-DSA-65 secret key to sign built and rebuilt .wasm artifacts (.wasm.sig)",
+            OptionConfig::default(),
+        )
+        .expect("--sign-key option should register");
     register_env_options(&dev_cmd);
 
     let dev_slot = Arc::clone(&pending_action);
@@ -1055,6 +1077,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .unwrap_or(DEFAULT_DEV_DEBOUNCE_MS);
         let jobs = extract_posint_option(argv, "jobs", "--jobs")?
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let sign_key = match argv.options.get("signKey") {
+            None => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => return Err("--sign-key requires a non-empty secret key path".to_string()),
+        };
         let cli_log_level = argv
             .options
             .get("logLevel")
@@ -1118,6 +1145,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             target,
             debounce_ms,
             jobs,
+            sign_key,
             env,
         })));
         Ok(None)

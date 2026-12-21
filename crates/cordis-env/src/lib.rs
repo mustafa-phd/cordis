@@ -8,15 +8,11 @@
 //! - Serializable [`EnvSchema`] startup validation, defaults, allowed enums, type coercion,
 //!   secret redaction, and aggregated errors
 //! - Minimal [`FileReader`] trait for pure/WASM-compatible loading
-//! - Binary `postcard` wire entrypoints
-//! - Opt-in [`PopulateGuard`] on native targets to mirror variables into `std::env`
-//!   and restore unchanged values on drop.
+//! - Binary `postcard` wire entrypoints.
 
 pub mod config;
 pub mod loader;
 pub mod parser;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod populate;
 pub mod wire;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,8 +30,6 @@ pub use parser::{
     EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedDotenv, ParsedEnvEntry, expand_env,
     parse_dotenv, parse_dotenv_with_diagnostics,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use populate::PopulateGuard;
 pub use wire::{
     ExpandEnvRequest, LoadEnvRequest, ParseDotenvRequest, ResolveEnvFilesRequest,
     ValidateEnvRequest, ValidateEnvResponse, expand_env_bytes, load_env_bytes, parse_dotenv_bytes,
