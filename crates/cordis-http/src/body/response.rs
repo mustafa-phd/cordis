@@ -509,6 +509,48 @@ impl HttpResponse {
         self.max_sse_event_bytes = max_sse_event_bytes.filter(|&n| n > 0);
     }
 
+    /// Returns `true` if the response status code is in the `2xx` (`200..300`) success range.
+    #[inline]
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// Turns a response with a client (`4xx`) or server (`5xx`) error status into an
+    /// [`HttpError`] (`HttpErrorCode::StatusError`), preserving request metadata and
+    /// attaching the response to the error.
+    ///
+    /// Informational (`1xx`), successful (`2xx`), and redirection (`3xx`) responses are
+    /// returned unchanged as `Ok(self)`.
+    pub fn error_for_status(self) -> Result<Self, HttpError> {
+        if (400..600).contains(&self.status) {
+            let (method, url) = match &self.meta {
+                Some(meta) => (Some(meta.method.clone()), Some(meta.url.clone())),
+                None => (None, None),
+            };
+            Err(HttpError::status_error(method, url, self))
+        } else {
+            Ok(self)
+        }
+    }
+
+    /// Validates that the response status is not a client (`4xx`) or server (`5xx`) error
+    /// without consuming the response or its body.
+    ///
+    /// Informational (`1xx`), successful (`2xx`), and redirection (`3xx`) responses return
+    /// `Ok(self)`. On `4xx`/`5xx`, returns an [`HttpError`] (`HttpErrorCode::StatusError`)
+    /// carrying the status code and any recorded request method and sanitized URL.
+    pub fn error_for_status_ref(&self) -> Result<&Self, HttpError> {
+        if (400..600).contains(&self.status) {
+            let (method, url) = match &self.meta {
+                Some(meta) => (Some(meta.method.as_str()), Some(meta.url.as_str())),
+                None => (None, None),
+            };
+            Err(HttpError::status_error_ref(method, url, self))
+        } else {
+            Ok(self)
+        }
+    }
+
     /// Reads the response body as raw bytes.
     pub async fn bytes(&self) -> Result<Bytes, HttpError> {
         self.body.read_all().await

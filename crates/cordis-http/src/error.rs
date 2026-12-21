@@ -142,19 +142,15 @@ impl HttpError {
         }
     }
 
-    /// Creates a [`HttpErrorCode::StatusError`] formatted to match `@cordisjs/http`.
-    pub fn status_error(
+    fn status_error_meta(
         method: Option<String>,
-        url: Option<String>,
-        response: HttpResponse,
-    ) -> Self {
-        let display_url = url.map(|u| sanitize_url(&u)).or_else(|| {
-            if response.url.is_empty() {
-                None
-            } else {
-                Some(sanitize_url(&response.url))
-            }
-        });
+        url: Option<&str>,
+        response: &HttpResponse,
+    ) -> HttpErrorMeta {
+        let display_url = url
+            .filter(|u| !u.is_empty())
+            .map(sanitize_url)
+            .or_else(|| (!response.url.is_empty()).then(|| sanitize_url(&response.url)));
         let status_text = response.status_text.trim();
         let status_part = if status_text.is_empty() {
             format!("{}", response.status)
@@ -165,18 +161,41 @@ impl HttpError {
             (Some(m), Some(u)) => format!("{m} {u} failed with status {status_part}"),
             _ => format!("HTTP request failed with status {status_part}"),
         };
-        let status = response.status;
+        HttpErrorMeta {
+            code: Some(HttpErrorCode::StatusError),
+            message,
+            method,
+            url: display_url,
+            status: Some(response.status),
+            timeout: None,
+            cause: None,
+        }
+    }
+
+    /// Creates a [`HttpErrorCode::StatusError`] formatted to match `@cordisjs/http`.
+    pub fn status_error(
+        method: Option<String>,
+        url: Option<String>,
+        response: HttpResponse,
+    ) -> Self {
+        let meta = Self::status_error_meta(method, url.as_deref(), &response);
         Self {
-            meta: Box::new(HttpErrorMeta {
-                code: Some(HttpErrorCode::StatusError),
-                message,
-                method,
-                url: display_url,
-                status: Some(status),
-                timeout: None,
-                cause: None,
-            }),
+            meta: Box::new(meta),
             response: Some(Arc::new(response)),
+            cause: None,
+        }
+    }
+
+    /// Creates a [`HttpErrorCode::StatusError`] from a borrowed [`HttpResponse`] without moving it.
+    pub(crate) fn status_error_ref(
+        method: Option<&str>,
+        url: Option<&str>,
+        response: &HttpResponse,
+    ) -> Self {
+        let meta = Self::status_error_meta(method.map(str::to_owned), url, response);
+        Self {
+            meta: Box::new(meta),
+            response: None,
             cause: None,
         }
     }
