@@ -1440,3 +1440,651 @@ async fn cli_loads_postcard_sidecar_and_json_manifests_and_preserves_manifest_ac
 
     rt_json.shutdown().await;
 }
+
+#[test]
+fn parse_server_config_supports_all_23_fields_in_snake_and_camel_case_including_pq_tls() {
+    let ws = TempWorkspace::new("server-cfg-all23");
+    let cert_rel = "certs/server.pem";
+    let key_rel = "certs/server.key";
+    let ca_rel = "certs/client-ca.pem";
+    std::fs::create_dir_all(ws.path().join("certs")).unwrap();
+    std::fs::write(
+        ws.path().join(cert_rel),
+        b"-----BEGIN CERTIFICATE-----\nCERT\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join(key_rel),
+        b"-----BEGIN PRIVATE KEY-----\nKEY\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join(ca_rel), b"-----BEGIN CERTIFICATE-----\nCA\n").unwrap();
+
+    // 1. snake_case with TLS file paths resolved relative to base_dir.
+    let snake_yaml = r#"
+host: "0.0.0.0"
+port: 8443
+max_port: 8500
+public_url: "https://api.example.com"
+body_limit: 2097152
+force_close_connections: "force"
+return_503_on_closing: false
+close_timeout_ms: 5000
+workers: 4
+compression:
+  enabled: true
+  threshold: 512
+  encodings: ["br", "gzip"]
+  mime_types: ["text/*", "application/json"]
+request_id_header: "x-trace-id"
+max_payload: 524288
+heartbeat_interval_ms: 15000
+heartbeat_timeout_ms: 5000
+keep_alive_ms: 20000
+client_request_timeout_ms: 8000
+request_timeout_ms: 45000
+max_connections: 2048
+max_header_bytes: 32768
+security_headers:
+  enabled: true
+  x_content_type_options: "nosniff"
+  x_frame_options: "SAMEORIGIN"
+  referrer_policy: "strict-origin"
+  custom:
+    x-custom-sec: "1"
+health:
+  enabled: true
+  liveness_path: "/live"
+  readiness_path: "/ready"
+  indicator_timeout_ms: 1500
+error_format: "problem_details"
+tls:
+  cert_path: "certs/server.pem"
+  key_path: "certs/server.key"
+  client_ca_paths: ["certs/client-ca.pem"]
+  require_client_cert: true
+  alpn_protocols: ["h2", "http/1.1"]
+  require_pq_kex: true
+"#;
+    let parsed_snake = cordis_config_core::parse_yaml(snake_yaml);
+    assert!(parsed_snake.errors.is_empty(), "{:?}", parsed_snake.errors);
+    let cfg = cordis_cli::builtin_registry::parse_server_config_value(
+        &parsed_snake.value,
+        Some(ws.path()),
+    )
+    .expect("snake_case server config should parse");
+
+    assert_eq!(cfg.host, "0.0.0.0");
+    assert_eq!(cfg.port, 8443);
+    assert_eq!(cfg.max_port, Some(8500));
+    assert_eq!(cfg.public_url.as_deref(), Some("https://api.example.com"));
+    assert_eq!(cfg.body_limit, cordis_server::BodyLimit::Bytes(2_097_152));
+    assert_eq!(
+        cfg.force_close_connections,
+        cordis_server::ForceCloseConnections::Force
+    );
+    assert!(!cfg.return_503_on_closing);
+    assert_eq!(cfg.close_timeout_ms, Some(5000));
+    assert_eq!(cfg.workers, Some(4));
+    assert!(cfg.compression.enabled);
+    assert_eq!(cfg.compression.threshold, 512);
+    assert_eq!(
+        cfg.compression.encodings,
+        vec![
+            cordis_server::CompressionEncoding::Br,
+            cordis_server::CompressionEncoding::Gzip,
+        ]
+    );
+    assert_eq!(
+        cfg.compression.mime_types,
+        Some(vec!["text/*".to_owned(), "application/json".to_owned()])
+    );
+    assert_eq!(cfg.request_id_header.as_deref(), Some("x-trace-id"));
+    assert_eq!(cfg.max_payload, 524_288);
+    assert_eq!(cfg.heartbeat_interval_ms, Some(15_000));
+    assert_eq!(cfg.heartbeat_timeout_ms, Some(5_000));
+    assert_eq!(cfg.keep_alive_ms, 20_000);
+    assert_eq!(cfg.client_request_timeout_ms, 8_000);
+    assert_eq!(cfg.request_timeout_ms, 45_000);
+    assert_eq!(cfg.max_connections, 2048);
+    assert_eq!(cfg.max_header_bytes, 32_768);
+    assert!(cfg.security_headers.enabled);
+    assert_eq!(
+        cfg.security_headers.x_frame_options.as_deref(),
+        Some("SAMEORIGIN")
+    );
+    assert_eq!(
+        cfg.security_headers.referrer_policy.as_deref(),
+        Some("strict-origin")
+    );
+    assert_eq!(
+        cfg.security_headers.custom,
+        vec![("x-custom-sec".to_owned(), "1".to_owned())]
+    );
+    assert_eq!(cfg.health.liveness_path, "/live");
+    assert_eq!(cfg.health.readiness_path, "/ready");
+    assert_eq!(cfg.health.indicator_timeout_ms, 1500);
+    assert_eq!(cfg.error_format, cordis_server::ErrorFormat::ProblemDetails);
+    let tls = cfg.tls.expect("tls should be populated");
+    assert!(tls.require_pq_kex);
+    assert!(tls.require_client_cert);
+    assert_eq!(
+        tls.cert_chain_pem.as_deref(),
+        Some(b"-----BEGIN CERTIFICATE-----\nCERT\n".as_slice())
+    );
+    assert_eq!(
+        tls.private_key_pem.as_deref(),
+        Some(b"-----BEGIN PRIVATE KEY-----\nKEY\n".as_slice())
+    );
+    assert_eq!(tls.client_ca_pem.len(), 1);
+    assert_eq!(
+        tls.alpn_protocols,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+
+    // 2. camelCase with inline PEM and DER materials.
+    let camel_yaml = r#"
+host: "127.0.0.1"
+port: 9443
+maxPort: 9450
+publicUrl: "https://camel.example.com"
+bodyLimit: "unlimited"
+forceCloseConnections: false
+return503OnClosing: true
+closeTimeoutMs: 2500
+workers: 2
+compression:
+  enabled: false
+  threshold: 2048
+  encodings: ["deflate"]
+  mimeTypes: ["application/octet-stream"]
+requestIdHeader: false
+maxPayload: 65536
+heartbeatIntervalMs: 10000
+heartbeatTimeoutMs: 3000
+keepAliveMs: 12000
+clientRequestTimeoutMs: 4000
+requestTimeoutMs: 15000
+maxConnections: 512
+maxHeaderBytes: 8192
+securityHeaders:
+  enabled: true
+  xContentTypeOptions: false
+  xFrameOptions: "DENY"
+  referrerPolicy: null
+  custom:
+    - ["x-a", "b"]
+health:
+  enabled: false
+  livenessPath: "/h"
+  readinessPath: "/r"
+  indicatorTimeoutMs: 900
+errorFormat: "rfc9457"
+tls:
+  certChainPem: "INLINE-CERT"
+  privateKeyPem: "INLINE-KEY"
+  clientCaPem: ["INLINE-CA"]
+  requireClientCert: false
+  alpnProtocols: ["http/1.1"]
+  requirePqKex: true
+"#;
+    let parsed_camel = cordis_config_core::parse_yaml(camel_yaml);
+    assert!(parsed_camel.errors.is_empty(), "{:?}", parsed_camel.errors);
+    let cfg_camel =
+        cordis_cli::builtin_registry::parse_server_config_value(&parsed_camel.value, None)
+            .expect("camelCase server config should parse");
+    assert_eq!(cfg_camel.port, 9443);
+    assert_eq!(cfg_camel.max_port, Some(9450));
+    assert_eq!(cfg_camel.body_limit, cordis_server::BodyLimit::Unlimited);
+    assert_eq!(
+        cfg_camel.force_close_connections,
+        cordis_server::ForceCloseConnections::Wait
+    );
+    assert!(!cfg_camel.compression.enabled);
+    assert_eq!(cfg_camel.request_id_header, None);
+    assert_eq!(cfg_camel.security_headers.x_content_type_options, None);
+    assert_eq!(cfg_camel.security_headers.referrer_policy, None);
+    assert!(!cfg_camel.health.enabled);
+    assert_eq!(
+        cfg_camel.error_format,
+        cordis_server::ErrorFormat::ProblemDetails
+    );
+    let tls_camel = cfg_camel.tls.expect("camel tls should be populated");
+    assert!(tls_camel.require_pq_kex);
+    assert_eq!(
+        tls_camel.cert_chain_pem.as_deref(),
+        Some(b"INLINE-CERT".as_slice())
+    );
+    assert_eq!(
+        tls_camel.private_key_pem.as_deref(),
+        Some(b"INLINE-KEY".as_slice())
+    );
+}
+
+#[test]
+fn parse_http_config_supports_headers_redirect_retry_and_validation() {
+    let yaml = r#"
+base_url: "https://api.example.com"
+headers:
+  x-single: "one"
+  x-multi: ["a", "b"]
+  x-drop: null
+timeout: 5000
+connect_timeout: 2000
+headers_timeout: 3000
+body_timeout: 4000
+redirect: "manual"
+max_redirects: 5
+keep_alive: true
+proxy_agent: "http://127.0.0.1:8080"
+no_proxy: ["localhost", ".internal"]
+retry:
+  max_retries: 3
+  delay: 100
+  max_delay: 2000
+  backoff_factor: 2.0
+  jitter: false
+  methods: ["GET", "HEAD"]
+  status_codes: [502, 503]
+"#;
+    let parsed = cordis_config_core::parse_yaml(yaml);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let cfg = cordis_cli::builtin_registry::parse_http_config_value(&parsed.value)
+        .expect("valid http config should parse");
+    assert_eq!(cfg.base_url.as_deref(), Some("https://api.example.com"));
+    assert_eq!(cfg.redirect, Some(cordis_http::RedirectMode::Manual));
+    assert_eq!(cfg.max_redirects, Some(5));
+    let retry = cfg.retry.expect("retry config should be set");
+    assert_eq!(retry.max_retries, Some(3));
+    assert_eq!(retry.delay, Some(100));
+    assert_eq!(retry.max_delay, Some(2000));
+    assert_eq!(retry.jitter, Some(false));
+    assert_eq!(retry.status_codes, Some(vec![502, 503]));
+
+    // Invalid retry.backoff_factor (< 1.0) must fail validate_http_config.
+    let bad_yaml = "retry:\n  backoffFactor: 0.5\n";
+    let bad_parsed = cordis_config_core::parse_yaml(bad_yaml);
+    let err = cordis_cli::builtin_registry::parse_http_config_value(&bad_parsed.value)
+        .expect_err("backoffFactor < 1.0 must fail validate_http_config");
+    assert!(
+        err.to_string().contains("@cordisjs/http"),
+        "expected @cordisjs/http validation error, got: {err}"
+    );
+}
+
+/// Builds a WASM component that calls `server#register_route` during `init` and responds to
+/// `on-event` with a `postcard`-encoded `HttpResponseEnvelope` (`200 OK`, `body_text`).
+fn build_live_server_route_wasm(path: &str, event_name: &str, body_text: &str) -> Vec<u8> {
+    let reg_req = cordis_wasm_host::RegisterRouteRequest {
+        method: "GET".to_owned(),
+        path: path.to_owned(),
+        event_name: event_name.to_owned(),
+    };
+    let req_bytes = encode_postcard(&reg_req).unwrap();
+    let http_resp = cordis_wasm_host::HttpResponseEnvelope::text(body_text);
+    let resp_bytes = encode_postcard(&http_resp).unwrap();
+
+    let svc = cordis_wasm_host::SERVICE_SERVER;
+    let method = "register_route";
+    let svc_hex = escape_wat_bytes(svc.as_bytes());
+    let meth_hex = escape_wat_bytes(method.as_bytes());
+    let req_hex = escape_wat_bytes(&req_bytes);
+    let resp_hex = escape_wat_bytes(&resp_bytes);
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+    (export "has-service" (func (param "service-name" string) (result bool)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 64) "{svc_hex}")
+    (data (i32.const 192) "{meth_hex}")
+    (data (i32.const 512) "{req_hex}")
+    (data (i32.const 1024) "{resp_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (call $svc_call
+        (i32.const 64) (i32.const {svc_len})
+        (i32.const 192) (i32.const {meth_len})
+        (i32.const 512) (i32.const {req_len})
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 1024))
+      (i32.store (i32.const 264) (i32.const {resp_len}))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#,
+        svc_len = svc.len(),
+        meth_len = method.len(),
+        req_len = req_bytes.len(),
+        resp_len = resp_bytes.len(),
+    );
+    wat::parse_str(&wat).expect("valid live server route component WAT")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_pm() {
+    let ws = TempWorkspace::new("live-rpc-bridges");
+    let route_wasm = ws.path().join("route_plugin.wasm");
+    let ssr_wasm = ws.path().join("ssr_plugin.wasm");
+    let pm_wasm = ws.path().join("pm_plugin.wasm");
+
+    std::fs::write(
+        &route_wasm,
+        build_live_server_route_wasm("/wasm-hello", "route:hello", "hello-from-live-wasm"),
+    )
+    .unwrap();
+
+    let head_req = cordis_wasm_host::RegisterHeadHookRequest {
+        event_name: "ssr:head".to_owned(),
+        priority: 10,
+    };
+    std::fs::write(
+        &ssr_wasm,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_SSR,
+            "register_head_hook",
+            &encode_postcard(&head_req).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        &pm_wasm,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_PACKAGE_MANAGER,
+            "agent",
+            &encode_postcard(&()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Create a minimal package.json so PackageManager detects workspace cleanly.
+    std::fs::write(
+        ws.path().join("package.json"),
+        r#"{"name":"rpc-bridge-test","version":"0.1.0","packageManager":"pnpm@10.0.0"}"#,
+    )
+    .unwrap();
+
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(
+        &config_path,
+        r#"
+- id: srv
+  name: '@cordisjs/server'
+  config:
+    host: 127.0.0.1
+    port: 0
+- id: http
+  name: '@cordisjs/http'
+  config:
+    timeout: 5000
+- id: ssr
+  name: '@cordisjs/ssr'
+- id: pm
+  name: '@cordisjs/package-manager'
+- id: route-plugin
+  name: ./route_plugin.wasm
+  inject: ["server"]
+- id: ssr-plugin
+  name: ./ssr_plugin.wasm
+  inject: ["ssr"]
+- id: pm-plugin
+  name: ./pm_plugin.wasm
+  inject: ["package_manager"]
+"#,
+    )
+    .unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("live-rpc");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("runtime with live server/http/ssr/pm bridges should boot");
+
+    // 1. Verify live HTTP 200 response from the WASM route mounted on the ntex Server.
+    let server = runtime
+        .ctx()
+        .get_service::<cordis_server::Server>()
+        .expect("@cordisjs/server should be active");
+    let base_url = server.public_url();
+
+    // Also add a native route that echoes duplicate headers & serves an oversized body for HTTP RPC test.
+    let _echo_route = server
+        .get(
+            runtime.ctx(),
+            "/echo-headers",
+            std::sync::Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let vals: Vec<String> = req
+                        .headers()
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("x-dup"))
+                        .map(|(_, v)| v.to_owned())
+                        .collect();
+                    Ok(Some(cordis_server::HttpResponseData::text(
+                        200,
+                        vals.join(","),
+                    )))
+                })
+            }),
+            cordis_server::RouteOptions::default(),
+        )
+        .unwrap();
+    let _big_route = server
+        .get(
+            runtime.ctx(),
+            "/big",
+            std::sync::Arc::new(|_req, _res, _next| {
+                Box::pin(async move {
+                    Ok(Some(cordis_server::HttpResponseData::text(
+                        200,
+                        "A".repeat(4096),
+                    )))
+                })
+            }),
+            cordis_server::RouteOptions::default(),
+        )
+        .unwrap();
+
+    let http_client = runtime
+        .ctx()
+        .get_service::<cordis_http::Http>()
+        .expect("@cordisjs/http should be active");
+    let live_resp = http_client
+        .request(
+            &format!("{base_url}/wasm-hello"),
+            cordis_http::RequestConfig::default(),
+        )
+        .await
+        .expect("HTTP GET /wasm-hello should succeed");
+    assert_eq!(live_resp.status, 200);
+    assert_eq!(
+        live_resp.text().await.unwrap(),
+        "hello-from-live-wasm",
+        "live ntex Server must serve response from WASM plugin registered via server#register_route"
+    );
+
+    // 2. Verify SSR head hook was registered on the live SsrBridge.
+    let ssr_bridge = runtime
+        .ctx()
+        .get_named::<cordis_wasm_host::SsrBridge>(cordis_cli::builtin_registry::SSR_BRIDGE_SERVICE)
+        .expect("@cordisjs/ssr should provide SsrBridge");
+    assert!(
+        !ssr_bridge.hooks().is_empty(),
+        "ssr#register_head_hook RPC must register hook on live SsrBridge"
+    );
+
+    // 3. Verify bounded http_client_rpc_service preserves duplicate headers AND enforces max_payload_bytes.
+    let http_dup_wasm = ws.path().join("http_dup.wasm");
+    let dup_req = cordis_wasm_host::HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: format!("{base_url}/echo-headers"),
+        headers: vec![
+            ("x-dup".to_owned(), "first".to_owned()),
+            ("x-dup".to_owned(), "second".to_owned()),
+        ],
+        body: Vec::new(),
+        timeout_ms: Some(5000),
+    };
+    std::fs::write(
+        &http_dup_wasm,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_HTTP,
+            "request",
+            &encode_postcard(&dup_req).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let http_big_wasm = ws.path().join("http_big.wasm");
+    let big_req = cordis_wasm_host::HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: format!("{base_url}/big"),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(5000),
+    };
+    std::fs::write(
+        &http_big_wasm,
+        build_static_rpc_calling_wasm(
+            cordis_wasm_host::SERVICE_HTTP,
+            "request",
+            &encode_postcard(&big_req).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Run http_dup with `--wasm-inject http` (standalone without @cordisjs/http in config)
+    // and verify duplicate headers are preserved.
+    std::fs::write(ws.path().join("empty.yml"), "[]\n").unwrap();
+    let dup_ws_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./empty.yml".to_owned(),
+        wasm_plugins: vec!["./http_dup.wasm".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let dup_rt = NativeRuntime::boot(&dup_ws_cfg, &logger)
+        .await
+        .expect("http_dup plugin should boot with --wasm-inject http");
+    let dup_resp: cordis_wasm_host::HttpRpcResponse = dup_rt.preloaded_plugins()[0]
+        .observer
+        .latest_handle()
+        .unwrap()
+        .decode_init_output()
+        .unwrap();
+    assert_eq!(dup_resp.status, 200);
+    let echoed = String::from_utf8(dup_resp.body).unwrap();
+    assert!(
+        echoed.contains("first") && echoed.contains("second"),
+        "http_client_rpc_service must preserve duplicate request headers, got: {echoed:?}"
+    );
+    dup_rt.shutdown().await;
+
+    // Run http_big with a tiny max_payload_bytes manifest (256 bytes) against 4096-byte response -> must fail!
+    let tiny_manifest = cordis_wasm_host::WasmPluginManifest::new("http-big")
+        .with_inject(vec!["http".to_owned()])
+        .with_limits(cordis_wasm_host::WasmManifestLimits {
+            max_payload_bytes: Some(256),
+            ..Default::default()
+        });
+    let tiny_manifest_path = ws.path().join("http_big.manifest.json");
+    std::fs::write(
+        &tiny_manifest_path,
+        serde_json::to_string(&tiny_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let big_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./empty.yml".to_owned(),
+        wasm_plugins: vec!["./http_big.wasm".to_owned()],
+        wasm_manifests: vec!["./http_big.manifest.json".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let big_err = match NativeRuntime::boot(&big_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown().await;
+            panic!("oversized upstream HTTP body must be rejected by http_client_rpc_service");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        big_err.to_string().contains("max_payload_bytes"),
+        "expected max_payload_bytes error, got: {big_err}"
+    );
+
+    runtime.shutdown().await;
+}

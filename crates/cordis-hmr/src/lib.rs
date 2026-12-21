@@ -26,11 +26,15 @@ pub mod protocol;
 pub mod watcher;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
-pub use http::{HMR_RELOAD_ROUTE, HMR_STATUS_ROUTE, HmrHttpControl, loopback_bind_addr};
+pub use http::{
+    HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_STATUS_ROUTE, HmrHttpControl, loopback_bind_addr,
+};
 pub use protocol::{
-    DEFAULT_DEBOUNCE, DEFAULT_EVENT_CHANNEL_CAPACITY, FORBIDDEN_NATIVE_EXTENSIONS, HmrConfig,
-    HmrError, HmrErrorEnvelope, HmrReloadRequest, HmrReloadResponse, HmrStatusResponse,
-    POSTCARD_CONTENT_TYPE, ReloadEvent, decode_postcard, encode_postcard,
+    DEFAULT_DEBOUNCE, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_REPLAY_BUFFER_CAPACITY,
+    FORBIDDEN_NATIVE_EXTENSIONS, HmrConfig, HmrError, HmrErrorEnvelope, HmrEventEnvelope,
+    HmrReloadRequest, HmrReloadResponse, HmrStatusResponse, MAX_POSTCARD_FRAME_BYTES,
+    POSTCARD_CONTENT_TYPE, ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE,
+    decode_postcard, decode_postcard_frame, encode_postcard, encode_postcard_frame,
     is_forbidden_native_extension, is_wasm_path, validate_wasm_path,
 };
 #[cfg(not(target_arch = "wasm32"))]

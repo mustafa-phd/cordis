@@ -115,7 +115,7 @@ pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunc
 pub use types::{CliSyntaxError, ParamType, TypeParser, Value, builtin_types, parse_js_number};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use worker::{
-    NativeRuntime, PreloadedWasmPlugin, WatchedWasmEntry, format_startup_error, run_in_process,
+    NativeRuntime, PreloadedWasmPlugin, format_startup_error, run_in_process,
     run_supervised_worker, run_supervised_worker_default,
 };
 

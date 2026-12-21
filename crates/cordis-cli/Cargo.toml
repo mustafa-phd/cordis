@@ -12,17 +12,22 @@ default = ["runtime", "full-services"]
 runtime = [
   "dep:cordis-config-core",
   "dep:cordis-env",
-  "dep:cordis-hmr",
+  "dep:cordis-fs",
+  "dep:cordis-include",
   "dep:cordis-logger",
+  "dep:cordis-wasm-host",
   "dep:futures-util",
+  "dep:sonic-rs",
+  "dep:tokio",
+  "dep:url",
 ]
 full-services = ["server", "http", "timer", "ssr", "hmr", "package-manager"]
-server = ["dep:cordis-server", "cordis-wasm-host/ntex"]
-http = ["dep:cordis-http"]
+server = ["dep:cordis-server", "cordis-wasm-host?/ntex"]
+http = ["dep:cordis-http", "cordis-wasm-host?/http-bridge"]
 timer = ["dep:cordis-timer"]
-ssr = ["dep:cordis-ssr"]
+ssr = ["dep:cordis-ssr", "cordis-wasm-host?/ssr-bridge"]
 hmr = ["dep:cordis-hmr"]
-package-manager = ["dep:cordis-package-manager"]
+package-manager = ["dep:cordis-package-manager", "cordis-wasm-host?/package-manager-bridge"]
 
 [[bin]]
 name = "cordis"
@@ -30,9 +35,34 @@ path = "src/main.rs"
 required-features = ["runtime"]
 
 [[test]]
+name = "build_dev_tests"
+path = "tests/build_dev_tests.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "diagnostics_tests"
+path = "tests/diagnostics_tests.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "integrity_cli_tests"
+path = "tests/integrity_cli_tests.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "runtime_bootstrap"
+path = "tests/runtime_bootstrap.rs"
+required-features = ["runtime"]
+
+[[test]]
 name = "supervisor_lifecycle"
 path = "tests/supervisor_lifecycle.rs"
 harness = false
+required-features = ["runtime"]
+
+[[test]]
+name = "unit_tests"
+path = "tests/unit_tests.rs"
 required-features = ["runtime"]
 
 [dependencies]
@@ -45,16 +75,16 @@ postcard = { workspace = true }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cordis-fs = { path = "../cordis-fs" }
+cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-hmr = { path = "../cordis-hmr", default-features = false, optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
-cordis-include = { path = "../cordis-include" }
+cordis-include = { path = "../cordis-include", optional = true }
 cordis-package-manager = { path = "../cordis-package-manager", optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
-cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
-sonic-rs = "0.5"
+cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false, optional = true }
+sonic-rs = { version = "0.5", optional = true }
 tokio = { workspace = true, features = [
   "fs",
   "io-util",
@@ -66,8 +96,8 @@ tokio = { workspace = true, features = [
   "signal",
   "sync",
   "time",
-] }
-url = "2.5"
+], optional = true }
+url = { version = "2.5", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
