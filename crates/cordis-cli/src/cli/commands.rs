@@ -711,7 +711,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     let completions_cmd = cli
         .command(
             "completions <shell:shell>",
-            "Generate shell completion script (bash, zsh, fish)",
+            "Generate shell completion script (bash, zsh, fish, powershell)",
             CommandConfig::default(),
         )
         .expect("completions command should register");

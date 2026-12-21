@@ -268,8 +268,8 @@ fn cordis_binary_end_to_end_info_check_doctor_completions() {
         .unwrap();
     assert!(doctor_ok.status.success());
 
-    // 6. `cordis completions bash|zsh|fish` exit 0; unknown shell exits 1
-    for shell in ["bash", "zsh", "fish"] {
+    // 6. `cordis completions bash|zsh|fish|powershell|pwsh` exit 0; unknown shell exits 1
+    for shell in ["bash", "zsh", "fish", "powershell", "pwsh"] {
         let comp_out = Command::new(bin)
             .args(["completions", shell])
             .output()
