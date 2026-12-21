@@ -4,8 +4,9 @@ use cordis_env::{
     EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvParseDiagnosticKind,
     EnvSchema, EnvValidationIssue, EnvValueType, ExpandEnvRequest, LoadEnvRequest, LoadedEnv,
     ParseDotenvRequest, ParsedDotenv, ResolveEnvFilesRequest, ValidateEnvRequest,
-    ValidateEnvResponse, expand_env_bytes, load_env_bytes, parse_dotenv_bytes,
-    parse_dotenv_with_diagnostics_bytes, resolve_env_files_bytes, validate_env_bytes,
+    ValidateEnvResponse, expand_env_bytes, from_loaded, from_map, load_env_bytes,
+    parse_dotenv_bytes, parse_dotenv_with_diagnostics_bytes, resolve_env_files_bytes,
+    validate_env_bytes,
 };
 
 #[test]
@@ -302,5 +303,148 @@ fn postcard_wire_duration_and_byte_size_round_trip() {
     assert_eq!(
         loaded.typed.get("MAX_PAYLOAD"),
         Some(&EnvCoercedValue::ByteSize(ByteSize(16 * 1024 * 1024)))
+    );
+}
+
+#[test]
+fn postcard_wire_preserves_schema_secret_keys_and_deterministic_bytes() {
+    #[derive(Debug, serde::Deserialize)]
+    struct PinConfig {
+        #[allow(dead_code)]
+        custom_pin: u32,
+    }
+
+    let schema = EnvSchema {
+        fields: BTreeMap::from([
+            (
+                "HOST".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::String,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "CUSTOM_PIN".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::String,
+                    required: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "ALT_CODE".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+
+    let req = LoadEnvRequest {
+        config: EnvConfig {
+            schema: Some(schema),
+            ..Default::default()
+        },
+        process_env: BTreeMap::new(),
+        files: BTreeMap::from([(
+            "./.env".into(),
+            "HOST=127.0.0.1\nCUSTOM_PIN=not-a-pin-987654\nALT_CODE=424242\n".into(),
+        )]),
+    };
+    let req_bytes = postcard::to_allocvec(&req).unwrap();
+
+    let loaded_bytes_a = load_env_bytes(&req_bytes).unwrap();
+    let loaded_bytes_b = load_env_bytes(&req_bytes).unwrap();
+    assert_eq!(
+        loaded_bytes_a, loaded_bytes_b,
+        "load_env_bytes output should be deterministic"
+    );
+
+    let loaded: Result<LoadedEnv, EnvError> = postcard::from_bytes(&loaded_bytes_a).unwrap();
+    let loaded = loaded.expect("load_env_bytes should succeed");
+
+    assert!(loaded.env.is_secret_key("CUSTOM_PIN"));
+    assert!(loaded.env.is_secret_key("ALT_CODE"));
+    assert!(!loaded.env.is_secret_key("HOST"));
+
+    let loaded_dbg = format!("{loaded:?}");
+    assert!(
+        loaded_dbg.contains("127.0.0.1"),
+        "non-secret HOST missing: {loaded_dbg}"
+    );
+    assert!(
+        loaded_dbg.contains("[REDACTED]"),
+        "redaction missing: {loaded_dbg}"
+    );
+    assert!(
+        !loaded_dbg.contains("not-a-pin-987654"),
+        "CUSTOM_PIN leaked in LoadedEnv Debug: {loaded_dbg}"
+    );
+    assert!(
+        !loaded_dbg.contains("424242"),
+        "ALT_CODE leaked in LoadedEnv Debug: {loaded_dbg}"
+    );
+
+    let env_bytes_a = loaded.env.to_postcard().unwrap();
+    let decoded_env = EnvMap::from_postcard(&env_bytes_a).unwrap();
+    let env_bytes_b = decoded_env.to_postcard().unwrap();
+    assert_eq!(
+        env_bytes_a, env_bytes_b,
+        "EnvMap::to_postcard output should be deterministic"
+    );
+    assert_eq!(decoded_env, loaded.env);
+    assert!(decoded_env.is_secret_key("CUSTOM_PIN"));
+    assert!(decoded_env.is_secret_key("ALT_CODE"));
+    assert!(!decoded_env.is_secret_key("HOST"));
+
+    let env_dbg = format!("{decoded_env:?}");
+    assert!(
+        env_dbg.contains("\"HOST\": \"127.0.0.1\""),
+        "non-secret HOST missing: {env_dbg}"
+    );
+    assert!(
+        env_dbg.contains("\"CUSTOM_PIN\": \"[REDACTED]\""),
+        "CUSTOM_PIN redaction missing: {env_dbg}"
+    );
+    assert!(
+        env_dbg.contains("\"ALT_CODE\": \"[REDACTED]\""),
+        "ALT_CODE redaction missing: {env_dbg}"
+    );
+    assert!(
+        !env_dbg.contains("not-a-pin-987654"),
+        "CUSTOM_PIN leaked in EnvMap Debug: {env_dbg}"
+    );
+    assert!(
+        !env_dbg.contains("424242"),
+        "ALT_CODE leaked in EnvMap Debug: {env_dbg}"
+    );
+
+    let map_err = from_map::<PinConfig>(&decoded_env, "")
+        .expect_err("invalid u32 CUSTOM_PIN should fail in from_map")
+        .to_string();
+    assert!(
+        map_err.contains("CUSTOM_PIN") && map_err.contains("[REDACTED]"),
+        "expected redacted CUSTOM_PIN error from from_map: {map_err}"
+    );
+    assert!(
+        !map_err.contains("not-a-pin-987654"),
+        "CUSTOM_PIN leaked in from_map error: {map_err}"
+    );
+
+    let loaded_err = from_loaded::<PinConfig>(&loaded, "")
+        .expect_err("invalid u32 CUSTOM_PIN should fail in from_loaded")
+        .to_string();
+    assert!(
+        loaded_err.contains("CUSTOM_PIN") && loaded_err.contains("[REDACTED]"),
+        "expected redacted CUSTOM_PIN error from from_loaded: {loaded_err}"
+    );
+    assert!(
+        !loaded_err.contains("not-a-pin-987654"),
+        "CUSTOM_PIN leaked in from_loaded error: {loaded_err}"
     );
 }
