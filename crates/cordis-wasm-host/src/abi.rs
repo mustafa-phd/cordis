@@ -9,6 +9,10 @@ pub use cordis_guest::services::env::{EnvGetRequest, EnvGetResponse, EnvListResp
 pub use cordis_guest::services::http::{
     HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse,
 };
+pub use cordis_guest::services::kv::{
+    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest,
+    KvGetResponse, KvListKeysRequest, KvListKeysResponse, KvSetRequest,
+};
 pub use cordis_guest::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
 pub use cordis_guest::services::package_manager::{
     AgentInfoResponse, GetPackageRequest, GetPackageResponse, ListPackagesResponse, PackageInfo,
@@ -26,9 +30,12 @@ pub use cordis_guest::services::ssr::{
 pub use cordis_guest::services::timer::{
     CancelTimerRequest, CancelTimerResponse, ScheduleTimerRequest, ScheduleTimerResponse,
 };
+pub use cordis_guest::services::variables::{
+    VariableGetRequest, VariableGetResponse, VariableListKeysResponse,
+};
 pub use cordis_guest::services::{
-    SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER,
-    SERVICE_SSR, SERVICE_TIMER,
+    SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER,
+    SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
 };
 
 /// Encodes any `Serialize` value into a `postcard` binary frame.

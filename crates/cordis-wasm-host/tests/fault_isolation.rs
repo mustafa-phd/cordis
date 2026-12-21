@@ -1141,3 +1141,120 @@ async fn default_epoch_ticker_interrupts_runaway_plugin_without_manual_configura
         other => panic!("expected Failed snapshot due to default epoch ticker, got: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_across_slots() {
+    use cordis_wasm_host::{WasmEvent, WasmEventEnvelope, WasmRpcService};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let ctx = Context::new();
+    let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let recorder = Arc::new(WasmRpcService::new("recorder", move |_method, payload| {
+        let recorded = Arc::clone(&recorded_clone);
+        Box::pin(async move {
+            // Brief yield so concurrent calls force pool slot #2 to instantiate.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            recorded.lock().unwrap().push(payload);
+            Ok(Vec::new())
+        })
+    }));
+    ctx.provide_named("recorder", recorder).unwrap();
+
+    // `max_subscriptions: 1` proves cross-slot re-init deduplicates instead of inflating the cap.
+    let limits = WasmResourceLimits {
+        max_concurrent_instances: 2,
+        max_subscriptions: 1,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_events(["topic:resilient"]);
+
+    let wasm = common::build_subscribed_conditional_trap_plugin_wasm("topic:resilient", "recorder");
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        loader.compile_bytes("resilient-pool", &wasm).unwrap(),
+        Inject::from_names(["recorder"]),
+        Some(observer.clone()),
+    );
+
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().unwrap();
+
+    // 1. Trigger a single-slot trap via `on-event` (payload[0] == 1 -> unreachable).
+    //    The trapped slot drops, but the fiber-scoped subscription MUST survive.
+    let trap_err = handle
+        .call_event("topic:resilient", vec![1])
+        .await
+        .unwrap_err();
+    assert!(trap_err.is_wasmtime(), "expected trap, got: {trap_err}");
+
+    // 2. Emit on the host bus after the trap: a fresh replacement slot instantiates,
+    //    calls `subscribe("topic:resilient")` in `init` (deduped in O(1) without hitting
+    //    `max_subscriptions: 1`), and delivers the event cleanly.
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:resilient".to_owned(),
+            payload: vec![9, 42],
+            hops: 1,
+        })
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if !recorded.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "subscription did not survive single-slot trap"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*recorded.lock().unwrap(), vec![vec![9, 42]]);
+
+    // 3. Force a second pool slot to instantiate concurrently so both slots run `init`
+    //    and subscribe to `"topic:resilient"`.
+    let (r1, r2) = tokio::join!(
+        handle.call_event("topic:resilient", vec![9, 1]),
+        handle.call_event("topic:resilient", vec![9, 2]),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    recorded.lock().unwrap().clear();
+
+    // 4. Emit once on `"topic:resilient"` with 2 warm pool slots: MUST deliver exactly ONCE.
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:resilient".to_owned(),
+            payload: vec![9, 99],
+            hops: 1,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![vec![9, 99]],
+        "multi-slot pool must deduplicate subscriptions and deliver each event once"
+    );
+
+    // 5. Dispose fiber and verify all stores and subscriptions are cleanly drained.
+    fiber.dispose().await.unwrap();
+    assert!(observer.drop_tracker().all_dropped());
+    assert_eq!(
+        ctx.events()
+            .listener_count(<WasmEvent as cordis_core::EventKey>::NAME),
+        0
+    );
+}

@@ -262,3 +262,174 @@ async fn propagates_failing_and_fuel_exhausted_dispose_errors_while_dropping_sto
         "expected contextualized dispose_fuel exhaustion error, got: {errors:?}"
     );
 }
+
+#[tokio::test]
+async fn cycle_safe_reload_rejects_circular_dependencies_and_preserves_live_fibers() {
+    use cordis_core::CoreError;
+    use cordis_wasm_host::{WasmHostError, WasmPluginManifest};
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let wasm = common::build_static_plugin_wasm(&payload, &payload);
+
+    // Start plugin A (no dependencies) and plugin B (depending on "svc_a"), then register
+    // live service provisions on each fiber's context so the dependency graph tracks A -> svc_a
+    // and B -> svc_b.
+    let obs_a = WasmPluginObserver::new();
+    let comp_a = loader.into_component_with_observer(
+        loader.compile_bytes("plugin-a", &wasm).unwrap(),
+        Inject::empty(),
+        Some(obs_a.clone()),
+    );
+
+    let obs_b = WasmPluginObserver::new();
+    let comp_b = loader.into_component_with_observer(
+        loader.compile_bytes("plugin-b", &wasm).unwrap(),
+        Inject::from_names(["svc_a"]),
+        Some(obs_b.clone()),
+    );
+
+    let fiber_a = ctx
+        .components()
+        .use_component_with(
+            comp_a.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+    fiber_a
+        .ctx()
+        .provide_named("svc_a", Arc::new(1u32))
+        .unwrap();
+
+    let fiber_b = ctx
+        .components()
+        .use_component_with(
+            comp_b.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+    fiber_b
+        .ctx()
+        .provide_named("svc_b", Arc::new(2u32))
+        .unwrap();
+    let ledger_before = loader.ledger_len();
+
+    let is_cycle_err = |err: &WasmHostError| {
+        matches!(
+            err,
+            WasmHostError::Core(CoreError::Fiber(fe))
+                if fe.code == cordis_core::FiberErrorCode::CircularDependency
+        )
+    };
+
+    // 1. `try_reload`: reloading plugin-a to depend on "svc_b" introduces cycle A <-> B.
+    let a_v2 = loader.compile_bytes("plugin-a", &wasm).unwrap();
+    let err = loader
+        .try_reload(
+            &ctx.components(),
+            &comp_a,
+            a_v2,
+            Inject::from_names(["svc_b"]),
+            None,
+        )
+        .err()
+        .expect("try_reload must reject circular dependency");
+    assert!(
+        is_cycle_err(&err),
+        "expected CircularDependency, got: {err:?}"
+    );
+    assert_eq!(fiber_a.state(), FiberState::Active);
+    assert_eq!(fiber_b.state(), FiberState::Active);
+    assert_eq!(obs_a.drop_tracker().dropped_count(), 0);
+    assert_eq!(loader.ledger_len(), ledger_before);
+
+    // 2. `reload_with_manifest`: reloading plugin-a with manifest injecting "svc_b" also rejects cycle.
+    let manifest_cycle = WasmPluginManifest::new("plugin-a").with_inject(["svc_b"]);
+    let a_v2_m = loader.compile_bytes("plugin-a", &wasm).unwrap();
+    let err_m = loader
+        .reload_with_manifest(&ctx.components(), &comp_a, a_v2_m, &manifest_cycle, None)
+        .err()
+        .expect("reload_with_manifest must reject circular dependency");
+    assert!(
+        is_cycle_err(&err_m),
+        "expected CircularDependency, got: {err_m:?}"
+    );
+    assert_eq!(fiber_a.state(), FiberState::Active);
+    assert_eq!(obs_a.drop_tracker().dropped_count(), 0);
+
+    // 3. `reload_batch`: atomically swapping A->svc_b and B->svc_a introduces a cycle and rejects all.
+    let batch_err = loader
+        .reload_batch(
+            &ctx.components(),
+            [
+                (
+                    comp_a.clone(),
+                    loader.compile_bytes("plugin-a", &wasm).unwrap(),
+                    Inject::from_names(["svc_b"]),
+                    None,
+                ),
+                (
+                    comp_b.clone(),
+                    loader.compile_bytes("plugin-b", &wasm).unwrap(),
+                    Inject::from_names(["svc_a"]),
+                    None,
+                ),
+            ],
+        )
+        .err()
+        .expect("reload_batch must reject mutual cycle");
+    assert!(
+        is_cycle_err(&batch_err),
+        "expected CircularDependency, got: {batch_err:?}"
+    );
+    assert_eq!(fiber_a.state(), FiberState::Active);
+    assert_eq!(fiber_b.state(), FiberState::Active);
+    assert_eq!(obs_a.drop_tracker().dropped_count(), 0);
+    assert_eq!(obs_b.drop_tracker().dropped_count(), 0);
+
+    // 4. Non-cyclic `reload_batch` succeeds cleanly!
+    let obs_a2 = WasmPluginObserver::new();
+    let obs_b2 = WasmPluginObserver::new();
+    let (new_comps, replaced) = loader
+        .reload_batch(
+            &ctx.components(),
+            [
+                (
+                    comp_a.clone(),
+                    loader.compile_bytes("plugin-a", &wasm).unwrap(),
+                    Inject::empty(),
+                    Some(obs_a2.clone()),
+                ),
+                (
+                    comp_b.clone(),
+                    loader.compile_bytes("plugin-b", &wasm).unwrap(),
+                    Inject::empty(),
+                    Some(obs_b2.clone()),
+                ),
+            ],
+        )
+        .expect("acyclic reload_batch must succeed");
+    assert_eq!(new_comps.len(), 2);
+    assert_eq!(replaced.len(), 2);
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+    assert!(obs_a.drop_tracker().all_dropped());
+    assert!(obs_b.drop_tracker().all_dropped());
+
+    fiber_a.dispose().await.unwrap();
+    fiber_b.dispose().await.unwrap();
+    assert!(obs_a2.drop_tracker().all_dropped());
+    assert!(obs_b2.drop_tracker().all_dropped());
+}

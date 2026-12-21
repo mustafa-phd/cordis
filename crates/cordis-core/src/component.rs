@@ -1194,6 +1194,7 @@ impl ComponentRegistry {
         // Build virtual overlay for all affected live fibers.
         let mut overlay = GraphOverlay::new();
         let mut start_ids: Vec<u64> = Vec::new();
+        let mut preserve_live_provisions: Vec<u64> = Vec::new();
         {
             let runtimes = read(&self.inner.runtimes);
             for (old_id, new_comp) in &resolved {
@@ -1201,6 +1202,8 @@ impl ComponentRegistry {
                     continue;
                 };
                 let inject_names = new_comp.spec.inject.names();
+                let inherit_live_provisions =
+                    new_comp.spec.provide.is_empty() && old_rt.spec.provide.is_empty();
                 for fiber in old_rt.fibers() {
                     let base_ctx = fiber.base_ctx();
                     let injects =
@@ -1224,6 +1227,9 @@ impl ComponentRegistry {
                             provides,
                         },
                     );
+                    if inherit_live_provisions {
+                        preserve_live_provisions.push(fid);
+                    }
                     start_ids.push(fid);
                 }
             }
@@ -1232,6 +1238,22 @@ impl ComponentRegistry {
         // Validate combined replacement graph before any mutation.
         if !start_ids.is_empty() {
             let graph = read(&self.inner.dep_graph);
+            for fid in preserve_live_provisions {
+                if let Some(node) = graph.nodes.get(&fid)
+                    && !node.live_provides.is_empty()
+                {
+                    for key in node.live_provides.keys() {
+                        overlay
+                            .overlay_providers
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(fid);
+                    }
+                    if let Some(ov) = overlay.overrides.get_mut(&fid) {
+                        ov.provides.extend(node.live_provides.keys().cloned());
+                    }
+                }
+            }
             if let Some((comp, chain)) = graph.detect_cycle_with_overlay(&overlay, &start_ids) {
                 return Err(FiberError::circular_dependency(Some(comp), chain).into());
             }

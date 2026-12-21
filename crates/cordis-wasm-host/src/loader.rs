@@ -1,6 +1,9 @@
 use crate::abi::{WasmPluginConfig, decode_postcard, encode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
-use crate::host::{Plugin, PluginPre, SharedWasmEvent, WasmFsScope, WasmStoreState};
+use crate::host::{
+    OutboundHostMatcher, Plugin, PluginPre, PluginResourceRegistry, SharedWasmEvent, WasmFsScope,
+    WasmStoreState,
+};
 use crate::limits::{StoreDropTracker, WasmResourceLimits};
 use crate::manifest::{
     WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, constant_time_eq_32,
@@ -294,9 +297,14 @@ struct InstanceFactory {
     limits: WasmResourceLimits,
     fs_scope: Option<WasmFsScope>,
     allowed_events: Arc<HashSet<String>>,
+    allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
+    allowed_env: Option<Arc<HashSet<String>>>,
+    allowed_kv_stores: Option<Arc<HashSet<String>>>,
+    allowed_variables: Option<Arc<HashSet<String>>>,
     event_tx: mpsc::Sender<SharedWasmEvent>,
     observer: Option<WasmPluginObserver>,
     handle_slot: WasmPluginHandleSlot,
+    resources: Arc<PluginResourceRegistry>,
     tick_epoch: Arc<AtomicU64>,
     aborted: Arc<AtomicBool>,
     config_bytes: Arc<[u8]>,
@@ -305,14 +313,20 @@ struct InstanceFactory {
 impl InstanceFactory {
     async fn instantiate_and_init(&self) -> Result<(LivePluginInstance, Vec<u8>), WasmHostError> {
         let state = WasmStoreState::new(
+            Arc::clone(&self.plugin_name),
             self.ctx.clone(),
             self.inject.clone(),
             &self.limits,
             self.fs_scope.clone(),
             Arc::clone(&self.allowed_events),
+            self.allowed_outbound_hosts.clone(),
+            self.allowed_env.clone(),
+            self.allowed_kv_stores.clone(),
+            self.allowed_variables.clone(),
             self.event_tx.clone(),
             self.observer.clone(),
             Some(self.handle_slot.clone()),
+            Arc::clone(&self.resources),
             self.observer.as_ref().map(WasmPluginObserver::drop_tracker),
         );
         let mut store = Store::new(&self.engine, state);
@@ -407,6 +421,7 @@ struct InstancePool {
     permits: Arc<Semaphore>,
     idle: Mutex<VecDeque<LivePluginInstance>>,
     disposed: AtomicBool,
+    resources: Arc<PluginResourceRegistry>,
     factory: InstanceFactory,
 }
 
@@ -1627,15 +1642,24 @@ impl WasmPluginLoader {
         compiled: &CompiledWasmPlugin,
     ) -> Result<Option<WasmConfigSchema>, WasmHostError> {
         let (event_tx, _event_rx) = mpsc::channel(1);
+        let schema_ctx = Context::new();
+        let schema_resources =
+            PluginResourceRegistry::new(schema_ctx.fiber().id(), self.limits.max_subscriptions);
         let state = WasmStoreState::new(
-            Context::new(),
+            Arc::from(compiled.name()),
+            schema_ctx,
             Inject::default(),
             &self.limits,
             None,
             Arc::new(HashSet::new()),
+            None,
+            None,
+            Some(Arc::new(HashSet::new())),
+            Some(Arc::new(HashSet::new())),
             event_tx,
             None,
             None,
+            schema_resources,
             None,
         );
         let mut store = Store::new(&self.engine, state);
@@ -1757,6 +1781,10 @@ impl WasmPluginLoader {
             self.limits.clone(),
             self.fs_scope.clone(),
             Arc::clone(&self.allowed_events),
+            None,
+            None,
+            Some(Arc::new(HashSet::new())),
+            Some(Arc::new(HashSet::new())),
             observer,
         )
     }
@@ -1764,7 +1792,8 @@ impl WasmPluginLoader {
     /// Wraps a [`CompiledWasmPlugin`] into a `cordis-core::Component` bound to its own
     /// per-plugin [`WasmPluginManifest`] rather than cloning loader-wide globals.
     ///
-    /// - `allowed_events` is strictly taken from `manifest.allowed_events` (deny-by-default).
+    /// - `allowed_events`, `allowed_outbound_hosts`, `allowed_env`, `allowed_kv_stores`,
+    ///   and `allowed_variables` are strictly taken from `manifest` (deny-by-default).
     /// - `limits` is clamped against this loader's host-level ceilings.
     /// - `fs_root` (if specified) is confined strictly inside this loader's workspace `WasmFsScope`.
     pub fn into_component_with_manifest(
@@ -1777,13 +1806,31 @@ impl WasmPluginLoader {
         let limits = self.resolve_manifest_limits(manifest)?;
         let fs_scope = self.resolve_manifest_fs_scope(manifest)?;
         let allowed_events = Arc::new(manifest.allowed_events.clone());
+        let allowed_outbound_hosts = Arc::new(OutboundHostMatcher::compile(
+            manifest.allowed_outbound_hosts.iter().map(String::as_str),
+        )?);
+        let allowed_env = Arc::new(manifest.allowed_env.clone());
+        let allowed_kv_stores = Arc::new(manifest.allowed_kv_stores.clone());
+        let allowed_variables = Arc::new(manifest.allowed_variables.clone());
         let inject = manifest.to_inject();
         if !manifest.name.trim().is_empty() {
             compiled.name = manifest.name.clone();
         }
-        Ok(self.build_component(compiled, inject, limits, fs_scope, allowed_events, observer))
+        Ok(self.build_component(
+            compiled,
+            inject,
+            limits,
+            fs_scope,
+            allowed_events,
+            Some(allowed_outbound_hosts),
+            Some(allowed_env),
+            Some(allowed_kv_stores),
+            Some(allowed_variables),
+            observer,
+        ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_component(
         &self,
         compiled: CompiledWasmPlugin,
@@ -1791,6 +1838,10 @@ impl WasmPluginLoader {
         limits: WasmResourceLimits,
         fs_scope: Option<WasmFsScope>,
         allowed_events: Arc<HashSet<String>>,
+        allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
+        allowed_env: Option<Arc<HashSet<String>>>,
+        allowed_kv_stores: Option<Arc<HashSet<String>>>,
+        allowed_variables: Option<Arc<HashSet<String>>>,
         observer: Option<WasmPluginObserver>,
     ) -> Component {
         let engine = self.engine.clone();
@@ -1808,6 +1859,10 @@ impl WasmPluginLoader {
             let limits = limits.clone();
             let fs_scope = fs_scope.clone();
             let allowed_events = Arc::clone(&allowed_events);
+            let allowed_outbound_hosts = allowed_outbound_hosts.clone();
+            let allowed_env = allowed_env.clone();
+            let allowed_kv_stores = allowed_kv_stores.clone();
+            let allowed_variables = allowed_variables.clone();
             let tick_epoch = Arc::clone(&tick_epoch);
             let ledger = Arc::clone(&ledger);
             let plugin_name = Arc::clone(&plugin_name);
@@ -1832,6 +1887,8 @@ impl WasmPluginLoader {
                 });
 
                 let handle_slot = WasmPluginHandleSlot::new();
+                let resources =
+                    PluginResourceRegistry::new(ctx.fiber().id(), limits.max_subscriptions);
 
                 let factory = InstanceFactory {
                     engine,
@@ -1842,9 +1899,14 @@ impl WasmPluginLoader {
                     limits: limits.clone(),
                     fs_scope,
                     allowed_events,
+                    allowed_outbound_hosts,
+                    allowed_env,
+                    allowed_kv_stores,
+                    allowed_variables,
                     event_tx,
                     observer: observer.clone(),
                     handle_slot: handle_slot.clone(),
+                    resources: Arc::clone(&resources),
                     tick_epoch,
                     aborted,
                     config_bytes,
@@ -1860,6 +1922,7 @@ impl WasmPluginLoader {
                     permits: Arc::new(Semaphore::new(max_instances)),
                     idle: Mutex::new(idle),
                     disposed: AtomicBool::new(false),
+                    resources,
                     factory,
                 });
 
@@ -1931,6 +1994,7 @@ impl WasmPluginLoader {
                     Box::pin(async move {
                         pool.disposed.store(true, Ordering::Release);
                         dispose_handle_slot.clear();
+                        pool.resources.drain_all();
                         delivery_task.abort();
                         let _ = delivery_task.await;
 
@@ -2051,11 +2115,86 @@ impl WasmPluginLoader {
         (new_component, fibers)
     }
 
+    /// Cycle-safe hot reload of a live `.wasm` plugin using [`ComponentRegistry::try_replace`].
+    ///
+    /// If replacing `old_component` with `new_compiled` would introduce a circular dependency
+    /// in the `cordis-core` dependency graph, returns `Err(WasmHostError::Core(CoreError::CircularDependency { .. }))`
+    /// while leaving all live fibers and stores untouched.
+    pub fn try_reload(
+        &self,
+        registry: &ComponentRegistry,
+        old_component: &Component,
+        new_compiled: CompiledWasmPlugin,
+        new_inject: Inject,
+        observer: Option<WasmPluginObserver>,
+    ) -> Result<(Component, Vec<Fiber>), WasmHostError> {
+        let plugin_name = new_compiled.name.clone();
+        let digest = new_compiled.digest;
+        let signer_key_id = new_compiled.signer_key_id;
+        let new_component = self.into_component_with_observer(new_compiled, new_inject, observer);
+        let fibers = registry.try_replace(old_component, new_component.clone())?;
+        let kind = if signer_key_id.is_some() {
+            "wasm.reload"
+        } else {
+            "wasm.reload.unsigned"
+        };
+        self.record_ledger_event(kind, &plugin_name, digest, signer_key_id);
+        Ok((new_component, fibers))
+    }
+
+    /// Atomically hot-reloads a batch of `.wasm` plugins using [`ComponentRegistry::try_replace_batch`].
+    ///
+    /// If the combined batch would introduce a circular dependency, returns
+    /// `Err(WasmHostError::Core(CoreError::CircularDependency { .. }))` without mutating any
+    /// live fibers or recording ledger reload events.
+    pub fn reload_batch<I>(
+        &self,
+        registry: &ComponentRegistry,
+        replacements: I,
+    ) -> Result<(Vec<Component>, Vec<Fiber>), WasmHostError>
+    where
+        I: IntoIterator<
+            Item = (
+                Component,
+                CompiledWasmPlugin,
+                Inject,
+                Option<WasmPluginObserver>,
+            ),
+        >,
+    {
+        let mut pairs = Vec::new();
+        let mut new_components = Vec::new();
+        let mut ledger_entries = Vec::new();
+
+        for (old_component, new_compiled, new_inject, observer) in replacements {
+            let plugin_name = new_compiled.name.clone();
+            let digest = new_compiled.digest;
+            let signer_key_id = new_compiled.signer_key_id;
+            let new_component =
+                self.into_component_with_observer(new_compiled, new_inject, observer);
+            new_components.push(new_component.clone());
+            pairs.push((old_component, new_component));
+            ledger_entries.push((plugin_name, digest, signer_key_id));
+        }
+
+        let fibers = registry.try_replace_batch(pairs)?;
+        for (plugin_name, digest, signer_key_id) in ledger_entries {
+            let kind = if signer_key_id.is_some() {
+                "wasm.reload"
+            } else {
+                "wasm.reload.unsigned"
+            };
+            self.record_ledger_event(kind, &plugin_name, digest, signer_key_id);
+        }
+        Ok((new_components, fibers))
+    }
+
     /// Hot-reloads a live `.wasm` plugin in place while preserving its per-plugin
     /// [`WasmPluginManifest`] (`inject`, `allowed_events`, `fs_scope`, and clamped `limits`).
     ///
-    /// Validates and resolves the manifest BEFORE invoking [`ComponentRegistry::replace`]
-    /// so any manifest error leaves `old_component` running untouched.
+    /// Validates and resolves the manifest and checks for dependency cycles via
+    /// [`ComponentRegistry::try_replace`] BEFORE mutating live fibers so any manifest
+    /// or cycle error leaves `old_component` running untouched.
     pub fn reload_with_manifest(
         &self,
         registry: &ComponentRegistry,
@@ -2072,7 +2211,7 @@ impl WasmPluginLoader {
         let digest = new_compiled.digest;
         let signer_key_id = new_compiled.signer_key_id;
         let new_component = self.into_component_with_manifest(new_compiled, manifest, observer)?;
-        let fibers = registry.replace(old_component, new_component.clone());
+        let fibers = registry.try_replace(old_component, new_component.clone())?;
         let kind = if signer_key_id.is_some() {
             "wasm.reload"
         } else {
@@ -2314,5 +2453,55 @@ mod tests {
 
         loader.clear_component_cache();
         assert_eq!(loader.cached_component_count(), 0);
+    }
+
+    #[test]
+    fn default_loader_verifies_inline_ml_dsa_65_manifest_signature_without_custom_verifier() {
+        use crate::signature::WASM_SIGNATURE_CONTEXT;
+        use cordis_core::integrity::MlDsa65Keypair;
+
+        let kp = MlDsa65Keypair::generate().unwrap();
+        let wasm_bytes = minimal_component_bytes(7);
+        let digest = blake3_hash(&wasm_bytes);
+        let sig = kp
+            .secret_key()
+            .sign(digest.as_bytes(), WASM_SIGNATURE_CONTEXT)
+            .unwrap();
+        let manifest =
+            WasmPluginManifest::new("inline-signed-plugin").with_signature(WasmManifestSignature {
+                algorithm: "ml-dsa-65".to_owned(),
+                public_key: kp.public_key().to_bytes().to_vec(),
+                signature: sig.as_bytes().to_vec(),
+            });
+
+        // Loader constructed via `WasmPluginLoader::new` with a trusted key (NO `with_signature_verifier`).
+        let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+            .unwrap()
+            .with_trusted_key(kp.public_key().clone());
+
+        let compiled = loader
+            .compile_bytes_with_manifest(&manifest, &wasm_bytes)
+            .expect("default loader must verify inline ml-dsa-65 signature");
+        assert_eq!(compiled.name(), "inline-signed-plugin");
+        assert_eq!(compiled.signer_key_id(), Some(kp.public_key().key_id()));
+
+        // Tampered bytes must be rejected.
+        let tampered = minimal_component_bytes(8);
+        let err = loader
+            .compile_bytes_with_manifest(&manifest, &tampered)
+            .err()
+            .expect("tampered bytes must fail inline ml-dsa-65 verification");
+        assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
+
+        // Untrusted key under Strict policy must be rejected.
+        let untrusted_loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap();
+        let untrusted_err = untrusted_loader
+            .compile_bytes_with_manifest(&manifest, &wasm_bytes)
+            .err()
+            .expect("untrusted key must be rejected under strict policy");
+        assert!(matches!(
+            untrusted_err,
+            WasmHostError::IntegrityMismatch { .. }
+        ));
     }
 }
