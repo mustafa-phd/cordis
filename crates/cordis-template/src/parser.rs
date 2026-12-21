@@ -973,9 +973,9 @@ impl<'a> HtmlParser<'a> {
         let is_component = is_component_tag(&tag_owned);
         let is_slot = tag_owned.eq_ignore_ascii_case("slot");
 
-        // Raw-text elements: <style> and <script>
+        // Raw-text elements: <style> and <script> default to literal raw text (`allow_exprs = false`).
         if !is_component && !self_closing && tag_owned.eq_ignore_ascii_case("style") {
-            let parts = self.parse_style_body(&tag_owned, open_span)?;
+            let parts = self.parse_raw_text_body(&tag_owned, false, open_span)?;
             return Ok(TemplateNode::RawTextElement {
                 tag: tag_owned,
                 attrs,
@@ -987,7 +987,7 @@ impl<'a> HtmlParser<'a> {
         }
         if !is_component && !self_closing && tag_owned.eq_ignore_ascii_case("script") {
             let is_script_json = is_json_script_attrs(&attrs);
-            let parts = self.parse_raw_text_body(&tag_owned, true, open_span)?;
+            let parts = self.parse_raw_text_body(&tag_owned, false, open_span)?;
             return Ok(TemplateNode::RawTextElement {
                 tag: tag_owned,
                 attrs,
@@ -1170,176 +1170,6 @@ impl<'a> HtmlParser<'a> {
         ))
     }
 
-    /// Parses `<style>` raw text while distinguishing CSS rule blocks `{ ... }` from
-    /// dynamic template expressions (`<style>{cssVal}</style>` or `color: {accent};`).
-    fn parse_style_body(
-        &mut self,
-        tag: &str,
-        open_span: SourceSpan,
-    ) -> Result<Vec<RawTextPart>, TemplateError> {
-        let close_needle = format!("</{tag}");
-        let close_bytes = close_needle.as_bytes();
-        let mut parts = Vec::new();
-        let mut static_start = self.pos;
-
-        // Track nested CSS blocks: `true` = conditional rule group (`@media`, etc.),
-        // `false` = declaration block (`p { ... }`, `@keyframes { ... }`).
-        let mut blocks: Vec<bool> = Vec::new();
-        let mut prelude_start: Option<usize> = None;
-        let mut in_prop_value = false;
-        let mut prop_name_valid = true;
-        let mut saw_prop_char = false;
-        let mut in_quote: Option<u8> = None;
-
-        while self.pos < self.bytes.len() {
-            if in_quote.is_none() && self.starts_with_ignore_ascii_case(close_bytes) {
-                let after_name = self.pos + close_bytes.len();
-                let mut probe = after_name;
-                while probe < self.bytes.len() && self.bytes[probe].is_ascii_whitespace() {
-                    probe += 1;
-                }
-                if self.bytes.get(probe) == Some(&b'>') {
-                    if self.pos > static_start {
-                        parts.push(RawTextPart::Static(
-                            self.source[static_start..self.pos].to_owned(),
-                        ));
-                    }
-                    self.pos = probe + 1;
-                    return Ok(parts);
-                }
-            }
-
-            let b = self.bytes[self.pos];
-            if let Some(q) = in_quote {
-                if b == b'\\' && self.pos + 1 < self.bytes.len() {
-                    self.pos += 2;
-                    continue;
-                }
-                if b == q {
-                    in_quote = None;
-                }
-                self.pos += 1;
-                continue;
-            }
-
-            // Skip CSS comments `/* ... */` without disturbing prelude/declaration tracking.
-            if b == b'/' && self.bytes.get(self.pos + 1) == Some(&b'*') {
-                self.pos += 2;
-                while self.pos < self.bytes.len() {
-                    if self.bytes[self.pos] == b'*' && self.bytes.get(self.pos + 1) == Some(&b'/') {
-                        self.pos += 2;
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                continue;
-            }
-
-            if b == b'"' || b == b'\'' {
-                in_quote = Some(b);
-                if blocks.last() == Some(&false) && !in_prop_value {
-                    prop_name_valid = false;
-                } else if blocks.last() != Some(&false) && prelude_start.is_none() {
-                    prelude_start = Some(self.pos);
-                }
-                self.pos += 1;
-                continue;
-            }
-
-            let in_decl = blocks.last() == Some(&false);
-            if b == b'{' {
-                let is_template_expr = if in_decl {
-                    in_prop_value
-                } else {
-                    prelude_start.is_none()
-                };
-
-                if is_template_expr {
-                    if self.pos > static_start {
-                        parts.push(RawTextPart::Static(
-                            self.source[static_start..self.pos].to_owned(),
-                        ));
-                    }
-                    let (expr, expr_span) = self.scan_braced_expr()?;
-                    let trimmed = expr.trim();
-                    if !trimmed.is_empty() {
-                        parts.push(RawTextPart::Expr {
-                            expr: trimmed.to_owned(),
-                            span: expr_span,
-                        });
-                    }
-                    static_start = self.pos;
-                    continue;
-                }
-
-                // CSS block opening brace.
-                let is_group = if in_decl {
-                    false
-                } else {
-                    prelude_start.is_some_and(|ps| {
-                        is_conditional_at_rule_prelude(&self.source[ps..self.pos])
-                    })
-                };
-                blocks.push(is_group);
-                prelude_start = None;
-                in_prop_value = false;
-                prop_name_valid = true;
-                saw_prop_char = false;
-                self.pos += 1;
-                continue;
-            }
-
-            if b == b'}' {
-                blocks.pop();
-                prelude_start = None;
-                in_prop_value = false;
-                prop_name_valid = true;
-                saw_prop_char = false;
-                self.pos += 1;
-                continue;
-            }
-
-            if b == b';' {
-                if in_decl {
-                    in_prop_value = false;
-                    prop_name_valid = true;
-                    saw_prop_char = false;
-                } else {
-                    prelude_start = None;
-                }
-                self.pos += 1;
-                continue;
-            }
-
-            if in_decl {
-                if !in_prop_value {
-                    if b == b':' {
-                        if prop_name_valid && saw_prop_char {
-                            in_prop_value = true;
-                        } else {
-                            prop_name_valid = false;
-                        }
-                    } else if !b.is_ascii_whitespace() {
-                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
-                            saw_prop_char = true;
-                        } else {
-                            prop_name_valid = false;
-                        }
-                    }
-                }
-            } else if !b.is_ascii_whitespace() && prelude_start.is_none() {
-                prelude_start = Some(self.pos);
-            }
-
-            self.pos += 1;
-        }
-
-        Err(TemplateError::parse(
-            format!("unclosed `<{tag}>` element"),
-            open_span,
-        ))
-    }
-
     fn parse_raw_text_body(
         &mut self,
         tag: &str,
@@ -1461,22 +1291,6 @@ fn split_each_header(header: &str) -> Option<(&str, &str)> {
 
     let as_pos = last_as?;
     Some((&header[..as_pos], &header[as_pos + 2..]))
-}
-
-fn is_conditional_at_rule_prelude(prelude: &str) -> bool {
-    let trimmed = prelude.trim_start();
-    let Some(rest) = trimmed.strip_prefix('@') else {
-        return false;
-    };
-    let name_end = rest
-        .bytes()
-        .position(|b| !(b.is_ascii_alphanumeric() || b == b'-'))
-        .unwrap_or(rest.len());
-    let name = &rest[..name_end];
-    name.eq_ignore_ascii_case("media")
-        || name.eq_ignore_ascii_case("supports")
-        || name.eq_ignore_ascii_case("layer")
-        || name.eq_ignore_ascii_case("container")
 }
 
 fn is_json_script_attrs(attrs: &[ParsedAttr]) -> bool {

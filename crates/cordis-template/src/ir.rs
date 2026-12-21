@@ -231,12 +231,15 @@ pub enum IrOp {
         expr: BytecodeChunk,
         in_template: bool,
     },
-    /// Dynamic expression in HTML attribute context (escaped via `escape_attr`).
+    /// Dynamic expression in HTML attribute context (escaped via `escape_attr`,
+    /// and validated via `sanitize_url_attr` first when `is_url` is `true`).
     AttrExpr {
         name: String,
         expr: BytecodeChunk,
         /// When `true`, `Bool(false)`/`Null` omits the attribute and `Bool(true)` emits a boolean flag.
         standalone: bool,
+        /// When `true`, the runtime value is validated via `sanitize_url_attr` before `escape_attr`.
+        is_url: bool,
     },
     /// Dynamic expression inside `<style>` (escaped via `escape_style`).
     StyleExpr(BytecodeChunk),
@@ -580,18 +583,58 @@ impl<'a> IrBuilder<'a> {
             } => {
                 if *is_style {
                     let is_global = has_is_global_attr(attrs);
+                    let mut set_text_expr: Option<(&str, SourceSpan)> = None;
+                    let mut filtered_attrs = Vec::with_capacity(attrs.len());
+                    for attr in attrs {
+                        if attr.name().eq_ignore_ascii_case("is:global") {
+                            continue;
+                        }
+                        if attr.name().eq_ignore_ascii_case("set:json") {
+                            return Err(TemplateError::compile(
+                                "`set:json` is only valid on JSON `<script>` elements",
+                                attr.span(),
+                            ));
+                        }
+                        if attr.name().eq_ignore_ascii_case("set:text") {
+                            if set_text_expr.is_some() {
+                                return Err(TemplateError::compile(
+                                    "duplicate `set:text` directive on `<style>`",
+                                    attr.span(),
+                                ));
+                            }
+                            match attr {
+                                ParsedAttr::Expr { expr, span, .. } => {
+                                    set_text_expr = Some((expr.as_str(), *span));
+                                }
+                                _ => {
+                                    return Err(TemplateError::compile(
+                                        "`set:text` on `<style>` requires a dynamic expression `set:text={expr}`",
+                                        attr.span(),
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        filtered_attrs.push(attr.clone());
+                    }
+
                     let mut style_ops = Vec::new();
                     Self::push_static(&mut style_ops, "<");
                     Self::push_static(&mut style_ops, tag);
-                    let filtered_attrs: Vec<ParsedAttr> = attrs
-                        .iter()
-                        .filter(|a| !a.name().eq_ignore_ascii_case("is:global"))
-                        .cloned()
-                        .collect();
                     self.lower_html_attrs(&filtered_attrs, &mut style_ops)?;
                     Self::push_static(&mut style_ops, ">");
 
-                    if !is_global && let Some(scope_attr) = self.scope_attr.clone() {
+                    if let Some((expr, span)) = set_text_expr {
+                        if has_non_empty_raw_body(parts) {
+                            return Err(TemplateError::compile(
+                                "cannot combine `set:text` with non-empty `<style>` body",
+                                span,
+                            ));
+                        }
+                        let compiled =
+                            compile_expression(expr, &self.slot_map, span, &self.limits)?;
+                        style_ops.push(IrOp::StyleExpr(compiled));
+                    } else if !is_global && let Some(scope_attr) = self.scope_attr.clone() {
                         let mut scoper = CssScoper::new(&scope_attr);
                         let mut css_buf = String::new();
                         for part in parts {
@@ -644,24 +687,77 @@ impl<'a> IrBuilder<'a> {
                     return Ok(());
                 }
 
+                let mut set_json_expr: Option<(&str, SourceSpan)> = None;
+                let mut filtered_attrs = Vec::with_capacity(attrs.len());
+                for attr in attrs {
+                    if attr.name().eq_ignore_ascii_case("set:text") {
+                        return Err(TemplateError::compile(
+                            "dynamic expressions are not allowed inside non-JSON `<script>` elements; use `<script type=\"application/json\" set:json={...}>` to serialize data safely",
+                            attr.span(),
+                        ));
+                    }
+                    if attr.name().eq_ignore_ascii_case("set:json") {
+                        if !*is_script_json {
+                            return Err(TemplateError::compile(
+                                "dynamic expressions are not allowed inside non-JSON `<script>` elements; use `<script type=\"application/json\" set:json={...}>` to serialize data safely",
+                                attr.span(),
+                            ));
+                        }
+                        if set_json_expr.is_some() {
+                            return Err(TemplateError::compile(
+                                "duplicate `set:json` directive on `<script>`",
+                                attr.span(),
+                            ));
+                        }
+                        match attr {
+                            ParsedAttr::Expr { expr, span, .. } => {
+                                set_json_expr = Some((expr.as_str(), *span));
+                            }
+                            _ => {
+                                return Err(TemplateError::compile(
+                                    "`set:json` on `<script>` requires a dynamic expression `set:json={expr}`",
+                                    attr.span(),
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    filtered_attrs.push(attr.clone());
+                }
+
                 Self::push_static(ops, "<");
                 Self::push_static(ops, tag);
-                self.lower_html_attrs(attrs, ops)?;
+                self.lower_html_attrs(&filtered_attrs, ops)?;
                 Self::push_static(ops, ">");
 
-                for part in parts {
-                    match part {
-                        RawTextPart::Static(s) => Self::push_static(ops, s),
-                        RawTextPart::Expr { expr, span } => {
-                            if *is_script_json {
-                                let compiled =
-                                    compile_expression(expr, &self.slot_map, *span, &self.limits)?;
-                                ops.push(IrOp::ScriptJsonExpr(compiled));
-                            } else {
-                                return Err(TemplateError::compile(
-                                    "dynamic expressions are not allowed inside non-JSON `<script>` elements; use `<script type=\"application/json\">` to serialize data safely",
-                                    *span,
-                                ));
+                if let Some((expr, span)) = set_json_expr {
+                    if has_non_empty_raw_body(parts) {
+                        return Err(TemplateError::compile(
+                            "cannot combine `set:json` with non-empty `<script>` body",
+                            span,
+                        ));
+                    }
+                    let compiled = compile_expression(expr, &self.slot_map, span, &self.limits)?;
+                    ops.push(IrOp::ScriptJsonExpr(compiled));
+                } else {
+                    for part in parts {
+                        match part {
+                            RawTextPart::Static(s) => Self::push_static(ops, s),
+                            RawTextPart::Expr { expr, span } => {
+                                if *is_script_json {
+                                    let compiled = compile_expression(
+                                        expr,
+                                        &self.slot_map,
+                                        *span,
+                                        &self.limits,
+                                    )?;
+                                    ops.push(IrOp::ScriptJsonExpr(compiled));
+                                } else {
+                                    return Err(TemplateError::compile(
+                                        "dynamic expressions are not allowed inside non-JSON `<script>` elements; use `<script type=\"application/json\" set:json={...}>` to serialize data safely",
+                                        *span,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -951,26 +1047,44 @@ impl<'a> IrBuilder<'a> {
                         name: name.clone(),
                         expr: compiled,
                         standalone: true,
+                        is_url: is_url_attr(name),
                     });
                 }
-                ParsedAttr::Interpolated { name, parts, .. } => {
+                ParsedAttr::Interpolated { name, parts, span } => {
                     Self::push_static(ops, " ");
                     Self::push_static(ops, name);
                     Self::push_static(ops, "=\"");
-                    for part in parts {
-                        match part {
-                            AttrPart::Static(s) => {
-                                let escaped = escape_attr(s);
-                                Self::push_static(ops, escaped.as_ref());
-                            }
-                            AttrPart::Expr { expr, span } => {
-                                let compiled =
-                                    compile_expression(expr, &self.slot_map, *span, &self.limits)?;
-                                ops.push(IrOp::AttrExpr {
-                                    name: name.clone(),
-                                    expr: compiled,
-                                    standalone: false,
-                                });
+                    if is_url_attr(name) {
+                        let concat_src = build_interpolated_expr(parts);
+                        let compiled =
+                            compile_expression(&concat_src, &self.slot_map, *span, &self.limits)?;
+                        ops.push(IrOp::AttrExpr {
+                            name: name.clone(),
+                            expr: compiled,
+                            standalone: false,
+                            is_url: true,
+                        });
+                    } else {
+                        for part in parts {
+                            match part {
+                                AttrPart::Static(s) => {
+                                    let escaped = escape_attr(s);
+                                    Self::push_static(ops, escaped.as_ref());
+                                }
+                                AttrPart::Expr { expr, span } => {
+                                    let compiled = compile_expression(
+                                        expr,
+                                        &self.slot_map,
+                                        *span,
+                                        &self.limits,
+                                    )?;
+                                    ops.push(IrOp::AttrExpr {
+                                        name: name.clone(),
+                                        expr: compiled,
+                                        standalone: false,
+                                        is_url: false,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1034,10 +1148,39 @@ fn strip_slot_projection(node: &TemplateNode) -> Option<(String, TemplateNode)> 
     ))
 }
 
+/// Classifies URL-bearing HTML/SVG attributes in O(1) time using a length-switched
+/// ASCII case-insensitive matcher (`href`, `src`, `action`, `formaction`, `poster`,
+/// `cite`, `data`, `xlink:href`).
+#[inline]
+pub fn is_url_attr(name: &str) -> bool {
+    match name.len() {
+        3 => name.eq_ignore_ascii_case("src"),
+        4 => {
+            name.eq_ignore_ascii_case("href")
+                || name.eq_ignore_ascii_case("cite")
+                || name.eq_ignore_ascii_case("data")
+        }
+        6 => name.eq_ignore_ascii_case("action") || name.eq_ignore_ascii_case("poster"),
+        10 => name.eq_ignore_ascii_case("formaction") || name.eq_ignore_ascii_case("xlink:href"),
+        _ => false,
+    }
+}
+
+fn has_non_empty_raw_body(parts: &[RawTextPart]) -> bool {
+    parts.iter().any(|part| match part {
+        RawTextPart::Static(s) => !s.trim().is_empty(),
+        RawTextPart::Expr { .. } => true,
+    })
+}
+
 fn build_interpolated_expr(parts: &[AttrPart]) -> String {
     let mut out = String::new();
+    let starts_with_expr = matches!(parts.first(), Some(AttrPart::Expr { .. }));
+    if starts_with_expr {
+        out.push_str("\"\"");
+    }
     for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
+        if i > 0 || starts_with_expr {
             out.push_str(" + ");
         }
         match part {
