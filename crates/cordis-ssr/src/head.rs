@@ -1,8 +1,191 @@
-//! `RenderHead` plugin hook for injecting escaped head elements in deterministic order.
+//! `RenderHead` plugin hook and O(1) keyed head deduplication.
+
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::html::{Html, document, h};
+
+/// Canonical key for O(1) head tag deduplication (zero `regex`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum HeadKey {
+    /// `<title>`
+    Title,
+    /// `<meta charset="...">`
+    MetaCharset,
+    /// `<meta name="...">` (ASCII-lowercased)
+    MetaName(String),
+    /// `<meta property="...">` (ASCII-lowercased)
+    MetaProperty(String),
+    /// `<link rel="canonical" ...>`
+    LinkCanonical,
+    /// `<link rel="stylesheet" href="...">`
+    LinkStylesheet(String),
+}
+
+impl HeadKey {
+    #[inline]
+    pub(crate) fn is_stylesheet(&self) -> bool {
+        matches!(self, Self::LinkStylesheet(_))
+    }
+}
+
+/// Computes the canonical deduplication key for a head [`Html`] node without
+/// regular expressions.
+pub(crate) fn head_key(node: &Html) -> Option<HeadKey> {
+    let Html::Element(e) = node else {
+        return None;
+    };
+    if e.tag.eq_ignore_ascii_case("title") {
+        return Some(HeadKey::Title);
+    }
+    if e.tag.eq_ignore_ascii_case("meta") {
+        let mut name: Option<&str> = None;
+        let mut property: Option<&str> = None;
+        for (attr_name, attr_val) in &e.attrs {
+            if attr_name.eq_ignore_ascii_case("charset") {
+                return Some(HeadKey::MetaCharset);
+            }
+            if attr_name.eq_ignore_ascii_case("name") {
+                if let Some(v) = attr_val {
+                    name = Some(v.as_ref());
+                }
+            } else if attr_name.eq_ignore_ascii_case("property")
+                && let Some(v) = attr_val
+            {
+                property = Some(v.as_ref());
+            }
+        }
+        if let Some(n) = name {
+            return Some(HeadKey::MetaName(n.to_ascii_lowercase()));
+        }
+        if let Some(p) = property {
+            return Some(HeadKey::MetaProperty(p.to_ascii_lowercase()));
+        }
+        return None;
+    }
+    if e.tag.eq_ignore_ascii_case("link") {
+        let mut rel: Option<&str> = None;
+        let mut href: Option<&str> = None;
+        for (attr_name, attr_val) in &e.attrs {
+            if attr_name.eq_ignore_ascii_case("rel") {
+                if let Some(v) = attr_val {
+                    rel = Some(v.as_ref());
+                }
+            } else if attr_name.eq_ignore_ascii_case("href")
+                && let Some(v) = attr_val
+            {
+                href = Some(v.as_ref());
+            }
+        }
+        if let Some(r) = rel {
+            if r.eq_ignore_ascii_case("canonical") {
+                return Some(HeadKey::LinkCanonical);
+            }
+            if r.eq_ignore_ascii_case("stylesheet")
+                && let Some(u) = href
+            {
+                return Some(HeadKey::LinkStylesheet(u.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// O(1) hash-indexed head node collector that replaces earlier singleton
+/// metadata tags in place (preserving deterministic order) and emits duplicate
+/// stylesheet `<link>` tags at most once.
+#[derive(Default)]
+pub(crate) struct HeadCollector {
+    nodes: Vec<Html>,
+    index: HashMap<HeadKey, usize>,
+}
+
+impl HeadCollector {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, node: Html) {
+        match node {
+            Html::Empty => {}
+            Html::Fragment(items) | Html::Head(items) => {
+                for item in items {
+                    self.push(item);
+                }
+            }
+            other => {
+                if let Some(key) = head_key(&other) {
+                    if key.is_stylesheet() {
+                        if self.index.contains_key(&key) {
+                            return;
+                        }
+                        let idx = self.nodes.len();
+                        self.index.insert(key, idx);
+                        self.nodes.push(other);
+                    } else if let Some(&idx) = self.index.get(&key) {
+                        self.nodes[idx] = other;
+                    } else {
+                        let idx = self.nodes.len();
+                        self.index.insert(key, idx);
+                        self.nodes.push(other);
+                    }
+                } else {
+                    self.nodes.push(other);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
+        for item in items {
+            self.push(item);
+        }
+    }
+
+    /// Records all collected stylesheet `href`s into `emitted`.
+    pub(crate) fn record_stylesheets(&self, emitted: &mut HashSet<String>) {
+        for key in self.index.keys() {
+            if let HeadKey::LinkStylesheet(href) = key {
+                emitted.insert(href.clone());
+            }
+        }
+    }
+
+    /// Consumes the collector into deduplicated head nodes, skipping any
+    /// stylesheet whose `href` was already emitted in `emitted` (and recording
+    /// newly emitted stylesheet `href`s).
+    pub(crate) fn into_vec_filtering_stylesheets(self, emitted: &mut HashSet<String>) -> Vec<Html> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for node in self.nodes {
+            if let Some(HeadKey::LinkStylesheet(href)) = head_key(&node)
+                && !emitted.insert(href)
+            {
+                continue;
+            }
+            out.push(node);
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<Html> {
+        self.nodes
+    }
+}
+
+/// Deduplicates a sequence of head [`Html`] nodes in O(1) per node.
+pub(crate) fn dedupe_head_nodes(items: impl IntoIterator<Item = Html>) -> Vec<Html> {
+    let mut collector = HeadCollector::new();
+    collector.extend(items);
+    collector.into_vec()
+}
 
 /// Event name for the `RenderHead` hook.
 pub const RENDER_HEAD_EVENT: &str = "ssr/head";
@@ -72,27 +255,32 @@ impl RenderHead {
         self
     }
 
-    /// Collects all injected head nodes in hook registration order.
+    /// Collects all injected head nodes in hook registration order, deduplicating
+    /// canonical head keys in O(1) time.
     pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
-        let mut out = Vec::new();
+        let mut collector = HeadCollector::new();
         for hook in &self.hooks {
-            out.extend(hook.render_head(info));
+            collector.extend(hook.render_head(info));
         }
-        out
+        collector.into_vec()
     }
 
     /// Builds a full HTML5 document containing standard UTF-8/viewport meta tags,
-    /// the escaped `<title>`, all registered [`RenderHead`] nodes in order, and `body`.
+    /// the escaped `<title>`, all registered [`RenderHead`] nodes deduplicated by
+    /// canonical key in deterministic order, and `body`.
     pub fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
-        let head = h("head")
-            .child(h("meta").attr("charset", "utf-8"))
-            .child(
-                h("meta")
-                    .attr("name", "viewport")
-                    .attr("content", "width=device-width, initial-scale=1"),
-            )
-            .child(h("title").text(info.title.clone()))
-            .children(self.collect(info));
+        let mut collector = HeadCollector::new();
+        collector.push(h("meta").attr("charset", "utf-8"));
+        collector.push(
+            h("meta")
+                .attr("name", "viewport")
+                .attr("content", "width=device-width, initial-scale=1"),
+        );
+        collector.push(h("title").text(info.title.clone()));
+        for hook in &self.hooks {
+            collector.extend(hook.render_head(info));
+        }
+        let head = h("head").children(collector.into_vec());
         document(lang, head, body)
     }
 }

@@ -85,7 +85,8 @@ impl FragmentResponse {
         if self.head.is_empty() {
             Ok(body)
         } else {
-            let head_nodes = self.head.into_iter().map(HeadElement::into_html).collect();
+            let head_nodes =
+                crate::head::dedupe_head_nodes(self.head.into_iter().map(HeadElement::into_html));
             Ok(fragment([Html::Head(head_nodes), body]))
         }
     }

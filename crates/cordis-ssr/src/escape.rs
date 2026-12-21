@@ -272,3 +272,44 @@ fn find_template_close(bytes: &[u8], start: usize) -> Option<usize> {
     }
     None
 }
+
+/// Escapes serialized JSON for safe embedding inside an HTML `<script>` element.
+///
+/// Replaces `<` with `\u003c`, `>` with `\u003e`, `&` with `\u0026`, U+2028
+/// (Line Separator) with `\u2028`, and U+2029 (Paragraph Separator) with
+/// `\u2029` while preserving UTF-8 character boundaries.
+///
+/// Returns `Cow::Borrowed(json)` with zero heap allocation when no unsafe
+/// character is present.
+#[inline]
+pub fn escape_script_json(json: &str) -> Cow<'_, str> {
+    let Some((first, _)) = json
+        .char_indices()
+        .find(|&(_, ch)| matches!(ch, '<' | '>' | '&' | '\u{2028}' | '\u{2029}'))
+    else {
+        return Cow::Borrowed(json);
+    };
+    let mut out = String::with_capacity(json.len() + 16);
+    out.push_str(&json[..first]);
+    let mut last = first;
+    for (offset, ch) in json[first..].char_indices() {
+        let esc = match ch {
+            '<' => r"\u003c",
+            '>' => r"\u003e",
+            '&' => r"\u0026",
+            '\u{2028}' => r"\u2028",
+            '\u{2029}' => r"\u2029",
+            _ => continue,
+        };
+        let idx = first + offset;
+        if last < idx {
+            out.push_str(&json[last..idx]);
+        }
+        out.push_str(esc);
+        last = idx + ch.len_utf8();
+    }
+    if last < json.len() {
+        out.push_str(&json[last..]);
+    }
+    Cow::Owned(out)
+}

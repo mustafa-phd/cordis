@@ -23,10 +23,14 @@ mod html;
 mod stream;
 mod wasm;
 
-pub use escape::{VOID_TAGS, escape_attr, escape_style, escape_template, escape_text, is_void_tag};
+pub use escape::{
+    VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template, escape_text,
+    is_void_tag,
+};
 pub use head::{PageInfo, RENDER_HEAD_EVENT, RenderHead, RenderHeadHook};
 pub use html::{
-    Element, FALLBACK, Html, SsrError, document, fragment, h, raw, style, suspense, text,
+    Element, FALLBACK, Html, SsrError, decode_island_props, document, encode_island_props,
+    fragment, h, island, island_raw, raw, script_json, script_json_raw, style, suspense, text,
     try_suspense, try_suspense_with_error_fallback,
 };
 pub use stream::{
@@ -359,26 +363,27 @@ mod tests {
             }
 
             assert_eq!(chunks.len(), 4);
-            // Chunk 0: shell with accessible live-region placeholders and deferred </body></html>.
+            // Chunk 0: shell with HTML5-safe <template> start markers, un-wrapped fallbacks,
+            // comment end markers, and deferred </body></html>.
             assert!(chunks[0].contains(
-                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\"><span>loading slow...</span></div>"
+                "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><span>loading slow...</span><!--/cordis-s-0-->"
             ));
             assert!(chunks[0].contains(
-                "<div id=\"cordis-s-1\" data-cordis-s=\"1\" aria-busy=\"true\" aria-live=\"polite\"><span>loading fast...</span></div>"
+                "<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><span>loading fast...</span><!--/cordis-s-1-->"
             ));
+            assert!(!chunks[0].contains("<div id=\"cordis-s-"));
             assert!(!chunks[0].ends_with("</body></html>"));
-            // Chunk 1: O(1) inline swap runtime using getElementById, replaceChildren, aria-busy="false", focus preservation, and self-removing script.
+            // Chunk 1: O(1) inline swap runtime using getElementById, replaceWith, keyed head merge,
+            // focus preservation, polite status updates, and self-removing script.
             assert!(chunks[1].starts_with("<script>window.$cordisRC="));
             assert!(chunks[1].ends_with("</script>"));
             assert!(chunks[1].contains("document.getElementById('cordis-c-'+i)"));
             assert!(chunks[1].contains("document.getElementById('cordis-s-'+i)"));
             assert!(!chunks[1].contains("document.querySelector"));
-            assert!(chunks[1].contains("s.contains(document.activeElement)"));
-            assert!(chunks[1].contains("s.replaceChildren(t.content.cloneNode(true))"));
+            assert!(chunks[1].contains("s.replaceWith(t.content)"));
             assert!(chunks[1].contains("t.remove()"));
-            assert!(chunks[1].contains("s.setAttribute('aria-busy','false')"));
             assert!(chunks[1].contains("preventScroll:true"));
-            assert!(chunks[1].contains("s.setAttribute('tabindex','-1')"));
+            assert!(chunks[1].contains("e.setAttribute('tabindex','-1')"));
             assert!(chunks[1].contains("document.currentScript.remove()"));
             assert!(!chunks[1].contains("<@/script>"));
             // Chunk 2: fast boundary (id=1) flushes BEFORE slow boundary (id=0).
@@ -415,18 +420,18 @@ mod tests {
             }
             assert_eq!(chunks.len(), 4);
             assert!(chunks[0].contains(
-                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\">outer-fallback</div>"
+                "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>outer-fallback<!--/cordis-s-0-->"
             ));
             assert!(chunks[2].contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\">"));
             assert!(chunks[2].contains("outer-ready:"));
             assert!(chunks[2].contains(
-                "<div id=\"cordis-s-1\" data-cordis-s=\"1\" aria-busy=\"true\" aria-live=\"polite\">inner-fallback</div>"
+                "<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template>inner-fallback<!--/cordis-s-1-->"
             ));
             assert!(chunks[3].contains(
                 "<template id=\"cordis-c-1\" data-cordis-c=\"1\"><b>inner-ready</b></template>"
             ));
 
-            // Buffered render_to_string mode remains unchanged without streaming wrappers.
+            // Buffered render_to_string mode remains unchanged without streaming markers.
             let full = render_to_string(make_tree()).await;
             assert_eq!(
                 full,
@@ -684,30 +689,32 @@ mod tests {
             }
             assert_eq!(chunks.len(), 4);
 
-            // Shell emits deterministic IDs, compatibility data attributes, aria-busy, and aria-live.
+            // Shell emits deterministic <template> start markers, un-wrapped fallbacks,
+            // and comment end markers with zero <div> wrappers.
             assert!(chunks[0].contains(
-                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\"><button>Cancel loading</button></div>"
+                "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><button>Cancel loading</button><!--/cordis-s-0-->"
             ));
             assert!(chunks[0].contains(
-                "<div id=\"cordis-s-1\" data-cordis-s=\"1\" aria-busy=\"true\" aria-live=\"polite\"><p>Fetching report...</p></div>"
+                "<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><p>Fetching report...</p><!--/cordis-s-1-->"
             ));
+            assert!(!chunks[0].contains("<div id=\"cordis-s-"));
 
-            // Runtime uses O(1) getElementById, in-place replaceChildren, aria-busy="false",
-            // and focus restoration for focusable descendants or tabindex="-1" container fallback.
+            // Runtime uses O(1) getElementById, replaceWith, sibling walk to end comment,
+            // polite status announcements without permanent wrappers, and focus restoration.
             let rt = &chunks[1];
             assert!(rt.contains("document.getElementById('cordis-c-'+i)"));
             assert!(rt.contains("document.getElementById('cordis-s-'+i)"));
             assert!(!rt.contains("document.querySelector"));
-            assert!(rt.contains("var f=s.contains(document.activeElement)"));
-            assert!(rt.contains("s.replaceChildren(t.content.cloneNode(true))"));
+            assert!(rt.contains("n.nodeType===8&&n.nodeValue===end"));
+            assert!(rt.contains("s.replaceWith(t.content)"));
             assert!(rt.contains("t.remove()"));
-            assert!(rt.contains("s.setAttribute('aria-busy','false')"));
+            assert!(rt.contains("aria-live','polite'"));
+            assert!(rt.contains("role','status'"));
             assert!(rt.contains(
                 "a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])"
             ));
             assert!(rt.contains("e.focus({preventScroll:true})"));
-            assert!(rt.contains("s.setAttribute('tabindex','-1')"));
-            assert!(rt.contains("s.focus({preventScroll:true})"));
+            assert!(rt.contains("e.setAttribute('tabindex','-1')"));
 
             // Both resolved content and FALLBACK error alert use deterministic cordis-c-{id} templates.
             let joined = chunks[2..].concat();
@@ -748,7 +755,7 @@ mod tests {
                 String::from_utf8(raw_bytes.iter().flat_map(|b| b.iter().copied()).collect())
                     .expect("valid utf8");
             assert!(raw_html.contains(
-                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\">wait</div>"
+                "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>wait<!--/cordis-s-0-->"
             ));
             assert!(raw_html.contains("<em>hi</em>"));
 
@@ -762,7 +769,7 @@ mod tests {
             }
             let html = String::from_utf8(all_bytes).expect("valid utf8");
             assert!(html.contains(
-                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\">wait</div>"
+                "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>wait<!--/cordis-s-0-->"
             ));
             assert!(html.contains("<em>hi</em>"));
         }
@@ -785,5 +792,289 @@ mod tests {
             let rendered = render_to_string(custom).await;
             assert_eq!(rendered, "<aside>custom fallback</aside>");
         }
+
+        #[tokio::test]
+        async fn template_markers_preserve_html5_table_list_paragraph_grid_and_indexed_slots() {
+            let page = h("main")
+                .child(h("table").child(h("tbody").child(suspense(
+                    h("tr").child(h("td").text("loading row")),
+                    async { h("tr").child(h("td").text("ready row")) },
+                ))))
+                .child(h("ul").child(suspense(h("li").text("loading item"), async {
+                    h("li").text("ready item")
+                })))
+                .child(h("p").child(suspense(h("span").text("..."), async {
+                    h("strong").text("inline")
+                })))
+                .child(
+                    h("div")
+                        .class("grid")
+                        .child(suspense(h("article").text("card skeleton"), async {
+                            h("article").text("card ready")
+                        })),
+                );
+
+            let mut chunks = Vec::new();
+            let mut stream = render_stream(page);
+            while let Some(item) = stream.next().await {
+                chunks.push(item.expect("chunk"));
+            }
+            let shell = &chunks[0];
+            assert!(shell.contains(
+                "<tbody><template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><tr><td>loading row</td></tr><!--/cordis-s-0--></tbody>"
+            ));
+            assert!(shell.contains(
+                "<ul><template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><li>loading item</li><!--/cordis-s-1--></ul>"
+            ));
+            assert!(shell.contains(
+                "<p><template id=\"cordis-s-2\" data-cordis-s=\"2\"></template><span>...</span><!--/cordis-s-2--></p>"
+            ));
+            assert!(shell.contains(
+                "<div class=\"grid\"><template id=\"cordis-s-3\" data-cordis-s=\"3\"></template><article>card skeleton</article><!--/cordis-s-3--></div>"
+            ));
+            assert!(!shell.contains("<div id=\"cordis-s-"));
+
+            // High-concurrency O(1) indexed slot resolution with 64 out-of-order boundaries.
+            let mut container = h("div");
+            for idx in 0..64u64 {
+                let delay = (64 - idx) % 7;
+                container = container.child(try_suspense_with_error_fallback(
+                    format!("f-{idx}"),
+                    h("span").text(format!("err-{idx}")),
+                    async move {
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                        if idx % 11 == 0 {
+                            Err::<Html, _>(format!("boom-{idx}"))
+                        } else {
+                            Ok(h("span").text(format!("ok-{idx}")))
+                        }
+                    },
+                ));
+            }
+            let mut many_chunks = Vec::new();
+            let mut many_stream = render_stream(container);
+            while let Some(item) = many_stream.next().await {
+                many_chunks.push(item.expect("many chunk"));
+            }
+            let joined = many_chunks.concat();
+            for idx in 0..64u64 {
+                if idx % 11 == 0 {
+                    assert!(joined.contains(&format!("<span>err-{idx}</span>")));
+                } else {
+                    assert!(joined.contains(&format!("<span>ok-{idx}</span>")));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn deferred_streaming_head_dedupes_stylesheets_and_emits_keyed_overrides() {
+            let page = document(
+                "en",
+                h("head")
+                    .child(h("title").text("Shell Title"))
+                    .child(h("link").attr("rel", "stylesheet").attr("href", "/app.css")),
+                h("body").child(suspense("loading", async {
+                    fragment([
+                        Html::Head(vec![
+                            h("title").text("Deferred Title"),
+                            h("link").attr("rel", "stylesheet").attr("href", "/app.css"),
+                            h("link")
+                                .attr("rel", "stylesheet")
+                                .attr("href", "/widget.css"),
+                            h("link")
+                                .attr("rel", "stylesheet")
+                                .attr("href", "/widget.css"),
+                        ]),
+                        h("p").text("done"),
+                    ])
+                })),
+            );
+
+            let mut chunks = Vec::new();
+            let mut stream = render_stream(page);
+            while let Some(item) = stream.next().await {
+                chunks.push(item.expect("chunk"));
+            }
+            assert_eq!(chunks.len(), 3);
+            assert!(chunks[0].contains("<title>Shell Title</title>"));
+            assert!(chunks[0].contains("<link rel=\"stylesheet\" href=\"/app.css\">"));
+            // Deferred head template includes the updated title and new widget.css once,
+            // while skipping /app.css which was already emitted in the shell.
+            assert!(chunks[2].contains(
+                "<template id=\"cordis-head-0\"><title>Deferred Title</title><link rel=\"stylesheet\" href=\"/widget.css\"></template>"
+            ));
+            assert!(!chunks[2].contains("/app.css"));
+        }
+    }
+
+    #[test]
+    fn escape_script_json_zero_alloc_and_breakout_protection() {
+        let clean = r#"{"ok":true,"count":42,"label":"Cordis SSR"}"#;
+        let borrowed = escape_script_json(clean);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), clean);
+
+        let attack =
+            "{\"html\":\"</script><!--<img &>\u{2028}line\u{2029}para\",\"utf8\":\"日本語🚀\"}";
+        let escaped = escape_script_json(attack);
+        assert!(matches!(escaped, Cow::Owned(_)));
+        assert_eq!(
+            escaped.as_ref(),
+            r#"{"html":"\u003c/script\u003e\u003c!--\u003cimg \u0026\u003e\u2028line\u2029para","utf8":"日本語🚀"}"#
+        );
+        assert!(!escaped.contains('<'));
+        assert!(!escaped.contains('>'));
+        assert!(!escaped.contains('&'));
+        assert!(!escaped.contains('\u{2028}'));
+        assert!(!escaped.contains('\u{2029}'));
+    }
+
+    #[test]
+    fn script_json_and_script_json_raw_emit_safe_application_json_script() {
+        #[derive(serde::Serialize)]
+        struct State<'a> {
+            user: &'a str,
+            bio: &'a str,
+        }
+        let state = State {
+            user: "alice",
+            bio: "</script><!-- & >\u{2028}\u{2029}",
+        };
+        let node = script_json("cordis-state", &state).expect("serialize script json");
+        let rendered = render_sync(node);
+        assert!(rendered.starts_with("<script id=\"cordis-state\" type=\"application/json\">"));
+        assert!(rendered.ends_with("</script>"));
+        assert!(!rendered.contains("<@/script>"));
+        assert!(rendered.contains(r"\u003c/script\u003e\u003c!-- \u0026 \u003e\u2028\u2029"));
+
+        let raw_node = script_json_raw("raw-state", "{\"a\":\"<b>&</b>\"}");
+        let raw_rendered = render_sync(raw_node);
+        assert_eq!(
+            raw_rendered,
+            r#"<script id="raw-state" type="application/json">{"a":"\u003cb\u003e\u0026\u003c/b\u003e"}</script>"#
+        );
+    }
+
+    #[test]
+    fn keyed_head_deduplication_across_hooks_shell_and_fragment_response() {
+        let mut head = RenderHead::new();
+        head.register_fn(|_| {
+            vec![
+                h("title").text("Hook 1 Title"),
+                h("meta")
+                    .attr("name", "description")
+                    .attr("content", "first"),
+                h("meta")
+                    .attr("property", "og:title")
+                    .attr("content", "OG 1"),
+                h("link").attr("rel", "canonical").attr("href", "/v1"),
+                h("link")
+                    .attr("rel", "stylesheet")
+                    .attr("href", "/base.css"),
+            ]
+        })
+        .register_fn(|_| {
+            vec![
+                h("title").text("Hook 2 Title"),
+                h("meta").attr("charset", "utf-8"),
+                h("meta")
+                    .attr("name", "DESCRIPTION")
+                    .attr("content", "second"),
+                h("meta")
+                    .attr("property", "OG:TITLE")
+                    .attr("content", "OG 2"),
+                h("link").attr("rel", "canonical").attr("href", "/v2"),
+                h("link")
+                    .attr("rel", "stylesheet")
+                    .attr("href", "/base.css"),
+                h("link")
+                    .attr("rel", "stylesheet")
+                    .attr("href", "/theme.css"),
+            ]
+        });
+
+        let frag = FragmentResponse {
+            slot_id: 1,
+            head: vec![
+                HeadElement::Meta {
+                    name: "description".to_owned(),
+                    content: "from-wasm".to_owned(),
+                },
+                HeadElement::Link {
+                    rel: "stylesheet".to_owned(),
+                    href: "/base.css".to_owned(),
+                },
+                HeadElement::Link {
+                    rel: "stylesheet".to_owned(),
+                    href: "/wasm.css".to_owned(),
+                },
+                HeadElement::Link {
+                    rel: "stylesheet".to_owned(),
+                    href: "/wasm.css".to_owned(),
+                },
+            ],
+            body: FragmentBody::Text("hello".to_owned()),
+        };
+
+        let info = PageInfo::new("/home", "Default Title");
+        let doc = head.document(
+            "en",
+            &info,
+            h("body").child(frag.into_html().expect("frag html")),
+        );
+        let rendered = render_sync(doc);
+
+        assert_eq!(rendered.matches("<title>").count(), 1);
+        assert!(rendered.contains("<title>Hook 2 Title</title>"));
+        assert_eq!(rendered.matches("charset=\"utf-8\"").count(), 1);
+        assert_eq!(
+            rendered.matches("description").count() + rendered.matches("DESCRIPTION").count(),
+            1
+        );
+        assert!(rendered.contains("<meta name=\"description\" content=\"from-wasm\">"));
+        assert_eq!(rendered.matches("OG:TITLE").count(), 1);
+        assert!(rendered.contains("<meta property=\"OG:TITLE\" content=\"OG 2\">"));
+        assert_eq!(rendered.matches("rel=\"canonical\"").count(), 1);
+        assert!(rendered.contains("<link rel=\"canonical\" href=\"/v2\">"));
+        assert_eq!(rendered.matches("/base.css").count(), 1);
+        assert_eq!(rendered.matches("/theme.css").count(), 1);
+        assert_eq!(rendered.matches("/wasm.css").count(), 1);
+    }
+
+    #[test]
+    fn island_hydration_markers_and_binary_postcard_round_trip() {
+        #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        struct CounterProps {
+            initial: i32,
+            label: String,
+            flags: Vec<u8>,
+        }
+
+        let props = CounterProps {
+            initial: 7,
+            label: "Clicks & <count>".to_owned(),
+            flags: vec![0, 1, 255],
+        };
+        let encoded = encode_island_props(&props).expect("encode island props");
+        let decoded: CounterProps = decode_island_props(&encoded).expect("decode island props");
+        assert_eq!(decoded, props);
+
+        let node = island("counter\"<1>", &props, h("button").text("7")).expect("build island");
+        let rendered = render_sync(node);
+        assert_eq!(
+            rendered,
+            format!(
+                "<cordis-island data-cordis-island=\"counter&quot;&lt;1&gt;\" data-cordis-props=\"{encoded}\"><button>7</button></cordis-island>"
+            )
+        );
+        assert!(!rendered.contains("\"initial\""));
+
+        // Invalid base64 returns SsrError::Codec cleanly.
+        assert!(matches!(
+            decode_island_props::<CounterProps>("not-valid-b64!"),
+            Err(SsrError::Codec(_))
+        ));
     }
 }
