@@ -12,6 +12,17 @@ fn build_tokio_runtime() -> tokio::runtime::Runtime {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn print_report_json_or_exit<T: serde::Serialize>(cmd: &str, report: &T) {
+    match cordis_cli::format_report_json(report) {
+        Ok(json) => println!("{json}"),
+        Err(err) => {
+            eprintln!("cordis {cmd} error: failed to serialize JSON: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     use std::io::{IsTerminal, Write};
     use std::path::PathBuf;
@@ -19,11 +30,10 @@ fn main() {
     use cordis_cli::{
         Cli, CliAction, CliError, GraphOutput, Supervisor, WORKER_IPC_FLAG, WorkerConfig,
         WorkerLaunchSpec, build_cli, build_dependency_graph_for_config, collect_info,
-        extra_env_pairs, format_check_report, format_check_report_json, format_dependency_graph,
-        format_doctor_report, format_doctor_report_json, format_error, format_info,
-        format_info_json, format_keygen_output, format_sign_wasm_output, format_startup_error,
-        format_verify_wasm_output, load_cli_env_for_config, parse_args, render_completions,
-        report_env_parse_warnings, run_build, run_check, run_dev, run_doctor,
+        extra_env_pairs, format_check_report, format_dependency_graph, format_doctor_report,
+        format_error, format_info, format_keygen_output, format_sign_wasm_output,
+        format_startup_error, format_verify_wasm_output, load_cli_env_for_config, parse_args,
+        render_completions, report_env_parse_warnings, run_build, run_check, run_dev, run_doctor,
         run_in_process_with_env, run_keygen, run_sign_wasm, run_supervised_worker_default,
         run_verify_wasm,
     };
@@ -114,13 +124,7 @@ fn main() {
             } else {
                 let report = collect_info(&options);
                 if options.json {
-                    match format_info_json(&report) {
-                        Ok(json) => println!("{json}"),
-                        Err(err) => {
-                            eprintln!("cordis info error: failed to serialize JSON: {err}");
-                            std::process::exit(1);
-                        }
-                    }
+                    print_report_json_or_exit("info", &report);
                 } else {
                     println!("{}", format_info(&report));
                 }
@@ -130,12 +134,7 @@ fn main() {
             let report = run_check(&options);
             if !report.is_ok() {
                 if options.json {
-                    match format_check_report_json(&report) {
-                        Ok(json) => println!("{json}"),
-                        Err(err) => {
-                            eprintln!("cordis check error: failed to serialize JSON: {err}");
-                        }
-                    }
+                    print_report_json_or_exit("check", &report);
                 } else {
                     eprintln!("{}", format_check_report(&report));
                 }
@@ -174,13 +173,7 @@ fn main() {
                     }
                 }
             } else if options.json {
-                match format_check_report_json(&report) {
-                    Ok(json) => println!("{json}"),
-                    Err(err) => {
-                        eprintln!("cordis check error: failed to serialize JSON: {err}");
-                        std::process::exit(1);
-                    }
-                }
+                print_report_json_or_exit("check", &report);
             } else {
                 println!("{}", format_check_report(&report));
             }
@@ -188,13 +181,7 @@ fn main() {
         Ok(CliAction::Doctor(options)) => {
             let report = run_doctor(&options);
             if options.json {
-                match format_doctor_report_json(&report) {
-                    Ok(json) => println!("{json}"),
-                    Err(err) => {
-                        eprintln!("cordis doctor error: failed to serialize JSON: {err}");
-                        std::process::exit(1);
-                    }
-                }
+                print_report_json_or_exit("doctor", &report);
             } else {
                 println!("{}", format_doctor_report(&report));
             }

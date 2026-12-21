@@ -171,9 +171,9 @@ pub fn format_info(report: &InfoReport) -> String {
     )
 }
 
-/// Serializes an [`InfoReport`] as compact JSON via `sonic-rs`.
+/// Serializes a diagnostic report as compact JSON via `sonic-rs`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn format_info_json(report: &InfoReport) -> Result<String, sonic_rs::Error> {
+pub fn format_report_json<T: Serialize>(report: &T) -> Result<String, sonic_rs::Error> {
     sonic_rs::to_string(report)
 }
 
@@ -483,12 +483,6 @@ impl CheckReport {
     pub fn is_ok(&self) -> bool {
         self.diagnostics.is_empty()
     }
-}
-
-/// Serializes a [`CheckReport`] as compact JSON via `sonic-rs`.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn format_check_report_json(report: &CheckReport) -> Result<String, sonic_rs::Error> {
-    sonic_rs::to_string(report)
 }
 
 /// Validates YAML content in memory using `cordis-config-core` (`parse_yaml`,
@@ -2104,12 +2098,6 @@ pub struct DoctorCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
-}
-
-/// Serializes a [`DoctorReport`] as compact JSON via `sonic-rs`.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn format_doctor_report_json(report: &DoctorReport) -> Result<String, sonic_rs::Error> {
-    sonic_rs::to_string(report)
 }
 
 impl DoctorReport {
