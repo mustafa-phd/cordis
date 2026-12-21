@@ -1,8 +1,11 @@
 use alloc::string::String;
+#[cfg(feature = "runtime")]
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "runtime")]
 use crate::codec::{GuestError, decode};
+#[cfg(feature = "runtime")]
 use crate::host;
 
 /// Entry type mirroring `cordis_fs::EntryType` with identical `postcard` wire layout.
@@ -86,22 +89,26 @@ pub struct WatchEvent {
 }
 
 /// Reads raw bytes from a virtual path mediated through `cordis-fs`.
+#[cfg(feature = "runtime")]
 pub fn read_file(virtual_path: &str) -> Result<Vec<u8>, GuestError> {
     host::fs_read_file(virtual_path).map_err(GuestError::Host)
 }
 
 /// Writes raw bytes to a virtual path mediated through `cordis-fs`.
+#[cfg(feature = "runtime")]
 pub fn write_file(virtual_path: &str, data: &[u8]) -> Result<(), GuestError> {
     host::fs_write_file(virtual_path, data).map_err(GuestError::Host)
 }
 
 /// Returns decoded [`Stats`] for a virtual path mediated through `cordis-fs`.
+#[cfg(feature = "runtime")]
 pub fn stat(virtual_path: &str) -> Result<Stats, GuestError> {
     let bytes = host::fs_stat(virtual_path).map_err(GuestError::Host)?;
     decode(&bytes)
 }
 
 /// Returns decoded directory entries for a virtual directory mediated through `cordis-fs`.
+#[cfg(feature = "runtime")]
 pub fn read_dir(virtual_path: &str) -> Result<Vec<DirEntry>, GuestError> {
     let bytes = host::fs_read_dir(virtual_path).map_err(GuestError::Host)?;
     decode(&bytes)
@@ -137,16 +144,19 @@ pub struct RenameRequest {
 }
 
 /// Creates a virtual directory mediated through `cordis-fs` (`cordis:plugin/fs.mkdir`).
+#[cfg(feature = "runtime")]
 pub fn mkdir(virtual_path: &str, recursive: bool) -> Result<(), GuestError> {
     host::fs_mkdir(virtual_path, recursive).map_err(GuestError::Host)
 }
 
 /// Removes a virtual file or directory mediated through `cordis-fs` (`cordis:plugin/fs.remove`).
+#[cfg(feature = "runtime")]
 pub fn remove(virtual_path: &str, recursive: bool, force: bool) -> Result<(), GuestError> {
     host::fs_remove(virtual_path, recursive, force).map_err(GuestError::Host)
 }
 
 /// Renames or moves a virtual file or directory mediated through `cordis-fs` (`cordis:plugin/fs.rename`).
+#[cfg(feature = "runtime")]
 pub fn rename(from_virtual_path: &str, to_virtual_path: &str) -> Result<(), GuestError> {
     host::fs_rename(from_virtual_path, to_virtual_path).map_err(GuestError::Host)
 }
@@ -155,11 +165,13 @@ pub fn rename(from_virtual_path: &str, to_virtual_path: &str) -> Result<(), Gues
 /// notifications onto `event_name` as `postcard`-encoded [`WatchEvent`] payloads.
 ///
 /// Returns the host-assigned watch ID which can later be passed to [`unwatch`].
+#[cfg(feature = "runtime")]
 pub fn watch(virtual_path: &str, event_name: &str) -> Result<u64, GuestError> {
     host::fs_watch(virtual_path, event_name).map_err(GuestError::Host)
 }
 
 /// Stops an active filesystem watch previously created by [`watch`] (`cordis:plugin/fs.unwatch`).
+#[cfg(feature = "runtime")]
 pub fn unwatch(watch_id: u64) -> Result<(), GuestError> {
     host::fs_unwatch(watch_id).map_err(GuestError::Host)
 }

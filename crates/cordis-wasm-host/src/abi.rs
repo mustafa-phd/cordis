@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use cordis_core::http_envelope::{
     HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
 };
-pub use cordis_core::wasm_bridge::format_op_error;
 pub use cordis_guest::fs::{WatchEvent as FsWatchEvent, WatchEventKind as FsWatchEventKind};
 pub use cordis_guest::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
 pub use cordis_guest::services::http::{
@@ -96,31 +95,6 @@ pub struct WasmEventEnvelope {
     /// Number of host/guest hops this event has already traversed.
     #[serde(default)]
     pub hops: u8,
-}
-
-/// Sanitized binary HTTP error envelope returned in HTTP 500 responses when a
-/// WASM route handler fails.
-///
-/// Never carries raw Wasmtime backtraces, internal host paths, or unredacted guest trap strings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HttpErrorEnvelope {
-    /// Machine-readable error code (e.g. `"wasm_plugin_error"`).
-    pub code: String,
-    /// Safe plain-language message suitable for external HTTP callers.
-    pub message: String,
-    /// Correlation ID matching the host-side error callback report.
-    pub correlation_id: String,
-}
-
-impl HttpErrorEnvelope {
-    /// Constructs a sanitized internal server error envelope with the given correlation ID.
-    pub fn internal_error(correlation_id: impl Into<String>) -> Self {
-        Self {
-            code: "wasm_plugin_error".to_owned(),
-            message: "internal plugin error".to_owned(),
-            correlation_id: correlation_id.into(),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -713,3 +713,48 @@ fn ssr_package_manager_and_fs_ext_clients_round_trip_with_chained_mocks() {
     let hook_id = ssr::register_head_hook("ssr:head", 10).unwrap();
     assert_eq!(hook_id, 5);
 }
+
+#[test]
+fn cordis_plugin_schema_round_trips_via_postcard() {
+    use cordis_guest::{ConfigFieldType, ConfigSchema, CordisPlugin};
+
+    struct DefaultSchemaPlugin;
+    impl CordisPlugin for DefaultSchemaPlugin {
+        type Config = ();
+        fn init(_config: Self::Config) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+    assert!(DefaultSchemaPlugin::schema().is_none());
+
+    struct RichSchemaPlugin;
+    impl CordisPlugin for RichSchemaPlugin {
+        type Config = ();
+        fn init(_config: Self::Config) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn schema() -> Option<ConfigSchema> {
+            Some(
+                ConfigSchema::new()
+                    .with_field("endpoint", ConfigFieldType::String, true)
+                    .with_field("retries", ConfigFieldType::Int, false)
+                    .with_field("tags", ConfigFieldType::Array, false)
+                    .with_strict(true),
+            )
+        }
+    }
+
+    let schema = RichSchemaPlugin::schema().expect("schema must be present");
+    let encoded = encode(&schema).expect("postcard encode schema");
+    let decoded: ConfigSchema = decode(&encoded).expect("postcard decode schema");
+    assert_eq!(decoded, schema);
+    assert!(decoded.strict);
+    assert_eq!(decoded.fields.len(), 3);
+    assert!(decoded.fields["endpoint"].required);
+    assert_eq!(
+        decoded.fields["endpoint"].field_type,
+        ConfigFieldType::String
+    );
+    assert!(!decoded.fields["retries"].required);
+    assert_eq!(decoded.fields["tags"].field_type, ConfigFieldType::Array);
+}

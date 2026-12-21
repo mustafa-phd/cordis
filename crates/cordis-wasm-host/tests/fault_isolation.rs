@@ -218,10 +218,12 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
     )
     .unwrap();
 
-    // Default `epoch_deadline: Some(1)` with unlimited fuel so only epoch interruption triggers.
+    // Manual `epoch_deadline: Some(1)` with background ticking disabled and unlimited fuel
+    // so only fiber-abort epoch interruption triggers.
     let limits = WasmResourceLimits {
         initial_fuel: None,
         epoch_deadline: Some(1),
+        epoch_tick_interval: None,
         ..WasmResourceLimits::default()
     };
     let loader = WasmPluginLoader::new(limits)
@@ -1087,4 +1089,55 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
 
     fiber.dispose().await.unwrap();
     assert!(observer.drop_tracker().all_dropped());
+}
+
+#[tokio::test]
+async fn default_epoch_ticker_interrupts_runaway_plugin_without_manual_configuration() {
+    use cordis_wasm_host::{DEFAULT_EPOCH_DEADLINE, DEFAULT_EPOCH_TICK_INTERVAL};
+    use std::time::Duration;
+
+    let default_limits = WasmResourceLimits::default();
+    assert_eq!(
+        default_limits.epoch_tick_interval,
+        Some(DEFAULT_EPOCH_TICK_INTERVAL)
+    );
+    assert_eq!(default_limits.epoch_deadline, Some(DEFAULT_EPOCH_DEADLINE));
+
+    // Keep the default `epoch_tick_interval` (50ms) untouched and disable fuel; use a short
+    // deadline so the test completes quickly while exercising the default background ticker.
+    let limits = WasmResourceLimits {
+        initial_fuel: None,
+        epoch_deadline: Some(4),
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let ctx = Context::new();
+    let wasm = common::build_infinite_loop_plugin_wasm();
+    let compiled = loader.compile_bytes("default-epoch-loop", &wasm).unwrap();
+    let comp = loader.into_component(compiled, Inject::empty());
+
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), fiber.settle())
+        .await
+        .expect("default epoch ticker must interrupt runaway plugin without hanging");
+    match snapshot {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.contains("epoch"),
+                "expected epoch interruption error, got: {reason}"
+            );
+        }
+        other => panic!("expected Failed snapshot due to default epoch ticker, got: {other:?}"),
+    }
 }

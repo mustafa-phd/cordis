@@ -7,7 +7,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "runtime")]
 use crate::codec::GuestError;
+#[cfg(feature = "runtime")]
 use crate::runtime::call_service;
 
 /// Canonical host RPC service name for outbound HTTP requests.
@@ -58,11 +60,13 @@ pub mod http {
     }
 
     /// Sends an outbound HTTP request through the host `http` RPC bridge.
+    #[cfg(feature = "runtime")]
     pub fn request(req: &HttpRequest) -> Result<HttpResponse, GuestError> {
         call_service(SERVICE_HTTP, "request", req)
     }
 
     /// Convenience helper for sending an HTTP `GET` request.
+    #[cfg(feature = "runtime")]
     pub fn get(url: &str) -> Result<HttpResponse, GuestError> {
         request(&HttpRequest {
             method: "GET".to_string(),
@@ -74,6 +78,7 @@ pub mod http {
     }
 
     /// Convenience helper for sending an HTTP `POST` request with raw body bytes.
+    #[cfg(feature = "runtime")]
     pub fn post(url: &str, body: Vec<u8>) -> Result<HttpResponse, GuestError> {
         request(&HttpRequest {
             method: "POST".to_string(),
@@ -125,6 +130,7 @@ pub mod timer {
 
     /// Schedules a one-shot timer that emits `event_name` with a `postcard`-encoded `payload`
     /// after `delay_ms`.
+    #[cfg(feature = "runtime")]
     pub fn set_timeout<T: Serialize + ?Sized>(
         delay_ms: u64,
         event_name: &str,
@@ -136,6 +142,7 @@ pub mod timer {
 
     /// Schedules a one-shot timer that emits `event_name` with pre-encoded raw `payload` bytes
     /// after `delay_ms`.
+    #[cfg(feature = "runtime")]
     pub fn set_timeout_raw(
         delay_ms: u64,
         event_name: &str,
@@ -156,6 +163,7 @@ pub mod timer {
 
     /// Schedules a repeating interval timer that emits `event_name` with a `postcard`-encoded
     /// `payload` every `delay_ms`.
+    #[cfg(feature = "runtime")]
     pub fn set_interval<T: Serialize + ?Sized>(
         delay_ms: u64,
         event_name: &str,
@@ -167,6 +175,7 @@ pub mod timer {
 
     /// Schedules a repeating interval timer that emits `event_name` with pre-encoded raw `payload`
     /// bytes every `delay_ms`.
+    #[cfg(feature = "runtime")]
     pub fn set_interval_raw(
         delay_ms: u64,
         event_name: &str,
@@ -186,6 +195,7 @@ pub mod timer {
     }
 
     /// Cancels a scheduled timer by ID.
+    #[cfg(feature = "runtime")]
     pub fn cancel(timer_id: u64) -> Result<bool, GuestError> {
         let resp: CancelTimerResponse =
             call_service(SERVICE_TIMER, "cancel", &CancelTimerRequest { timer_id })?;
@@ -225,11 +235,13 @@ pub mod logger {
     }
 
     /// Emits a structured [`LogEntry`] through the host `logger` service.
+    #[cfg(feature = "runtime")]
     pub fn log_entry(entry: &LogEntry) -> Result<(), GuestError> {
         call_service(SERVICE_LOGGER, "log", entry)
     }
 
     /// Emits a plain log message at the given [`LogLevel`].
+    #[cfg(feature = "runtime")]
     pub fn log(level: LogLevel, target: &str, message: &str) -> Result<(), GuestError> {
         log_entry(&LogEntry {
             level,
@@ -240,21 +252,25 @@ pub mod logger {
     }
 
     /// Emits an error-level log message.
+    #[cfg(feature = "runtime")]
     pub fn error(target: &str, message: &str) -> Result<(), GuestError> {
         log(LogLevel::Error, target, message)
     }
 
     /// Emits a warning-level log message.
+    #[cfg(feature = "runtime")]
     pub fn warn(target: &str, message: &str) -> Result<(), GuestError> {
         log(LogLevel::Warn, target, message)
     }
 
     /// Emits an info-level log message.
+    #[cfg(feature = "runtime")]
     pub fn info(target: &str, message: &str) -> Result<(), GuestError> {
         log(LogLevel::Info, target, message)
     }
 
     /// Emits a debug-level log message.
+    #[cfg(feature = "runtime")]
     pub fn debug(target: &str, message: &str) -> Result<(), GuestError> {
         log(LogLevel::Debug, target, message)
     }
@@ -286,6 +302,7 @@ pub mod env {
     }
 
     /// Reads an allowlisted environment variable from the host `env` service.
+    #[cfg(feature = "runtime")]
     pub fn get(key: &str) -> Result<Option<String>, GuestError> {
         let resp: EnvGetResponse = call_service(
             SERVICE_ENV,
@@ -298,6 +315,7 @@ pub mod env {
     }
 
     /// Lists all environment variable keys explicitly allowlisted for this host bridge.
+    #[cfg(feature = "runtime")]
     pub fn list_allowed_keys() -> Result<Vec<String>, GuestError> {
         let resp: EnvListResponse = call_service(SERVICE_ENV, "list", &())?;
         Ok(resp.keys)
@@ -474,6 +492,7 @@ pub mod server {
     pub type ServerResponse = HttpResponseEnvelope;
 
     /// Registers an HTTP route on the host `server` service.
+    #[cfg(feature = "runtime")]
     pub fn register_route(method: &str, path: &str, event_name: &str) -> Result<u64, GuestError> {
         let resp: RegisterRouteResponse = call_service(
             SERVICE_SERVER,
@@ -488,6 +507,7 @@ pub mod server {
     }
 
     /// Unregisters a previously registered HTTP route by ID.
+    #[cfg(feature = "runtime")]
     pub fn unregister_route(route_id: u64) -> Result<bool, GuestError> {
         let resp: UnregisterRouteResponse = call_service(
             SERVICE_SERVER,
@@ -611,6 +631,7 @@ pub mod ssr {
     }
 
     /// Renders a named SSR fragment with typed `postcard`-encoded `props`.
+    #[cfg(feature = "runtime")]
     pub fn render_fragment<P: Serialize + ?Sized>(
         fragment: &str,
         path: &str,
@@ -629,6 +650,7 @@ pub mod ssr {
     }
 
     /// Registers a `<head>` rendering hook routed to `event_name` with the given `priority`.
+    #[cfg(feature = "runtime")]
     pub fn register_head_hook(event_name: &str, priority: i32) -> Result<u64, GuestError> {
         let resp: RegisterHeadHookResponse = call_service(
             SERVICE_SSR,
@@ -642,6 +664,7 @@ pub mod ssr {
     }
 
     /// Unregisters a previously registered `<head>` rendering hook by ID.
+    #[cfg(feature = "runtime")]
     pub fn unregister_head_hook(hook_id: u64) -> Result<bool, GuestError> {
         let resp: UnregisterHeadHookResponse = call_service(
             SERVICE_SSR,
@@ -718,6 +741,7 @@ pub mod package_manager {
     }
 
     /// Looks up metadata for a single package by name.
+    #[cfg(feature = "runtime")]
     pub fn get(name: &str) -> Result<Option<PackageInfo>, GuestError> {
         let resp: GetPackageResponse = call_service(
             SERVICE_PACKAGE_MANAGER,
@@ -730,12 +754,14 @@ pub mod package_manager {
     }
 
     /// Lists all workspace/installed packages reported by the host `package_manager` service.
+    #[cfg(feature = "runtime")]
     pub fn list() -> Result<Vec<PackageInfo>, GuestError> {
         let resp: ListPackagesResponse = call_service(SERVICE_PACKAGE_MANAGER, "list", &())?;
         Ok(resp.packages)
     }
 
     /// Resolves a package `specifier`, optionally relative to `from_dir`.
+    #[cfg(feature = "runtime")]
     pub fn resolve(specifier: &str, from_dir: Option<&str>) -> Result<Option<String>, GuestError> {
         let resp: ResolvePackageResponse = call_service(
             SERVICE_PACKAGE_MANAGER,
@@ -749,6 +775,7 @@ pub mod package_manager {
     }
 
     /// Queries the active package manager agent name and version.
+    #[cfg(feature = "runtime")]
     pub fn agent() -> Result<AgentInfoResponse, GuestError> {
         call_service(SERVICE_PACKAGE_MANAGER, "agent", &())
     }

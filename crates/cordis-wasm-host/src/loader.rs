@@ -3,8 +3,8 @@ use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrap
 use crate::host::{Plugin, PluginPre, SharedWasmEvent, WasmFsScope, WasmStoreState};
 use crate::limits::{StoreDropTracker, WasmResourceLimits};
 use crate::manifest::{
-    WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, format_sha256_hex,
-    parse_blake3_hex, parse_sha256_hex,
+    WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, constant_time_eq_32,
+    format_sha256_hex, parse_blake3_hex, parse_sha256_hex,
 };
 use crate::signature::{
     WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, verify_manifest_ml_dsa_65_signature,
@@ -1616,6 +1616,127 @@ impl WasmPluginLoader {
             .await
     }
 
+    /// Probes the optional `cordis:plugin/config-schema@0.1.0` WIT export on a compiled plugin
+    /// using a capability-empty, resource-bounded Wasmtime store.
+    ///
+    /// Returns `Ok(None)` when the plugin omits `config-schema` or returns empty bytes, and
+    /// `Ok(Some(schema))` after decoding the `postcard` payload into [`WasmConfigSchema`] and
+    /// running [`WasmConfigSchema::validate`].
+    pub async fn inspect_guest_schema(
+        &self,
+        compiled: &CompiledWasmPlugin,
+    ) -> Result<Option<WasmConfigSchema>, WasmHostError> {
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let state = WasmStoreState::new(
+            Context::new(),
+            Inject::default(),
+            &self.limits,
+            None,
+            Arc::new(HashSet::new()),
+            event_tx,
+            None,
+            None,
+            None,
+        );
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(self.limits.initial_fuel.unwrap_or(u64::MAX))
+            .map_err(|err| {
+                contextualize_wasmtime_error(
+                    compiled.name(),
+                    WasmLifecycleStage::Instantiate,
+                    None,
+                    &self.limits,
+                    err,
+                )
+            })?;
+
+        let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
+        let tick_epoch_for_cb = Arc::clone(&self.tick_epoch);
+        let deadline_tick_for_cb = Arc::clone(&deadline_tick);
+        store.epoch_deadline_callback(move |_store_ctx| {
+            let deadline = deadline_tick_for_cb.load(Ordering::Acquire);
+            if deadline != u64::MAX && tick_epoch_for_cb.load(Ordering::Acquire) >= deadline {
+                return Ok(UpdateDeadline::Interrupt);
+            }
+            Ok(UpdateDeadline::Continue(1))
+        });
+        arm_store_epoch_deadline(
+            &mut store,
+            &self.tick_epoch,
+            &deadline_tick,
+            self.limits.epoch_deadline,
+        );
+
+        let instance = compiled
+            .plugin_pre
+            .instance_pre()
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|err| {
+                contextualize_wasmtime_error(
+                    compiled.name(),
+                    WasmLifecycleStage::Instantiate,
+                    None,
+                    &self.limits,
+                    err,
+                )
+            })?;
+
+        let Some(iface_idx) =
+            instance.get_export_index(&mut store, None, "cordis:plugin/config-schema@0.1.0")
+        else {
+            return Ok(None);
+        };
+        let Some(func_idx) = instance.get_export_index(&mut store, Some(&iface_idx), "schema")
+        else {
+            return Ok(None);
+        };
+
+        let func = instance
+            .get_typed_func::<(), (Result<Vec<u8>, String>,)>(&mut store, func_idx)
+            .map_err(|err| {
+                contextualize_wasmtime_error(
+                    compiled.name(),
+                    WasmLifecycleStage::Init,
+                    Some("config-schema.schema"),
+                    &self.limits,
+                    err,
+                )
+            })?;
+
+        let (guest_res,) = func.call_async(&mut store, ()).await.map_err(|err| {
+            contextualize_wasmtime_error(
+                compiled.name(),
+                WasmLifecycleStage::Init,
+                Some("config-schema.schema"),
+                &self.limits,
+                err,
+            )
+        })?;
+
+        let bytes = guest_res.map_err(|msg| {
+            WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(
+                compiled.name(),
+                WasmLifecycleStage::Init,
+            ))
+        })?;
+        if bytes.len() > self.limits.max_payload_bytes {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "guest config schema payload ({} bytes) exceeds max_payload_bytes ({})",
+                bytes.len(),
+                self.limits.max_payload_bytes
+            )));
+        }
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let schema: WasmConfigSchema = decode_postcard(&bytes)?;
+        schema.validate()?;
+        Ok(Some(schema))
+    }
+
     /// Wraps a [`CompiledWasmPlugin`] into a `cordis-core::Component` compatible with
     /// [`ComponentRegistry::use_component_with`] and [`ComponentRegistry::replace`].
     pub fn into_component(&self, compiled: CompiledWasmPlugin, inject: Inject) -> Component {
@@ -2111,110 +2232,8 @@ fn extract_postcard_config(raw: &Arc<dyn Any + Send + Sync>) -> Result<Vec<u8>, 
     ))
 }
 
-/// Computes a FIPS 180-4 SHA-256 content hash for `.wasm` integrity pinning and component
-/// caching without external crate dependencies.
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    content_hash(data)
-}
-
-/// Computes a lowercase 64-character hexadecimal FIPS 180-4 SHA-256 digest of `data`.
-pub fn sha256_hex(data: &[u8]) -> String {
-    format_sha256_hex(&content_hash(data))
-}
-
-/// Computes a FIPS 180-4 SHA-256 content hash for keying compiled `.wasm` components
-/// without introducing external crate dependencies.
-fn content_hash(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*chunk);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(hh);
-    };
-
-    let (chunks, rem) = data.as_chunks::<64>();
-    for block in chunks {
-        compress(&mut h, block);
-    }
-
-    let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let total_bits = (data.len() as u64).wrapping_mul(8);
-    let pad_len = if rem.len() + 1 + 8 <= 64 { 64 } else { 128 };
-    pad[pad_len - 8..pad_len].copy_from_slice(&total_bits.to_be_bytes());
-
-    let first: &[u8; 64] = pad[..64].try_into().expect("64-byte block");
-    compress(&mut h, first);
-    if pad_len == 128 {
-        let second: &[u8; 64] = pad[64..128].try_into().expect("64-byte block");
-        compress(&mut h, second);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
+/// Re-exported zero-dependency FIPS 180-4 SHA-256 helpers from `cordis-core`.
+pub use cordis_core::{sha256_bytes, sha256_hex};
 
 #[cfg(test)]
 mod tests {

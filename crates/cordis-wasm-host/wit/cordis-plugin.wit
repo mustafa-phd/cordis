@@ -66,10 +66,22 @@ interface lifecycle {
     dispose: func() -> result<_, string>;
 }
 
+/// Optional guest configuration schema exported by plugins that self-declare config validation.
+interface config-schema {
+    /// Return `postcard`-encoded `ConfigSchema` bytes, or empty bytes when no schema is declared.
+    schema: func() -> result<list<u8>, string>;
+}
+
 /// Complete Component Model world for a sandboxed Cordis plugin.
 world plugin {
     import service;
     import events;
     import fs;
     export lifecycle;
+}
+
+/// Extended Component Model world for plugins that also export `config-schema`.
+world plugin-with-schema {
+    include plugin;
+    export config-schema;
 }

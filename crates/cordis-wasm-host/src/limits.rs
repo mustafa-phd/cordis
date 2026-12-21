@@ -37,6 +37,10 @@ pub const DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128;
 pub const DEFAULT_POOL_TOTAL_MEMORIES: u32 = 256;
 /// Default total table slots reserved by the Wasmtime pooling allocator.
 pub const DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
+/// Default wall-clock interval between automatic Wasmtime engine epoch ticks (50 ms).
+pub const DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(50);
+/// Default epoch deadline in ticks before interrupting a runaway plugin (100 ticks = 5 s at 50 ms/tick).
+pub const DEFAULT_EPOCH_DEADLINE: u64 = 100;
 
 /// Per-store resource budget enforced on every sandboxed WASM plugin instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,10 +89,11 @@ pub struct WasmResourceLimits {
     pub initial_fuel: Option<u64>,
     /// Fuel budget allocated specifically for `lifecycle.dispose()` cleanup (default: `Some(1_000_000)`).
     pub dispose_fuel: Option<u64>,
-    /// Initial epoch deadline ticks before trapping (default: `Some(1)`).
+    /// Initial epoch deadline ticks before trapping (default: `Some(DEFAULT_EPOCH_DEADLINE)`).
     pub epoch_deadline: Option<u64>,
-    /// Optional automatic epoch ticker interval. When `Some`, `WasmPluginLoader::new`
-    /// spawns a weak-referenced background ticker that advances engine epochs.
+    /// Optional automatic epoch ticker interval (default: `Some(DEFAULT_EPOCH_TICK_INTERVAL)`).
+    /// When `Some`, `WasmPluginLoader::new` spawns a weak-referenced background ticker that
+    /// advances engine epochs. Set to `None` to opt out for manual epoch control.
     pub epoch_tick_interval: Option<Duration>,
 }
 
@@ -116,8 +121,8 @@ impl Default for WasmResourceLimits {
             max_memories: 2,
             initial_fuel: Some(10_000_000),
             dispose_fuel: Some(1_000_000),
-            epoch_deadline: Some(1),
-            epoch_tick_interval: None,
+            epoch_deadline: Some(DEFAULT_EPOCH_DEADLINE),
+            epoch_tick_interval: Some(DEFAULT_EPOCH_TICK_INTERVAL),
         }
     }
 }
