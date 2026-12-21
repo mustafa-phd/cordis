@@ -332,6 +332,7 @@ pub(crate) struct RootState {
     pub(crate) events: Arc<EventEmitterInner>,
     pub(crate) timeouts: RwLock<TimeoutConfig>,
     pub(crate) shutdown: Mutex<ShutdownState>,
+    pub(crate) runtime_name_epoch: AtomicU64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) deadlines: RootDeadlineCoordinator,
 }
@@ -495,7 +496,7 @@ impl Default for Context {
 
 impl fmt::Debug for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Context <{}>", self.inner.fiber.name())
+        write!(f, "Context <{}>", self.inner.fiber.name_arc())
     }
 }
 
@@ -534,6 +535,7 @@ impl Context {
             events: Arc::new(EventEmitterInner::new("ctx")),
             timeouts: RwLock::new(TimeoutConfig::default()),
             shutdown: Mutex::new(ShutdownState::new()),
+            runtime_name_epoch: AtomicU64::new(1),
             #[cfg(not(target_arch = "wasm32"))]
             deadlines: RootDeadlineCoordinator::new(),
         });
@@ -541,7 +543,7 @@ impl Context {
         let root_fiber = Fiber::new_root(Arc::clone(&root));
         root.components.register_root_fiber(
             root_fiber.id(),
-            root_fiber.name(),
+            root_fiber.name_arc(),
             root_fiber.state_cell(),
         );
         let root_gen = root_fiber.generation();
