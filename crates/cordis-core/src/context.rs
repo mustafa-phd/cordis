@@ -815,6 +815,61 @@ impl RootState {
     }
 }
 
+/// Acyclic base scope captured by a [`Fiber`] without retaining a strong back-pointer
+/// to the fiber itself.
+pub(crate) struct BaseContextScope {
+    pub(crate) isolate_typed: Arc<TypedIsolateMap>,
+    pub(crate) isolate_named: Arc<NamedIsolateMap>,
+    pub(crate) intercept: Arc<InterceptMap>,
+    pub(crate) filter: Option<ContextFilter>,
+    pub(crate) meta: Arc<MetaMap>,
+}
+
+impl BaseContextScope {
+    pub(crate) fn from_context(ctx: &Context) -> Self {
+        Self {
+            isolate_typed: Arc::clone(&ctx.inner.isolate_typed),
+            isolate_named: Arc::clone(&ctx.inner.isolate_named),
+            intercept: Arc::clone(&ctx.inner.intercept),
+            filter: ctx.inner.filter.clone(),
+            meta: Arc::clone(&ctx.inner.meta),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn isolate_named(&self) -> &Arc<NamedIsolateMap> {
+        &self.isolate_named
+    }
+
+    #[inline]
+    pub(crate) fn isolate_version(&self, name: &str) -> Option<u64> {
+        if self.isolate_named.is_empty() {
+            return None;
+        }
+        self.isolate_named.get(name).map(|entry| entry.version)
+    }
+
+    #[inline]
+    pub(crate) fn realm_of(&self, root: &RootState, name: &str) -> Option<RealmId> {
+        if !self.isolate_named.is_empty()
+            && let Some(entry) = self.isolate_named.get(name)
+        {
+            return Some(entry.realm);
+        }
+        root.get_root_realm(name)
+    }
+
+    #[inline]
+    pub(crate) fn realm_of_or_init(&self, root: &RootState, name: &str) -> RealmId {
+        if !self.isolate_named.is_empty()
+            && let Some(entry) = self.isolate_named.get(name)
+        {
+            return entry.realm;
+        }
+        root.get_or_create_root_realm(name)
+    }
+}
+
 pub(crate) struct ContextNode {
     pub(crate) root: Arc<RootState>,
     pub(crate) fiber: Fiber,
@@ -1051,6 +1106,28 @@ impl Context {
                 shadow: None,
                 filter: self.inner.filter.clone(),
                 meta: Arc::clone(&self.inner.meta),
+            }),
+        }
+    }
+
+    /// Constructs a transient [`Context`] from a fiber's [`BaseContextScope`].
+    pub(crate) fn from_base_scope(
+        scope: &BaseContextScope,
+        root: Arc<RootState>,
+        fiber: Fiber,
+        generation: u64,
+    ) -> Context {
+        Context {
+            inner: Arc::new(ContextNode {
+                root,
+                fiber,
+                generation,
+                isolate_typed: Arc::clone(&scope.isolate_typed),
+                isolate_named: Arc::clone(&scope.isolate_named),
+                intercept: Arc::clone(&scope.intercept),
+                shadow: None,
+                filter: scope.filter.clone(),
+                meta: Arc::clone(&scope.meta),
             }),
         }
     }

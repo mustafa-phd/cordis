@@ -1,4 +1,4 @@
-use crate::context::{Context, RealmId};
+use crate::context::{BaseContextScope, Context, RealmId, RootState};
 use crate::diagnostics::{
     PendingDiagnostic, collect_pending_diagnostic, collect_pending_diagnostics,
 };
@@ -745,6 +745,20 @@ where
         .collect()
 }
 
+fn resolve_service_keys_in_scope<'a, I>(
+    scope: &BaseContextScope,
+    root: &RootState,
+    names: I,
+) -> HashSet<ServiceKey>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    names
+        .into_iter()
+        .map(|name| (scope.realm_of_or_init(root, name), name.to_owned()))
+        .collect()
+}
+
 pub(crate) struct ComponentRegistryInner {
     counter: AtomicU64,
     runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
@@ -795,11 +809,19 @@ impl ComponentRegistryInner {
         inject: &Inject,
         runtime: &ComponentRuntime,
     ) {
-        let base_ctx = fiber.base_ctx();
+        let base_scope = fiber.base_scope();
+        let root = fiber.root_state();
         let inject_names = inject.names();
-        let injects = resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
-        let declared_provides =
-            resolve_service_keys(base_ctx, runtime.provide().iter().map(String::as_str));
+        let injects = resolve_service_keys_in_scope(
+            base_scope,
+            root,
+            inject_names.iter().map(String::as_str),
+        );
+        let declared_provides = resolve_service_keys_in_scope(
+            base_scope,
+            root,
+            runtime.provide().iter().map(String::as_str),
+        );
         let display_name = fiber.name();
         write(&self.dep_graph).register_fiber(fiber.id(), display_name, injects, declared_provides);
     }
@@ -809,16 +831,25 @@ impl ComponentRegistryInner {
     }
 
     pub(crate) fn update_fiber_injects(&self, fiber: &Fiber, inject: &Inject) {
-        let base_ctx = fiber.base_ctx();
+        let base_scope = fiber.base_scope();
+        let root = fiber.root_state();
         let inject_names = inject.names();
-        let injects = resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
+        let injects = resolve_service_keys_in_scope(
+            base_scope,
+            root,
+            inject_names.iter().map(String::as_str),
+        );
         write(&self.dep_graph).set_fiber_injects(fiber.id(), injects);
     }
 
     pub(crate) fn update_fiber_runtime(&self, fiber: &Fiber, runtime: &ComponentRuntime) {
-        let base_ctx = fiber.base_ctx();
-        let declared_provides =
-            resolve_service_keys(base_ctx, runtime.provide().iter().map(String::as_str));
+        let base_scope = fiber.base_scope();
+        let root = fiber.root_state();
+        let declared_provides = resolve_service_keys_in_scope(
+            base_scope,
+            root,
+            runtime.provide().iter().map(String::as_str),
+        );
         let display_name = fiber.name();
         write(&self.dep_graph).update_fiber_runtime(fiber.id(), display_name, declared_provides);
     }
@@ -870,9 +901,14 @@ impl ComponentRegistryInner {
         fiber: &Fiber,
         inject: &Inject,
     ) -> Result<(), FiberError> {
-        let base_ctx = fiber.base_ctx();
+        let base_scope = fiber.base_scope();
+        let root = fiber.root_state();
         let inject_names = inject.names();
-        let injects = resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
+        let injects = resolve_service_keys_in_scope(
+            base_scope,
+            root,
+            inject_names.iter().map(String::as_str),
+        );
         if injects.is_empty() {
             return Ok(());
         }
@@ -1205,11 +1241,16 @@ impl ComponentRegistry {
                 let inherit_live_provisions =
                     new_comp.spec.provide.is_empty() && old_rt.spec.provide.is_empty();
                 for fiber in old_rt.fibers() {
-                    let base_ctx = fiber.base_ctx();
-                    let injects =
-                        resolve_service_keys(base_ctx, inject_names.iter().map(String::as_str));
-                    let provides = resolve_service_keys(
-                        base_ctx,
+                    let base_scope = fiber.base_scope();
+                    let root = fiber.root_state();
+                    let injects = resolve_service_keys_in_scope(
+                        base_scope,
+                        root,
+                        inject_names.iter().map(String::as_str),
+                    );
+                    let provides = resolve_service_keys_in_scope(
+                        base_scope,
+                        root,
                         new_comp.spec.provide.iter().map(String::as_str),
                     );
                     let display_name = new_comp.spec.name.clone().unwrap_or_else(|| {
