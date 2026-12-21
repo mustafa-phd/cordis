@@ -489,3 +489,214 @@ fn invalid_only_set_cookie_headers_do_not_modify_jar_or_acquire_write_lock() {
         Some("valid=1")
     );
 }
+
+#[test]
+fn non_secure_origins_cannot_set_overwrite_or_delete_secure_cookies() {
+    let jar = MemoryCookieJar::new();
+    let now = 1_700_000_000;
+    let https_url = Url::parse("https://example.com/app").unwrap();
+    let http_url = Url::parse("http://example.com/app").unwrap();
+    let ws_url = Url::parse("ws://example.com/app").unwrap();
+    let wss_url = Url::parse("wss://example.com/app").unwrap();
+    let ftp_url = Url::parse("ftp://example.com/app").unwrap();
+
+    // Non-HTTP/WS schemes are ignored completely.
+    jar.store_response_cookies_at(&ftp_url, &["ftp_c=1; Path=/".to_owned()], now);
+    assert!(jar.is_empty());
+
+    // http:// and ws:// cannot store Secure cookies.
+    jar.store_response_cookies_at(&http_url, &["s1=bad; Secure; Path=/".to_owned()], now);
+    jar.store_response_cookies_at(&ws_url, &["s2=bad; Secure; Path=/".to_owned()], now);
+    assert!(jar.is_empty());
+
+    // https:// and wss:// can store Secure cookies.
+    jar.store_response_cookies_at(&https_url, &["sid=secret; Secure; Path=/".to_owned()], now);
+    jar.store_response_cookies_at(
+        &wss_url,
+        &["ws_sid=secret2; Secure; Path=/".to_owned()],
+        now,
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&https_url, now).as_deref(),
+        Some("sid=secret; ws_sid=secret2")
+    );
+
+    // http:// and ws:// cannot overwrite or evict existing Secure cookies (via value, Max-Age=0,
+    // or past Expires).
+    jar.store_response_cookies_at(
+        &http_url,
+        &[
+            "sid=hijacked; Path=/".to_owned(),
+            "sid=gone; Max-Age=0; Path=/".to_owned(),
+            "ws_sid=gone; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/".to_owned(),
+        ],
+        now,
+    );
+    jar.store_response_cookies_at(
+        &ws_url,
+        &[
+            "sid=ws_hijacked; Path=/".to_owned(),
+            "ws_sid=gone; Max-Age=0; Path=/".to_owned(),
+        ],
+        now,
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&https_url, now).as_deref(),
+        Some("sid=secret; ws_sid=secret2")
+    );
+    assert_eq!(jar.cookie_header_for_url_at(&http_url, now), None);
+
+    // Secure origin CAN update and delete its own Secure cookie.
+    jar.store_response_cookies_at(&https_url, &["sid=rotated; Secure; Path=/".to_owned()], now);
+    assert_eq!(
+        jar.cookie_header_for_url_at(&https_url, now).as_deref(),
+        Some("ws_sid=secret2; sid=rotated")
+    );
+    jar.store_response_cookies_at(&https_url, &["sid=gone; Max-Age=0; Path=/".to_owned()], now);
+    assert_eq!(
+        jar.cookie_header_for_url_at(&https_url, now).as_deref(),
+        Some("ws_sid=secret2")
+    );
+}
+
+#[test]
+fn rfc6265bis_secure_and_host_cookie_prefixes_enforced_case_insensitively() {
+    let jar = MemoryCookieJar::new();
+    let now = 1_700_000_000;
+    let https_root = Url::parse("https://app.example.com/").unwrap();
+    let https_sub = Url::parse("https://app.example.com/sub/page").unwrap();
+    let http_root = Url::parse("http://app.example.com/").unwrap();
+
+    // Invalid __Secure- cookies: non-secure origin or missing Secure flag.
+    jar.store_response_cookies_at(
+        &http_root,
+        &[
+            "__Secure-a=1; Secure; Path=/".to_owned(),
+            "__secure-b=1; Path=/".to_owned(),
+        ],
+        now,
+    );
+    jar.store_response_cookies_at(
+        &https_root,
+        &[
+            "__Secure-noflag=1; Path=/".to_owned(),
+            "__sEcUrE-noflag=1; Path=/".to_owned(),
+        ],
+        now,
+    );
+    assert!(jar.is_empty());
+
+    // Valid __Secure- cookies (case-insensitive prefix, may include Domain and non-root Path).
+    jar.store_response_cookies_at(
+        &https_sub,
+        &[
+            "__Secure-ok=1; Secure; Domain=example.com; Path=/sub".to_owned(),
+            "__sEcUrE-ok2=2; Secure; Path=/".to_owned(),
+        ],
+        now,
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&https_sub, now).as_deref(),
+        Some("__Secure-ok=1; __sEcUrE-ok2=2")
+    );
+
+    // Invalid __Host- cookies: non-secure origin, missing Secure, Domain present, or Path != "/".
+    jar.store_response_cookies_at(
+        &http_root,
+        &["__Host-http=1; Secure; Path=/".to_owned()],
+        now,
+    );
+    jar.store_response_cookies_at(
+        &https_sub,
+        &[
+            "__Host-nosec=1; Path=/".to_owned(),
+            "__host-dom=1; Secure; Domain=app.example.com; Path=/".to_owned(),
+            "__HOST-subpath=1; Secure; Path=/sub".to_owned(),
+            "__Host-defaultsub=1; Secure".to_owned(),
+        ],
+        now,
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&https_sub, now).as_deref(),
+        Some("__Secure-ok=1; __sEcUrE-ok2=2")
+    );
+
+    // Valid __Host- cookie (case-insensitive, Secure, no Domain, Path=/).
+    jar.store_response_cookies_at(&https_sub, &["__hOsT-ok=3; Secure; Path=/".to_owned()], now);
+    assert_eq!(
+        jar.cookie_header_for_url_at(&https_root, now).as_deref(),
+        Some("__sEcUrE-ok2=2; __hOsT-ok=3")
+    );
+}
+
+#[test]
+fn postcard_snapshot_validates_bytes_domains_prefixes_and_blocks_secure_downgrade() {
+    let now = 1_700_000_000;
+    let future = Some(now + 3600);
+    let mk = |name: &str, value: &str, domain: &str, host_only: bool, path: &str, secure: bool| {
+        StoredCookie {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            domain: domain.to_owned(),
+            host_only,
+            path: path.to_owned(),
+            secure,
+            http_only: false,
+            same_site: None,
+            expires_at_unix_secs: future,
+            created_seq: 0,
+        }
+    };
+
+    let snapshot = types::CookieJarSnapshot {
+        cookies: vec![
+            // Valid cookie (with uppercase domain to verify normalization).
+            mk("good", "ok", "EXAMPLE.COM", true, "/", false),
+            // Header injection / control bytes in name, value, path.
+            mk("bad\r\nname", "1", "example.com", true, "/", false),
+            mk("bad;name", "1", "example.com", true, "/", false),
+            mk("bad=name", "1", "example.com", true, "/", false),
+            mk("v_cr", "a\rb", "example.com", true, "/", false),
+            mk("v_lf", "a\nb", "example.com", true, "/", false),
+            mk("v_semi", "a;b", "example.com", true, "/", false),
+            mk("v_nul", "a\0b", "example.com", true, "/", false),
+            mk("p_ctrl", "1", "example.com", true, "/\x07bad", false),
+            // Invalid domains.
+            mk("d_tld", "1", "com", false, "/", false),
+            mk("d_ip", "1", "127.0.0.1", false, "/", false),
+            mk("d_crlf", "1", "example.com\r\n", true, "/", false),
+            mk("d_dots", "1", "..example.com", true, "/", false),
+            // Broken __Secure- and __Host- invariants.
+            mk("__Secure-nosec", "1", "example.com", true, "/", false),
+            mk("__host-nosec", "1", "example.com", true, "/", false),
+            mk("__Host-dom", "1", "example.com", false, "/", true),
+            mk("__Host-sub", "1", "example.com", true, "/sub", true),
+            // Attempt to downgrade an existing Secure cookie.
+            mk("session", "downgraded", "example.com", true, "/", false),
+            // Valid __Host- cookie in snapshot.
+            mk("__Host-valid", "yes", "example.com", true, "/", true),
+        ],
+    };
+    let bytes = crate::config::to_postcard_bytes(&snapshot).unwrap();
+
+    let jar = MemoryCookieJar::new();
+    let https_url = Url::parse("https://example.com/").unwrap();
+    let http_url = Url::parse("http://example.com/").unwrap();
+    jar.store_response_cookies_at(
+        &https_url,
+        &["session=original; Secure; Max-Age=3600; Path=/".to_owned()],
+        now,
+    );
+
+    jar.load_postcard_bytes_at(&bytes, now).unwrap();
+
+    // Existing Secure cookie must remain intact; only valid snapshot cookies are loaded.
+    assert_eq!(
+        jar.cookie_header_for_url_at(&https_url, now).as_deref(),
+        Some("session=original; good=ok; __Host-valid=yes")
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&http_url, now).as_deref(),
+        Some("good=ok")
+    );
+}

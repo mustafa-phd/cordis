@@ -12,9 +12,16 @@ use crate::config::HttpHeaders;
 use crate::error::HttpError;
 use crate::events::AbortSignal;
 use crate::wire::{
-    MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_HEADERS, MAX_HTTP1_LINE_BYTES, is_valid_http_token,
-    read_line_bounded,
+    MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_HEADERS, MAX_HTTP1_LINE_BYTES, is_valid_http_field_value,
+    is_valid_http_token, read_line_bounded,
 };
+
+#[inline]
+fn strip_http1_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
 
 /// Maximum number of hex digits allowed in an HTTP/1.1 chunk-size line.
 const MAX_HTTP1_CHUNK_HEX_DIGITS: usize = 16;
@@ -131,8 +138,8 @@ pub(super) async fn read_http1_response_head(
                         "HTTP/1.1 response exceeds maximum header count",
                     ));
                 }
-                let trimmed_line = line.trim_end_matches(&['\r', '\n'][..]);
-                let Some((k, _)) = trimmed_line.split_once(':') else {
+                let trimmed_line = strip_http1_line_ending(&line);
+                let Some((k, raw_v)) = trimmed_line.split_once(':') else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "malformed HTTP/1.1 response header",
@@ -142,6 +149,12 @@ pub(super) async fn read_http1_response_head(
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid HTTP/1.1 response header name",
+                    ));
+                }
+                if !is_valid_http_field_value(raw_v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid HTTP/1.1 response header value",
                     ));
                 }
             }
@@ -183,7 +196,7 @@ pub(super) async fn read_http1_response_head(
                 "HTTP/1.1 response exceeds maximum header count",
             ));
         }
-        let trimmed_line = line.trim_end_matches(&['\r', '\n'][..]);
+        let trimmed_line = strip_http1_line_ending(&line);
         let Some((k, raw_v)) = trimmed_line.split_once(':') else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -196,10 +209,16 @@ pub(super) async fn read_http1_response_head(
                 "invalid HTTP/1.1 response header name",
             ));
         }
-        let v = raw_v.trim();
+        if !is_valid_http_field_value(raw_v) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP/1.1 response header value",
+            ));
+        }
+        let v = raw_v.trim_matches([' ', '\t']);
         if k.eq_ignore_ascii_case("content-length") {
             for part in v.split(',') {
-                let digits = part.trim();
+                let digits = part.trim_matches([' ', '\t']);
                 if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -257,8 +276,11 @@ pub(super) async fn read_http1_response_head(
     }
 
     let resp_conn_close = headers.get_all("connection").iter().any(|v| {
-        v.split(',')
-            .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        v.split(',').any(|token| {
+            token
+                .trim_matches([' ', '\t'])
+                .eq_ignore_ascii_case("close")
+        })
     });
 
     let framing = if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
@@ -884,6 +906,62 @@ mod tests {
             &b"HTTP/1.1 0200 Padded\r\nContent-Length: 0\r\n\r\n"[..],
             &b"HTTP/1.1 +200 Signed\r\nContent-Length: 0\r\n\r\n"[..],
             &b"HTTP/1.1 abc Bad\r\nContent-Length: 0\r\n\r\n"[..],
+        ] {
+            let err = parse_head(wire, "GET", false).await.err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_head_enforces_rfc9110_ows_and_rejects_control_bytes() {
+        // Valid SP/HTAB OWS in framing, Connection, custom, and empty headers is preserved.
+        let head = parse_head(
+            b"HTTP/1.1 200 OK\r\n\
+              Content-Length: \t 5 \t\r\n\
+              X-Empty:\r\n\
+              X-Ows: \t hello \t\r\n\
+              Connection: \t keep-alive , \t close \t\r\n\r\nhello",
+            "GET",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.framing, Http1BodyFraming::ContentLength(5));
+        assert!(!head.keep_alive);
+        assert_eq!(head.headers.get("x-empty"), Some(""));
+        assert_eq!(head.headers.get("x-ows"), Some("hello"));
+
+        let head = parse_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \t gzip \t, \t chunked \t\r\n\r\n0\r\n\r\n",
+            "GET",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.framing, Http1BodyFraming::Chunked);
+        assert!(head.keep_alive);
+
+        // Control bytes (\x0b, \x0c, bare \r, trailing \r\r\n, \0, \x1f, \x7f) and Unicode
+        // whitespace in framing headers must be rejected with InvalidData.
+        let nbsp_te = "HTTP/1.1 200 OK\r\nTransfer-Encoding: \u{00a0}chunked\r\n\r\n".as_bytes();
+        let emsp_cl = "HTTP/1.1 200 OK\r\nContent-Length: \u{2003}5\u{2003}\r\n\r\n".as_bytes();
+        let nbsp_cl_list = "HTTP/1.1 200 OK\r\nContent-Length: 5, \u{00a0}5\r\n\r\n".as_bytes();
+
+        for wire in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \x0bchunked\x0c\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: \x0b5\x0c\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x0bb\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x0cb\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Bare-Cr: a\rb\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Double-Cr: ok\r\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Nul: a\0b\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Del: a\x7fb\r\n\r\n"[..],
+            &b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\0bad\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 103 Early Hints\r\nLink: \x0b</a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            nbsp_te,
+            emsp_cl,
+            nbsp_cl_list,
         ] {
             let err = parse_head(wire, "GET", false).await.err().unwrap();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);

@@ -6,7 +6,9 @@ use cordis_core::lock::{read, write};
 use url::Url;
 
 use super::parse::{
-    is_ip_literal, normalized_request_host, now_unix_secs, parse_set_cookie, path_matches,
+    has_valid_cookie_prefix, is_ip_literal, is_valid_cookie_name, is_valid_cookie_path,
+    is_valid_cookie_value, normalize_snapshot_domain, normalized_request_host, now_unix_secs,
+    parse_set_cookie_for_origin, path_matches,
 };
 use super::types::{
     CookieJarSnapshot, CookieStore, DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_DOMAIN,
@@ -204,13 +206,24 @@ impl CookieJarInner {
 
     /// Unified O(1) insert/replace/evict path shared by `store_response_cookies_at` and
     /// `load_postcard_bytes_at`.
-    fn upsert_cookie(&mut self, mut cookie: StoredCookie, now_unix_secs: i64) {
+    fn upsert_cookie(
+        &mut self,
+        mut cookie: StoredCookie,
+        now_unix_secs: i64,
+        is_secure_origin: bool,
+    ) {
         let key = (
             cookie.domain.clone(),
             cookie.path.clone(),
             cookie.name.clone(),
         );
         if let Some(&existing_slot) = self.by_key.get(&key) {
+            if let Some(existing) = self.nodes[existing_slot].as_ref()
+                && existing.cookie.secure
+                && !is_secure_origin
+            {
+                return;
+            }
             self.remove_slot(existing_slot);
         }
 
@@ -472,6 +485,11 @@ impl MemoryCookieJar {
         if set_cookie_headers.is_empty() {
             return;
         }
+        let is_secure_origin = match url.scheme() {
+            "https" | "wss" => true,
+            "http" | "ws" => false,
+            _ => return,
+        };
         let Some(req_host) = normalized_request_host(url) else {
             return;
         };
@@ -479,7 +497,13 @@ impl MemoryCookieJar {
 
         let mut parsed = Vec::with_capacity(set_cookie_headers.len());
         for raw in set_cookie_headers {
-            if let Some(cookie) = parse_set_cookie(raw, &req_host, req_path, now_unix_secs) {
+            if let Some(cookie) = parse_set_cookie_for_origin(
+                raw,
+                &req_host,
+                req_path,
+                now_unix_secs,
+                is_secure_origin,
+            ) {
                 parsed.push(cookie);
             }
         }
@@ -489,7 +513,7 @@ impl MemoryCookieJar {
 
         let mut guard = write(&self.inner);
         for cookie in parsed {
-            guard.upsert_cookie(cookie, now_unix_secs);
+            guard.upsert_cookie(cookie, now_unix_secs, is_secure_origin);
         }
     }
 
@@ -652,11 +676,29 @@ impl MemoryCookieJar {
             if cookie.expires_at_unix_secs.is_none() || cookie.is_expired(now_unix_secs) {
                 continue;
             }
-            if cookie.name.is_empty() || cookie.domain.is_empty() || !cookie.path.starts_with('/') {
+            if !is_valid_cookie_name(&cookie.name)
+                || !is_valid_cookie_value(&cookie.value)
+                || !is_valid_cookie_path(&cookie.path)
+            {
                 continue;
             }
-            cookie.domain = cookie.domain.to_ascii_lowercase();
-            guard.upsert_cookie(cookie, now_unix_secs);
+            let Some(normalized_domain) =
+                normalize_snapshot_domain(&cookie.domain, cookie.host_only)
+            else {
+                continue;
+            };
+            if !has_valid_cookie_prefix(
+                &cookie.name,
+                cookie.secure,
+                cookie.secure,
+                cookie.host_only,
+                &cookie.path,
+            ) {
+                continue;
+            }
+            cookie.domain = normalized_domain;
+            let allow_secure_replace = cookie.secure;
+            guard.upsert_cookie(cookie, now_unix_secs, allow_secure_replace);
         }
         Ok(())
     }

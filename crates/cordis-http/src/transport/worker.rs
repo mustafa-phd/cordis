@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,15 +18,13 @@ use crate::body::HttpResponse;
 use crate::config::HttpProxyScope;
 use crate::error::HttpError;
 use crate::events::{ClientWebSocket, FetchInit, WebSocketInit, WsMessage};
-use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
-use crate::socks::ConnectTimeoutRegistry;
+use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT, ProxyKey, ProxyScopeKey};
 use crate::ssrf::SsrfDnsCache;
 use crate::tls::{HttpTlsConfig, build_rustls_client_config};
 
 use super::HttpTransport;
 use super::connector::{
-    CachedProxyClient, DirectConnector, PinnedAddrGuard, PinnedAddrRegistry,
-    build_shared_client_cfg, validate_request_headers,
+    CachedProxyClient, DirectConnector, build_shared_client_cfg, validate_request_headers,
 };
 use super::fetch::execute_fetch;
 use super::websocket::execute_websocket;
@@ -42,7 +41,8 @@ fn normalize_pinned_host(host: &str) -> String {
 }
 
 /// Canonical cache key for pooled pinned direct clients, isolating by host, port,
-/// sorted deduplicated `SocketAddr` list, `block_private_ips`, and `allow_loopback`.
+/// sorted deduplicated `SocketAddr` list, `block_private_ips`, `allow_loopback`, and
+/// optional explicit `connect_timeout_ms`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct PinnedClientKey {
     host: String,
@@ -50,6 +50,7 @@ pub(super) struct PinnedClientKey {
     addrs: Vec<SocketAddr>,
     block_private_ips: bool,
     allow_loopback: bool,
+    connect_timeout_ms: Option<u64>,
 }
 
 impl PinnedClientKey {
@@ -59,6 +60,7 @@ impl PinnedClientKey {
         addrs: &[SocketAddr],
         block_private_ips: bool,
         allow_loopback: bool,
+        connect_timeout_ms: Option<u64>,
     ) -> Self {
         let mut canonical_addrs = addrs.to_vec();
         canonical_addrs.sort_unstable();
@@ -69,6 +71,7 @@ impl PinnedClientKey {
             addrs: canonical_addrs,
             block_private_ips,
             allow_loopback,
+            connect_timeout_ms,
         }
     }
 
@@ -86,54 +89,105 @@ impl PinnedClientKey {
     pub(super) fn addrs(&self) -> &[SocketAddr] {
         &self.addrs
     }
+
+    #[inline]
+    pub(super) fn connect_timeout_ms(&self) -> Option<u64> {
+        self.connect_timeout_ms
+    }
 }
 
-/// Pooled pinned direct `ntex::client::Client` paired with an `Rc`-shared
-/// [`PinnedAddrGuard`] so in-flight requests retain their pinned addresses even
-/// if the entry is evicted concurrently, while dropping the last handle closes
-/// idle sockets and cleans up the registry deterministically.
+/// Canonical cache key for per-worker HTTP clients with explicit `connect_timeout` overrides,
+/// isolating by transport security mode, proxy descriptor/scope, and timeout value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct TimeoutClientKey {
+    block_private_ips: bool,
+    proxy: Option<ProxyKey>,
+    connect_timeout_ms: u64,
+}
+
+impl TimeoutClientKey {
+    pub(super) fn direct(block_private_ips: bool, connect_timeout_ms: u64) -> Self {
+        Self {
+            block_private_ips,
+            proxy: None,
+            connect_timeout_ms,
+        }
+    }
+
+    pub(super) fn proxied(
+        block_private_ips: bool,
+        proxy: ProxyKey,
+        connect_timeout_ms: u64,
+    ) -> Self {
+        Self {
+            block_private_ips,
+            proxy: Some(proxy),
+            connect_timeout_ms,
+        }
+    }
+
+    fn matches_proxy_scope(&self, registration_id: u64, scheme: Option<&str>) -> bool {
+        let Some(ref proxy_key) = self.proxy else {
+            return false;
+        };
+        let scope = match proxy_key {
+            ProxyKey::Http { scope, .. }
+            | ProxyKey::Socks { scope, .. }
+            | ProxyKey::Custom { scope, .. } => scope.as_ref(),
+        };
+        let Some(ProxyScopeKey {
+            registration_id: reg_id,
+            scheme: entry_scheme,
+        }) = scope
+        else {
+            return false;
+        };
+        *reg_id == registration_id && scheme.is_none_or(|s| entry_scheme == s)
+    }
+}
+
+/// Pooled pinned direct `ntex::client::Client` whose connector holds an immutable
+/// `PinnedTarget` and optional `connect_timeout_ms`.
 #[derive(Clone)]
 pub(super) struct CachedPinnedClient {
     pub(super) client: Client,
-    _pinned_guard: Rc<PinnedAddrGuard>,
 }
 
 impl CachedPinnedClient {
-    pub(super) fn new(client: Client, pinned_guard: PinnedAddrGuard) -> Self {
-        Self {
-            client,
-            _pinned_guard: Rc::new(pinned_guard),
-        }
+    pub(super) fn new(client: Client) -> Self {
+        Self { client }
     }
 
     pub(super) fn close(self) {
         drop(self.client);
-        drop(self._pinned_guard);
     }
 }
 
-struct PinnedPoolNode<V> {
-    key: PinnedClientKey,
+struct LruCacheNode<K, V> {
+    key: K,
     value: V,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
-/// Bounded O(1) per-worker LRU pool for pinned direct clients.
+/// Bounded O(1) per-worker LRU client cache.
 ///
 /// Uses a `HashMap` index paired with a `Vec`-backed doubly-linked list
 /// (`head` = oldest / least recently used, `tail` = newest / most recently used)
 /// under `#![forbid(unsafe_code)]`.
-pub(super) struct LruPinnedClientPool<V> {
+pub(super) struct LruClientCache<K, V> {
     max_entries: usize,
-    index: HashMap<PinnedClientKey, usize>,
-    nodes: Vec<Option<PinnedPoolNode<V>>>,
+    index: HashMap<K, usize>,
+    nodes: Vec<Option<LruCacheNode<K, V>>>,
     free_slots: Vec<usize>,
     head: Option<usize>,
     tail: Option<usize>,
 }
 
-impl<V> LruPinnedClientPool<V> {
+impl<K, V> LruClientCache<K, V>
+where
+    K: Eq + Hash + Clone,
+{
     pub(super) fn with_capacity(max_entries: usize) -> Self {
         let initial = max_entries.min(PROXY_DISPATCHER_CACHE_LIMIT);
         Self {
@@ -166,7 +220,7 @@ impl<V> LruPinnedClientPool<V> {
     #[inline]
     fn detach(&mut self, idx: usize) {
         let (prev, next) = {
-            let node = self.nodes[idx].as_mut().expect("valid pinned pool node");
+            let node = self.nodes[idx].as_mut().expect("valid lru cache node");
             (node.prev.take(), node.next.take())
         };
         match prev {
@@ -183,7 +237,7 @@ impl<V> LruPinnedClientPool<V> {
     fn push_tail(&mut self, idx: usize) {
         let old_tail = self.tail;
         {
-            let node = self.nodes[idx].as_mut().expect("valid pinned pool node");
+            let node = self.nodes[idx].as_mut().expect("valid lru cache node");
             node.prev = old_tail;
             node.next = None;
         }
@@ -203,16 +257,16 @@ impl<V> LruPinnedClientPool<V> {
         self.push_tail(idx);
     }
 
-    fn remove_node(&mut self, idx: usize) -> PinnedPoolNode<V> {
+    fn remove_node(&mut self, idx: usize) -> LruCacheNode<K, V> {
         self.detach(idx);
-        let node = self.nodes[idx].take().expect("valid pinned pool node");
+        let node = self.nodes[idx].take().expect("valid lru cache node");
         self.free_slots.push(idx);
         self.index.remove(&node.key);
         node
     }
 
-    fn insert_node(&mut self, key: PinnedClientKey, value: V) -> usize {
-        let node = PinnedPoolNode {
+    fn insert_node(&mut self, key: K, value: V) -> usize {
+        let node = LruCacheNode {
             key: key.clone(),
             value,
             prev: None,
@@ -236,13 +290,13 @@ impl<V> LruPinnedClientPool<V> {
 
     pub(super) fn get_or_insert_with<F, E, C>(
         &mut self,
-        key: PinnedClientKey,
+        key: K,
         create: F,
         mut on_evict: C,
     ) -> Result<V, E>
     where
         V: Clone,
-        F: FnOnce(&PinnedClientKey) -> Result<V, E>,
+        F: FnOnce(&K) -> Result<V, E>,
         C: FnMut(V),
     {
         if self.max_entries == 0 {
@@ -253,7 +307,7 @@ impl<V> LruPinnedClientPool<V> {
             self.move_to_tail(idx);
             return Ok(self.nodes[idx]
                 .as_ref()
-                .expect("valid pinned pool node")
+                .expect("valid lru cache node")
                 .value
                 .clone());
         }
@@ -272,6 +326,22 @@ impl<V> LruPinnedClientPool<V> {
         }
 
         Ok(result)
+    }
+
+    pub(super) fn evict_where(&mut self, predicate: impl Fn(&K) -> bool) -> Vec<V> {
+        let mut evicted = Vec::new();
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            let (next, should_evict) = match self.nodes[idx].as_ref() {
+                Some(node) => (node.next, predicate(&node.key)),
+                None => break,
+            };
+            if should_evict {
+                evicted.push(self.remove_node(idx).value);
+            }
+            cur = next;
+        }
+        evicted
     }
 
     pub(super) fn drain_all(&mut self) -> Vec<V> {
@@ -325,8 +395,8 @@ enum WorkerCmd {
 
 /// Native HTTP and WebSocket transport backed by `ntex::client::Client` and `ntex::ws::WsClient`
 /// running on a sharded pool of `ntex::rt::System` worker threads, each with its own
-/// `Client`, `ConnectTimeoutRegistry`, and 64-entry LRU proxy pool sharing one pre-built
-/// `Arc<rustls::ClientConfig>` (preferring post-quantum hybrid `X25519MLKEM768`).
+/// `Client`, bounded LRU custom-timeout client cache, and 64-entry LRU proxy pool sharing one
+/// pre-built `Arc<rustls::ClientConfig>` (preferring post-quantum hybrid `X25519MLKEM768`).
 pub struct NtexHttpTransport {
     workers: Vec<mpsc::UnboundedSender<WorkerCmd>>,
     next_worker: AtomicUsize,
@@ -409,10 +479,9 @@ impl NtexHttpTransport {
                         ntex::rt::DefaultRuntime,
                     );
                     sys.block_on(async move {
-                        let connect_timeouts = ConnectTimeoutRegistry::new();
                         let direct_connector = DirectConnector {
-                            connect_timeouts: connect_timeouts.clone(),
-                            pinned_addrs: PinnedAddrRegistry::new(),
+                            connect_timeout_ms: None,
+                            pinned_target: None,
                             block_private_ips: false,
                             allow_loopback: false,
                             dns_cache: None,
@@ -425,8 +494,8 @@ impl NtexHttpTransport {
                             )
                             .build(build_shared_client_cfg("CORDIS-HTTP"));
                         let guarded_connector = DirectConnector {
-                            connect_timeouts: connect_timeouts.clone(),
-                            pinned_addrs: PinnedAddrRegistry::new(),
+                            connect_timeout_ms: None,
+                            pinned_target: None,
                             block_private_ips: true,
                             allow_loopback: false,
                             dns_cache: Some(worker_dns_cache.clone()),
@@ -444,8 +513,15 @@ impl NtexHttpTransport {
                         let guarded_pool = Rc::new(RefCell::new(
                             LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
                         ));
-                        let pinned_pool = Rc::new(RefCell::new(LruPinnedClientPool::<
+                        let pinned_pool = Rc::new(RefCell::new(LruClientCache::<
+                            PinnedClientKey,
                             CachedPinnedClient,
+                        >::with_capacity(
+                            max_proxy_entries
+                        )));
+                        let timeout_client_pool = Rc::new(RefCell::new(LruClientCache::<
+                            TimeoutClientKey,
+                            Client,
                         >::with_capacity(
                             max_proxy_entries
                         )));
@@ -463,7 +539,7 @@ impl NtexHttpTransport {
                                     let pool = Rc::clone(&pool);
                                     let guarded_pool = Rc::clone(&guarded_pool);
                                     let pinned_pool = Rc::clone(&pinned_pool);
-                                    let connect_timeouts = connect_timeouts.clone();
+                                    let timeout_client_pool = Rc::clone(&timeout_client_pool);
                                     let http_tls = Arc::clone(&worker_http_tls);
                                     let dns_cache = worker_dns_cache.clone();
                                     ntex::rt::spawn(async move {
@@ -473,7 +549,7 @@ impl NtexHttpTransport {
                                             &pool,
                                             &guarded_pool,
                                             &pinned_pool,
-                                            &connect_timeouts,
+                                            &timeout_client_pool,
                                             &http_tls,
                                             &dns_cache,
                                             url,
@@ -494,7 +570,6 @@ impl NtexHttpTransport {
                                 } => {
                                     let pool = Rc::clone(&pool);
                                     let guarded_pool = Rc::clone(&guarded_pool);
-                                    let connect_timeouts = connect_timeouts.clone();
                                     let http_tls = Arc::clone(&worker_http_tls);
                                     let ws_tls = Arc::clone(&worker_ws_tls);
                                     let dns_cache = worker_dns_cache.clone();
@@ -502,7 +577,6 @@ impl NtexHttpTransport {
                                         execute_websocket(
                                             &pool,
                                             &guarded_pool,
-                                            &connect_timeouts,
                                             &http_tls,
                                             &ws_tls,
                                             &dns_cache,
@@ -532,6 +606,14 @@ impl NtexHttpTransport {
                                     for entry in guarded_evicted {
                                         entry.close();
                                     }
+                                    let timeout_evicted =
+                                        timeout_client_pool.borrow_mut().evict_where(|k| {
+                                            k.matches_proxy_scope(
+                                                registration_id,
+                                                scheme.as_deref(),
+                                            )
+                                        });
+                                    drop(timeout_evicted);
                                 }
                                 WorkerCmd::Shutdown => {
                                     let all = pool.borrow_mut().drain_all();
@@ -546,6 +628,8 @@ impl NtexHttpTransport {
                                     for entry in all_pinned {
                                         entry.close();
                                     }
+                                    let all_timeout = timeout_client_pool.borrow_mut().drain_all();
+                                    drop(all_timeout);
                                     break;
                                 }
                             }
@@ -806,22 +890,23 @@ mod tests {
             "127.0.0.1:9090".parse().unwrap(),
             "[::1]:8443".parse().unwrap(),
         );
-        let k1 = PinnedClientKey::new("Example.COM", 443, &[a2, a1, a2], true, false);
-        let k2 = PinnedClientKey::new("example.com", 443, &[a1, a2], true, false);
+        let k1 = PinnedClientKey::new("Example.COM", 443, &[a2, a1, a2], true, false, None);
+        let k2 = PinnedClientKey::new("example.com", 443, &[a1, a2], true, false, None);
         assert_eq!(
-            (&k1, k1.host(), k1.addrs()),
-            (&k2, "example.com", &[a1, a2][..])
+            (&k1, k1.host(), k1.addrs(), k1.connect_timeout_ms()),
+            (&k2, "example.com", &[a1, a2][..], None)
         );
         assert_eq!(
-            PinnedClientKey::new("[::1]", 8443, &[v6], false, false),
-            PinnedClientKey::new("::1", 8443, &[v6], false, false)
+            PinnedClientKey::new("[::1]", 8443, &[v6], false, false, Some(500)),
+            PinnedClientKey::new("::1", 8443, &[v6], false, false, Some(500))
         );
-        // Strict isolation across port, IP set, block_private_ips, and allow_loopback
+        // Strict isolation across port, IP set, block_private_ips, allow_loopback, and connect_timeout_ms
         for other in [
-            PinnedClientKey::new("example.com", 80, &[a1, a2], true, false),
-            PinnedClientKey::new("example.com", 443, &[a1], true, false),
-            PinnedClientKey::new("example.com", 443, &[a1, a2], false, false),
-            PinnedClientKey::new("example.com", 443, &[a1, a2], true, true),
+            PinnedClientKey::new("example.com", 80, &[a1, a2], true, false, None),
+            PinnedClientKey::new("example.com", 443, &[a1], true, false, None),
+            PinnedClientKey::new("example.com", 443, &[a1, a2], false, false, None),
+            PinnedClientKey::new("example.com", 443, &[a1, a2], true, true, None),
+            PinnedClientKey::new("example.com", 443, &[a1, a2], true, false, Some(500)),
         ] {
             assert_ne!(k1, other);
         }
@@ -839,11 +924,12 @@ mod tests {
         let dropped = Rc::new(RefCell::new(Vec::new()));
         let key = |host, port| {
             let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-            PinnedClientKey::new(host, 80, &[addr], false, false)
+            PinnedClientKey::new(host, 80, &[addr], false, false, None)
         };
-        let mut pool: LruPinnedClientPool<Rc<DropTrack>> = LruPinnedClientPool::with_capacity(2);
+        let mut pool: LruClientCache<PinnedClientKey, Rc<DropTrack>> =
+            LruClientCache::with_capacity(2);
         let mut evicted = Vec::new();
-        let get = |pool: &mut LruPinnedClientPool<Rc<DropTrack>>,
+        let get = |pool: &mut LruClientCache<PinnedClientKey, Rc<DropTrack>>,
                    evicted: &mut Vec<u32>,
                    k: PinnedClientKey,
                    id| {
@@ -893,7 +979,7 @@ mod tests {
         assert_eq!(*dropped.borrow(), vec![2, 1, 3, 4]);
 
         // Zero-capacity pool never caches entries.
-        let mut zero_pool: LruPinnedClientPool<u32> = LruPinnedClientPool::with_capacity(0);
+        let mut zero_pool: LruClientCache<PinnedClientKey, u32> = LruClientCache::with_capacity(0);
         let mut next_id = 0u32;
         let mut next = || {
             next_id += 1;

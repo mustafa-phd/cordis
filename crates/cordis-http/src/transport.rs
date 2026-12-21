@@ -25,7 +25,7 @@ mod worker;
 mod ws_handle;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use connector::PinnedAddrRegistry;
+pub(crate) use connector::PinnedTarget;
 #[cfg(not(target_arch = "wasm32"))]
 pub use worker::NtexHttpTransport;
 
