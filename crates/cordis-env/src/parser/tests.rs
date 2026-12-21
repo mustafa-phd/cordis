@@ -268,3 +268,177 @@ fn expand_env_process_env_precedence_empty_and_non_empty() {
         Some("alt")
     );
 }
+
+#[test]
+fn expand_env_unmatched_open_brace_burst() {
+    let burst = "${A".repeat(8_000);
+    let burst_with_tail = format!("{}${{A}}", "${A".repeat(4_000));
+    let entries = pairs(&[
+        ("A", "x"),
+        ("BURST", &burst),
+        ("BURST_TAIL", &burst_with_tail),
+    ]);
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(
+        expanded.get("BURST").map(String::as_str),
+        Some(burst.as_str())
+    );
+    assert_eq!(
+        expanded.get("BURST_TAIL").map(String::as_str),
+        Some(format!("{}x", "${A".repeat(4_000)).as_str())
+    );
+}
+
+#[test]
+fn expand_env_mixed_unmatched_outer_and_matched_inner_braces() {
+    let entries = pairs(&[
+        ("SET", "top"),
+        ("B", "ok"),
+        ("C", "yes"),
+        ("UNMATCHED_OUTER", "${A${B}"),
+        ("SANDWICH", "${A${B}${C"),
+        ("UNMATCHED_DEFAULT_HEADER", "${A:-${B}${C}"),
+        ("UNTAKEN_FALLBACK_THEN_NEXT", "${SET:-${B}}${C}"),
+        ("NESTED_UNTAKEN_THEN_NEXT", "${SET:-${U1:-${U2:-deep}}}${C}"),
+    ]);
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(
+        expanded.get("UNMATCHED_OUTER").map(String::as_str),
+        Some("${Aok")
+    );
+    assert_eq!(
+        expanded.get("SANDWICH").map(String::as_str),
+        Some("${Aok${C")
+    );
+    assert_eq!(
+        expanded.get("UNMATCHED_DEFAULT_HEADER").map(String::as_str),
+        Some("${A:-okyes")
+    );
+    assert_eq!(
+        expanded
+            .get("UNTAKEN_FALLBACK_THEN_NEXT")
+            .map(String::as_str),
+        Some("topyes")
+    );
+    assert_eq!(
+        expanded.get("NESTED_UNTAKEN_THEN_NEXT").map(String::as_str),
+        Some("topyes")
+    );
+}
+
+#[test]
+fn expand_env_escaped_braces_and_backslashes() {
+    let entries = pairs(&[
+        ("FOO", "bar"),
+        ("DOUBLE_BS_BRACE", r"\\${FOO}"),
+        ("TRIPLE_BS_BRACE", r"\\\${FOO}"),
+        ("ESCAPED_CLOSE_MATCHED", r"${UNSET:-a\}}"),
+        ("ESCAPED_CLOSE_UNMATCHED", r"${UNSET:-a\}"),
+        ("ESCAPED_BS_BEFORE_CLOSE", r"${UNSET:-\\}"),
+        ("ESCAPED_DOLLAR_IN_FALLBACK", r"${UNSET:-\${FOO}}"),
+        ("DOUBLE_BS_IN_FALLBACK", r"${UNSET:-\\${FOO}}"),
+        ("ESCAPED_THEN_MATCHED", r"\${A}${FOO}"),
+        ("DOUBLE_BS_THEN_MATCHED", r"\\${A}${FOO}"),
+    ]);
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(
+        expanded.get("DOUBLE_BS_BRACE").map(String::as_str),
+        Some(r"\${FOO}")
+    );
+    assert_eq!(
+        expanded.get("TRIPLE_BS_BRACE").map(String::as_str),
+        Some(r"\\${FOO}")
+    );
+    assert_eq!(
+        expanded.get("ESCAPED_CLOSE_MATCHED").map(String::as_str),
+        Some(r"a\}")
+    );
+    assert_eq!(
+        expanded.get("ESCAPED_CLOSE_UNMATCHED").map(String::as_str),
+        Some(r"${UNSET:-a\}")
+    );
+    assert_eq!(
+        expanded.get("ESCAPED_BS_BEFORE_CLOSE").map(String::as_str),
+        Some(r"\\")
+    );
+    assert_eq!(
+        expanded
+            .get("ESCAPED_DOLLAR_IN_FALLBACK")
+            .map(String::as_str),
+        Some("${FOO}")
+    );
+    assert_eq!(
+        expanded.get("DOUBLE_BS_IN_FALLBACK").map(String::as_str),
+        Some(r"\${FOO}")
+    );
+    assert_eq!(
+        expanded.get("ESCAPED_THEN_MATCHED").map(String::as_str),
+        Some("${A}bar")
+    );
+    assert_eq!(
+        expanded.get("DOUBLE_BS_THEN_MATCHED").map(String::as_str),
+        Some(r"\${A}bar")
+    );
+}
+
+#[test]
+fn expand_env_deeply_nested_fallbacks() {
+    const DEPTH: usize = 1_000;
+
+    let mut nested = String::with_capacity(DEPTH * 10 + 16);
+    for i in 0..DEPTH {
+        nested.push_str(&format!("${{U{i}:-"));
+    }
+    nested.push_str("leaf");
+    for _ in 0..DEPTH {
+        nested.push('}');
+    }
+
+    let untaken_with_tail = format!("${{SET:-{nested}}}${{TAIL}}");
+    let entries = pairs(&[
+        ("SET", "short_circuit"),
+        ("TAIL", "_done"),
+        ("DEEP", &nested),
+        ("UNTAKEN_DEEP", &untaken_with_tail),
+    ]);
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(expanded.get("DEEP").map(String::as_str), Some("leaf"));
+    assert_eq!(
+        expanded.get("UNTAKEN_DEEP").map(String::as_str),
+        Some("short_circuit_done")
+    );
+}
+
+#[test]
+fn expand_env_linear_time_large_unmatched_and_nested_inputs() {
+    // Runs on a dedicated thread with an 8 MiB stack so debug-mode frames at
+    // depth 3200 never overflow the 2 MiB default test worker stack.
+    let handle = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let unmatched = "${A".repeat(16_000);
+            let mut nested = String::with_capacity(3_200 * 10 + 16);
+            for i in 0..3_200 {
+                nested.push_str(&format!("${{N{i}:-"));
+            }
+            nested.push_str("resolved");
+            for _ in 0..3_200 {
+                nested.push('}');
+            }
+
+            let entries = pairs(&[("UNMATCHED", &unmatched), ("NESTED", &nested)]);
+            let expanded = expand_env(&entries, &BTreeMap::new());
+            assert_eq!(
+                expanded.get("UNMATCHED").map(String::as_str),
+                Some(unmatched.as_str())
+            );
+            assert_eq!(expanded.get("NESTED").map(String::as_str), Some("resolved"));
+        })
+        .expect("spawn test thread");
+
+    handle.join().expect("linear-time test thread panicked");
+}

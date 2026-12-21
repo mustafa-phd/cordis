@@ -7,6 +7,67 @@ use std::collections::{BTreeMap, HashMap};
 /// exhausting heap memory or panicking during expansion.
 pub(super) const MAX_EXPANDED_VALUE_BYTES: usize = 1024 * 1024;
 
+/// Sentinel stored in [`BraceIndex`] for `${` openers that have no matching `}`.
+const UNMATCHED_BRACE: usize = usize::MAX;
+
+/// Precomputed `(open_idx, close_idx)` pairs for `${...}` sequences in a single
+/// value, stored in strictly ascending order of `open_idx`.
+///
+/// Built lazily on the first `${` encountered in a top-level value so flat
+/// values and unbraced `$VAR` references incur zero allocation.
+struct BraceIndex {
+    pairs: Vec<(usize, usize)>,
+}
+
+impl BraceIndex {
+    /// Scans `bytes` once with an explicit open-brace stack, matching the exact
+    /// backslash escape rules (`\$`, `\\`, `\}`) used during expansion.
+    fn build(bytes: &[u8]) -> Self {
+        let mut pairs = Vec::new();
+        let mut open_stack = Vec::new();
+        let mut i = 0;
+        let len = bytes.len();
+
+        while i < len {
+            if bytes[i] == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                let pair_idx = pairs.len();
+                pairs.push((i, UNMATCHED_BRACE));
+                open_stack.push(pair_idx);
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'}'
+                && let Some(pair_idx) = open_stack.pop()
+            {
+                pairs[pair_idx].1 = i;
+            }
+            i += 1;
+        }
+
+        Self { pairs }
+    }
+
+    /// Returns the matching `}` index for the `${` starting at `open_idx`,
+    /// advancing `cursor` monotonically for O(1) amortized lookup.
+    fn lookup(&self, open_idx: usize, cursor: &mut usize) -> Option<usize> {
+        while *cursor < self.pairs.len() && self.pairs[*cursor].0 < open_idx {
+            *cursor += 1;
+        }
+        if *cursor < self.pairs.len() && self.pairs[*cursor].0 == open_idx {
+            let close = self.pairs[*cursor].1;
+            *cursor += 1;
+            if close != UNMATCHED_BRACE {
+                return Some(close);
+            }
+        }
+        None
+    }
+}
+
 enum ExpandState {
     Expanding,
     Expanded(String),
@@ -54,7 +115,16 @@ pub fn expand_env(
         ctx.memo.insert(key_str, ExpandState::Expanding);
         let mut out = String::with_capacity(raw_value.len().min(MAX_EXPANDED_VALUE_BYTES));
         let mut tainted = false;
-        expand_value_into(raw_value, &mut out, &mut ctx, &mut tainted);
+        let mut cursor = 0;
+        expand_value_into(
+            raw_value,
+            &mut out,
+            &mut ctx,
+            &mut tainted,
+            None,
+            &mut cursor,
+            0,
+        );
         ctx.memo.insert(key_str, ExpandState::Expanded(out));
     }
 
@@ -88,11 +158,20 @@ fn push_capped(out: &mut String, s: &str) -> bool {
     }
 }
 
+/// Expands `input` into `out` using a lazily constructed [`BraceIndex`] shared
+/// across recursive fallback slices via a monotonic `cursor` and `base_offset`.
+///
+/// Note on recursion depth: nested fallback chains (e.g. `${V0:-${V1:-...}}`)
+/// recurse directly through [`resolve_braced_expr`] rather than using a heap
+/// state machine, so nesting depth is bounded by the thread's call stack.
 fn expand_value_into(
     input: &str,
     out: &mut String,
     ctx: &mut ExpandContext<'_>,
     tainted: &mut bool,
+    brace_index: Option<&BraceIndex>,
+    cursor: &mut usize,
+    base_offset: usize,
 ) -> bool {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -118,20 +197,37 @@ fn expand_value_into(
         }
 
         // Braced form: ${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:+alt}, ${VAR+alt}
-        if i + 1 < len
-            && bytes[i + 1] == b'{'
-            && let Some(close) = find_matching_brace(bytes, i + 2)
-        {
-            if literal_start < i && push_capped(out, &input[literal_start..i]) {
-                return true;
+        if i + 1 < len && bytes[i + 1] == b'{' {
+            let Some(index) = brace_index else {
+                if literal_start < i && push_capped(out, &input[literal_start..i]) {
+                    return true;
+                }
+                let index = BraceIndex::build(&bytes[i..]);
+                let mut local_cursor = 0;
+                return expand_value_into(
+                    &input[i..],
+                    out,
+                    ctx,
+                    tainted,
+                    Some(&index),
+                    &mut local_cursor,
+                    0,
+                );
+            };
+            if let Some(abs_close) = index.lookup(base_offset + i, cursor) {
+                let close = abs_close - base_offset;
+                if literal_start < i && push_capped(out, &input[literal_start..i]) {
+                    return true;
+                }
+                let expr = &input[i + 2..close];
+                if resolve_braced_expr(expr, out, ctx, tainted, index, cursor, base_offset + i + 2)
+                {
+                    return true;
+                }
+                i = close + 1;
+                literal_start = i;
+                continue;
             }
-            let expr = &input[i + 2..close];
-            if resolve_braced_expr(expr, out, ctx, tainted) {
-                return true;
-            }
-            i = close + 1;
-            literal_start = i;
-            continue;
         }
 
         // Unbraced form: $VAR
@@ -165,35 +261,14 @@ fn expand_value_into(
     false
 }
 
-fn find_matching_brace(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 1usize;
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            depth += 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 fn resolve_braced_expr(
     expr: &str,
     out: &mut String,
     ctx: &mut ExpandContext<'_>,
     tainted: &mut bool,
+    brace_index: &BraceIndex,
+    cursor: &mut usize,
+    expr_offset: usize,
 ) -> bool {
     // Check for operators: `:-`, `-`, `:+`, `+`
     let mut op_pos: Option<(usize, &str)> = None;
@@ -218,7 +293,8 @@ fn resolve_braced_expr(
 
     if let Some((pos, op)) = op_pos {
         let var_name = &expr[..pos];
-        let fallback_raw = &expr[pos + op.len()..];
+        let fallback_start = pos + op.len();
+        let fallback_raw = &expr[fallback_start..];
         let use_fallback = match lookup_var(var_name, ctx, tainted) {
             Some(v) => match op {
                 ":-" => {
@@ -235,7 +311,15 @@ fn resolve_braced_expr(
             None => matches!(op, ":-" | "-"),
         };
         if use_fallback {
-            expand_value_into(fallback_raw, out, ctx, tainted)
+            expand_value_into(
+                fallback_raw,
+                out,
+                ctx,
+                tainted,
+                Some(brace_index),
+                cursor,
+                expr_offset + fallback_start,
+            )
         } else {
             false
         }
@@ -267,7 +351,8 @@ fn expand_if_needed(name: &str, ctx: &mut ExpandContext<'_>, tainted: &mut bool)
     ctx.memo.insert(key_ref, ExpandState::Expanding);
     let mut out = String::with_capacity(raw.len().min(MAX_EXPANDED_VALUE_BYTES));
     let mut child_tainted = false;
-    expand_value_into(raw, &mut out, ctx, &mut child_tainted);
+    let mut cursor = 0;
+    expand_value_into(raw, &mut out, ctx, &mut child_tainted, None, &mut cursor, 0);
     if child_tainted {
         *tainted = true;
         ctx.memo.remove(key_ref);
