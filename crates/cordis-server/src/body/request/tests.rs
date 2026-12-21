@@ -126,3 +126,157 @@ fn concurrent_reads_across_cloned_request_handles() {
     assert!(req.inner.query.get().is_some());
     assert!(req.inner.query_index.get().is_some());
 }
+
+#[test]
+fn request_typed_param_helpers_and_invalid_params_errors() {
+    use serde::Deserialize;
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct ItemParams {
+        id: u64,
+        tag: String,
+        draft: Option<bool>,
+    }
+
+    let mut params = RouteParams::default();
+    params.named.insert("id".to_owned(), "123".to_owned());
+    params
+        .named
+        .insert("tag".to_owned(), "c++%20100%".to_owned());
+
+    let req = make_request("/items/123/c++%2520100%25").with_match(params, None);
+    assert_eq!(req.param("id"), Some("123"));
+    assert_eq!(req.param("tag"), Some("c++%20100%"));
+    assert_eq!(req.param("missing"), None);
+    assert_eq!(req.param_as::<u64>("id").unwrap(), 123);
+
+    let extracted: ItemParams = req.params_as().unwrap();
+    assert_eq!(
+        extracted,
+        ItemParams {
+            id: 123,
+            tag: "c++%20100%".to_owned(),
+            draft: None,
+        }
+    );
+
+    // Missing and invalid captures map to 400 INVALID_PARAMS.
+    match req.param_as::<u64>("missing") {
+        Err(ServerError::Http(err)) => {
+            assert_eq!(err.status, 400);
+            assert_eq!(err.code.as_deref(), Some("INVALID_PARAMS"));
+        }
+        other => panic!("expected 400 INVALID_PARAMS, got {other:?}"),
+    }
+    match req.param_as::<u64>("tag") {
+        Err(ServerError::Http(err)) => {
+            assert_eq!(err.status, 400);
+            assert_eq!(err.code.as_deref(), Some("INVALID_PARAMS"));
+        }
+        other => panic!("expected 400 INVALID_PARAMS, got {other:?}"),
+    }
+}
+
+#[test]
+fn request_extensions_zero_alloc_when_unused_replace_non_clone_and_sharing() {
+    struct NonCloneSecret {
+        token: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TenantId(u64);
+
+    let req = make_request("/api/orders");
+
+    // Zero allocation on untouched requests, even after read/query/remove calls.
+    assert!(read(&req.inner.extensions).is_none());
+    assert!(!req.has_extension::<TenantId>());
+    assert!(req.extension::<TenantId>().is_none());
+    assert!(req.with_extension::<TenantId, _, _>(|t| t.0).is_none());
+    assert!(req.remove_extension::<TenantId>().is_none());
+    assert!(read(&req.inner.extensions).is_none());
+
+    // Insert non-Clone value and inspect with both extension() and with_extension().
+    assert!(
+        req.insert_extension(NonCloneSecret {
+            token: "sec-1".to_owned()
+        })
+        .is_none()
+    );
+    assert!(read(&req.inner.extensions).is_some());
+    assert!(req.has_extension::<NonCloneSecret>());
+    assert_eq!(
+        req.with_extension::<NonCloneSecret, _, _>(|s| s.token.clone()),
+        Some("sec-1".to_owned())
+    );
+    let secret = req
+        .extension::<NonCloneSecret>()
+        .expect("secret extension present");
+    assert_eq!(secret.token, "sec-1");
+
+    // Replacing a value of the same type returns the previous Arc<T>.
+    let prev = req
+        .insert_extension(NonCloneSecret {
+            token: "sec-2".to_owned(),
+        })
+        .expect("previous secret returned");
+    assert_eq!(prev.token, "sec-1");
+    assert_eq!(req.extension::<NonCloneSecret>().unwrap().token, "sec-2");
+
+    // insert_extension_arc preserves the Arc pointer identity.
+    let shared_tenant = Arc::new(TenantId(42));
+    assert!(
+        req.insert_extension_arc(Arc::clone(&shared_tenant))
+            .is_none()
+    );
+    let fetched = req.extension::<TenantId>().expect("tenant present");
+    assert!(Arc::ptr_eq(&shared_tenant, &fetched));
+
+    // Request::clone and Request::with_match share the same extension map in both directions.
+    let cloned = req.clone();
+    let matched = req.with_match(RouteParams::default(), None);
+    assert_eq!(cloned.with_extension::<TenantId, _, _>(|t| t.0), Some(42));
+    assert_eq!(matched.with_extension::<TenantId, _, _>(|t| t.0), Some(42));
+
+    // Mutating through derived handle is reflected on original and cloned handles.
+    let prev_tenant = matched.insert_extension(TenantId(99)).unwrap();
+    assert_eq!(*prev_tenant, TenantId(42));
+    assert_eq!(req.with_extension::<TenantId, _, _>(|t| t.0), Some(99));
+    assert_eq!(cloned.with_extension::<TenantId, _, _>(|t| t.0), Some(99));
+
+    // Removal returns the removed Arc<T> and updates all handles.
+    let removed = cloned.remove_extension::<TenantId>().unwrap();
+    assert_eq!(*removed, TenantId(99));
+    assert!(!req.has_extension::<TenantId>());
+    assert!(matched.extension::<TenantId>().is_none());
+    assert!(req.remove_extension::<TenantId>().is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn request_extensions_concurrent_access_across_cloned_handles() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Counter(usize);
+
+    let req = make_request("/concurrent-ext");
+    req.insert_extension(Counter(1));
+
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let handle = req.with_match(RouteParams::default(), None);
+            scope.spawn(move || {
+                for j in 0..32 {
+                    let _ = handle.extension::<Counter>();
+                    let _ = handle.with_extension::<Counter, _, _>(|c| c.0);
+                    assert!(handle.has_extension::<Counter>());
+                    if (i + j) % 4 == 0 {
+                        let _ = handle.insert_extension(Counter(i * 100 + j));
+                    }
+                }
+            });
+        }
+    });
+
+    assert!(req.has_extension::<Counter>());
+    assert!(req.extension::<Counter>().is_some());
+}

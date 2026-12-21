@@ -1,7 +1,14 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
+use std::fmt;
+use std::str::FromStr;
 
-use crate::error::ServerError;
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, VariantAccess,
+    Visitor,
+};
+
+use crate::error::{HttpError, ServerError};
 use crate::protocol::RoutePatternDescriptor;
 
 use super::matcher::match_complex_tokens;
@@ -24,6 +31,440 @@ impl RouteParams {
     /// Looks up a named parameter.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.named.get(name).map(String::as_str)
+    }
+
+    /// Parses a required named route parameter using [`FromStr`],
+    /// returning `400 INVALID_PARAMS` if the parameter is missing or fails to parse.
+    pub fn parse<T: FromStr>(&self, name: &str) -> Result<T, ServerError> {
+        let raw = self
+            .get(name)
+            .ok_or_else(|| ServerError::Http(HttpError::invalid_params()))?;
+        raw.parse::<T>()
+            .map_err(|_| ServerError::Http(HttpError::invalid_params()))
+    }
+
+    /// Parses an optional named route parameter using [`FromStr`].
+    ///
+    /// Returns `Ok(None)` when `name` is absent (for example from an omitted optional route group),
+    /// or `400 INVALID_PARAMS` when present but invalid for `T`.
+    pub fn parse_opt<T: FromStr>(&self, name: &str) -> Result<Option<T>, ServerError> {
+        let Some(raw) = self.get(name) else {
+            return Ok(None);
+        };
+        raw.parse::<T>()
+            .map(Some)
+            .map_err(|_| ServerError::Http(HttpError::invalid_params()))
+    }
+
+    /// Deserializes all matched route parameters directly into `T` without intermediate
+    /// JSON DOM allocation, returning `400 INVALID_PARAMS` on missing or invalid captures.
+    ///
+    /// Route captures are already decoded with `decodeURIComponent` during matching, so values
+    /// are read verbatim without re-decoding `%XX` escapes or converting `+` to spaces.
+    pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
+        T::deserialize(ParamsDeserializer { named: &self.named })
+            .map_err(|_| ServerError::Http(HttpError::invalid_params()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParamsDeError(String);
+
+impl ParamsDeError {
+    fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for ParamsDeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParamsDeError {}
+
+impl de::Error for ParamsDeError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+struct ParamsDeserializer<'de> {
+    named: &'de BTreeMap<String, String>,
+}
+
+macro_rules! unsupported_params_top_level {
+    ($($method:ident),* $(,)?) => {
+        $(
+            fn $method<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+                Err(ParamsDeError::new(
+                    "top-level route params value must be a struct or map",
+                ))
+            }
+        )*
+    };
+}
+
+impl<'de> Deserializer<'de> for ParamsDeserializer<'de> {
+    type Error = ParamsDeError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_map(visitor)
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_map(ParamsMapAccess {
+            iter: self.named.iter(),
+            next_value: None,
+        })
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_map(visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if self.named.is_empty() {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if self.named.is_empty() {
+            visitor.visit_unit()
+        } else {
+            Err(ParamsDeError::new(
+                "expected empty route params for unit type",
+            ))
+        }
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "top-level route params value must be a struct or map",
+        ))
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "top-level route params value must be a struct or map",
+        ))
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "top-level route params value must be a struct or map",
+        ))
+    }
+
+    unsupported_params_top_level!(
+        deserialize_bool,
+        deserialize_i8,
+        deserialize_i16,
+        deserialize_i32,
+        deserialize_i64,
+        deserialize_i128,
+        deserialize_u8,
+        deserialize_u16,
+        deserialize_u32,
+        deserialize_u64,
+        deserialize_u128,
+        deserialize_f32,
+        deserialize_f64,
+        deserialize_char,
+        deserialize_str,
+        deserialize_string,
+        deserialize_bytes,
+        deserialize_byte_buf,
+        deserialize_seq,
+        deserialize_identifier,
+    );
+}
+
+struct ParamsMapAccess<'de> {
+    iter: btree_map::Iter<'de, String, String>,
+    next_value: Option<&'de str>,
+}
+
+impl<'de> MapAccess<'de> for ParamsMapAccess<'de> {
+    type Error = ParamsDeError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some((key, value)) = self.iter.next() else {
+            return Ok(None);
+        };
+        self.next_value = Some(value.as_str());
+        seed.deserialize(ParamValueDeserializer {
+            value: key.as_str(),
+        })
+        .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let value = self
+            .next_value
+            .take()
+            .ok_or_else(|| ParamsDeError::new("missing route parameter value for key"))?;
+        seed.deserialize(ParamValueDeserializer { value })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.iter.len())
+    }
+}
+
+struct ParamValueDeserializer<'de> {
+    value: &'de str,
+}
+
+macro_rules! impl_parse_param_primitive {
+    ($method:ident, $ty:ty, $visit:ident) => {
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            let parsed = self.value.parse::<$ty>().map_err(de::Error::custom)?;
+            visitor.$visit(parsed)
+        }
+    };
+}
+
+impl<'de> Deserializer<'de> for ParamValueDeserializer<'de> {
+    type Error = ParamsDeError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_borrowed_str(self.value)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    impl_parse_param_primitive!(deserialize_bool, bool, visit_bool);
+    impl_parse_param_primitive!(deserialize_i8, i8, visit_i8);
+    impl_parse_param_primitive!(deserialize_i16, i16, visit_i16);
+    impl_parse_param_primitive!(deserialize_i32, i32, visit_i32);
+    impl_parse_param_primitive!(deserialize_i64, i64, visit_i64);
+    impl_parse_param_primitive!(deserialize_i128, i128, visit_i128);
+    impl_parse_param_primitive!(deserialize_u8, u8, visit_u8);
+    impl_parse_param_primitive!(deserialize_u16, u16, visit_u16);
+    impl_parse_param_primitive!(deserialize_u32, u32, visit_u32);
+    impl_parse_param_primitive!(deserialize_u64, u64, visit_u64);
+    impl_parse_param_primitive!(deserialize_u128, u128, visit_u128);
+    impl_parse_param_primitive!(deserialize_f32, f32, visit_f32);
+    impl_parse_param_primitive!(deserialize_f64, f64, visit_f64);
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let mut chars = self.value.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => visitor.visit_char(c),
+            _ => Err(ParamsDeError::new(format!(
+                "expected a single character, got {:?}",
+                self.value
+            ))),
+        }
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_borrowed_bytes(self.value.as_bytes())
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if self.value.is_empty() {
+            visitor.visit_unit()
+        } else {
+            Err(ParamsDeError::new("expected empty value for unit type"))
+        }
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_enum(UnitEnumAccess { value: self })
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "nested sequences are not supported in route parameter values",
+        ))
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "nested tuples are not supported in route parameter values",
+        ))
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "nested tuple structs are not supported in route parameter values",
+        ))
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "nested maps are not supported in route parameter values",
+        ))
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "nested structs are not supported in route parameter values",
+        ))
+    }
+}
+
+struct UnitEnumAccess<'de> {
+    value: ParamValueDeserializer<'de>,
+}
+
+impl<'de> EnumAccess<'de> for UnitEnumAccess<'de> {
+    type Error = ParamsDeError;
+    type Variant = UnitOnlyVariantAccess;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let variant = seed.deserialize(self.value)?;
+        Ok((variant, UnitOnlyVariantAccess))
+    }
+}
+
+struct UnitOnlyVariantAccess;
+
+impl<'de> VariantAccess<'de> for UnitOnlyVariantAccess {
+    type Error = ParamsDeError;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        _seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "only unit enum variants are supported in route parameter values",
+        ))
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "only unit enum variants are supported in route parameter values",
+        ))
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(ParamsDeError::new(
+            "only unit enum variants are supported in route parameter values",
+        ))
     }
 }
 

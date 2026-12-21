@@ -279,3 +279,202 @@ async fn inject_applies_dynamic_gzip_compression_and_error_handler() {
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn inject_typed_route_params_extractors_and_invalid_params_response() {
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Format {
+        Json,
+        Text,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReportParams {
+        id: u64,
+        format: Format,
+        tag: String,
+        verbose: Option<bool>,
+    }
+
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+
+    server
+        .get(
+            &ctx,
+            "/reports/:id/:format/:tag{/:verbose}",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let id = req.param_as::<u64>("id")?;
+                    let parsed: ReportParams = req.params_as()?;
+                    assert_eq!(id, parsed.id);
+                    let body = format!(
+                        "id={} fmt={:?} tag={} verbose={:?}",
+                        parsed.id, parsed.format, parsed.tag, parsed.verbose
+                    );
+                    Ok(Some(HttpResponseData::text(200, body)))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // Valid route with literal '+' and '%25' (decoded to '%') and omitted optional capture.
+    let ok_resp = server
+        .inject(InjectRequest::get("/reports/42/json/c++%2520100%25"))
+        .await;
+    assert_eq!(ok_resp.status(), 200);
+    assert_eq!(ok_resp.text(), "id=42 fmt=Json tag=c++%20100% verbose=None");
+
+    // Valid route with optional boolean capture present.
+    let opt_resp = server
+        .inject(InjectRequest::get("/reports/7/text/a+b/true"))
+        .await;
+    assert_eq!(opt_resp.status(), 200);
+    assert_eq!(opt_resp.text(), "id=7 fmt=Text tag=a+b verbose=Some(true)");
+
+    // Invalid numeric param returns 400 INVALID_PARAMS JSON error envelope.
+    let bad_id = server
+        .inject(InjectRequest::get("/reports/notanumber/json/tag"))
+        .await;
+    assert_eq!(bad_id.status(), 400);
+    let bad_id_json: sonic_rs::Value = sonic_rs::from_slice(bad_id.body()).unwrap();
+    assert_eq!(bad_id_json["status"], 400);
+    assert_eq!(bad_id_json["message"], "Invalid route parameters");
+    assert_eq!(bad_id_json["code"], "INVALID_PARAMS");
+
+    // Invalid enum variant returns 400 INVALID_PARAMS.
+    let bad_enum = server
+        .inject(InjectRequest::get("/reports/42/xml/tag"))
+        .await;
+    assert_eq!(bad_enum.status(), 400);
+    let bad_enum_json: sonic_rs::Value = sonic_rs::from_slice(bad_enum.body()).unwrap();
+    assert_eq!(bad_enum_json["code"], "INVALID_PARAMS");
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn inject_request_extensions_propagate_across_middleware_hooks_handler_and_error() {
+    // Non-Clone auth struct to verify Arc-backed storage without requiring Clone.
+    struct AuthUser {
+        user_id: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TraceTag(String);
+
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+
+    // 1. HttpMiddleware inserts AuthUser before route matching.
+    server
+        .use_middleware(&ctx, |req, _res, next| {
+            Box::pin(async move {
+                let user = req
+                    .header("x-user")
+                    .unwrap_or_else(|| "anonymous".to_owned());
+                req.insert_extension(AuthUser { user_id: user });
+                next().await?
+            })
+        })
+        .unwrap();
+
+    let on_error_seen = Arc::new(Mutex::new(None::<(String, String)>));
+    let on_error_ref = Arc::clone(&on_error_seen);
+
+    // 2. Scoped PreHandlerHook reads AuthUser and inserts TraceTag;
+    //    OnSendHook reads both via with_extension;
+    //    OnErrorHook reads both when the handler fails.
+    let hooks = RouteHooks::new()
+        .pre_handler(|req, _res| {
+            Box::pin(async move {
+                let uid = req
+                    .with_extension::<AuthUser, _, _>(|u| u.user_id.clone())
+                    .unwrap_or_else(|| "missing".to_owned());
+                req.insert_extension(TraceTag(format!("trace:{uid}")));
+                Ok(None)
+            })
+        })
+        .on_send(|req, res| {
+            Box::pin(async move {
+                if let Some(tag) = req.with_extension::<TraceTag, _, _>(|t| t.0.clone()) {
+                    res.set_header("x-trace-tag", tag);
+                }
+                if let Some(auth) = req.extension::<AuthUser>() {
+                    res.set_header("x-auth-user", auth.user_id.clone());
+                }
+                Ok(())
+            })
+        })
+        .on_error(move |_err, req, res| {
+            let slot = Arc::clone(&on_error_ref);
+            Box::pin(async move {
+                let uid = req
+                    .extension::<AuthUser>()
+                    .map(|u| u.user_id.clone())
+                    .unwrap_or_else(|| "missing".to_owned());
+                let tag = req
+                    .with_extension::<TraceTag, _, _>(|t| t.0.clone())
+                    .unwrap_or_else(|| "missing".to_owned());
+                *slot.lock().unwrap() = Some((uid.clone(), tag.clone()));
+                res.apply(HttpResponseData::text(
+                    403,
+                    format!("error-hook:{uid}:{tag}"),
+                ));
+                Ok(())
+            })
+        });
+
+    server
+        .register_http_with_hooks(
+            &ctx,
+            "get",
+            "/secure/:mode",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let mode = req.param("mode").unwrap_or("ok");
+                    let auth = req.extension::<AuthUser>().expect("auth extension");
+                    let trace = req
+                        .with_extension::<TraceTag, _, _>(|t| t.0.clone())
+                        .expect("trace extension");
+                    if mode == "fail" {
+                        return Err(HttpError::new(403, Some("denied")).into());
+                    }
+                    Ok(Some(HttpResponseData::text(
+                        200,
+                        format!("ok:{}:{trace}", auth.user_id),
+                    )))
+                })
+            }),
+            RouteOptions::new(),
+            hooks,
+        )
+        .unwrap();
+
+    // Success path: HttpMiddleware -> PreHandlerHook -> Handler -> OnSendHook.
+    let ok_resp = server
+        .inject(InjectRequest::get("/secure/ok").header("x-user", "alice"))
+        .await;
+    assert_eq!(ok_resp.status(), 200);
+    assert_eq!(ok_resp.text(), "ok:alice:trace:alice");
+    assert_eq!(ok_resp.header("x-auth-user").as_deref(), Some("alice"));
+    assert_eq!(
+        ok_resp.header("x-trace-tag").as_deref(),
+        Some("trace:alice")
+    );
+
+    // Error path: HttpMiddleware -> PreHandlerHook -> Handler(Err) -> OnErrorHook.
+    let err_resp = server
+        .inject(InjectRequest::get("/secure/fail").header("x-user", "bob"))
+        .await;
+    assert_eq!(err_resp.status(), 403);
+    assert_eq!(err_resp.text(), "error-hook:bob:trace:bob");
+    assert_eq!(
+        *on_error_seen.lock().unwrap(),
+        Some(("bob".to_owned(), "trace:bob".to_owned()))
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}

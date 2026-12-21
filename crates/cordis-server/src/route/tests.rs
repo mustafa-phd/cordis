@@ -317,3 +317,123 @@ fn route_index_incremental_remove_preserves_order_and_case_insensitive_match() {
         .collect();
     assert_eq!(b_after, vec!["param"]);
 }
+
+fn assert_invalid_params<T: std::fmt::Debug>(res: Result<T, crate::error::ServerError>) {
+    match res {
+        Err(crate::error::ServerError::Http(err)) => {
+            assert_eq!(err.status, 400);
+            assert_eq!(err.message, "Invalid route parameters");
+            assert_eq!(err.code.as_deref(), Some("INVALID_PARAMS"));
+        }
+        other => panic!("expected 400 INVALID_PARAMS, got {other:?}"),
+    }
+}
+
+#[test]
+fn route_params_parse_and_parse_opt_cover_primitives_missing_and_invalid() {
+    let route = compile("/users/:id/flags/:active{/:page}");
+    let matched = route.match_path("/users/42/flags/true").unwrap();
+
+    assert_eq!(matched.parse::<u64>("id").unwrap(), 42);
+    assert_eq!(matched.parse::<i32>("id").unwrap(), 42);
+    assert!(matched.parse::<bool>("active").unwrap());
+    assert_eq!(matched.parse_opt::<u32>("id").unwrap(), Some(42));
+    assert_eq!(matched.parse_opt::<u32>("page").unwrap(), None);
+
+    // Missing required parameter returns 400 INVALID_PARAMS.
+    assert_invalid_params(matched.parse::<u32>("page"));
+    assert_invalid_params(matched.parse::<String>("unknown"));
+
+    // Invalid value returns 400 INVALID_PARAMS for both parse and parse_opt.
+    let bad = route
+        .match_path("/users/not-a-num/flags/maybe/nope")
+        .unwrap();
+    assert_invalid_params(bad.parse::<u64>("id"));
+    assert_invalid_params(bad.parse::<bool>("active"));
+    assert_invalid_params(bad.parse_opt::<u32>("page"));
+}
+
+#[test]
+fn route_params_deserialize_struct_enum_optional_and_literal_plus_percent() {
+    use serde::Deserialize;
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Role {
+        Admin,
+        Member,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct NewtypeId(u64);
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct MultiParams {
+        id: NewtypeId,
+        active: bool,
+        role: Role,
+        score: f64,
+        grade: char,
+        tag: String,
+        action: Option<String>,
+        limit: Option<u32>,
+    }
+
+    let route = compile("/org/:id/:active/:role/:score/:grade/:tag{/:action{/:limit}}");
+
+    // Matched with optional group omitted and literal '+' and '%' (encoded as %25 in URL).
+    let params = route
+        .match_path("/org/77/true/admin/-3.5/A/c++%20100%25%20%2520")
+        .unwrap();
+    let parsed: MultiParams = params.deserialize().unwrap();
+    assert_eq!(
+        parsed,
+        MultiParams {
+            id: NewtypeId(77),
+            active: true,
+            role: Role::Admin,
+            score: -3.5,
+            grade: 'A',
+            // Route matcher decoded %20 -> ' ', %25 -> '%'; deserializer must NOT re-decode
+            // '%20' or turn '+' into space.
+            tag: "c++ 100% %20".to_owned(),
+            action: None,
+            limit: None,
+        }
+    );
+
+    // Matched with optional group present.
+    let with_opt = route
+        .match_path("/org/99/false/member/1.25/B/a+b%25c/edit/25")
+        .unwrap();
+    let parsed_opt: MultiParams = with_opt.deserialize().unwrap();
+    assert_eq!(
+        parsed_opt,
+        MultiParams {
+            id: NewtypeId(99),
+            active: false,
+            role: Role::Member,
+            score: 1.25,
+            grade: 'B',
+            tag: "a+b%c".to_owned(),
+            action: Some("edit".to_owned()),
+            limit: Some(25),
+        }
+    );
+
+    // Invalid enum variant, invalid numeric optional, or missing required field -> 400 INVALID_PARAMS.
+    let bad_enum = route.match_path("/org/1/true/superuser/0.5/A/x").unwrap();
+    assert_invalid_params(bad_enum.deserialize::<MultiParams>());
+
+    let bad_opt_num = route
+        .match_path("/org/1/true/admin/0.5/A/x/edit/notnum")
+        .unwrap();
+    assert_invalid_params(bad_opt_num.deserialize::<MultiParams>());
+
+    let bad_char = route.match_path("/org/1/true/admin/0.5/AB/x").unwrap();
+    assert_invalid_params(bad_char.deserialize::<MultiParams>());
+
+    // Missing required field in struct deserialization.
+    let partial = compile("/org/:id").match_path("/org/1").unwrap();
+    assert_invalid_params(partial.deserialize::<MultiParams>());
+}

@@ -1,5 +1,8 @@
 use cordis_core::lock::{lock, read, write};
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use bytes::Bytes;
@@ -146,6 +149,41 @@ async fn collect_chunk_stream_shared(
     Ok(first.map_or_else(Bytes::new, BodyChunk::into_bytes))
 }
 
+/// Lightweight identity hasher for [`TypeId`] keys in per-request extension maps.
+#[derive(Default)]
+struct TypeIdHasher {
+    state: u64,
+}
+
+impl Hasher for TypeIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            self.state ^= u64::from_ne_bytes(buf);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state ^= i;
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.state ^= (i as u64) ^ ((i >> 64) as u64);
+    }
+}
+
+type TypeIdBuildHasher = BuildHasherDefault<TypeIdHasher>;
+type ExtensionMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>, TypeIdBuildHasher>;
+
 struct RequestInner {
     id: String,
     remote_addr: Option<String>,
@@ -156,6 +194,7 @@ struct RequestInner {
     query_index: OnceLock<HashMap<String, QueryIndexEntry>>,
     headers: RwLock<Headers>,
     cookies: RwLock<Option<Option<HashMap<String, String>>>>,
+    extensions: RwLock<Option<ExtensionMap>>,
     body: futures_util::lock::Mutex<RequestBodyState>,
     body_limit: Mutex<BodyLimit>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -268,6 +307,7 @@ impl Request {
                 query_index: OnceLock::new(),
                 headers: RwLock::new(headers),
                 cookies: RwLock::new(None),
+                extensions: RwLock::new(None),
                 body: futures_util::lock::Mutex::new(body_state),
                 body_limit: Mutex::new(body_limit),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -528,6 +568,82 @@ impl Request {
     /// Matched route parameters for this request.
     pub fn params(&self) -> &RouteParams {
         &self.params
+    }
+
+    /// Looks up a single matched route parameter by `name`.
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.params.get(name)
+    }
+
+    /// Parses a single matched route parameter by `name` using [`FromStr`],
+    /// returning `400 INVALID_PARAMS` if missing or invalid.
+    pub fn param_as<T: FromStr>(&self, name: &str) -> Result<T, ServerError> {
+        self.params.parse(name)
+    }
+
+    /// Deserializes all matched route parameters directly into `T` without intermediate
+    /// JSON DOM allocation, returning `400 INVALID_PARAMS` on missing or invalid captures.
+    pub fn params_as<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
+        self.params.deserialize()
+    }
+
+    /// Inserts a typed per-request extension value into the shared extension map,
+    /// returning the previously stored `Arc<T>` if a value of type `T` was replaced.
+    ///
+    /// Extensions are lazily allocated on first insert and shared across cloned handles
+    /// and derived handles from [`Self::with_match`].
+    pub fn insert_extension<T: Send + Sync + 'static>(&self, value: T) -> Option<Arc<T>> {
+        self.insert_extension_arc(Arc::new(value))
+    }
+
+    /// Inserts a pre-wrapped `Arc<T>` extension value into the shared extension map,
+    /// returning the previously stored `Arc<T>` if a value of type `T` was replaced.
+    pub fn insert_extension_arc<T: Send + Sync + 'static>(&self, value: Arc<T>) -> Option<Arc<T>> {
+        let mut guard = write(&self.inner.extensions);
+        let map = guard.get_or_insert_with(ExtensionMap::default);
+        let prev = map.insert(TypeId::of::<T>(), value);
+        prev.and_then(|v| v.downcast::<T>().ok())
+    }
+
+    /// Retrieves a cloned `Arc<T>` handle to a typed per-request extension in O(1) average time.
+    ///
+    /// Returns `None` without allocating if no extensions have been inserted or `T` is absent.
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let guard = read(&self.inner.extensions);
+        let entry = guard.as_ref()?.get(&TypeId::of::<T>())?;
+        Arc::clone(entry).downcast::<T>().ok()
+    }
+
+    /// Borrows a typed per-request extension for read-only inspection without cloning the [`Arc`].
+    ///
+    /// Returns `None` without allocating if no extensions have been inserted or `T` is absent.
+    pub fn with_extension<T, F, R>(&self, f: F) -> Option<R>
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce(&T) -> R,
+    {
+        let guard = read(&self.inner.extensions);
+        let entry = guard.as_ref()?.get(&TypeId::of::<T>())?;
+        entry.downcast_ref::<T>().map(f)
+    }
+
+    /// Removes and returns a typed per-request extension from the shared extension map.
+    ///
+    /// Returns `None` without allocating if no extensions have been inserted or `T` is absent.
+    pub fn remove_extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let mut guard = write(&self.inner.extensions);
+        let prev = guard.as_mut()?.remove(&TypeId::of::<T>())?;
+        prev.downcast::<T>().ok()
+    }
+
+    /// Returns `true` if a typed extension of type `T` is currently present on this request.
+    ///
+    /// Does not allocate if no extensions have been inserted.
+    pub fn has_extension<T: Send + Sync + 'static>(&self) -> bool {
+        let guard = read(&self.inner.extensions);
+        guard
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&TypeId::of::<T>()))
     }
 
     /// Returns all media types accepted by the `Accept` header, ordered by preference.
