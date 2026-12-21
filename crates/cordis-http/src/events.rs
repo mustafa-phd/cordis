@@ -141,6 +141,8 @@ pub struct FetchInit {
     pub pinned_addrs: Option<Vec<SocketAddr>>,
     /// When `true`, enforce fail-closed SSRF private-IP filtering and pool isolation on direct connections.
     pub block_private_ips: bool,
+    /// When `true` alongside `block_private_ips`, permit native loopback targets (`127.0.0.0/8` and `::1`).
+    pub allow_loopback: bool,
 }
 
 /// Outgoing WebSocket handshake parameters passed through `http/websocket` cascade listeners and transports.

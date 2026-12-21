@@ -91,8 +91,8 @@ pub use ssrf::{
     DnsCacheConfig, SsrfDnsCache,
 };
 pub use ssrf::{
-    SsrfError, is_blocked_hostname, is_private_ip, is_private_ipv4, is_private_ipv6,
-    normalize_hostname,
+    SsrfError, is_blocked_hostname, is_blocked_ip, is_loopback_ip, is_private_ip, is_private_ipv4,
+    is_private_ipv6, normalize_hostname,
 };
 pub use tls::{DEFAULT_TLS_SESSION_CACHE_CAPACITY, HttpTlsConfig};
 #[cfg(not(target_arch = "wasm32"))]

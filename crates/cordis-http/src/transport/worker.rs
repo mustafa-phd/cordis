@@ -41,17 +41,15 @@ fn normalize_pinned_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Canonical cache key for pooled pinned direct clients.
-///
-/// Keyed by normalized host, port, sorted and deduplicated `SocketAddr` list,
-/// and `block_private_ips` flag to guarantee O(1) lookup and strict isolation
-/// across differing pinned IP sets and SSRF security contexts.
+/// Canonical cache key for pooled pinned direct clients, isolating by host, port,
+/// sorted deduplicated `SocketAddr` list, `block_private_ips`, and `allow_loopback`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct PinnedClientKey {
     host: String,
     port: u16,
     addrs: Vec<SocketAddr>,
     block_private_ips: bool,
+    allow_loopback: bool,
 }
 
 impl PinnedClientKey {
@@ -60,6 +58,7 @@ impl PinnedClientKey {
         port: u16,
         addrs: &[SocketAddr],
         block_private_ips: bool,
+        allow_loopback: bool,
     ) -> Self {
         let mut canonical_addrs = addrs.to_vec();
         canonical_addrs.sort_unstable();
@@ -69,6 +68,7 @@ impl PinnedClientKey {
             port,
             addrs: canonical_addrs,
             block_private_ips,
+            allow_loopback,
         }
     }
 
@@ -414,6 +414,7 @@ impl NtexHttpTransport {
                             connect_timeouts: connect_timeouts.clone(),
                             pinned_addrs: PinnedAddrRegistry::new(),
                             block_private_ips: false,
+                            allow_loopback: false,
                             dns_cache: None,
                         };
                         let default_client = Client::builder()
@@ -427,6 +428,7 @@ impl NtexHttpTransport {
                             connect_timeouts: connect_timeouts.clone(),
                             pinned_addrs: PinnedAddrRegistry::new(),
                             block_private_ips: true,
+                            allow_loopback: false,
                             dns_cache: Some(worker_dns_cache.clone()),
                         };
                         let guarded_client = Client::builder()
@@ -730,6 +732,7 @@ mod tests {
                     proxy: None,
                     pinned_addrs: None,
                     block_private_ips: false,
+                    allow_loopback: false,
                 },
                 None,
             )
@@ -740,28 +743,30 @@ mod tests {
 
     #[test]
     fn pinned_client_key_normalizes_host_and_canonicalizes_addrs() {
-        let a1: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let a2: SocketAddr = "127.0.0.1:9090".parse().unwrap();
-        let v6: SocketAddr = "[::1]:8443".parse().unwrap();
-
-        let k1 = PinnedClientKey::new("Example.COM", 443, &[a2, a1, a2], true);
-        let k2 = PinnedClientKey::new("example.com", 443, &[a1, a2], true);
-        assert_eq!(k1, k2);
-        assert_eq!(k1.host(), "example.com");
-        assert_eq!(k1.addrs(), &[a1, a2]);
-
-        // IPv6 bracket normalization
-        let kv6_a = PinnedClientKey::new("[::1]", 8443, &[v6], false);
-        let kv6_b = PinnedClientKey::new("::1", 8443, &[v6], false);
-        assert_eq!(kv6_a, kv6_b);
-
-        // Strict isolation across port, IP set, and block_private_ips
-        assert_ne!(k1, PinnedClientKey::new("example.com", 80, &[a1, a2], true));
-        assert_ne!(k1, PinnedClientKey::new("example.com", 443, &[a1], true));
-        assert_ne!(
-            k1,
-            PinnedClientKey::new("example.com", 443, &[a1, a2], false)
+        let (a1, a2, v6): (SocketAddr, SocketAddr, SocketAddr) = (
+            "127.0.0.1:8080".parse().unwrap(),
+            "127.0.0.1:9090".parse().unwrap(),
+            "[::1]:8443".parse().unwrap(),
         );
+        let k1 = PinnedClientKey::new("Example.COM", 443, &[a2, a1, a2], true, false);
+        let k2 = PinnedClientKey::new("example.com", 443, &[a1, a2], true, false);
+        assert_eq!(
+            (&k1, k1.host(), k1.addrs()),
+            (&k2, "example.com", &[a1, a2][..])
+        );
+        assert_eq!(
+            PinnedClientKey::new("[::1]", 8443, &[v6], false, false),
+            PinnedClientKey::new("::1", 8443, &[v6], false, false)
+        );
+        // Strict isolation across port, IP set, block_private_ips, and allow_loopback
+        for other in [
+            PinnedClientKey::new("example.com", 80, &[a1, a2], true, false),
+            PinnedClientKey::new("example.com", 443, &[a1], true, false),
+            PinnedClientKey::new("example.com", 443, &[a1, a2], false, false),
+            PinnedClientKey::new("example.com", 443, &[a1, a2], true, true),
+        ] {
+            assert_ne!(k1, other);
+        }
     }
 
     #[test]
@@ -776,7 +781,7 @@ mod tests {
         let dropped = Rc::new(RefCell::new(Vec::new()));
         let key = |host, port| {
             let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-            PinnedClientKey::new(host, 80, &[addr], false)
+            PinnedClientKey::new(host, 80, &[addr], false, false)
         };
         let mut pool: LruPinnedClientPool<Rc<DropTrack>> = LruPinnedClientPool::with_capacity(2);
         let mut evicted = Vec::new();

@@ -8,9 +8,9 @@ use cordis_core::lock::lock;
 use tokio::sync::watch;
 use url::{Host, Url};
 
-use super::{SsrfError, is_blocked_hostname, is_private_ip, normalize_hostname};
+use super::{SsrfError, is_blocked_hostname, is_blocked_ip, normalize_hostname};
 
-/// Default maximum number of cached `(host, port)` entries in [`SsrfDnsCache`].
+/// Default maximum number of cached `(host, port, allow_loopback)` entries in [`SsrfDnsCache`].
 pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 1024;
 /// Default TTL for cached allowed DNS resolutions.
 pub const DEFAULT_ALLOWED_TTL: Duration = Duration::from_secs(30);
@@ -39,7 +39,7 @@ impl Default for DnsCacheConfig {
     }
 }
 
-type CacheKey = (String, u16);
+type CacheKey = (String, u16, bool);
 type LookupResult = Result<Arc<[SocketAddr]>, SsrfError>;
 type InFlightRx = watch::Receiver<Option<LookupResult>>;
 
@@ -276,11 +276,21 @@ impl SsrfDnsCache {
     /// Validates and resolves `url`, returning a non-empty `Arc<[SocketAddr]>` of public
     /// addresses or failing closed with [`SsrfError`].
     pub async fn resolve_url(&self, url: &Url) -> Result<Arc<[SocketAddr]>, SsrfError> {
+        self.resolve_url_with_loopback(url, false).await
+    }
+
+    /// Validates and resolves `url` with optional native loopback opt-in, returning a non-empty
+    /// `Arc<[SocketAddr]>` of allowed addresses or failing closed with [`SsrfError`].
+    pub async fn resolve_url_with_loopback(
+        &self,
+        url: &Url,
+        allow_loopback: bool,
+    ) -> Result<Arc<[SocketAddr]>, SsrfError> {
         let port = url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?;
         match url.host() {
             Some(Host::Ipv4(v4)) => {
                 let ip = IpAddr::V4(v4);
-                if is_private_ip(ip) {
+                if is_blocked_ip(ip, allow_loopback) {
                     Err(SsrfError::BlockedIp(ip))
                 } else {
                     Ok(Arc::from([SocketAddr::new(ip, port)]))
@@ -288,13 +298,16 @@ impl SsrfDnsCache {
             }
             Some(Host::Ipv6(v6)) => {
                 let ip = IpAddr::V6(v6);
-                if is_private_ip(ip) {
+                if is_blocked_ip(ip, allow_loopback) {
                     Err(SsrfError::BlockedIp(ip))
                 } else {
                     Ok(Arc::from([SocketAddr::new(ip, port)]))
                 }
             }
-            Some(Host::Domain(domain)) => self.resolve_host_port(domain, port).await,
+            Some(Host::Domain(domain)) => {
+                self.resolve_host_port_with_loopback(domain, port, allow_loopback)
+                    .await
+            }
             None => Err(SsrfError::InvalidUrl),
         }
     }
@@ -307,11 +320,27 @@ impl SsrfDnsCache {
         host: &str,
         port: u16,
     ) -> Result<Arc<[SocketAddr]>, SsrfError> {
-        self.resolve_host_port_with(host, port, |norm_host, port| async move {
-            tokio::net::lookup_host((norm_host.as_str(), port))
-                .await
-                .map(|iter| iter.collect::<Vec<_>>())
-        })
+        self.resolve_host_port_with_loopback(host, port, false)
+            .await
+    }
+
+    /// Same as [`Self::resolve_host_port`], with optional native loopback opt-in.
+    pub async fn resolve_host_port_with_loopback(
+        &self,
+        host: &str,
+        port: u16,
+        allow_loopback: bool,
+    ) -> Result<Arc<[SocketAddr]>, SsrfError> {
+        self.resolve_host_port_with_options(
+            host,
+            port,
+            allow_loopback,
+            |norm_host, port| async move {
+                tokio::net::lookup_host((norm_host.as_str(), port))
+                    .await
+                    .map(|iter| iter.collect::<Vec<_>>())
+            },
+        )
         .await
     }
 
@@ -327,12 +356,28 @@ impl SsrfDnsCache {
         F: Fn(String, u16) -> Fut,
         Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
     {
+        self.resolve_host_port_with_options(host, port, false, lookup)
+            .await
+    }
+
+    /// Same as [`Self::resolve_host_port_with`], with explicit `allow_loopback` isolation.
+    pub async fn resolve_host_port_with_options<F, Fut>(
+        &self,
+        host: &str,
+        port: u16,
+        allow_loopback: bool,
+        lookup: F,
+    ) -> Result<Arc<[SocketAddr]>, SsrfError>
+    where
+        F: Fn(String, u16) -> Fut,
+        Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    {
         let clean = host
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host);
         if let Ok(ip) = clean.parse::<IpAddr>() {
-            return if is_private_ip(ip) {
+            return if is_blocked_ip(ip, allow_loopback) {
                 Err(SsrfError::BlockedIp(ip))
             } else {
                 Ok(Arc::from([SocketAddr::new(ip, port)]))
@@ -343,11 +388,11 @@ impl SsrfDnsCache {
         if normalized.is_empty() {
             return Err(SsrfError::InvalidUrl);
         }
-        if is_blocked_hostname(&normalized) {
+        if !allow_loopback && is_blocked_hostname(&normalized) {
             return Err(SsrfError::BlockedHostname);
         }
 
-        let key = (normalized.clone(), port);
+        let key = (normalized.clone(), port, allow_loopback);
 
         loop {
             enum Action {
@@ -400,8 +445,9 @@ impl SsrfDnsCache {
                             Ok(Err(_)) => Err(SsrfError::LookupFailed),
                             Ok(Ok(addrs)) if addrs.is_empty() => Err(SsrfError::EmptyAddresses),
                             Ok(Ok(addrs)) => {
-                                if let Some(bad) =
-                                    addrs.iter().find(|addr| is_private_ip(addr.ip()))
+                                if let Some(bad) = addrs
+                                    .iter()
+                                    .find(|addr| is_blocked_ip(addr.ip(), allow_loopback))
                                 {
                                     Err(SsrfError::BlockedIp(bad.ip()))
                                 } else {

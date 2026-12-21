@@ -71,6 +71,7 @@ fn fetch_init_with_proxy(
         proxy: Some(proxy),
         pinned_addrs,
         block_private_ips,
+        allow_loopback: false,
     }
 }
 
@@ -826,6 +827,7 @@ async fn all_three_redirect_loops_reject_non_http_schemes() {
                     proxy: None,
                     pinned_addrs: None,
                     block_private_ips: false,
+                    allow_loopback: false,
                 },
                 None,
             )

@@ -24,7 +24,7 @@ use crate::config::{HttpHeaders, ProxyDescriptor};
 use crate::error::HttpError;
 use crate::socks::{ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS, ProxyConnector};
 pub(super) use crate::ssrf::SSRF_BLOCKED_PREFIX;
-use crate::ssrf::{SsrfDnsCache, is_private_ip};
+use crate::ssrf::{SsrfDnsCache, is_blocked_ip};
 use crate::wire::{is_valid_http_field_value, is_valid_http_host, is_valid_http_token};
 
 use super::forward_proxy::HttpForwardProxyConn;
@@ -159,6 +159,7 @@ pub(super) struct DirectConnector {
     pub(super) connect_timeouts: ConnectTimeoutRegistry,
     pub(super) pinned_addrs: PinnedAddrRegistry,
     pub(super) block_private_ips: bool,
+    pub(super) allow_loopback: bool,
     pub(super) dns_cache: Option<SsrfDnsCache>,
 }
 
@@ -212,7 +213,11 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
                         "pinned address list is empty",
                     ))));
                 }
-                if self.block_private_ips && addrs.iter().any(|addr| is_private_ip(addr.ip())) {
+                if self.block_private_ips
+                    && addrs
+                        .iter()
+                        .any(|addr| is_blocked_ip(addr.ip(), self.allow_loopback))
+                {
                     return Err(NtexError::from(ConnectError::Io(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!("{SSRF_BLOCKED_PREFIX} blocked IP address"),
@@ -223,7 +228,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
             None if self.block_private_ips => {
                 let cache = self.dns_cache.clone().unwrap_or_default();
                 let validated = cache
-                    .resolve_host_port(clean_host, port)
+                    .resolve_host_port_with_loopback(clean_host, port, self.allow_loopback)
                     .await
                     .map_err(|err| {
                         NtexError::from(ConnectError::Io(io::Error::new(
@@ -284,6 +289,7 @@ pub(super) fn build_proxy_connector(
     connect_timeouts: &ConnectTimeoutRegistry,
     pinned_addrs: Option<PinnedAddrRegistry>,
     block_private_ips: bool,
+    allow_loopback: bool,
     dns_cache: Option<&SsrfDnsCache>,
 ) -> Result<ProxyConnector, HttpError> {
     let mut connector = match proxy {
@@ -307,6 +313,9 @@ pub(super) fn build_proxy_connector(
     if block_private_ips {
         connector = connector.with_block_private_ips(true);
     }
+    if allow_loopback {
+        connector = connector.with_allow_loopback(true);
+    }
     if let Some(cache) = dns_cache {
         connector = connector.with_dns_cache(cache.clone());
     }
@@ -320,8 +329,14 @@ pub(super) fn build_cached_proxy_client(
     block_private_ips: bool,
     dns_cache: Option<&SsrfDnsCache>,
 ) -> Result<CachedProxyClient, HttpError> {
-    let connector =
-        build_proxy_connector(proxy, connect_timeouts, None, block_private_ips, dns_cache)?;
+    let connector = build_proxy_connector(
+        proxy,
+        connect_timeouts,
+        None,
+        block_private_ips,
+        false,
+        dns_cache,
+    )?;
     match proxy {
         ProxyDescriptor::Http { url } => {
             let http_forward = HttpForwardProxyConn::new(url).map_err(|e| {
@@ -479,6 +494,7 @@ mod tests {
                     proxy: None,
                     pinned_addrs: Some(vec![addr_a]),
                     block_private_ips: false,
+                    allow_loopback: false,
                 },
                 None,
             )
@@ -508,6 +524,7 @@ mod tests {
                     proxy: None,
                     pinned_addrs: Some(vec![addr_b]),
                     block_private_ips: false,
+                    allow_loopback: false,
                 },
                 None,
             )
@@ -537,6 +554,7 @@ mod tests {
                     proxy: None,
                     pinned_addrs: Some(Vec::new()),
                     block_private_ips: false,
+                    allow_loopback: false,
                 },
                 None,
             )
@@ -586,6 +604,7 @@ mod tests {
                     proxy: None,
                     pinned_addrs: Some(vec![addr]),
                     block_private_ips: false,
+                    allow_loopback: false,
                 },
                 None,
             )
@@ -646,6 +665,7 @@ mod tests {
                     proxy: None,
                     pinned_addrs: None,
                     block_private_ips: false,
+                    allow_loopback: false,
                 },
                 None,
             )
@@ -680,6 +700,7 @@ mod tests {
                         proxy: None,
                         pinned_addrs: None,
                         block_private_ips: true,
+                        allow_loopback: false,
                     },
                     None,
                 )
@@ -715,6 +736,7 @@ mod tests {
                     proxy: None,
                     pinned_addrs: Some(vec![addr]),
                     block_private_ips: true,
+                    allow_loopback: false,
                 },
                 None,
             )

@@ -164,6 +164,57 @@ fn blocked_hostname_and_normalization() {
     assert_eq!(normalize_hostname("[2001:DB8::1]"), "2001:db8::1");
 }
 
+#[test]
+fn is_loopback_and_is_blocked_ip_only_exempt_native_loopback() {
+    for raw in ["127.0.0.1", "127.0.1.1", "127.255.255.254", "::1"] {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(is_loopback_ip(ip), "expected native loopback: {ip}");
+        assert!(
+            is_blocked_ip(ip, false),
+            "loopback must be blocked when allow_loopback=false: {ip}"
+        );
+        assert!(
+            !is_blocked_ip(ip, true),
+            "native loopback must be allowed when allow_loopback=true: {ip}"
+        );
+    }
+
+    // IPv6 transition/embedded loopback and all other private/reserved/metadata IPs stay blocked.
+    for raw in [
+        "::ffff:127.0.0.1",
+        "::127.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "64:ff9b::127.0.0.1",
+        "2002:7f00:0001::1",
+        "2001::1",
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.1.1",
+        "::",
+        "fc00::1",
+        "fe80::1",
+        "fec0::1",
+    ] {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(!is_loopback_ip(ip), "must not be native loopback: {ip}");
+        assert!(is_blocked_ip(ip, false), "must be blocked (strict): {ip}");
+        assert!(
+            is_blocked_ip(ip, true),
+            "must remain blocked when allow_loopback=true: {ip}"
+        );
+    }
+
+    for raw in ["1.1.1.1", "93.184.216.34", "2001:4860:4860::8888"] {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(!is_loopback_ip(ip));
+        assert!(!is_blocked_ip(ip, false));
+        assert!(!is_blocked_ip(ip, true));
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod cache_tests {
     use std::io;
@@ -369,5 +420,85 @@ mod cache_tests {
             err,
             SsrfError::BlockedIp(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)))
         );
+    }
+
+    #[tokio::test]
+    async fn dns_cache_isolates_allow_loopback_verdicts_from_strict_callers() {
+        let cache = SsrfDnsCache::with_config(DnsCacheConfig {
+            capacity: 16,
+            allowed_ttl: Duration::from_secs(60),
+            blocked_ttl: Duration::from_secs(60),
+            lookup_timeout: Duration::from_secs(1),
+        });
+        let loopback_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let metadata_addr: SocketAddr = "169.254.169.254:80".parse().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. allow_loopback=true permits a domain resolving to 127.0.0.1 and caches it.
+        let allowed = cache
+            .resolve_host_port_with_options("loopback.test", 8080, true, {
+                let calls = Arc::clone(&calls);
+                move |_, _| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(vec![loopback_addr])
+                    }
+                }
+            })
+            .await
+            .expect("allow_loopback=true must permit 127.0.0.1");
+        assert_eq!(allowed.as_ref(), &[loopback_addr]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Strict caller (allow_loopback=false) for the exact same (host, port) MUST NOT
+        //    reuse the cached allow_loopback=true verdict and must fail closed.
+        let strict_err = cache
+            .resolve_host_port_with_options("loopback.test", 8080, false, {
+                let calls = Arc::clone(&calls);
+                move |_, _| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(vec![loopback_addr])
+                    }
+                }
+            })
+            .await
+            .expect_err("strict caller must not reuse allow_loopback=true cache entry");
+        assert_eq!(
+            strict_err,
+            SsrfError::BlockedIp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.len(), 2);
+
+        // 3. allow_loopback=true still blocks non-loopback private/metadata IPs.
+        let private_err = cache
+            .resolve_host_port_with_options("meta.test", 80, true, move |_, _| async move {
+                Ok(vec![metadata_addr])
+            })
+            .await
+            .expect_err("allow_loopback=true must still block metadata IP");
+        assert_eq!(
+            private_err,
+            SsrfError::BlockedIp(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)))
+        );
+
+        // 4. localhost is allowed when allow_loopback=true, blocked when allow_loopback=false.
+        let localhost_ok = cache
+            .resolve_host_port_with_options("localhost", 8080, true, move |_, _| async move {
+                Ok(vec![loopback_addr])
+            })
+            .await
+            .expect("localhost must resolve when allow_loopback=true");
+        assert_eq!(localhost_ok.as_ref(), &[loopback_addr]);
+        let localhost_err = cache
+            .resolve_host_port_with_options("localhost", 8080, false, |_, _| async {
+                panic!("strict localhost must be rejected before DNS")
+            })
+            .await
+            .expect_err("strict localhost must fail closed");
+        assert_eq!(localhost_err, SsrfError::BlockedHostname);
     }
 }

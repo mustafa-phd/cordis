@@ -66,6 +66,10 @@ pub struct RequestConfig {
     /// When `true`, reject private, loopback, link-local, reserved, and IPv6 transition targets
     /// (and fail closed on DNS errors/timeouts/empty results) using an isolated connection pool.
     pub block_private_ips: bool,
+    /// When `true` alongside `block_private_ips`, permit native loopback targets
+    /// (`127.0.0.0/8` and `::1`) while keeping all other private, link-local,
+    /// reserved, and IPv6 transition ranges blocked.
+    pub allow_loopback: bool,
 }
 
 impl RequestConfig {
@@ -136,6 +140,11 @@ impl RequestConfig {
 
     pub fn block_private_ips(mut self, block: bool) -> Self {
         self.block_private_ips = block;
+        self
+    }
+
+    pub fn allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
         self
     }
 
