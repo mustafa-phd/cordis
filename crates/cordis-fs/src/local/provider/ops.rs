@@ -33,6 +33,9 @@ use super::super::sys::try_ficlone;
 /// Maximum number of directory entries read per `spawn_blocking` batch in [`LocalFs::readdir`].
 const READDIR_BATCH_SIZE: usize = 128;
 
+/// Maximum number of 256 KiB chunks buffered ahead by the persistent regular-file reader (1 MiB cap).
+const READAHEAD_CAP: usize = 4;
+
 struct ReaddirState {
     dir: Option<std::fs::ReadDir>,
     buffer: VecDeque<FsResult<DirEntry>>,
@@ -94,20 +97,20 @@ enum ReadInit {
     },
 }
 
-struct ReadStreamState {
+struct UnknownReadStreamState {
     file: Option<std::fs::File>,
-    first_chunk: Option<Vec<u8>>,
+    scratch: Vec<u8>,
     offset: u64,
     start: u64,
     end: Option<u64>,
-    known_end: Option<u64>,
     url: Url,
 }
 
-enum NextChunk {
+enum NextUnknownChunk {
     Data {
         chunk: Vec<u8>,
         file: Option<std::fs::File>,
+        scratch: Vec<u8>,
         offset: u64,
     },
     Eof,
@@ -120,73 +123,46 @@ fn read_regular_chunk(file: &mut std::fs::File, to_read: usize) -> io::Result<Ve
     Ok(buf)
 }
 
-fn read_next_chunk(
+fn read_unknown_chunk(
     mut file: std::fs::File,
+    mut scratch: Vec<u8>,
     mut offset: u64,
     start: u64,
     end: Option<u64>,
-    known_end: Option<u64>,
     url: &Url,
-) -> NextChunk {
-    if let Some(effective_end) = known_end {
-        if offset >= effective_end {
-            return NextChunk::Eof;
-        }
-        let to_read = (effective_end - offset).min(CHUNK_SIZE as u64) as usize;
-        return match read_regular_chunk(&mut file, to_read) {
-            Ok(buf) if buf.is_empty() => NextChunk::Eof,
-            Ok(buf) => {
-                let n = buf.len();
-                offset += n as u64;
-                let next_file = if offset >= effective_end || n < to_read {
-                    None
-                } else {
-                    Some(file)
-                };
-                NextChunk::Data {
-                    chunk: buf,
-                    file: next_file,
-                    offset,
-                }
-            }
-            Err(err) => NextChunk::Err(to_fs_error(err, url, Operation::Read)),
-        };
-    }
-
+) -> NextUnknownChunk {
     loop {
         let remaining = match end {
-            Some(e) if offset >= e => return NextChunk::Eof,
+            Some(e) if offset >= e => return NextUnknownChunk::Eof,
             Some(e) => (e - offset).min(CHUNK_SIZE as u64) as usize,
             None => CHUNK_SIZE,
         };
-        let mut buf = vec![0u8; remaining];
-        match file.read(&mut buf) {
-            Ok(0) => return NextChunk::Eof,
+        if scratch.len() < remaining {
+            scratch.resize(remaining, 0);
+        }
+        match file.read(&mut scratch[..remaining]) {
+            Ok(0) => return NextUnknownChunk::Eof,
             Ok(n) => {
                 let skip = start.saturating_sub(offset) as usize;
                 offset += n as u64;
                 if skip < n {
-                    let chunk = if skip == 0 {
-                        buf.truncate(n);
-                        buf
-                    } else {
-                        buf[skip..n].to_vec()
-                    };
+                    let chunk = scratch[skip..n].to_vec();
                     let next_file = if end.is_some_and(|e| offset >= e) {
                         None
                     } else {
                         Some(file)
                     };
-                    return NextChunk::Data {
+                    return NextUnknownChunk::Data {
                         chunk,
                         file: next_file,
+                        scratch,
                         offset,
                     };
                 }
                 // Skipped entire chunk (sequential skip on FIFO); keep reading.
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return NextChunk::Err(to_fs_error(err, url, Operation::Read)),
+            Err(err) => return NextUnknownChunk::Err(to_fs_error(err, url, Operation::Read)),
         }
     }
 }
@@ -377,48 +353,94 @@ impl FsProvider for LocalFs {
                     version,
                 }),
                 ReadInit::Stream {
-                    file,
+                    mut file,
                     first_chunk,
-                    offset,
-                    known_end,
+                    mut offset,
+                    known_end: Some(effective_end),
                     version,
                 } => {
-                    let state = ReadStreamState {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<FsResult<Vec<u8>>>(READAHEAD_CAP);
+                    tokio::task::spawn_blocking(move || {
+                        while offset < effective_end {
+                            let to_read = (effective_end - offset).min(CHUNK_SIZE as u64) as usize;
+                            match read_regular_chunk(&mut file, to_read) {
+                                Ok(buf) if buf.is_empty() => break,
+                                Ok(buf) => {
+                                    let n = buf.len();
+                                    offset += n as u64;
+                                    if tx.blocking_send(Ok(buf)).is_err() {
+                                        break;
+                                    }
+                                    if n < to_read {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.blocking_send(Err(to_fs_error(
+                                        err,
+                                        &url,
+                                        Operation::Read,
+                                    )));
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+                    let s =
+                        stream::unfold((first_chunk, rx), |(mut first_chunk, mut rx)| async move {
+                            if let Some(chunk) = first_chunk.take() {
+                                return Some((Ok(chunk), (first_chunk, rx)));
+                            }
+                            rx.recv().await.map(|item| (item, (first_chunk, rx)))
+                        });
+
+                    Ok(ReadResult {
+                        stream: Box::pin(s),
+                        version,
+                    })
+                }
+                ReadInit::Stream {
+                    file,
+                    first_chunk: _,
+                    offset,
+                    known_end: None,
+                    version,
+                } => {
+                    let state = UnknownReadStreamState {
                         file: Some(file),
-                        first_chunk,
+                        scratch: Vec::new(),
                         offset,
                         start,
                         end,
-                        known_end,
                         url,
                     };
                     let s = stream::unfold(state, |mut state| async move {
-                        if let Some(chunk) = state.first_chunk.take() {
-                            return Some((Ok(chunk), state));
-                        }
                         let file = state.file.take()?;
+                        let scratch = std::mem::take(&mut state.scratch);
                         let read_url = state.url.clone();
                         let offset = state.offset;
                         let start = state.start;
                         let end = state.end;
-                        let known_end = state.known_end;
 
                         match tokio::task::spawn_blocking(move || {
-                            read_next_chunk(file, offset, start, end, known_end, &read_url)
+                            read_unknown_chunk(file, scratch, offset, start, end, &read_url)
                         })
                         .await
                         {
-                            Ok(NextChunk::Data {
+                            Ok(NextUnknownChunk::Data {
                                 chunk,
                                 file,
+                                scratch,
                                 offset,
                             }) => {
                                 state.file = file;
+                                state.scratch = scratch;
                                 state.offset = offset;
                                 Some((Ok(chunk), state))
                             }
-                            Ok(NextChunk::Eof) => None,
-                            Ok(NextChunk::Err(err)) => Some((Err(err), state)),
+                            Ok(NextUnknownChunk::Eof) => None,
+                            Ok(NextUnknownChunk::Err(err)) => Some((Err(err), state)),
                             Err(err) => {
                                 let fs_err = FsError::new(
                                     FsErrorCode::Unknown,

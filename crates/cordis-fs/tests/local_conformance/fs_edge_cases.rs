@@ -453,3 +453,168 @@ async fn local_readdir_mid_batch_error_yields_preceding_entries_then_terminates(
         "stream must terminate cleanly after yielding an error"
     );
 }
+
+#[tokio::test]
+async fn local_regular_file_persistent_streaming_range_and_early_drop() {
+    use cordis_fs::{FsProvider, ReadOptions};
+    use futures_util::StreamExt;
+
+    let dir = TempDir::new("persistent-read");
+    let file_path = dir.path().join("large.bin");
+    let total_len = 1_536 * 1024 + 137; // > 1 MiB, spans 7 chunks of 256 KiB
+    let expected: Vec<u8> = (0..total_len)
+        .map(|i: usize| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+        .collect();
+    std::fs::write(&file_path, &expected).unwrap();
+
+    let provider = LocalFs::new();
+    let url = dir.url("large.bin");
+
+    // 1. Full multi-chunk async streaming read
+    let res = provider
+        .read(url.clone(), ReadOptions::default())
+        .await
+        .unwrap();
+    assert!(res.version.is_some());
+    let mut stream = res.stream;
+    let mut collected = Vec::with_capacity(total_len);
+    let mut chunks = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.unwrap();
+        assert!(!bytes.is_empty());
+        chunks += 1;
+        collected.extend_from_slice(&bytes);
+    }
+    assert!(chunks > 4, "expected > 4 chunks, got {chunks}");
+    assert_eq!(collected, expected);
+
+    // 2. Ranged read spanning multiple 256 KiB chunk boundaries
+    let range_start = 200_000usize;
+    let range_end = 900_000usize;
+    let res = provider
+        .read(
+            url.clone(),
+            ReadOptions {
+                start: Some(range_start as i64),
+                end: Some(range_end as i64),
+                if_match: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut stream = res.stream;
+    let mut ranged = Vec::with_capacity(range_end - range_start);
+    let mut range_chunks = 0usize;
+    while let Some(chunk) = stream.next().await {
+        range_chunks += 1;
+        ranged.extend_from_slice(&chunk.unwrap());
+    }
+    assert!(
+        range_chunks >= 3,
+        "expected >= 3 chunks across boundaries, got {range_chunks}"
+    );
+    assert_eq!(ranged, &expected[range_start..range_end]);
+
+    // 3. Early drop before polling and after first chunk cancels persistent reader cleanly
+    for _ in 0..8 {
+        let unpolled = provider
+            .read(url.clone(), ReadOptions::default())
+            .await
+            .unwrap();
+        drop(unpolled);
+
+        let mut early = provider
+            .read(url.clone(), ReadOptions::default())
+            .await
+            .unwrap()
+            .stream;
+        let first = early
+            .next()
+            .await
+            .expect("first chunk must be present")
+            .unwrap();
+        assert_eq!(first, &expected[..first.len()]);
+        drop(early);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_unbounded_fifo_multi_chunk_streaming() {
+    use std::io::Write;
+
+    use cordis_fs::{FsProvider, ReadOptions};
+    use futures_util::StreamExt;
+
+    let dir = TempDir::new("fifo-unbounded");
+    let fifo_path = dir.path().join("stream.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+
+    let provider = LocalFs::new();
+    let fifo_url = dir.url("stream.fifo");
+
+    // 1. Full unbounded multi-chunk FIFO read (> 2 * 256 KiB exercises scratch buffer reuse)
+    let payload_len = 600 * 1024 + 73;
+    let expected: Vec<u8> = (0..payload_len)
+        .map(|i: usize| ((i.wrapping_mul(13).wrapping_add(7)) & 0xff) as u8)
+        .collect();
+    let writer_path = fifo_path.clone();
+    let writer_data = expected.clone();
+    let writer = std::thread::spawn(move || {
+        let mut w = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&writer_path)
+            .unwrap();
+        w.write_all(&writer_data).unwrap();
+    });
+
+    let mut stream = provider
+        .read(fifo_url.clone(), ReadOptions::default())
+        .await
+        .unwrap()
+        .stream;
+    let mut got = Vec::with_capacity(payload_len);
+    let mut chunks = 0usize;
+    while let Some(chunk) = stream.next().await {
+        chunks += 1;
+        got.extend_from_slice(&chunk.unwrap());
+    }
+    writer.join().unwrap();
+    assert!(chunks >= 3, "expected >= 3 FIFO chunks, got {chunks}");
+    assert_eq!(got, expected);
+
+    // 2. Unbounded FIFO read with start offset > CHUNK_SIZE (skips full chunk on reused scratch)
+    let skip_start = 300_000usize;
+    let writer_path2 = fifo_path.clone();
+    let writer_data2 = expected.clone();
+    let writer2 = std::thread::spawn(move || {
+        let mut w = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&writer_path2)
+            .unwrap();
+        w.write_all(&writer_data2).unwrap();
+    });
+
+    let mut stream2 = provider
+        .read(
+            fifo_url,
+            ReadOptions {
+                start: Some(skip_start as i64),
+                end: None,
+                if_match: None,
+            },
+        )
+        .await
+        .unwrap()
+        .stream;
+    let mut got2 = Vec::with_capacity(payload_len - skip_start);
+    while let Some(chunk) = stream2.next().await {
+        got2.extend_from_slice(&chunk.unwrap());
+    }
+    writer2.join().unwrap();
+    assert_eq!(got2, &expected[skip_start..]);
+}

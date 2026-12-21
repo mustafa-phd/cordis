@@ -190,15 +190,23 @@ impl Watcher {
     ) -> Box<dyn FnOnce() + Send> {
         let id = {
             let mut state = write(&self.state);
-            let id = state.next_id;
-            state.next_id += 1;
-            state.change_hooks.insert(id, Arc::new(listener));
-            id
+            if state.closed {
+                None
+            } else {
+                let id = state.next_id;
+                state.next_id += 1;
+                state.change_hooks.insert(id, Arc::new(listener));
+                Some(id)
+            }
+        };
+        let Some(id) = id else {
+            return Box::new(|| {});
         };
         let weak = Arc::downgrade(self);
         Box::new(move || {
             if let Some(watcher) = weak.upgrade() {
-                write(&watcher.state).change_hooks.remove(&id);
+                let removed = write(&watcher.state).change_hooks.remove(&id);
+                drop(removed);
             }
         })
     }
@@ -210,15 +218,23 @@ impl Watcher {
     ) -> Box<dyn FnOnce() + Send> {
         let id = {
             let mut state = write(&self.state);
-            let id = state.next_id;
-            state.next_id += 1;
-            state.event_hooks.insert(id, Arc::new(listener));
-            id
+            if state.closed {
+                None
+            } else {
+                let id = state.next_id;
+                state.next_id += 1;
+                state.event_hooks.insert(id, Arc::new(listener));
+                Some(id)
+            }
+        };
+        let Some(id) = id else {
+            return Box::new(|| {});
         };
         let weak = Arc::downgrade(self);
         Box::new(move || {
             if let Some(watcher) = weak.upgrade() {
-                write(&watcher.state).event_hooks.remove(&id);
+                let removed = write(&watcher.state).event_hooks.remove(&id);
+                drop(removed);
             }
         })
     }
@@ -229,13 +245,20 @@ impl Watcher {
         self: &Arc<Self>,
         listener: impl Fn() + Send + Sync + 'static,
     ) -> Box<dyn FnOnce() + Send> {
-        let cb: ReadyListener = Arc::new(listener);
-        let (call_now, id) = {
+        let registered: Option<(bool, u64, ReadyListener)> = {
             let mut state = write(&self.state);
-            let id = state.next_id;
-            state.next_id += 1;
-            state.ready_hooks.insert(id, Arc::clone(&cb));
-            (state.ready && !state.closed, id)
+            if state.closed {
+                None
+            } else {
+                let cb: ReadyListener = Arc::new(listener);
+                let id = state.next_id;
+                state.next_id += 1;
+                state.ready_hooks.insert(id, Arc::clone(&cb));
+                Some((state.ready, id, cb))
+            }
+        };
+        let Some((call_now, id, cb)) = registered else {
+            return Box::new(|| {});
         };
         if call_now {
             cb();
@@ -243,7 +266,8 @@ impl Watcher {
         let weak = Arc::downgrade(self);
         Box::new(move || {
             if let Some(watcher) = weak.upgrade() {
-                write(&watcher.state).ready_hooks.remove(&id);
+                let removed = write(&watcher.state).ready_hooks.remove(&id);
+                drop(removed);
             }
         })
     }
@@ -255,15 +279,23 @@ impl Watcher {
     ) -> Box<dyn FnOnce() + Send> {
         let id = {
             let mut state = write(&self.state);
-            let id = state.next_id;
-            state.next_id += 1;
-            state.error_hooks.insert(id, Arc::new(listener));
-            id
+            if state.closed {
+                None
+            } else {
+                let id = state.next_id;
+                state.next_id += 1;
+                state.error_hooks.insert(id, Arc::new(listener));
+                Some(id)
+            }
+        };
+        let Some(id) = id else {
+            return Box::new(|| {});
         };
         let weak = Arc::downgrade(self);
         Box::new(move || {
             if let Some(watcher) = weak.upgrade() {
-                write(&watcher.state).error_hooks.remove(&id);
+                let removed = write(&watcher.state).error_hooks.remove(&id);
+                drop(removed);
             }
         })
     }
@@ -344,14 +376,25 @@ impl Watcher {
 
     /// Dispose the watch and disconnect the provider.
     pub fn dispose(&self) {
-        let (disposer, unregister) = {
+        let (disposer, unregister, change_hooks, event_hooks, ready_hooks, error_hooks) = {
             let mut state = write(&self.state);
             if state.closed {
                 return;
             }
             state.closed = true;
-            (state.disposer.take(), state.unregister.take())
+            (
+                state.disposer.take(),
+                state.unregister.take(),
+                std::mem::take(&mut state.change_hooks),
+                std::mem::take(&mut state.event_hooks),
+                std::mem::take(&mut state.ready_hooks),
+                std::mem::take(&mut state.error_hooks),
+            )
         };
+        drop(change_hooks);
+        drop(event_hooks);
+        drop(ready_hooks);
+        drop(error_hooks);
         if let Some(dispose) = disposer {
             dispose();
         }
@@ -614,5 +657,173 @@ mod tests {
             }]
         );
         assert_eq!(lock(&changes).as_slice(), &[allowed_file]);
+    }
+
+    struct ReentrantDropProbe {
+        watcher: Arc<Watcher>,
+        dropped: Arc<AtomicUsize>,
+        unsub: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Drop for ReentrantDropProbe {
+        fn drop(&mut self) {
+            // Re-acquiring read and write locks on watcher.state would deadlock if dropped under lock.
+            assert!(self.watcher.is_closed());
+            if let Some(unsub) = lock(&self.unsub).take() {
+                unsub();
+            }
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn dispose_drops_all_hook_maps_outside_write_lock() {
+        let root = Url::parse("file:///workspace/").unwrap();
+        let watcher = Arc::new(Watcher::new(root, WatchOptions::default()));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let make_probe = || {
+            Arc::new(ReentrantDropProbe {
+                watcher: Arc::clone(&watcher),
+                dropped: Arc::clone(&dropped),
+                unsub: Mutex::new(None),
+            })
+        };
+
+        let p_change = make_probe();
+        let p_change_c = Arc::clone(&p_change);
+        let u_change = watcher.on_change(move |_| {
+            let _ = &p_change_c;
+        });
+        *lock(&p_change.unsub) = Some(u_change);
+        drop(p_change);
+
+        let p_event = make_probe();
+        let p_event_c = Arc::clone(&p_event);
+        let u_event = watcher.on_event(move |_| {
+            let _ = &p_event_c;
+        });
+        *lock(&p_event.unsub) = Some(u_event);
+        drop(p_event);
+
+        let p_ready = make_probe();
+        let p_ready_c = Arc::clone(&p_ready);
+        let u_ready = watcher.on_ready(move || {
+            let _ = &p_ready_c;
+        });
+        *lock(&p_ready.unsub) = Some(u_ready);
+        drop(p_ready);
+
+        let p_error = make_probe();
+        let p_error_c = Arc::clone(&p_error);
+        let u_error = watcher.on_error(move |_| {
+            let _ = &p_error_c;
+        });
+        *lock(&p_error.unsub) = Some(u_error);
+        drop(p_error);
+
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        watcher.dispose();
+        assert_eq!(dropped.load(Ordering::SeqCst), 4);
+
+        let state = read(&watcher.state);
+        assert!(state.change_hooks.is_empty());
+        assert!(state.event_hooks.is_empty());
+        assert!(state.ready_hooks.is_empty());
+        assert!(state.error_hooks.is_empty());
+    }
+
+    #[test]
+    fn on_hooks_on_closed_watcher_are_noops_and_drop_outside_lock() {
+        let root = Url::parse("file:///workspace/").unwrap();
+        let watcher = Arc::new(Watcher::new(root, WatchOptions::default()));
+        watcher.emit_ready();
+        watcher.dispose();
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(AtomicUsize::new(0));
+
+        let make_probe = || ReentrantDropProbe {
+            watcher: Arc::clone(&watcher),
+            dropped: Arc::clone(&dropped),
+            unsub: Mutex::new(None),
+        };
+
+        let c1 = Arc::clone(&called);
+        let p1 = make_probe();
+        let u1 = watcher.on_change(move |_| {
+            let _ = &p1;
+            c1.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let c2 = Arc::clone(&called);
+        let p2 = make_probe();
+        let u2 = watcher.on_event(move |_| {
+            let _ = &p2;
+            c2.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let c3 = Arc::clone(&called);
+        let p3 = make_probe();
+        let u3 = watcher.on_ready(move || {
+            let _ = &p3;
+            c3.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let c4 = Arc::clone(&called);
+        let p4 = make_probe();
+        let u4 = watcher.on_error(move |_| {
+            let _ = &p4;
+            c4.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert_eq!(dropped.load(Ordering::SeqCst), 4);
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+
+        u1();
+        u2();
+        u3();
+        u4();
+
+        let state = read(&watcher.state);
+        assert!(state.change_hooks.is_empty());
+        assert!(state.event_hooks.is_empty());
+        assert!(state.ready_hooks.is_empty());
+        assert!(state.error_hooks.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn concurrent_dispose_wakes_on_ready_oneshot_waiter() {
+        use std::time::Duration;
+
+        let root = Url::parse("file:///workspace/").unwrap();
+        let watcher = Arc::new(Watcher::new(root, WatchOptions::default()));
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tx_cell = Mutex::new(Some(tx));
+        let _unsub = watcher.on_ready(move || {
+            if let Some(tx) = lock(&tx_cell).take() {
+                let _ = tx.send(());
+            }
+        });
+
+        assert!(!watcher.is_ready());
+        assert!(!watcher.is_closed());
+
+        let w_dispose = Arc::clone(&watcher);
+        let handle = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            w_dispose.dispose();
+        });
+
+        let res = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("on_ready oneshot waiter must wake when watcher disposes concurrently");
+        assert!(
+            res.is_err(),
+            "disposing before emit_ready should drop sender and return RecvError"
+        );
+        handle.await.unwrap();
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -99,7 +99,7 @@ pub(super) struct Location {
 
 pub(super) struct Subscription {
     pub(super) id: u64,
-    pub(super) watcher: Arc<Watcher>,
+    pub(super) watcher: Weak<Watcher>,
     pub(super) location: Location,
     pub(super) keep: Option<CompiledWatchFilter>,
 }
