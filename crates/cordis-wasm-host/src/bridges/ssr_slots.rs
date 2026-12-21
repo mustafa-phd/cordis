@@ -4,6 +4,7 @@ use crate::abi::{
 };
 use crate::host::WasmRpcCallerContext;
 use crate::loader::WasmPluginHandleSlot;
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -52,12 +53,68 @@ pub struct RegisteredSlotProvider {
     pub priority: i32,
 }
 
+const DEFAULT_MAX_CONCURRENT_SLOT_PROVIDERS: usize = 16;
+
+#[derive(Clone)]
+pub(super) enum SlotSnapshotSource {
+    /// Pre-escaped static text validated against `max_output_bytes` at registration.
+    StaticEscaped(Arc<str>),
+    /// Dynamic guest event name paired with its deferred plugin handle slot.
+    DynamicEvent {
+        event_name: Arc<str>,
+        handle_slot: Option<WasmPluginHandleSlot>,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct SlotSnapshotEntry {
+    pub(super) provider: RegisteredSlotProvider,
+    pub(super) source: SlotSnapshotSource,
+}
+
+type SortedSlotSnapshot = Arc<[SlotSnapshotEntry]>;
+
 #[derive(Default)]
 pub(super) struct SsrSlotsInner {
     pub(super) by_id: HashMap<u64, RegisteredSlotProvider>,
     pub(super) handles: HashMap<u64, WasmPluginHandleSlot>,
+    pub(super) escaped_text: HashMap<u64, Arc<str>>,
     pub(super) by_slot: HashMap<String, HashSet<u64>>,
     pub(super) by_owner: HashMap<u64, HashSet<u64>>,
+    pub(super) sorted_snapshots: HashMap<String, SortedSlotSnapshot>,
+}
+
+impl SsrSlotsInner {
+    pub(super) fn rebuild_slot_snapshot(&mut self, slot_name: &str) {
+        let Some(ids) = self.by_slot.get(slot_name) else {
+            self.sorted_snapshots.remove(slot_name);
+            return;
+        };
+        if ids.is_empty() {
+            self.sorted_snapshots.remove(slot_name);
+            return;
+        }
+        let mut entries: Vec<SlotSnapshotEntry> = ids
+            .iter()
+            .filter_map(|id| {
+                let provider = self.by_id.get(id)?.clone();
+                let source = match &provider.source {
+                    SlotProviderSource::Text(_) => {
+                        let escaped = self.escaped_text.get(id).cloned()?;
+                        SlotSnapshotSource::StaticEscaped(escaped)
+                    }
+                    SlotProviderSource::Event(event_name) => SlotSnapshotSource::DynamicEvent {
+                        event_name: Arc::from(event_name.as_str()),
+                        handle_slot: self.handles.get(id).cloned(),
+                    },
+                };
+                Some(SlotSnapshotEntry { provider, source })
+            })
+            .collect();
+        entries.sort_by_key(|entry| (entry.provider.priority, entry.provider.slot_id));
+        self.sorted_snapshots
+            .insert(slot_name.to_owned(), Arc::from(entries));
+    }
 }
 
 impl SsrBridge {
@@ -155,68 +212,114 @@ impl SsrBridge {
     }
 
     /// Looks up all registered providers for `slot_name` in O(1) hash lookup time,
-    /// returned in deterministic `(priority, slot_id)` order.
+    /// returned in deterministic `(priority, slot_id)` order from the cached snapshot.
     pub fn slot_providers(&self, slot_name: &str) -> Vec<RegisteredSlotProvider> {
-        let guard = self.slots.read().unwrap_or_else(|p| p.into_inner());
-        let Some(ids) = guard.by_slot.get(slot_name) else {
-            return Vec::new();
+        let snapshot = {
+            let guard = self.slots.read().unwrap_or_else(|p| p.into_inner());
+            let Some(snapshot) = guard.sorted_snapshots.get(slot_name) else {
+                return Vec::new();
+            };
+            Arc::clone(snapshot)
         };
-        let mut providers: Vec<RegisteredSlotProvider> = ids
+        snapshot
             .iter()
-            .filter_map(|id| guard.by_id.get(id).cloned())
-            .collect();
-        providers.sort_by_key(|p| (p.priority, p.slot_id));
-        providers
+            .map(|entry| entry.provider.clone())
+            .collect()
     }
 
     /// Renders all guest providers registered for `slot_name` in deterministic `(priority, slot_id)`
-    /// order. All guest output is treated as untrusted, HTML-escaped with [`cordis_ssr::escape_text`],
-    /// and bounded by `self.max_output_bytes`.
+    /// order. Static text providers use pre-escaped snapshots cached at registration, while dynamic
+    /// event providers execute concurrently (bounded by `DEFAULT_MAX_CONCURRENT_SLOT_PROVIDERS`).
+    /// All guest output is HTML-escaped with [`cordis_ssr::escape_text`] and bounded by
+    /// `self.max_output_bytes`.
     pub async fn render_slot(&self, slot_name: &str, payload: &[u8]) -> Result<String, String> {
-        let entries: Vec<(RegisteredSlotProvider, Option<WasmPluginHandleSlot>)> = {
+        let snapshot: SortedSlotSnapshot = {
             let guard = self.slots.read().unwrap_or_else(|p| p.into_inner());
-            let Some(ids) = guard.by_slot.get(slot_name) else {
+            let Some(snapshot) = guard.sorted_snapshots.get(slot_name) else {
                 return Ok(String::new());
             };
-            let mut list: Vec<(RegisteredSlotProvider, Option<WasmPluginHandleSlot>)> = ids
-                .iter()
-                .filter_map(|id| {
-                    guard
-                        .by_id
-                        .get(id)
-                        .cloned()
-                        .map(|p| (p, guard.handles.get(id).cloned()))
-                })
-                .collect();
-            list.sort_by_key(|(p, _)| (p.priority, p.slot_id));
-            list
+            Arc::clone(snapshot)
         };
+        if snapshot.is_empty() {
+            return Ok(String::new());
+        }
+
+        let has_dynamic = snapshot
+            .iter()
+            .any(|entry| matches!(entry.source, SlotSnapshotSource::DynamicEvent { .. }));
+        if !has_dynamic {
+            let mut total_len = 0usize;
+            for entry in snapshot.iter() {
+                if let SlotSnapshotSource::StaticEscaped(escaped) = &entry.source {
+                    total_len = total_len.saturating_add(escaped.len());
+                    if total_len > self.max_output_bytes {
+                        return Err(format!(
+                            "combined slot \"{slot_name}\" output exceeds MAX_OUTPUT limit ({total_len} > {} bytes)",
+                            self.max_output_bytes
+                        ));
+                    }
+                }
+            }
+            let mut combined = String::with_capacity(total_len);
+            for entry in snapshot.iter() {
+                if let SlotSnapshotSource::StaticEscaped(escaped) = &entry.source {
+                    combined.push_str(escaped);
+                }
+            }
+            return Ok(combined);
+        }
+
+        let max_output_bytes = self.max_output_bytes;
+        let mut dynamic_results = futures_util::stream::iter(snapshot.iter().filter_map(|entry| {
+            let SlotSnapshotSource::DynamicEvent {
+                event_name,
+                handle_slot,
+            } = &entry.source
+            else {
+                return None;
+            };
+            let event_name = Arc::clone(event_name);
+            let handle_slot = handle_slot.clone();
+            Some(async move {
+                let Some(handle) = handle_slot.as_ref().and_then(WasmPluginHandleSlot::get) else {
+                    return Ok(None);
+                };
+                let resp_bytes = handle
+                    .call_event_bytes(&event_name, payload)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let raw_text =
+                    decode_postcard::<String>(&resp_bytes).map_err(|err| err.to_string())?;
+                let escaped = sanitize_guest_output(&raw_text, max_output_bytes)?;
+                Ok::<Option<String>, String>(Some(escaped))
+            })
+        }))
+        .buffered(DEFAULT_MAX_CONCURRENT_SLOT_PROVIDERS);
 
         let mut combined = String::new();
-        for (provider, handle_slot) in entries {
-            let raw_text = match &provider.source {
-                SlotProviderSource::Text(text) => text.clone(),
-                SlotProviderSource::Event(event_name) => {
-                    let Some(handle) = handle_slot.as_ref().and_then(WasmPluginHandleSlot::get)
-                    else {
+        for entry in snapshot.iter() {
+            let owned: String;
+            let chunk: &str = match &entry.source {
+                SlotSnapshotSource::StaticEscaped(escaped) => escaped.as_ref(),
+                SlotSnapshotSource::DynamicEvent { .. } => {
+                    let Some(result) = dynamic_results.next().await else {
                         continue;
                     };
-                    let resp_bytes = handle
-                        .call_event_bytes(event_name, payload)
-                        .await
-                        .map_err(|err| err.to_string())?;
-                    decode_postcard::<String>(&resp_bytes).map_err(|err| err.to_string())?
+                    let Some(escaped) = result? else {
+                        continue;
+                    };
+                    owned = escaped;
+                    &owned
                 }
             };
-            let escaped = sanitize_guest_output(&raw_text, self.max_output_bytes)?;
-            if combined.len().saturating_add(escaped.len()) > self.max_output_bytes {
+            if combined.len().saturating_add(chunk.len()) > self.max_output_bytes {
                 return Err(format!(
                     "combined slot \"{slot_name}\" output exceeds MAX_OUTPUT limit ({} > {} bytes)",
-                    combined.len().saturating_add(escaped.len()),
+                    combined.len().saturating_add(chunk.len()),
                     self.max_output_bytes
                 ));
             }
-            combined.push_str(&escaped);
+            combined.push_str(chunk);
         }
         Ok(combined)
     }
@@ -231,17 +334,21 @@ impl SsrBridge {
         if slot_name.trim().is_empty() {
             return Err("ssr slot_name must be non-empty".to_owned());
         }
-        match &source {
+        let escaped_static: Option<Arc<str>> = match &source {
             SlotProviderSource::Text(text) => {
-                // Validate untrusted guest text against MAX_OUTPUT immediately at registration.
-                sanitize_guest_output(text, self.max_output_bytes)?;
+                // Validate and escape untrusted guest text once at registration.
+                Some(Arc::from(sanitize_guest_output(
+                    text,
+                    self.max_output_bytes,
+                )?))
             }
             SlotProviderSource::Event(event_name) => {
                 if event_name.trim().is_empty() {
                     return Err("ssr slot provider event_name must be non-empty".to_owned());
                 }
+                None
             }
-        }
+        };
         self.ensure_owner_teardown(caller)?;
         let owner_id = caller.owner_id();
         let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
@@ -271,17 +378,21 @@ impl SsrBridge {
             RegisteredSlotProvider {
                 slot_id,
                 owner_id,
-                slot_name,
+                slot_name: slot_name.clone(),
                 source,
                 priority,
             },
         );
+        if let Some(escaped) = escaped_static {
+            guard.escaped_text.insert(slot_id, escaped);
+        }
         if let Some(slot) = caller.plugin_handle() {
             guard.handles.insert(slot_id, slot.clone());
         }
         if let Some(oid) = owner_id {
             guard.by_owner.entry(oid).or_default().insert(slot_id);
         }
+        guard.rebuild_slot_snapshot(&slot_name);
         Ok(slot_id)
     }
 
@@ -301,6 +412,7 @@ impl SsrBridge {
         }
         let removed = guard.by_id.remove(&slot_id).expect("slot provider present");
         guard.handles.remove(&slot_id);
+        guard.escaped_text.remove(&slot_id);
         let slot_empty = if let Some(set) = guard.by_slot.get_mut(&removed.slot_name) {
             set.remove(&slot_id);
             set.is_empty()
@@ -321,6 +433,7 @@ impl SsrBridge {
                 guard.by_owner.remove(&oid);
             }
         }
+        guard.rebuild_slot_snapshot(&removed.slot_name);
         Ok(true)
     }
 }
@@ -517,5 +630,562 @@ mod tests {
             .unwrap();
         let resp: RenderTemplateResponse = decode_postcard(&resp_bytes).unwrap();
         assert_eq!(resp.html, "<div>Hi &lt;Ada&gt;!</div>");
+    }
+
+    fn escape_wat_bytes(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 3);
+        for &b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "\\{b:02x}");
+        }
+        out
+    }
+
+    /// Builds a WASM plugin whose `on-event` delegates to `service#call(svc, event_name, payload)`.
+    fn slot_rpc_plugin_wasm(service_name: &str) -> Vec<u8> {
+        let svc_hex = escape_wat_bytes(service_name.as_bytes());
+        let svc_len = service_name.len();
+        let wat = format!(
+            r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "{svc_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (call $svc_call
+        (i32.const 64) (i32.const {svc_len})
+        (local.get $ev_ptr) (local.get $ev_len)
+        (local.get $payload_ptr) (local.get $payload_len)
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+        );
+        wat::parse_str(&wat).expect("valid slot rpc plugin WAT")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ssr_slot_caches_sorted_pre_escaped_snapshots_dispatches_concurrently_and_invalidates()
+    {
+        use crate::host::WasmRpcService;
+        use crate::loader::{WasmPluginLoader, WasmPluginObserver};
+        use crate::signature::WasmTrustPolicy;
+        use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+        use std::time::Duration;
+
+        let ctx = Context::new();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        {
+            let barrier = Arc::clone(&barrier);
+            ctx.provide_named(
+                "slot_backend",
+                Arc::new(WasmRpcService::new(
+                    "slot_backend",
+                    move |method, payload| {
+                        let barrier = Arc::clone(&barrier);
+                        let method = method.to_owned();
+                        Box::pin(async move {
+                            let tag = String::from_utf8(payload).unwrap_or_default();
+                            // Both dynamic slot providers MUST reach this barrier concurrently.
+                            barrier.wait().await;
+                            let text = match method.as_str() {
+                                "slot:early" => format!("<early:{tag}>"),
+                                "slot:late" => format!("<late:{tag}>"),
+                                other => return Err(format!("unexpected slot event {other}")),
+                            };
+                            encode_postcard(&text).map_err(|e| e.to_string())
+                        })
+                    },
+                )),
+            )
+            .unwrap();
+        }
+
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let wasm_bytes = slot_rpc_plugin_wasm("slot_backend");
+        let compiled_a = loader
+            .compile_bytes_async("slot-plugin-a", wasm_bytes.clone())
+            .await
+            .unwrap();
+        let compiled_b = loader
+            .compile_bytes_async("slot-plugin-b", wasm_bytes)
+            .await
+            .unwrap();
+
+        let obs_a = WasmPluginObserver::new();
+        let obs_b = WasmPluginObserver::new();
+        let comp_a = loader.into_component_with_observer(
+            compiled_a,
+            Inject::from_names(["slot_backend"]),
+            Some(obs_a.clone()),
+        );
+        let comp_b = loader.into_component_with_observer(
+            compiled_b,
+            Inject::from_names(["slot_backend"]),
+            Some(obs_b.clone()),
+        );
+
+        let fiber_a = ctx
+            .components()
+            .use_component_with(comp_a, Arc::new(()), FiberOptions::default())
+            .unwrap();
+        let fiber_b = ctx
+            .components()
+            .use_component_with(comp_b, Arc::new(()), FiberOptions::default())
+            .unwrap();
+        assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+        assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+        let bridge = SsrBridge::new().with_max_output_bytes(128);
+        let slot_a = WasmPluginHandleSlot::new();
+        let slot_b = WasmPluginHandleSlot::new();
+
+        let caller_a = WasmRpcCallerContext::for_plugin(
+            101,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_handle(slot_a.clone());
+        let caller_b = WasmRpcCallerContext::for_plugin(
+            202,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_handle(slot_b.clone());
+
+        // Register out of priority order: late (20), static middle (10), early (5).
+        let id_late = bridge
+            .register_slot_provider_for_caller(
+                &caller_b,
+                "sidebar".to_owned(),
+                SlotProviderSource::Event("slot:late".to_owned()),
+                20,
+            )
+            .unwrap();
+        let id_static = bridge
+            .register_slot_provider_for_caller(
+                &caller_a,
+                "sidebar".to_owned(),
+                SlotProviderSource::Text("<mid>".to_owned()),
+                10,
+            )
+            .unwrap();
+        let id_early = bridge
+            .register_slot_provider_for_caller(
+                &caller_a,
+                "sidebar".to_owned(),
+                SlotProviderSource::Event("slot:early".to_owned()),
+                5,
+            )
+            .unwrap();
+        // Also register an unrelated slot owned by caller_b to verify selective invalidation.
+        let id_footer = bridge
+            .register_slot_provider_for_caller(
+                &caller_b,
+                "footer".to_owned(),
+                SlotProviderSource::Text("<b>foot</b>".to_owned()),
+                0,
+            )
+            .unwrap();
+
+        // Populate handles AFTER registration (deferred handle resolution).
+        slot_a.set(obs_a.latest_handle().unwrap());
+        slot_b.set(obs_b.latest_handle().unwrap());
+
+        // Verify cached snapshot pointer stability across reads and pre-escaped static text.
+        let sidebar_snap_1 = Arc::clone(
+            bridge
+                .slots
+                .read()
+                .unwrap()
+                .sorted_snapshots
+                .get("sidebar")
+                .unwrap(),
+        );
+        let footer_snap_1 = Arc::clone(
+            bridge
+                .slots
+                .read()
+                .unwrap()
+                .sorted_snapshots
+                .get("footer")
+                .unwrap(),
+        );
+        match &sidebar_snap_1[1].source {
+            SlotSnapshotSource::StaticEscaped(escaped) => {
+                assert_eq!(escaped.as_ref(), "&lt;mid&gt;")
+            }
+            SlotSnapshotSource::DynamicEvent { .. } => panic!("expected static pre-escaped entry"),
+        }
+
+        // slot_providers() reads from cached snapshot and preserves raw source.
+        let providers = bridge.slot_providers("sidebar");
+        let sidebar_snap_2 = Arc::clone(
+            bridge
+                .slots
+                .read()
+                .unwrap()
+                .sorted_snapshots
+                .get("sidebar")
+                .unwrap(),
+        );
+        assert!(Arc::ptr_eq(&sidebar_snap_1, &sidebar_snap_2));
+        assert_eq!(
+            providers.iter().map(|p| p.slot_id).collect::<Vec<_>>(),
+            vec![id_early, id_static, id_late]
+        );
+        assert_eq!(
+            providers[1].source,
+            SlotProviderSource::Text("<mid>".to_owned())
+        );
+
+        // Concurrent dynamic dispatch (proven by 2-party barrier) + deterministic (priority, slot_id) order.
+        let rendered = tokio::time::timeout(
+            Duration::from_secs(5),
+            bridge.render_slot("sidebar", b"req"),
+        )
+        .await
+        .expect("dynamic slot providers must execute concurrently to pass 2-party barrier")
+        .unwrap();
+        assert_eq!(rendered, "&lt;early:req&gt;&lt;mid&gt;&lt;late:req&gt;");
+
+        // Unregistering a single provider rebuilds only the affected slot's snapshot.
+        assert!(
+            bridge
+                .unregister_slot_provider_for_caller(&caller_a, id_early)
+                .unwrap()
+        );
+        let sidebar_snap_3 = Arc::clone(
+            bridge
+                .slots
+                .read()
+                .unwrap()
+                .sorted_snapshots
+                .get("sidebar")
+                .unwrap(),
+        );
+        let footer_snap_2 = Arc::clone(
+            bridge
+                .slots
+                .read()
+                .unwrap()
+                .sorted_snapshots
+                .get("footer")
+                .unwrap(),
+        );
+        assert!(!Arc::ptr_eq(&sidebar_snap_2, &sidebar_snap_3));
+        assert!(Arc::ptr_eq(&footer_snap_1, &footer_snap_2));
+        assert_eq!(
+            bridge
+                .slot_providers("sidebar")
+                .iter()
+                .map(|p| p.slot_id)
+                .collect::<Vec<_>>(),
+            vec![id_static, id_late]
+        );
+
+        // Owner teardown for owner 101 removes its remaining sidebar provider without touching footer.
+        assert_eq!(bridge.unregister_owner(101), 1);
+        let footer_snap_3 = Arc::clone(
+            bridge
+                .slots
+                .read()
+                .unwrap()
+                .sorted_snapshots
+                .get("footer")
+                .unwrap(),
+        );
+        assert!(Arc::ptr_eq(&footer_snap_1, &footer_snap_3));
+        assert_eq!(
+            bridge
+                .slot_providers("sidebar")
+                .iter()
+                .map(|p| p.slot_id)
+                .collect::<Vec<_>>(),
+            vec![id_late]
+        );
+
+        // Static-only slot renders from pre-escaped snapshot and enforces combined MAX_OUTPUT.
+        assert_eq!(
+            bridge.render_slot("footer", &[]).await.unwrap(),
+            "&lt;b&gt;foot&lt;/b&gt;"
+        );
+        let _ = id_footer;
+
+        // Owner teardown for owner 202 removes both sidebar and footer snapshots completely.
+        assert_eq!(bridge.unregister_owner(202), 2);
+        assert!(bridge.slots.read().unwrap().sorted_snapshots.is_empty());
+        assert!(bridge.slot_providers("sidebar").is_empty());
+        assert!(bridge.slot_providers("footer").is_empty());
+        assert_eq!(bridge.render_slot("sidebar", &[]).await.unwrap(), "");
+
+        fiber_a.dispose().await.unwrap();
+        fiber_b.dispose().await.unwrap();
+        assert!(obs_a.drop_tracker().all_dropped());
+        assert!(obs_b.drop_tracker().all_dropped());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ssr_slot_returns_first_error_in_deterministic_order_and_enforces_output_caps() {
+        use crate::host::WasmRpcService;
+        use crate::loader::{WasmPluginLoader, WasmPluginObserver};
+        use crate::signature::WasmTrustPolicy;
+        use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+        use std::time::Duration;
+
+        let ctx = Context::new();
+        let late_failed = Arc::new(tokio::sync::Notify::new());
+        {
+            let late_failed = Arc::clone(&late_failed);
+            ctx.provide_named(
+                "slot_err_backend",
+                Arc::new(WasmRpcService::new(
+                    "slot_err_backend",
+                    move |method, _payload| {
+                        let late_failed = Arc::clone(&late_failed);
+                        let method = method.to_owned();
+                        Box::pin(async move {
+                            match method.as_str() {
+                                "err:late" => {
+                                    // Finish and fail FIRST, then unblock err:early.
+                                    late_failed.notify_one();
+                                    Err("late-priority-failure".to_owned())
+                                }
+                                "err:early" => {
+                                    // Wait until err:late has already failed, proving concurrent
+                                    // execution while still returning the earlier priority error.
+                                    late_failed.notified().await;
+                                    Err("early-priority-failure".to_owned())
+                                }
+                                "cap:oversized" => {
+                                    encode_postcard(&"x".repeat(40)).map_err(|e| e.to_string())
+                                }
+                                "cap:chunk" => {
+                                    encode_postcard(&"a".repeat(20)).map_err(|e| e.to_string())
+                                }
+                                other => Err(format!("unexpected event {other}")),
+                            }
+                        })
+                    },
+                )),
+            )
+            .unwrap();
+        }
+
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let wasm_bytes = slot_rpc_plugin_wasm("slot_err_backend");
+        let compiled_a = loader
+            .compile_bytes_async("err-plugin-a", wasm_bytes.clone())
+            .await
+            .unwrap();
+        let compiled_b = loader
+            .compile_bytes_async("err-plugin-b", wasm_bytes)
+            .await
+            .unwrap();
+
+        let obs_a = WasmPluginObserver::new();
+        let obs_b = WasmPluginObserver::new();
+        let comp_a = loader.into_component_with_observer(
+            compiled_a,
+            Inject::from_names(["slot_err_backend"]),
+            Some(obs_a.clone()),
+        );
+        let comp_b = loader.into_component_with_observer(
+            compiled_b,
+            Inject::from_names(["slot_err_backend"]),
+            Some(obs_b.clone()),
+        );
+
+        let fiber_a = ctx
+            .components()
+            .use_component_with(comp_a, Arc::new(()), FiberOptions::default())
+            .unwrap();
+        let fiber_b = ctx
+            .components()
+            .use_component_with(comp_b, Arc::new(()), FiberOptions::default())
+            .unwrap();
+        assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+        assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+        let bridge = SsrBridge::new().with_max_output_bytes(32);
+        let slot_a = WasmPluginHandleSlot::new();
+        let slot_b = WasmPluginHandleSlot::new();
+        slot_a.set(obs_a.latest_handle().unwrap());
+        slot_b.set(obs_b.latest_handle().unwrap());
+
+        let caller_a = WasmRpcCallerContext::for_plugin(
+            301,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_handle(slot_a);
+        let caller_b = WasmRpcCallerContext::for_plugin(
+            302,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_handle(slot_b);
+
+        // 1. Deterministic first-error order: err:late fails first, but err:early has lower priority (1 < 10).
+        bridge
+            .register_slot_provider_for_caller(
+                &caller_b,
+                "err_slot".to_owned(),
+                SlotProviderSource::Event("err:late".to_owned()),
+                10,
+            )
+            .unwrap();
+        bridge
+            .register_slot_provider_for_caller(
+                &caller_a,
+                "err_slot".to_owned(),
+                SlotProviderSource::Event("err:early".to_owned()),
+                1,
+            )
+            .unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), bridge.render_slot("err_slot", &[]))
+            .await
+            .expect("concurrent error dispatch must not deadlock")
+            .unwrap_err();
+        assert!(
+            err.contains("early-priority-failure"),
+            "expected earlier priority error, got: {err}"
+        );
+
+        // 2. Single dynamic response exceeding max_output_bytes (40 > 32) is rejected.
+        bridge
+            .register_slot_provider_for_caller(
+                &caller_a,
+                "oversized_dyn".to_owned(),
+                SlotProviderSource::Event("cap:oversized".to_owned()),
+                0,
+            )
+            .unwrap();
+        let oversized_err = bridge.render_slot("oversized_dyn", &[]).await.unwrap_err();
+        assert!(oversized_err.contains("MAX_OUTPUT"), "{oversized_err}");
+
+        // 3. Combined dynamic output exceeding max_output_bytes (20 + 20 = 40 > 32) is rejected.
+        bridge
+            .register_slot_provider_for_caller(
+                &caller_a,
+                "combined_dyn".to_owned(),
+                SlotProviderSource::Event("cap:chunk".to_owned()),
+                1,
+            )
+            .unwrap();
+        bridge
+            .register_slot_provider_for_caller(
+                &caller_b,
+                "combined_dyn".to_owned(),
+                SlotProviderSource::Event("cap:chunk".to_owned()),
+                2,
+            )
+            .unwrap();
+        let combined_dyn_err = bridge.render_slot("combined_dyn", &[]).await.unwrap_err();
+        assert!(
+            combined_dyn_err.contains("combined slot \"combined_dyn\" output exceeds MAX_OUTPUT"),
+            "{combined_dyn_err}"
+        );
+
+        // 4. Combined static-only output exceeding max_output_bytes (20 + 20 = 40 > 32) is rejected.
+        bridge
+            .register_slot_provider_for_caller(
+                &caller_a,
+                "combined_static".to_owned(),
+                SlotProviderSource::Text("s".repeat(20)),
+                1,
+            )
+            .unwrap();
+        bridge
+            .register_slot_provider_for_caller(
+                &caller_b,
+                "combined_static".to_owned(),
+                SlotProviderSource::Text("s".repeat(20)),
+                2,
+            )
+            .unwrap();
+        let combined_static_err = bridge
+            .render_slot("combined_static", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            combined_static_err
+                .contains("combined slot \"combined_static\" output exceeds MAX_OUTPUT"),
+            "{combined_static_err}"
+        );
+
+        fiber_a.dispose().await.unwrap();
+        fiber_b.dispose().await.unwrap();
+        assert!(obs_a.drop_tracker().all_dropped());
+        assert!(obs_b.drop_tracker().all_dropped());
     }
 }

@@ -15,7 +15,7 @@ use crate::host::{WasmRpcCallerContext, WasmRpcService};
 use crate::limits::DEFAULT_MAX_GLOBAL_HEAD_HOOKS;
 use cordis_core::EffectOutput;
 use futures_util::future::BoxFuture;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
@@ -230,8 +230,10 @@ impl SsrBridge {
         {
             let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
             if let Some(ids) = guard.by_owner.remove(&owner_id) {
+                let mut affected_slots = HashSet::new();
                 for id in ids {
                     guard.handles.remove(&id);
+                    guard.escaped_text.remove(&id);
                     if let Some(entry) = guard.by_id.remove(&id) {
                         removed += 1;
                         let empty = if let Some(set) = guard.by_slot.get_mut(&entry.slot_name) {
@@ -243,7 +245,11 @@ impl SsrBridge {
                         if empty {
                             guard.by_slot.remove(&entry.slot_name);
                         }
+                        affected_slots.insert(entry.slot_name);
                     }
+                }
+                for slot_name in affected_slots {
+                    guard.rebuild_slot_snapshot(&slot_name);
                 }
             }
         }
