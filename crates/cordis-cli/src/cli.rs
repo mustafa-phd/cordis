@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    generate_completions, ArgvInput, Cli, CliConfig, CliError, CliSyntaxError, CommandConfig,
-    Input, OptionConfig, ParamType, Shell, Value, SUPPORTED_SHELLS,
+    generate_completions, Argv, ArgvInput, Cli, CliConfig, CliError, CliSyntaxError, CommandConfig,
+    CommandHandle, Input, OptionConfig, ParamType, Shell, Value, SUPPORTED_SHELLS,
 };
-use cordis_logger::{parse_log_level, resolve_env_log_level};
+use cordis_logger::LogLevelFilter;
 
-use crate::config::WorkerConfig;
+use crate::config::{EnvLoadOptions, WorkerConfig};
 
 /// Package version reported by `cordis --version`.
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,13 +35,14 @@ pub enum CliAction {
 pub struct RunOptions {
     pub config: WorkerConfig,
     pub in_process: bool,
+    pub env: EnvLoadOptions,
 }
 
 /// Resolved options for the `cordis info` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InfoOptions {
     pub config_path: String,
-    pub log_level: Option<u8>,
+    pub log_level: Option<String>,
 }
 
 /// Resolved options for the `cordis check [path]` command.
@@ -49,6 +50,7 @@ pub struct InfoOptions {
 pub struct CheckOptions {
     pub path: String,
     pub extra_plugins: Vec<String>,
+    pub env: EnvLoadOptions,
 }
 
 /// Resolved options for the `cordis doctor [path]` command.
@@ -56,24 +58,110 @@ pub struct CheckOptions {
 pub struct DoctorOptions {
     pub path: String,
     pub extra_plugins: Vec<String>,
+    pub env: EnvLoadOptions,
+}
+
+pub(crate) fn resolve_env_log_filter_spec() -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for key in ["CORDIS_LOG_LEVEL", "LOG_LEVEL"] {
+            if let Ok(raw) = std::env::var(key) {
+                let trimmed = raw.trim();
+                if LogLevelFilter::parse(trimmed).is_some() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
 }
 
 fn log_level_param_type() -> ParamType {
     ParamType::new(
-        Some("level".to_string()),
+        Some("filter".to_string()),
         Arc::new(|raw| {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            if matches!(trimmed.as_str(), "error" | "warn" | "info" | "debug") {
-                Ok(Value::String(trimmed))
-            } else {
-                Err(CliSyntaxError::new(format!(
-                    "invalid log level \"{raw}\" (expected one of: error, warn, info, debug)"
-                )))
+            let trimmed = raw.trim();
+            match LogLevelFilter::parse_strict(trimmed) {
+                Ok(_) => Ok(Value::String(trimmed.to_string())),
+                Err(err) => Err(CliSyntaxError::new(format!(
+                    "invalid log level \"{raw}\": {err} (expected a level: error, warn, info, debug, 0..3 or comma-separated target=level directives, e.g. info,http=debug)"
+                ))),
             }
         }),
         false,
         false,
     )
+}
+
+fn register_env_options(cmd: &CommandHandle) {
+    cmd.option(
+        "--mode [mode:string]",
+        "Set environment mode for .env.<mode> cascade (defaults to NODE_ENV or development)",
+        OptionConfig::default(),
+    )
+    .expect("--mode option should register");
+    cmd.option(
+        "--env-file [...path:string]",
+        "Load explicit .env file(s) instead of default cascade (repeatable)",
+        OptionConfig::default(),
+    )
+    .expect("--env-file option should register");
+    cmd.option(
+        "--no-env",
+        "Disable automatic .env file loading",
+        OptionConfig::default(),
+    )
+    .expect("--no-env option should register");
+}
+
+fn extract_env_options(argv: &Argv) -> Result<EnvLoadOptions, String> {
+    let mode = match argv.options.get("mode") {
+        None => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("--mode requires a non-empty mode name".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err("--mode requires a mode name".to_string()),
+    };
+
+    let mut env_files = Vec::new();
+    if let Some(opt) = argv.options.get("envFile") {
+        match opt {
+            Value::List(items) => {
+                for item in items {
+                    let Some(path) = item.as_str() else {
+                        return Err("--env-file requires a file path".to_string());
+                    };
+                    env_files.push(path.to_string());
+                }
+            }
+            Value::String(path) => {
+                env_files.push(path.clone());
+            }
+            _ => {
+                return Err("--env-file requires a file path".to_string());
+            }
+        }
+    }
+
+    let no_env = argv
+        .options
+        .get("noEnv")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(EnvLoadOptions {
+        mode,
+        env_files,
+        no_env,
+    })
 }
 
 fn shell_param_type() -> ParamType {
@@ -138,11 +226,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         .expect("info command should register");
     let info_slot = Arc::clone(&pending_action);
     let info_config_path = base_config.path.clone();
-    let info_log_level = base_config.log_level;
+    let info_log_level = base_config.log_level.clone();
     info_cmd.action(move |_argv| {
         *info_slot.lock().unwrap() = Some(CliAction::Info(InfoOptions {
             config_path: info_config_path.clone(),
-            log_level: info_log_level,
+            log_level: info_log_level.clone(),
         }));
         Ok(None)
     });
@@ -155,6 +243,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             CommandConfig::default(),
         )
         .expect("check command should register");
+    register_env_options(&check_cmd);
     let check_slot = Arc::clone(&pending_action);
     let check_default_path = base_config.path.clone();
     let check_extra_plugins = base_config.wasm_plugins.clone();
@@ -166,9 +255,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| check_default_path.clone());
+        let env = extract_env_options(argv)?;
         *check_slot.lock().unwrap() = Some(CliAction::Check(CheckOptions {
             path,
             extra_plugins: check_extra_plugins.clone(),
+            env,
         }));
         Ok(None)
     });
@@ -181,6 +272,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             CommandConfig::default(),
         )
         .expect("doctor command should register");
+    register_env_options(&doctor_cmd);
     let doctor_slot = Arc::clone(&pending_action);
     let doctor_default_path = base_config.path.clone();
     let doctor_extra_plugins = base_config.wasm_plugins.clone();
@@ -192,9 +284,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| doctor_default_path.clone());
+        let env = extract_env_options(argv)?;
         *doctor_slot.lock().unwrap() = Some(CliAction::Doctor(DoctorOptions {
             path,
             extra_plugins: doctor_extra_plugins.clone(),
+            env,
         }));
         Ok(None)
     });
@@ -245,7 +339,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     run_cmd
         .option(
             "--log-level [level:log-level]",
-            "Set log verbosity level (error, warn, info, debug)",
+            "Set log verbosity level or target filter (e.g. info, http=debug, db::pool=warn)",
             OptionConfig::default(),
         )
         .expect("--log-level option should register");
@@ -263,6 +357,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--wasm option should register");
+    register_env_options(&run_cmd);
 
     let run_slot = Arc::clone(&pending_action);
     run_cmd.action(move |argv| {
@@ -287,14 +382,16 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .options
             .get("logLevel")
             .and_then(Value::as_str)
-            .and_then(parse_log_level);
+            .map(ToString::to_string);
 
         let mut worker_config = base_config.clone();
         worker_config.daemon.enabled = daemon_enabled;
         worker_config.watch = watch_enabled;
         worker_config.log_level = cli_log_level
-            .or(base_config.log_level)
-            .or_else(resolve_env_log_level);
+            .or_else(|| base_config.log_level.clone())
+            .or_else(resolve_env_log_filter_spec);
+
+        let env = extract_env_options(argv)?;
 
         if let Some(wasm_opt) = argv.options.get("wasm") {
             match wasm_opt {
@@ -328,6 +425,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         *run_slot.lock().unwrap() = Some(CliAction::Run(RunOptions {
             config: worker_config,
             in_process,
+            env,
         }));
         Ok(None)
     });

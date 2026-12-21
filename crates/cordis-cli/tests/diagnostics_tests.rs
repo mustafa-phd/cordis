@@ -3,11 +3,10 @@ use std::collections::BTreeMap;
 use cordis_cli::{
     check_yaml_content, collect_info, format_check_report, format_doctor_report, format_info,
     parse_args, render_completions, validate_wasm_plugin_path, CheckDiagnosticKind, CheckOptions,
-    CheckStatus, CliAction, DoctorOptions, InfoOptions, WorkerConfig, CORDIS_VERSION,
-    WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+    CheckStatus, CliAction, DoctorOptions, EnvLoadOptions, InfoOptions, WorkerConfig,
+    CORDIS_VERSION, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
 };
 use cordis_cli::{CliError, Shell};
-use cordis_logger::LoggerLevel;
 
 fn args(slice: &[&str]) -> Vec<String> {
     slice.iter().map(|s| (*s).to_string()).collect()
@@ -44,6 +43,7 @@ fn cli_parses_info_check_doctor_and_completions() {
         CliAction::Check(CheckOptions {
             path: "./cordis.yml".to_string(),
             extra_plugins: Vec::new(),
+            env: EnvLoadOptions::default(),
         })
     );
 
@@ -57,6 +57,7 @@ fn cli_parses_info_check_doctor_and_completions() {
         CliAction::Check(CheckOptions {
             path: "./custom.yml".to_string(),
             extra_plugins: Vec::new(),
+            env: EnvLoadOptions::default(),
         })
     );
 
@@ -70,6 +71,7 @@ fn cli_parses_info_check_doctor_and_completions() {
         CliAction::Doctor(DoctorOptions {
             path: "./custom.yml".to_string(),
             extra_plugins: Vec::new(),
+            env: EnvLoadOptions::default(),
         })
     );
 
@@ -115,7 +117,7 @@ fn cli_parses_info_check_doctor_and_completions() {
 fn info_report_contains_required_fields() {
     let report = collect_info(&InfoOptions {
         config_path: "./cordis.yml".to_string(),
-        log_level: Some(LoggerLevel::Debug.as_u8()),
+        log_level: Some("debug".to_string()),
     });
     assert_eq!(report.version, CORDIS_VERSION);
     assert_eq!(report.os, std::env::consts::OS);
@@ -130,6 +132,13 @@ fn info_report_contains_required_fields() {
     assert!(rendered.contains("wasm-only"));
     assert!(rendered.contains("debug"));
     assert!(rendered.contains("cordis.yml"));
+
+    // Multi-target filter formatting
+    let filtered = collect_info(&InfoOptions {
+        config_path: "./cordis.yml".to_string(),
+        log_level: Some("info,http=debug,http:client=warn".to_string()),
+    });
+    assert_eq!(filtered.log_level, "info,http=debug,http:client=warn");
 }
 
 #[test]
@@ -447,6 +456,152 @@ mod native_tests {
         assert_eq!(comp_bad.status.code(), Some(1));
         let comp_err = String::from_utf8_lossy(&comp_bad.stderr);
         assert!(comp_err.contains("unsupported shell"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_and_doctor_autoload_env_cascade_with_precedence_and_redaction() {
+        use std::process::Command;
+
+        let bin = env!("CARGO_BIN_EXE_cordis");
+        let dir = create_temp_workspace("env-cascade");
+
+        // Write four-file cascade for `staging` mode + malformed line + sensitive secrets.
+        std::fs::write(
+            dir.join(".env"),
+            "APP_NAME=from-base\nAPI_KEY=super-secret-api-key\nTOKEN=super-secret-token\nSECRET=super-secret-val\nSHELL_OVERRIDE=from-base\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".env.local"), "APP_NAME=from-local\n").unwrap();
+        std::fs::write(
+            dir.join(".env.staging"),
+            "STAGE_VAR=from-staging\nMALFORMED_LINE_WITHOUT_EQUALS\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".env.staging.local"),
+            "STAGE_VAR=from-staging-local\n",
+        )
+        .unwrap();
+
+        let cfg = dir.join("cordis.yml");
+        std::fs::write(
+            &cfg,
+            "- id: app\n  name: '@cordisjs/server'\n  config:\n    name: ${APP_NAME}\n    stage: ${STAGE_VAR}\n    key: ${API_KEY}\n    shell: ${SHELL_OVERRIDE}\n",
+        )
+        .unwrap();
+
+        // 1. `cordis check --mode staging` succeeds using the `.env` cascade without shell exports.
+        let check_out = Command::new(bin)
+            .args(["check", cfg.to_str().unwrap(), "--mode", "staging"])
+            .env("SHELL_OVERRIDE", "from-shell")
+            .output()
+            .unwrap();
+        assert!(
+            check_out.status.success(),
+            "check failed: {}",
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+
+        // 2. `cordis check --no-env` fails because required env vars from `.env` are not loaded.
+        let check_no_env = Command::new(bin)
+            .args(["check", cfg.to_str().unwrap(), "--no-env"])
+            .env_remove("APP_NAME")
+            .env_remove("STAGE_VAR")
+            .env_remove("API_KEY")
+            .env_remove("SHELL_OVERRIDE")
+            .output()
+            .unwrap();
+        assert_eq!(check_no_env.status.code(), Some(1));
+
+        // 3. `cordis doctor --mode staging` reports loaded files, parse warnings, winning sources,
+        //    and NEVER leaks raw values for API_KEY, TOKEN, or SECRET.
+        let doctor_out = Command::new(bin)
+            .args(["doctor", cfg.to_str().unwrap(), "--mode", "staging"])
+            .env("SHELL_OVERRIDE", "from-shell")
+            .output()
+            .unwrap();
+        assert!(
+            doctor_out.status.success(),
+            "doctor failed: {}",
+            String::from_utf8_lossy(&doctor_out.stdout)
+        );
+        let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
+        assert!(doctor_stdout.contains("Environment (.env)"));
+        assert!(doctor_stdout.contains("WARN"));
+        assert!(doctor_stdout.contains(".env.staging"));
+        assert!(doctor_stdout.contains("STAGE_VAR=from-staging-local"));
+        assert!(doctor_stdout.contains("SHELL_OVERRIDE=from-shell (process_env)"));
+        assert!(doctor_stdout.contains("API_KEY=[REDACTED]"));
+        assert!(doctor_stdout.contains("TOKEN=[REDACTED]"));
+        assert!(doctor_stdout.contains("SECRET=[REDACTED]"));
+        assert!(!doctor_stdout.contains("super-secret-api-key"));
+        assert!(!doctor_stdout.contains("super-secret-token"));
+        assert!(!doctor_stdout.contains("super-secret-val"));
+
+        // 4. Repeatable `--env-file` overrides the default cascade in order.
+        let custom_a = dir.join("custom-a.env");
+        let custom_b = dir.join("custom-b.env");
+        std::fs::write(
+            &custom_a,
+            "APP_NAME=custom-a\nSTAGE_VAR=custom-a\nAPI_KEY=k\nSHELL_OVERRIDE=a\n",
+        )
+        .unwrap();
+        std::fs::write(&custom_b, "STAGE_VAR=custom-b\n").unwrap();
+
+        let check_custom = Command::new(bin)
+            .args([
+                "check",
+                cfg.to_str().unwrap(),
+                "--env-file",
+                custom_a.to_str().unwrap(),
+                "--env-file",
+                custom_b.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            check_custom.status.success(),
+            "check with --env-file failed: {}",
+            String::from_utf8_lossy(&check_custom.stderr)
+        );
+
+        let doctor_custom = Command::new(bin)
+            .args([
+                "doctor",
+                cfg.to_str().unwrap(),
+                "--env-file",
+                custom_a.to_str().unwrap(),
+                "--env-file",
+                custom_b.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(doctor_custom.status.success());
+        let doctor_custom_stdout = String::from_utf8_lossy(&doctor_custom.stdout);
+        assert!(doctor_custom_stdout.contains("STAGE_VAR=custom-b"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn populate_guard_applies_and_restores_in_process_env() {
+        let dir = create_temp_workspace("in-process-env");
+        let cfg = dir.join("cordis.yml");
+        std::fs::write(&cfg, "[]\n").unwrap();
+        let key = "CORDIS_CLI_IN_PROCESS_TEST_VAR";
+        std::fs::write(dir.join(".env"), format!("{key}=loaded-from-dotenv\n")).unwrap();
+
+        assert!(std::env::var(key).is_err());
+        let env_res =
+            cordis_cli::load_cli_env_for_config(cfg.to_str().unwrap(), &EnvLoadOptions::default())
+                .unwrap();
+        {
+            let _guard = cordis_env::PopulateGuard::apply(&env_res.loaded);
+            assert_eq!(std::env::var(key).as_deref(), Ok("loaded-from-dotenv"));
+        }
+        assert!(std::env::var(key).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

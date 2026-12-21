@@ -10,6 +10,7 @@ repository.workspace = true
 default = ["runtime"]
 runtime = [
   "dep:cordis-config-core",
+  "dep:cordis-env",
   "dep:cordis-logger",
   "dep:futures-util",
 ]
@@ -28,6 +29,7 @@ required-features = ["runtime"]
 [dependencies]
 cordis-config-core = { path = "../cordis-config-core", optional = true }
 cordis-core = { path = "../cordis-core" }
+cordis-env = { path = "../cordis-env", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true }

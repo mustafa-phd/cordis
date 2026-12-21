@@ -555,7 +555,7 @@ impl NativeRuntime {
 /// Runs a Cordis application directly in the current process (`cordis run --in-process`),
 /// booting the native runtime and waiting until `SIGINT` or `SIGTERM`.
 pub async fn run_in_process(config: WorkerConfig) -> Result<i32, IpcError> {
-    let logger_service = build_logger(config.log_level);
+    let logger_service = build_logger(config.log_level.as_deref());
     let logger = logger_service.logger("app");
     logger.info(vec![format!(
         "starting cordis in-process (path: {})",
@@ -619,7 +619,7 @@ pub async fn run_supervised_worker(
         }
     };
 
-    let logger_service = build_logger(bootstrap.config.log_level);
+    let logger_service = build_logger(bootstrap.config.log_level.as_deref());
     let logger = logger_service.logger("worker");
 
     let mut runtime = NativeRuntime::boot(&bootstrap.config, &logger).await?;
