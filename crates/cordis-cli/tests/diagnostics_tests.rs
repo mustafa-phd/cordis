@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use cordis_cli::{
     CORDIS_VERSION, CheckDiagnosticKind, CheckOptions, CheckStatus, CliAction, DoctorOptions,
-    EnvLoadOptions, InfoOptions, WASM_MAGIC_HEADER, WASM_POLICY_STATUS, WorkerConfig,
-    check_yaml_content, collect_info, format_check_report, format_doctor_report, format_info,
-    parse_args, render_completions, validate_wasm_plugin_path,
+    EnvLoadOptions, GraphFormat, GraphOutput, InfoOptions, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+    WorkerConfig, build_dependency_graph_for_config, check_yaml_content, collect_info,
+    format_check_report, format_dependency_graph, format_doctor_report, format_info, parse_args,
+    render_completions, validate_wasm_plugin_path,
 };
 use cordis_cli::{CliError, Shell};
 
@@ -37,6 +38,7 @@ fn cli_parses_info_check_doctor_and_completions() {
             log_level: None,
             env: EnvLoadOptions::default(),
             json: false,
+            graph: None,
         })
     );
 
@@ -47,6 +49,7 @@ fn cli_parses_info_check_doctor_and_completions() {
             extra_plugins: Vec::new(),
             env: EnvLoadOptions::default(),
             json: false,
+            graph: None,
         })
     );
 
@@ -62,6 +65,7 @@ fn cli_parses_info_check_doctor_and_completions() {
             extra_plugins: Vec::new(),
             env: EnvLoadOptions::default(),
             json: false,
+            graph: None,
         })
     );
 
@@ -128,6 +132,7 @@ fn info_report_contains_required_fields() {
         log_level: Some("debug".to_string()),
         env: EnvLoadOptions::default(),
         json: false,
+        graph: None,
     });
     assert_eq!(report.version, CORDIS_VERSION);
     assert_eq!(report.os, std::env::consts::OS);
@@ -149,6 +154,7 @@ fn info_report_contains_required_fields() {
         log_level: Some("info,http=debug,http:client=warn".to_string()),
         env: EnvLoadOptions::default(),
         json: false,
+        graph: None,
     });
     assert_eq!(filtered.log_level, "info,http=debug,http:client=warn");
 }
@@ -901,6 +907,7 @@ fn cli_parses_wasm_on_check_and_doctor_info_flags_and_json_flag() {
                 no_env: true,
             },
             json: true,
+            graph: None,
         })
     );
 
@@ -924,6 +931,7 @@ fn cli_parses_wasm_on_check_and_doctor_info_flags_and_json_flag() {
             extra_plugins: vec!["./a.wasm".to_string(), "./b.wasm".to_string()],
             env: EnvLoadOptions::default(),
             json: true,
+            graph: None,
         })
     );
 
@@ -1331,6 +1339,192 @@ mod phase2_native_tests {
         let bad_mode =
             cordis_cli::run_check_file_with_mode(&cfg, Some("../evil"), &BTreeMap::new(), &[]);
         assert!(!bad_mode.is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_graph_flag_and_rejects_unknown_formats() {
+        for (raw, expected) in [
+            ("dot", GraphFormat::Dot),
+            ("mermaid", GraphFormat::Mermaid),
+            ("json", GraphFormat::Json),
+            ("postcard", GraphFormat::Postcard),
+            ("DOT", GraphFormat::Dot),
+        ] {
+            let info_act = parse_args(
+                &args(&["info", "--graph", raw]),
+                WorkerConfig::default(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                info_act,
+                CliAction::Info(InfoOptions {
+                    config_path: "./cordis.yml".to_string(),
+                    log_level: None,
+                    env: EnvLoadOptions::default(),
+                    json: false,
+                    graph: Some(expected),
+                })
+            );
+
+            let check_act = parse_args(
+                &args(&["check", "./cordis.yml", "--graph", raw]),
+                WorkerConfig::default(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                check_act,
+                CliAction::Check(CheckOptions {
+                    path: "./cordis.yml".to_string(),
+                    extra_plugins: Vec::new(),
+                    env: EnvLoadOptions::default(),
+                    json: false,
+                    graph: Some(expected),
+                })
+            );
+        }
+
+        // Unknown format rejected with clear error on both `info` and `check`.
+        for cmd in ["info", "check"] {
+            let err = parse_args(
+                &args(&[cmd, "--graph", "xml"]),
+                WorkerConfig::default(),
+                false,
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("unsupported --graph format") && msg.contains("xml"),
+                "expected clear unknown-format error for `{cmd}`, got: {msg}"
+            );
+
+            let missing_err =
+                parse_args(&args(&[cmd, "--graph"]), WorkerConfig::default(), false).unwrap_err();
+            assert!(
+                missing_err
+                    .to_string()
+                    .contains("--graph requires a format"),
+                "expected missing-format error for `{cmd}`, got: {missing_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_graph_export_formats_dot_mermaid_json_and_postcard() {
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-graph-cli-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("cordis.yml");
+        std::fs::write(
+            &cfg,
+            "- id: srv\n  name: '@cordisjs/server'\n  config:\n    port: 8080\n- id: ssr\n  name: '@cordisjs/ssr'\n",
+        )
+        .unwrap();
+
+        let snap = build_dependency_graph_for_config(
+            cfg.to_str().unwrap(),
+            &EnvLoadOptions::default(),
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(snap.nodes.iter().any(|n| n.name == "@cordisjs/server"));
+        assert!(snap.nodes.iter().any(|n| n.name == "@cordisjs/ssr"));
+        assert!(
+            snap.edges
+                .iter()
+                .any(|e| e.service == "server" && e.resolved)
+        );
+
+        // DOT
+        let dot = match format_dependency_graph(&snap, GraphFormat::Dot).unwrap() {
+            GraphOutput::Text(t) => t,
+            other => panic!("expected Text, got {other:?}"),
+        };
+        assert!(dot.starts_with("digraph cordis_dependencies {"));
+        assert!(dot.contains("@cordisjs/server"));
+        assert!(dot.contains("@cordisjs/ssr"));
+
+        // Mermaid
+        let mermaid = match format_dependency_graph(&snap, GraphFormat::Mermaid).unwrap() {
+            GraphOutput::Text(t) => t,
+            other => panic!("expected Text, got {other:?}"),
+        };
+        assert!(mermaid.starts_with("graph LR\n"));
+        assert!(mermaid.contains("@cordisjs/server"));
+
+        // JSON (serialized via sonic-rs, round-tripped via serde_json)
+        let json = match format_dependency_graph(&snap, GraphFormat::Json).unwrap() {
+            GraphOutput::Text(t) => t,
+            other => panic!("expected Text, got {other:?}"),
+        };
+        let parsed_json: cordis_core::DependencyGraphSnapshot =
+            serde_json::from_str(&json).expect("JSON output must deserialize to snapshot");
+        assert_eq!(parsed_json, snap);
+
+        // Postcard binary round-trip
+        let postcard_bytes = match format_dependency_graph(&snap, GraphFormat::Postcard).unwrap() {
+            GraphOutput::Binary(b) => b,
+            other => panic!("expected Binary, got {other:?}"),
+        };
+        let decoded: cordis_core::DependencyGraphSnapshot =
+            cordis_core::decode_postcard(&postcard_bytes)
+                .expect("postcard output must decode to snapshot");
+        assert_eq!(decoded, snap);
+
+        // End-to-end binary verification for `cordis check --graph` and `cordis info --graph`.
+        let bin = env!("CARGO_BIN_EXE_cordis");
+
+        let check_dot = Command::new(bin)
+            .args(["check", cfg.to_str().unwrap(), "--graph", "dot"])
+            .output()
+            .unwrap();
+        assert!(check_dot.status.success());
+        assert!(String::from_utf8_lossy(&check_dot.stdout).contains("digraph cordis_dependencies"));
+
+        let check_postcard = Command::new(bin)
+            .args(["check", cfg.to_str().unwrap(), "--graph", "postcard"])
+            .output()
+            .unwrap();
+        assert!(check_postcard.status.success());
+        let bin_decoded: cordis_core::DependencyGraphSnapshot =
+            cordis_core::decode_postcard(&check_postcard.stdout)
+                .expect("CLI stdout postcard bytes must decode cleanly");
+        assert!(
+            bin_decoded
+                .nodes
+                .iter()
+                .any(|n| n.name == "@cordisjs/server")
+        );
+
+        let info_json = Command::new(bin)
+            .args(["info", cfg.to_str().unwrap(), "--graph", "json"])
+            .output()
+            .unwrap();
+        assert!(info_json.status.success());
+        let info_decoded: cordis_core::DependencyGraphSnapshot =
+            serde_json::from_slice(&info_json.stdout)
+                .expect("CLI info --graph json must be valid JSON snapshot");
+        assert!(info_decoded.nodes.iter().any(|n| n.name == "@cordisjs/ssr"));
+
+        let bad_fmt = Command::new(bin)
+            .args(["check", cfg.to_str().unwrap(), "--graph", "yaml"])
+            .output()
+            .unwrap();
+        assert!(!bad_fmt.status.success());
+        assert!(
+            String::from_utf8_lossy(&bad_fmt.stderr).contains("unsupported --graph format"),
+            "stderr: {}",
+            String::from_utf8_lossy(&bad_fmt.stderr)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

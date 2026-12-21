@@ -1,6 +1,7 @@
 use crate::context::{BaseContextScope, Context, RealmId, RootState};
 use crate::diagnostics::{
-    PendingDiagnostic, collect_pending_diagnostic, collect_pending_diagnostics,
+    DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot, PendingDiagnostic,
+    collect_pending_diagnostic, collect_pending_diagnostics,
 };
 use crate::error::{AggregateError, CoreError, FiberError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
@@ -421,6 +422,7 @@ pub(crate) type ServiceKey = (RealmId, String);
 
 struct FiberDepNode {
     display_name: String,
+    state: FiberState,
     injects: HashSet<ServiceKey>,
     declared_provides: HashSet<ServiceKey>,
     live_provides: HashMap<ServiceKey, usize>,
@@ -471,6 +473,7 @@ impl GraphOverlay {
 #[derive(Default)]
 pub(crate) struct DependencyGraph {
     nodes: HashMap<u64, FiberDepNode>,
+    disposed_nodes: HashMap<u64, FiberDepNode>,
     providers: HashMap<ServiceKey, BTreeSet<u64>>,
     consumers: HashMap<ServiceKey, BTreeSet<u64>>,
 }
@@ -502,13 +505,25 @@ impl DependencyGraph {
         }
     }
 
+    fn register_root_fiber(&mut self, fiber_id: u64, display_name: String) {
+        self.nodes.entry(fiber_id).or_insert_with(|| FiberDepNode {
+            display_name,
+            state: FiberState::Active,
+            injects: HashSet::new(),
+            declared_provides: HashSet::new(),
+            live_provides: HashMap::new(),
+        });
+    }
+
     fn register_fiber(
         &mut self,
         fiber_id: u64,
         display_name: String,
+        state: FiberState,
         injects: HashSet<ServiceKey>,
         declared_provides: HashSet<ServiceKey>,
     ) {
+        self.disposed_nodes.remove(&fiber_id);
         self.remove_fiber(fiber_id);
         for key in &injects {
             self.add_consumer_edge(key.clone(), fiber_id);
@@ -520,6 +535,7 @@ impl DependencyGraph {
             fiber_id,
             FiberDepNode {
                 display_name,
+                state,
                 injects,
                 declared_provides,
                 live_provides: HashMap::new(),
@@ -527,10 +543,8 @@ impl DependencyGraph {
         );
     }
 
-    fn remove_fiber(&mut self, fiber_id: u64) {
-        let Some(node) = self.nodes.remove(&fiber_id) else {
-            return;
-        };
+    fn remove_fiber(&mut self, fiber_id: u64) -> Option<FiberDepNode> {
+        let node = self.nodes.remove(&fiber_id)?;
         for key in &node.injects {
             self.remove_consumer_edge(key, fiber_id);
         }
@@ -540,6 +554,89 @@ impl DependencyGraph {
         for key in node.live_provides.keys() {
             self.remove_provider_edge(key, fiber_id);
         }
+        Some(node)
+    }
+
+    fn dispose_fiber(&mut self, fiber_id: u64) {
+        if let Some(mut node) = self.remove_fiber(fiber_id) {
+            node.state = FiberState::Disposed;
+            node.live_provides.clear();
+            self.disposed_nodes.insert(fiber_id, node);
+        }
+    }
+
+    fn update_fiber_state(&mut self, fiber_id: u64, state: FiberState) {
+        if let Some(node) = self.nodes.get_mut(&fiber_id) {
+            node.state = state;
+        } else if let Some(node) = self.disposed_nodes.get_mut(&fiber_id) {
+            node.state = state;
+        }
+    }
+
+    fn snapshot(&self) -> DependencyGraphSnapshot {
+        let total_nodes = self.nodes.len() + self.disposed_nodes.len();
+        let mut nodes = Vec::with_capacity(total_nodes);
+        let mut edges = Vec::new();
+
+        for (&fiber_id, dep_node) in self.nodes.iter().chain(self.disposed_nodes.iter()) {
+            let mut realm_set: BTreeSet<RealmId> = BTreeSet::new();
+            let mut declared_set: BTreeSet<String> = BTreeSet::new();
+            let mut live_set: BTreeSet<String> = BTreeSet::new();
+
+            for (realm, service) in &dep_node.declared_provides {
+                realm_set.insert(*realm);
+                declared_set.insert(service.clone());
+            }
+            for (realm, service) in dep_node.live_provides.keys() {
+                realm_set.insert(*realm);
+                live_set.insert(service.clone());
+            }
+            for key in &dep_node.injects {
+                let (realm_id, service) = key;
+                realm_set.insert(*realm_id);
+                if let Some(provider_ids) = self.providers.get(key)
+                    && !provider_ids.is_empty()
+                {
+                    for &provider_id in provider_ids {
+                        edges.push(DependencyGraphEdge {
+                            from_fiber_id: fiber_id,
+                            to_fiber_id: Some(provider_id),
+                            service: service.clone(),
+                            realm_id: *realm_id,
+                            resolved: true,
+                        });
+                    }
+                } else {
+                    edges.push(DependencyGraphEdge {
+                        from_fiber_id: fiber_id,
+                        to_fiber_id: None,
+                        service: service.clone(),
+                        realm_id: *realm_id,
+                        resolved: false,
+                    });
+                }
+            }
+
+            nodes.push(DependencyGraphNode {
+                fiber_id,
+                name: dep_node.display_name.clone(),
+                state: dep_node.state,
+                realms: realm_set.into_iter().collect(),
+                declared_provides: declared_set.into_iter().collect(),
+                live_provides: live_set.into_iter().collect(),
+            });
+        }
+
+        nodes.sort_by_key(|n| n.fiber_id);
+        edges.sort_by(|a, b| {
+            a.from_fiber_id
+                .cmp(&b.from_fiber_id)
+                .then_with(|| a.service.cmp(&b.service))
+                .then_with(|| a.realm_id.cmp(&b.realm_id))
+                .then_with(|| a.to_fiber_id.cmp(&b.to_fiber_id))
+        });
+
+        DependencyGraphSnapshot { nodes, edges }
     }
 
     fn set_fiber_injects(&mut self, fiber_id: u64, new_injects: HashSet<ServiceKey>) {
@@ -803,6 +900,10 @@ impl ComponentRegistryInner {
         read(&self.runtimes).values().cloned().collect()
     }
 
+    pub(crate) fn register_root_fiber(&self, fiber_id: u64, display_name: String) {
+        write(&self.dep_graph).register_root_fiber(fiber_id, display_name);
+    }
+
     pub(crate) fn register_fiber_deps(
         &self,
         fiber: &Fiber,
@@ -823,11 +924,26 @@ impl ComponentRegistryInner {
             runtime.provide().iter().map(String::as_str),
         );
         let display_name = fiber.name();
-        write(&self.dep_graph).register_fiber(fiber.id(), display_name, injects, declared_provides);
+        let state = fiber.state();
+        write(&self.dep_graph).register_fiber(
+            fiber.id(),
+            display_name,
+            state,
+            injects,
+            declared_provides,
+        );
     }
 
     pub(crate) fn unregister_fiber_deps(&self, fiber_id: u64) {
-        write(&self.dep_graph).remove_fiber(fiber_id);
+        write(&self.dep_graph).dispose_fiber(fiber_id);
+    }
+
+    pub(crate) fn update_fiber_state(&self, fiber_id: u64, state: FiberState) {
+        write(&self.dep_graph).update_fiber_state(fiber_id, state);
+    }
+
+    pub(crate) fn collect_dependency_graph(&self) -> DependencyGraphSnapshot {
+        read(&self.dep_graph).snapshot()
     }
 
     pub(crate) fn update_fiber_injects(&self, fiber: &Fiber, inject: &Inject) {
@@ -1079,6 +1195,12 @@ impl ComponentRegistry {
     /// [`FiberState::Pending`].
     pub fn get_pending_diagnostic(&self, fiber: &Fiber) -> Option<PendingDiagnostic> {
         collect_pending_diagnostic(&self.inner, fiber)
+    }
+
+    /// Returns a complete, deterministically sorted read-only snapshot of all fibers
+    /// and service dependency edges registered in this component registry.
+    pub fn dependency_graph(&self) -> DependencyGraphSnapshot {
+        self.inner.collect_dependency_graph()
     }
 
     /// Instantiates `component` with default unit configuration in this context.

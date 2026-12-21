@@ -1,4 +1,5 @@
 use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inject};
+use crate::diagnostics::DependencyGraphSnapshot;
 use crate::error::{AccessError, AggregateError, CoreError, FiberError};
 use crate::events::{
     EventEmitter, EventEmitterInner, EventKey, EventOptions, SupportsSyncListener, SyncMode,
@@ -932,6 +933,8 @@ impl Context {
         });
 
         let root_fiber = Fiber::new_root(Arc::clone(&root));
+        root.components
+            .register_root_fiber(root_fiber.id(), root_fiber.name());
         let root_gen = root_fiber.generation();
         let ctx = Self {
             inner: Arc::new(ContextNode {
@@ -1025,6 +1028,12 @@ impl Context {
     /// Returns the [`ComponentRegistry`] bound to this context.
     pub fn components(&self) -> ComponentRegistry {
         ComponentRegistry::new(self.clone(), Arc::clone(&self.inner.root.components))
+    }
+
+    /// Returns a complete, deterministically sorted read-only snapshot of all fibers
+    /// and service dependency edges in this context's component registry.
+    pub fn dependency_graph(&self) -> DependencyGraphSnapshot {
+        self.inner.root.components.collect_dependency_graph()
     }
 
     /// Returns the [`EventEmitter`] bound to this context's use site.
