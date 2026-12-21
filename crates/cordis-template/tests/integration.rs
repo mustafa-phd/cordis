@@ -1762,3 +1762,520 @@ async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose()
     let after_dispose_doc = server.inject(InjectRequest::get("/doc/99")).await;
     assert_eq!(after_dispose_doc.status(), 404);
 }
+
+// ===========================================================================
+// Part 1 Hardening Tests: Recursive Budgets, Loop Slot Bounds & Shared Budget
+// ===========================================================================
+
+#[test]
+fn vm_postcard_malformed_iter_slots_rejected_without_panic_or_mutation() {
+    use cordis_template::{
+        BytecodeChunk, Op, SourceSpan, VmBudget, eval_expression, eval_expression_with_budget,
+    };
+
+    let hosts = HostRegistry::new();
+    let limits = VmLimits::default();
+
+    // 1. Out-of-bounds IterInit iter_slot=99 round-tripped through postcard
+    let malformed_iter_init = BytecodeChunk {
+        hash: blake3_hash(b"bad-iter-init"),
+        ops: vec![
+            Op::LoadConst(0),
+            Op::IterInit {
+                iter_slot: 99,
+                idx_slot: 0,
+            },
+        ],
+        spans: vec![SourceSpan::new(1, 1, 0), SourceSpan::new(1, 5, 4)],
+        constants: vec![TemplateValue::List(vec![TemplateValue::Int(1)])],
+        local_count: 1,
+        slot_map: HashMap::new(),
+        imports: Vec::new(),
+    };
+    let bytes = malformed_iter_init.to_postcard().expect("encode chunk");
+    let decoded = BytecodeChunk::from_postcard(&bytes).expect("decode chunk");
+    let err = execute_chunk(&decoded, vec![TemplateValue::Int(7)], &hosts, &limits).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::InvalidBytecode(_),
+                ..
+            }
+        ),
+        "expected InvalidBytecode for out-of-bounds IterInit iter_slot, got {err:?}"
+    );
+
+    // 2. Out-of-bounds IterInit idx_slot=99 (while iter_slot=0 is in bounds)
+    let malformed_idx_init = BytecodeChunk {
+        hash: blake3_hash(b"bad-iter-idx-init"),
+        ops: vec![
+            Op::LoadConst(0),
+            Op::IterInit {
+                iter_slot: 0,
+                idx_slot: 99,
+            },
+        ],
+        spans: vec![SourceSpan::new(1, 1, 0), SourceSpan::new(1, 5, 4)],
+        constants: vec![TemplateValue::List(vec![TemplateValue::Int(1)])],
+        local_count: 1,
+        slot_map: HashMap::new(),
+        imports: Vec::new(),
+    };
+    let bytes = malformed_idx_init.to_postcard().expect("encode");
+    let decoded = BytecodeChunk::from_postcard(&bytes).expect("decode");
+    let err = execute_chunk(&decoded, vec![TemplateValue::Int(7)], &hosts, &limits).unwrap_err();
+    assert!(matches!(
+        err,
+        TemplateError::Vm {
+            kind: VmErrorKind::InvalidBytecode(_),
+            ..
+        }
+    ));
+
+    // 3. Out-of-bounds IterNext (iter_slot, idx_slot, and item_slot)
+    for (iter_slot, idx_slot, item_slot) in [(99, 0, 0), (0, 99, 0), (0, 1, 99)] {
+        let bad_next = BytecodeChunk {
+            hash: blake3_hash(b"bad-iter-next"),
+            ops: vec![Op::IterNext {
+                iter_slot,
+                idx_slot,
+                item_slot,
+                jump_end: 1,
+            }],
+            spans: vec![SourceSpan::new(2, 1, 10)],
+            constants: Vec::new(),
+            local_count: 2,
+            slot_map: HashMap::new(),
+            imports: Vec::new(),
+        };
+        let bytes = bad_next.to_postcard().expect("encode");
+        let decoded = BytecodeChunk::from_postcard(&bytes).expect("decode");
+        let err = execute_chunk(
+            &decoded,
+            vec![
+                TemplateValue::List(vec![TemplateValue::Int(1)]),
+                TemplateValue::Int(0),
+            ],
+            &hosts,
+            &limits,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TemplateError::Vm {
+                    kind: VmErrorKind::InvalidBytecode(_),
+                    ..
+                }
+            ),
+            "expected InvalidBytecode for IterNext ({iter_slot}, {idx_slot}, {item_slot}), got {err:?}"
+        );
+    }
+
+    // 4. Borrowed-mode mutation rejection via eval_expression & eval_expression_with_budget
+    let locals = vec![
+        TemplateValue::List(vec![TemplateValue::Int(1)]),
+        TemplateValue::Int(0),
+    ];
+    let store_chunk = BytecodeChunk {
+        hash: blake3_hash(b"borrowed-store"),
+        ops: vec![Op::LoadConst(0), Op::StoreLocal(0)],
+        spans: vec![SourceSpan::default(), SourceSpan::default()],
+        constants: vec![TemplateValue::Int(42)],
+        local_count: 1,
+        slot_map: HashMap::new(),
+        imports: Vec::new(),
+    };
+    assert!(matches!(
+        eval_expression(&store_chunk, &locals, &hosts, &limits),
+        Err(TemplateError::Vm {
+            kind: VmErrorKind::InvalidBytecode(_),
+            ..
+        })
+    ));
+    let mut budget = VmBudget::new(limits);
+    assert!(matches!(
+        eval_expression_with_budget(&store_chunk, &locals, &hosts, &mut budget),
+        Err(TemplateError::Vm {
+            kind: VmErrorKind::InvalidBytecode(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn render_enforces_shared_cumulative_vm_budget_across_expressions_and_components() {
+    use cordis_template::{
+        VmBudget, compile_expression, eval_expression_with_budget, execute_chunk_with_budget,
+    };
+
+    // 1. Multi-expression template exhausts shared fuel cumulatively even though each expression is tiny
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile("---\nconst a = 1;\n---\n<p>{a + 1}{a + 2}{a + 3}{a + 4}{a + 5}{a + 6}</p>")
+        .expect("compile multi-expr");
+
+    let tight_fuel = RenderContext::new().with_limits(VmLimits {
+        max_fuel: 10,
+        ..VmLimits::default()
+    });
+    let err = render_to_string(&tpl, &HashMap::new(), &tight_fuel).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::FuelExhausted { limit: 10 },
+                ..
+            }
+        ),
+        "expected cumulative FuelExhausted across expressions, got {err:?}"
+    );
+
+    // 2. Multi-expression template exhausts shared allocation budget cumulatively
+    let alloc_tpl = compiler
+        .compile("---\nconst s = \"0123456789\";\n---\n<p>{s}{s}{s}{s}{s}{s}</p>")
+        .expect("compile multi-alloc");
+    let tight_alloc = RenderContext::new().with_limits(VmLimits {
+        max_allocations: 35,
+        ..VmLimits::default()
+    });
+    let err = render_to_string(&alloc_tpl, &HashMap::new(), &tight_alloc).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::AllocationLimitExceeded { limit: 35 },
+                ..
+            }
+        ),
+        "expected cumulative AllocationLimitExceeded across expressions, got {err:?}"
+    );
+
+    // 3. Nested component renders share the same cumulative VmBudget
+    let child = Arc::new(
+        compiler
+            .compile("---\nconst x = 1 + 2 + 3;\n---\n<span>{x}</span>")
+            .expect("compile child"),
+    );
+    let parent = compiler
+        .compile("<div><Item /><Item /><Item /><Item /></div>")
+        .expect("compile parent");
+    let mut lib = ComponentLibrary::new();
+    lib.register("Item", child);
+    let comp_ctx = RenderContext::new()
+        .with_components(Arc::new(lib))
+        .with_limits(VmLimits {
+            max_fuel: 15,
+            ..VmLimits::default()
+        });
+    let err = render_to_string(&parent, &HashMap::new(), &comp_ctx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::FuelExhausted { limit: 15 },
+                ..
+            }
+        ),
+        "expected cumulative FuelExhausted across nested components, got {err:?}"
+    );
+
+    // 4. Direct VmBudget tracking across execute_chunk_with_budget + eval_expression_with_budget
+    let hosts = HostRegistry::new();
+    let limits = VmLimits::default();
+    let mut budget = VmBudget::new(limits);
+    let fm = compile_frontmatter("const x = [10, 20, 30];", &limits).expect("compile fm");
+    let frame = execute_chunk_with_budget(&fm, Vec::new(), &hosts, &mut budget).expect("exec fm");
+    let fuel_after_fm = budget.fuel_used();
+    assert!(fuel_after_fm > 0);
+    let expr = compile_expression("x[1]", &fm.slot_map, Default::default(), &limits)
+        .expect("compile expr");
+    let val =
+        eval_expression_with_budget(&expr, &frame.locals, &hosts, &mut budget).expect("eval expr");
+    assert_eq!(val, TemplateValue::Int(20));
+    assert!(budget.fuel_used() > fuel_after_fm);
+
+    // 5. alloc_weight_capped stops early when exceeding cap on deeply nested lists
+    let mut deep = TemplateValue::String("payload".to_owned());
+    for _ in 0..500 {
+        deep = TemplateValue::List(vec![deep]);
+    }
+    assert!(deep.alloc_weight_capped(64) > 64);
+    assert!(deep.alloc_weight() > 500);
+}
+
+// ===========================================================================
+// Part 2 Hardening Tests: Script Rejection, PropSchema Hashing, Bounded Cache & Live HMR
+// ===========================================================================
+
+#[test]
+fn non_json_script_expressions_rejected_at_compile_time_while_json_script_escapes_safely() {
+    let compiler = TemplateCompiler::new();
+
+    // 1. Plain <script> with dynamic expression fails at compile time with exact SourceSpan
+    let unsafe_src = "---\nconst user = props.user;\n---\n<script>const x = {user};</script>";
+    let err = compiler.compile(unsafe_src).unwrap_err();
+    match &err {
+        TemplateError::Compile { message, span } => {
+            assert!(
+                message.contains("application/json"),
+                "compile error should advise <script type=\"application/json\">, got: {message}"
+            );
+            assert_eq!(span.line, 4);
+        }
+        other => panic!("expected TemplateError::Compile, got {other:?}"),
+    }
+
+    // 2. Non-JSON typed <script type="text/javascript"> with dynamic expression is also rejected
+    let typed_js_src = "---\nconst user = props.user;\n---\n<script type=\"text/javascript\">const x = {user};</script>";
+    let err = compiler.compile(typed_js_src).unwrap_err();
+    assert!(matches!(err, TemplateError::Compile { .. }));
+    assert_eq!(err.span().unwrap().line, 4);
+
+    // 3. Static <script> with no dynamic expressions still compiles and renders normally
+    let static_script = "<script>const x = 42;</script>";
+    let compiled_static = compiler.compile(static_script).expect("static script ok");
+    assert_eq!(
+        render_to_string(&compiled_static, &HashMap::new(), &RenderContext::new()).unwrap(),
+        static_script
+    );
+
+    // 4. <script type="application/json">{user}</script> compiles to ScriptJsonExpr and escapes safely
+    let safe_src =
+        "---\nconst user = props.user;\n---\n<script type=\"application/json\">{user}</script>";
+    let compiled_safe = compiler.compile(safe_src).expect("json script compiles");
+    assert!(
+        compiled_safe
+            .ops
+            .iter()
+            .any(|op| matches!(op, cordis_template::IrOp::ScriptJsonExpr(_))),
+        "expected IrOp::ScriptJsonExpr in compiled ops"
+    );
+    let mut props = HashMap::new();
+    props.insert(
+        "user".to_owned(),
+        TemplateValue::from("</script><img src=x>&\u{2028}\u{2029}"),
+    );
+    let rendered = render_to_string(&compiled_safe, &props, &RenderContext::new()).expect("render");
+    assert!(rendered.contains(r"\u003c/script\u003e\u003cimg src=x\u003e\u0026\u2028\u2029"));
+    assert!(!rendered.contains("</script><img"));
+}
+
+#[test]
+fn cache_hashes_prop_schema_canonically_and_evicts_unreferenced_artifacts() {
+    let mut cache = TemplateCache::new();
+    let shared_src = "<p>{title}</p>";
+
+    // 1. Identical source with two different PropSchema definitions produces distinct hashes and artifacts
+    let mut schema_a = PropSchema::new();
+    schema_a.define_with_default("title", Some(TemplateValue::from("Alpha")));
+
+    let mut schema_b = PropSchema::new();
+    schema_b.define_with_default("title", Some(TemplateValue::from("Beta")));
+
+    let mut schema_c = PropSchema::new();
+    schema_c.define_with_default("title", Some(TemplateValue::from("Alpha")));
+    schema_c.define("subtitle");
+
+    let out_a = cache
+        .compile_and_insert_with_props("components/CardA.cordis", shared_src, schema_a.clone())
+        .expect("compile A");
+    let out_b = cache
+        .compile_and_insert_with_props("components/CardB.cordis", shared_src, schema_b)
+        .expect("compile B");
+    let out_c = cache
+        .compile_and_insert_with_props("components/CardC.cordis", shared_src, schema_c)
+        .expect("compile C");
+
+    assert_ne!(out_a.hash(), out_b.hash());
+    assert_ne!(out_a.hash(), out_c.hash());
+    assert_ne!(out_b.hash(), out_c.hash());
+    assert_eq!(cache.artifact_count(), 3);
+
+    // Rendering each produces its own schema default
+    assert_eq!(
+        render_to_string(out_a.template(), &HashMap::new(), &RenderContext::new()).unwrap(),
+        "<p>Alpha</p>"
+    );
+    assert_eq!(
+        render_to_string(out_b.template(), &HashMap::new(), &RenderContext::new()).unwrap(),
+        "<p>Beta</p>"
+    );
+
+    // Identical (source, PropSchema) deduplicates and bumps refcount to 2
+    let out_a_dup = cache
+        .compile_and_insert_with_props("components/CardADup.cordis", shared_src, schema_a)
+        .expect("dedup A");
+    assert!(matches!(out_a_dup, CacheUpdateOutcome::Deduplicated { .. }));
+    assert_eq!(out_a_dup.hash(), out_a.hash());
+    assert_eq!(cache.artifact_ref_count(&out_a.hash()), 2);
+    assert_eq!(cache.artifact_count(), 3);
+
+    // Invalidating one of the two paths keeps the shared artifact cached (refcount = 1)
+    cache.invalidate_path("components/CardA.cordis");
+    assert_eq!(cache.artifact_ref_count(&out_a.hash()), 1);
+    assert!(cache.get_by_hash(&out_a.hash()).is_some());
+
+    // Removing the second path drops refcount to 0 and immediately evicts the artifact
+    cache.remove_path("components/CardADup.cordis");
+    assert_eq!(cache.artifact_ref_count(&out_a.hash()), 0);
+    assert!(cache.get_by_hash(&out_a.hash()).is_none());
+    assert_eq!(cache.artifact_count(), 2);
+
+    // 2. Repeated reloads of a single path keep artifact_count bounded and preserve PropSchema
+    let mut reload_cache = TemplateCache::new();
+    let mut badge_schema = PropSchema::new();
+    badge_schema.define_with_default("label", Some(TemplateValue::from("DEFAULT")));
+    let initial = reload_cache
+        .compile_and_insert_with_props(
+            "components/Badge.cordis",
+            "<span>{label}</span>",
+            badge_schema,
+        )
+        .expect("initial compile");
+    let mut prev_hash = initial.hash();
+
+    for i in 1..=25 {
+        let src = format!("<span data-v=\"{i}\">{{label}}</span>");
+        let (outcome, evicted) = reload_cache
+            .reload_source("components/Badge.cordis", &src)
+            .expect("reload with preserved PropSchema");
+        assert_eq!(evicted.len(), 1);
+        assert_ne!(outcome.hash(), prev_hash);
+        assert!(
+            reload_cache.get_by_hash(&prev_hash).is_none(),
+            "superseded artifact must be evicted immediately"
+        );
+        assert_eq!(
+            reload_cache.artifact_count(),
+            1,
+            "artifact_count must stay bounded at 1 across repeated reloads"
+        );
+        // Verify preserved PropSchema still supplies default `label`
+        let html =
+            render_to_string(outcome.template(), &HashMap::new(), &RenderContext::new()).unwrap();
+        assert_eq!(html, format!("<span data-v=\"{i}\">DEFAULT</span>"));
+        prev_hash = outcome.hash();
+    }
+    reload_cache.verify_ledger().expect("ledger intact");
+
+    // 3. Optional max_artifacts capacity bound evicts oldest artifacts in O(1) amortized time
+    let mut bounded = TemplateCache::new().with_max_artifacts(2);
+    assert_eq!(bounded.max_artifacts(), Some(2));
+    for i in 0..5 {
+        bounded
+            .compile_and_insert(format!("pages/p{i}.cordis"), &format!("<p>{i}</p>"))
+            .expect("insert bounded");
+        assert!(bounded.artifact_count() <= 2);
+    }
+    assert_eq!(bounded.artifact_count(), 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn template_watcher_refreshes_and_removes_live_component_snapshots() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use cordis_fs::{Fs, MemoryFs, WatchEvent, WatchEventKind, WatchOptions, Watcher};
+    use cordis_template::TemplateWatcher;
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cordis_tpl_watcher_hmr_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let card_path = temp_dir.join("Card.cordis");
+
+    let v1_src = "<section class=\"v1\"><h1>{title}</h1><em>{badge}</em></section>";
+    std::fs::write(&card_path, v1_src).expect("write v1 component");
+
+    let service = TemplateService::new();
+    let mut card_schema = PropSchema::new();
+    card_schema.define("title");
+    card_schema.define_with_default("badge", Some(TemplateValue::from("stable")));
+
+    let reg = service
+        .register_component("Card", &card_path, v1_src, card_schema)
+        .expect("register Card component");
+    let v1_hash = reg.hash();
+
+    service
+        .register_template(
+            "pages/home.cordis",
+            "<main><Card title=\"Cordis\" /></main>",
+        )
+        .expect("register home page");
+
+    let res_v1 = service
+        .render("pages/home.cordis", &HashMap::new())
+        .expect("render v1");
+    assert_eq!(
+        res_v1.html,
+        "<main><section class=\"v1\"><h1>Cordis</h1><em>stable</em></section></main>"
+    );
+
+    let ctx_before = service.render_context();
+
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("mem:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+    let watcher: Arc<Watcher> = fs
+        .watch(
+            "mem:///watch",
+            WatchOptions {
+                filter: None,
+                debounce_ms: Some(10),
+            },
+        )
+        .expect("watch");
+    let _tw = TemplateWatcher::attach_service(Arc::clone(&watcher), &service, None);
+
+    // 1. Modify Card.cordis on disk and emit Modify event -> live <Card /> updates with preserved PropSchema
+    let v2_src = "<article class=\"v2\"><h2>{title}</h2><strong>{badge}</strong></article>";
+    std::fs::write(&card_path, v2_src).expect("write v2 component");
+    let card_url = watcher
+        .url()
+        .join(&format!("file://{}", card_path.display()))
+        .expect("file url");
+    watcher.emit_event(WatchEvent {
+        url: card_url.clone(),
+        kind: WatchEventKind::Modify,
+    });
+
+    let res_v2 = service
+        .render("pages/home.cordis", &HashMap::new())
+        .expect("render v2");
+    assert_eq!(
+        res_v2.html,
+        "<main><article class=\"v2\"><h2>Cordis</h2><strong>stable</strong></article></main>"
+    );
+
+    // Earlier snapshot remains isolated while new render_context sees updated Arc
+    let ctx_after = service.render_context();
+    assert!(!Arc::ptr_eq(&ctx_before.components, &ctx_after.components));
+    assert!(service.get_by_hash(&v1_hash).is_none());
+
+    // 2. Remove Card.cordis and emit Remove event -> component is evicted from ComponentLibrary
+    std::fs::remove_file(&card_path).expect("remove component file");
+    watcher.emit_event(WatchEvent {
+        url: card_url,
+        kind: WatchEventKind::Remove,
+    });
+
+    let err = service
+        .render("pages/home.cordis", &HashMap::new())
+        .unwrap_err();
+    assert!(
+        matches!(err, TemplateError::Render(ref msg) if msg.contains("Card")),
+        "expected unregistered component error after removal, got {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

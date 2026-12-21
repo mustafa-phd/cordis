@@ -84,6 +84,92 @@ impl TemplateResponse {
     }
 }
 
+/// Shared copy-on-write component snapshot and `TemplateId -> Vec<String>` index
+/// linking [`TemplateService`] with its [`TemplateCache`] for live HMR component refreshes.
+pub(crate) struct ComponentRegistryLink {
+    components: Arc<RwLock<Arc<ComponentLibrary>>>,
+    id_to_names: RwLock<HashMap<TemplateId, Vec<String>>>,
+    name_to_id: RwLock<HashMap<String, TemplateId>>,
+}
+
+impl ComponentRegistryLink {
+    pub(crate) fn new(components: Arc<RwLock<Arc<ComponentLibrary>>>) -> Self {
+        Self {
+            components,
+            id_to_names: RwLock::new(HashMap::new()),
+            name_to_id: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn register(&self, id: TemplateId, name: String, template: Arc<CompiledTemplate>) {
+        {
+            let mut id_map = self.id_to_names.write().unwrap_or_else(|e| e.into_inner());
+            let mut name_map = self.name_to_id.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev_id) = name_map.insert(name.clone(), id)
+                && prev_id != id
+                && let Some(prev_names) = id_map.get_mut(&prev_id)
+            {
+                prev_names.retain(|n| n != &name);
+                if prev_names.is_empty() {
+                    id_map.remove(&prev_id);
+                }
+            }
+            let names = id_map.entry(id).or_default();
+            if !names.iter().any(|existing| existing == &name) {
+                names.push(name.clone());
+            }
+        }
+        let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut *guard).register(name, template);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn refresh_template(&self, id: TemplateId, template: &Arc<CompiledTemplate>) {
+        let names = {
+            self.id_to_names
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .cloned()
+        };
+        if let Some(names) = names
+            && !names.is_empty()
+        {
+            let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
+            let lib = Arc::make_mut(&mut *guard);
+            for name in names {
+                lib.register(name, Arc::clone(template));
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn remove_template(&self, id: TemplateId) {
+        let removed = {
+            let mut id_map = self.id_to_names.write().unwrap_or_else(|e| e.into_inner());
+            let names = id_map.remove(&id);
+            if let Some(ref names) = names {
+                let mut name_map = self.name_to_id.write().unwrap_or_else(|e| e.into_inner());
+                for name in names {
+                    if name_map.get(name) == Some(&id) {
+                        name_map.remove(name);
+                    }
+                }
+            }
+            names
+        };
+        if let Some(names) = removed
+            && !names.is_empty()
+        {
+            let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
+            let lib = Arc::make_mut(&mut *guard);
+            for name in names {
+                lib.remove(&name);
+            }
+        }
+    }
+}
+
 /// Core `std:template` service registered on a Cordis [`Context`].
 ///
 /// Unifies the zero-regex Astro parser, frontmatter bytecode VM, flat IR component
@@ -91,7 +177,8 @@ impl TemplateResponse {
 /// `IntegrityLedger`.
 pub struct TemplateService {
     cache: Arc<RwLock<TemplateCache>>,
-    components: RwLock<Arc<ComponentLibrary>>,
+    components: Arc<RwLock<Arc<ComponentLibrary>>>,
+    component_link: Arc<ComponentRegistryLink>,
     hosts: RwLock<Arc<HostRegistry>>,
     bytecode_cache: Arc<BytecodeCache>,
     limits: VmLimits,
@@ -116,13 +203,18 @@ impl TemplateService {
         let compiler = TemplateCompiler::new()
             .with_limits(config.limits)
             .with_bytecode_cache(Arc::clone(&bytecode_cache));
-        let mut cache = TemplateCache::new().with_compiler(compiler);
+        let components = Arc::new(RwLock::new(Arc::new(ComponentLibrary::new())));
+        let component_link = Arc::new(ComponentRegistryLink::new(Arc::clone(&components)));
+        let mut cache = TemplateCache::new()
+            .with_compiler(compiler)
+            .with_component_link(Arc::clone(&component_link));
         if let Some(pk) = config.public_key {
             cache = cache.with_public_key(pk);
         }
         Self {
             cache: Arc::new(RwLock::new(cache)),
-            components: RwLock::new(Arc::new(ComponentLibrary::new())),
+            components,
+            component_link,
             hosts: RwLock::new(Arc::new(HostRegistry::new())),
             bytecode_cache,
             limits: config.limits,
@@ -176,8 +268,8 @@ impl TemplateService {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .compile_and_insert_with_props(path, source, prop_schema)?;
-        let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
-        Arc::make_mut(&mut *guard).register(name, Arc::clone(outcome.template()));
+        self.component_link
+            .register(outcome.id(), name.into(), Arc::clone(outcome.template()));
         Ok(outcome)
     }
 

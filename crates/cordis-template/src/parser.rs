@@ -987,7 +987,7 @@ impl<'a> HtmlParser<'a> {
         }
         if !is_component && !self_closing && tag_owned.eq_ignore_ascii_case("script") {
             let is_script_json = is_json_script_attrs(&attrs);
-            let parts = self.parse_raw_text_body(&tag_owned, is_script_json, open_span)?;
+            let parts = self.parse_raw_text_body(&tag_owned, true, open_span)?;
             return Ok(TemplateNode::RawTextElement {
                 tag: tag_owned,
                 attrs,

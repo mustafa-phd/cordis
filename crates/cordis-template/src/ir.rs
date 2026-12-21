@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cordis_core::integrity::{Blake3Hash, blake3_hash, blake3_hash_postcard};
+use cordis_core::integrity::{Blake3Hash, Blake3Hasher, blake3_hash, blake3_hash_postcard};
 use cordis_ssr::{ClientDirective, escape_attr, is_void_tag};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,71 @@ use crate::vm::{
 
 /// Canonical key for the default unnamed `<slot />`.
 pub const DEFAULT_SLOT: &str = "";
+
+/// Domain separator for BLAKE3 template cache keys binding source bytes and [`PropSchema`].
+pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-source-props-v1";
+
+/// Deterministic, canonical `postcard`-serializable view of a [`TemplateValue`] with
+/// sorted map keys so hashing does not depend on `HashMap` iteration order.
+#[derive(Serialize)]
+enum CanonicalTemplateValue<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    String(&'a str),
+    List(Vec<CanonicalTemplateValue<'a>>),
+    Map(Vec<(&'a str, CanonicalTemplateValue<'a>)>),
+}
+
+impl<'a> CanonicalTemplateValue<'a> {
+    fn from_value(value: &'a TemplateValue) -> Self {
+        match value {
+            TemplateValue::Null => Self::Null,
+            TemplateValue::Bool(b) => Self::Bool(*b),
+            TemplateValue::Int(n) => Self::Int(*n),
+            TemplateValue::Float(f) => Self::Float(f.to_bits()),
+            TemplateValue::String(s) => Self::String(s.as_str()),
+            TemplateValue::List(items) => Self::List(items.iter().map(Self::from_value).collect()),
+            TemplateValue::Map(map) => {
+                let mut entries: Vec<(&'a str, Self)> = map
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), Self::from_value(v)))
+                    .collect();
+                entries.sort_unstable_by_key(|(a, _)| *a);
+                Self::Map(entries)
+            }
+        }
+    }
+}
+
+fn encode_canonical_prop_schema(prop_schema: &PropSchema) -> Vec<u8> {
+    let canonical_defaults: Vec<Option<CanonicalTemplateValue<'_>>> = prop_schema
+        .defaults
+        .iter()
+        .map(|opt| opt.as_ref().map(CanonicalTemplateValue::from_value))
+        .collect();
+    postcard::to_allocvec(&(&prop_schema.names, &canonical_defaults)).unwrap_or_default()
+}
+
+/// Computes the canonical content-addressed BLAKE3 digest for `(source, prop_schema)`.
+///
+/// For empty [`PropSchema`] definitions this returns `blake3_hash(source.as_bytes())`;
+/// when props are declared it hashes `source` and canonical `postcard`-encoded
+/// [`PropSchema`] bytes with [`TEMPLATE_HASH_DOMAIN`] separation so identical source
+/// compiled with different prop schemas produces distinct cache keys.
+pub fn compute_template_hash(source: &str, prop_schema: &PropSchema) -> Blake3Hash {
+    if prop_schema.is_empty() {
+        return blake3_hash(source.as_bytes());
+    }
+    let canonical_props = encode_canonical_prop_schema(prop_schema);
+    let mut hasher = Blake3Hasher::new();
+    hasher.update(TEMPLATE_HASH_DOMAIN);
+    hasher.update(&[0u8]);
+    hasher.update_len_prefixed(source.as_bytes());
+    hasher.update_len_prefixed(&canonical_props);
+    hasher.finalize()
+}
 
 /// Dense O(1) integer-indexed prop schema for a compiled component.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -345,7 +410,7 @@ impl TemplateCompiler {
         source: &str,
         prop_schema: PropSchema,
     ) -> Result<CompiledTemplate, TemplateError> {
-        let hash = blake3_hash(source.as_bytes());
+        let hash = compute_template_hash(source, &prop_schema);
         let split = split_frontmatter(source)?;
 
         // Slot 0 = `props`, slots 1..=N = declared prop names
@@ -588,15 +653,15 @@ impl<'a> IrBuilder<'a> {
                     match part {
                         RawTextPart::Static(s) => Self::push_static(ops, s),
                         RawTextPart::Expr { expr, span } => {
-                            let compiled =
-                                compile_expression(expr, &self.slot_map, *span, &self.limits)?;
                             if *is_script_json {
+                                let compiled =
+                                    compile_expression(expr, &self.slot_map, *span, &self.limits)?;
                                 ops.push(IrOp::ScriptJsonExpr(compiled));
                             } else {
-                                ops.push(IrOp::TextExpr {
-                                    expr: compiled,
-                                    in_template: self.in_template_depth > 0,
-                                });
+                                return Err(TemplateError::compile(
+                                    "dynamic expressions are not allowed inside non-JSON `<script>` elements; use `<script type=\"application/json\">` to serialize data safely",
+                                    *span,
+                                ));
                             }
                         }
                     }

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use cordis_fs::{Fs, FsResult, PathInput, WatchEvent, WatchEventKind, WatchOptions, Watcher};
 
 use crate::cache::{TemplateCache, TemplateId};
+use crate::service::TemplateService;
 
 /// Default debounce window in milliseconds for template file watch events.
 pub const DEFAULT_TEMPLATE_DEBOUNCE_MS: u64 = 50;
@@ -67,6 +68,28 @@ impl TemplateWatcher {
         }
     }
 
+    /// Starts watching `root` on `fs` for a [`TemplateService`], updating both its
+    /// [`TemplateCache`] and copy-on-write `ComponentLibrary` snapshots on reload/removal.
+    pub fn watch_service(
+        fs: &Fs,
+        root: impl Into<PathInput>,
+        service: &TemplateService,
+        debounce_ms: Option<u64>,
+        on_invalidation: Option<InvalidationListener>,
+    ) -> FsResult<Self> {
+        Self::watch(fs, root, service.cache(), debounce_ms, on_invalidation)
+    }
+
+    /// Attaches targeted invalidation and live component snapshot refresh handling
+    /// to an existing [`cordis_fs::Watcher`] for `service`.
+    pub fn attach_service(
+        watcher: Arc<Watcher>,
+        service: &TemplateService,
+        on_invalidation: Option<InvalidationListener>,
+    ) -> Self {
+        Self::attach(watcher, service.cache(), on_invalidation)
+    }
+
     /// Borrows the underlying [`cordis_fs::Watcher`].
     #[inline]
     pub fn watcher(&self) -> &Arc<Watcher> {
@@ -112,25 +135,45 @@ fn handle_watch_event(
         return;
     }
 
-    let invalidated = {
+    let (invalidated, component_link, reloaded, removed_id) = {
         let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        let component_link = guard.component_link();
         match event.kind {
-            WatchEventKind::Remove => guard.remove_path(&path),
+            WatchEventKind::Remove => {
+                let removed_id = guard.id_for_path(&path);
+                let evicted = guard.remove_path(&path);
+                (evicted, component_link, None, removed_id)
+            }
             WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => {
                 // Attempt to read updated source from disk when file:// exists so unchanged
                 // Blake3Hash saves skip invalidation; otherwise perform targeted invalidation.
                 if let Ok(source) = std::fs::read_to_string(&path) {
                     match guard.reload_source(&path, &source) {
-                        Ok((_, evicted)) => evicted,
-                        Err(_) => guard.invalidate_path(&path),
+                        Ok((outcome, evicted)) => (
+                            evicted,
+                            component_link,
+                            Some((outcome.id(), Arc::clone(outcome.template()))),
+                            None,
+                        ),
+                        Err(_) => (guard.invalidate_path(&path), component_link, None, None),
                     }
                 } else {
-                    guard.invalidate_path(&path)
+                    (guard.invalidate_path(&path), component_link, None, None)
                 }
             }
-            WatchEventKind::CreateDir | WatchEventKind::RemoveDir => Vec::new(),
+            WatchEventKind::CreateDir | WatchEventKind::RemoveDir => {
+                (Vec::new(), component_link, None, None)
+            }
         }
     };
+
+    if let Some(link) = component_link {
+        if let Some(id) = removed_id {
+            link.remove_template(id);
+        } else if let Some((id, template)) = reloaded {
+            link.refresh_template(id, &template);
+        }
+    }
 
     if let Some(listener) = on_invalidation {
         listener(TemplateWatchInvalidation {

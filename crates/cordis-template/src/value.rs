@@ -206,10 +206,19 @@ impl TemplateValue {
         Ok(total)
     }
 
+    /// Computes the deep allocation weight of this value using a non-recursive iterative walk,
+    /// stopping early once the running total exceeds `cap`.
+    ///
+    /// Returns a value `<= cap` when within budget, or a value `> cap` as soon as the cap is exceeded.
+    #[inline]
+    pub fn alloc_weight_capped(&self, cap: usize) -> usize {
+        self.alloc_weight_bounded(cap).unwrap_or_else(|over| over)
+    }
+
     /// Estimates the deep allocation weight (number of nested elements and string/key bytes)
     /// of this value for VM allocation budget enforcement.
     pub fn alloc_weight(&self) -> usize {
-        self.alloc_weight_bounded(usize::MAX).unwrap_or(usize::MAX)
+        self.alloc_weight_capped(usize::MAX)
     }
 }
 
