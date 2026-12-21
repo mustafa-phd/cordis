@@ -24,6 +24,53 @@ use crate::state::{diff_state_with_root, StateDiff};
 /// Default inactivity timeout for package manager install subprocesses (10 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
+const READ_STATE_MAX_RETRIES: usize = 5;
+const READ_STATE_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+
+fn is_transient_lock_error(err: &ReaderError) -> bool {
+    let ReaderError::Io(io_err) = err else {
+        return false;
+    };
+    if io_err.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        io_err.raw_os_error(),
+        Some(libc::EBUSY | libc::EAGAIN | libc::ETXTBSY)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(io_err.raw_os_error(), Some(32 | 33 | 170)) {
+        return true;
+    }
+    false
+}
+
+async fn retry_transient_lock<T, F, Fut>(
+    max_retries: usize,
+    base_delay: Duration,
+    mut op: F,
+) -> Result<T, ReaderError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ReaderError>>,
+{
+    let mut attempt = 0;
+    loop {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(err) if attempt < max_retries && is_transient_lock_error(&err) => {
+                attempt += 1;
+                let delay = base_delay.saturating_mul(attempt as u32);
+                tokio::time::sleep(delay).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Configuration for [`PackageManager`].
 #[derive(Clone)]
 pub struct PackageManagerConfig {
@@ -222,7 +269,7 @@ impl PackageManager {
         if let Some(ref agent) = *guard {
             return Ok(agent.clone());
         }
-        let detected = detect_agent(&self.root, env).await?;
+        let detected = detect_agent(&self.root, env, Some(self.config.timeout)).await?;
         *guard = Some(detected.clone());
         Ok(detected)
     }
@@ -324,7 +371,11 @@ impl PackageManager {
                 &run_opts,
             )
             .await?;
-            let after = agent.read_state().await?;
+            let after =
+                retry_transient_lock(READ_STATE_MAX_RETRIES, READ_STATE_RETRY_BASE_DELAY, || {
+                    agent.read_state()
+                })
+                .await?;
             let diff = diff_state_with_root(&self.root, &before, &after);
             Ok(InstallResult {
                 agent: agent.info.clone(),
@@ -454,6 +505,118 @@ mod tests {
 
         // Verify cache invalidation works
         pm.invalidate_cache().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retries_transient_lock_errors_and_fails_fast_on_permanent_errors() {
+        // Succeeds after transient WouldBlock / EBUSY errors
+        let mut attempts = 0usize;
+        let res = retry_transient_lock(3, Duration::from_millis(1), || {
+            attempts += 1;
+            async move {
+                if attempts < 3 {
+                    #[cfg(unix)]
+                    let err = std::io::Error::from_raw_os_error(libc::EBUSY);
+                    #[cfg(not(unix))]
+                    let err = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+                    Err(ReaderError::Io(err))
+                } else {
+                    Ok(42usize)
+                }
+            }
+        })
+        .await;
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(attempts, 3);
+
+        // Fails fast on JSON parse error without retrying
+        let mut parse_attempts = 0usize;
+        let parse_err = retry_transient_lock(3, Duration::from_millis(1), || {
+            parse_attempts += 1;
+            async move {
+                let err = crate::json::from_str::<String>("{bad").unwrap_err();
+                Err::<(), ReaderError>(ReaderError::Json(err))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(parse_err, ReaderError::Json(_)));
+        assert_eq!(parse_attempts, 1);
+
+        // Fails fast on permanent PermissionDenied error without retrying
+        let mut perm_attempts = 0usize;
+        let perm_err = retry_transient_lock(3, Duration::from_millis(1), || {
+            perm_attempts += 1;
+            async move {
+                Err::<(), ReaderError>(ReaderError::Io(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                )))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(perm_err, ReaderError::Io(_)));
+        assert_eq!(perm_attempts, 1);
+
+        // Stops after max_retries on persistent transient error
+        let mut busy_attempts = 0usize;
+        let busy_err = retry_transient_lock(2, Duration::from_millis(1), || {
+            busy_attempts += 1;
+            async move {
+                Err::<(), ReaderError>(ReaderError::Io(std::io::Error::from(
+                    std::io::ErrorKind::WouldBlock,
+                )))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(busy_err, ReaderError::Io(_)));
+        assert_eq!(busy_attempts, 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn propagates_configured_timeout_to_agent_probes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-probe-timeout-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"npm@10.9.0"}"#,
+        )
+        .unwrap();
+
+        let mock_npm = bin_dir.join("npm");
+        std::fs::write(&mock_npm, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&mock_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        let old_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".into(), format!("{}:{old_path}", bin_dir.display()));
+        invalidate_which_cache();
+
+        let config = PackageManagerConfig {
+            timeout: Duration::from_millis(150),
+            env: Some(env),
+            ..PackageManagerConfig::default()
+        };
+        let pm = PackageManager::new(&dir, config).await.unwrap();
+        let err = pm.agent().await.unwrap_err();
+        match err {
+            PackageManagerError::Agent(AgentError::Run(run_err)) => {
+                assert!(run_err.timed_out);
+                assert!(run_err.message.contains("--version"));
+            }
+            other => panic!("expected AgentError::Run timeout, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

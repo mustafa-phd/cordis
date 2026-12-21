@@ -19,8 +19,6 @@ use crate::readers::{
 use crate::state::InstallState;
 use crate::version::is_in_range;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Package manager CLI binary name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -300,9 +298,9 @@ fn last_line_trimmed(stdout: &str) -> String {
         .to_string()
 }
 
-fn probe_options(root: &Path, env: &Env) -> RunOptions {
+fn probe_options(root: &Path, env: &Env, timeout: Option<Duration>) -> RunOptions {
     let mut opts = RunOptions::new(root, env.clone());
-    opts.timeout = Some(PROBE_TIMEOUT);
+    opts.timeout = timeout;
     opts
 }
 
@@ -311,11 +309,12 @@ async fn get_config(
     root: &Path,
     env: &Env,
     key: &str,
+    timeout: Option<Duration>,
 ) -> Result<String, RunError> {
     let res = run(
         executable,
         &["config", "get", key],
-        &probe_options(root, env),
+        &probe_options(root, env, timeout),
     )
     .await?;
     Ok(last_line_trimmed(&res.stdout))
@@ -402,7 +401,11 @@ fn parse_yarn_classic_layout(
 
 /// Detect the active package manager, verify its version, and probe its layout configuration
 /// concurrently with `--version`.
-pub async fn detect_agent(root: &Path, env: &Env) -> Result<Agent, AgentError> {
+pub async fn detect_agent(
+    root: &Path,
+    env: &Env,
+    timeout: Option<Duration>,
+) -> Result<Agent, AgentError> {
     let manifest_path = resolve_path(root, "package.json");
     let manifest_text = tokio::fs::read_to_string(&manifest_path).await?;
     let manifest = ManifestValue::parse_json(&manifest_text)?;
@@ -443,7 +446,7 @@ pub async fn detect_agent(root: &Path, env: &Env) -> Result<Agent, AgentError> {
         }
     };
 
-    let probe_opts = probe_options(root, env);
+    let probe_opts = probe_options(root, env, timeout);
     let version_fut = run(&executable, &["--version"], &probe_opts);
 
     let (version_res, layout_res): (
@@ -451,7 +454,7 @@ pub async fn detect_agent(root: &Path, env: &Env) -> Result<Agent, AgentError> {
         Result<(AgentLayout, StateReaderKind), AgentError>,
     ) = match kind {
         AgentKind::Npm => {
-            let cfg_fut = get_config(&executable, root, env, "install-strategy");
+            let cfg_fut = get_config(&executable, root, env, "install-strategy", timeout);
             let (v, cfg) = join(version_fut, cfg_fut).await;
             let layout = cfg.map_err(AgentError::from).and_then(|val| {
                 if val == "hoisted" {
@@ -465,8 +468,14 @@ pub async fn detect_agent(root: &Path, env: &Env) -> Result<Agent, AgentError> {
             (v, layout)
         }
         AgentKind::Pnpm => {
-            let linker_fut = get_config(&executable, root, env, "node-linker");
-            let gvs_fut = get_config(&executable, root, env, "enable-global-virtual-store");
+            let linker_fut = get_config(&executable, root, env, "node-linker", timeout);
+            let gvs_fut = get_config(
+                &executable,
+                root,
+                env,
+                "enable-global-virtual-store",
+                timeout,
+            );
             let (v, (linker, gvs)) = join(version_fut, join(linker_fut, gvs_fut)).await;
             let layout = linker.map_err(AgentError::from).and_then(|raw_linker| {
                 let effective = if raw_linker == "undefined" || raw_linker.is_empty() {
@@ -527,8 +536,8 @@ pub async fn detect_agent(root: &Path, env: &Env) -> Result<Agent, AgentError> {
             (v, layout)
         }
         AgentKind::YarnBerry => {
-            let linker_fut = get_config(&executable, root, env, "nodeLinker");
-            let state_fut = get_config(&executable, root, env, "installStatePath");
+            let linker_fut = get_config(&executable, root, env, "nodeLinker", timeout);
+            let state_fut = get_config(&executable, root, env, "installStatePath", timeout);
             let (v, (linker, state_path)) = join(version_fut, join(linker_fut, state_fut)).await;
             let layout = linker.map_err(AgentError::from).and_then(|val| match val.as_str() {
                 "node-modules" => Ok((AgentLayout::Hoisted, StateReaderKind::YarnBerryHoisted)),
@@ -658,10 +667,59 @@ mod tests {
         env.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
         crate::process::invalidate_which_cache();
 
-        let agent = detect_agent(&dir, &env).await.unwrap();
+        let agent = detect_agent(&dir, &env, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
         assert_eq!(agent.info.kind, AgentKind::Pnpm);
         assert_eq!(agent.info.version, "10.33.0");
         assert_eq!(agent.info.layout, AgentLayout::Isolated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enforces_configured_probe_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-agent-timeout-test-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"npm@10.9.0"}"#,
+        )
+        .unwrap();
+
+        let mock_npm = bin_dir.join("npm");
+        std::fs::write(
+            &mock_npm,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo '10.9.0'; exit 0; fi\n\
+             exec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = crate::process::create_env(None);
+        let old_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".into(), format!("{}:{old_path}", bin_dir.display()));
+        crate::process::invalidate_which_cache();
+
+        let err = detect_agent(&dir, &env, Some(Duration::from_millis(150)))
+            .await
+            .unwrap_err();
+        match err {
+            AgentError::Run(run_err) => {
+                assert!(run_err.timed_out);
+                assert!(run_err.message.contains("config get install-strategy"));
+            }
+            other => panic!("expected AgentError::Run timeout, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
