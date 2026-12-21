@@ -1,7 +1,7 @@
 //! Install state helpers and deterministic state diffing.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -125,6 +125,45 @@ pub struct PackageState {
     pub resolution: String,
     pub local: bool,
     pub realpath: String,
+}
+
+/// Immutable, pre-sorted index of installed packages supporting O(1) lookup by package name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageIndex {
+    packages: Vec<PackageState>,
+    by_name: HashMap<String, usize>,
+}
+
+impl PackageIndex {
+    /// Build a deterministic [`PackageIndex`] from an [`InstallState`].
+    ///
+    /// Entries are sorted once by `(name, realpath)`. When multiple installed packages share the
+    /// same `name`, [`Self::get_by_name`] resolves to the entry with the lowest `realpath`.
+    pub fn from_state(state: InstallState) -> Self {
+        let mut packages: Vec<PackageState> = state.into_values().collect();
+        packages.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.realpath.cmp(&b.realpath))
+        });
+
+        let mut by_name = HashMap::with_capacity(packages.len());
+        for (idx, pkg) in packages.iter().enumerate() {
+            by_name.entry(pkg.name.clone()).or_insert(idx);
+        }
+
+        Self { packages, by_name }
+    }
+
+    /// Look up an installed package by `name` in O(1) time.
+    pub fn get_by_name(&self, name: &str) -> Option<&PackageState> {
+        self.by_name.get(name).map(|&idx| &self.packages[idx])
+    }
+
+    /// Return all indexed packages pre-sorted by `(name, realpath)`.
+    pub fn packages(&self) -> &[PackageState] {
+        &self.packages
+    }
 }
 
 /// A package added, removed, or updated at a relative location.
@@ -438,5 +477,64 @@ mod tests {
         assert!(empty.added.is_empty());
         assert!(empty.removed.is_empty());
         assert!(empty.updated.is_empty());
+    }
+
+    #[test]
+    fn package_index_sorts_deterministically_and_picks_lowest_realpath_for_duplicates() {
+        let mut state = InstallState::new();
+        state.insert(
+            "node_modules/zeta".into(),
+            pkg("zeta", "sha-z", "/proj/node_modules/zeta", false),
+        );
+        state.insert(
+            "node_modules/dup".into(),
+            pkg("dup", "sha-2", "/proj/node_modules/b/dup", false),
+        );
+        state.insert(
+            "node_modules/nested/node_modules/dup".into(),
+            pkg("dup", "sha-1", "/proj/node_modules/a/dup", false),
+        );
+        state.insert(
+            "node_modules/other/node_modules/dup".into(),
+            pkg("dup", "sha-3", "/proj/node_modules/c/dup", false),
+        );
+        state.insert(
+            "node_modules/@scope/alpha".into(),
+            pkg(
+                "@scope/alpha",
+                "sha-a",
+                "/proj/node_modules/@scope/alpha",
+                false,
+            ),
+        );
+
+        let index = PackageIndex::from_state(state);
+
+        let ordered: Vec<(&str, &str)> = index
+            .packages()
+            .iter()
+            .map(|p| (p.name.as_str(), p.realpath.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("@scope/alpha", "/proj/node_modules/@scope/alpha"),
+                ("dup", "/proj/node_modules/a/dup"),
+                ("dup", "/proj/node_modules/b/dup"),
+                ("dup", "/proj/node_modules/c/dup"),
+                ("zeta", "/proj/node_modules/zeta"),
+            ]
+        );
+
+        let dup = index.get_by_name("dup").expect("dup should be indexed");
+        assert_eq!(dup.realpath, "/proj/node_modules/a/dup");
+        assert_eq!(dup.resolution, "sha-1");
+
+        let alpha = index
+            .get_by_name("@scope/alpha")
+            .expect("@scope/alpha should be indexed");
+        assert_eq!(alpha.realpath, "/proj/node_modules/@scope/alpha");
+
+        assert!(index.get_by_name("nonexistent").is_none());
     }
 }

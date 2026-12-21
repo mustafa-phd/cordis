@@ -4,9 +4,10 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::agent::{Agent, AgentError, AgentInfo, detect_agent};
 use crate::backup::FileBackup;
@@ -18,8 +19,8 @@ use crate::process::{
     CancellationToken, DEFAULT_OUTPUT_LIMIT, OutputCallback, RunError, RunOptions, create_env,
     invalidate_which_cache, run,
 };
-use crate::readers::ReaderError;
-use crate::state::{StateDiff, diff_state_with_root};
+use crate::readers::{ReaderError, read_npm_state};
+use crate::state::{InstallState, PackageIndex, StateDiff, diff_state_with_root};
 
 /// Default inactivity timeout for package manager install subprocesses (10 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -234,6 +235,7 @@ pub struct PackageManager {
     root: PathBuf,
     config: PackageManagerConfig,
     cached_agent: Mutex<Option<Agent>>,
+    cached_index: RwLock<Option<Arc<PackageIndex>>>,
     install_queue: Mutex<()>,
 }
 
@@ -248,6 +250,7 @@ impl PackageManager {
             root,
             config,
             cached_agent: Mutex::new(None),
+            cached_index: RwLock::new(None),
             install_queue: Mutex::new(()),
         })
     }
@@ -257,10 +260,10 @@ impl PackageManager {
         &self.root
     }
 
-    /// Invalidate cached agent detection and `which` lookup caches.
+    /// Invalidate cached agent detection, package index, and `which` lookup caches.
     pub async fn invalidate_cache(&self) {
-        let mut guard = self.cached_agent.lock().await;
-        *guard = None;
+        *self.cached_agent.lock().await = None;
+        *self.cached_index.write().await = None;
         invalidate_which_cache();
     }
 
@@ -278,6 +281,31 @@ impl PackageManager {
     pub async fn agent(&self) -> Result<AgentInfo, PackageManagerError> {
         let env = create_env(self.config.env.as_ref());
         Ok(self.resolve_agent(&env).await?.info)
+    }
+
+    /// Return the cached [`PackageIndex`] for this workspace, loading and indexing lockfile state
+    /// on cache misses via double-checked locking.
+    pub async fn package_index(&self) -> Result<Arc<PackageIndex>, PackageManagerError> {
+        if let Some(index) = self.cached_index.read().await.as_ref() {
+            return Ok(Arc::clone(index));
+        }
+
+        let mut guard = self.cached_index.write().await;
+        if let Some(index) = guard.as_ref() {
+            return Ok(Arc::clone(index));
+        }
+
+        let env = create_env(self.config.env.as_ref());
+        let state = match self.resolve_agent(&env).await {
+            Ok(agent) => match agent.read_state().await {
+                Ok(state) => state,
+                Err(_) => read_npm_state(self.root()).await?,
+            },
+            Err(_) => read_npm_state(self.root()).await?,
+        };
+        let index = Arc::new(PackageIndex::from_state(state));
+        *guard = Some(Arc::clone(&index));
+        Ok(index)
     }
 
     /// Apply dependency changes to `package.json` and run the package manager install.
@@ -361,7 +389,7 @@ impl PackageManager {
             on_output: self.config.on_output.clone(),
         };
 
-        let install_attempt: Result<InstallResult, PackageManagerError> = async {
+        let install_attempt: Result<(InstallResult, InstallState), PackageManagerError> = async {
             apply_changes(&mut manifest, changes);
             let updated_text = stringify_manifest(&manifest, &original)?;
             tokio::fs::write(&manifest_path, updated_text).await?;
@@ -377,16 +405,23 @@ impl PackageManager {
                 })
                 .await?;
             let diff = diff_state_with_root(&self.root, &before, &after);
-            Ok(InstallResult {
-                agent: agent.info.clone(),
-                diff,
-            })
+            Ok((
+                InstallResult {
+                    agent: agent.info.clone(),
+                    diff,
+                },
+                after,
+            ))
         }
         .await;
 
         match install_attempt {
-            Ok(res) => Ok(res),
+            Ok((res, after)) => {
+                *self.cached_index.write().await = Some(Arc::new(PackageIndex::from_state(after)));
+                Ok(res)
+            }
             Err(install_err) => {
+                *self.cached_index.write().await = None;
                 let recover_opts = RunOptions {
                     cwd: self.root.clone(),
                     env,
@@ -617,6 +652,202 @@ mod tests {
             }
             other => panic!("expected AgentError::Run timeout, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn caches_package_index_and_refreshes_on_invalidate_and_install() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-index-cache-{}-{seq}",
+            std::process::id()
+        ));
+        let bin_dir = dir.join("bin");
+        let nm_dir = dir.join("node_modules");
+        let pkg_a_dir = nm_dir.join("alpha");
+        let pkg_b_dir = nm_dir.join("beta");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&pkg_a_dir).unwrap();
+        std::fs::create_dir_all(&pkg_b_dir).unwrap();
+
+        std::fs::write(
+            dir.join("package.json"),
+            "{\n  \"name\": \"demo\",\n  \"packageManager\": \"npm@10.9.0\",\n  \"dependencies\": {\n    \"alpha\": \"1.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{\"lockfileVersion\":3}\n").unwrap();
+        std::fs::write(
+            pkg_a_dir.join("package.json"),
+            r#"{"name":"alpha","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_b_dir.join("package.json"),
+            r#"{"name":"beta","version":"2.0.0"}"#,
+        )
+        .unwrap();
+
+        let lock_v1 = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/alpha": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz",
+      "integrity": "sha512-alpha1"
+    }
+  }
+}"#;
+        let lock_v2 = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/alpha": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz",
+      "integrity": "sha512-alpha1"
+    },
+    "node_modules/beta": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/beta/-/beta-2.0.0.tgz",
+      "integrity": "sha512-beta2"
+    }
+  }
+}"#;
+        std::fs::write(nm_dir.join(".package-lock.json"), lock_v1).unwrap();
+
+        let fail_flag = dir.join("fail-install");
+        let mock_npm = bin_dir.join("npm");
+        std::fs::write(
+            &mock_npm,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then echo '10.9.0'; exit 0; fi\n\
+                 if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ]; then echo 'hoisted'; exit 0; fi\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"--prefer-offline\" ]; then exit 0; fi\n\
+                 done\n\
+                 if [ -f \"{}\" ]; then echo 'forced failure' >&2; exit 1; fi\n\
+                 cat <<'EOF' > node_modules/.package-lock.json\n{}\nEOF\n\
+                 exit 0\n",
+                fail_flag.display(),
+                lock_v2
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = create_env(None);
+        let old_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".into(), format!("{}:{old_path}", bin_dir.display()));
+        invalidate_which_cache();
+
+        let config = PackageManagerConfig {
+            env: Some(env),
+            ..PackageManagerConfig::default()
+        };
+        let pm = PackageManager::new(&dir, config).await.unwrap();
+
+        // 1. First load populates cache; second call reuses exact same Arc<PackageIndex>.
+        let idx1 = pm.package_index().await.unwrap();
+        assert!(idx1.get_by_name("alpha").is_some());
+        assert!(idx1.get_by_name("beta").is_none());
+
+        let idx2 = pm.package_index().await.unwrap();
+        assert!(Arc::ptr_eq(&idx1, &idx2));
+
+        // 2. invalidate_cache clears cached_index so the next call rebuilds it.
+        pm.invalidate_cache().await;
+        let idx3 = pm.package_index().await.unwrap();
+        assert!(!Arc::ptr_eq(&idx1, &idx3));
+        assert!(idx3.get_by_name("alpha").is_some());
+
+        // 3. Successful install updates cached_index directly from `after`.
+        pm.install(
+            vec![("beta".into(), Some("2.0.0".into()))],
+            InstallOptions::default(),
+        )
+        .await
+        .unwrap();
+        let idx_after_install = pm.package_index().await.unwrap();
+        assert!(!Arc::ptr_eq(&idx3, &idx_after_install));
+        assert!(idx_after_install.get_by_name("alpha").is_some());
+        let beta = idx_after_install
+            .get_by_name("beta")
+            .expect("beta should be present in cached index after install");
+        assert_eq!(beta.version.as_deref(), Some("2.0.0"));
+
+        // 4. Failed install clears cached_index so subsequent read reloads from disk.
+        std::fs::write(&fail_flag, "1").unwrap();
+        let err = pm
+            .install(
+                vec![("gamma".into(), Some("1.0.0".into()))],
+                InstallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("forced failure"));
+        let idx_after_fail = pm.package_index().await.unwrap();
+        assert!(!Arc::ptr_eq(&idx_after_install, &idx_after_fail));
+        assert!(idx_after_fail.get_by_name("beta").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn package_index_falls_back_to_npm_state_when_agent_detection_fails() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-index-fallback-{}-{seq}",
+            std::process::id()
+        ));
+        let nm_dir = dir.join("node_modules");
+        let pkg_a_dir = nm_dir.join("alpha");
+        std::fs::create_dir_all(&pkg_a_dir).unwrap();
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","packageManager":"npm@10.9.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a_dir.join("package.json"),
+            r#"{"name":"alpha","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nm_dir.join(".package-lock.json"),
+            r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/alpha": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz",
+      "integrity": "sha512-alpha1"
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        // Empty PATH forces agent detection to fail, exercising the npm state fallback.
+        let mut env = create_env(None);
+        env.insert("PATH".into(), String::new());
+        invalidate_which_cache();
+
+        let config = PackageManagerConfig {
+            env: Some(env),
+            ..PackageManagerConfig::default()
+        };
+        let pm = PackageManager::new(&dir, config).await.unwrap();
+        let idx = pm.package_index().await.unwrap();
+        let alpha = idx
+            .get_by_name("alpha")
+            .expect("alpha should be loaded via npm fallback");
+        assert_eq!(alpha.version.as_deref(), Some("1.0.0"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

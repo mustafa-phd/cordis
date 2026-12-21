@@ -320,6 +320,138 @@ fn push_tail(buf: &mut String, chunk: &str, limit: usize) {
     }
 }
 
+/// Incremental UTF-8 decoder with a fixed 4-byte stack carry buffer.
+///
+/// Preserves multi-byte characters split across arbitrary read boundaries without
+/// using `unsafe` or external dependencies.
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    carry: [u8; 4],
+    len: usize,
+}
+
+impl Utf8StreamDecoder {
+    fn decode(&mut self, mut input: &[u8], out: &mut String) {
+        while self.len > 0 && !input.is_empty() {
+            let take = input.len().min(self.carry.len() - self.len);
+            self.carry[self.len..self.len + take].copy_from_slice(&input[..take]);
+            let total = self.len + take;
+
+            match std::str::from_utf8(&self.carry[..total]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.len = 0;
+                    input = &input[take..];
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&self.carry[..valid_up_to])
+                            .expect("valid_up_to is guaranteed valid UTF-8");
+                        out.push_str(valid);
+                        let consumed_from_input = valid_up_to - self.len;
+                        self.len = 0;
+                        input = &input[consumed_from_input..];
+                    } else if let Some(err_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        if err_len < self.len {
+                            self.carry.copy_within(err_len..self.len, 0);
+                            self.len -= err_len;
+                        } else {
+                            let consumed_from_input = err_len - self.len;
+                            self.len = 0;
+                            input = &input[consumed_from_input..];
+                        }
+                    } else {
+                        self.len = total;
+                        input = &input[take..];
+                    }
+                }
+            }
+        }
+
+        while !input.is_empty() {
+            match std::str::from_utf8(input) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&input[..valid_up_to])
+                            .expect("valid_up_to is guaranteed valid UTF-8");
+                        out.push_str(valid);
+                    }
+                    match err.error_len() {
+                        Some(err_len) => {
+                            out.push('\u{FFFD}');
+                            input = &input[valid_up_to + err_len..];
+                        }
+                        None => {
+                            let rem = &input[valid_up_to..];
+                            self.carry[..rem.len()].copy_from_slice(rem);
+                            self.len = rem.len();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut String) {
+        if self.len > 0 {
+            out.push('\u{FFFD}');
+            self.len = 0;
+        }
+    }
+}
+
+/// RAII guard that sends `SIGKILL` to the child's process group if `run()` is dropped
+/// before the child is reaped and its process group exits.
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        {
+            let pgid = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0);
+            Self { pgid }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Self {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            #[allow(unsafe_code)]
+            {
+                // SAFETY: `pgid` is a positive process group ID created via `setsid()`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn has_process_group(pid: i32) -> bool {
@@ -330,36 +462,80 @@ fn has_process_group(pid: i32) -> bool {
     }
 }
 
-async fn kill_tree(pid: u32) {
+async fn kill_tree(child: &mut tokio::process::Child, pid: Option<u32>, already_reaped: bool) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/pid", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        if let Some(pid) = pid {
+            let _ = Command::new("taskkill")
+                .args(["/pid", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        if !already_reaped {
+            let _ = child.wait().await;
+        }
     }
 
     #[cfg(unix)]
     {
-        let Ok(pgid) = i32::try_from(pid) else {
+        let Some(pgid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0) else {
+            if !already_reaped {
+                let _ = child.wait().await;
+            }
             return;
         };
-        if pgid <= 0 {
-            return;
-        }
+
+        let start = Instant::now();
         #[allow(unsafe_code)]
         let sigterm_rc = {
             // SAFETY: child called `setsid()` in `pre_exec`, so it leads process group `pgid`.
             unsafe { libc::kill(-pgid, libc::SIGTERM) }
         };
         if sigterm_rc != 0 {
+            if !already_reaped {
+                let _ = child.wait().await;
+            }
             return;
         }
-        let start = Instant::now();
+
+        let mut child_reaped = already_reaped;
         let mut killed = false;
+
+        if !child_reaped {
+            tokio::select! {
+                _ = child.wait() => {
+                    child_reaped = true;
+                }
+                _ = tokio::time::sleep(KILL_DELAY) => {}
+            }
+        }
+
+        if child_reaped && !has_process_group(pgid) {
+            return;
+        }
+
+        if !child_reaped {
+            killed = true;
+            #[allow(unsafe_code)]
+            {
+                // SAFETY: `pgid` is a positive process group ID created via `setsid()`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            let remaining = (KILL_DELAY * 2).saturating_sub(start.elapsed());
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = tokio::time::sleep(remaining) => {}
+            }
+            if !has_process_group(pgid) {
+                return;
+            }
+        }
+
         while has_process_group(pgid) {
             let elapsed = start.elapsed();
             if elapsed >= KILL_DELAY * 2 {
@@ -375,7 +551,8 @@ async fn kill_tree(pid: u32) {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = (KILL_DELAY * 2).saturating_sub(elapsed);
+            tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
         }
     }
 }
@@ -425,7 +602,8 @@ pub async fn run<S: AsRef<str>>(
         .envs(&options.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(unix)]
     #[allow(unsafe_code)]
@@ -450,6 +628,7 @@ pub async fn run<S: AsRef<str>>(
     })?;
 
     let child_pid = child.id();
+    let mut pg_guard = ProcessGroupGuard::new(child_pid);
     let mut child_stdout = child.stdout.take();
     let mut child_stderr = child.stderr.take();
 
@@ -457,17 +636,17 @@ pub async fn run<S: AsRef<str>>(
     let mut output_buf = String::new();
     let mut out_chunk = [0u8; 4096];
     let mut err_chunk = [0u8; 4096];
+    let mut stdout_decoder = Utf8StreamDecoder::default();
+    let mut stderr_decoder = Utf8StreamDecoder::default();
+    let mut decoded = String::new();
 
     let mut cancel_rx = options.cancel.as_ref().map(CancellationToken::subscribe);
     let mut deadline = options.timeout.map(|d| tokio::time::Instant::now() + d);
 
+    let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut failure: Option<RunError> = None;
 
-    loop {
-        if child_stdout.is_none() && child_stderr.is_none() {
-            break;
-        }
-
+    while child_stdout.is_some() || child_stderr.is_some() || exit_status.is_none() {
         let sleep_fut = async {
             match deadline {
                 Some(dl) => tokio::time::sleep_until(dl).await,
@@ -500,17 +679,29 @@ pub async fn run<S: AsRef<str>>(
                     Some(s) => s.read(&mut out_chunk).await,
                     None => std::future::pending().await,
                 }
-            } => {
+            }, if child_stdout.is_some() => {
                 match res {
                     Ok(0) | Err(_) => {
                         child_stdout = None;
+                        decoded.clear();
+                        stdout_decoder.finish(&mut decoded);
+                        if !decoded.is_empty() {
+                            push_tail(&mut stdout_buf, &decoded, options.limit);
+                            push_tail(&mut output_buf, &decoded, options.limit);
+                            if let Some(ref cb) = options.on_output {
+                                cb(&decoded);
+                            }
+                        }
                     }
                     Ok(n) => {
-                        let text = String::from_utf8_lossy(&out_chunk[..n]);
-                        push_tail(&mut stdout_buf, &text, options.limit);
-                        push_tail(&mut output_buf, &text, options.limit);
-                        if let Some(ref cb) = options.on_output {
-                            cb(&text);
+                        decoded.clear();
+                        stdout_decoder.decode(&out_chunk[..n], &mut decoded);
+                        if !decoded.is_empty() {
+                            push_tail(&mut stdout_buf, &decoded, options.limit);
+                            push_tail(&mut output_buf, &decoded, options.limit);
+                            if let Some(ref cb) = options.on_output {
+                                cb(&decoded);
+                            }
                         }
                         if let Some(d) = options.timeout {
                             deadline = Some(tokio::time::Instant::now() + d);
@@ -523,20 +714,48 @@ pub async fn run<S: AsRef<str>>(
                     Some(s) => s.read(&mut err_chunk).await,
                     None => std::future::pending().await,
                 }
-            } => {
+            }, if child_stderr.is_some() => {
                 match res {
                     Ok(0) | Err(_) => {
                         child_stderr = None;
+                        decoded.clear();
+                        stderr_decoder.finish(&mut decoded);
+                        if !decoded.is_empty() {
+                            push_tail(&mut output_buf, &decoded, options.limit);
+                            if let Some(ref cb) = options.on_output {
+                                cb(&decoded);
+                            }
+                        }
                     }
                     Ok(n) => {
-                        let text = String::from_utf8_lossy(&err_chunk[..n]);
-                        push_tail(&mut output_buf, &text, options.limit);
-                        if let Some(ref cb) = options.on_output {
-                            cb(&text);
+                        decoded.clear();
+                        stderr_decoder.decode(&err_chunk[..n], &mut decoded);
+                        if !decoded.is_empty() {
+                            push_tail(&mut output_buf, &decoded, options.limit);
+                            if let Some(ref cb) = options.on_output {
+                                cb(&decoded);
+                            }
                         }
                         if let Some(d) = options.timeout {
                             deadline = Some(tokio::time::Instant::now() + d);
                         }
+                    }
+                }
+            }
+            res = child.wait(), if exit_status.is_none() => {
+                match res {
+                    Ok(status) => {
+                        exit_status = Some(status);
+                    }
+                    Err(err) => {
+                        failure = Some(RunError {
+                            message: format!("failed waiting for {}: {err}", file.display()),
+                            output: output_buf.clone(),
+                            code: None,
+                            cancelled: false,
+                            timed_out: false,
+                        });
+                        break;
                     }
                 }
             }
@@ -572,20 +791,13 @@ pub async fn run<S: AsRef<str>>(
     if let Some(err) = failure {
         drop(child_stdout);
         drop(child_stderr);
-        if let Some(pid) = child_pid {
-            kill_tree(pid).await;
-        }
-        let _ = child.wait().await;
+        kill_tree(&mut child, child_pid, exit_status.is_some()).await;
+        pg_guard.disarm();
         return Err(err);
     }
 
-    let status = child.wait().await.map_err(|err| RunError {
-        message: format!("failed waiting for {}: {err}", file.display()),
-        output: output_buf.clone(),
-        code: None,
-        cancelled: false,
-        timed_out: false,
-    })?;
+    let status = exit_status.expect("select loop only exits once child status is collected");
+    pg_guard.disarm();
 
     if status.success() {
         return Ok(RunResult {
@@ -753,5 +965,194 @@ mod tests {
         .unwrap();
         assert_eq!(res.stdout, "klmnopqrstuvwxyz");
         assert_eq!(res.output, "klmnopqrstuvwxyz");
+    }
+
+    #[test]
+    fn utf8_stream_decoder_handles_split_multibyte_invalid_bytes_and_eof_flush() {
+        // Feed one byte at a time across 2-, 3-, and 4-byte UTF-8 sequences.
+        let sample = "café € 🌍 日本語";
+        let mut dec = Utf8StreamDecoder::default();
+        let mut out = String::new();
+        for b in sample.as_bytes() {
+            dec.decode(&[*b], &mut out);
+        }
+        dec.finish(&mut out);
+        assert_eq!(out, sample);
+
+        // Invalid byte following an incomplete carried prefix, plus trailing incomplete bytes at EOF.
+        let mut dec2 = Utf8StreamDecoder::default();
+        let mut out2 = String::new();
+        dec2.decode(&[0xE2, 0x82], &mut out2);
+        assert!(out2.is_empty());
+        dec2.decode(b"x", &mut out2);
+        assert_eq!(out2, "\u{FFFD}x");
+        dec2.decode(&[0xF0, 0x9F], &mut out2);
+        assert_eq!(out2, "\u{FFFD}x");
+        dec2.finish(&mut out2);
+        assert_eq!(out2, "\u{FFFD}x\u{FFFD}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_fires_after_child_closes_stdout_and_stderr_early() {
+        let env = create_env(None);
+        let mut opts = RunOptions::new(std::env::temp_dir(), env);
+        opts.timeout = Some(Duration::from_millis(200));
+
+        let start = Instant::now();
+        let err = run(
+            Path::new("/bin/sh"),
+            &["-c", "exec 1>&- 2>&-; sleep 30"],
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(err.timed_out);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt timeout after pipe EOF, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_returns_promptly_without_zombie_stall_and_clears_pgid() {
+        let env = create_env(None);
+        let token = CancellationToken::new();
+        let (pid_tx, mut pid_rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
+
+        let mut opts = RunOptions::new(std::env::temp_dir(), env);
+        opts.cancel = Some(token.clone());
+        opts.on_output = Some(Arc::new(move |chunk: &str| {
+            if let Ok(pid) = chunk.trim().parse::<i32>() {
+                let _ = pid_tx.send(pid);
+            }
+        }));
+
+        let cancel_handle = tokio::spawn(async move {
+            let pid = pid_rx.recv().await.expect("child should report pid");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel("cancelled promptly");
+            pid
+        });
+
+        let start = Instant::now();
+        let err = run(
+            Path::new("/bin/sh"),
+            &["-c", "echo $$; exec sleep 30"],
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        let pgid = cancel_handle.await.unwrap();
+
+        assert!(err.cancelled);
+        assert_eq!(err.message, "cancelled promptly");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected cancel to return in < 2s, took {elapsed:?}"
+        );
+        assert!(
+            !has_process_group(pgid),
+            "process group -{pgid} still alive after cancellation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_run_future_terminates_child_and_descendants() {
+        let env = create_env(None);
+        let (pids_tx, mut pids_rx) = tokio::sync::mpsc::unbounded_channel::<(i32, i32)>();
+
+        let collected = Arc::new(Mutex::new(String::new()));
+        let collected_cb = Arc::clone(&collected);
+        let mut opts = RunOptions::new(std::env::temp_dir(), env);
+        opts.on_output = Some(Arc::new(move |chunk: &str| {
+            let mut buf = collected_cb.lock().unwrap();
+            buf.push_str(chunk);
+            if let Some(line) = buf.lines().next() {
+                let mut parts = line.split_whitespace();
+                if let (Some(a), Some(b)) = (parts.next(), parts.next())
+                    && let (Ok(pgid), Ok(desc)) = (a.parse::<i32>(), b.parse::<i32>())
+                {
+                    let _ = pids_tx.send((pgid, desc));
+                }
+            }
+        }));
+
+        let mut run_fut = Box::pin(run(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 30 & echo $$ $!; wait"],
+            &opts,
+        ));
+
+        let (pgid, descendant_pid) = tokio::select! {
+            res = &mut run_fut => panic!("run unexpectedly completed before drop: {res:?}"),
+            pids = pids_rx.recv() => pids.expect("should receive child and descendant pids"),
+        };
+
+        // Drop the in-flight future; ProcessGroupGuard should SIGKILL -pgid immediately.
+        drop(run_fut);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while has_process_group(pgid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !has_process_group(pgid),
+            "process group -{pgid} (descendant {descendant_pid}) still alive after future drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decodes_multibyte_utf8_split_across_4096_byte_boundary_on_stdout_and_stderr() {
+        let env = create_env(None);
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_cb = Arc::clone(&captured);
+
+        let mut opts = RunOptions::new(std::env::temp_dir(), env);
+        opts.limit = 32_768;
+        opts.on_output = Some(Arc::new(move |chunk: &str| {
+            captured_cb.lock().unwrap().push_str(chunk);
+        }));
+
+        // 4095 ASCII bytes + 4-byte emoji 🌍 splits across the 4096-byte read buffer boundary
+        // (1 byte at the end of chunk 1, 3 bytes at the start of chunk 2).
+        // Repeat for stderr with a 3-byte € character split across byte 4096 (2 + 1 bytes).
+        let stdout_expected = format!("{}🌍end-out", "a".repeat(4095));
+        let stderr_expected = format!("{}€end-err", "b".repeat(4094));
+
+        let dir = std::env::temp_dir().join(format!("cordis-pm-utf8-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("out.bin");
+        let err_file = dir.join("err.bin");
+        std::fs::write(&out_file, stdout_expected.as_bytes()).unwrap();
+        std::fs::write(&err_file, stderr_expected.as_bytes()).unwrap();
+
+        let script = format!(
+            "cat '{}' && cat '{}' >&2",
+            out_file.display(),
+            err_file.display()
+        );
+        let res = run(Path::new("/bin/sh"), &["-c", &script], &opts)
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!res.stdout.contains('\u{FFFD}'));
+        assert!(!res.output.contains('\u{FFFD}'));
+        assert_eq!(res.stdout, stdout_expected);
+        assert!(res.output.contains(&stdout_expected));
+        assert!(res.output.contains(&stderr_expected));
+
+        let streamed = captured.lock().unwrap().clone();
+        assert!(!streamed.contains('\u{FFFD}'));
+        assert!(streamed.contains(&stdout_expected));
+        assert!(streamed.contains(&stderr_expected));
     }
 }
