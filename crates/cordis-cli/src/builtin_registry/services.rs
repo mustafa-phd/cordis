@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "hmr", feature = "package-manager"))]
 use std::time::Duration;
 
 use cordis_config_core::ConfigValue;
 #[cfg(feature = "server")]
 use cordis_core::Inject;
-use cordis_core::{Component, CoreError, EffectOutput};
+use cordis_core::{Component, CoreError, EffectOutput, Service};
 use cordis_env::{EnvConfig, FsFileReader, load_env_with_config};
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet};
 #[cfg(feature = "hmr")]
@@ -57,6 +58,58 @@ use super::wasm_bridges::SSR_BRIDGE_SERVICE;
 #[cfg(feature = "server")]
 use super::wasm_bridges::WASM_HTTP_BRIDGE_SERVICE;
 
+static NEXT_ROOT_OVERRIDE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Atomic single-owner guard for overriding a root-provisioned service (`std:fs` or `std:logger`).
+///
+/// Value `0` indicates the default root-provisioned service is active; any nonzero value holds the
+/// unique token of the currently active top-level declarative override.
+#[derive(Clone, Debug)]
+pub struct RootServiceOverrideSlot {
+    active_token: Arc<AtomicU64>,
+}
+
+impl RootServiceOverrideSlot {
+    /// Creates an unclaimed root service override slot (initial state `0`).
+    pub fn new() -> Self {
+        Self {
+            active_token: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Atomically claims this slot from `0` to a fresh nonzero token.
+    ///
+    /// Returns `Some(token)` on success or `None` if another override already owns the slot.
+    pub fn try_claim(&self) -> Option<u64> {
+        let mut token = NEXT_ROOT_OVERRIDE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if token == 0 {
+            token = NEXT_ROOT_OVERRIDE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        }
+        self.active_token
+            .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| token)
+    }
+
+    /// Returns `true` if `token` is currently the active owner of this slot.
+    pub fn is_active(&self, token: u64) -> bool {
+        token != 0 && self.active_token.load(Ordering::Acquire) == token
+    }
+
+    /// Atomically resets this slot back to `0` iff it currently holds `token`.
+    pub fn release_if(&self, token: u64) -> bool {
+        self.active_token
+            .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+impl Default for RootServiceOverrideSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Shared runtime dependencies supplied to built-in `@cordisjs/*` component adapters.
 #[derive(Clone)]
 pub struct BuiltinServiceContext {
@@ -69,6 +122,15 @@ pub struct BuiltinServiceContext {
     pub allow_loopback_http: bool,
     #[cfg(feature = "http")]
     pub http_bridge: LateBindingHttpBridge,
+    pub fs_root_override: Option<RootServiceOverrideSlot>,
+    pub logger_root_override: Option<RootServiceOverrideSlot>,
+}
+
+impl BuiltinServiceContext {
+    /// Creates an unclaimed [`RootServiceOverrideSlot`] for wiring root service overrides.
+    pub fn new_root_override_slot() -> RootServiceOverrideSlot {
+        RootServiceOverrideSlot::new()
+    }
 }
 
 /// Builds an O(1) [`ComponentMap`] containing all built-in `@cordisjs/*` service components.
@@ -81,8 +143,17 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
 
     // Always-available runtime services.
     register_env_component(&map, services.base_dir.clone(), services.env_map.clone());
-    register_fs_component(&map, services.fs.clone(), services.base_dir.clone());
-    register_logger_component(&map, services.logger.clone());
+    register_fs_component(
+        &map,
+        services.fs.clone(),
+        services.base_dir.clone(),
+        services.fs_root_override.clone(),
+    );
+    register_logger_component(
+        &map,
+        services.logger.clone(),
+        services.logger_root_override.clone(),
+    );
 
     // Feature-gated services.
     #[cfg(feature = "server")]
@@ -231,7 +302,12 @@ fn register_env_component(
     map.register("@cordisjs/env", comp);
 }
 
-fn register_fs_component(map: &ComponentMap, fs: Fs, base_dir: Option<PathBuf>) {
+fn register_fs_component(
+    map: &ComponentMap,
+    fs: Fs,
+    base_dir: Option<PathBuf>,
+    root_override: Option<RootServiceOverrideSlot>,
+) {
     let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
         let mut root: Option<String> = None;
         let mut base_url: Option<String> = None;
@@ -316,16 +392,50 @@ fn register_fs_component(map: &ComponentMap, fs: Fs, base_dir: Option<PathBuf>) 
             .with_intercept(intercept)
             .map_err(|err| CoreError::custom(format!("@cordisjs/fs failed: {err}")))?;
 
-        if ctx.get_service::<Fs>().is_none() {
+        let is_root_realm = ctx.realm_of(Fs::NAME) == ctx.root().realm_of(Fs::NAME);
+        if !is_root_realm || ctx.get_service::<Fs>().is_none() {
             ctx.provide(Arc::new(scoped_fs))?;
+            return Ok(EffectOutput::None);
         }
-        Ok(EffectOutput::None)
+
+        let Some(slot) = root_override.as_ref() else {
+            return Err(CoreError::custom(
+                "@cordisjs/fs cannot override existing root std:fs service without an override slot",
+            ));
+        };
+        let Some(token) = slot.try_claim() else {
+            return Err(CoreError::custom(
+                "@cordisjs/fs duplicate top-level declaration: root std:fs override is already active",
+            ));
+        };
+
+        let root_ctx = ctx.root();
+        if let Err(err) = root_ctx.set_service(Arc::new(scoped_fs)) {
+            slot.release_if(token);
+            return Err(CoreError::custom(format!(
+                "@cordisjs/fs failed to override root std:fs service: {err}"
+            )));
+        }
+
+        let restore_slot = slot.clone();
+        let default_fs = fs.clone();
+        Ok(EffectOutput::sync(move || {
+            if restore_slot.is_active(token) {
+                let _ = root_ctx.set_service(Arc::new(default_fs));
+                restore_slot.release_if(token);
+            }
+            Ok(())
+        }))
     })
     .with_name("@cordisjs/fs");
     map.register("@cordisjs/fs", comp);
 }
 
-fn register_logger_component(map: &ComponentMap, logger: Logger) {
+fn register_logger_component(
+    map: &ComponentMap,
+    logger: Logger,
+    root_override: Option<RootServiceOverrideSlot>,
+) {
     let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
         let mut child = logger.clone();
         if let Some(name) = unwrap_decl_config(&decl)
@@ -334,10 +444,41 @@ fn register_logger_component(map: &ComponentMap, logger: Logger) {
         {
             child.name = name.to_owned();
         }
-        if ctx.get_named::<Logger>("std:logger").is_none() {
+
+        let is_root_realm = ctx.realm_of("std:logger") == ctx.root().realm_of("std:logger");
+        if !is_root_realm || ctx.get_named::<Logger>("std:logger").is_none() {
             ctx.provide_named("std:logger", Arc::new(child))?;
+            return Ok(EffectOutput::None);
         }
-        Ok(EffectOutput::None)
+
+        let Some(slot) = root_override.as_ref() else {
+            return Err(CoreError::custom(
+                "@cordisjs/logger cannot override existing root std:logger service without an override slot",
+            ));
+        };
+        let Some(token) = slot.try_claim() else {
+            return Err(CoreError::custom(
+                "@cordisjs/logger duplicate top-level declaration: root std:logger override is already active",
+            ));
+        };
+
+        let root_ctx = ctx.root();
+        if let Err(err) = root_ctx.set_named("std:logger", Arc::new(child)) {
+            slot.release_if(token);
+            return Err(CoreError::custom(format!(
+                "@cordisjs/logger failed to override root std:logger service: {err}"
+            )));
+        }
+
+        let restore_slot = slot.clone();
+        let default_logger = logger.clone();
+        Ok(EffectOutput::sync(move || {
+            if restore_slot.is_active(token) {
+                let _ = root_ctx.set_named("std:logger", Arc::new(default_logger));
+                restore_slot.release_if(token);
+            }
+            Ok(())
+        }))
     })
     .with_name("@cordisjs/logger");
     map.register("@cordisjs/logger", comp);
