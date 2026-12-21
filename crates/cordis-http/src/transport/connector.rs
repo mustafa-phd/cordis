@@ -1,8 +1,13 @@
+use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use cordis_core::lock::lock;
 
 use ntex::client::{Client, ClientConfig};
 use ntex::connect::rustls::TlsConnector as RustlsTlsConnector;
@@ -73,11 +78,84 @@ pub(super) fn is_event_stream_headers(headers: &HttpHeaders) -> bool {
     })
 }
 
-/// Direct TCP connector for the pooled default `ntex::client::Client` that enforces
-/// per-request `connect_timeout` overrides without rebuilding the pooled client.
+type PinnedAddrKey = (String, u16);
+type PinnedAddrEntry = (u64, Vec<SocketAddr>);
+type PinnedAddrMap = HashMap<PinnedAddrKey, VecDeque<PinnedAddrEntry>>;
+
+fn normalize_registry_host(host: &str) -> String {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_ascii_lowercase()
+}
+
+/// Shared O(1) registry of active per-request pinned socket addresses keyed by `(host, port)`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PinnedAddrRegistry {
+    inner: Arc<Mutex<PinnedAddrMap>>,
+    next_id: Arc<AtomicU64>,
+}
+
+/// RAII guard that removes a registered per-request pinned address entry on drop.
+pub(super) struct PinnedAddrGuard {
+    registry: PinnedAddrRegistry,
+    key: PinnedAddrKey,
+    id: u64,
+}
+
+impl Drop for PinnedAddrGuard {
+    fn drop(&mut self) {
+        let mut map = lock(&self.registry.inner);
+        if let Some(queue) = map.get_mut(&self.key) {
+            if let Some(pos) = queue.iter().position(|(id, _)| *id == self.id) {
+                queue.remove(pos);
+            }
+            if queue.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl PinnedAddrRegistry {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn register(
+        &self,
+        host: &str,
+        port: u16,
+        addrs: Vec<SocketAddr>,
+    ) -> PinnedAddrGuard {
+        let key = (normalize_registry_host(host), port);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        lock(&self.inner)
+            .entry(key.clone())
+            .or_default()
+            .push_back((id, addrs));
+        PinnedAddrGuard {
+            registry: self.clone(),
+            key,
+            id,
+        }
+    }
+
+    pub(super) fn lookup(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        let key = (normalize_registry_host(host), port);
+        lock(&self.inner)
+            .get(&key)
+            .and_then(|q| q.front().map(|(_, addrs)| addrs.clone()))
+    }
+}
+
+/// Direct TCP connector for `ntex::client::Client` that enforces per-request
+/// `connect_timeout` overrides and optional pinned `SocketAddr` dialing without
+/// a second DNS lookup.
 #[derive(Clone)]
 pub(super) struct DirectConnector {
     pub(super) connect_timeouts: ConnectTimeoutRegistry,
+    pub(super) pinned_addrs: PinnedAddrRegistry,
 }
 
 impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
@@ -99,24 +177,55 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
             .connect_timeouts
             .lookup(&host, port)
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+        let pinned = self.pinned_addrs.lookup(&host, port);
 
-        let stream = if timeout_ms == 0 {
-            TcpStream::connect((clean_host, port))
-                .await
-                .map_err(|e| NtexError::from(ConnectError::Io(e)))?
-        } else {
-            tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
-                TcpStream::connect((clean_host, port)),
-            )
-            .await
-            .map_err(|_| {
-                NtexError::from(ConnectError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("connect timed out after {timeout_ms}ms"),
-                )))
-            })?
-            .map_err(|e| NtexError::from(ConnectError::Io(e)))?
+        let stream = match pinned {
+            Some(addrs) => {
+                if addrs.is_empty() {
+                    return Err(NtexError::from(ConnectError::Io(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "pinned address list is empty",
+                    ))));
+                }
+                if timeout_ms == 0 {
+                    TcpStream::connect(addrs.as_slice())
+                        .await
+                        .map_err(|e| NtexError::from(ConnectError::Io(e)))?
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        TcpStream::connect(addrs.as_slice()),
+                    )
+                    .await
+                    .map_err(|_| {
+                        NtexError::from(ConnectError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("connect timed out after {timeout_ms}ms"),
+                        )))
+                    })?
+                    .map_err(|e| NtexError::from(ConnectError::Io(e)))?
+                }
+            }
+            None => {
+                if timeout_ms == 0 {
+                    TcpStream::connect((clean_host, port))
+                        .await
+                        .map_err(|e| NtexError::from(ConnectError::Io(e)))?
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        TcpStream::connect((clean_host, port)),
+                    )
+                    .await
+                    .map_err(|_| {
+                        NtexError::from(ConnectError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("connect timed out after {timeout_ms}ms"),
+                        )))
+                    })?
+                    .map_err(|e| NtexError::from(ConnectError::Io(e)))?
+                }
+            }
         };
 
         let _ = stream.set_nodelay(true);
@@ -191,5 +300,233 @@ pub(super) fn build_cached_proxy_client(
         ProxyDescriptor::Custom { kind, .. } => Err(HttpError::config_error(format!(
             "Unsupported proxy type: {kind}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::RequestBody;
+    use crate::config::{HttpHeaders, RedirectMode};
+    use crate::events::FetchInit;
+    use crate::transport::{HttpTransport, NtexHttpTransport};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    #[test]
+    fn pinned_addr_registry_raii_cleanup_and_normalization() {
+        let registry = PinnedAddrRegistry::new();
+        let addr1: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+
+        assert!(registry.lookup("Example.COM", 443).is_none());
+
+        let g1 = registry.register("Example.COM", 443, vec![addr1]);
+        assert_eq!(registry.lookup("example.com", 443), Some(vec![addr1]));
+        assert_eq!(registry.lookup("EXAMPLE.COM", 443), Some(vec![addr1]));
+        assert!(registry.lookup("example.com", 80).is_none());
+
+        let g2 = registry.register("example.com", 443, vec![addr2]);
+        // FIFO ordering: first active guard wins until dropped.
+        assert_eq!(registry.lookup("example.com", 443), Some(vec![addr1]));
+
+        drop(g1);
+        assert_eq!(registry.lookup("example.com", 443), Some(vec![addr2]));
+
+        drop(g2);
+        assert!(registry.lookup("example.com", 443).is_none());
+
+        // IPv6 bracket normalization
+        let v6_addr: SocketAddr = "[::1]:8443".parse().unwrap();
+        let g3 = registry.register("[::1]", 8443, vec![v6_addr]);
+        assert_eq!(registry.lookup("::1", 8443), Some(vec![v6_addr]));
+        assert_eq!(registry.lookup("[::1]", 8443), Some(vec![v6_addr]));
+        drop(g3);
+        assert!(registry.lookup("::1", 8443).is_none());
+    }
+
+    async fn spawn_echo_host_server(
+        body_prefix: &'static str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let host_header = req
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("host").then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    let body = format!("{body_prefix}|host={host_header}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn pinned_addrs_dials_target_directly_preserves_host_and_isolates_pool() {
+        let (addr_a, handle_a) = spawn_echo_host_server("server-a").await;
+        let (addr_b, handle_b) = spawn_echo_host_server("server-b").await;
+
+        let transport = NtexHttpTransport::with_workers(1);
+        let url = Url::parse(&format!(
+            "http://rebind.cordis.invalid:{}/probe",
+            addr_a.port()
+        ))
+        .unwrap();
+
+        // Hop 1: dial unresolvable domain pinned to server A.
+        let resp_a = transport
+            .fetch(
+                url.clone(),
+                FetchInit {
+                    method: "GET".to_owned(),
+                    headers: HttpHeaders::new(),
+                    body: RequestBody::Empty,
+                    keep_alive: None,
+                    redirect: RedirectMode::Manual,
+                    max_redirects: None,
+                    connect_timeout: Some(2_000),
+                    headers_timeout: Some(2_000),
+                    body_timeout: None,
+                    signal: None,
+                    proxy: None,
+                    pinned_addrs: Some(vec![addr_a]),
+                },
+                None,
+            )
+            .await
+            .expect("pinned request to server A must succeed without DNS");
+        let text_a = resp_a.text().await.unwrap();
+        assert_eq!(
+            text_a,
+            format!("server-a|host=rebind.cordis.invalid:{}", addr_a.port())
+        );
+
+        // Hop 2: same URL but pinned to server B must NOT reuse any pooled socket from server A.
+        let resp_b = transport
+            .fetch(
+                url.clone(),
+                FetchInit {
+                    method: "GET".to_owned(),
+                    headers: HttpHeaders::new(),
+                    body: RequestBody::Empty,
+                    keep_alive: None,
+                    redirect: RedirectMode::Manual,
+                    max_redirects: None,
+                    connect_timeout: Some(2_000),
+                    headers_timeout: Some(2_000),
+                    body_timeout: None,
+                    signal: None,
+                    proxy: None,
+                    pinned_addrs: Some(vec![addr_b]),
+                },
+                None,
+            )
+            .await
+            .expect("pinned request to server B must dial server B directly");
+        let text_b = resp_b.text().await.unwrap();
+        assert_eq!(
+            text_b,
+            format!("server-b|host=rebind.cordis.invalid:{}", addr_a.port())
+        );
+
+        // Empty pinned_addrs must fail without falling back to DNS.
+        let empty_err = transport
+            .fetch(
+                Url::parse(&format!("http://127.0.0.1:{}/empty", addr_a.port())).unwrap(),
+                FetchInit {
+                    method: "GET".to_owned(),
+                    headers: HttpHeaders::new(),
+                    body: RequestBody::Empty,
+                    keep_alive: None,
+                    redirect: RedirectMode::Manual,
+                    max_redirects: None,
+                    connect_timeout: Some(2_000),
+                    headers_timeout: Some(2_000),
+                    body_timeout: None,
+                    signal: None,
+                    proxy: None,
+                    pinned_addrs: Some(Vec::new()),
+                },
+                None,
+            )
+            .await;
+        assert!(empty_err.is_err(), "empty pinned_addrs must fail");
+
+        transport.close();
+        handle_a.abort();
+        handle_b.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_addrs_streams_large_response_without_premature_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![b'x'; INLINE_BUFFER_MAX_BYTES + 16 * 1024];
+        let payload_len = payload.len();
+        let server_payload = payload.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&server_payload).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let transport = NtexHttpTransport::with_workers(1);
+        let resp = transport
+            .fetch(
+                Url::parse(&format!("http://stream.cordis.invalid:{}/big", addr.port())).unwrap(),
+                FetchInit {
+                    method: "GET".to_owned(),
+                    headers: HttpHeaders::new(),
+                    body: RequestBody::Empty,
+                    keep_alive: None,
+                    redirect: RedirectMode::Manual,
+                    max_redirects: None,
+                    connect_timeout: Some(2_000),
+                    headers_timeout: Some(2_000),
+                    body_timeout: None,
+                    signal: None,
+                    proxy: None,
+                    pinned_addrs: Some(vec![addr]),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let bytes = resp.bytes().await.unwrap();
+        assert_eq!(bytes.len(), payload.len());
+        assert_eq!(bytes.as_ref(), payload.as_slice());
+
+        transport.close();
+        server.await.unwrap();
     }
 }

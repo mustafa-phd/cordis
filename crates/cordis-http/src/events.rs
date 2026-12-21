@@ -4,6 +4,7 @@
 use cordis_core::lock::lock;
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -135,6 +136,9 @@ pub struct FetchInit {
     pub body_timeout: Option<u64>,
     pub signal: Option<AbortSignal>,
     pub proxy: Option<ProxyDescriptor>,
+    /// Optional pre-resolved socket addresses to dial directly on direct connections,
+    /// preserving the request URL hostname for HTTP `Host` and TLS SNI.
+    pub pinned_addrs: Option<Vec<SocketAddr>>,
 }
 
 /// Outgoing WebSocket handshake parameters passed through `http/websocket` cascade listeners and transports.

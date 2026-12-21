@@ -10,6 +10,7 @@ use futures_util::{StreamExt, stream};
 use ntex::Error as NtexError;
 use ntex::client::Client;
 use ntex::client::error::{ClientError, ConnectError as NtexClientConnectError};
+use ntex::connect::rustls::TlsConnector as RustlsTlsConnector;
 use ntex::http::Method;
 use ntex::http::header::{HeaderName, HeaderValue};
 use ntex::time::Millis;
@@ -27,9 +28,9 @@ use crate::proxy_pool::LruProxyPool;
 use crate::socks::ConnectTimeoutRegistry;
 
 use super::connector::{
-    CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS,
-    INLINE_BUFFER_MAX_BYTES, build_cached_proxy_client, is_event_stream_headers, millis_from_u64,
-    validate_request_headers,
+    CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS, DirectConnector,
+    INLINE_BUFFER_MAX_BYTES, PinnedAddrRegistry, build_cached_proxy_client,
+    build_shared_client_cfg, is_event_stream_headers, millis_from_u64, validate_request_headers,
 };
 use super::forward_proxy::execute_http_forward_proxy;
 
@@ -105,6 +106,11 @@ pub(super) async fn execute_fetch(
                     init.headers.remove("authorization");
                     init.headers.remove("cookie");
                     init.headers.remove("proxy-authorization");
+                }
+                if next_url.host_str() != url.host_str()
+                    || next_url.port_or_known_default() != url.port_or_known_default()
+                {
+                    init.pinned_addrs = None;
                 }
                 if response.status == 303
                     || ((response.status == 301 || response.status == 302) && init.method == "POST")
@@ -237,6 +243,8 @@ async fn execute_fetch_once(
         return execute_http_forward_proxy(&fwd, url, init).await;
     }
 
+    let mut _pinned_addr_guard = None;
+    let is_pinned_direct = init.proxy.is_none() && init.pinned_addrs.is_some();
     let client = if let Some(ref proxy) = init.proxy {
         let mut p = pool.borrow_mut();
         let entry = p.get_or_insert_with(
@@ -246,6 +254,22 @@ async fn execute_fetch_once(
             |evicted| evicted.close(),
         )?;
         entry.client.clone()
+    } else if let Some(ref addrs) = init.pinned_addrs {
+        // Use a dedicated per-request PinnedAddrRegistry and non-shared Client so
+        // pinned requests never reuse idle keep-alive sockets from unpinned DNS or
+        // from a different pinned IP set, and never poison `default_client`'s pool.
+        let pinned_registry = PinnedAddrRegistry::new();
+        if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
+            _pinned_addr_guard = Some(pinned_registry.register(host, port, addrs.clone()));
+        }
+        let connector = DirectConnector {
+            connect_timeouts: connect_timeouts.clone(),
+            pinned_addrs: pinned_registry,
+        };
+        Client::builder()
+            .connector(connector.clone())
+            .tls_connector(RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector))
+            .build(build_shared_client_cfg("CORDIS-HTTP-PINNED"))
     } else {
         default_client.clone()
     };
@@ -259,7 +283,9 @@ async fn execute_fetch_once(
     for (name, val) in validated_headers {
         req = req.header(name, val);
     }
-    if init.keep_alive == Some(false) && !init.headers.contains("connection") {
+    if (init.keep_alive == Some(false) || (is_pinned_direct && init.keep_alive != Some(true)))
+        && !init.headers.contains("connection")
+    {
         req = req.header(
             HeaderName::from_static("connection"),
             HeaderValue::from_static("close"),

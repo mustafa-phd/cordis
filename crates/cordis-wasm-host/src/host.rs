@@ -203,10 +203,20 @@ impl OutboundHostMatcher {
         let Some(raw_host) = url.host_str() else {
             return false;
         };
-        let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        let trimmed = raw_host.trim_end_matches('.');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let host_cow: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        let host = host_cow.as_ref();
         let port = url.port_or_known_default();
 
-        if let Some(rules) = self.exact.get(&host)
+        if let Some(rules) = self.exact.get(host)
             && rules
                 .iter()
                 .any(|(rs, rp)| rule_matches(rs.as_deref(), *rp, scheme, port))
@@ -219,15 +229,14 @@ impl OutboundHostMatcher {
         }
 
         // Reverse-label suffix trie walk: a wildcard `*.example.com` matches at least one
-        // subdomain label (so we only check `node.rules` when at least one label remains).
-        let labels: Vec<&str> = host.split('.').collect();
-        if labels.len() < 2 {
-            return false;
-        }
+        // subdomain label (so we stop before the leftmost label using `peekable()`).
         let mut node = &self.wildcard_root;
-        // Stop before the leftmost label so there is always at least 1 subdomain label.
-        for label in labels[1..].iter().rev() {
-            let Some(next) = node.children.get(*label) else {
+        let mut labels = host.rsplit('.').peekable();
+        while let Some(label) = labels.next() {
+            if labels.peek().is_none() {
+                break;
+            }
+            let Some(next) = node.children.get(label) else {
                 break;
             };
             node = next;
@@ -2028,6 +2037,13 @@ mod tests {
         assert!(OutboundHostMatcher::compile(["*"]).is_err());
         assert!(OutboundHostMatcher::compile(["*."]).is_err());
         assert!(OutboundHostMatcher::compile(["   "]).is_err());
+
+        // Trailing dots, mixed-case wildcard hosts, and single-label hosts
+        assert!(matcher.is_allowed(&Url::parse("https://api.example.com./v1").unwrap()));
+        assert!(matcher.is_allowed(&Url::parse("https://API.EXAMPLE.COM./v1").unwrap()));
+        assert!(matcher.is_allowed(&Url::parse("https://IMG.CDN.EXAMPLE.NET./a.png").unwrap()));
+        assert!(!matcher.is_allowed(&Url::parse("https://localhost/").unwrap()));
+        assert!(!matcher.is_allowed(&Url::parse("https://localhost./").unwrap()));
     }
 
     #[tokio::test]

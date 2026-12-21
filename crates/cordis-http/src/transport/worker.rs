@@ -21,7 +21,8 @@ use crate::tls::{HttpTlsConfig, build_rustls_client_config};
 
 use super::HttpTransport;
 use super::connector::{
-    CachedProxyClient, DirectConnector, build_shared_client_cfg, validate_request_headers,
+    CachedProxyClient, DirectConnector, PinnedAddrRegistry, build_shared_client_cfg,
+    validate_request_headers,
 };
 use super::fetch::execute_fetch;
 use super::websocket::execute_websocket;
@@ -146,6 +147,7 @@ impl NtexHttpTransport {
                         let connect_timeouts = ConnectTimeoutRegistry::new();
                         let direct_connector = DirectConnector {
                             connect_timeouts: connect_timeouts.clone(),
+                            pinned_addrs: PinnedAddrRegistry::new(),
                         };
                         let default_client = Client::builder()
                             .connector(direct_connector.clone())
@@ -412,6 +414,7 @@ mod tests {
                     body_timeout: None,
                     signal: None,
                     proxy: None,
+                    pinned_addrs: None,
                 },
                 None,
             )

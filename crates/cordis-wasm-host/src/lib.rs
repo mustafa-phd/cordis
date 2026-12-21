@@ -50,19 +50,20 @@ pub use abi::{
 pub use bridges::package_manager_rpc_service;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use bridges::server_rpc_service_with_bridge;
+#[cfg(not(target_arch = "wasm32"))]
+pub use bridges::{
+    DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DEFAULT_MAX_HTTP_REDIRECTS,
+    HttpRpcExecutor, KvStore, KvStoreLimits, RegisteredWasmRoute, ServerRouteRegistry,
+    VariablesProvider, VariablesStore, WasmHttpPolicy, env_rpc_service, env_rpc_service_from_map,
+    env_rpc_service_process, http_rpc_service, kv_rpc_service, logger_rpc_service,
+    logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
+    timer_rpc_service_with_global_limit, variables_rpc_service,
+};
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssr-bridge"))]
 pub use bridges::{
     DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN, RegisteredHeadHook, RegisteredSlotProvider, SsrBridge,
     SsrFragmentRenderer, SsrTemplateRenderer, sanitize_guest_output, ssr_rpc_service,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub use bridges::{
-    DEFAULT_MAX_HTTP_REDIRECTS, HttpRpcExecutor, KvStore, KvStoreLimits, RegisteredWasmRoute,
-    ServerRouteRegistry, VariablesProvider, VariablesStore, WasmHttpPolicy, env_rpc_service,
-    env_rpc_service_from_map, env_rpc_service_process, http_rpc_service, kv_rpc_service,
-    logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
-    timer_rpc_service_with_global_limit, variables_rpc_service,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "http-bridge"))]
 pub use bridges::{http_client_rpc_service, http_client_rpc_service_with_policy};

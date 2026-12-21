@@ -28,8 +28,8 @@ use crate::proxy_pool::LruProxyPool;
 use crate::socks::ConnectTimeoutRegistry;
 
 use super::connector::{
-    CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DirectConnector, build_cached_proxy_client,
-    millis_from_u64, validate_request_headers,
+    CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DirectConnector, PinnedAddrRegistry,
+    build_cached_proxy_client, millis_from_u64, validate_request_headers,
 };
 use super::ws_handle::{NtexWsState, WsContinuationReassembler, WsOutCmd};
 
@@ -213,6 +213,7 @@ pub(super) async fn execute_websocket(
     } else {
         let direct = DirectConnector {
             connect_timeouts: connect_timeouts.clone(),
+            pinned_addrs: PinnedAddrRegistry::new(),
         };
         if is_tls {
             let tls_connector = RustlsTlsConnector::from(Arc::clone(ws_tls)).connector(direct);
