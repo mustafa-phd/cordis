@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -158,11 +159,14 @@ tokio::task_local! {
     static ASYNC_TRACE_CONTEXT: TraceContext;
 }
 
-pub(crate) struct SyncTraceContextGuard(Option<TraceContext>);
+pub(crate) struct SyncTraceContextGuard {
+    prev: Option<TraceContext>,
+    _not_send_sync: PhantomData<*const ()>,
+}
 
 impl Drop for SyncTraceContextGuard {
     fn drop(&mut self) {
-        let prev = self.0.take();
+        let prev = self.prev.take();
         SYNC_TRACE_CONTEXT.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 *guard = prev;
@@ -177,7 +181,10 @@ pub(crate) fn enter_sync_trace_context(ctx: TraceContext) -> SyncTraceContextGua
             .ok()
             .and_then(|mut guard| guard.replace(ctx))
     });
-    SyncTraceContextGuard(prev)
+    SyncTraceContextGuard {
+        prev,
+        _not_send_sync: PhantomData,
+    }
 }
 
 /// Runs a synchronous closure with `ctx` installed in the current thread's trace context,
