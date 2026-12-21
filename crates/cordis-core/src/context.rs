@@ -325,7 +325,6 @@ pub(crate) type MetaMap = HashMap<String, Arc<dyn Any + Send + Sync>>;
 /// Shared state owned by the root [`Context`] and referenced by all derived contexts.
 pub(crate) struct RootState {
     pub(crate) scheduler: Scheduler,
-    pub(crate) service_epochs: RwLock<HashMap<String, Arc<AtomicU64>>>,
     pub(crate) root_realms: RwLock<HashMap<String, RealmId>>,
     pub(crate) root_realms_typed: RwLock<HashMap<TypeId, RealmId>>,
     pub(crate) services: Arc<ServiceRegistryInner>,
@@ -338,61 +337,6 @@ pub(crate) struct RootState {
 }
 
 impl RootState {
-    #[inline]
-    pub(crate) fn service_epoch_counter(&self, name: &str) -> Arc<AtomicU64> {
-        {
-            let epochs = read(&self.service_epochs);
-            if let Some(counter) = epochs.get(name) {
-                return Arc::clone(counter);
-            }
-        }
-        let mut epochs = write(&self.service_epochs);
-        Arc::clone(
-            epochs
-                .entry(name.to_owned())
-                .or_insert_with(|| Arc::new(AtomicU64::new(1))),
-        )
-    }
-
-    #[inline]
-    pub(crate) fn bump_service_epoch(&self, name: &str) {
-        {
-            let epochs = read(&self.service_epochs);
-            if let Some(counter) = epochs.get(name) {
-                counter.fetch_add(1, Ordering::Release);
-                return;
-            }
-        }
-        let mut epochs = write(&self.service_epochs);
-        epochs
-            .entry(name.to_owned())
-            .or_insert_with(|| Arc::new(AtomicU64::new(1)))
-            .fetch_add(1, Ordering::Release);
-    }
-
-    pub(crate) fn bump_service_epochs<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
-        let mut missing: Vec<&'a str> = Vec::new();
-        {
-            let epochs = read(&self.service_epochs);
-            for name in names {
-                if let Some(counter) = epochs.get(name) {
-                    counter.fetch_add(1, Ordering::Release);
-                } else {
-                    missing.push(name);
-                }
-            }
-        }
-        if !missing.is_empty() {
-            let mut epochs = write(&self.service_epochs);
-            for name in missing {
-                epochs
-                    .entry(name.to_owned())
-                    .or_insert_with(|| Arc::new(AtomicU64::new(1)))
-                    .fetch_add(1, Ordering::Release);
-            }
-        }
-    }
-
     pub(crate) fn get_or_create_root_realm(&self, name: &str) -> RealmId {
         {
             let realms = read(&self.root_realms);
@@ -583,7 +527,6 @@ impl Context {
     ) -> Self {
         let root = Arc::new(RootState {
             scheduler: Scheduler::new(spawner),
-            service_epochs: RwLock::new(HashMap::new()),
             root_realms: RwLock::new(HashMap::new()),
             root_realms_typed: RwLock::new(HashMap::new()),
             services,
