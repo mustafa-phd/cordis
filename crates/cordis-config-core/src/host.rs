@@ -7,7 +7,10 @@ use crate::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
 use crate::journal::{Conflict, Journal, apply_journal, flatten, reconcile};
 use crate::patch::{PatchIndex, PatchOptions, RouteResult, apply_patches, route_journal};
 use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
-use crate::yaml::{ParsedDocument, YamlError, parse_yaml_with_offsets, seek_expr};
+use crate::yaml::{
+    AnchorIndex, OffsetIndex, ParsedDocument, YamlError, parse_yaml_with_offsets, seek_expr,
+    seek_expr_indexed,
+};
 
 /// Opaque handle returned by a host after importing a plugin/component module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +146,8 @@ pub struct ConfigEngine {
     filename: String,
     content: Option<String>,
     document: Option<ParsedDocument>,
+    offset_index: Option<OffsetIndex>,
+    anchor_index: Option<AnchorIndex>,
     base_data: Vec<ConfigValue>,
     effective_tree: Vec<ConfigValue>,
     patches: Vec<PatchOptions>,
@@ -247,8 +252,11 @@ impl ConfigEngine {
             host.apply_group_actions(&group_actions)?;
         }
 
+        let anchor_index = AnchorIndex::from_doc(&doc);
         self.content = Some(content.to_string());
         self.document = Some(doc);
+        self.offset_index = Some(offsets);
+        self.anchor_index = Some(anchor_index);
         self.base_data = next_data;
         self.effective_tree = next_tree.clone();
         self.patch_index = index;
@@ -270,6 +278,16 @@ impl ConfigEngine {
         path: &[PathSegment],
         host: &mut H,
     ) -> Result<ConfigValue, HostError> {
+        let mut path_buf = path.to_vec();
+        self.interpolate_value_with_path(value, &mut path_buf, host)
+    }
+
+    fn interpolate_value_with_path<H: SpecHostBoundary>(
+        &self,
+        value: &ConfigValue,
+        path: &mut Vec<PathSegment>,
+        host: &mut H,
+    ) -> Result<ConfigValue, HostError> {
         match value {
             ConfigValue::RawValue(inner) => Ok((**inner).clone()),
             ConfigValue::JsExpr(expr) => {
@@ -279,18 +297,20 @@ impl ConfigEngine {
             ConfigValue::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
-                    let mut child_path = path.to_vec();
-                    child_path.push(PathSegment::Index(i));
-                    out.push(self.interpolate_value(item, &child_path, host)?);
+                    path.push(PathSegment::Index(i));
+                    let res = self.interpolate_value_with_path(item, path, host);
+                    path.pop();
+                    out.push(res?);
                 }
                 Ok(ConfigValue::Array(out))
             }
             ConfigValue::Object(entries) => {
                 let mut out = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
-                    let mut child_path = path.to_vec();
-                    child_path.push(PathSegment::Key(k.clone()));
-                    out.push((k.clone(), self.interpolate_value(v, &child_path, host)?));
+                    path.push(PathSegment::Key(k.clone()));
+                    let res = self.interpolate_value_with_path(v, path, host);
+                    path.pop();
+                    out.push((k.clone(), res?));
                 }
                 Ok(ConfigValue::object(out))
             }
@@ -307,7 +327,12 @@ impl ConfigEngine {
     ) -> Option<SourceLocation> {
         let content = self.content.as_deref()?;
         let doc = self.document.as_ref()?;
-        let pos = seek_expr(content, doc, path, expr, offset)?;
+        let pos = match (self.anchor_index.as_ref(), self.offset_index.as_ref()) {
+            (Some(anchors), Some(offsets)) => {
+                seek_expr_indexed(content, doc, path, expr, offset, anchors, offsets)?
+            }
+            _ => seek_expr(content, doc, path, expr, offset)?,
+        };
         let (line, column) = doc.lines.line_pos(pos);
         Some(SourceLocation {
             filename: self.filename.clone(),
@@ -330,5 +355,163 @@ impl ConfigEngine {
         let plan = plan_isolate(snapshot);
         host.apply_isolate_plan(&plan)?;
         Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingHost {
+        fail_on: Option<&'static str>,
+        seen_paths: Vec<(String, Vec<PathSegment>, Option<SourceLocation>)>,
+    }
+
+    impl RecordingHost {
+        fn new(fail_on: Option<&'static str>) -> Self {
+            Self {
+                fail_on,
+                seen_paths: Vec::new(),
+            }
+        }
+    }
+
+    impl SpecHostBoundary for RecordingHost {
+        fn evaluate_expr(
+            &mut self,
+            expr: &str,
+            path: &[PathSegment],
+            location: Option<&SourceLocation>,
+        ) -> Result<ConfigValue, HostError> {
+            self.seen_paths
+                .push((expr.to_string(), path.to_vec(), location.cloned()));
+            if self.fail_on == Some(expr) {
+                let mut err = HostError::new("EVAL_FAIL", format!("boom on {expr}"));
+                if let Some(loc) = location {
+                    err = err.with_location(loc.clone());
+                }
+                return Err(err);
+            }
+            Ok(ConfigValue::String(format!("ok:{expr}")))
+        }
+
+        fn import_module(
+            &mut self,
+            specifier: &str,
+            _base_url: Option<&str>,
+        ) -> Result<ModuleHandle, HostError> {
+            Ok(ModuleHandle {
+                id: specifier.to_string(),
+                resolved_specifier: specifier.to_string(),
+            })
+        }
+
+        fn apply_group_actions(&mut self, _actions: &[GroupAction]) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn apply_isolate_plan(&mut self, _plan: &IsolatePlan) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn report_warning(&mut self, _warning: &DiagnosticWarning) {}
+    }
+
+    #[test]
+    fn interpolate_value_with_path_unwinds_cleanly_on_mid_traversal_error() {
+        let yaml = [
+            "- id: svc",
+            "  name: ./svc",
+            "  config:",
+            "    items:",
+            "      - ok: !!js first",
+            "        nested:",
+            "          bad: !!js fail_here",
+            "          never: !!js unreachable",
+            "",
+        ]
+        .join("\n");
+
+        let mut engine = ConfigEngine::new("cordis.yml");
+        let mut host = RecordingHost::new(Some("fail_here"));
+        engine
+            .load_and_reconcile(&yaml, &mut host)
+            .expect("load should succeed");
+
+        assert!(engine.offset_index.is_some());
+        assert!(engine.anchor_index.is_some());
+
+        let base_path = vec![PathSegment::Index(0), PathSegment::Key("config".into())];
+        let mut path_buf = base_path.clone();
+        let config_val = engine.effective_tree()[0]
+            .get("config")
+            .expect("config should exist")
+            .clone();
+
+        let err = engine
+            .interpolate_value_with_path(&config_val, &mut path_buf, &mut host)
+            .expect_err("mid-traversal error should propagate");
+        assert_eq!(err.code, "EVAL_FAIL");
+        assert_eq!(
+            err.location,
+            Some(SourceLocation {
+                filename: "cordis.yml".into(),
+                line: 7,
+                column: 21,
+            })
+        );
+        // Caller's path buffer must be restored to its exact initial state.
+        assert_eq!(path_buf, base_path);
+        assert_eq!(host.seen_paths.len(), 2);
+        assert_eq!(
+            host.seen_paths[1].1,
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("items".into()),
+                PathSegment::Index(0),
+                PathSegment::Key("nested".into()),
+                PathSegment::Key("bad".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn locate_expr_matches_unindexed_fallback_when_indices_absent() {
+        let yaml = [
+            "- id: a",
+            "  name: ./svc",
+            "  config:",
+            "    shared: &shared !!js \"'🚀' + 1\"",
+            "- id: b",
+            "  name: ./svc",
+            "  config:",
+            "    ref: *shared",
+            "",
+        ]
+        .join("\n");
+
+        let mut engine = ConfigEngine::new("cordis.yml");
+        let mut host = RecordingHost::new(None);
+        engine
+            .load_and_reconcile(&yaml, &mut host)
+            .expect("load should succeed");
+
+        let path = vec![
+            PathSegment::Index(1),
+            PathSegment::Key("config".into()),
+            PathSegment::Key("ref".into()),
+        ];
+        let expr = "'🚀' + 1";
+        let offset = expr.encode_utf16().count() - 1;
+
+        let indexed_loc = engine.locate_expr(&path, expr, offset);
+        assert!(indexed_loc.is_some());
+
+        // Clear cached indices to exercise fallback path.
+        engine.offset_index = None;
+        engine.anchor_index = None;
+        let fallback_loc = engine.locate_expr(&path, expr, offset);
+        assert_eq!(indexed_loc, fallback_loc);
     }
 }

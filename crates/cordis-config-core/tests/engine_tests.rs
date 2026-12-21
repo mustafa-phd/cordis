@@ -1992,3 +1992,391 @@ fn load_reconcile_error_display_falls_back_to_plain_message_when_optional_fields
     )]);
     assert_eq!(err.to_string(), "plain diagnostic message");
 }
+
+#[test]
+fn cached_indices_locate_expr_matches_unindexed_across_encodings_anchors_and_reloads() {
+    struct PathRecordingHost {
+        records: Vec<(String, Vec<PathSegment>, Option<SourceLocation>)>,
+    }
+
+    impl SpecHostBoundary for PathRecordingHost {
+        fn evaluate_expr(
+            &mut self,
+            expr: &str,
+            path: &[PathSegment],
+            location: Option<&SourceLocation>,
+        ) -> Result<ConfigValue, HostError> {
+            self.records
+                .push((expr.to_string(), path.to_vec(), location.cloned()));
+            Ok(ConfigValue::String(expr.to_string()))
+        }
+
+        fn import_module(
+            &mut self,
+            specifier: &str,
+            _base_url: Option<&str>,
+        ) -> Result<ModuleHandle, HostError> {
+            Ok(ModuleHandle {
+                id: specifier.to_string(),
+                resolved_specifier: specifier.to_string(),
+            })
+        }
+
+        fn apply_group_actions(&mut self, _actions: &[GroupAction]) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn apply_isolate_plan(&mut self, _plan: &IsolatePlan) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn report_warning(&mut self, _warning: &DiagnosticWarning) {}
+    }
+
+    let expected_location = |source: &str, path: &[PathSegment], expr: &str, offset: usize| {
+        let doc = parse_yaml(source);
+        assert!(doc.errors.is_empty(), "parse errors: {:?}", doc.errors);
+        let pos = seek_expr(source, &doc, path, expr, offset)?;
+        let (line, column) = doc.lines.line_pos(pos);
+        Some(SourceLocation {
+            filename: "cordis.yml".into(),
+            line,
+            column,
+        })
+    };
+
+    let yaml_v1 = [
+        "- id: first",
+        "  name: ./svc",
+        "  config:",
+        "    ascii: !!js \"1 + 2\"",
+        "    utf8_prefix: \"héllo世界\"",
+        "    utf8_expr: !!js \"'café' + '東京'\"",
+        "    surrogate_prefix: \"🚀🎉\"",
+        "    surrogate_expr: &shared_expr !!js \"'🚀' + foo\"",
+        "    nested:",
+        "      - items:",
+        "          - leaf: !!js \"nested_a\"",
+        "          - aliased: *shared_expr",
+        "- id: second",
+        "  name: ./svc",
+        "  config:",
+        "    cross_entry_alias: *shared_expr",
+        "",
+    ]
+    .join("\n");
+
+    let mut engine = ConfigEngine::new("cordis.yml");
+    let mut host = PathRecordingHost {
+        records: Vec::new(),
+    };
+    engine
+        .load_and_reconcile(&yaml_v1, &mut host)
+        .expect("v1 load should succeed");
+
+    let v1_cases: Vec<(Vec<PathSegment>, &str, usize)> = vec![
+        (
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("ascii".into()),
+            ],
+            "1 + 2",
+            4,
+        ),
+        (
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("utf8_expr".into()),
+            ],
+            "'café' + '東京'",
+            "'café' + '".encode_utf16().count(),
+        ),
+        (
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("surrogate_expr".into()),
+            ],
+            "'🚀' + foo",
+            "'🚀' + ".encode_utf16().count(),
+        ),
+        (
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("nested".into()),
+                PathSegment::Index(0),
+                PathSegment::Key("items".into()),
+                PathSegment::Index(0),
+                PathSegment::Key("leaf".into()),
+            ],
+            "nested_a",
+            0,
+        ),
+        (
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("nested".into()),
+                PathSegment::Index(0),
+                PathSegment::Key("items".into()),
+                PathSegment::Index(1),
+                PathSegment::Key("aliased".into()),
+            ],
+            "'🚀' + foo",
+            "'🚀' + ".encode_utf16().count(),
+        ),
+        (
+            vec![
+                PathSegment::Index(1),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("cross_entry_alias".into()),
+            ],
+            "'🚀' + foo",
+            "'🚀' + ".encode_utf16().count(),
+        ),
+    ];
+
+    for (path, expr, offset) in &v1_cases {
+        let actual = engine.locate_expr(path, expr, *offset);
+        let expected = expected_location(&yaml_v1, path, expr, *offset);
+        assert!(actual.is_some(), "expected location for path {path:?}");
+        assert_eq!(actual, expected, "mismatch on v1 for path {path:?}");
+    }
+
+    // Interpolate entire tree and verify every evaluated expression location matches unindexed seek_expr.
+    let tree_v1 = ConfigValue::Array(engine.effective_tree().to_vec());
+    engine
+        .interpolate_value(&tree_v1, &[], &mut host)
+        .expect("v1 interpolation should succeed");
+    assert_eq!(host.records.len(), 6);
+    for (expr, path, loc) in &host.records {
+        assert_eq!(
+            *loc,
+            expected_location(&yaml_v1, path, expr, 0),
+            "v1 interpolate_value location mismatch for {path:?}"
+        );
+    }
+
+    // Reload with shifted lines, new multi-byte/surrogate prefixes, and updated anchors.
+    let yaml_v2 = [
+        "# header comment with emoji 🧪 and CJK 日本語",
+        "- id: first",
+        "  name: ./svc",
+        "  config:",
+        "    extra: \"✨\"",
+        "    surrogate_expr: &shared_expr !!js \"'🎉' + bar\"",
+        "    nested:",
+        "      - items:",
+        "          - aliased: *shared_expr",
+        "          - leaf: !!js \"reloaded_leaf\"",
+        "- id: second",
+        "  name: ./svc",
+        "  config:",
+        "    cross_entry_alias: *shared_expr",
+        "",
+    ]
+    .join("\n");
+
+    host.records.clear();
+    engine
+        .load_and_reconcile(&yaml_v2, &mut host)
+        .expect("v2 reload should succeed");
+
+    let v2_cases: Vec<(Vec<PathSegment>, &str, usize)> = vec![
+        (
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("surrogate_expr".into()),
+            ],
+            "'🎉' + bar",
+            "'🎉' + ".encode_utf16().count(),
+        ),
+        (
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("nested".into()),
+                PathSegment::Index(0),
+                PathSegment::Key("items".into()),
+                PathSegment::Index(0),
+                PathSegment::Key("aliased".into()),
+            ],
+            "'🎉' + bar",
+            "'🎉' + ".encode_utf16().count(),
+        ),
+        (
+            vec![
+                PathSegment::Index(0),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("nested".into()),
+                PathSegment::Index(0),
+                PathSegment::Key("items".into()),
+                PathSegment::Index(1),
+                PathSegment::Key("leaf".into()),
+            ],
+            "reloaded_leaf",
+            0,
+        ),
+        (
+            vec![
+                PathSegment::Index(1),
+                PathSegment::Key("config".into()),
+                PathSegment::Key("cross_entry_alias".into()),
+            ],
+            "'🎉' + bar",
+            "'🎉' + ".encode_utf16().count(),
+        ),
+    ];
+
+    for (path, expr, offset) in &v2_cases {
+        let actual = engine.locate_expr(path, expr, *offset);
+        let expected = expected_location(&yaml_v2, path, expr, *offset);
+        assert!(actual.is_some(), "expected location for v2 path {path:?}");
+        assert_eq!(actual, expected, "mismatch on v2 for path {path:?}");
+    }
+
+    let tree_v2 = ConfigValue::Array(engine.effective_tree().to_vec());
+    engine
+        .interpolate_value(&tree_v2, &[], &mut host)
+        .expect("v2 interpolation should succeed");
+    assert_eq!(host.records.len(), 4);
+    for (expr, path, loc) in &host.records {
+        assert_eq!(
+            *loc,
+            expected_location(&yaml_v2, path, expr, 0),
+            "v2 interpolate_value location mismatch for {path:?}"
+        );
+    }
+}
+
+#[test]
+fn failed_load_and_reconcile_preserves_previous_document_and_cached_indices() {
+    let mut host = MockNativeHost::new();
+    let mut engine = ConfigEngine::new("cordis.yml");
+
+    let valid_yaml = [
+        "- id: srv",
+        "  name: ./http",
+        "  config:",
+        "    shared: &p !!js port",
+        "    alias: *p",
+        "",
+    ]
+    .join("\n");
+
+    engine
+        .load_and_reconcile(&valid_yaml, &mut host)
+        .expect("initial load should succeed");
+
+    let alias_path = vec![
+        PathSegment::Index(0),
+        PathSegment::Key("config".into()),
+        PathSegment::Key("alias".into()),
+    ];
+    let baseline_loc = engine
+        .locate_expr(&alias_path, "port", 0)
+        .expect("baseline locate_expr should resolve through anchor");
+    let baseline_base = engine.base_data().to_vec();
+    let baseline_effective = engine.effective_tree().to_vec();
+
+    // 1. Parse error must leave previously committed document, offset_index, and anchor_index untouched.
+    let invalid_yaml = "- id: broken\n  config: [unterminated\n";
+    let parse_err = engine
+        .load_and_reconcile(invalid_yaml, &mut host)
+        .expect_err("parse error should fail");
+    assert!(matches!(parse_err, LoadReconcileError::Yaml(_)));
+    assert_eq!(
+        engine.locate_expr(&alias_path, "port", 0),
+        Some(baseline_loc.clone())
+    );
+    assert_eq!(engine.base_data(), baseline_base.as_slice());
+    assert_eq!(engine.effective_tree(), baseline_effective.as_slice());
+
+    // 2. Non-array root error must also leave previously committed state untouched.
+    let non_array_yaml = "id: not-a-list\nconfig:\n  port: !!js port\n";
+    let root_err = engine
+        .load_and_reconcile(non_array_yaml, &mut host)
+        .expect_err("non-array root should fail");
+    assert!(matches!(root_err, LoadReconcileError::Yaml(_)));
+    assert_eq!(
+        engine.locate_expr(&alias_path, "port", 0),
+        Some(baseline_loc.clone())
+    );
+    assert_eq!(engine.base_data(), baseline_base.as_slice());
+    assert_eq!(engine.effective_tree(), baseline_effective.as_slice());
+
+    // Interpolation still succeeds using the preserved document and indices.
+    let config_val = engine.effective_tree()[0].get("config").unwrap().clone();
+    let interpolated = engine
+        .interpolate_value(
+            &config_val,
+            &[PathSegment::Index(0), PathSegment::Key("config".into())],
+            &mut host,
+        )
+        .expect("interpolation should still succeed after failed reloads");
+    assert_eq!(interpolated.get("shared"), Some(&ConfigValue::Int(8080)));
+    assert_eq!(interpolated.get("alias"), Some(&ConfigValue::Int(8080)));
+}
+
+#[test]
+fn interpolate_value_propagates_mid_traversal_error_with_accurate_location() {
+    let mut host = MockNativeHost::new();
+    let mut engine = ConfigEngine::new("cordis.yml");
+
+    let yaml = [
+        "- id: srv",
+        "  name: ./http",
+        "  config:",
+        "    list:",
+        "      - ok: !!js port",
+        "      - nested:",
+        "          bad: !!js missing_symbol",
+        "      - after: !!js port",
+        "",
+    ]
+    .join("\n");
+
+    engine
+        .load_and_reconcile(&yaml, &mut host)
+        .expect("load should succeed");
+
+    let config_val = engine.effective_tree()[0].get("config").unwrap().clone();
+    let base_path = [PathSegment::Index(0), PathSegment::Key("config".into())];
+    let err = engine
+        .interpolate_value(&config_val, &base_path, &mut host)
+        .expect_err("unknown symbol should fail mid-traversal");
+    assert_eq!(err.code, "EVAL_ERROR");
+    assert_eq!(
+        err.location,
+        Some(SourceLocation {
+            filename: "cordis.yml".into(),
+            line: 7,
+            column: 21,
+        })
+    );
+    // Only the first valid expression and the failing expression were evaluated.
+    assert_eq!(host.evaluated_locations.len(), 2);
+
+    // After registering the symbol, re-running interpolation succeeds with exact locations.
+    host.env
+        .insert("missing_symbol".into(), ConfigValue::Int(42));
+    host.evaluated_locations.clear();
+    let resolved = engine
+        .interpolate_value(&config_val, &base_path, &mut host)
+        .expect("interpolation should succeed once symbol is defined");
+    let list = resolved
+        .get("list")
+        .and_then(ConfigValue::as_array)
+        .expect("list should be array");
+    assert_eq!(list[0].get("ok"), Some(&ConfigValue::Int(8080)));
+    assert_eq!(
+        list[1].get("nested").and_then(|n| n.get("bad")),
+        Some(&ConfigValue::Int(42))
+    );
+    assert_eq!(list[2].get("after"), Some(&ConfigValue::Int(8080)));
+    assert_eq!(host.evaluated_locations.len(), 3);
+}
