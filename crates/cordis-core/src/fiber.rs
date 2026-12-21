@@ -1513,6 +1513,11 @@ struct FiberData {
     parent_disposer: Option<Disposable>,
 }
 
+struct CachedFiberName {
+    epoch: u64,
+    name: Arc<str>,
+}
+
 pub(crate) struct FiberInner {
     id: u64,
     root: Arc<RootState>,
@@ -1523,6 +1528,7 @@ pub(crate) struct FiberInner {
     parent: OnceLock<Context>,
     isolated_from_parent: HashMap<String, RealmId>,
     state_cell: Arc<AtomicFiberState>,
+    name_cache: RwLock<CachedFiberName>,
     local_admission: RwLock<LocalAdmission>,
     admission_cache: RwLock<AdmissionCache>,
     service_epochs: RwLock<HashMap<String, Arc<AtomicU64>>>,
@@ -1532,6 +1538,8 @@ pub(crate) struct FiberInner {
     local_admission_rebuilds: AtomicUsize,
     #[cfg(test)]
     local_admission_reads: AtomicUsize,
+    #[cfg(test)]
+    name_cache_misses: AtomicUsize,
 }
 
 /// Represents an instantiation of a component, managing its 7-state lifecycle,
@@ -2551,7 +2559,7 @@ impl Fiber {
                                 if !missing_declared.is_empty() {
                                     return Err(CoreError::custom(format!(
                                         "component <{}> finished activation without providing declared services: {}",
-                                        self.name(),
+                                        self.name_arc(),
                                         missing_declared.join(", ")
                                     )));
                                 }
@@ -2991,6 +2999,7 @@ static NEXT_UPDATE_ID: AtomicU64 = AtomicU64::new(1);
 impl Fiber {
     pub(crate) fn new_root(root: Arc<RootState>) -> Self {
         let initial_cfg: Arc<dyn Any + Send + Sync> = Arc::new(());
+        let name_epoch = root.runtime_name_epoch.load(Ordering::Acquire);
         let inner = Arc::new(FiberInner {
             id: 0,
             root,
@@ -3001,6 +3010,10 @@ impl Fiber {
             parent: OnceLock::new(),
             isolated_from_parent: HashMap::new(),
             state_cell: Arc::new(AtomicFiberState::new(FiberState::Active)),
+            name_cache: RwLock::new(CachedFiberName {
+                epoch: name_epoch,
+                name: Arc::from("root"),
+            }),
             local_admission: RwLock::new(LocalAdmission::default()),
             admission_cache: RwLock::new(AdmissionCache::default()),
             service_epochs: RwLock::new(HashMap::new()),
@@ -3038,6 +3051,8 @@ impl Fiber {
             local_admission_rebuilds: AtomicUsize::new(0),
             #[cfg(test)]
             local_admission_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            name_cache_misses: AtomicUsize::new(0),
         });
         Self { inner }
     }
@@ -3069,6 +3084,11 @@ impl Fiber {
         let root = Arc::clone(&parent.inner.root);
         let (options, use_root_deadlines) = root.resolve_fiber_options(options);
         let id = root.components.allocate_id();
+        let name_epoch = root.runtime_name_epoch.load(Ordering::Acquire);
+        let cached_name = match runtime.name() {
+            Some(name) => Arc::from(name),
+            None => parent.fiber().name_arc(),
+        };
         let parent_cell = OnceLock::new();
         let _ = parent_cell.set(parent.clone());
         let isolated_from_parent = Self::compute_isolated_from_parent(&parent);
@@ -3083,6 +3103,10 @@ impl Fiber {
                 parent: parent_cell,
                 isolated_from_parent,
                 state_cell: Arc::new(AtomicFiberState::new(FiberState::Pending)),
+                name_cache: RwLock::new(CachedFiberName {
+                    epoch: name_epoch,
+                    name: cached_name,
+                }),
                 local_admission: RwLock::new(LocalAdmission::default()),
                 admission_cache: RwLock::new(AdmissionCache::default()),
                 service_epochs: RwLock::new(HashMap::new()),
@@ -3120,6 +3144,8 @@ impl Fiber {
                 local_admission_rebuilds: AtomicUsize::new(0),
                 #[cfg(test)]
                 local_admission_reads: AtomicUsize::new(0),
+                #[cfg(test)]
+                name_cache_misses: AtomicUsize::new(0),
             }),
         };
 
@@ -3311,20 +3337,59 @@ impl Fiber {
         read(&self.inner.data).runtime.clone()
     }
 
-    /// Display name inherited from the nearest named ancestor fiber, or `"root"`.
-    pub fn name(&self) -> String {
-        let mut cursor = self.clone();
-        loop {
-            if let Some(rt) = cursor.runtime()
-                && let Some(name) = rt.name()
-            {
-                return name.to_owned();
-            }
-            match cursor.parent() {
-                Some(parent) => cursor = parent.fiber().clone(),
-                None => return "root".to_owned(),
+    /// Cached display name inherited from the nearest named ancestor fiber, or `"root"`,
+    /// returned as a cheap `Arc<str>` clone without allocating a `String`.
+    pub(crate) fn name_arc(&self) -> Arc<str> {
+        let current_epoch = self.inner.root.runtime_name_epoch.load(Ordering::Acquire);
+        {
+            let cache = read(&self.inner.name_cache);
+            if cache.epoch == current_epoch {
+                return Arc::clone(&cache.name);
             }
         }
+        self.resolve_and_cache_name(current_epoch)
+    }
+
+    fn resolve_and_cache_name(&self, current_epoch: u64) -> Arc<str> {
+        #[cfg(test)]
+        self.inner.name_cache_misses.fetch_add(1, Ordering::Relaxed);
+
+        let mut cursor: &FiberInner = &self.inner;
+        let mut stale_chain: Vec<&FiberInner> = Vec::new();
+        let resolved: Arc<str> = loop {
+            if !stale_chain.is_empty() {
+                let cache = read(&cursor.name_cache);
+                if cache.epoch == current_epoch {
+                    break Arc::clone(&cache.name);
+                }
+            }
+            {
+                let data = read(&cursor.data);
+                if let Some(name) = data.runtime.as_deref().and_then(ComponentRuntime::name) {
+                    stale_chain.push(cursor);
+                    break Arc::from(name);
+                }
+            }
+            stale_chain.push(cursor);
+            match cursor.parent.get() {
+                Some(parent_ctx) => cursor = &parent_ctx.fiber().inner,
+                None => break Arc::from("root"),
+            }
+        };
+
+        for node in stale_chain {
+            let mut cache = write(&node.name_cache);
+            if cache.epoch < current_epoch {
+                cache.epoch = current_epoch;
+                cache.name = Arc::clone(&resolved);
+            }
+        }
+        resolved
+    }
+
+    /// Display name inherited from the nearest named ancestor fiber, or `"root"`.
+    pub fn name(&self) -> String {
+        self.name_arc().to_string()
     }
 
     /// Returns the current raw configuration retained for this fiber.
@@ -3602,6 +3667,15 @@ impl Fiber {
             let mut data = write(&self.inner.data);
             data.runtime.replace(Arc::clone(&runtime))
         };
+        let old_name = old_runtime.as_deref().and_then(ComponentRuntime::name);
+        let new_name = runtime.name();
+        if old_name != new_name {
+            self.inner
+                .root
+                .runtime_name_epoch
+                .fetch_add(1, Ordering::AcqRel);
+            let _ = self.name_arc();
+        }
         if let Some(old) = old_runtime
             && old.id() != runtime.id()
         {
@@ -4546,5 +4620,153 @@ mod tests {
         }
 
         ancestors[0].dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deep_anonymous_fiber_chain_caches_inherited_name_in_o1_with_root_fallback() {
+        let depth = 512usize;
+
+        // 1. Deep anonymous chain under root falls back to "root" with zero cache misses.
+        let root_anon = Context::new();
+        assert_eq!(root_anon.fiber().name(), "root");
+        assert_eq!(
+            root_anon
+                .inner
+                .root
+                .runtime_name_epoch
+                .load(Ordering::Acquire),
+            1
+        );
+
+        let mut cursor = root_anon.clone();
+        let mut anon_fibers = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let child = cursor
+                .use_component(Component::new(|_ctx| Ok(EffectOutput::None)))
+                .unwrap();
+            cursor = child.ctx();
+            anon_fibers.push(child);
+        }
+        let anon_leaf = anon_fibers.last().unwrap();
+        assert_eq!(anon_leaf.name(), "root");
+        assert_eq!(format!("{:?}", anon_leaf.ctx()), "Context <root>");
+        assert_eq!(anon_leaf.inner.name_cache_misses.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            root_anon
+                .inner
+                .root
+                .runtime_name_epoch
+                .load(Ordering::Acquire),
+            1
+        );
+        anon_fibers[0].dispose().await.unwrap();
+
+        // 2. Deep anonymous chain under a named ancestor inherits that name in O(1).
+        let root_named = Context::new();
+        let named_ancestor = root_named
+            .use_component(Component::new(|_ctx| Ok(EffectOutput::None)).with_name("service-root"))
+            .unwrap();
+        let mut cursor = named_ancestor.ctx();
+        let mut named_chain = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let child = cursor
+                .use_component(Component::new(|_ctx| Ok(EffectOutput::None)))
+                .unwrap();
+            cursor = child.ctx();
+            named_chain.push(child);
+        }
+        let named_leaf = named_chain.last().unwrap();
+        assert_eq!(named_leaf.name(), "service-root");
+        assert_eq!(format!("{:?}", named_leaf.ctx()), "Context <service-root>");
+        for fiber in &named_chain {
+            assert_eq!(fiber.inner.name_cache_misses.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(
+            root_named
+                .inner
+                .root
+                .runtime_name_epoch
+                .load(Ordering::Acquire),
+            1
+        );
+        named_ancestor.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replace_runtime_updates_descendant_names_and_skips_epoch_bump_when_unchanged() {
+        let root = Context::new();
+        let epoch = || root.inner.root.runtime_name_epoch.load(Ordering::Acquire);
+        assert_eq!(epoch(), 1);
+
+        let comp_v1 = Component::new(|_ctx| Ok(EffectOutput::None)).with_name("alpha");
+        let ancestor = root.use_component(comp_v1.clone()).unwrap();
+        ancestor.await_active().await.unwrap();
+
+        let mut cursor = ancestor.ctx();
+        let mut descendants = Vec::new();
+        for _ in 0..16 {
+            let child = cursor
+                .use_component(Component::new(|_ctx| Ok(EffectOutput::None)))
+                .unwrap();
+            child.await_active().await.unwrap();
+            cursor = child.ctx();
+            descendants.push(child);
+        }
+        let leaf = descendants.last().unwrap();
+        assert_eq!(ancestor.name(), "alpha");
+        assert_eq!(leaf.name(), "alpha");
+        assert_eq!(leaf.inner.name_cache_misses.load(Ordering::Relaxed), 0);
+        assert_eq!(epoch(), 1);
+
+        // Replacing with the same display name must NOT bump runtime_name_epoch.
+        let comp_same_name = Component::new(|_ctx| Ok(EffectOutput::None)).with_name("alpha");
+        let replaced = root.components().replace(&comp_v1, comp_same_name.clone());
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(epoch(), 1);
+        assert_eq!(ancestor.name(), "alpha");
+        assert_eq!(leaf.name(), "alpha");
+        assert_eq!(leaf.inner.name_cache_misses.load(Ordering::Relaxed), 0);
+
+        // Replacing with a new display name bumps runtime_name_epoch once and refreshes descendants.
+        let comp_renamed = Component::new(|_ctx| Ok(EffectOutput::None)).with_name("beta");
+        let replaced = root
+            .components()
+            .replace(&comp_same_name, comp_renamed.clone());
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(epoch(), 2);
+        assert_eq!(ancestor.name(), "beta");
+        assert_eq!(leaf.name(), "beta");
+        assert_eq!(format!("{:?}", leaf.ctx()), "Context <beta>");
+        // Subsequent lookups hit the refreshed cache without additional misses.
+        let misses_after_refresh = leaf.inner.name_cache_misses.load(Ordering::Relaxed);
+        assert_eq!(misses_after_refresh, 1);
+        assert_eq!(leaf.name(), "beta");
+        assert_eq!(
+            leaf.inner.name_cache_misses.load(Ordering::Relaxed),
+            misses_after_refresh
+        );
+        // Intermediate descendants populated during leaf refresh also hit O(1) cache.
+        for mid in &descendants[..descendants.len() - 1] {
+            assert_eq!(mid.name(), "beta");
+            assert_eq!(mid.inner.name_cache_misses.load(Ordering::Relaxed), 0);
+        }
+
+        // Replacing named ancestor with an anonymous component falls back to "root".
+        let comp_anon = Component::new(|_ctx| Ok(EffectOutput::None));
+        let replaced = root.components().replace(&comp_renamed, comp_anon.clone());
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(epoch(), 3);
+        assert_eq!(ancestor.name(), "root");
+        assert_eq!(leaf.name(), "root");
+
+        // Replacing anonymous component with another anonymous component does NOT bump epoch.
+        let comp_anon_2 = Component::new(|_ctx| Ok(EffectOutput::None));
+        let replaced = root.components().replace(&comp_anon, comp_anon_2);
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(epoch(), 3);
+        assert_eq!(ancestor.name(), "root");
+        assert_eq!(leaf.name(), "root");
+
+        ancestor.dispose().await.unwrap();
     }
 }

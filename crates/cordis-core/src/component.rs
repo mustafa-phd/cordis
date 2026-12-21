@@ -434,14 +434,14 @@ const DEFAULT_MAX_DISPOSED_NODES: usize = 256;
 pub(crate) type ServiceKey = (RealmId, String);
 
 struct DisposedDepNode {
-    display_name: String,
+    display_name: Arc<str>,
     state: Arc<AtomicFiberState>,
     realms: Vec<RealmId>,
     declared_provides: Vec<String>,
 }
 
 struct FiberDepNode {
-    display_name: String,
+    display_name: Arc<str>,
     state: Arc<AtomicFiberState>,
     injects: HashSet<ServiceKey>,
     declared_provides: HashSet<ServiceKey>,
@@ -542,7 +542,7 @@ impl DependencyGraph {
     fn register_root_fiber(
         &mut self,
         fiber_id: u64,
-        display_name: String,
+        display_name: Arc<str>,
         state: Arc<AtomicFiberState>,
     ) {
         self.nodes.entry(fiber_id).or_insert_with(|| FiberDepNode {
@@ -557,7 +557,7 @@ impl DependencyGraph {
     fn register_fiber(
         &mut self,
         fiber_id: u64,
-        display_name: String,
+        display_name: impl Into<Arc<str>>,
         state: Arc<AtomicFiberState>,
         injects: HashSet<ServiceKey>,
         declared_provides: HashSet<ServiceKey>,
@@ -576,7 +576,7 @@ impl DependencyGraph {
         self.nodes.insert(
             fiber_id,
             FiberDepNode {
-                display_name,
+                display_name: display_name.into(),
                 state,
                 injects,
                 declared_provides,
@@ -684,7 +684,7 @@ impl DependencyGraph {
 
             nodes.push(DependencyGraphNode {
                 fiber_id,
-                name: dep_node.display_name.clone(),
+                name: dep_node.display_name.to_string(),
                 state: dep_node.state.load(),
                 realms: realm_set.into_iter().collect(),
                 declared_provides: declared_set.into_iter().collect(),
@@ -695,7 +695,7 @@ impl DependencyGraph {
         for (&fiber_id, disposed) in &self.disposed_nodes {
             nodes.push(DependencyGraphNode {
                 fiber_id,
-                name: disposed.display_name.clone(),
+                name: disposed.display_name.to_string(),
                 state: disposed.state.load(),
                 realms: disposed.realms.clone(),
                 declared_provides: disposed.declared_provides.clone(),
@@ -735,7 +735,7 @@ impl DependencyGraph {
     fn update_fiber_runtime(
         &mut self,
         fiber_id: u64,
-        display_name: String,
+        display_name: Arc<str>,
         new_declared: HashSet<ServiceKey>,
     ) {
         let (prev_declared, live_keys) = match self.nodes.get_mut(&fiber_id) {
@@ -799,7 +799,7 @@ impl DependencyGraph {
         }
         self.nodes
             .get(&id)
-            .map(|n| n.display_name.as_str())
+            .map(|n| &*n.display_name)
             .unwrap_or("unknown")
     }
 
@@ -1092,7 +1092,7 @@ impl ComponentRegistryInner {
     pub(crate) fn register_root_fiber(
         &self,
         fiber_id: u64,
-        display_name: String,
+        display_name: Arc<str>,
         state: Arc<AtomicFiberState>,
     ) {
         self.write_dep_graph()
@@ -1118,7 +1118,7 @@ impl ComponentRegistryInner {
             root,
             runtime.provide().iter().map(String::as_str),
         );
-        let display_name = fiber.name();
+        let display_name = fiber.name_arc();
         let state = fiber.state_cell();
         self.write_dep_graph().register_fiber(
             fiber.id(),
@@ -1158,7 +1158,7 @@ impl ComponentRegistryInner {
             root,
             runtime.provide().iter().map(String::as_str),
         );
-        let display_name = fiber.name();
+        let display_name = fiber.name_arc();
         self.write_dep_graph()
             .update_fiber_runtime(fiber.id(), display_name, declared_provides);
     }
@@ -1237,7 +1237,7 @@ impl ComponentRegistryInner {
         overlay.insert(
             fiber_id,
             OverlayNode {
-                display_name: node.display_name.clone(),
+                display_name: node.display_name.to_string(),
                 injects,
                 provides,
             },
@@ -1272,7 +1272,7 @@ impl ComponentRegistryInner {
         overlay.insert(
             fiber_id,
             OverlayNode {
-                display_name: node.display_name.clone(),
+                display_name: node.display_name.to_string(),
                 injects: node.injects.clone(),
                 provides,
             },
