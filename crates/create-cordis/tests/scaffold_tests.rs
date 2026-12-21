@@ -148,6 +148,8 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     let tc1 = std::fs::read_to_string(r1.cwd.join("demo/rust-toolchain.toml")).unwrap();
     let yml1 = std::fs::read_to_string(r1.cwd.join("demo/cordis.yml")).unwrap();
     assert!(cargo1.contains("name = \"demo\""));
+    assert!(cargo1.contains("cordis-core"));
+    assert!(cargo1.contains("cordis-server"));
     assert!(cargo1.contains("ntex"));
     assert!(cargo1.contains("tokio"));
     assert!(cargo1.contains("serde"));
@@ -155,6 +157,9 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(cargo1.contains("postcard"));
     assert!(!cargo1.contains("regex"));
     assert!(main1.contains("#![forbid(unsafe_code)]"));
+    assert!(main1.contains("cordis_core"));
+    assert!(main1.contains("cordis_server"));
+    assert!(main1.contains("POSTCARD_CONTENT_TYPE"));
     assert!(main1.contains("demo"));
     assert!(tc1.contains("1.99.1"));
     assert!(yml1.contains("demo"));
@@ -220,6 +225,9 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(r2.stdout.contains("  cordis check"));
     assert!(r2.stdout.contains("  cordis doctor"));
     assert!(r2.stdout.contains("  cordis run"));
+    assert!(r2
+        .stdout
+        .contains("  cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm"));
 }
 
 #[test]
