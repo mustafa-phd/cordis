@@ -435,6 +435,69 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Boxed async byte stream used for streaming request and response bodies.
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ServerError>> + Send>>;
 
+/// Consumed incoming request body ready for zero-copy streaming or direct forwarding,
+/// after `Content-Length` pre-checks and with incremental [`BodyLimit`] enforcement on streams.
+pub enum IncomingBody {
+    /// Empty or already-consumed request body.
+    Empty,
+    /// In-memory buffered request body (validated against [`BodyLimit`]).
+    Buffered(Vec<u8>),
+    /// Live byte stream enforcing [`BodyLimit`] incrementally on every chunk.
+    Stream(BoxByteStream),
+}
+
+struct LimitedByteStream {
+    inner: Option<BoxByteStream>,
+    limit: Option<usize>,
+    received: usize,
+}
+
+impl Stream for LimitedByteStream {
+    type Item = Result<Bytes, ServerError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        match inner.as_mut().poll_next(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(None) => {
+                self.inner = None;
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                self.inner = None;
+                std::task::Poll::Ready(Some(Err(err)))
+            }
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                if let Some(max_bytes) = self.limit {
+                    let next = self.received.saturating_add(chunk.len());
+                    if next > max_bytes {
+                        // Drop inner stream immediately to cancel remaining pulls.
+                        self.inner = None;
+                        return std::task::Poll::Ready(Some(Err(
+                            HttpError::payload_too_large().into()
+                        )));
+                    }
+                    self.received = next;
+                }
+                std::task::Poll::Ready(Some(Ok(chunk)))
+            }
+        }
+    }
+}
+
+fn limit_byte_stream(stream: BoxByteStream, limit: Option<usize>) -> BoxByteStream {
+    Box::pin(LimitedByteStream {
+        inner: Some(stream),
+        limit,
+        received: 0,
+    })
+}
+
 enum RequestBodyState {
     Empty,
     Buffered(Vec<u8>),
@@ -693,13 +756,15 @@ impl Request {
         Ok(())
     }
 
-    /// Reads the entire request body as raw bytes while enforcing [`BodyLimit`] via both
-    /// `Content-Length` pre-check and streaming byte counting.
-    pub async fn bytes(&self) -> Result<Vec<u8>, ServerError> {
+    /// Takes ownership of the incoming request body as an [`IncomingBody`] without buffering
+    /// streamed payloads into memory.
+    ///
+    /// Runs [`Self::check_content_length`] up front (cancelling any underlying stream on failure)
+    /// and wraps live streams to enforce [`BodyLimit`] incrementally on every chunk.
+    pub async fn take_body(&self) -> Result<IncomingBody, ServerError> {
         let limit = self.body_limit().effective_bytes();
 
         if let Err(err) = self.check_content_length() {
-            // Drop/cancel any underlying stream immediately.
             let mut guard = self.inner.body.lock().await;
             *guard = RequestBodyState::Consumed;
             return Err(err);
@@ -711,40 +776,58 @@ impl Request {
         };
 
         match state {
-            RequestBodyState::Empty | RequestBodyState::Consumed => Ok(Vec::new()),
+            RequestBodyState::Empty | RequestBodyState::Consumed => Ok(IncomingBody::Empty),
             RequestBodyState::Buffered(bytes) => {
                 if let Some(max_bytes) = limit {
                     if bytes.len() > max_bytes {
                         return Err(HttpError::payload_too_large().into());
                     }
                 }
-                Ok(bytes)
+                if bytes.is_empty() {
+                    Ok(IncomingBody::Empty)
+                } else {
+                    Ok(IncomingBody::Buffered(bytes))
+                }
             }
-            RequestBodyState::Stream(stream) => Self::read_stream_limited(stream, limit).await,
+            RequestBodyState::Stream(stream) => {
+                Ok(IncomingBody::Stream(limit_byte_stream(stream, limit)))
+            }
             RequestBodyState::Lazy(init) => {
                 let stream = init();
-                Self::read_stream_limited(stream, limit).await
+                Ok(IncomingBody::Stream(limit_byte_stream(stream, limit)))
             }
         }
     }
 
-    async fn read_stream_limited(
-        mut stream: BoxByteStream,
-        limit: Option<usize>,
-    ) -> Result<Vec<u8>, ServerError> {
-        let mut out = Vec::new();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res?;
-            if let Some(max_bytes) = limit {
-                if out.len().saturating_add(chunk.len()) > max_bytes {
-                    // Dropping `stream` cancels remaining pulls on the underlying source.
-                    drop(stream);
-                    return Err(HttpError::payload_too_large().into());
-                }
-            }
-            out.extend_from_slice(&chunk);
+    /// Consumes the incoming request body as a [`BodyLimit`]-enforcing [`BoxByteStream`].
+    ///
+    /// Runs [`Self::check_content_length`] up front and counts streamed bytes incrementally,
+    /// yielding `413 Payload Too Large` and cancelling the underlying stream if exceeded.
+    pub async fn body_stream(&self) -> Result<BoxByteStream, ServerError> {
+        match self.take_body().await? {
+            IncomingBody::Empty => Ok(Box::pin(futures_util::stream::empty())),
+            IncomingBody::Buffered(bytes) => Ok(Box::pin(futures_util::stream::once(async move {
+                Ok(Bytes::from(bytes))
+            }))),
+            IncomingBody::Stream(stream) => Ok(stream),
         }
-        Ok(out)
+    }
+
+    /// Reads the entire request body as raw bytes while enforcing [`BodyLimit`] via both
+    /// `Content-Length` pre-check and streaming byte counting.
+    pub async fn bytes(&self) -> Result<Vec<u8>, ServerError> {
+        match self.take_body().await? {
+            IncomingBody::Empty => Ok(Vec::new()),
+            IncomingBody::Buffered(bytes) => Ok(bytes),
+            IncomingBody::Stream(mut stream) => {
+                let mut out = Vec::new();
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = chunk_res?;
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Reads the request body as UTF-8 text, enforcing [`BodyLimit`].
@@ -754,16 +837,16 @@ impl Request {
     }
 
     /// Reads and parses the request body as JSON (`serde_json::Value`), enforcing [`BodyLimit`]
-    /// and returning `400 INVALID_JSON` on malformed or empty JSON.
+    /// and returning `400 INVALID_JSON` on malformed, empty, or non-UTF-8 JSON.
     pub async fn json_value(&self) -> Result<serde_json::Value, ServerError> {
-        let text = self.text().await?;
-        serde_json::from_str(&text).map_err(|_| HttpError::invalid_json().into())
+        let bytes = self.bytes().await?;
+        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
     }
 
     /// Reads and deserializes the request body as JSON into `T`, returning `400 INVALID_JSON` on failure.
     pub async fn json<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
-        let text = self.text().await?;
-        serde_json::from_str(&text).map_err(|_| HttpError::invalid_json().into())
+        let bytes = self.bytes().await?;
+        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
     }
 
     /// Parses the request body as JSON (`400 INVALID_JSON` on syntax error) and validates it
@@ -1407,5 +1490,85 @@ mod tests {
             custom.headers().get("content-type").as_deref(),
             Some("application/xhtml+xml; charset=utf-8")
         );
+    }
+
+    #[tokio::test]
+    async fn request_json_decodes_valid_and_rejects_invalid_utf8_bytes() {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct Payload {
+            name: String,
+            count: u32,
+        }
+
+        let req = Request::new(
+            "POST",
+            "/json",
+            Headers::new(),
+            Some(br#"{"name":"cordis","count":7}"#.to_vec()),
+            BodyLimit::default(),
+        );
+        let decoded: Payload = req.json().await.expect("valid typed json");
+        assert_eq!(
+            decoded,
+            Payload {
+                name: "cordis".to_owned(),
+                count: 7,
+            }
+        );
+
+        let req_val = Request::new(
+            "POST",
+            "/json-val",
+            Headers::new(),
+            Some(br#"{"ok":true,"items":[1,2,3]}"#.to_vec()),
+            BodyLimit::default(),
+        );
+        let value = req_val.json_value().await.expect("valid json value");
+        assert_eq!(value["ok"], serde_json::json!(true));
+        assert_eq!(value["items"][2], serde_json::json!(3));
+
+        // Invalid UTF-8 bytes must fail strictly with 400 INVALID_JSON.
+        let bad_utf8 = Request::new(
+            "POST",
+            "/bad-utf8",
+            Headers::new(),
+            Some(vec![b'"', 0xff, 0xfe, b'"']),
+            BodyLimit::default(),
+        );
+        let err = bad_utf8.json::<String>().await.unwrap_err();
+        match err {
+            ServerError::Http(http_err) => {
+                assert_eq!(http_err.status, 400);
+                assert_eq!(http_err.code.as_deref(), Some("INVALID_JSON"));
+            }
+            other => panic!("expected 400 INVALID_JSON, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn request_body_stream_enforces_incremental_body_limit() {
+        let chunks = vec![
+            Ok(Bytes::from_static(b"1234")),
+            Ok(Bytes::from_static(b"5678")),
+            Ok(Bytes::from_static(b"9")),
+        ];
+        let stream: BoxByteStream = Box::pin(futures_util::stream::iter(chunks));
+        let req = Request::from_stream(
+            "POST",
+            "/upload",
+            Headers::new(),
+            stream,
+            BodyLimit::Bytes(6),
+        );
+        let mut limited = req.body_stream().await.expect("initial stream ok");
+        let first = limited.next().await.expect("first chunk").expect("ok");
+        assert_eq!(first, Bytes::from_static(b"1234"));
+        let second = limited.next().await.expect("second chunk");
+        match second {
+            Err(ServerError::Http(http_err)) => assert_eq!(http_err.status, 413),
+            other => panic!("expected 413 Payload Too Large, got {other:?}"),
+        }
+        // Subsequent polls terminate cleanly after dropping inner stream.
+        assert!(limited.next().await.is_none());
     }
 }

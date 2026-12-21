@@ -7,6 +7,7 @@
 //! - Supports exact host matching and `.domain` suffix matching (matching `domain` and `*.domain`)
 //! - Binary `postcard` serialization for all config and route option types (`wasm32-unknown-unknown` compatible)
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
@@ -179,46 +180,60 @@ fn is_valid_port(port: &str) -> bool {
     !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
-/// Strictly parses and lowercases a `Host` header value, stripping any valid `:port`.
-///
-/// Returns `None` if `host` is empty or syntactically malformed (for example unclosed `[`,
-/// trailing junk after `]`, empty/non-numeric/out-of-range ports, or leading `+` on the port).
-pub fn parse_host_without_port(host: &str) -> Option<String> {
+#[inline]
+fn to_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Strictly parses and lowercases a `Host` header value without allocating when already lowercase,
+/// stripping any valid `:port`.
+pub(crate) fn parse_host_without_port_cow(host: &str) -> Option<Cow<'_, str>> {
     if host.is_empty() {
         return None;
     }
-    let lower = host.to_ascii_lowercase();
-    if lower.starts_with('[') {
-        let end = lower.find(']')?;
+    if host.starts_with('[') {
+        let end = host.find(']')?;
         if end == 1 {
             return None;
         }
-        let suffix = &lower[end + 1..];
+        let suffix = &host[end + 1..];
         if suffix.is_empty() {
-            return Some(lower);
+            return Some(to_lower_cow(host));
         }
         let port = suffix.strip_prefix(':')?;
         if !is_valid_port(port) {
             return None;
         }
-        return Some(lower[..=end].to_owned());
+        return Some(to_lower_cow(&host[..=end]));
     }
-    if lower.contains('[') || lower.contains(']') {
+    if host.contains('[') || host.contains(']') {
         return None;
     }
-    if let Some(idx) = lower.find(':') {
+    if let Some(idx) = host.find(':') {
         // Preserve bare IPv6 literal `::1` (multiple colons) while strictly validating `host:port`.
-        if lower[idx + 1..].contains(':') {
-            return Some(lower);
+        if host[idx + 1..].contains(':') {
+            return Some(to_lower_cow(host));
         }
-        let host_part = &lower[..idx];
-        let port = &lower[idx + 1..];
+        let host_part = &host[..idx];
+        let port = &host[idx + 1..];
         if host_part.is_empty() || !is_valid_port(port) {
             return None;
         }
-        return Some(host_part.to_owned());
+        return Some(to_lower_cow(host_part));
     }
-    Some(lower)
+    Some(to_lower_cow(host))
+}
+
+/// Strictly parses and lowercases a `Host` header value, stripping any valid `:port`.
+///
+/// Returns `None` if `host` is empty or syntactically malformed (for example unclosed `[`,
+/// trailing junk after `]`, empty/non-numeric/out-of-range ports, or leading `+` on the port).
+pub fn parse_host_without_port(host: &str) -> Option<String> {
+    parse_host_without_port_cow(host).map(Cow::into_owned)
 }
 
 /// Lowercases `host` and strips any valid trailing `:port`, preserving bracketed IPv6 literals.
@@ -249,7 +264,7 @@ pub fn is_allowed(allowed: Option<&AllowedHosts>, host_header: Option<&str>) -> 
     if matches!(rule, AllowedHosts::Any) {
         return true;
     }
-    let Some(host) = host_header.and_then(parse_host_without_port) else {
+    let Some(host) = host_header.and_then(parse_host_without_port_cow) else {
         return false;
     };
     if is_loopback_host(&host) {
@@ -329,21 +344,22 @@ impl CompiledAllowedHosts {
         if matches!(self, Self::Any) {
             return true;
         }
-        let Some(host) = host_header.and_then(parse_host_without_port) else {
+        let Some(host) = host_header.and_then(parse_host_without_port_cow) else {
             return false;
         };
-        if is_loopback_host(&host) {
+        let host = host.as_ref();
+        if is_loopback_host(host) {
             return true;
         }
         match self {
             Self::Any => true,
             Self::LoopbackOnly => false,
             Self::Index { exact, suffixes } => {
-                if exact.contains(&host) {
+                if exact.contains(host) {
                     return true;
                 }
                 if !suffixes.is_empty() {
-                    if suffixes.contains(&host) {
+                    if suffixes.contains(host) {
                         return true;
                     }
                     for (idx, b) in host.bytes().enumerate() {
@@ -624,5 +640,36 @@ mod tests {
         assert!(!cache.is_allowed(44, &loopback_opts, Some("anything.example")));
         assert!(cache.is_allowed(45, &RouteOptions::new(), Some("localhost")));
         assert_eq!(cache.cached_len(), 1);
+    }
+
+    #[test]
+    fn parse_host_without_port_cow_borrows_lowercase_inputs() {
+        for (input, expected) in [
+            ("api.example.com", "api.example.com"),
+            ("api.example.com:8443", "api.example.com"),
+            ("localhost:3000", "localhost"),
+            ("[::1]:8080", "[::1]"),
+            ("::1", "::1"),
+        ] {
+            let parsed = parse_host_without_port_cow(input).expect("valid host");
+            assert!(
+                matches!(parsed, Cow::Borrowed(_)),
+                "expected Cow::Borrowed for already-lowercase host {input:?}"
+            );
+            assert_eq!(parsed.as_ref(), expected);
+        }
+
+        for (input, expected) in [
+            ("API.Example.COM", "api.example.com"),
+            ("LOCALHOST:3000", "localhost"),
+            ("[2001:DB8::1]:443", "[2001:db8::1]"),
+        ] {
+            let parsed = parse_host_without_port_cow(input).expect("valid host");
+            assert!(
+                matches!(parsed, Cow::Owned(_)),
+                "expected Cow::Owned for uppercase host {input:?}"
+            );
+            assert_eq!(parsed.as_ref(), expected);
+        }
     }
 }

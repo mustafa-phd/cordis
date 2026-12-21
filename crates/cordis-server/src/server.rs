@@ -3,10 +3,11 @@
 //! Dispatches all HTTP requests and WebSocket upgrades through a single catch-all
 //! `ntex` service into copy-on-write `Arc<RouteIndex<...>>` snapshots scoped to `cordis-core` fibers.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -48,6 +49,81 @@ use crate::websocket::{
 };
 
 static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
+
+const WS_CLIENT_SHARDS: usize = 16;
+
+type HttpSnapshotCacheSlot = Option<(u64, u64, Arc<RouteIndex<Arc<HttpRoute>>>)>;
+type WsSnapshotCacheSlot = Option<(u64, u64, Arc<RouteIndex<Arc<WsRoute>>>)>;
+
+thread_local! {
+    static HTTP_INDEX_CACHE: RefCell<HttpSnapshotCacheSlot> = const { RefCell::new(None) };
+    static WS_INDEX_CACHE: RefCell<WsSnapshotCacheSlot> = const { RefCell::new(None) };
+}
+
+struct CheckedCandidates {
+    checked_mask: AtomicU64,
+    accepted_mask: AtomicU64,
+    overflow: OnceLock<Mutex<Vec<(usize, bool)>>>,
+}
+
+impl CheckedCandidates {
+    fn new() -> Self {
+        Self {
+            checked_mask: AtomicU64::new(0),
+            accepted_mask: AtomicU64::new(0),
+            overflow: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn record(&self, idx: usize, accepted: bool) {
+        if idx < 64 {
+            let bit = 1u64 << idx;
+            if accepted {
+                self.accepted_mask.fetch_or(bit, Ordering::Relaxed);
+            } else {
+                self.accepted_mask.fetch_and(!bit, Ordering::Relaxed);
+            }
+            self.checked_mask.fetch_or(bit, Ordering::Release);
+        } else {
+            let mut guard = self
+                .overflow
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap();
+            if let Some((_, existing)) = guard.iter_mut().find(|(i, _)| *i == idx) {
+                *existing = accepted;
+            } else {
+                guard.push((idx, accepted));
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<bool> {
+        if idx < 64 {
+            let bit = 1u64 << idx;
+            if (self.checked_mask.load(Ordering::Acquire) & bit) != 0 {
+                Some((self.accepted_mask.load(Ordering::Relaxed) & bit) != 0)
+            } else {
+                None
+            }
+        } else {
+            self.overflow.get().and_then(|m| {
+                m.lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|&(checked_idx, ok)| (checked_idx == idx).then_some(ok))
+            })
+        }
+    }
+}
+
+struct HttpDispatchCandidates {
+    candidates: Vec<RouteMatch<Arc<HttpRoute>>>,
+    checked: CheckedCandidates,
+}
 
 /// Structured metadata emitted upon HTTP request completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,11 +324,17 @@ pub struct WsRoute {
     descriptor: Arc<RouteDescriptor>,
     compiled: CompiledRoute,
     handler: Option<WsRouteHandler>,
-    clients: Mutex<Vec<ServerWebSocket>>,
+    clients: [Mutex<HashMap<u64, ServerWebSocket>>; WS_CLIENT_SHARDS],
+    client_count: AtomicUsize,
     disposable: Mutex<Option<Disposable>>,
 }
 
 impl WsRoute {
+    #[inline]
+    fn shard_index(id: u64) -> usize {
+        (id as usize) & (WS_CLIENT_SHARDS - 1)
+    }
+
     /// Returns the serializable [`RouteDescriptor`] for this WebSocket route.
     pub fn descriptor(&self) -> &RouteDescriptor {
         &self.descriptor
@@ -263,29 +345,50 @@ impl WsRoute {
         self.compiled.pattern()
     }
 
-    /// Returns the number of currently connected WebSocket clients.
+    /// Returns the number of currently connected WebSocket clients (lock-free).
     pub fn client_count(&self) -> usize {
-        self.clients.lock().unwrap().len()
+        self.client_count.load(Ordering::Relaxed)
     }
 
     /// Returns a snapshot of currently connected [`ServerWebSocket`] clients.
     pub fn clients(&self) -> Vec<ServerWebSocket> {
-        self.clients.lock().unwrap().clone()
+        let mut out = Vec::with_capacity(self.client_count());
+        for shard in &self.clients {
+            let guard = shard.lock().unwrap();
+            out.extend(guard.values().cloned());
+        }
+        out
     }
 
     fn add_client(&self, ws: ServerWebSocket) {
-        self.clients.lock().unwrap().push(ws);
+        let id = ws.id();
+        let mut guard = self.clients[Self::shard_index(id)].lock().unwrap();
+        if guard.insert(id, ws).is_none() {
+            self.client_count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn remove_client(&self, id: u64) {
-        self.clients.lock().unwrap().retain(|c| c.id() != id);
+        let mut guard = self.clients[Self::shard_index(id)].lock().unwrap();
+        if guard.remove(&id).is_some() {
+            self.client_count.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn close_all_clients(&self) {
-        let clients = {
-            let mut guard = self.clients.lock().unwrap();
-            std::mem::take(&mut *guard)
-        };
+        let mut clients = Vec::with_capacity(self.client_count());
+        for shard in &self.clients {
+            let drained = {
+                let mut guard = shard.lock().unwrap();
+                let map = std::mem::take(&mut *guard);
+                let count = map.len();
+                if count > 0 {
+                    self.client_count.fetch_sub(count, Ordering::Relaxed);
+                }
+                map
+            };
+            clients.extend(drained.into_values());
+        }
         for ws in clients {
             ws.close(Some(1001), Some("Going Away".to_owned()));
         }
@@ -306,6 +409,7 @@ struct NtexRuntime {
 }
 
 struct ServerState {
+    id: u64,
     ctx: Context,
     config: ServerConfig,
     worker_count: usize,
@@ -314,8 +418,10 @@ struct ServerState {
     closing: AtomicBool,
     http_routes: Mutex<Vec<Arc<HttpRoute>>>,
     http_index: RwLock<Arc<RouteIndex<Arc<HttpRoute>>>>,
+    http_index_version: AtomicU64,
     ws_routes: Mutex<Vec<Arc<WsRoute>>>,
     ws_index: RwLock<Arc<RouteIndex<Arc<WsRoute>>>>,
+    ws_index_version: AtomicU64,
     runtime: Mutex<Option<NtexRuntime>>,
     active_requests: AtomicUsize,
     drain_notify: Notify,
@@ -379,34 +485,84 @@ impl ServerState {
         (id, header_name)
     }
 
+    fn http_snapshot_with_version(&self) -> (u64, Arc<RouteIndex<Arc<HttpRoute>>>) {
+        let ver = self.http_index_version.load(Ordering::Acquire);
+        if let Some(cached) = HTTP_INDEX_CACHE.with(|cell| {
+            let borrow = cell.borrow();
+            match borrow.as_ref() {
+                Some((sid, cached_ver, idx)) if *sid == self.id && *cached_ver == ver => {
+                    Some(Arc::clone(idx))
+                }
+                _ => None,
+            }
+        }) {
+            return (ver, cached);
+        }
+        let (actual_ver, idx) = {
+            let guard = self.http_index.read().unwrap();
+            let actual_ver = self.http_index_version.load(Ordering::Acquire);
+            (actual_ver, Arc::clone(&guard))
+        };
+        HTTP_INDEX_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some((self.id, actual_ver, Arc::clone(&idx)));
+        });
+        (actual_ver, idx)
+    }
+
     fn http_snapshot(&self) -> Arc<RouteIndex<Arc<HttpRoute>>> {
-        Arc::clone(&self.http_index.read().unwrap())
+        self.http_snapshot_with_version().1
     }
 
     fn ws_snapshot(&self) -> Arc<RouteIndex<Arc<WsRoute>>> {
-        Arc::clone(&self.ws_index.read().unwrap())
+        let ver = self.ws_index_version.load(Ordering::Acquire);
+        if let Some(cached) = WS_INDEX_CACHE.with(|cell| {
+            let borrow = cell.borrow();
+            match borrow.as_ref() {
+                Some((sid, cached_ver, idx)) if *sid == self.id && *cached_ver == ver => {
+                    Some(Arc::clone(idx))
+                }
+                _ => None,
+            }
+        }) {
+            return cached;
+        }
+        let (actual_ver, idx) = {
+            let guard = self.ws_index.read().unwrap();
+            let actual_ver = self.ws_index_version.load(Ordering::Acquire);
+            (actual_ver, Arc::clone(&guard))
+        };
+        WS_INDEX_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some((self.id, actual_ver, Arc::clone(&idx)));
+        });
+        idx
     }
 
     fn rebuild_http_index_locked(
         routes: &[Arc<HttpRoute>],
         index_lock: &RwLock<Arc<RouteIndex<Arc<HttpRoute>>>>,
+        version: &AtomicU64,
     ) {
         let mut index = RouteIndex::new();
         for (seq, route) in routes.iter().enumerate() {
             index.add(Arc::clone(route), &route.compiled, seq);
         }
-        *index_lock.write().unwrap() = Arc::new(index);
+        let mut guard = index_lock.write().unwrap();
+        *guard = Arc::new(index);
+        version.fetch_add(1, Ordering::Release);
     }
 
     fn rebuild_ws_index_locked(
         routes: &[Arc<WsRoute>],
         index_lock: &RwLock<Arc<RouteIndex<Arc<WsRoute>>>>,
+        version: &AtomicU64,
     ) {
         let mut index = RouteIndex::new();
         for (seq, route) in routes.iter().enumerate() {
             index.add(Arc::clone(route), &route.compiled, seq);
         }
-        *index_lock.write().unwrap() = Arc::new(index);
+        let mut guard = index_lock.write().unwrap();
+        *guard = Arc::new(index);
+        version.fetch_add(1, Ordering::Release);
     }
 
     fn check_route_params(
@@ -557,6 +713,7 @@ impl Server {
         let initial_host = config.host.clone();
 
         let state = Arc::new(ServerState {
+            id: NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed),
             ctx: ctx.use_site(),
             config,
             worker_count,
@@ -565,8 +722,10 @@ impl Server {
             closing: AtomicBool::new(false),
             http_routes: Mutex::new(Vec::new()),
             http_index: RwLock::new(Arc::new(RouteIndex::new())),
+            http_index_version: AtomicU64::new(1),
             ws_routes: Mutex::new(Vec::new()),
             ws_index: RwLock::new(Arc::new(RouteIndex::new())),
+            ws_index_version: AtomicU64::new(1),
             runtime: Mutex::new(None),
             active_requests: AtomicUsize::new(0),
             drain_notify: Notify::new(),
@@ -585,13 +744,14 @@ impl Server {
             move |payload, next| {
                 let state = Arc::clone(&dispatch_state);
                 Box::pin(async move {
-                    let snapshot = state.http_snapshot();
-                    let candidates = Arc::new(snapshot.match_path(payload.req.path()));
-                    let checked = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+                    let (snapshot_version, snapshot) = state.http_snapshot_with_version();
+                    let dispatch = Arc::new(HttpDispatchCandidates {
+                        candidates: snapshot.match_path(payload.req.path()),
+                        checked: CheckedCandidates::new(),
+                    });
                     let response = match run_http_routes(
                         Arc::clone(&state),
-                        Arc::clone(&candidates),
-                        Arc::clone(&checked),
+                        Arc::clone(&dispatch),
                         0,
                         payload.req.clone(),
                         payload.res.clone(),
@@ -613,24 +773,19 @@ impl Server {
 
                     // Compute 404 / 405 Allow / OPTIONS 204 from the single candidate pass
                     // (or fresh snapshot only if routes were mutated mid-request).
-                    let current_snapshot = state.http_snapshot();
                     let mut methods = Vec::<String>::new();
                     let mut seen = BTreeSet::<String>::new();
                     let mut asterisk = false;
 
-                    if Arc::ptr_eq(&current_snapshot, &snapshot) {
-                        let checked_cache = checked.lock().unwrap();
-                        for (idx, candidate) in candidates.iter().enumerate() {
-                            let accepted = checked_cache
-                                .iter()
-                                .find_map(|&(checked_idx, ok)| (checked_idx == idx).then_some(ok))
-                                .unwrap_or_else(|| {
-                                    state.check_route_params(
-                                        &payload.req,
-                                        &candidate.params,
-                                        &candidate.route.descriptor,
-                                    )
-                                });
+                    if state.http_index_version.load(Ordering::Acquire) == snapshot_version {
+                        for (idx, candidate) in dispatch.candidates.iter().enumerate() {
+                            let accepted = dispatch.checked.get(idx).unwrap_or_else(|| {
+                                state.check_route_params(
+                                    &payload.req,
+                                    &candidate.params,
+                                    &candidate.route.descriptor,
+                                )
+                            });
                             if !accepted {
                                 continue;
                             }
@@ -645,6 +800,7 @@ impl Server {
                             }
                         }
                     } else {
+                        let current_snapshot = state.http_snapshot();
                         let fresh_candidates = current_snapshot.match_path(payload.req.path());
                         for candidate in &fresh_candidates {
                             if !state.check_route_params(
@@ -995,14 +1151,22 @@ impl Server {
                 {
                     let mut routes = state_add.http_routes.lock().unwrap();
                     routes.push(Arc::clone(&route_add));
-                    ServerState::rebuild_http_index_locked(&routes, &state_add.http_index);
+                    ServerState::rebuild_http_index_locked(
+                        &routes,
+                        &state_add.http_index,
+                        &state_add.http_index_version,
+                    );
                 }
                 let state_rm = Arc::clone(&state_add);
                 let rm_id = route_add.descriptor.id;
                 Ok(EffectOutput::sync(move || {
                     let mut routes = state_rm.http_routes.lock().unwrap();
                     routes.retain(|r| r.descriptor.id != rm_id);
-                    ServerState::rebuild_http_index_locked(&routes, &state_rm.http_index);
+                    ServerState::rebuild_http_index_locked(
+                        &routes,
+                        &state_rm.http_index,
+                        &state_rm.http_index_version,
+                    );
                     Ok(())
                 }))
             },
@@ -1280,7 +1444,8 @@ impl Server {
             descriptor,
             compiled,
             handler,
-            clients: Mutex::new(Vec::new()),
+            clients: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            client_count: AtomicUsize::new(0),
             disposable: Mutex::new(None),
         });
 
@@ -1291,7 +1456,11 @@ impl Server {
                 {
                     let mut routes = state_add.ws_routes.lock().unwrap();
                     routes.push(Arc::clone(&route_add));
-                    ServerState::rebuild_ws_index_locked(&routes, &state_add.ws_index);
+                    ServerState::rebuild_ws_index_locked(
+                        &routes,
+                        &state_add.ws_index,
+                        &state_add.ws_index_version,
+                    );
                 }
                 let state_rm = Arc::clone(&state_add);
                 let route_rm = Arc::clone(&route_add);
@@ -1299,7 +1468,11 @@ impl Server {
                     {
                         let mut routes = state_rm.ws_routes.lock().unwrap();
                         routes.retain(|r| r.descriptor.id != route_rm.descriptor.id);
-                        ServerState::rebuild_ws_index_locked(&routes, &state_rm.ws_index);
+                        ServerState::rebuild_ws_index_locked(
+                            &routes,
+                            &state_rm.ws_index,
+                            &state_rm.ws_index_version,
+                        );
                     }
                     route_rm.close_all_clients();
                     Ok(())
@@ -1416,23 +1589,22 @@ fn bind_to_server_err(err: BindError) -> ServerError {
 
 fn run_http_routes(
     state: Arc<ServerState>,
-    candidates: Arc<Vec<RouteMatch<Arc<HttpRoute>>>>,
-    checked: Arc<Mutex<Vec<(usize, bool)>>>,
+    dispatch: Arc<HttpDispatchCandidates>,
     index: usize,
     req: Request,
     res: Response,
     outer_next: RequestCascadeNext,
 ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>> {
     Box::pin(async move {
-        for i in index..candidates.len() {
-            let candidate = &candidates[i];
+        for i in index..dispatch.candidates.len() {
+            let candidate = &dispatch.candidates[i];
             let route = Arc::clone(&candidate.route);
             let method = route.method();
             if method != "all" && !req.method().eq_ignore_ascii_case(method) {
                 continue;
             }
             let accepted = state.check_route_params(&req, &candidate.params, &route.descriptor);
-            checked.lock().unwrap().push((i, accepted));
+            dispatch.checked.record(i, accepted);
             if !accepted {
                 continue;
             }
@@ -1443,16 +1615,14 @@ fn run_http_routes(
             }
             res.set_matched_route(Arc::clone(&route.descriptor));
             let next_state = Arc::clone(&state);
-            let next_candidates = Arc::clone(&candidates);
-            let next_checked = Arc::clone(&checked);
+            let next_dispatch = Arc::clone(&dispatch);
             let next_req = req.clone();
             let next_res = res.clone();
             let next_outer = Arc::clone(&outer_next);
             let route_next: RouteNext = Arc::new(move || {
                 run_http_routes(
                     Arc::clone(&next_state),
-                    Arc::clone(&next_candidates),
-                    Arc::clone(&next_checked),
+                    Arc::clone(&next_dispatch),
                     i + 1,
                     next_req.clone(),
                     next_res.clone(),
@@ -2321,5 +2491,67 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::*;
+
+    #[test]
+    fn checked_candidates_handles_inline_bitmask_and_overflow_over_64() {
+        let checked = CheckedCandidates::new();
+        for idx in 0..80 {
+            assert_eq!(checked.get(idx), None);
+        }
+        for idx in 0..80 {
+            checked.record(idx, idx % 2 == 0);
+        }
+        for idx in 0..80 {
+            assert_eq!(checked.get(idx), Some(idx % 2 == 0), "mismatch at {idx}");
+        }
+        // Verify updating an existing overflow entry works cleanly.
+        checked.record(70, false);
+        assert_eq!(checked.get(70), Some(false));
+    }
+
+    #[test]
+    fn ws_route_sharded_clients_add_remove_and_close_all() {
+        let compiled = CompiledRoute::compile(&RoutePath::from("/ws"), "").unwrap();
+        let descriptor = Arc::new(RouteDescriptor {
+            id: 1,
+            kind: RouteKind::Ws,
+            pattern: compiled.pattern().clone(),
+            options: RouteOptions::new(),
+        });
+        let route = Arc::new(WsRoute {
+            descriptor,
+            compiled,
+            handler: None,
+            clients: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            client_count: AtomicUsize::new(0),
+            disposable: Mutex::new(None),
+        });
+
+        let mut sockets = Vec::new();
+        for _ in 0..200 {
+            let ws = ServerWebSocket::new_for_test();
+            route.add_client(ws.clone());
+            sockets.push(ws);
+        }
+        assert_eq!(route.client_count(), 200);
+
+        // Remove half the clients across shards and confirm O(1) removal + accurate count.
+        for ws in sockets.iter().step_by(2) {
+            route.remove_client(ws.id());
+        }
+        assert_eq!(route.client_count(), 100);
+        // Removing an already-removed client is a no-op.
+        route.remove_client(sockets[0].id());
+        assert_eq!(route.client_count(), 100);
+
+        // Close remaining clients outside locks.
+        route.close_all_clients();
+        assert_eq!(route.client_count(), 0);
     }
 }

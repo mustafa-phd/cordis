@@ -274,6 +274,27 @@ impl ServerWebSocket {
             .unwrap()
             .push(Arc::new(listener));
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(WsInner {
+            id: NEXT_WS_ID.fetch_add(1, Ordering::Relaxed),
+            protocol: None,
+            ready_state: AtomicU8::new(WsReadyState::Open as u8),
+            pong_received: AtomicBool::new(false),
+            pong_notify: Notify::new(),
+            closed_notify: Notify::new(),
+            cmd_tx,
+            message_listeners: Mutex::new(Vec::new()),
+            close_state: Mutex::new(CloseState {
+                closed: None,
+                listeners: Vec::new(),
+            }),
+            error_listeners: Mutex::new(Vec::new()),
+        });
+        Self { inner }
+    }
 }
 
 /// Sanitizes custom `WsAcceptOptions` handshake headers:

@@ -51,7 +51,7 @@ pub use accept::{
 };
 pub use body::{
     encode_form_data, parse_form_data, BoxByteStream, FinalizedBody, FormData, FormEntry, Headers,
-    HttpResponseData, Request, Response, TeeBodyStream,
+    HttpResponseData, IncomingBody, Request, Response, TeeBodyStream,
 };
 pub use error::{default_status_message, HttpError, ServerError};
 pub use events::{
