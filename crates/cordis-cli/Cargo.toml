@@ -77,6 +77,7 @@ cordis-config-core = { path = "../cordis-config-core", optional = true }
 cordis-core = { path = "../cordis-core" }
 cordis-env = { path = "../cordis-env", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
+cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false, optional = true }
 create-cordis = { path = "../create-cordis", optional = true }
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true }
@@ -92,7 +93,6 @@ cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
-cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false, optional = true }
 sonic-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "fs",

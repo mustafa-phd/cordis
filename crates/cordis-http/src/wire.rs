@@ -4,7 +4,46 @@
 //! zero `regex` dependencies, `#![forbid(unsafe_code)]`, and full `wasm32`
 //! compatibility.
 
-pub use cordis_core::{HOP_BY_HOP_HEADERS, is_valid_http_token};
+/// Canonical RFC 9110 hop-by-hop headers stripped across proxy and WebSocket upgrade boundaries.
+pub const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+pub use cordis_fs::is_scheme_only;
+
+/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`tchar+`).
+#[inline]
+pub fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
 
 /// Returns `true` if `b` is allowed in an HTTP `Host` header or `CONNECT`
 /// destination host: ASCII graphic (`0x21..=0x7E`) excluding `/`, `?`, `#`,
@@ -21,7 +60,7 @@ const fn is_host_byte(b: u8) -> bool {
 /// (`0x00..=0x08`, `0x0A..=0x1F`, `0x7F`).
 #[inline]
 pub fn is_valid_http_field_value(value: &str) -> bool {
-    cordis_core::is_valid_header_value(value)
+    !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 /// Validates a `CONNECT` destination host or forward-proxy `Host` header value.

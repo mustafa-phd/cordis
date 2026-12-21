@@ -1,7 +1,8 @@
 //! Canonical WASM-only plugin policy constants and zero-regex path validators.
 //!
 //! Shared across `cordis-wasm-host`, `cordis-hmr`, `cordis-include`, and `cordis-cli`
-//! so every loader and validator enforces the exact same forbidden native extension set.
+//! so every loader and validator enforces the exact same forbidden native extension set
+//! on both native and `wasm32` targets.
 
 /// Forbidden native dynamic library / addon extensions (with leading dot), rejected by
 /// the Cordis WASM-only plugin policy.

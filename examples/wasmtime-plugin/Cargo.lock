@@ -406,12 +406,19 @@ name = "cordis-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "cordis-guest",
  "fips204",
  "futures-util",
  "postcard",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "cordis-env"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
 ]
 
 [[package]]
@@ -480,6 +487,7 @@ dependencies = [
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
+ "cordis-env",
  "postcard",
  "serde",
  "tokio",
@@ -494,6 +502,7 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
+ "cordis-guest",
  "cordis-http",
  "cordis-ssr",
  "flate2",

@@ -3,12 +3,11 @@
 use std::collections::HashMap;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
-use cordis_core::is_scheme_only as is_scheme_prefix;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{FsError, FsErrorCode, FsResult};
-use crate::path::{assert_location, is_hierarchical};
+use crate::path::{assert_location, is_hierarchical, is_scheme_only as is_scheme_prefix};
 
 /// Bitflag set of permitted virtual filesystem operation categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

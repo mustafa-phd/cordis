@@ -1,9 +1,6 @@
 use crate::error::WasmHostError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub use cordis_core::http_envelope::{
-    HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
-};
 pub use cordis_guest::fs::{WatchEvent as FsWatchEvent, WatchEventKind as FsWatchEventKind};
 pub use cordis_guest::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
 pub use cordis_guest::services::http::{
@@ -19,7 +16,8 @@ pub use cordis_guest::services::package_manager::{
     ResolvePackageRequest, ResolvePackageResponse,
 };
 pub use cordis_guest::services::server::{
-    RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
+    HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, RegisterRouteRequest,
+    RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
 };
 pub use cordis_guest::services::ssr::{
     FragmentBody as SsrFragmentBody, FragmentRequest as SsrFragmentRequest,
