@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,8 +24,8 @@ use crate::tls::{HttpTlsConfig, build_rustls_client_config};
 
 use super::HttpTransport;
 use super::connector::{
-    CachedProxyClient, DirectConnector, PinnedAddrRegistry, build_shared_client_cfg,
-    validate_request_headers,
+    CachedProxyClient, DirectConnector, PinnedAddrGuard, PinnedAddrRegistry,
+    build_shared_client_cfg, validate_request_headers,
 };
 use super::fetch::execute_fetch;
 use super::websocket::execute_websocket;
@@ -31,6 +33,266 @@ use super::ws_handle::{NtexWsState, WsOutCmd, open_ws_channel_pair};
 
 const MIN_WORKERS: usize = 1;
 const MAX_WORKERS: usize = 16;
+
+fn normalize_pinned_host(host: &str) -> String {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_ascii_lowercase()
+}
+
+/// Canonical cache key for pooled pinned direct clients.
+///
+/// Keyed by normalized host, port, sorted and deduplicated `SocketAddr` list,
+/// and `block_private_ips` flag to guarantee O(1) lookup and strict isolation
+/// across differing pinned IP sets and SSRF security contexts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct PinnedClientKey {
+    host: String,
+    port: u16,
+    addrs: Vec<SocketAddr>,
+    block_private_ips: bool,
+}
+
+impl PinnedClientKey {
+    pub(super) fn new(
+        host: &str,
+        port: u16,
+        addrs: &[SocketAddr],
+        block_private_ips: bool,
+    ) -> Self {
+        let mut canonical_addrs = addrs.to_vec();
+        canonical_addrs.sort_unstable();
+        canonical_addrs.dedup();
+        Self {
+            host: normalize_pinned_host(host),
+            port,
+            addrs: canonical_addrs,
+            block_private_ips,
+        }
+    }
+
+    #[inline]
+    pub(super) fn host(&self) -> &str {
+        &self.host
+    }
+
+    #[inline]
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[inline]
+    pub(super) fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+}
+
+/// Pooled pinned direct `ntex::client::Client` paired with an `Rc`-shared
+/// [`PinnedAddrGuard`] so in-flight requests retain their pinned addresses even
+/// if the entry is evicted concurrently, while dropping the last handle closes
+/// idle sockets and cleans up the registry deterministically.
+#[derive(Clone)]
+pub(super) struct CachedPinnedClient {
+    pub(super) client: Client,
+    _pinned_guard: Rc<PinnedAddrGuard>,
+}
+
+impl CachedPinnedClient {
+    pub(super) fn new(client: Client, pinned_guard: PinnedAddrGuard) -> Self {
+        Self {
+            client,
+            _pinned_guard: Rc::new(pinned_guard),
+        }
+    }
+
+    pub(super) fn close(self) {
+        drop(self.client);
+        drop(self._pinned_guard);
+    }
+}
+
+struct PinnedPoolNode<V> {
+    key: PinnedClientKey,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded O(1) per-worker LRU pool for pinned direct clients.
+///
+/// Uses a `HashMap` index paired with a `Vec`-backed doubly-linked list
+/// (`head` = oldest / least recently used, `tail` = newest / most recently used)
+/// under `#![forbid(unsafe_code)]`.
+pub(super) struct LruPinnedClientPool<V> {
+    max_entries: usize,
+    index: HashMap<PinnedClientKey, usize>,
+    nodes: Vec<Option<PinnedPoolNode<V>>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<V> LruPinnedClientPool<V> {
+    pub(super) fn with_capacity(max_entries: usize) -> Self {
+        let initial = max_entries.min(PROXY_DISPATCHER_CACHE_LIMIT);
+        Self {
+            max_entries,
+            index: HashMap::with_capacity(initial),
+            nodes: Vec::with_capacity(initial),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> usize {
+        self.max_entries
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    #[inline]
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_mut().expect("valid pinned pool node");
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("valid prev node").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("valid next node").prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    #[inline]
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        {
+            let node = self.nodes[idx].as_mut().expect("valid pinned pool node");
+            node.prev = old_tail;
+            node.next = None;
+        }
+        match old_tail {
+            Some(t) => self.nodes[t].as_mut().expect("valid tail node").next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    #[inline]
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_tail(idx);
+    }
+
+    fn remove_node(&mut self, idx: usize) -> PinnedPoolNode<V> {
+        self.detach(idx);
+        let node = self.nodes[idx].take().expect("valid pinned pool node");
+        self.free_slots.push(idx);
+        self.index.remove(&node.key);
+        node
+    }
+
+    fn insert_node(&mut self, key: PinnedClientKey, value: V) -> usize {
+        let node = PinnedPoolNode {
+            key: key.clone(),
+            value,
+            prev: None,
+            next: None,
+        };
+        let idx = match self.free_slots.pop() {
+            Some(slot) => {
+                self.nodes[slot] = Some(node);
+                slot
+            }
+            None => {
+                let slot = self.nodes.len();
+                self.nodes.push(Some(node));
+                slot
+            }
+        };
+        self.index.insert(key, idx);
+        self.push_tail(idx);
+        idx
+    }
+
+    pub(super) fn get_or_insert_with<F, E, C>(
+        &mut self,
+        key: PinnedClientKey,
+        create: F,
+        mut on_evict: C,
+    ) -> Result<V, E>
+    where
+        V: Clone,
+        F: FnOnce(&PinnedClientKey) -> Result<V, E>,
+        C: FnMut(V),
+    {
+        if self.max_entries == 0 {
+            return create(&key);
+        }
+
+        if let Some(&idx) = self.index.get(&key) {
+            self.move_to_tail(idx);
+            return Ok(self.nodes[idx]
+                .as_ref()
+                .expect("valid pinned pool node")
+                .value
+                .clone());
+        }
+
+        let value = create(&key)?;
+        let result = value.clone();
+        self.insert_node(key, value);
+
+        while self.index.len() > self.max_entries {
+            if let Some(lru_idx) = self.head {
+                let evicted = self.remove_node(lru_idx);
+                on_evict(evicted.value);
+            } else {
+                break;
+            }
+        }
+
+        Ok(result)
+    }
+
+    pub(super) fn drain_all(&mut self) -> Vec<V> {
+        let mut values = Vec::with_capacity(self.index.len());
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            if let Some(node) = self.nodes[idx].take() {
+                cur = node.next;
+                values.push(node.value);
+            } else {
+                break;
+            }
+        }
+        self.index.clear();
+        self.nodes.clear();
+        self.free_slots.clear();
+        self.head = None;
+        self.tail = None;
+        values
+    }
+}
 
 fn default_worker_count() -> usize {
     std::thread::available_parallelism()
@@ -180,6 +442,11 @@ impl NtexHttpTransport {
                         let guarded_pool = Rc::new(RefCell::new(
                             LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
                         ));
+                        let pinned_pool = Rc::new(RefCell::new(LruPinnedClientPool::<
+                            CachedPinnedClient,
+                        >::with_capacity(
+                            max_proxy_entries
+                        )));
 
                         while let Some(cmd) = rx.recv().await {
                             match cmd {
@@ -193,6 +460,7 @@ impl NtexHttpTransport {
                                     let guarded_client = guarded_client.clone();
                                     let pool = Rc::clone(&pool);
                                     let guarded_pool = Rc::clone(&guarded_pool);
+                                    let pinned_pool = Rc::clone(&pinned_pool);
                                     let connect_timeouts = connect_timeouts.clone();
                                     let http_tls = Arc::clone(&worker_http_tls);
                                     let dns_cache = worker_dns_cache.clone();
@@ -202,6 +470,7 @@ impl NtexHttpTransport {
                                             &guarded_client,
                                             &pool,
                                             &guarded_pool,
+                                            &pinned_pool,
                                             &connect_timeouts,
                                             &http_tls,
                                             &dns_cache,
@@ -269,6 +538,10 @@ impl NtexHttpTransport {
                                     }
                                     let all_guarded = guarded_pool.borrow_mut().drain_all();
                                     for entry in all_guarded {
+                                        entry.close();
+                                    }
+                                    let all_pinned = pinned_pool.borrow_mut().drain_all();
+                                    for entry in all_pinned {
                                         entry.close();
                                     }
                                     break;
@@ -463,5 +736,113 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+    }
+
+    #[test]
+    fn pinned_client_key_normalizes_host_and_canonicalizes_addrs() {
+        let a1: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        let v6: SocketAddr = "[::1]:8443".parse().unwrap();
+
+        let k1 = PinnedClientKey::new("Example.COM", 443, &[a2, a1, a2], true);
+        let k2 = PinnedClientKey::new("example.com", 443, &[a1, a2], true);
+        assert_eq!(k1, k2);
+        assert_eq!(k1.host(), "example.com");
+        assert_eq!(k1.addrs(), &[a1, a2]);
+
+        // IPv6 bracket normalization
+        let kv6_a = PinnedClientKey::new("[::1]", 8443, &[v6], false);
+        let kv6_b = PinnedClientKey::new("::1", 8443, &[v6], false);
+        assert_eq!(kv6_a, kv6_b);
+
+        // Strict isolation across port, IP set, and block_private_ips
+        assert_ne!(k1, PinnedClientKey::new("example.com", 80, &[a1, a2], true));
+        assert_ne!(k1, PinnedClientKey::new("example.com", 443, &[a1], true));
+        assert_ne!(
+            k1,
+            PinnedClientKey::new("example.com", 443, &[a1, a2], false)
+        );
+    }
+
+    #[test]
+    fn lru_pinned_client_pool_evicts_lru_and_drops_cleanly() {
+        struct DropTrack(u32, Rc<RefCell<Vec<u32>>>);
+        impl Drop for DropTrack {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+
+        let dropped = Rc::new(RefCell::new(Vec::new()));
+        let key = |host, port| {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            PinnedClientKey::new(host, 80, &[addr], false)
+        };
+        let mut pool: LruPinnedClientPool<Rc<DropTrack>> = LruPinnedClientPool::with_capacity(2);
+        let mut evicted = Vec::new();
+        let get = |pool: &mut LruPinnedClientPool<Rc<DropTrack>>,
+                   evicted: &mut Vec<u32>,
+                   k: PinnedClientKey,
+                   id| {
+            pool.get_or_insert_with(
+                k,
+                |_| Ok::<_, ()>(Rc::new(DropTrack(id, Rc::clone(&dropped)))),
+                |v| evicted.push(v.0),
+            )
+            .unwrap()
+            .0
+        };
+
+        assert!(pool.is_empty());
+        let (k1, k2, k3, k4) = (
+            key("a.example", 1001),
+            key("b.example", 1002),
+            key("c.example", 1003),
+            key("d.example", 1004),
+        );
+        assert_eq!(get(&mut pool, &mut evicted, k1.clone(), 1), 1);
+        assert_eq!(get(&mut pool, &mut evicted, k2, 2), 2);
+        // Touch k1 (cache hit) so k2 becomes LRU.
+        assert_eq!(get(&mut pool, &mut evicted, k1, 99), 1);
+        assert_eq!(pool.len(), 2);
+        assert!(dropped.borrow().is_empty());
+
+        // Inserting k3 evicts k2 (LRU) and drops it immediately; k4 then evicts k1.
+        assert_eq!(get(&mut pool, &mut evicted, k3.clone(), 3), 3);
+        assert_eq!(
+            (evicted.as_slice(), dropped.borrow().as_slice()),
+            (&[2][..], &[2][..])
+        );
+        assert_eq!(get(&mut pool, &mut evicted, k4, 4), 4);
+        assert_eq!(
+            (evicted.as_slice(), dropped.borrow().as_slice()),
+            (&[2, 1][..], &[2, 1][..])
+        );
+
+        // Drain returns remaining entries in LRU-to-MRU order (3, then 4).
+        let remaining = pool.drain_all();
+        assert!(pool.is_empty());
+        assert_eq!(
+            remaining.iter().map(|v| v.0).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        drop(remaining);
+        assert_eq!(*dropped.borrow(), vec![2, 1, 3, 4]);
+
+        // Zero-capacity pool never caches entries.
+        let mut zero_pool: LruPinnedClientPool<u32> = LruPinnedClientPool::with_capacity(0);
+        let mut next_id = 0u32;
+        let mut next = || {
+            next_id += 1;
+            Ok::<_, ()>(next_id)
+        };
+        let a = zero_pool
+            .get_or_insert_with(k3.clone(), |_| next(), |_| {})
+            .unwrap();
+        let b = zero_pool
+            .get_or_insert_with(k3, |_| next(), |_| {})
+            .unwrap();
+        assert_eq!((a, b), (1, 2));
+        assert!(zero_pool.is_empty());
     }
 }
