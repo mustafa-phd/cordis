@@ -296,6 +296,9 @@ pub struct LoadedEnv {
     /// Structured parse diagnostics collected while reading `.env` files.
     #[serde(default)]
     pub diagnostics: Vec<EnvParseDiagnostic>,
+    /// Winning provenance source (`file:line`, `process_env`, or `schema default`) keyed by variable name.
+    #[serde(default)]
+    pub sources: BTreeMap<String, EnvValueSource>,
 }
 
 impl AsRef<EnvMap> for LoadedEnv {
@@ -654,11 +657,21 @@ pub fn load_env_with_config(
         BTreeMap::new()
     };
 
+    let mut retained_sources: BTreeMap<String, EnvValueSource> = sources.into_iter().collect();
+    if config.schema.is_some() {
+        for key in expanded.keys() {
+            retained_sources
+                .entry(key.clone())
+                .or_insert(EnvValueSource::SchemaDefault);
+        }
+    }
+
     Ok(LoadedEnv {
         env: EnvMap::new(expanded),
         file_keys,
         typed,
         diagnostics,
+        sources: retained_sources,
     })
 }
 

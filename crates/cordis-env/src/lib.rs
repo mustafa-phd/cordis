@@ -23,7 +23,7 @@ pub mod wire;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::from_env;
-pub use config::{from_map, from_pairs};
+pub use config::{from_loaded, from_map, from_pairs};
 pub use loader::{
     is_sensitive_key, load_env_with_config, load_env_with_reader, resolve_env_files, validate_env,
     validate_env_with_sources, EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap,

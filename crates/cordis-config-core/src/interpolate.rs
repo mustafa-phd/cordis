@@ -1,8 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
 use crate::value::{ConfigValue, PathSegment, SourceLocation};
+
+/// Maximum recursion depth allowed while interpolating environment variables across
+/// nested `ConfigValue` trees and nested `${VAR:-default}` fallback expressions.
+pub const MAX_INTERPOLATION_DEPTH: usize = 64;
+
+const DEPTH_LIMIT_MESSAGE: &str = "interpolation recursion depth limit exceeded";
 
 /// A single interpolation error with the failing variable key, config path, and optional source location.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,8 +40,17 @@ pub fn interpolate_env(
 ) -> InterpolateEnvResponse {
     let mut path = base_path.to_vec();
     let mut issues = Vec::new();
-    let out = interpolate_node(value, env, &mut path, &mut issues);
+    let out = interpolate_node(value, env, &mut path, &mut issues, 0);
     InterpolateEnvResponse { value: out, issues }
+}
+
+fn push_depth_limit_issue(key: String, path: &[PathSegment], issues: &mut Vec<InterpolationIssue>) {
+    issues.push(InterpolationIssue {
+        key,
+        path: path.to_vec(),
+        message: DEPTH_LIMIT_MESSAGE.to_string(),
+        location: None,
+    });
 }
 
 fn interpolate_node(
@@ -43,20 +58,26 @@ fn interpolate_node(
     env: &BTreeMap<String, String>,
     path: &mut Vec<PathSegment>,
     issues: &mut Vec<InterpolationIssue>,
+    depth: usize,
 ) -> ConfigValue {
+    if depth >= MAX_INTERPOLATION_DEPTH {
+        push_depth_limit_issue(String::new(), path, issues);
+        return ConfigValue::Null;
+    }
+
     match value {
         ConfigValue::String(s) => {
             if !s.as_bytes().contains(&b'$') {
                 return ConfigValue::String(s.clone());
             }
-            let rendered = interpolate_string(s, env, path, issues);
+            let rendered = interpolate_string(s, env, path, issues, depth);
             ConfigValue::String(rendered)
         }
         ConfigValue::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 path.push(PathSegment::Index(idx));
-                out.push(interpolate_node(item, env, path, issues));
+                out.push(interpolate_node(item, env, path, issues, depth + 1));
                 path.pop();
             }
             ConfigValue::Array(out)
@@ -65,7 +86,7 @@ fn interpolate_node(
             let mut out = Vec::with_capacity(entries.len());
             for (k, v) in entries {
                 path.push(PathSegment::Key(k.clone()));
-                let interpolated = interpolate_node(v, env, path, issues);
+                let interpolated = interpolate_node(v, env, path, issues, depth + 1);
                 path.pop();
                 out.push((k.clone(), interpolated));
             }
@@ -83,73 +104,200 @@ fn interpolate_node(
     }
 }
 
+/// Precomputes matching `}` positions for `${` openings in a single O(N) pass so
+/// deeply nested or unclosed `${...` sequences never trigger quadratic rescanning.
+fn build_brace_matches(bytes: &[u8]) -> HashMap<usize, usize> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut matches: HashMap<usize, usize> = HashMap::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            stack.push(i);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            if let Some(open) = stack.pop() {
+                matches.insert(open, i);
+            }
+        }
+        i += 1;
+    }
+    matches
+}
+
+struct StringInterpolator<'a> {
+    input: &'a str,
+    brace_matches: HashMap<usize, usize>,
+    env: &'a BTreeMap<String, String>,
+    path: &'a [PathSegment],
+    issues: &'a mut Vec<InterpolationIssue>,
+}
+
+impl<'a> StringInterpolator<'a> {
+    fn interpolate_range(&mut self, start: usize, end: usize, depth: usize) -> String {
+        if depth >= MAX_INTERPOLATION_DEPTH {
+            push_depth_limit_issue(String::new(), self.path, self.issues);
+            return String::new();
+        }
+
+        let bytes = self.input.as_bytes();
+        let mut out = String::with_capacity(end.saturating_sub(start));
+        let mut i = start;
+
+        while i < end {
+            if bytes[i] != b'$' {
+                let chunk_start = i;
+                i += 1;
+                while i < end && bytes[i] != b'$' {
+                    i += 1;
+                }
+                out.push_str(&self.input[chunk_start..i]);
+                continue;
+            }
+
+            // Escaped literal: `$${...}` -> `${...}` without interpolation.
+            if i + 2 < end && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
+                out.push_str("${");
+                i += 3;
+                continue;
+            }
+
+            // Braced expression: `${VAR}`, `${VAR:-default}`, `${VAR:?message}`.
+            if i + 1 < end && bytes[i + 1] == b'{' {
+                if let Some(&close) = self.brace_matches.get(&i) {
+                    if close < end {
+                        if let Some(resolved) = self.resolve_braced_expr(i + 2, close, depth) {
+                            out.push_str(&resolved);
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            out.push('$');
+            i += 1;
+        }
+
+        out
+    }
+
+    /// Resolves a `${...}` body. Returns `None` if the syntax is not a valid variable reference
+    /// (in which case the caller preserves the literal text).
+    fn resolve_braced_expr(
+        &mut self,
+        expr_start: usize,
+        expr_end: usize,
+        depth: usize,
+    ) -> Option<String> {
+        let expr = &self.input[expr_start..expr_end];
+        let bytes = expr.as_bytes();
+        let mut op_pos: Option<(usize, u8)> = None;
+        for idx in 0..bytes.len() {
+            if bytes[idx] == b':' && idx + 1 < bytes.len() {
+                let next = bytes[idx + 1];
+                if next == b'-' || next == b'?' {
+                    op_pos = Some((idx, next));
+                    break;
+                }
+            }
+        }
+
+        match op_pos {
+            Some((pos, b'-')) => {
+                let var_name = &expr[..pos];
+                if !is_valid_var_name(var_name) {
+                    return None;
+                }
+                let default_start = expr_start + pos + 2;
+                let default_raw = &self.input[default_start..expr_end];
+                match self.env.get(var_name) {
+                    Some(val) if !val.is_empty() => Some(val.clone()),
+                    _ => {
+                        if default_raw.as_bytes().contains(&b'$') {
+                            if depth + 1 >= MAX_INTERPOLATION_DEPTH {
+                                push_depth_limit_issue(
+                                    var_name.to_string(),
+                                    self.path,
+                                    self.issues,
+                                );
+                                return Some(String::new());
+                            }
+                            Some(self.interpolate_range(default_start, expr_end, depth + 1))
+                        } else {
+                            Some(default_raw.to_string())
+                        }
+                    }
+                }
+            }
+            Some((pos, b'?')) => {
+                let var_name = &expr[..pos];
+                if !is_valid_var_name(var_name) {
+                    return None;
+                }
+                let custom_msg = &expr[pos + 2..];
+                match self.env.get(var_name) {
+                    Some(val) if !val.is_empty() => Some(val.clone()),
+                    _ => {
+                        let message = if custom_msg.is_empty() {
+                            format!("missing or empty required environment variable {var_name}")
+                        } else {
+                            format!(
+                                "missing required environment variable {var_name}: {custom_msg}"
+                            )
+                        };
+                        self.issues.push(InterpolationIssue {
+                            key: var_name.to_string(),
+                            path: self.path.to_vec(),
+                            message,
+                            location: None,
+                        });
+                        Some(String::new())
+                    }
+                }
+            }
+            None => {
+                if !is_valid_var_name(expr) {
+                    return None;
+                }
+                match self.env.get(expr) {
+                    Some(val) => Some(val.clone()),
+                    None => {
+                        self.issues.push(InterpolationIssue {
+                            key: expr.to_string(),
+                            path: self.path.to_vec(),
+                            message: format!("missing environment variable {expr}"),
+                            location: None,
+                        });
+                        Some(String::new())
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 fn interpolate_string(
     input: &str,
     env: &BTreeMap<String, String>,
     path: &[PathSegment],
     issues: &mut Vec<InterpolationIssue>,
+    depth: usize,
 ) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] != b'$' {
-            let start = i;
-            i += 1;
-            while i < len && bytes[i] != b'$' {
-                i += 1;
-            }
-            out.push_str(&input[start..i]);
-            continue;
-        }
-
-        // Escaped literal: `$${...}` -> `${...}` without interpolation.
-        if i + 2 < len && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
-            out.push_str("${");
-            i += 3;
-            continue;
-        }
-
-        // Braced expression: `${VAR}`, `${VAR:-default}`, `${VAR:?message}`.
-        if i + 1 < len && bytes[i + 1] == b'{' {
-            if let Some(close) = find_matching_brace(bytes, i + 2) {
-                let expr = &input[i + 2..close];
-                if let Some(resolved) = resolve_braced_expr(expr, env, path, issues) {
-                    out.push_str(&resolved);
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        out.push('$');
-        i += 1;
+    if depth >= MAX_INTERPOLATION_DEPTH {
+        push_depth_limit_issue(String::new(), path, issues);
+        return String::new();
     }
-
-    out
-}
-
-/// Finds the matching `}` for an opening `${`, tracking nested `${...}` expressions.
-fn find_matching_brace(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 1usize;
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            depth += 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
+    let mut interpolator = StringInterpolator {
+        input,
+        brace_matches: build_brace_matches(input.as_bytes()),
+        env,
+        path,
+        issues,
+    };
+    interpolator.interpolate_range(0, input.len(), depth)
 }
 
 fn is_valid_var_name(name: &str) -> bool {
@@ -164,87 +312,4 @@ fn is_valid_var_name(name: &str) -> bool {
     bytes[1..]
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// Resolves a `${...}` body. Returns `None` if the syntax is not a valid variable reference
-/// (in which case the caller preserves the literal text).
-fn resolve_braced_expr(
-    expr: &str,
-    env: &BTreeMap<String, String>,
-    path: &[PathSegment],
-    issues: &mut Vec<InterpolationIssue>,
-) -> Option<String> {
-    let bytes = expr.as_bytes();
-    let mut op_pos: Option<(usize, u8)> = None;
-    for idx in 0..bytes.len() {
-        if bytes[idx] == b':' && idx + 1 < bytes.len() {
-            let next = bytes[idx + 1];
-            if next == b'-' || next == b'?' {
-                op_pos = Some((idx, next));
-                break;
-            }
-        }
-    }
-
-    match op_pos {
-        Some((pos, b'-')) => {
-            let var_name = &expr[..pos];
-            if !is_valid_var_name(var_name) {
-                return None;
-            }
-            let default_raw = &expr[pos + 2..];
-            match env.get(var_name) {
-                Some(val) if !val.is_empty() => Some(val.clone()),
-                _ => {
-                    if default_raw.as_bytes().contains(&b'$') {
-                        Some(interpolate_string(default_raw, env, path, issues))
-                    } else {
-                        Some(default_raw.to_string())
-                    }
-                }
-            }
-        }
-        Some((pos, b'?')) => {
-            let var_name = &expr[..pos];
-            if !is_valid_var_name(var_name) {
-                return None;
-            }
-            let custom_msg = &expr[pos + 2..];
-            match env.get(var_name) {
-                Some(val) if !val.is_empty() => Some(val.clone()),
-                _ => {
-                    let message = if custom_msg.is_empty() {
-                        format!("missing or empty required environment variable {var_name}")
-                    } else {
-                        format!("missing required environment variable {var_name}: {custom_msg}")
-                    };
-                    issues.push(InterpolationIssue {
-                        key: var_name.to_string(),
-                        path: path.to_vec(),
-                        message,
-                        location: None,
-                    });
-                    Some(String::new())
-                }
-            }
-        }
-        None => {
-            if !is_valid_var_name(expr) {
-                return None;
-            }
-            match env.get(expr) {
-                Some(val) => Some(val.clone()),
-                None => {
-                    issues.push(InterpolationIssue {
-                        key: expr.to_string(),
-                        path: path.to_vec(),
-                        message: format!("missing environment variable {expr}"),
-                        location: None,
-                    });
-                    Some(String::new())
-                }
-            }
-        }
-        _ => None,
-    }
 }

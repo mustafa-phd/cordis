@@ -7,23 +7,42 @@
 use serde::de::value::{Error as DeError, MapDeserializer};
 use serde::de::{self, DeserializeOwned, IntoDeserializer, Visitor};
 
-use crate::loader::{parse_bool, EnvError, EnvMap};
+use crate::loader::{is_sensitive_key, parse_bool, EnvError, EnvMap, EnvValueSource, LoadedEnv};
 
 type Parsed<T> = std::result::Result<T, DeError>;
 
 /// One textual environment value whose scalar type is parsed on demand, driven
 /// by the target field type requested by `serde`.
-struct Scalar<'a>(&'a str);
+struct Scalar<'a> {
+    key: &'a str,
+    value: &'a str,
+    source: Option<&'a EnvValueSource>,
+}
 
 impl<'a> Scalar<'a> {
+    fn format_error(&self, expected_type: &str) -> String {
+        let display_value = if is_sensitive_key(self.key) {
+            "[REDACTED]".to_string()
+        } else {
+            format!("`{}`", self.value)
+        };
+        match self.source {
+            Some(source) => format!(
+                "{} [{}]: cannot read {} as {}",
+                self.key, source, display_value, expected_type
+            ),
+            None => format!(
+                "{}: cannot read {} as {}",
+                self.key, display_value, expected_type
+            ),
+        }
+    }
+
     fn parse<T: std::str::FromStr>(&self) -> Parsed<T> {
-        self.0.trim().parse().map_err(|_| {
-            de::Error::custom(format!(
-                "cannot read `{}` as {}",
-                self.0,
-                std::any::type_name::<T>()
-            ))
-        })
+        self.value
+            .trim()
+            .parse()
+            .map_err(|_| de::Error::custom(self.format_error(std::any::type_name::<T>())))
     }
 }
 
@@ -39,12 +58,12 @@ impl<'de> de::Deserializer<'de> for Scalar<'_> {
     type Error = DeError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Parsed<V::Value> {
-        visitor.visit_str(self.0)
+        visitor.visit_str(self.value)
     }
 
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Parsed<V::Value> {
-        let parsed = parse_bool(self.0)
-            .ok_or_else(|| de::Error::custom(format!("cannot read `{}` as bool", self.0)))?;
+        let parsed =
+            parse_bool(self.value).ok_or_else(|| de::Error::custom(self.format_error("bool")))?;
         visitor.visit_bool(parsed)
     }
 
@@ -98,6 +117,15 @@ impl<'de> de::Deserializer<'de> for Scalar<'_> {
     }
 }
 
+fn from_scalars<'a, T, I>(entries: I) -> Result<T, EnvError>
+where
+    T: DeserializeOwned,
+    I: IntoIterator<Item = (&'a str, Scalar<'a>)>,
+{
+    let source: MapDeserializer<'_, _, DeError> = MapDeserializer::new(entries.into_iter());
+    T::deserialize(source).map_err(|error| EnvError::Config(error.to_string()))
+}
+
 /// Deserializes a struct from `(key, value)` string pairs.
 ///
 /// Unknown keys are ignored unless the target struct uses `#[serde(deny_unknown_fields)]`;
@@ -107,9 +135,16 @@ where
     T: DeserializeOwned,
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let entries = pairs.into_iter().map(|(key, value)| (key, Scalar(value)));
-    let source: MapDeserializer<'_, _, DeError> = MapDeserializer::new(entries);
-    T::deserialize(source).map_err(|error| EnvError::Config(error.to_string()))
+    from_scalars(pairs.into_iter().map(|(key, value)| {
+        (
+            key,
+            Scalar {
+                key,
+                value,
+                source: None,
+            },
+        )
+    }))
 }
 
 /// Deserializes a struct from an [`EnvMap`] or [`crate::LoadedEnv`] using variables
@@ -119,15 +154,53 @@ where
 /// (for example, `CORDIS_HTTP_MAX_CONNECTIONS=64` with prefix `"CORDIS_HTTP_"` maps
 /// to field `max_connections`). Pass `""` to include all keys.
 pub fn from_map<T: DeserializeOwned>(map: impl AsRef<EnvMap>, prefix: &str) -> Result<T, EnvError> {
-    let vars: Vec<(String, &str)> = map
+    let vars: Vec<(String, &str, &str)> = map
         .as_ref()
         .iter()
         .filter_map(|(key, value)| {
             key.strip_prefix(prefix)
-                .map(|rest| (rest.to_ascii_lowercase(), value))
+                .map(|rest| (rest.to_ascii_lowercase(), key, value))
         })
         .collect();
-    from_pairs(vars.iter().map(|(key, value)| (key.as_str(), *value)))
+    from_scalars(vars.iter().map(|(field, full_key, value)| {
+        (
+            field.as_str(),
+            Scalar {
+                key: full_key,
+                value,
+                source: Some(&EnvValueSource::ProcessEnv),
+            },
+        )
+    }))
+}
+
+/// Deserializes a struct from a [`LoadedEnv`] using variables starting with `prefix`,
+/// preserving per-variable `[file:line]` or `[process_env]` provenance on parse errors.
+pub fn from_loaded<T: DeserializeOwned>(loaded: &LoadedEnv, prefix: &str) -> Result<T, EnvError> {
+    let vars: Vec<(String, &str, &str, Option<&EnvValueSource>)> = loaded
+        .env
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix(prefix).map(|rest| {
+                (
+                    rest.to_ascii_lowercase(),
+                    key,
+                    value,
+                    loaded.sources.get(key),
+                )
+            })
+        })
+        .collect();
+    from_scalars(vars.iter().map(|(field, full_key, value, source)| {
+        (
+            field.as_str(),
+            Scalar {
+                key: full_key,
+                value,
+                source: *source,
+            },
+        )
+    }))
 }
 
 /// Deserializes a struct from process environment variables that start with `prefix`.
@@ -135,17 +208,23 @@ pub fn from_map<T: DeserializeOwned>(map: impl AsRef<EnvMap>, prefix: &str) -> R
 /// `CORDIS_HTTP_MAX_CONNECTIONS=64` with prefix `"CORDIS_HTTP_"` sets `max_connections`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn from_env<T: DeserializeOwned>(prefix: &str) -> Result<T, EnvError> {
-    let vars: Vec<(String, String)> = std::env::vars_os()
+    let vars: Vec<(String, String, String)> = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .filter_map(|(key, value)| {
-            key.strip_prefix(prefix)
-                .map(|rest| (rest.to_ascii_lowercase(), value))
+            let field = key.strip_prefix(prefix)?.to_ascii_lowercase();
+            Some((field, key, value))
         })
         .collect();
-    from_pairs(
-        vars.iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    )
+    from_scalars(vars.iter().map(|(field, full_key, value)| {
+        (
+            field.as_str(),
+            Scalar {
+                key: full_key.as_str(),
+                value: value.as_str(),
+                source: Some(&EnvValueSource::ProcessEnv),
+            },
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -300,5 +379,114 @@ mod tests {
         assert_eq!(cfg.ratio, 3.5);
         assert_eq!(cfg.offset, 42);
         assert_eq!(cfg.retries, 3);
+    }
+
+    #[test]
+    fn from_loaded_reports_file_line_and_process_env_provenance() {
+        let mut reader = MemoryFileReader::new();
+        reader.insert(
+            ".env",
+            "APP_HOST=10.0.0.1\nAPP_PORT=not-a-port\nAPP_DEBUG=true\nAPP_RATIO=1.0\nAPP_OFFSET=0\n",
+        );
+        let loaded = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            loaded.sources.get("APP_PORT"),
+            Some(&EnvValueSource::File {
+                file: "./.env".into(),
+                line: 2,
+            })
+        );
+
+        let err = from_loaded::<ServiceConfig>(&loaded, "APP_").unwrap_err();
+        let EnvError::Config(msg) = err else {
+            panic!("expected EnvError::Config, got {err:?}");
+        };
+        assert!(msg.contains("APP_PORT"), "missing key in: {msg}");
+        assert!(msg.contains("[./.env:2]"), "missing file:line in: {msg}");
+        assert!(msg.contains("u16"), "missing type in: {msg}");
+
+        // Process env override reports [process_env].
+        let mut process_env = BTreeMap::new();
+        process_env.insert("APP_PORT".into(), "8080".into());
+        process_env.insert("APP_DEBUG".into(), "maybe".into());
+        let loaded_with_proc = load_env_with_reader(&reader, &process_env).unwrap();
+        assert_eq!(
+            loaded_with_proc.sources.get("APP_DEBUG"),
+            Some(&EnvValueSource::ProcessEnv)
+        );
+        let err = from_loaded::<ServiceConfig>(&loaded_with_proc, "APP_").unwrap_err();
+        let EnvError::Config(msg) = err else {
+            panic!("expected EnvError::Config, got {err:?}");
+        };
+        assert!(msg.contains("APP_DEBUG"), "missing key in: {msg}");
+        assert!(
+            msg.contains("[process_env]"),
+            "missing process_env in: {msg}"
+        );
+        assert!(msg.contains("bool"), "missing type in: {msg}");
+    }
+
+    #[test]
+    fn from_loaded_and_from_map_redact_sensitive_keys() {
+        #[derive(Debug, Deserialize)]
+        struct SecretConfig {
+            #[serde(rename = "api_token")]
+            _api_token: u32,
+        }
+
+        let mut reader = MemoryFileReader::new();
+        reader.insert(".env", "APP_API_TOKEN=super-secret-value-999\n");
+        let loaded = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+
+        let err = from_loaded::<SecretConfig>(&loaded, "APP_").unwrap_err();
+        let EnvError::Config(msg) = err else {
+            panic!("expected EnvError::Config, got {err:?}");
+        };
+        assert!(msg.contains("APP_API_TOKEN"), "missing key in: {msg}");
+        assert!(msg.contains("[./.env:1]"), "missing file:line in: {msg}");
+        assert!(msg.contains("[REDACTED]"), "missing redaction in: {msg}");
+        assert!(
+            !msg.contains("super-secret-value-999"),
+            "secret leaked in error: {msg}"
+        );
+
+        let err = from_map::<SecretConfig>(&loaded.env, "APP_").unwrap_err();
+        let EnvError::Config(msg) = err else {
+            panic!("expected EnvError::Config, got {err:?}");
+        };
+        assert!(msg.contains("APP_API_TOKEN"), "missing key in: {msg}");
+        assert!(
+            msg.contains("[process_env]"),
+            "missing process_env in: {msg}"
+        );
+        assert!(msg.contains("[REDACTED]"), "missing redaction in: {msg}");
+        assert!(
+            !msg.contains("super-secret-value-999"),
+            "secret leaked in error: {msg}"
+        );
+    }
+
+    #[test]
+    fn loaded_env_sources_round_trip_through_postcard() {
+        let mut reader = MemoryFileReader::new();
+        reader.insert(".env", "APP_HOST=127.0.0.1\nAPP_PORT=8080\n");
+        let mut process_env = BTreeMap::new();
+        process_env.insert("APP_DEBUG".into(), "true".into());
+
+        let loaded = load_env_with_reader(&reader, &process_env).unwrap();
+        let bytes = postcard::to_allocvec(&loaded).expect("encode LoadedEnv");
+        let decoded: LoadedEnv = postcard::from_bytes(&bytes).expect("decode LoadedEnv");
+        assert_eq!(decoded, loaded);
+        assert_eq!(
+            decoded.sources.get("APP_HOST"),
+            Some(&EnvValueSource::File {
+                file: "./.env".into(),
+                line: 1,
+            })
+        );
+        assert_eq!(
+            decoded.sources.get("APP_DEBUG"),
+            Some(&EnvValueSource::ProcessEnv)
+        );
     }
 }
