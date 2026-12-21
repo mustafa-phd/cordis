@@ -392,6 +392,8 @@ impl NativeRuntime {
             allow_loopback_http: config.allow_loopback_http,
             #[cfg(feature = "http")]
             http_bridge: rpc_bridges.http_bridge().clone(),
+            fs_root_override: Some(BuiltinServiceContext::new_root_override_slot()),
+            logger_root_override: Some(BuiltinServiceContext::new_root_override_slot()),
         });
 
         // Load declarative configuration via Include with `watch: false` so NativeRuntime

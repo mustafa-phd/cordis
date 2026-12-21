@@ -721,8 +721,7 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_runtime_provisions_root_fs_and_logger_and_enforces_fs_intercept() {
-    use cordis_core::Service;
-    use cordis_fs::{Fs, FsIntercept, FsPermissionSet, PathInput, WriteOptions};
+    use cordis_fs::{Fs, PathInput, WriteOptions};
     use cordis_logger::Logger;
 
     let ws = TempWorkspace::new("root-fs-and-intercept");
@@ -731,22 +730,14 @@ async fn native_runtime_provisions_root_fs_and_logger_and_enforces_fs_intercept(
     std::fs::write(sandbox_dir.join("hello.txt"), "hello-from-sandbox").unwrap();
     std::fs::write(ws.path().join("secret.txt"), "top-secret").unwrap();
 
-    let sandbox_url = url::Url::from_directory_path(&sandbox_dir).unwrap();
     std::fs::write(
         ws.path().join("cordis.yml"),
-        format!(
-            concat!(
-                "- id: fs-service\n",
-                "  name: \"@cordisjs/fs\"\n",
-                "  config:\n",
-                "    root: ./sandbox\n",
-                "    readonly: true\n",
-                "  intercept:\n",
-                "    std:fs:\n",
-                "      root: \"{sandbox_url}\"\n",
-                "      permissions: [read]\n",
-            ),
-            sandbox_url = sandbox_url.as_str()
+        concat!(
+            "- id: fs-service\n",
+            "  name: \"@cordisjs/fs\"\n",
+            "  config:\n",
+            "    root: ./sandbox\n",
+            "    readonly: true\n",
         ),
     )
     .unwrap();
@@ -762,56 +753,42 @@ async fn native_runtime_provisions_root_fs_and_logger_and_enforces_fs_intercept(
 
     let runtime = NativeRuntime::boot(&cfg, &logger)
         .await
-        .expect("NativeRuntime must boot with @cordisjs/fs and intercept.std:fs");
+        .expect("NativeRuntime must boot with top-level @cordisjs/fs override");
 
-    // 1. Root Context must provide both std:fs (with LocalFs mounted) and std:logger.
-    assert!(
-        runtime.ctx().get_named::<Logger>("std:logger").is_some(),
-        "root Context must provide std:logger"
-    );
-    let root_scoped_fs = runtime
-        .ctx()
-        .get_service::<Fs>()
-        .expect("root Context must provide std:fs");
-    let root_fs = Fs::from_scoped(&root_scoped_fs).unwrap();
+    // 1. Root Context must provide both std:fs and std:logger.
     assert_eq!(
-        root_fs
-            .file(PathInput::from("sandbox/hello.txt"))
-            .unwrap()
-            .text(None)
-            .await
-            .unwrap(),
-        "hello-from-sandbox"
+        runtime
+            .ctx()
+            .get_named::<Logger>("std:logger")
+            .expect("root Context must provide std:logger")
+            .name,
+        "root-fs-test"
     );
 
-    // 2. Declarative @cordisjs/fs fiber must be Active and enforce FsIntercept rules.
+    // 2. Declarative @cordisjs/fs fiber must be Active and override root std:fs directly
+    //    (without manual intercept_named).
     let children = runtime.include().children();
     assert_eq!(children.len(), 1);
     let (_, fs_fiber) = &children[0];
     assert_eq!(fs_fiber.state(), FiberState::Active);
 
-    let restricted_ctx = runtime.ctx().intercept_named(
-        Fs::NAME,
-        FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::READ),
-    );
-    let restricted_scoped = restricted_ctx
+    let root_scoped_fs = runtime
+        .ctx()
         .get_service::<Fs>()
-        .expect("intercepted Context must resolve root std:fs");
-    let restricted_fs = Fs::from_scoped(&restricted_scoped).unwrap();
+        .expect("root Context must provide overridden std:fs");
+    let root_fs = Fs::from_scoped(&root_scoped_fs).unwrap();
 
     assert_eq!(
-        restricted_fs
-            .file(PathInput::from(
-                sandbox_url.join("hello.txt").unwrap().as_str()
-            ))
+        root_fs
+            .file(PathInput::from("hello.txt"))
             .unwrap()
             .text(None)
             .await
-            .expect("read inside intercept scope must succeed"),
+            .expect("reading hello.txt inside sandbox must succeed"),
         "hello-from-sandbox"
     );
     assert!(
-        restricted_fs
+        root_fs
             .file(PathInput::from(
                 url::Url::from_file_path(ws.path().join("secret.txt"))
                     .unwrap()
@@ -821,21 +798,176 @@ async fn native_runtime_provisions_root_fs_and_logger_and_enforces_fs_intercept(
             .text(None)
             .await
             .is_err(),
-        "read outside intercept scope must be denied"
+        "reading secret.txt outside sandbox must be denied"
     );
     assert!(
-        restricted_fs
-            .file(PathInput::from(
-                sandbox_url.join("denied.txt").unwrap().as_str()
-            ))
+        root_fs
+            .file(PathInput::from("denied.txt"))
             .unwrap()
             .write("nope", WriteOptions::default())
             .await
             .is_err(),
-        "write under read-only intercept must be denied"
+        "writing inside readonly sandbox must be denied"
+    );
+
+    // 3. Removing @cordisjs/fs restores the default unrestricted root std:fs.
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+    runtime.include().refresh().await.unwrap();
+    runtime.include().settle().await.unwrap();
+
+    let restored_scoped_fs = runtime
+        .ctx()
+        .get_service::<Fs>()
+        .expect("root Context must restore default std:fs after disposal");
+    let restored_fs = Fs::from_scoped(&restored_scoped_fs).unwrap();
+    assert_eq!(
+        restored_fs
+            .file(PathInput::from("secret.txt"))
+            .unwrap()
+            .text(None)
+            .await
+            .expect("restored default std:fs must read workspace secret.txt"),
+        "top-secret"
     );
 
     runtime.shutdown(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_logger_override_fallback_defaults_and_duplicate_fail_closed() {
+    use cordis_fs::{Fs, PathInput};
+    use cordis_logger::Logger;
+
+    let ws = TempWorkspace::new("root-logger-and-defaults");
+    std::fs::write(ws.path().join("note.txt"), "workspace-default").unwrap();
+
+    // 1. Omitting @cordisjs/fs and @cordisjs/logger keeps fallback defaults available.
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("default-runtime-logger");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("NativeRuntime must boot with empty cordis.yml");
+
+    assert_eq!(
+        runtime
+            .ctx()
+            .get_named::<Logger>("std:logger")
+            .expect("default std:logger must be present")
+            .name,
+        "default-runtime-logger"
+    );
+    let default_fs =
+        Fs::from_scoped(&runtime.ctx().get_service::<Fs>().expect("default std:fs")).unwrap();
+    assert_eq!(
+        default_fs
+            .file(PathInput::from("note.txt"))
+            .unwrap()
+            .text(None)
+            .await
+            .expect("default std:fs must read workspace file"),
+        "workspace-default"
+    );
+
+    // 2. Adding top-level @cordisjs/logger overrides root std:logger namespace.
+    std::fs::write(
+        ws.path().join("cordis.yml"),
+        concat!(
+            "- id: logger-service\n",
+            "  name: \"@cordisjs/logger\"\n",
+            "  config:\n",
+            "    namespace: declarative-app\n",
+        ),
+    )
+    .unwrap();
+    runtime.include().refresh().await.unwrap();
+    runtime.include().settle().await.unwrap();
+
+    assert_eq!(
+        runtime
+            .ctx()
+            .get_named::<Logger>("std:logger")
+            .expect("overridden std:logger must be present")
+            .name,
+        "declarative-app"
+    );
+
+    // 3. Removing @cordisjs/logger restores the default root std:logger namespace.
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+    runtime.include().refresh().await.unwrap();
+    runtime.include().settle().await.unwrap();
+
+    assert_eq!(
+        runtime
+            .ctx()
+            .get_named::<Logger>("std:logger")
+            .expect("restored std:logger must be present")
+            .name,
+        "default-runtime-logger"
+    );
+
+    runtime.shutdown(None).await;
+
+    // 4. Duplicate top-level @cordisjs/fs must fail closed during boot.
+    std::fs::write(
+        ws.path().join("cordis.yml"),
+        concat!(
+            "- id: fs-one\n",
+            "  name: \"@cordisjs/fs\"\n",
+            "  config:\n",
+            "    readonly: true\n",
+            "- id: fs-two\n",
+            "  name: \"@cordisjs/fs\"\n",
+            "  config:\n",
+            "    readonly: false\n",
+        ),
+    )
+    .unwrap();
+    let dup_fs_err = match NativeRuntime::boot(&cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown(None).await;
+            panic!("duplicate top-level @cordisjs/fs must fail closed");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        dup_fs_err.to_string().contains("duplicate top-level"),
+        "expected duplicate top-level @cordisjs/fs error, got: {dup_fs_err}"
+    );
+
+    // 5. Duplicate top-level @cordisjs/logger must fail closed during boot.
+    std::fs::write(
+        ws.path().join("cordis.yml"),
+        concat!(
+            "- id: logger-one\n",
+            "  name: \"@cordisjs/logger\"\n",
+            "  config:\n",
+            "    namespace: first\n",
+            "- id: logger-two\n",
+            "  name: \"@cordisjs/logger\"\n",
+            "  config:\n",
+            "    namespace: second\n",
+        ),
+    )
+    .unwrap();
+    let dup_logger_err = match NativeRuntime::boot(&cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown(None).await;
+            panic!("duplicate top-level @cordisjs/logger must fail closed");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        dup_logger_err.to_string().contains("duplicate top-level"),
+        "expected duplicate top-level @cordisjs/logger error, got: {dup_logger_err}"
+    );
 }
 
 #[cfg(all(feature = "server", feature = "http"))]
