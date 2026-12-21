@@ -204,6 +204,9 @@ pub struct DependencyGraphEdge {
     pub realm_id: RealmId,
     /// Whether `service` resolved to a live/declared provider in `realm_id`.
     pub resolved: bool,
+    /// Whether this dependency was declared optional in [`crate::Inject`].
+    #[serde(default)]
+    pub optional: bool,
 }
 
 /// Complete, deterministically sorted read-only snapshot of the dependency graph.

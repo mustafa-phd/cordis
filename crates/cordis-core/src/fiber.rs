@@ -9,8 +9,8 @@ use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError}
 use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
 use crate::lock::{lock, read, write};
 use crate::reflect::{
-    AdmissionCache, AdmissionEntry, LocalAdmission, Located, NamedCacheEntry, ServiceImpl,
-    ServiceRegistry, TypedAdmissionHit, TypedCacheEntry,
+    AdmissionCache, AdmissionEntry, LocalAdmission, NamedCacheEntry, ServiceImpl, ServiceRegistry,
+    TypedAdmissionHit, TypedCacheEntry,
 };
 use crate::scheduler::{OneshotReceiver, OneshotSender, YieldNow, oneshot, push_waker_dedup};
 use crate::service::Service;
@@ -1615,6 +1615,7 @@ impl Fiber {
             (Some(a), Some(b)) => {
                 a.fiber.as_ref().map(Fiber::id) == b.fiber.as_ref().map(Fiber::id)
                     && a.impl_.as_ref().map(|i| i.id) == b.impl_.as_ref().map(|i| i.id)
+                    && a.optional_absent == b.optional_absent
             }
             _ => false,
         }
@@ -1709,6 +1710,7 @@ impl Fiber {
                     return Some(AdmissionEntry {
                         fiber: Some(cursor.clone()),
                         impl_: None,
+                        optional_absent: false,
                     });
                 }
             }
@@ -1720,6 +1722,7 @@ impl Fiber {
                         .map(|prov| AdmissionEntry {
                             fiber: None,
                             impl_: Some(prov),
+                            optional_absent: false,
                         })
                 });
                 if let Some((realm_counter, realm_epoch_before, self_epoch_before)) = ancestor_epoch
@@ -1765,14 +1768,14 @@ impl Fiber {
     }
 
     #[inline]
-    pub(crate) fn lookup_admission_named(&self, name: &str) -> Option<Located> {
+    pub(crate) fn lookup_admission_entry_named(&self, name: &str) -> Option<AdmissionEntry> {
         {
             let cache = read(&self.inner.admission_cache);
             if let Some(cached) = cache.named.get(name)
                 && cached.realm_counter.load(Ordering::Acquire) == cached.realm_epoch
                 && self.inner.self_epoch.load(Ordering::Acquire) == cached.self_epoch
             {
-                return cached.entry.as_ref().map(AdmissionEntry::to_located);
+                return cached.entry.clone();
             }
         }
 
@@ -1780,7 +1783,6 @@ impl Fiber {
         let realm_epoch_before = realm_counter.load(Ordering::Acquire);
         let self_epoch_before = self.inner.self_epoch.load(Ordering::Acquire);
         let resolved = self.resolve_admission_named(name);
-        let located = resolved.as_ref().map(AdmissionEntry::to_located);
         if realm_counter.load(Ordering::Acquire) == realm_epoch_before
             && self.inner.self_epoch.load(Ordering::Acquire) == self_epoch_before
         {
@@ -1794,12 +1796,12 @@ impl Fiber {
                         realm_counter,
                         realm_epoch: realm_epoch_before,
                         self_epoch: self_epoch_before,
-                        entry: resolved,
+                        entry: resolved.clone(),
                     },
                 );
             }
         }
-        located
+        resolved
     }
 
     #[inline]
@@ -1822,6 +1824,7 @@ impl Fiber {
                             realm: cached.realm,
                             impl_: None,
                             value: None,
+                            optional_absent: entry.optional_absent,
                         });
                     }
                     Some(impl_) => {
@@ -1832,6 +1835,7 @@ impl Fiber {
                                 realm: cached.realm,
                                 impl_: Some(Arc::clone(impl_)),
                                 value: Some(Arc::clone(val)),
+                                optional_absent: false,
                             });
                         }
                         stale_value = Some((cached.realm, Arc::clone(impl_)));
@@ -1855,6 +1859,7 @@ impl Fiber {
                 realm,
                 impl_: Some(impl_),
                 value: Some(fresh_val),
+                optional_absent: false,
             });
         }
 
@@ -1874,6 +1879,7 @@ impl Fiber {
             realm,
             impl_: entry.impl_.clone(),
             value: cached_value.as_ref().map(|(_, v)| Arc::clone(v)),
+            optional_absent: entry.optional_absent,
         });
         if realm_counter.load(Ordering::Acquire) == realm_epoch_before
             && self.inner.self_epoch.load(Ordering::Acquire) == self_epoch_before
@@ -1928,14 +1934,15 @@ impl Fiber {
 
         let base_scope = self.base_scope();
 
-        let (committed, inject_names, own_provisions_raw) = {
+        let (committed, inject_entries, own_provisions_raw) = {
             let data = read(&self.inner.data);
             let committed = data.committed.as_ref().map(Arc::clone);
-            let inject_names = if committed.is_none() {
-                data.inject.names()
-            } else {
-                Vec::new()
-            };
+            let inject_entries: Vec<(String, bool)> = data
+                .inject
+                .entries
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.required))
+                .collect();
             let own_provisions_raw: Vec<(String, RealmId, Arc<ServiceImpl>)> =
                 if data.provisions.is_empty() {
                     Vec::new()
@@ -1950,29 +1957,38 @@ impl Fiber {
                         })
                         .collect()
                 };
-            (committed, inject_names, own_provisions_raw)
+            (committed, inject_entries, own_provisions_raw)
         };
 
         let mut own_inject = HashMap::new();
         if let Some(committed_map) = committed {
-            own_inject.reserve(committed_map.len());
+            own_inject.reserve(committed_map.len().max(inject_entries.len()));
             for (name, impl_) in committed_map.iter() {
                 own_inject.insert(
                     name.clone(),
                     AdmissionEntry {
                         fiber: Some(self.clone()),
                         impl_: Some(Arc::clone(impl_)),
+                        optional_absent: false,
                     },
                 );
             }
+            for (name, required) in inject_entries {
+                own_inject.entry(name).or_insert_with(|| AdmissionEntry {
+                    fiber: Some(self.clone()),
+                    impl_: None,
+                    optional_absent: !required,
+                });
+            }
         } else {
-            own_inject.reserve(inject_names.len());
-            for name in inject_names {
+            own_inject.reserve(inject_entries.len());
+            for (name, _) in inject_entries {
                 own_inject.insert(
                     name,
                     AdmissionEntry {
                         fiber: Some(self.clone()),
                         impl_: None,
+                        optional_absent: false,
                     },
                 );
             }
@@ -1986,6 +2002,7 @@ impl Fiber {
                     AdmissionEntry {
                         fiber: None,
                         impl_: Some(impl_),
+                        optional_absent: false,
                     },
                 );
             }
@@ -2063,6 +2080,7 @@ impl Fiber {
                 AdmissionEntry {
                     fiber: None,
                     impl_: Some(latest),
+                    optional_absent: false,
                 },
             );
         }
@@ -2105,6 +2123,7 @@ impl Fiber {
                         AdmissionEntry {
                             fiber: None,
                             impl_: Some(impl_),
+                            optional_absent: false,
                         },
                     );
                 } else {
@@ -2171,16 +2190,17 @@ impl Fiber {
         }
         let mut missing: Vec<String> = data
             .inject
-            .names()
-            .into_iter()
-            .filter(|name| !data.staged.contains_key(name))
+            .entries
+            .iter()
+            .filter(|(name, entry)| entry.required && !data.staged.contains_key(*name))
+            .map(|(name, _)| name.clone())
             .collect();
         missing.sort();
         Some(missing)
     }
 
     /// Collects any missing required dependencies for timeout diagnostics using
-    /// `collect_pending_diagnostic`, falling back to unstaged `inject` entries
+    /// `collect_pending_diagnostic`, falling back to unstaged required `inject` entries
     /// if the fiber is mid-transition (`Loading` / `Unloading`).
     pub(crate) fn collect_timeout_missing(&self) -> Option<Vec<String>> {
         if let Some(diag) =
@@ -2192,9 +2212,10 @@ impl Fiber {
         let data = read(&self.inner.data);
         let mut missing: Vec<String> = data
             .inject
-            .names()
-            .into_iter()
-            .filter(|name| !data.staged.contains_key(name))
+            .entries
+            .iter()
+            .filter(|(name, entry)| entry.required && !data.staged.contains_key(*name))
+            .map(|(name, _)| name.clone())
             .collect();
         if missing.is_empty() {
             None
@@ -2323,12 +2344,13 @@ impl Fiber {
     fn try_commit(&self) -> bool {
         let (next_opt, prev_opt) = {
             let mut data = write(&self.inner.data);
-            for name in data.inject.names() {
-                let Some(impl_) = data.staged.get(&name) else {
+            for (name, entry) in &data.inject.entries {
+                let staged_id = data.staged.get(name).map(|i| i.id);
+                if entry.required && staged_id.is_none() {
                     return false;
-                };
+                }
                 if let Some(committed) = &data.committed
-                    && committed.get(&name).map(|c| c.id) != Some(impl_.id)
+                    && committed.get(name).map(|c| c.id) != staged_id
                 {
                     return false;
                 }
@@ -3477,9 +3499,10 @@ impl Fiber {
             FiberState::Pending => {
                 let mut missing: Vec<String> = data
                     .inject
-                    .names()
-                    .into_iter()
-                    .filter(|name| !data.staged.contains_key(name))
+                    .entries
+                    .iter()
+                    .filter(|(name, entry)| entry.required && !data.staged.contains_key(*name))
+                    .map(|(name, _)| name.clone())
                     .collect();
                 missing.sort();
                 FiberSnapshot::Pending { missing }

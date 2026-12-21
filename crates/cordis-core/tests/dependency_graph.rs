@@ -393,6 +393,7 @@ fn postcard_round_trip_and_formatter_escaping_work_deterministically() {
                 service: "svc[\"a\"]\nline2".to_string(),
                 realm_id: realm,
                 resolved: true,
+                optional: false,
             },
             DependencyGraphEdge {
                 from_fiber_id: 1,
@@ -400,6 +401,7 @@ fn postcard_round_trip_and_formatter_escaping_work_deterministically() {
                 service: "missing [\"x\"]\nend".to_string(),
                 realm_id: realm,
                 resolved: false,
+                optional: false,
             },
         ],
     };

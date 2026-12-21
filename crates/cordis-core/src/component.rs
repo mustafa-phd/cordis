@@ -70,10 +70,16 @@ impl EventKey for ErrorEvent {
 
 static NEXT_COMPONENT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Normalized dependency map from required service names to optional interception metadata.
+#[derive(Clone)]
+pub(crate) struct InjectEntry {
+    pub(crate) required: bool,
+    pub(crate) metadata: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+/// Normalized dependency map from service names to optionality and interception metadata.
 #[derive(Clone, Default)]
 pub struct Inject {
-    pub(crate) entries: HashMap<String, Option<Arc<dyn Any + Send + Sync>>>,
+    pub(crate) entries: HashMap<String, InjectEntry>,
 }
 
 impl Inject {
@@ -90,27 +96,50 @@ impl Inject {
     {
         let mut entries = HashMap::new();
         for name in names {
-            entries.insert(name.into(), None);
+            entries.insert(
+                name.into(),
+                InjectEntry {
+                    required: true,
+                    metadata: None,
+                },
+            );
         }
         Self { entries }
     }
 
     /// Adds a required typed service `S` without intercept metadata.
     pub fn require<S: Service>(mut self) -> Self {
-        self.entries.insert(S::NAME.to_owned(), None);
+        self.entries.insert(
+            S::NAME.to_owned(),
+            InjectEntry {
+                required: true,
+                metadata: None,
+            },
+        );
         self
     }
 
     /// Adds a required typed service `S` with intercept metadata.
     pub fn with<S: Service>(mut self, metadata: S::Metadata) -> Self {
-        self.entries
-            .insert(S::NAME.to_owned(), Some(Arc::new(metadata)));
+        self.entries.insert(
+            S::NAME.to_owned(),
+            InjectEntry {
+                required: true,
+                metadata: Some(Arc::new(metadata)),
+            },
+        );
         self
     }
 
     /// Adds a required service by name without intercept metadata.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.entries.insert(name.into(), None);
+        self.entries.insert(
+            name.into(),
+            InjectEntry {
+                required: true,
+                metadata: None,
+            },
+        );
         self
     }
 
@@ -120,18 +149,110 @@ impl Inject {
         name: impl Into<String>,
         metadata: M,
     ) -> Self {
-        self.entries.insert(name.into(), Some(Arc::new(metadata)));
+        self.entries.insert(
+            name.into(),
+            InjectEntry {
+                required: true,
+                metadata: Some(Arc::new(metadata)),
+            },
+        );
         self
     }
 
-    /// Returns whether `name` is declared as a required service.
+    /// Adds an optional typed service `S` without intercept metadata.
+    pub fn optional<S: Service>(mut self) -> Self {
+        self.entries.insert(
+            S::NAME.to_owned(),
+            InjectEntry {
+                required: false,
+                metadata: None,
+            },
+        );
+        self
+    }
+
+    /// Adds an optional typed service `S` with intercept metadata.
+    pub fn optional_with<S: Service>(mut self, metadata: S::Metadata) -> Self {
+        self.entries.insert(
+            S::NAME.to_owned(),
+            InjectEntry {
+                required: false,
+                metadata: Some(Arc::new(metadata)),
+            },
+        );
+        self
+    }
+
+    /// Adds an optional service by name without intercept metadata.
+    pub fn optional_name(mut self, name: impl Into<String>) -> Self {
+        self.entries.insert(
+            name.into(),
+            InjectEntry {
+                required: false,
+                metadata: None,
+            },
+        );
+        self
+    }
+
+    /// Adds an optional service by name with typed intercept metadata.
+    pub fn optional_named_meta<M: Any + Send + Sync + 'static>(
+        mut self,
+        name: impl Into<String>,
+        metadata: M,
+    ) -> Self {
+        self.entries.insert(
+            name.into(),
+            InjectEntry {
+                required: false,
+                metadata: Some(Arc::new(metadata)),
+            },
+        );
+        self
+    }
+
+    /// Returns whether `name` is declared as a service dependency (required or optional).
     pub fn contains(&self, name: &str) -> bool {
         self.entries.contains_key(name)
     }
 
-    /// Returns the list of required service names.
+    /// Returns whether `name` is declared as a required service dependency.
+    pub fn is_required(&self, name: &str) -> bool {
+        self.entries.get(name).is_some_and(|entry| entry.required)
+    }
+
+    /// Returns whether `name` is declared as an optional service dependency.
+    pub fn is_optional(&self, name: &str) -> bool {
+        self.entries.get(name).is_some_and(|entry| !entry.required)
+    }
+
+    /// Returns the sorted list of all declared service names (required and optional).
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.entries.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Returns the sorted list of required service names.
+    pub fn required_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.required)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Returns the sorted list of optional service names.
+    pub fn optional_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.required)
+            .map(|(name, _)| name.clone())
+            .collect();
         names.sort();
         names
     }
@@ -140,7 +261,7 @@ impl Inject {
     pub fn get_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Option<M> {
         self.entries
             .get(name)
-            .and_then(|opt| opt.as_ref())
+            .and_then(|entry| entry.metadata.as_ref())
             .and_then(|val| val.downcast_ref::<M>())
             .cloned()
     }
@@ -443,7 +564,7 @@ struct DisposedDepNode {
 struct FiberDepNode {
     display_name: Arc<str>,
     state: Arc<AtomicFiberState>,
-    injects: HashSet<ServiceKey>,
+    injects: HashMap<ServiceKey, bool>,
     declared_provides: HashSet<ServiceKey>,
     live_provides: HashMap<ServiceKey, usize>,
 }
@@ -548,7 +669,7 @@ impl DependencyGraph {
         self.nodes.entry(fiber_id).or_insert_with(|| FiberDepNode {
             display_name,
             state,
-            injects: HashSet::new(),
+            injects: HashMap::new(),
             declared_provides: HashSet::new(),
             live_provides: HashMap::new(),
         });
@@ -559,7 +680,7 @@ impl DependencyGraph {
         fiber_id: u64,
         display_name: impl Into<Arc<str>>,
         state: Arc<AtomicFiberState>,
-        injects: HashSet<ServiceKey>,
+        injects: HashMap<ServiceKey, bool>,
         declared_provides: HashSet<ServiceKey>,
     ) {
         self.disposed_nodes.remove(&fiber_id);
@@ -567,7 +688,7 @@ impl DependencyGraph {
             self.disposed_order.clear();
         }
         self.remove_fiber(fiber_id);
-        for key in &injects {
+        for key in injects.keys() {
             self.add_consumer_edge(key.clone(), fiber_id);
         }
         for key in &declared_provides {
@@ -587,7 +708,7 @@ impl DependencyGraph {
 
     fn remove_fiber(&mut self, fiber_id: u64) -> Option<FiberDepNode> {
         let node = self.nodes.remove(&fiber_id)?;
-        for key in &node.injects {
+        for key in node.injects.keys() {
             self.remove_consumer_edge(key, fiber_id);
         }
         for key in &node.declared_provides {
@@ -613,7 +734,7 @@ impl DependencyGraph {
             realm_set.insert(realm);
             declared_set.insert(service);
         }
-        for (realm, _) in node.injects {
+        for (realm, _) in node.injects.into_keys() {
             realm_set.insert(realm);
         }
 
@@ -656,7 +777,7 @@ impl DependencyGraph {
                 realm_set.insert(*realm);
                 live_set.insert(service.clone());
             }
-            for key in &dep_node.injects {
+            for (key, &optional) in &dep_node.injects {
                 let (realm_id, service) = key;
                 realm_set.insert(*realm_id);
                 if let Some(provider_ids) = self.providers.get(key)
@@ -669,6 +790,7 @@ impl DependencyGraph {
                             service: service.clone(),
                             realm_id: *realm_id,
                             resolved: true,
+                            optional,
                         });
                     }
                 } else {
@@ -678,6 +800,7 @@ impl DependencyGraph {
                         service: service.clone(),
                         realm_id: *realm_id,
                         resolved: false,
+                        optional,
                     });
                 }
             }
@@ -715,18 +838,18 @@ impl DependencyGraph {
         DependencyGraphSnapshot { nodes, edges }
     }
 
-    fn set_fiber_injects(&mut self, fiber_id: u64, new_injects: HashSet<ServiceKey>) {
+    fn set_fiber_injects(&mut self, fiber_id: u64, new_injects: HashMap<ServiceKey, bool>) {
         let prev_injects = match self.nodes.get_mut(&fiber_id) {
             Some(node) => std::mem::replace(&mut node.injects, new_injects.clone()),
             None => return,
         };
-        for key in &prev_injects {
-            if !new_injects.contains(key) {
+        for key in prev_injects.keys() {
+            if !new_injects.contains_key(key) {
                 self.remove_consumer_edge(key, fiber_id);
             }
         }
-        for key in &new_injects {
-            if !prev_injects.contains(key) {
+        for key in new_injects.keys() {
+            if !prev_injects.contains_key(key) {
                 self.add_consumer_edge(key.clone(), fiber_id);
             }
         }
@@ -803,15 +926,15 @@ impl DependencyGraph {
             .unwrap_or("unknown")
     }
 
-    fn node_injects<'a>(
+    fn node_inject_keys<'a>(
         &'a self,
         overlay: &'a GraphOverlay,
         id: u64,
-    ) -> Option<&'a HashSet<ServiceKey>> {
+    ) -> Option<Vec<&'a ServiceKey>> {
         if let Some(ov) = overlay.overrides.get(&id) {
-            return Some(&ov.injects);
+            return Some(ov.injects.iter().collect());
         }
-        self.nodes.get(&id).map(|n| &n.injects)
+        self.nodes.get(&id).map(|n| n.injects.keys().collect())
     }
 
     fn providers_for_key(&self, overlay: &GraphOverlay, key: &ServiceKey) -> Vec<u64> {
@@ -849,12 +972,11 @@ impl DependencyGraph {
             path_index: &mut HashMap<u64, usize>,
             visited: &mut HashSet<u64>,
         ) -> Option<Vec<String>> {
-            let injects = graph.node_injects(overlay, current)?;
-            if injects.is_empty() {
+            let mut sorted_keys = graph.node_inject_keys(overlay, current)?;
+            if sorted_keys.is_empty() {
                 visited.insert(current);
                 return None;
             }
-            let mut sorted_keys: Vec<&ServiceKey> = injects.iter().collect();
             sorted_keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
             for key in sorted_keys {
@@ -918,6 +1040,23 @@ where
         .collect()
 }
 
+fn resolve_inject_keys_in_scope(
+    scope: &BaseContextScope,
+    root: &RootState,
+    inject: &Inject,
+) -> HashMap<ServiceKey, bool> {
+    inject
+        .entries
+        .iter()
+        .map(|(name, entry)| {
+            (
+                (scope.realm_of_or_init(root, name), name.clone()),
+                !entry.required,
+            )
+        })
+        .collect()
+}
+
 fn resolve_service_keys_in_scope<'a, I>(
     scope: &BaseContextScope,
     root: &RootState,
@@ -946,7 +1085,7 @@ mod tests {
             1,
             "ephemeral".to_owned(),
             Arc::new(AtomicFiberState::new(FiberState::Active)),
-            HashSet::new(),
+            HashMap::new(),
             HashSet::new(),
         );
         graph.dispose_fiber(1);
@@ -969,7 +1108,7 @@ mod tests {
                 id,
                 format!("f{id}"),
                 Arc::new(AtomicFiberState::new(FiberState::Active)),
-                HashSet::new(),
+                HashMap::new(),
                 HashSet::new(),
             );
             graph.dispose_fiber(id);
@@ -981,7 +1120,7 @@ mod tests {
             1,
             "f1-reused".to_owned(),
             Arc::new(AtomicFiberState::new(FiberState::Active)),
-            HashSet::new(),
+            HashMap::new(),
             HashSet::new(),
         );
         assert_eq!(graph.disposed_nodes.len(), 1);
@@ -994,7 +1133,7 @@ mod tests {
                 id,
                 format!("f{id}"),
                 Arc::new(AtomicFiberState::new(FiberState::Active)),
-                HashSet::new(),
+                HashMap::new(),
                 HashSet::new(),
             );
             graph.dispose_fiber(id);
@@ -1010,14 +1149,14 @@ mod tests {
             3,
             "f3-reused".to_owned(),
             Arc::new(AtomicFiberState::new(FiberState::Active)),
-            HashSet::new(),
+            HashMap::new(),
             HashSet::new(),
         );
         graph.register_fiber(
             4,
             "f4-reused".to_owned(),
             Arc::new(AtomicFiberState::new(FiberState::Active)),
-            HashSet::new(),
+            HashMap::new(),
             HashSet::new(),
         );
         assert!(graph.disposed_nodes.is_empty());
@@ -1107,12 +1246,7 @@ impl ComponentRegistryInner {
     ) {
         let base_scope = fiber.base_scope();
         let root = fiber.root_state();
-        let inject_names = inject.names();
-        let injects = resolve_service_keys_in_scope(
-            base_scope,
-            root,
-            inject_names.iter().map(String::as_str),
-        );
+        let injects = resolve_inject_keys_in_scope(base_scope, root, inject);
         let declared_provides = resolve_service_keys_in_scope(
             base_scope,
             root,
@@ -1140,12 +1274,7 @@ impl ComponentRegistryInner {
     pub(crate) fn update_fiber_injects(&self, fiber: &Fiber, inject: &Inject) {
         let base_scope = fiber.base_scope();
         let root = fiber.root_state();
-        let inject_names = inject.names();
-        let injects = resolve_service_keys_in_scope(
-            base_scope,
-            root,
-            inject_names.iter().map(String::as_str),
-        );
+        let injects = resolve_inject_keys_in_scope(base_scope, root, inject);
         self.write_dep_graph()
             .set_fiber_injects(fiber.id(), injects);
     }
@@ -1273,7 +1402,7 @@ impl ComponentRegistryInner {
             fiber_id,
             OverlayNode {
                 display_name: node.display_name.to_string(),
-                injects: node.injects.clone(),
+                injects: node.injects.keys().cloned().collect(),
                 provides,
             },
         );
