@@ -5,6 +5,7 @@ use serde::de::value::{Error as DeError, MapDeserializer, SeqDeserializer};
 use serde::de::{self, IntoDeserializer, Visitor};
 
 use crate::loader::{EnvValueSource, is_sensitive_key, parse_bool};
+use crate::units::{ParseUnitError, parse_byte_size, parse_duration};
 
 type Parsed<T> = std::result::Result<T, DeError>;
 
@@ -15,11 +16,16 @@ pub(super) struct Scalar<'a> {
     pub(super) value: Cow<'a, str>,
     pub(super) source: Option<&'a EnvValueSource>,
     pub(super) list_delimiter: char,
+    pub(super) is_secret: bool,
 }
 
 impl<'a> Scalar<'a> {
+    fn is_redacted(&self) -> bool {
+        self.is_secret || is_sensitive_key(self.key)
+    }
+
     fn format_error(&self, expected_type: &str) -> String {
-        let display_value = if is_sensitive_key(self.key) {
+        let display_value = if self.is_redacted() {
             "[REDACTED]".to_string()
         } else {
             format!("`{}`", self.value)
@@ -33,6 +39,14 @@ impl<'a> Scalar<'a> {
                 "{}: cannot read {} as {}",
                 self.key, display_value, expected_type
             ),
+        }
+    }
+
+    fn format_unit_error(&self, expected_type: &str, err: &ParseUnitError) -> String {
+        if self.is_redacted() {
+            self.format_error(expected_type)
+        } else {
+            format!("{} ({err})", self.format_error(expected_type))
         }
     }
 
@@ -50,8 +64,31 @@ impl<'a> Scalar<'a> {
             value: Cow::Owned(item),
             source: self.source,
             list_delimiter: self.list_delimiter,
+            is_secret: self.is_secret,
         });
         visitor.visit_seq(SeqDeserializer::new(scalars))
+    }
+}
+
+struct DurationSeqAccess {
+    secs: Option<u64>,
+    nanos: Option<u32>,
+}
+
+impl<'de> de::SeqAccess<'de> for DurationSeqAccess {
+    type Error = DeError;
+
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Parsed<Option<T::Value>> {
+        if let Some(secs) = self.secs.take() {
+            seed.deserialize(secs.into_deserializer()).map(Some)
+        } else if let Some(nanos) = self.nanos.take() {
+            seed.deserialize(nanos.into_deserializer()).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -155,9 +192,14 @@ impl<'de> de::Deserializer<'de> for Scalar<'_> {
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Parsed<V::Value> {
+        if name == "ByteSize" {
+            let bytes = parse_byte_size(self.value.as_ref())
+                .map_err(|err| de::Error::custom(self.format_unit_error("ByteSize", &err)))?;
+            return visitor.visit_u64(bytes);
+        }
         visitor.visit_newtype_struct(self)
     }
 
@@ -185,9 +227,17 @@ impl<'de> de::Deserializer<'de> for Scalar<'_> {
     fn deserialize_struct<V: Visitor<'de>>(
         self,
         name: &'static str,
-        _fields: &'static [&'static str],
-        _visitor: V,
+        fields: &'static [&'static str],
+        visitor: V,
     ) -> Parsed<V::Value> {
+        if name == "Duration" && fields == ["secs", "nanos"] {
+            let duration = parse_duration(self.value.as_ref())
+                .map_err(|err| de::Error::custom(self.format_unit_error("Duration", &err)))?;
+            return visitor.visit_seq(DurationSeqAccess {
+                secs: Some(duration.as_secs()),
+                nanos: Some(duration.subsec_nanos()),
+            });
+        }
         Err(de::Error::custom(self.format_error(name)))
     }
 

@@ -682,3 +682,138 @@ fn secret_string_deserializes_via_typed_config_and_redacts_debug_output() {
     assert!(loaded_cfg_dbg.contains("[REDACTED]"));
     assert!(!loaded_cfg_dbg.contains("tok-loaded-secret-333"));
 }
+
+#[test]
+fn deserializes_duration_and_byte_size_across_pairs_map_and_loaded() {
+    use std::time::Duration;
+
+    use crate::units::ByteSize;
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct HttpLimitsConfig {
+        timeout: Duration,
+        #[serde(default)]
+        idle_timeout: Option<Duration>,
+        #[serde(default)]
+        retry_delays: Vec<Duration>,
+        max_body: ByteSize,
+        #[serde(default)]
+        cache_limit: Option<ByteSize>,
+        #[serde(default)]
+        chunk_sizes: Vec<ByteSize>,
+    }
+
+    let pairs_cfg: HttpLimitsConfig = from_pairs([
+        ("timeout", "1m30s"),
+        ("idle_timeout", "250ms"),
+        ("retry_delays", "100ms, 500ms, 2s"),
+        ("max_body", "16MB"),
+        ("cache_limit", "4KiB"),
+        ("chunk_sizes", "512b, 1kb, 2mib"),
+    ])
+    .expect("from_pairs with Duration and ByteSize");
+
+    assert_eq!(pairs_cfg.timeout, Duration::from_secs(90));
+    assert_eq!(pairs_cfg.idle_timeout, Some(Duration::from_millis(250)));
+    assert_eq!(
+        pairs_cfg.retry_delays,
+        vec![
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+        ]
+    );
+    assert_eq!(pairs_cfg.max_body, ByteSize(16 * 1024 * 1024));
+    assert_eq!(pairs_cfg.cache_limit, Some(ByteSize(4 * 1024)));
+    assert_eq!(
+        pairs_cfg.chunk_sizes,
+        vec![ByteSize(512), ByteSize(1024), ByteSize(2 * 1024 * 1024)]
+    );
+
+    let mut reader = MemoryFileReader::new();
+    reader.insert(
+        ".env",
+        "SVC_TIMEOUT=30s\nSVC_MAX_BODY=64MiB\nSVC_RETRY_DELAYS=1s,5s\nSVC_CHUNK_SIZES=1024,4KB\n",
+    );
+    let loaded = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+    let from_map_cfg: HttpLimitsConfig = from_map(&loaded.env, "SVC_").expect("from_map");
+    let from_loaded_cfg: HttpLimitsConfig = from_loaded(&loaded, "SVC_").expect("from_loaded");
+    assert_eq!(from_map_cfg, from_loaded_cfg);
+    assert_eq!(from_loaded_cfg.timeout, Duration::from_secs(30));
+    assert_eq!(from_loaded_cfg.idle_timeout, None);
+    assert_eq!(from_loaded_cfg.max_body, ByteSize(64 * 1024 * 1024));
+    assert_eq!(from_loaded_cfg.cache_limit, None);
+}
+
+#[test]
+fn duration_and_byte_size_errors_preserve_provenance_redaction_and_struct_strictness() {
+    use std::time::Duration;
+
+    use crate::units::ByteSize;
+
+    #[derive(Debug, Deserialize)]
+    struct TimeoutCfg {
+        _timeout: Duration,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct SizeCfg {
+        _limit: ByteSize,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct SecretUnitCfg {
+        #[serde(rename = "auth_timeout")]
+        _auth_timeout: Duration,
+        #[serde(rename = "secret_limit")]
+        _secret_limit: ByteSize,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct OtherStruct {
+        _secs: u64,
+        _nanos: u32,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct StrictStructCfg {
+        _other: OtherStruct,
+    }
+
+    let mut reader = MemoryFileReader::new();
+    reader.insert(".env", "APP__TIMEOUT=10w\nAPP__LIMIT=5pb\n");
+    let loaded = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+
+    let err = from_loaded::<TimeoutCfg>(&loaded, "APP_").unwrap_err();
+    let EnvError::Config(msg) = err else {
+        panic!("expected Config error");
+    };
+    assert!(msg.contains("APP__TIMEOUT") && msg.contains("[./.env:1]"));
+    assert!(msg.contains("Duration"));
+
+    let err = from_loaded::<SizeCfg>(&loaded, "APP_").unwrap_err();
+    let EnvError::Config(msg) = err else {
+        panic!("expected Config error");
+    };
+    assert!(msg.contains("APP__LIMIT") && msg.contains("[./.env:2]"));
+    assert!(msg.contains("ByteSize"));
+
+    // Sensitive keys must never leak raw values or unknown-unit tails.
+    let mut secret_reader = MemoryFileReader::new();
+    secret_reader.insert(
+        ".env",
+        "APP_AUTH_TIMEOUT=10supersecretunit\nAPP_SECRET_LIMIT=10s3cr3tsize\n",
+    );
+    let secret_loaded = load_env_with_reader(&secret_reader, &BTreeMap::new()).unwrap();
+    let err = from_loaded::<SecretUnitCfg>(&secret_loaded, "APP_").unwrap_err();
+    let EnvError::Config(msg) = err else {
+        panic!("expected Config error");
+    };
+    assert!(msg.contains("[REDACTED]"), "missing redaction: {msg}");
+    assert!(!msg.contains("supersecretunit"), "secret leaked: {msg}");
+    assert!(!msg.contains("s3cr3tsize"), "secret leaked: {msg}");
+
+    // Non-Duration structs must remain strictly rejected from scalars.
+    let err = from_pairs::<StrictStructCfg, _>([("_other", "30s")]).unwrap_err();
+    assert!(matches!(err, EnvError::Config(ref m) if m.contains("OtherStruct")));
+}

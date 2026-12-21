@@ -15,7 +15,7 @@ use std::borrow::Cow;
 
 use serde::de::DeserializeOwned;
 
-use crate::loader::{EnvError, EnvMap, EnvValueSource, LoadedEnv};
+use crate::loader::{EnvError, EnvMap, EnvValueSource, LoadedEnv, is_sensitive_key};
 
 use self::de::Scalar;
 use self::tree::from_scalars;
@@ -71,6 +71,7 @@ where
                     value: Cow::Borrowed(value),
                     source: None,
                     list_delimiter: options.list_delimiter,
+                    is_secret: is_sensitive_key(key),
                 },
             )
         }),
@@ -95,8 +96,8 @@ pub fn from_map_with_options<T: DeserializeOwned>(
     prefix: &str,
     options: &EnvDeserializeOptions,
 ) -> Result<T, EnvError> {
-    let vars: Vec<(String, &str, &str)> = map
-        .as_ref()
+    let env_map = map.as_ref();
+    let vars: Vec<(String, &str, &str)> = env_map
         .iter()
         .filter_map(|(key, value)| {
             key.strip_prefix(prefix)
@@ -112,6 +113,7 @@ pub fn from_map_with_options<T: DeserializeOwned>(
                     value: Cow::Borrowed(value),
                     source: Some(&EnvValueSource::ProcessEnv),
                     list_delimiter: options.list_delimiter,
+                    is_secret: env_map.is_secret_key(full_key),
                 },
             )
         }),
@@ -156,6 +158,7 @@ pub fn from_loaded_with_options<T: DeserializeOwned>(
                     value: Cow::Borrowed(value),
                     source: *source,
                     list_delimiter: options.list_delimiter,
+                    is_secret: loaded.env.is_secret_key(full_key),
                 },
             )
         }),
@@ -194,6 +197,7 @@ pub fn from_env_with_options<T: DeserializeOwned>(
                     value: Cow::Borrowed(value.as_str()),
                     source: Some(&EnvValueSource::ProcessEnv),
                     list_delimiter: options.list_delimiter,
+                    is_secret: is_sensitive_key(full_key),
                 },
             )
         }),
