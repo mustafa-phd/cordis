@@ -321,4 +321,14 @@ pub trait FsProvider: Send + Sync {
             "provider does not support watch()",
         ))
     }
+
+    /// Synchronously resolve all symbolic links in `url` for policy-checked `watch()` calls.
+    ///
+    /// Providers that declare `SupportedOps::realpath` or `SupportedOps::symlink` on non-`file`
+    /// mounts (or on `wasm32`) must override this method to support policy-restricted `Fs::watch()`.
+    /// Returning `None` causes restricted `Fs::watch()` calls to fail closed with
+    /// [`FsErrorCode::InterceptDenied`].
+    fn resolve_watch_url(&self, _url: &Url) -> Option<FsResult<Url>> {
+        None
+    }
 }
