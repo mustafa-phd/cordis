@@ -12,7 +12,7 @@ use cordis_core::lock::lock;
 pub mod host;
 mod tree;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -21,6 +21,7 @@ use cordis_config_core::{
     ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, HostError, Journal,
     JournalRecord, LoadReconcileError, ParentTarget, PatchOptions, SpecHostBoundary as _,
     apply_journal_with_ledger, apply_patches, dump_json, dump_yaml, merge_journal,
+    overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths,
 };
 use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
 use cordis_core::{
@@ -28,8 +29,8 @@ use cordis_core::{
     format_pending_details,
 };
 use cordis_fs::{
-    AccessMode, Fs, FsError, FsErrorCode, PathInput, StatOptions, WatchOptions, Watcher,
-    WriteOptions,
+    AccessMode, Fs, FsError, FsErrorCode, PathInput, StatOptions, WatchFilter, WatchOptions,
+    Watcher, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -70,6 +71,9 @@ impl ConfigFormat {
 pub struct IncludeConfig {
     /// Path or URL of the configuration file, resolved against `Fs`.
     pub path: String,
+    /// Optional mode name for Vite-style config overlays
+    /// (`<stem>.local.<ext>`, `<stem>.<mode>.<ext>`, `<stem>.<mode>.local.<ext>`).
+    pub mode: Option<String>,
     /// Optional initial declarations written to disk if the file does not yet exist.
     pub initial: Option<Vec<ConfigValue>>,
     /// Overlay patches applied on top of file declarations without modifying disk.
@@ -167,14 +171,72 @@ impl From<IntegrityError> for IncludeError {
     }
 }
 
+fn resolve_overlay_urls(
+    base_url: &Url,
+    mode: Option<&str>,
+) -> Result<[Option<Url>; 3], IncludeError> {
+    let paths = resolve_overlay_paths(base_url.path(), mode)
+        .map_err(|err| IncludeError::InvalidConfig(err.to_string()))?;
+    let mut urls: [Option<Url>; 3] = [None, None, None];
+    for (idx, maybe_path) in paths.into_iter().enumerate() {
+        if let Some(path) = maybe_path {
+            let mut overlay_url = base_url.clone();
+            overlay_url.set_path(&path);
+            urls[idx] = Some(overlay_url);
+        }
+    }
+    Ok(urls)
+}
+
+fn compute_composite_digest(
+    base_digest: Blake3Hash,
+    overlay_digests: &[Option<Blake3Hash>; 3],
+) -> Blake3Hash {
+    if overlay_digests.iter().all(Option::is_none) {
+        return base_digest;
+    }
+    let mut buf = [0u8; 32 + 3 * 33];
+    buf[..32].copy_from_slice(base_digest.as_bytes());
+    for (idx, maybe_digest) in overlay_digests.iter().enumerate() {
+        let offset = 32 + idx * 33;
+        if let Some(digest) = maybe_digest {
+            buf[offset] = 1;
+            buf[offset + 1..offset + 33].copy_from_slice(digest.as_bytes());
+        }
+    }
+    blake3_hash(&buf)
+}
+
+fn config_watched_names(base_url: &Url, overlay_urls: &[Option<Url>; 3]) -> HashSet<String> {
+    let mut names = HashSet::with_capacity(4);
+    if let Some(name) = base_url.path().rsplit('/').next().filter(|s| !s.is_empty()) {
+        names.insert(name.to_owned());
+    }
+    for overlay_url in overlay_urls.iter().flatten() {
+        if let Some(name) = overlay_url
+            .path()
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
 struct IncludeInner {
     engine: ConfigEngine,
     host: NativeSpecHost,
     active_tree: ActiveTree,
     cached_content: Option<String>,
+    cached_base_digest: Option<Blake3Hash>,
+    cached_overlay_digests: [Option<Blake3Hash>; 3],
     cached_digest: Option<Blake3Hash>,
     cached_version: Option<String>,
     ledger: IntegrityLedger,
+    overlay_patches: Vec<PatchOptions>,
+    programmatic_patches: Vec<PatchOptions>,
     patches: Vec<PatchOptions>,
     conflicts: Vec<Conflict>,
     warnings: Vec<DiagnosticWarning>,
@@ -189,6 +251,7 @@ struct IncludeState {
     ctx: Context,
     fs: Fs,
     url: Url,
+    overlay_urls: [Option<Url>; 3],
     format: ConfigFormat,
     dirty_read: AtomicBool,
     dirty_write: AtomicBool,
@@ -321,6 +384,7 @@ impl Include {
     ) -> Result<Self, IncludeError> {
         let url = fs.resolve(PathInput::from(config.path.as_str()))?;
         let format = ConfigFormat::from_url(&url)?;
+        let overlay_urls = resolve_overlay_urls(&url, config.mode.as_deref())?;
         let active_isolates: ActiveIsolateMap = Arc::new(Mutex::new(BTreeMap::new()));
         let global_realms: host::GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
         let state_ref: Arc<OnceLock<Weak<IncludeState>>> = Arc::new(OnceLock::new());
@@ -383,6 +447,7 @@ impl Include {
             ctx,
             fs: fs.clone(),
             url: url.clone(),
+            overlay_urls: overlay_urls.clone(),
             format,
             dirty_read: AtomicBool::new(false),
             dirty_write: AtomicBool::new(false),
@@ -396,9 +461,13 @@ impl Include {
                 host,
                 active_tree: ActiveTree::new(),
                 cached_content: None,
+                cached_base_digest: None,
+                cached_overlay_digests: [None, None, None],
                 cached_digest: None,
                 cached_version: None,
                 ledger: IntegrityLedger::new(),
+                overlay_patches: Vec::new(),
+                programmatic_patches: config.patches.clone(),
                 patches: config.patches,
                 conflicts: Vec::new(),
                 warnings: Vec::new(),
@@ -413,11 +482,25 @@ impl Include {
         let _ = state_ref.set(Arc::downgrade(&state));
 
         if config.watch {
-            let watcher = fs.watch(PathInput::from(url), WatchOptions::default())?;
+            let watch_dir = url.join("./").unwrap_or_else(|_| url.clone());
+            let watched_names = Arc::new(config_watched_names(&url, &overlay_urls));
+            let filter_names = Arc::clone(&watched_names);
+            let watch_opts = WatchOptions {
+                filter: Some(WatchFilter::Predicate(Arc::new(
+                    move |rel: &str, is_dir: bool| !is_dir && filter_names.contains(rel),
+                ))),
+                debounce_ms: None,
+            };
+            let watcher = fs.watch(PathInput::from(watch_dir), watch_opts)?;
             let weak_for_cb = Arc::downgrade(&state);
             #[cfg(not(target_arch = "wasm32"))]
             let notify_for_cb = Arc::clone(&watch_notify);
-            let unsub = watcher.on_change(move |_changed_url| {
+            let cb_names = Arc::clone(&watched_names);
+            let unsub = watcher.on_change(move |changed_url| {
+                let changed_name = changed_url.path().rsplit('/').next().unwrap_or("");
+                if !cb_names.contains(changed_name) {
+                    return;
+                }
                 if let Some(st) = weak_for_cb.upgrade() {
                     st.dirty_read.store(true, Ordering::SeqCst);
                     #[cfg(not(target_arch = "wasm32"))]
@@ -460,6 +543,22 @@ impl Include {
     /// Resolved URL of the included configuration file.
     pub fn url(&self) -> &Url {
         &self.state.url
+    }
+
+    /// Resolved candidate overlay URLs in Vite precedence order
+    /// (`[<stem>.local.<ext>, <stem>.<mode>.<ext>, <stem>.<mode>.local.<ext>]`).
+    pub fn overlay_urls(&self) -> &[Option<Url>; 3] {
+        &self.state.overlay_urls
+    }
+
+    /// Returns the base config URL followed by all resolved candidate overlay URLs.
+    pub fn watched_urls(&self) -> Vec<Url> {
+        let mut urls = Vec::with_capacity(4);
+        urls.push(self.state.url.clone());
+        for overlay_url in self.state.overlay_urls.iter().flatten() {
+            urls.push(overlay_url.clone());
+        }
+        urls
     }
 
     /// Context owning this include's root group.
@@ -558,11 +657,15 @@ impl Include {
         Ok(())
     }
 
-    /// Update the overlay patches and re-reconcile against the current cached file content.
+    /// Update the programmatic overlay patches (applied after file overlays) and
+    /// re-reconcile against the current cached file content.
     pub fn set_patches(&self, patches: Vec<PatchOptions>) -> Result<(), IncludeError> {
         let mut inner = lock(&self.state.inner);
-        inner.patches = patches.clone();
-        inner.engine.set_patches(patches);
+        inner.programmatic_patches = patches;
+        let mut combined = inner.overlay_patches.clone();
+        combined.extend(inner.programmatic_patches.iter().cloned());
+        inner.patches = combined.clone();
+        inner.engine.set_patches(combined);
         if let Some(content) = inner.cached_content.clone() {
             let IncludeInner {
                 engine,
@@ -911,24 +1014,83 @@ impl Include {
             .text(None)
             .await?;
 
-        let content_digest = blake3_hash(content.as_bytes());
+        let base_digest = blake3_hash(content.as_bytes());
+        let mut overlay_texts: [Option<(String, String)>; 3] = [None, None, None];
+        let mut overlay_digests: [Option<Blake3Hash>; 3] = [None, None, None];
+        for (idx, maybe_url) in self.state.overlay_urls.iter().enumerate() {
+            let Some(overlay_url) = maybe_url else {
+                continue;
+            };
+            match self
+                .state
+                .fs
+                .stat(PathInput::from(overlay_url.clone()), StatOptions::default())
+                .await
+            {
+                Ok(_) => {}
+                Err(err) if err.code == FsErrorCode::NotFound => continue,
+                Err(err) => return Err(IncludeError::Fs(err)),
+            }
+            match self
+                .state
+                .fs
+                .file(PathInput::from(overlay_url.clone()))?
+                .text(None)
+                .await
+            {
+                Ok(text) => {
+                    overlay_digests[idx] = Some(blake3_hash(text.as_bytes()));
+                    overlay_texts[idx] = Some((overlay_url.as_str().to_owned(), text));
+                }
+                Err(err) if err.code == FsErrorCode::NotFound => {}
+                Err(err) => return Err(IncludeError::Fs(err)),
+            }
+        }
+
+        let composite_digest = compute_composite_digest(base_digest, &overlay_digests);
         let should_write_after = {
             let mut inner = lock(&self.state.inner);
             inner.engine.journal().verify_ledger()?;
-            if inner.cached_digest == Some(content_digest)
+            if inner.cached_digest == Some(composite_digest)
+                && inner.cached_base_digest == Some(base_digest)
                 && inner.cached_content.as_deref() == Some(content.as_str())
             {
                 inner.cached_version = version;
                 return Ok(());
             }
+
+            let next_overlay_patches = if overlay_texts.iter().all(Option::is_none) {
+                Vec::new()
+            } else {
+                let base_items = parse_overlay_yaml(self.state.url.as_str(), &content)
+                    .map_err(LoadReconcileError::Yaml)?;
+                let mut parsed_layers: Vec<Vec<ConfigValue>> = Vec::with_capacity(3);
+                for (overlay_name, overlay_text) in overlay_texts.iter().flatten() {
+                    let layer_items = parse_overlay_yaml(overlay_name, overlay_text)
+                        .map_err(LoadReconcileError::Yaml)?;
+                    parsed_layers.push(layer_items);
+                }
+                let layer_slices: Vec<&[ConfigValue]> =
+                    parsed_layers.iter().map(Vec::as_slice).collect();
+                overlay_layers_to_patches(&base_items, &layer_slices)
+            };
+
+            let mut combined_patches = next_overlay_patches.clone();
+            combined_patches.extend(inner.programmatic_patches.iter().cloned());
+            inner.engine.set_patches(combined_patches.clone());
+
             let IncludeInner {
                 engine,
                 host,
                 active_tree,
                 cached_content,
+                cached_base_digest,
+                cached_overlay_digests,
                 cached_digest,
                 cached_version,
                 ledger,
+                overlay_patches,
+                patches,
                 conflicts,
                 warnings,
                 ..
@@ -936,11 +1098,23 @@ impl Include {
             let res = engine.load_and_reconcile(&content, host)?;
             active_tree.rebuild(res.effective_tree);
             *cached_content = Some(content);
-            *cached_digest = Some(content_digest);
+            *cached_base_digest = Some(base_digest);
+            *cached_overlay_digests = overlay_digests;
+            *cached_digest = Some(composite_digest);
             *cached_version = version;
+            *overlay_patches = next_overlay_patches;
+            *patches = combined_patches;
+
+            let mut layer_digests: Vec<(&str, Option<Blake3Hash>)> = Vec::with_capacity(4);
+            layer_digests.push((self.state.url.as_str(), Some(base_digest)));
+            for (idx, maybe_url) in self.state.overlay_urls.iter().enumerate() {
+                if let Some(overlay_url) = maybe_url {
+                    layer_digests.push((overlay_url.as_str(), overlay_digests[idx]));
+                }
+            }
             let _ = ledger.append_postcard(
                 "include.reconcile",
-                &(self.state.url.as_str(), content_digest),
+                &(self.state.url.as_str(), composite_digest, layer_digests),
             );
             conflicts.extend(res.conflicts);
             warnings.extend(res.warnings);
@@ -997,7 +1171,7 @@ impl Include {
     }
 
     async fn write_pending_journal(&self) -> Result<(), IncludeError> {
-        let (expected, expected_digest, expected_version) = {
+        let (expected, expected_base_digest, expected_version) = {
             let inner = lock(&self.state.inner);
             inner.engine.journal().verify_ledger()?;
             if inner.engine.journal().is_empty() {
@@ -1005,7 +1179,7 @@ impl Include {
             }
             (
                 inner.cached_content.clone(),
-                inner.cached_digest,
+                inner.cached_base_digest,
                 inner.cached_version.clone(),
             )
         };
@@ -1025,7 +1199,26 @@ impl Include {
 
         if unchanged {
             if patched {
-                self.set_patches(routed_patches)?;
+                let mut inner = lock(&self.state.inner);
+                let split_at = inner.overlay_patches.len().min(routed_patches.len());
+                inner.overlay_patches = routed_patches[..split_at].to_vec();
+                inner.programmatic_patches = routed_patches[split_at..].to_vec();
+                inner.patches = routed_patches.clone();
+                inner.engine.set_patches(routed_patches);
+                if let Some(content) = inner.cached_content.clone() {
+                    let IncludeInner {
+                        engine,
+                        host,
+                        active_tree,
+                        conflicts,
+                        warnings,
+                        ..
+                    } = &mut *inner;
+                    let res = engine.load_and_reconcile(&content, host)?;
+                    active_tree.rebuild(res.effective_tree);
+                    conflicts.extend(res.conflicts);
+                    warnings.extend(res.warnings);
+                }
             }
             return Ok(());
         }
@@ -1050,7 +1243,7 @@ impl Include {
             .write_atomic(
                 &text,
                 Some(&expected),
-                expected_digest,
+                expected_base_digest,
                 expected_version.as_deref(),
             )
             .await
@@ -1069,16 +1262,21 @@ impl Include {
                         .ok()
                         .and_then(|stats| stats.version),
                 };
-                let written_digest = blake3_hash(text.as_bytes());
+                let written_base_digest = blake3_hash(text.as_bytes());
                 let mut inner = lock(&self.state.inner);
+                let written_composite_digest =
+                    compute_composite_digest(written_base_digest, &inner.cached_overlay_digests);
                 let IncludeInner {
                     engine,
                     host,
                     active_tree,
                     cached_content,
+                    cached_base_digest,
                     cached_digest,
                     cached_version,
                     ledger,
+                    overlay_patches,
+                    programmatic_patches,
                     patches,
                     warnings,
                     ..
@@ -1090,14 +1288,24 @@ impl Include {
                     host,
                 )?;
                 if patched {
+                    let split_at = overlay_patches.len().min(routed_patches.len());
+                    *overlay_patches = routed_patches[..split_at].to_vec();
+                    *programmatic_patches = routed_patches[split_at..].to_vec();
                     *patches = routed_patches;
                 }
                 active_tree.rebuild(res.effective_tree);
                 *cached_content = Some(text);
-                *cached_digest = Some(written_digest);
+                *cached_base_digest = Some(written_base_digest);
+                *cached_digest = Some(written_composite_digest);
                 *cached_version = next_version;
-                let _ = ledger
-                    .append_postcard("include.write", &(self.state.url.as_str(), written_digest));
+                let _ = ledger.append_postcard(
+                    "include.write",
+                    &(
+                        self.state.url.as_str(),
+                        written_base_digest,
+                        written_composite_digest,
+                    ),
+                );
                 warnings.extend(res.warnings);
                 warnings.extend(host.take_warnings());
                 Ok(())
@@ -3916,6 +4124,302 @@ mod tests {
             .unwrap();
         let expected_loc = reference_engine.locate_expr(&path, "1 + 2", 0).unwrap();
         assert_eq!(loc, expected_loc);
+
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mode_overlays_merge_in_vite_order_and_programmatic_patches_apply_last() {
+        let base_yaml = "- id: app\n  name: demo\n  config:\n    value: 1\n    base_only: true\n";
+        let local_yaml = "- id: app\n  config:\n    value: 2\n    from_local: true\n";
+        let staging_yaml = "- id: app\n  config:\n    value: 3\n    from_staging: true\n- id: extra\n  name: demo\n  config:\n    value: 30\n";
+        let staging_local_yaml = "- id: app\n  config:\n    value: 4\n    from_staging_local: true\n- id: extra\n  config:\n    value: 40\n";
+
+        let (fs, _mem) = setup_memory_fs(vec![
+            ("cordis.yml", base_yaml),
+            ("cordis.local.yml", local_yaml),
+            ("cordis.staging.yml", staging_yaml),
+            ("cordis.staging.local.yml", staging_local_yaml),
+        ]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        // Programmatic patch overrides `extra` AFTER all 3 file overlays.
+        let prog_patch = PatchOptions {
+            id: Some("extra".to_owned()),
+            insert: None,
+            name: None,
+            overrides: vec![(
+                "config".to_owned(),
+                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(99))]),
+            )],
+        };
+
+        let include = Include::start(
+            Context::new(),
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                mode: Some("staging".to_owned()),
+                patches: vec![prog_patch],
+                watch: false,
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        let tree = include.effective_tree();
+        assert_eq!(tree.len(), 2);
+        let app_cfg = tree[0].get("config").unwrap();
+        assert_eq!(app_cfg.get("value"), Some(&ConfigValue::Int(4)));
+        assert_eq!(app_cfg.get("base_only"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(app_cfg.get("from_local"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(app_cfg.get("from_staging"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(
+            app_cfg.get("from_staging_local"),
+            Some(&ConfigValue::Bool(true))
+        );
+
+        let extra_cfg = tree[1].get("config").unwrap();
+        assert_eq!(extra_cfg.get("value"), Some(&ConfigValue::Int(99)));
+        assert_eq!(*lock(&seen), vec![4, 99]);
+
+        include.verify_ledger().unwrap();
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mode_overlays_skip_missing_files_and_reject_invalid_modes() {
+        let base_yaml = "- id: app\n  name: demo\n  config:\n    value: 1\n";
+        let staging_yaml = "- id: app\n  config:\n    value: 7\n";
+        // Only base and .staging exist; .local and .staging.local are missing.
+        let (fs, _mem) = setup_memory_fs(vec![
+            ("cordis.yml", base_yaml),
+            ("cordis.staging.yml", staging_yaml),
+        ]);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let include = Include::start(
+            Context::new(),
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                mode: Some("staging".to_owned()),
+                ..IncludeConfig::default()
+            },
+            components.clone(),
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+        assert_eq!(
+            include.effective_tree()[0]
+                .get("config")
+                .and_then(|c| c.get("value")),
+            Some(&ConfigValue::Int(7))
+        );
+        include.dispose().await.unwrap();
+
+        // Invalid mode names must be rejected before resolving paths.
+        for bad_mode in ["../prod", "a/b", "a\\b", "..", "prod\0x"] {
+            let err = Include::start(
+                Context::new(),
+                fs.clone(),
+                IncludeConfig {
+                    path: "memory:///cordis.yml".to_owned(),
+                    mode: Some(bad_mode.to_owned()),
+                    ..IncludeConfig::default()
+                },
+                components.clone(),
+            )
+            .await
+            .err()
+            .expect("invalid mode must be rejected");
+            assert!(
+                matches!(err, IncludeError::InvalidConfig(_)),
+                "expected InvalidConfig for {bad_mode:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn mode_overlays_watch_triggers_reconciliation_on_create_edit_and_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-include-overlay-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("cordis.yml");
+        let overlay_path = dir.join("cordis.staging.yml");
+        std::fs::write(
+            &base_path,
+            "- id: app\n  name: demo\n  config:\n    value: 1\n",
+        )
+        .unwrap();
+
+        let fs = Fs::new();
+        let _guard = fs.mount("file:", Arc::new(cordis_fs::LocalFs::new()));
+        let base_url = Url::from_file_path(&base_path).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        let include = Include::start(
+            Context::new(),
+            fs.clone(),
+            IncludeConfig {
+                path: base_url.as_str().to_owned(),
+                mode: Some("staging".to_owned()),
+                watch: true,
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+        assert_eq!(*lock(&seen), vec![1]);
+
+        let digest_base_only = include.cached_digest().unwrap();
+
+        // 1. Create overlay file -> watcher triggers reconciliation.
+        std::fs::write(&overlay_path, "- id: app\n  config:\n    value: 10\n").unwrap();
+        for _ in 0..100 {
+            if lock(&seen).last() == Some(&10) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(lock(&seen).last(), Some(&10));
+        let digest_with_overlay = include.cached_digest().unwrap();
+        assert_ne!(digest_with_overlay, digest_base_only);
+
+        // 2. Edit overlay file -> watcher triggers reconciliation.
+        std::fs::write(&overlay_path, "- id: app\n  config:\n    value: 20\n").unwrap();
+        for _ in 0..100 {
+            if lock(&seen).last() == Some(&20) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(lock(&seen).last(), Some(&20));
+
+        // 3. Delete overlay file -> watcher triggers reconciliation back to base value.
+        std::fs::remove_file(&overlay_path).unwrap();
+        for _ in 0..100 {
+            if lock(&seen).last() == Some(&1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(lock(&seen).last(), Some(&1));
+        assert_eq!(include.cached_digest(), Some(digest_base_only));
+
+        include.verify_ledger().unwrap();
+        include.dispose().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mode_overlays_ledger_verifies_and_journal_writes_only_modify_base_file() {
+        let base_yaml = "- id: base_svc\n  name: demo\n  config:\n    value: 1\n- id: overlaid_svc\n  name: demo\n  config:\n    value: 10\n";
+        let overlay_yaml = "- id: overlaid_svc\n  config:\n    value: 50\n";
+        let (fs, _mem) = setup_memory_fs(vec![
+            ("cordis.yml", base_yaml),
+            ("cordis.production.yml", overlay_yaml),
+        ]);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let include = Include::start(
+            Context::new(),
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                mode: Some("production".to_owned()),
+                watch: false,
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        // Ledger verifies before journal flush and composite digest differs from raw base hash.
+        include.verify_ledger().unwrap();
+        assert_ne!(
+            include.cached_digest(),
+            Some(blake3_hash(base_yaml.as_bytes()))
+        );
+
+        // Mutate the file-owned base_svc via runtime journal and flush.
+        include
+            .update(
+                "base_svc",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(42),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        include.settle().await.unwrap();
+
+        // Ledger still verifies cleanly after journal flush.
+        include.verify_ledger().unwrap();
+        assert!(
+            include
+                .ledger_snapshot()
+                .entries()
+                .iter()
+                .any(|e| e.kind == "include.write")
+        );
+
+        // Base file received the runtime write; overlay file stayed completely untouched on disk.
+        let base_after = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        let overlay_after = fs
+            .file(PathInput::from("memory:///cordis.production.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        assert!(base_after.contains("value: 42"), "base:\n{base_after}");
+        assert_eq!(overlay_after, overlay_yaml);
+        assert_eq!(
+            include.effective_tree()[1]
+                .get("config")
+                .and_then(|c| c.get("value")),
+            Some(&ConfigValue::Int(50))
+        );
 
         include.dispose().await.unwrap();
     }

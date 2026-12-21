@@ -1282,4 +1282,56 @@ mod phase2_native_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn check_mode_overlays_validates_merged_config_and_reports_exact_overlay_filename() {
+        let dir = temp_workspace("check-mode-overlays");
+        let cfg = dir.join("cordis.yml");
+        let local_cfg = dir.join("cordis.local.yml");
+        let staging_cfg = dir.join("cordis.staging.yml");
+        let staging_local_cfg = dir.join("cordis.staging.local.yml");
+
+        // Base declares a server with an invalid port that is overridden to a valid port by staging overlay.
+        std::fs::write(
+            &cfg,
+            "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: 0.0.0.0\n    port: 70000\n",
+        )
+        .unwrap();
+        std::fs::write(&local_cfg, "- id: srv\n  config:\n    port: 70001\n").unwrap();
+        std::fs::write(&staging_cfg, "- id: srv\n  config:\n    port: 8080\n").unwrap();
+        std::fs::write(&staging_local_cfg, "- id: srv\n  config:\n    port: 8081\n").unwrap();
+
+        let bin = env!("CARGO_BIN_EXE_cordis");
+
+        // 1. Valid merged cascade passes `cordis check --mode staging`.
+        let ok_out = Command::new(bin)
+            .args(["check", cfg.to_str().unwrap(), "--mode", "staging"])
+            .output()
+            .unwrap();
+        assert!(
+            ok_out.status.success(),
+            "expected valid merged staging config to pass, stderr: {}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+
+        // 2. Syntax error in `cordis.staging.local.yml` names that exact overlay file.
+        std::fs::write(&staging_local_cfg, "- id: srv\n  config: [unclosed\n").unwrap();
+        let bad_out = Command::new(bin)
+            .args(["check", cfg.to_str().unwrap(), "--mode", "staging"])
+            .output()
+            .unwrap();
+        assert_eq!(bad_out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&bad_out.stderr);
+        assert!(
+            stderr.contains("cordis.staging.local.yml"),
+            "expected exact offending overlay filename in stderr:\n{stderr}"
+        );
+
+        // 3. Invalid mode name is rejected cleanly.
+        let bad_mode =
+            cordis_cli::run_check_file_with_mode(&cfg, Some("../evil"), &BTreeMap::new(), &[]);
+        assert!(!bad_mode.is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

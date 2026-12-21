@@ -248,6 +248,7 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
             config: WorkerConfig {
                 base_url: Some("file:///srv/cordis/".to_string()),
                 path: "./custom.yml".to_string(),
+                mode: Some("production".to_string()),
                 daemon: DaemonConfig {
                     enabled: true,
                     heartbeat_interval_ms: Some(250),

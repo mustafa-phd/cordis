@@ -2648,3 +2648,86 @@ async fn native_runtime_shutdown_delivers_sigterm_and_orders_two_phase_hooks() {
         vec!["before:SIGTERM".to_owned(), "on:SIGTERM".to_owned()]
     );
 }
+
+#[tokio::test]
+async fn native_runtime_mode_overlays_watch_create_edit_and_delete() {
+    let ws = TempWorkspace::new("mode-overlay-watch");
+    let config_path = ws.path().join("cordis.yml");
+    let overlay_path = ws.path().join("cordis.staging.yml");
+    std::fs::write(
+        &config_path,
+        "- id: srv\n  name: \"@cordisjs/http\"\n  config:\n    timeout: 1000\n",
+    )
+    .unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test");
+
+    let config = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        mode: Some("staging".to_owned()),
+        watch: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&config, &logger)
+        .await
+        .expect("runtime should boot with mode");
+    assert_eq!(
+        runtime.include().effective_tree()[0]
+            .get("config")
+            .and_then(|c| c.get("timeout")),
+        Some(&cordis_config_core::ConfigValue::Int(1000))
+    );
+    runtime.verify_ledgers().unwrap();
+
+    // 1. Create overlay file on disk -> watcher reconciles automatically.
+    std::fs::write(&overlay_path, "- id: srv\n  config:\n    timeout: 2500\n").unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime.next_watch_event(&logger),
+    )
+    .await
+    .expect("create overlay should trigger watch event");
+    assert_eq!(
+        runtime.include().effective_tree()[0]
+            .get("config")
+            .and_then(|c| c.get("timeout")),
+        Some(&cordis_config_core::ConfigValue::Int(2500))
+    );
+    runtime.verify_ledgers().unwrap();
+
+    // 2. Edit overlay file -> watcher reconciles automatically.
+    std::fs::write(&overlay_path, "- id: srv\n  config:\n    timeout: 4000\n").unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime.next_watch_event(&logger),
+    )
+    .await
+    .expect("edit overlay should trigger watch event");
+    assert_eq!(
+        runtime.include().effective_tree()[0]
+            .get("config")
+            .and_then(|c| c.get("timeout")),
+        Some(&cordis_config_core::ConfigValue::Int(4000))
+    );
+
+    // 3. Delete overlay file -> watcher reconciles back to base value.
+    std::fs::remove_file(&overlay_path).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime.next_watch_event(&logger),
+    )
+    .await
+    .expect("delete overlay should trigger watch event");
+    assert_eq!(
+        runtime.include().effective_tree()[0]
+            .get("config")
+            .and_then(|c| c.get("timeout")),
+        Some(&cordis_config_core::ConfigValue::Int(1000))
+    );
+    runtime.verify_ledgers().unwrap();
+
+    runtime.shutdown(None).await;
+}

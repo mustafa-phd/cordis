@@ -1341,6 +1341,12 @@ pub async fn run_dev(
     }
 
     let mut worker_config = options.config;
+    if worker_config.mode.is_none() {
+        worker_config.mode = Some(crate::env_loader::resolve_effective_mode(
+            &options.env,
+            env_map,
+        ));
+    }
     worker_config.watch = true;
     worker_config.daemon.enabled = false;
 

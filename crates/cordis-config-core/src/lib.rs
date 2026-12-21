@@ -4,6 +4,7 @@ pub mod interpolate;
 pub mod isolate;
 pub mod journal;
 pub mod json;
+pub mod overlay;
 pub mod patch;
 pub mod schema;
 pub mod value;
@@ -28,6 +29,10 @@ pub use journal::{
     diff_options, find_entry, flatten, merge_journal, merge_records, place, reconcile,
 };
 pub use json::dump_json;
+pub use overlay::{
+    InvalidModeError, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths,
+    validate_mode_name,
+};
 pub use patch::{
     EmbeddedKey, EntryOwner, OverrideIndex, PatchIndex, PatchOptions, PatchResult, RouteResult,
     apply_patches, embedded_list, route_journal,

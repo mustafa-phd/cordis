@@ -7,7 +7,7 @@ use std::time::Duration;
 use cordis_core::integrity::{Blake3Hash, IntegrityLedger, MlDsa65PublicKey};
 use cordis_core::{Component, Context, Fiber, FiberOptions, FiberSnapshot, Inject};
 use cordis_fs::local::LocalFs;
-use cordis_fs::{Fs, FsProvider, MountGuard, PathInput, WatchOptions, Watcher};
+use cordis_fs::{Fs, FsProvider, MountGuard, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_include::{Include, IncludeConfig};
 use cordis_logger::Logger;
 use cordis_wasm_host::{
@@ -386,6 +386,7 @@ impl NativeRuntime {
             fs.clone(),
             IncludeConfig {
                 path: config.path.clone(),
+                mode: config.mode.clone(),
                 initial: None,
                 patches: Vec::new(),
                 watch: false,
@@ -456,21 +457,45 @@ impl NativeRuntime {
 
         if config.watch {
             let (cfg_tx, cfg_rx) = mpsc::unbounded_channel();
-            let cfg_watcher = match fs.watch(
-                PathInput::from(runtime.include.url().clone()),
-                WatchOptions::default(),
-            ) {
+            let base_url = runtime.include.url().clone();
+            let watch_dir = base_url.join("./").unwrap_or_else(|_| base_url.clone());
+            let watched_names: Arc<HashSet<String>> = Arc::new(
+                runtime
+                    .include
+                    .watched_urls()
+                    .into_iter()
+                    .filter_map(|u| {
+                        u.path()
+                            .rsplit('/')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect(),
+            );
+            let filter_names = Arc::clone(&watched_names);
+            let watch_opts = WatchOptions {
+                filter: Some(WatchFilter::Predicate(Arc::new(
+                    move |rel: &str, is_dir: bool| !is_dir && filter_names.contains(rel),
+                ))),
+                debounce_ms: None,
+            };
+            let cfg_watcher = match fs.watch(PathInput::from(watch_dir), watch_opts) {
                 Ok(w) => w,
                 Err(err) => {
                     runtime.shutdown(None).await;
                     return Err(io_err(
                         std::io::ErrorKind::Other,
-                        format!("failed to watch config file: {err}"),
+                        format!("failed to watch config directory: {err}"),
                     ));
                 }
             };
-            let cfg_unsub = cfg_watcher.on_change(move |_changed_url| {
-                let _ = cfg_tx.send(());
+            let cb_names = Arc::clone(&watched_names);
+            let cfg_unsub = cfg_watcher.on_change(move |changed_url| {
+                let changed_name = changed_url.path().rsplit('/').next().unwrap_or("");
+                if cb_names.contains(changed_name) {
+                    let _ = cfg_tx.send(());
+                }
             });
 
             runtime.config_watcher = Some(cfg_watcher);

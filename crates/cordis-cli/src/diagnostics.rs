@@ -12,6 +12,10 @@ use cordis_config_core::{
     ConfigValue, GROUP_NAME, PathSegment, SchemaType, interpolate_env, parse_yaml,
     unresolved_aliases,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_config_core::{
+    apply_patches, overlay_layers_to_patches, resolve_overlay_paths, validate_mode_name,
+};
 use cordis_logger::{LogLevelFilter, LoggerLevel};
 use serde::Serialize;
 
@@ -317,8 +321,24 @@ pub fn check_yaml_content(
         };
     }
 
+    let root_pos = doc
+        .root
+        .as_ref()
+        .map(|n| doc.lines.line_pos(n.range().start));
+    validate_parsed_config_value(config_path, &doc.value, root_pos, env, extra_plugins)
+}
+
+fn validate_parsed_config_value(
+    config_path: &str,
+    root_value: &ConfigValue,
+    root_pos: Option<(usize, usize)>,
+    env: &BTreeMap<String, String>,
+    extra_plugins: &[String],
+) -> CheckReport {
+    let mut diagnostics = Vec::new();
+
     // Secret-safe environment interpolation: `interpolate_env` never puts env values into issues.
-    let interpolated = interpolate_env(&doc.value, env, &[]);
+    let interpolated = interpolate_env(root_value, env, &[]);
     for issue in interpolated.issues {
         let path_display = format_config_path(&issue.path);
         diagnostics.push(CheckDiagnostic {
@@ -337,11 +357,7 @@ pub fn check_yaml_content(
             validate_root_entries(items, "$", &mut diagnostics);
         }
         _ => {
-            let (line, col) = doc
-                .root
-                .as_ref()
-                .map(|n| doc.lines.line_pos(n.range().start))
-                .unwrap_or((1, 1));
+            let (line, col) = root_pos.unwrap_or((1, 1));
             diagnostics.push(CheckDiagnostic {
                 kind: CheckDiagnosticKind::Schema,
                 message: "config file must be a top-level array".to_string(),
@@ -415,8 +431,9 @@ pub fn run_check(options: &CheckOptions) -> CheckReport {
     {
         match crate::env_loader::load_cli_env_for_config(&options.path, &options.env) {
             Ok(env_res) => {
-                let mut report = run_check_file(
+                let mut report = run_check_file_with_mode(
                     std::path::Path::new(&options.path),
+                    Some(env_res.mode.as_str()),
                     env_res.loaded.env.as_map(),
                     &options.extra_plugins,
                 );
@@ -499,6 +516,78 @@ fn is_valid_wasm_8byte_header(header: &[u8; 8]) -> bool {
     header[6..8] == [0x01, 0x00] && (header[4] != 0 || header[5] != 0)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_layer_for_check(
+    filename: Option<&str>,
+    content: &str,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) -> Option<Vec<ConfigValue>> {
+    let doc = parse_yaml(content);
+    let initial_len = diagnostics.len();
+    let format_msg = |msg: &str| match filename {
+        Some(name) => format!("{name}: {msg}"),
+        None => msg.to_string(),
+    };
+
+    let mut alias_error_keys: HashSet<(usize, usize, String)> = HashSet::new();
+    if let Some(ref root) = doc.root {
+        for err in unresolved_aliases(root) {
+            let key = (err.range.start, err.range.end, err.message.clone());
+            if alias_error_keys.insert(key) {
+                let (line, col) = doc.lines.line_pos(err.range.start);
+                diagnostics.push(CheckDiagnostic {
+                    kind: CheckDiagnosticKind::UnresolvedAlias,
+                    message: format_msg(&err.message),
+                    line: Some(line),
+                    column: Some(col),
+                });
+            }
+        }
+    }
+
+    let mut seen_yaml_errors: HashSet<(usize, usize, String)> = HashSet::new();
+    for err in &doc.errors {
+        let key = (err.range.start, err.range.end, err.message.clone());
+        if alias_error_keys.contains(&key) || !seen_yaml_errors.insert(key) {
+            continue;
+        }
+        let (line, col) = doc.lines.line_pos(err.range.start);
+        let kind = if err.message.to_ascii_lowercase().contains("alias") {
+            CheckDiagnosticKind::UnresolvedAlias
+        } else {
+            CheckDiagnosticKind::YamlSyntax
+        };
+        diagnostics.push(CheckDiagnostic {
+            kind,
+            message: format_msg(&err.message),
+            line: Some(line),
+            column: Some(col),
+        });
+    }
+
+    if diagnostics.len() > initial_len {
+        return None;
+    }
+
+    match doc.value {
+        ConfigValue::Array(items) => Some(items),
+        _ => {
+            let (line, col) = doc
+                .root
+                .as_ref()
+                .map(|n| doc.lines.line_pos(n.range().start))
+                .unwrap_or((1, 1));
+            diagnostics.push(CheckDiagnostic {
+                kind: CheckDiagnosticKind::Schema,
+                message: format_msg("config file must be a top-level array"),
+                line: Some(line),
+                column: Some(col),
+            });
+            None
+        }
+    }
+}
+
 /// Reads and validates `path` with an explicit environment map (useful for deterministic tests).
 ///
 /// In addition to in-memory YAML, schema, env, and plugin-policy checks, verifies in O(1) per
@@ -510,97 +599,187 @@ pub fn run_check_file(
     env: &BTreeMap<String, String>,
     extra_plugins: &[String],
 ) -> CheckReport {
+    run_check_file_with_mode(path, None, env, extra_plugins)
+}
+
+/// Reads and validates `path` together with any Vite-style mode overlay files beside it
+/// (`<stem>.local.<ext>`, `<stem>.<mode>.<ext>`, `<stem>.<mode>.local.<ext>`), reporting
+/// the exact offending source filename for any YAML or validation error.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_check_file_with_mode(
+    path: &std::path::Path,
+    mode: Option<&str>,
+    env: &BTreeMap<String, String>,
+    extra_plugins: &[String],
+) -> CheckReport {
     use std::io::Read;
 
     let display_path = path.display().to_string();
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            let mut report = check_yaml_content(&display_path, &content, env, extra_plugins);
-            let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-            let mut verified_plugins = Vec::with_capacity(report.wasm_plugins.len());
+    let validated_mode = match mode {
+        Some(raw) => match validate_mode_name(raw) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                return CheckReport {
+                    config_path: display_path,
+                    diagnostics: vec![CheckDiagnostic {
+                        kind: CheckDiagnosticKind::Schema,
+                        message: err.to_string(),
+                        line: None,
+                        column: None,
+                    }],
+                    wasm_plugins: Vec::new(),
+                    files_verified: false,
+                };
+            }
+        },
+        None => None,
+    };
 
-            for plugin in &report.wasm_plugins {
-                let resolved = resolve_plugin_disk_path(plugin, base_dir);
-                match std::fs::File::open(&resolved) {
-                    Ok(mut file) => {
-                        let mut header = [0u8; 8];
-                        let mut read_total = 0usize;
-                        let mut read_err = None;
-                        while read_total < header.len() {
-                            match file.read(&mut header[read_total..]) {
-                                Ok(0) => break,
-                                Ok(n) => read_total += n,
-                                Err(err) => {
-                                    read_err = Some(err);
-                                    break;
-                                }
-                            }
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) => {
+            return CheckReport {
+                config_path: display_path,
+                diagnostics: vec![CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Io,
+                    message: format!("failed to read config file: {err}"),
+                    line: None,
+                    column: None,
+                }],
+                wasm_plugins: Vec::new(),
+                files_verified: false,
+            };
+        }
+    };
+
+    // Resolve up to 3 candidate overlay paths beside `path` using exact suffix splitting.
+    let mut overlay_files: Vec<(String, String)> = Vec::with_capacity(3);
+    let mut overlay_io_errors: Vec<CheckDiagnostic> = Vec::new();
+    if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+        && let Ok(candidates) = resolve_overlay_paths(file_name, validated_mode)
+    {
+        for candidate_name in candidates.into_iter().flatten() {
+            let candidate_path = path.with_file_name(&candidate_name);
+            match std::fs::read_to_string(&candidate_path) {
+                Ok(text) => overlay_files.push((candidate_path.display().to_string(), text)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => overlay_io_errors.push(CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Io,
+                    message: format!(
+                        "failed to read overlay config file {}: {err}",
+                        candidate_path.display()
+                    ),
+                    line: None,
+                    column: None,
+                }),
+            }
+        }
+    }
+
+    let mut report = if overlay_files.is_empty() && overlay_io_errors.is_empty() {
+        check_yaml_content(&display_path, &content, env, extra_plugins)
+    } else {
+        let mut parse_diagnostics = overlay_io_errors;
+        let base_items =
+            parse_layer_for_check(Some(&display_path), &content, &mut parse_diagnostics);
+        let mut parsed_overlays: Vec<Vec<ConfigValue>> = Vec::with_capacity(overlay_files.len());
+        for (overlay_display, overlay_content) in &overlay_files {
+            if let Some(items) = parse_layer_for_check(
+                Some(overlay_display),
+                overlay_content,
+                &mut parse_diagnostics,
+            ) {
+                parsed_overlays.push(items);
+            }
+        }
+        if !parse_diagnostics.is_empty() {
+            return CheckReport {
+                config_path: display_path,
+                diagnostics: parse_diagnostics,
+                wasm_plugins: Vec::new(),
+                files_verified: false,
+            };
+        }
+        let base_items = base_items.unwrap_or_default();
+        let layer_slices: Vec<&[ConfigValue]> = parsed_overlays.iter().map(Vec::as_slice).collect();
+        let overlay_patches = overlay_layers_to_patches(&base_items, &layer_slices);
+        let merged = apply_patches(&base_items, &overlay_patches);
+        let merged_value = ConfigValue::Array(merged.data);
+        validate_parsed_config_value(&display_path, &merged_value, None, env, extra_plugins)
+    };
+
+    let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut verified_plugins = Vec::with_capacity(report.wasm_plugins.len());
+
+    for plugin in &report.wasm_plugins {
+        let resolved = resolve_plugin_disk_path(plugin, base_dir);
+        match std::fs::File::open(&resolved) {
+            Ok(mut file) => {
+                let mut header = [0u8; 8];
+                let mut read_total = 0usize;
+                let mut read_err = None;
+                while read_total < header.len() {
+                    match file.read(&mut header[read_total..]) {
+                        Ok(0) => break,
+                        Ok(n) => read_total += n,
+                        Err(err) => {
+                            read_err = Some(err);
+                            break;
                         }
-                        if let Some(err) = read_err {
-                            report.diagnostics.push(CheckDiagnostic {
-                                kind: CheckDiagnosticKind::PluginPolicy,
-                                message: format!(
-                                    "failed to read WASM plugin `{plugin}` at {}: {err}",
-                                    resolved.display()
-                                ),
-                                line: None,
-                                column: None,
-                            });
-                        } else if read_total < 8 {
-                            report.diagnostics.push(CheckDiagnostic {
-                                kind: CheckDiagnosticKind::PluginPolicy,
-                                message: format!(
-                                    "WASM plugin `{plugin}` at {} is too short ({read_total} bytes; expected at least 8-byte WebAssembly header)",
-                                    resolved.display()
-                                ),
-                                line: None,
-                                column: None,
-                            });
-                        } else if !is_valid_wasm_8byte_header(&header) {
-                            report.diagnostics.push(CheckDiagnostic {
-                                kind: CheckDiagnosticKind::PluginPolicy,
-                                message: format!(
-                                    "WASM plugin `{plugin}` at {} has invalid 8-byte WebAssembly header ({:02x?})",
-                                    resolved.display(),
-                                    header
-                                ),
-                                line: None,
-                                column: None,
-                            });
-                        } else {
-                            verified_plugins.push(plugin.clone());
-                        }
-                    }
-                    Err(err) => {
-                        report.diagnostics.push(CheckDiagnostic {
-                            kind: CheckDiagnosticKind::PluginPolicy,
-                            message: format!(
-                                "WASM plugin `{plugin}` not found or unreadable at {}: {err}",
-                                resolved.display()
-                            ),
-                            line: None,
-                            column: None,
-                        });
                     }
                 }
+                if let Some(err) = read_err {
+                    report.diagnostics.push(CheckDiagnostic {
+                        kind: CheckDiagnosticKind::PluginPolicy,
+                        message: format!(
+                            "failed to read WASM plugin `{plugin}` at {}: {err}",
+                            resolved.display()
+                        ),
+                        line: None,
+                        column: None,
+                    });
+                } else if read_total < 8 {
+                    report.diagnostics.push(CheckDiagnostic {
+                        kind: CheckDiagnosticKind::PluginPolicy,
+                        message: format!(
+                            "WASM plugin `{plugin}` at {} is too short ({read_total} bytes; expected at least 8-byte WebAssembly header)",
+                            resolved.display()
+                        ),
+                        line: None,
+                        column: None,
+                    });
+                } else if !is_valid_wasm_8byte_header(&header) {
+                    report.diagnostics.push(CheckDiagnostic {
+                        kind: CheckDiagnosticKind::PluginPolicy,
+                        message: format!(
+                            "WASM plugin `{plugin}` at {} has invalid 8-byte WebAssembly header ({:02x?})",
+                            resolved.display(),
+                            header
+                        ),
+                        line: None,
+                        column: None,
+                    });
+                } else {
+                    verified_plugins.push(plugin.clone());
+                }
             }
-
-            report.wasm_plugins = verified_plugins;
-            report.files_verified = true;
-            report
+            Err(err) => {
+                report.diagnostics.push(CheckDiagnostic {
+                    kind: CheckDiagnosticKind::PluginPolicy,
+                    message: format!(
+                        "WASM plugin `{plugin}` not found or unreadable at {}: {err}",
+                        resolved.display()
+                    ),
+                    line: None,
+                    column: None,
+                });
+            }
         }
-        Err(err) => CheckReport {
-            config_path: display_path,
-            diagnostics: vec![CheckDiagnostic {
-                kind: CheckDiagnosticKind::Io,
-                message: format!("failed to read config file: {err}"),
-                line: None,
-                column: None,
-            }],
-            wasm_plugins: Vec::new(),
-            files_verified: false,
-        },
     }
+
+    report.wasm_plugins = verified_plugins;
+    report.files_verified = true;
+    report
 }
 
 /// Formats a [`CheckReport`] for human consumption.
