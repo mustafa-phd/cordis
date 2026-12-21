@@ -165,9 +165,9 @@ fn eval_ops_into(
                 let escaped = escape_style(&css);
                 sink.push_str(escaped.as_ref());
             }
-            IrOp::StyleBlock { id, ops } => {
-                if emitted_styles.insert(*id) {
-                    eval_ops_into(
+            IrOp::StyleBlock { dedup_id, ops } => {
+                if dedup_id.is_none_or(|id| emitted_styles.insert(id)) {
+                    eval_style_ops_into(
                         ops,
                         locals,
                         dense_slots,
@@ -332,20 +332,19 @@ fn eval_ops_into(
                     {
                         let mut fb_buf = String::new();
                         let mut fb_sink = RenderSink::Direct(&mut fb_buf);
-                        match eval_ops_into(
+                        let mut fb_emitted_styles = HashSet::new();
+                        eval_ops_into(
                             fallback,
                             locals,
                             dense_slots,
-                            emitted_styles,
+                            &mut fb_emitted_styles,
                             budget,
                             ctx,
                             depth + 1,
                             stack,
                             &mut fb_sink,
-                        ) {
-                            Ok(()) if !fb_buf.is_empty() => Some(fb_buf),
-                            _ => None,
-                        }
+                        )?;
+                        (!fb_buf.is_empty()).then_some(fb_buf)
                     } else {
                         None
                     };
@@ -478,6 +477,66 @@ fn eval_ops_into(
                 if client.is_some() {
                     sink.push_str("</cordis-island>");
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates the ops of an inline `<style>` block while tracking a trailing `<` across
+/// static and dynamic chunk boundaries so any leading `/` immediately following `<`
+/// (static-to-dynamic, dynamic-to-dynamic, or dynamic-to-static) is escaped as `\/`
+/// alongside [`escape_style`].
+#[allow(clippy::too_many_arguments)]
+fn eval_style_ops_into(
+    ops: &[IrOp],
+    locals: &mut Vec<TemplateValue>,
+    dense_slots: &mut [Option<Vec<OutputSegment>>],
+    emitted_styles: &mut HashSet<Blake3Hash>,
+    budget: &mut VmBudget,
+    ctx: &RenderContext,
+    depth: usize,
+    stack: &mut VmStack,
+    sink: &mut RenderSink<'_>,
+) -> Result<(), TemplateError> {
+    let mut trailing_lt = false;
+    for op in ops {
+        match op {
+            IrOp::StaticHtml(html) => {
+                if !html.is_empty() {
+                    if trailing_lt && html.starts_with('/') {
+                        sink.push_str("\\");
+                    }
+                    sink.push_str(html);
+                    trailing_lt = html.ends_with('<');
+                }
+            }
+            IrOp::StyleExpr(expr) => {
+                let val =
+                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
+                let css = val.to_display_string();
+                if !css.is_empty() {
+                    if trailing_lt && css.starts_with('/') {
+                        sink.push_str("\\");
+                    }
+                    let escaped = escape_style(&css);
+                    sink.push_str(escaped.as_ref());
+                    trailing_lt = css.ends_with('<');
+                }
+            }
+            other => {
+                trailing_lt = false;
+                eval_ops_into(
+                    std::slice::from_ref(other),
+                    locals,
+                    dense_slots,
+                    emitted_styles,
+                    budget,
+                    ctx,
+                    depth,
+                    stack,
+                    sink,
+                )?;
             }
         }
     }

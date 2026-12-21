@@ -313,3 +313,160 @@ async fn css_o1_deduplication_across_sync_async_stream_and_postcard_roundtrip() 
     assert_eq!(streamed_html, async_html);
     assert_eq!(streamed_html.matches("<style>").count(), 1);
 }
+
+#[test]
+fn scoped_style_handles_escapes_comments_and_quoted_global_end_to_end() {
+    let compiler = TemplateCompiler::new();
+    let src = concat!(
+        "<div class=\"btn\"><p>Hi</p></div>",
+        "<style>",
+        "@media (width < 600px) { p { color: red; } } ",
+        r#".btn\:hover[data-x=":global(a)"] /* trailing */ { font-weight: bold; } "#,
+        r#".foo\:before { content: "x"; } "#,
+        r#"p/*::before*/::after { content: "y"; }"#,
+        "</style>"
+    );
+    let compiled = compiler.compile(src).expect("compile scoped style");
+    let scope = cordis_template::derive_scope_attr(&compiled.hash);
+
+    let html = render_to_string(&compiled, &HashMap::new(), &RenderContext::new()).expect("render");
+    assert!(
+        html.contains(&format!(
+            "@media (width < 600px) {{ p:where([{scope}]) {{ color: red; }} }}"
+        )),
+        "missing scoped @media (width < 600px) in: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#".btn\:hover[data-x=":global(a)"]:where([{scope}]) /* trailing */ {{ font-weight: bold; }}"#
+        )),
+        "escaped colon / quoted :global / comment corrupted in: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#".foo\:before:where([{scope}]) {{ content: "x"; }}"#
+        )),
+        "escaped :before corrupted in: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"p/*::before*/:where([{scope}])::after {{ content: "y"; }}"#
+        )),
+        "commented ::before corrupted in: {html}"
+    );
+    assert!(!html.contains(r"<\/"));
+}
+
+#[test]
+fn dynamic_style_emits_per_instance_while_static_style_deduplicates() {
+    let compiler = TemplateCompiler::new();
+
+    let mut dyn_schema = PropSchema::new();
+    dyn_schema.define("id");
+    dyn_schema.define("color");
+    let dyn_badge = Arc::new(
+        compiler
+            .compile_with_props(
+                "---\nconst css = \".badge-\" + id + \" { color: \" + color + \"; }\";\n---\n<span class=\"badge-{id}\">ok</span><style set:text={css}></style>",
+                dyn_schema,
+            )
+            .expect("compile DynBadge"),
+    );
+
+    let static_box = Arc::new(
+        compiler
+            .compile("<div class=\"box\">box</div><style>.box { color: gray; }</style>")
+            .expect("compile StaticBox"),
+    );
+
+    let page = compiler
+        .compile(
+            "<main><DynBadge id=\"a\" color=\"red\" /><DynBadge id=\"b\" color=\"blue\" /><StaticBox /><StaticBox /></main>",
+        )
+        .expect("compile page");
+
+    let mut lib = ComponentLibrary::new();
+    lib.register("DynBadge", dyn_badge);
+    lib.register("StaticBox", static_box);
+    let ctx = RenderContext::new().with_components(Arc::new(lib));
+
+    let html = render_to_string(&page, &HashMap::new(), &ctx).expect("render");
+    assert!(
+        html.contains("<style>.badge-a { color: red; }</style>"),
+        "missing first dynamic style in: {html}"
+    );
+    assert!(
+        html.contains("<style>.badge-b { color: blue; }</style>"),
+        "missing second dynamic style in: {html}"
+    );
+    assert_eq!(html.matches(".box:where([").count(), 1);
+    assert_eq!(html.matches("<style>").count(), 3);
+}
+
+#[tokio::test]
+async fn suspense_fallback_isolates_emitted_styles_and_propagates_errors() {
+    let compiler = TemplateCompiler::new();
+
+    let card = Arc::new(
+        compiler
+            .compile("<div class=\"card\">Card</div><style>.card { color: purple; }</style>")
+            .expect("compile Card"),
+    );
+    let mut lib = ComponentLibrary::new();
+    lib.register("Card", card);
+    let lib = Arc::new(lib);
+
+    // 1. Static <style> emitted in async slot fallback must NOT suppress live <Card /> later.
+    let layout = compiler
+        .compile("<main><slot name=\"async\"><Card /></slot><Card /></main>")
+        .expect("compile layout");
+
+    let make_ctx = || {
+        RenderContext::new()
+            .with_components(Arc::clone(&lib))
+            .with_async_slot("async", || async { Ok("<p>Resolved</p>".to_owned()) })
+    };
+
+    let async_html = render_to_string_async(&layout, &HashMap::new(), &make_ctx())
+        .await
+        .expect("async render");
+    assert!(async_html.contains("<p>Resolved</p>"));
+    assert_eq!(
+        async_html.matches("<style>").count(),
+        1,
+        "live Card style was suppressed by Suspense fallback: {async_html}"
+    );
+
+    let mut stream = render_stream(&layout, &HashMap::new(), &make_ctx()).expect("stream");
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        chunks.push(chunk.expect("chunk"));
+    }
+    let streamed_html = chunks.concat();
+    assert_eq!(streamed_html, async_html);
+
+    // 2. Failing expression inside an async slot fallback must propagate an error.
+    let failing_layout = compiler
+        .compile("<main><slot name=\"async\">{1 / 0}</slot></main>")
+        .expect("compile failing layout");
+    let failing_ctx =
+        RenderContext::new().with_async_slot("async", || async { Ok("<p>ok</p>".to_owned()) });
+
+    let err = render_to_string_async(&failing_layout, &HashMap::new(), &failing_ctx)
+        .await
+        .expect_err("failing fallback must return error");
+    assert!(
+        err.to_string().contains("division or modulo by zero"),
+        "unexpected error: {err}"
+    );
+
+    let stream_err = render_stream(&failing_layout, &HashMap::new(), &failing_ctx)
+        .err()
+        .expect("render_stream must propagate failing fallback error");
+    assert!(
+        stream_err
+            .to_string()
+            .contains("division or modulo by zero"),
+        "unexpected stream error: {stream_err}"
+    );
+}
