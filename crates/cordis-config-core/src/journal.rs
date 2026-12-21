@@ -823,6 +823,7 @@ struct NodeLoc {
 pub struct TreeIndex {
     nodes: HashMap<String, NodeLoc>,
     has_unindexed_groups: bool,
+    tombstones: HashMap<Option<String>, Vec<usize>>,
 }
 
 fn find_entry_ref<'a>(list: &'a [ConfigValue], id: &str) -> Option<&'a ConfigValue> {
@@ -848,6 +849,7 @@ impl TreeIndex {
         let mut index = Self {
             nodes: HashMap::with_capacity(data.len()),
             has_unindexed_groups: false,
+            tombstones: HashMap::new(),
         };
         index.index_list(data, None);
         index
@@ -858,6 +860,19 @@ impl TreeIndex {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.has_unindexed_groups = false;
+        self.tombstones.clear();
+    }
+
+    #[inline]
+    pub(crate) fn has_tombstones(&self) -> bool {
+        !self.tombstones.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_tombstones_in(&self, parent: Option<&str>) -> bool {
+        self.tombstones
+            .get(&parent.map(str::to_string))
+            .is_some_and(|v| !v.is_empty())
     }
 
     #[inline]
@@ -1088,11 +1103,109 @@ impl TreeIndex {
         }
     }
 
+    fn compact_list(
+        &mut self,
+        data: &mut Vec<ConfigValue>,
+        parent: Option<&str>,
+        dead_indices: Vec<usize>,
+    ) {
+        if dead_indices.is_empty() {
+            return;
+        }
+        let target_list = match parent {
+            None => data,
+            Some(group_id) => match self.get_group_members_mut(data, group_id) {
+                Some(list) => list,
+                None => return,
+            },
+        };
+        let len = target_list.len();
+        let mut is_dead = vec![false; len];
+        let mut any_dead = false;
+        for idx in dead_indices {
+            if idx < len {
+                is_dead[idx] = true;
+                any_dead = true;
+            }
+        }
+        if !any_dead {
+            return;
+        }
+        let mut write = 0usize;
+        for (read, &dead) in is_dead.iter().enumerate() {
+            if dead {
+                continue;
+            }
+            if write != read {
+                target_list.swap(write, read);
+            }
+            if let Some(sib_id) = target_list[write].spec_id()
+                && let Some(loc) = self.nodes.get_mut(sib_id)
+                && loc.parent.as_deref() == parent
+            {
+                loc.pos = write;
+            }
+            write += 1;
+        }
+        target_list.truncate(write);
+    }
+
+    /// Compact deferred tombstones for a single parent list in O(L) time.
+    pub(crate) fn compact_parent(&mut self, data: &mut Vec<ConfigValue>, parent: Option<&str>) {
+        if self.tombstones.is_empty() {
+            return;
+        }
+        let key = parent.map(str::to_string);
+        if let Some(dead_indices) = self.tombstones.remove(&key) {
+            self.compact_list(data, parent, dead_indices);
+        }
+    }
+
+    /// Compact all deferred tombstones across all parent lists in a single O(N) pass.
+    pub(crate) fn compact(&mut self, data: &mut Vec<ConfigValue>) {
+        if self.tombstones.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.tombstones);
+        for (parent, dead_indices) in pending {
+            self.compact_list(data, parent.as_deref(), dead_indices);
+        }
+    }
+
+    /// Detach an entry by replacing its slot with a tombstone in O(1) without shifting
+    /// trailing siblings. Call [`Self::compact`] before reading logical positions or
+    /// exposing `data` externally.
+    pub(crate) fn detach_deferred(
+        &mut self,
+        data: &mut Vec<ConfigValue>,
+        id: &str,
+    ) -> Option<(ConfigValue, Option<String>, usize)> {
+        if let Some(path) = self.path_to(id) {
+            let parent = self.nodes.get(id)?.parent.clone();
+            let pos = *path.last()?;
+            let target_list = Self::navigate_list_mut(data, &path[..path.len() - 1])?;
+            if target_list.get(pos).and_then(|v| v.spec_id()) == Some(id) {
+                let removed = std::mem::replace(&mut target_list[pos], ConfigValue::Null);
+                self.tombstones.entry(parent.clone()).or_default().push(pos);
+                self.unindex_subtree(&removed, parent.as_deref());
+                return Some((removed, parent, pos));
+            }
+        }
+        if self.has_unindexed_groups {
+            self.compact(data);
+            return detach_in_list(data, id, None);
+        }
+        None
+    }
+
     pub fn detach(
         &mut self,
         data: &mut Vec<ConfigValue>,
         id: &str,
     ) -> Option<(ConfigValue, Option<String>, usize)> {
+        if self.has_tombstones() {
+            self.compact(data);
+        }
         if let Some(path) = self.path_to(id) {
             let parent = self.nodes.get(id)?.parent.clone();
             let pos = *path.last()?;
@@ -1117,6 +1230,9 @@ impl TreeIndex {
         parent: Option<&str>,
         position: Option<usize>,
     ) -> Result<usize, ConfigValue> {
+        if position.is_some() && self.has_tombstones_in(parent) {
+            self.compact_parent(data, parent);
+        }
         let target_list = match parent {
             None => data,
             Some(group_id) => match self.get_group_members_mut(data, group_id) {
@@ -1299,7 +1415,7 @@ where
         }
         match record {
             JournalRecord::Remove => {
-                tree_index.detach(data, id);
+                tree_index.detach_deferred(data, id);
             }
             JournalRecord::Upsert {
                 parent,
@@ -1309,10 +1425,18 @@ where
             } => {
                 let current_parent = tree_index.parent_of(id).map(|p| p.map(str::to_string));
                 let entry_opt = if current_parent.is_some() {
+                    let may_change_members =
+                        changes.iter().any(|(k, _)| k == "config" || k == "name");
+                    if may_change_members && tree_index.has_tombstones_in(Some(id)) {
+                        tree_index.compact_parent(data, Some(id));
+                    }
                     tree_index
                         .get_entry_mut(data, id)
                         .map(|entry| (entry, current_parent.flatten()))
                 } else if tree_index.has_unindexed_groups() {
+                    if tree_index.has_tombstones() {
+                        tree_index.compact(data);
+                    }
                     find_entry_mut(data, id, None)
                 } else {
                     None
@@ -1330,6 +1454,9 @@ where
                     }
                     let target_parent = parent.as_option().unwrap_or(current_parent.as_deref());
                     let parent_changed = current_parent.as_deref() != target_parent;
+                    if (parent_changed || position.is_some()) && tree_index.has_tombstones() {
+                        tree_index.compact(data);
+                    }
                     let position_changed = matches!(
                         (*position, tree_index.position_of(id)),
                         (Some(pos), Some(cur)) if pos != cur
@@ -1369,6 +1496,7 @@ where
             }
         }
     }
+    tree_index.compact(data);
     warnings
 }
 
