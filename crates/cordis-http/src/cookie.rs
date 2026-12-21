@@ -2,7 +2,7 @@
 //! domain-indexed [`MemoryCookieJar`], and `postcard` snapshot persistence.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::net::IpAddr;
 use std::sync::RwLock;
 
@@ -107,6 +107,8 @@ struct CookieJarInner {
     /// Global intrusive FIFO list ordered by ascending `created_seq`.
     global_head: Option<usize>,
     global_tail: Option<usize>,
+    /// Compact global expiry min-heap storing `(expires_at_unix_secs, slot_idx, created_seq)`.
+    expiry_heap: BinaryHeap<Reverse<(i64, usize, u64)>>,
     total_cookies: usize,
     max_cookies: usize,
     max_cookies_per_domain: usize,
@@ -122,6 +124,7 @@ impl CookieJarInner {
             by_domain: HashMap::new(),
             global_head: None,
             global_tail: None,
+            expiry_heap: BinaryHeap::new(),
             total_cookies: 0,
             max_cookies,
             max_cookies_per_domain,
@@ -136,6 +139,7 @@ impl CookieJarInner {
         self.by_domain.clear();
         self.global_head = None;
         self.global_tail = None;
+        self.expiry_heap.clear();
         self.total_cookies = 0;
     }
 
@@ -225,37 +229,31 @@ impl CookieJarInner {
         self.free_slots.push(slot);
     }
 
-    fn reclaim_expired_domain_head(&mut self, domain: &str, now_unix_secs: i64) {
-        loop {
-            let head = self
-                .by_domain
-                .get(domain)
-                .and_then(|bucket| bucket.fifo_head);
-            let Some(slot) = head else {
+    fn purge_expired_from_heap(&mut self, now_unix_secs: i64) {
+        while let Some(&Reverse((exp, slot, seq))) = self.expiry_heap.peek() {
+            if exp > now_unix_secs {
                 break;
-            };
-            let is_expired = self.nodes[slot]
-                .as_ref()
-                .is_some_and(|n| n.cookie.is_expired(now_unix_secs));
-            if is_expired {
+            }
+            self.expiry_heap.pop();
+            let is_live = self
+                .nodes
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|node| node.cookie.created_seq == seq);
+            if is_live {
                 self.remove_slot(slot);
-            } else {
-                break;
             }
         }
     }
 
-    fn reclaim_expired_global_head(&mut self, now_unix_secs: i64) {
-        while let Some(slot) = self.global_head {
-            let is_expired = self.nodes[slot]
-                .as_ref()
-                .is_some_and(|n| n.cookie.is_expired(now_unix_secs));
-            if is_expired {
-                self.remove_slot(slot);
-            } else {
-                break;
-            }
-        }
+    fn compact_expiry_heap(&mut self) {
+        let nodes = &self.nodes;
+        self.expiry_heap.retain(|&Reverse((_, slot, seq))| {
+            nodes
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|node| node.cookie.created_seq == seq)
+        });
     }
 
     /// Unified O(1) insert/replace/evict path shared by `store_response_cookies_at` and
@@ -278,9 +276,18 @@ impl CookieJarInner {
             return;
         }
 
-        // Reclaim expired entries at the head of this domain's FIFO list, then enforce
-        // per-domain capacity bound in O(1) by evicting the oldest domain entry.
-        self.reclaim_expired_domain_head(&cookie.domain, now_unix_secs);
+        // Purge any expired cookies across the jar via the min-heap before enforcing
+        // per-domain or global capacity bounds so expired cookies are always reclaimed
+        // ahead of live entries.
+        let domain_at_cap = self
+            .by_domain
+            .get(&cookie.domain)
+            .is_some_and(|bucket| bucket.count >= self.max_cookies_per_domain);
+        if domain_at_cap || self.total_cookies >= self.max_cookies {
+            self.purge_expired_from_heap(now_unix_secs);
+        }
+
+        // Enforce per-domain capacity bound in O(1) by evicting the oldest domain entry.
         while self
             .by_domain
             .get(&cookie.domain)
@@ -296,9 +303,7 @@ impl CookieJarInner {
             self.remove_slot(oldest_domain_slot);
         }
 
-        // Reclaim expired entries at the global FIFO head, then enforce global capacity
-        // bound in O(1) by evicting the globally oldest entry.
-        self.reclaim_expired_global_head(now_unix_secs);
+        // Enforce global capacity bound in O(1) by evicting the globally oldest entry.
         while self.total_cookies >= self.max_cookies {
             let Some(oldest_global_slot) = self.global_head else {
                 break;
@@ -308,6 +313,8 @@ impl CookieJarInner {
 
         cookie.created_seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
+        let created_seq = cookie.created_seq;
+        let expires_at_unix_secs = cookie.expires_at_unix_secs;
 
         let domain_key = cookie.domain.clone();
         let path_len = cookie.path.len();
@@ -384,6 +391,13 @@ impl CookieJarInner {
 
         self.by_key.insert(key, slot);
         self.total_cookies += 1;
+
+        if let Some(exp) = expires_at_unix_secs {
+            self.expiry_heap.push(Reverse((exp, slot, created_seq)));
+            if self.expiry_heap.len() > self.max_cookies.saturating_mul(2).max(64) {
+                self.compact_expiry_heap();
+            }
+        }
     }
 }
 
@@ -517,11 +531,18 @@ impl MemoryCookieJar {
         };
         let req_path = url.path();
 
-        let mut guard = write(&self.inner);
+        let mut parsed = Vec::with_capacity(set_cookie_headers.len());
         for raw in set_cookie_headers {
-            let Some(cookie) = parse_set_cookie(raw, &req_host, req_path, now_unix_secs) else {
-                continue;
-            };
+            if let Some(cookie) = parse_set_cookie(raw, &req_host, req_path, now_unix_secs) {
+                parsed.push(cookie);
+            }
+        }
+        if parsed.is_empty() {
+            return;
+        }
+
+        let mut guard = write(&self.inner);
+        for cookie in parsed {
             guard.upsert_cookie(cookie, now_unix_secs);
         }
     }
@@ -1256,6 +1277,202 @@ mod tests {
         assert_eq!(
             small.cookie_header_for_url_at(&b, now + 10).as_deref(),
             Some("b1=3")
+        );
+    }
+
+    #[test]
+    fn expired_non_head_cookie_reclaimed_before_live_eviction() {
+        // Global eviction: session cookie at global_head, long-lived second, short-lived third.
+        let jar = MemoryCookieJar::with_capacity(3, 3);
+        let now = 1_700_000_000;
+        let a = Url::parse("https://a.example.com/").unwrap();
+        let b = Url::parse("https://b.example.com/").unwrap();
+
+        jar.store_response_cookies_at(
+            &a,
+            &[
+                "sess=1; Path=/".to_owned(),
+                "long=2; Max-Age=3600; Path=/".to_owned(),
+                "short=3; Max-Age=5; Path=/".to_owned(),
+            ],
+            now,
+        );
+        assert_eq!(jar.len(), 3);
+
+        // At now + 10, `sess` is at global_head (live), `long` is live, and `short` (tail) is expired.
+        // Inserting on `b` must reclaim `short` from expiry_heap instead of evicting `sess`.
+        jar.store_response_cookies_at(&b, &["b1=4; Max-Age=3600; Path=/".to_owned()], now + 10);
+        assert_eq!(jar.len(), 3);
+        assert_eq!(
+            jar.cookie_header_for_url_at(&a, now + 10).as_deref(),
+            Some("sess=1; long=2")
+        );
+        assert_eq!(
+            jar.cookie_header_for_url_at(&b, now + 10).as_deref(),
+            Some("b1=4")
+        );
+
+        // Per-domain eviction: session cookie at domain fifo_head, newer short-lived cookie expired.
+        let domain_jar = MemoryCookieJar::with_capacity(10, 2);
+        domain_jar.store_response_cookies_at(
+            &a,
+            &[
+                "sess=1; Path=/".to_owned(),
+                "ephemeral=2; Max-Age=5; Path=/".to_owned(),
+            ],
+            now,
+        );
+        domain_jar.store_response_cookies_at(
+            &a,
+            &["fresh=3; Max-Age=3600; Path=/".to_owned()],
+            now + 10,
+        );
+        assert_eq!(domain_jar.len(), 2);
+        assert_eq!(
+            domain_jar.cookie_header_for_url_at(&a, now + 10).as_deref(),
+            Some("sess=1; fresh=3")
+        );
+    }
+
+    #[test]
+    fn expiry_heap_skips_tombstones_and_compacts_under_repeated_overwrites() {
+        let jar = MemoryCookieJar::with_capacity(4, 4);
+        let now = 1_700_000_000;
+        let url = Url::parse("https://example.com/").unwrap();
+
+        // Insert a short-lived cookie and overwrite it with a long-lived one so a stale
+        // tombstone `(now + 5, slot, old_seq)` remains in expiry_heap.
+        jar.store_response_cookies_at(&url, &["k0=old; Max-Age=5; Path=/".to_owned()], now);
+        jar.store_response_cookies_at(&url, &["k0=new; Max-Age=3600; Path=/".to_owned()], now);
+        jar.store_response_cookies_at(
+            &url,
+            &[
+                "k1=1; Max-Age=3600; Path=/".to_owned(),
+                "k2=2; Max-Age=3600; Path=/".to_owned(),
+                "k3=3; Max-Age=5; Path=/".to_owned(),
+            ],
+            now,
+        );
+
+        // At now + 10, the stale tombstone for `k0` is popped and skipped, while live expired
+        // `k3` is reclaimed, keeping `k0=new`, `k1=1`, `k2=2`, and `k4=4`.
+        jar.store_response_cookies_at(&url, &["k4=4; Max-Age=3600; Path=/".to_owned()], now + 10);
+        assert_eq!(jar.len(), 4);
+        assert_eq!(
+            jar.cookie_header_for_url_at(&url, now + 10).as_deref(),
+            Some("k0=new; k1=1; k2=2; k4=4")
+        );
+
+        // Repeatedly overwrite expiring cookies well past the compaction threshold (64)
+        // and verify expiry_heap stays bounded.
+        let threshold = 4usize.saturating_mul(2).max(64);
+        for i in 0..200 {
+            jar.store_response_cookies_at(
+                &url,
+                &[format!("k{}=v{i}; Max-Age=3600; Path=/", i % 4)],
+                now + 10,
+            );
+            let inner = read(&jar.inner);
+            assert!(
+                inner.expiry_heap.len() <= threshold,
+                "expiry_heap grew beyond compaction bound: {} > {}",
+                inner.expiry_heap.len(),
+                threshold
+            );
+        }
+        assert_eq!(jar.len(), 4);
+    }
+
+    #[test]
+    fn capacity_zero_and_one_edge_cases_and_clear_resets_expiry_heap() {
+        let now = 1_700_000_000;
+        let a = Url::parse("https://a.example.com/").unwrap();
+        let b = Url::parse("https://b.example.com/").unwrap();
+
+        // Capacity 0 (global or per-domain) stores nothing and keeps expiry_heap empty.
+        for jar in [
+            MemoryCookieJar::with_capacity(0, 4),
+            MemoryCookieJar::with_capacity(4, 0),
+        ] {
+            jar.store_response_cookies_at(&a, &["k=1; Max-Age=60; Path=/".to_owned()], now);
+            assert!(jar.is_empty());
+            assert_eq!(jar.cookie_header_for_url_at(&a, now), None);
+            let inner = read(&jar.inner);
+            assert!(inner.expiry_heap.is_empty());
+            assert!(inner.nodes.is_empty());
+        }
+
+        // Capacity 1 handles overwrite, live eviction, and clear().
+        let jar1 = MemoryCookieJar::with_capacity(1, 1);
+        jar1.store_response_cookies_at(&a, &["k1=1; Max-Age=60; Path=/".to_owned()], now);
+        assert_eq!(jar1.len(), 1);
+        assert_eq!(
+            jar1.cookie_header_for_url_at(&a, now).as_deref(),
+            Some("k1=1")
+        );
+
+        // Overwrite same key.
+        jar1.store_response_cookies_at(&a, &["k1=2; Max-Age=120; Path=/".to_owned()], now);
+        assert_eq!(jar1.len(), 1);
+        assert_eq!(
+            jar1.cookie_header_for_url_at(&a, now).as_deref(),
+            Some("k1=2")
+        );
+
+        // Insert on another domain evicts k1.
+        jar1.store_response_cookies_at(&b, &["k2=3; Max-Age=120; Path=/".to_owned()], now);
+        assert_eq!(jar1.len(), 1);
+        assert_eq!(jar1.cookie_header_for_url_at(&a, now), None);
+        assert_eq!(
+            jar1.cookie_header_for_url_at(&b, now).as_deref(),
+            Some("k2=3")
+        );
+
+        // clear() resets all internal structures including expiry_heap.
+        jar1.clear();
+        assert!(jar1.is_empty());
+        let inner = read(&jar1.inner);
+        assert!(inner.nodes.is_empty());
+        assert!(inner.free_slots.is_empty());
+        assert!(inner.by_key.is_empty());
+        assert!(inner.by_domain.is_empty());
+        assert!(inner.global_head.is_none());
+        assert!(inner.global_tail.is_none());
+        assert!(inner.expiry_heap.is_empty());
+        assert_eq!(inner.total_cookies, 0);
+    }
+
+    #[test]
+    fn invalid_only_set_cookie_headers_do_not_modify_jar_or_acquire_write_lock() {
+        let jar = MemoryCookieJar::new();
+        let now = 1_700_000_000;
+        let url = Url::parse("https://api.example.com/v1").unwrap();
+
+        jar.store_response_cookies_at(&url, &["valid=1; Max-Age=60; Path=/".to_owned()], now);
+        let seq_before = read(&jar.inner).next_seq;
+
+        // Hold a read lock on the same thread; because invalid-only headers return before
+        // acquiring the write lock, this call completes without blocking or modifying state.
+        let _reader = read(&jar.inner);
+        jar.store_response_cookies_at(
+            &url,
+            &[
+                "not-a-cookie".to_owned(),
+                "=missing_name".to_owned(),
+                "bad_tld=1; Domain=com".to_owned(),
+                "bad_cross=2; Domain=other.com".to_owned(),
+                "bad_ip=3; Domain=127.0.0.1".to_owned(),
+            ],
+            now,
+        );
+        assert_eq!(_reader.total_cookies, 1);
+        assert_eq!(_reader.next_seq, seq_before);
+        drop(_reader);
+
+        assert_eq!(jar.len(), 1);
+        assert_eq!(
+            jar.cookie_header_for_url_at(&url, now).as_deref(),
+            Some("valid=1")
         );
     }
 }
