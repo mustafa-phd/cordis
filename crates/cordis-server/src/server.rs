@@ -5,7 +5,7 @@
 
 use cordis_core::lock::{lock, read, write};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -599,10 +599,10 @@ struct ServerState {
     host: Mutex<String>,
     port: AtomicU16,
     closing: AtomicBool,
-    http_routes: Mutex<Vec<Arc<HttpRoute>>>,
+    http_routes: Mutex<BTreeMap<u64, Arc<HttpRoute>>>,
     http_index: RwLock<Arc<RouteIndex<Arc<HttpRoute>>>>,
     http_index_version: AtomicU64,
-    ws_routes: Mutex<Vec<Arc<WsRoute>>>,
+    ws_routes: Mutex<BTreeMap<u64, Arc<WsRoute>>>,
     ws_index: RwLock<Arc<RouteIndex<Arc<WsRoute>>>>,
     ws_index_version: AtomicU64,
     runtime: Mutex<Option<NtexRuntime>>,
@@ -724,31 +724,51 @@ impl ServerState {
         idx
     }
 
-    fn rebuild_http_index_locked(
-        routes: &[Arc<HttpRoute>],
+    fn add_http_route_locked(
+        route: &Arc<HttpRoute>,
         index_lock: &RwLock<Arc<RouteIndex<Arc<HttpRoute>>>>,
         version: &AtomicU64,
     ) {
-        let mut index = RouteIndex::new();
-        for (seq, route) in routes.iter().enumerate() {
-            index.add(Arc::clone(route), &route.compiled, seq);
-        }
         let mut guard = write(index_lock);
-        *guard = Arc::new(index);
+        Arc::make_mut(&mut *guard).add(
+            Arc::clone(route),
+            &route.compiled,
+            route.descriptor.id as usize,
+        );
         version.fetch_add(1, Ordering::Release);
     }
 
-    fn rebuild_ws_index_locked(
-        routes: &[Arc<WsRoute>],
+    fn remove_http_route_locked(
+        route_id: u64,
+        index_lock: &RwLock<Arc<RouteIndex<Arc<HttpRoute>>>>,
+        version: &AtomicU64,
+    ) {
+        let mut guard = write(index_lock);
+        Arc::make_mut(&mut *guard).remove(route_id as usize);
+        version.fetch_add(1, Ordering::Release);
+    }
+
+    fn add_ws_route_locked(
+        route: &Arc<WsRoute>,
         index_lock: &RwLock<Arc<RouteIndex<Arc<WsRoute>>>>,
         version: &AtomicU64,
     ) {
-        let mut index = RouteIndex::new();
-        for (seq, route) in routes.iter().enumerate() {
-            index.add(Arc::clone(route), &route.compiled, seq);
-        }
         let mut guard = write(index_lock);
-        *guard = Arc::new(index);
+        Arc::make_mut(&mut *guard).add(
+            Arc::clone(route),
+            &route.compiled,
+            route.descriptor.id as usize,
+        );
+        version.fetch_add(1, Ordering::Release);
+    }
+
+    fn remove_ws_route_locked(
+        route_id: u64,
+        index_lock: &RwLock<Arc<RouteIndex<Arc<WsRoute>>>>,
+        version: &AtomicU64,
+    ) {
+        let mut guard = write(index_lock);
+        Arc::make_mut(&mut *guard).remove(route_id as usize);
         version.fetch_add(1, Ordering::Release);
     }
 
@@ -996,10 +1016,10 @@ impl Server {
             host: Mutex::new(initial_host),
             port: AtomicU16::new(bound_port),
             closing: AtomicBool::new(false),
-            http_routes: Mutex::new(Vec::new()),
+            http_routes: Mutex::new(BTreeMap::new()),
             http_index: RwLock::new(Arc::new(RouteIndex::new())),
             http_index_version: AtomicU64::new(1),
-            ws_routes: Mutex::new(Vec::new()),
+            ws_routes: Mutex::new(BTreeMap::new()),
             ws_index: RwLock::new(Arc::new(RouteIndex::new())),
             ws_index_version: AtomicU64::new(1),
             runtime: Mutex::new(None),
@@ -1692,9 +1712,9 @@ impl Server {
             move || {
                 {
                     let mut routes = lock(&state_add.http_routes);
-                    routes.push(Arc::clone(&route_add));
-                    ServerState::rebuild_http_index_locked(
-                        &routes,
+                    routes.insert(route_add.descriptor.id, Arc::clone(&route_add));
+                    ServerState::add_http_route_locked(
+                        &route_add,
                         &state_add.http_index,
                         &state_add.http_index_version,
                     );
@@ -1703,12 +1723,13 @@ impl Server {
                 let rm_id = route_add.descriptor.id;
                 Ok(EffectOutput::sync(move || {
                     let mut routes = lock(&state_rm.http_routes);
-                    routes.retain(|r| r.descriptor.id != rm_id);
-                    ServerState::rebuild_http_index_locked(
-                        &routes,
-                        &state_rm.http_index,
-                        &state_rm.http_index_version,
-                    );
+                    if routes.remove(&rm_id).is_some() {
+                        ServerState::remove_http_route_locked(
+                            rm_id,
+                            &state_rm.http_index,
+                            &state_rm.http_index_version,
+                        );
+                    }
                     Ok(())
                 }))
             },
@@ -1854,7 +1875,7 @@ impl Server {
     /// Returns snapshots of all active HTTP [`RouteDescriptor`]s in registration order.
     pub fn http_routes(&self) -> Vec<RouteDescriptor> {
         lock(&self.state.http_routes)
-            .iter()
+            .values()
             .map(|r| (*r.descriptor).clone())
             .collect()
     }
@@ -1862,7 +1883,7 @@ impl Server {
     /// Returns snapshots of all active WebSocket [`RouteDescriptor`]s in registration order.
     pub fn ws_routes(&self) -> Vec<RouteDescriptor> {
         lock(&self.state.ws_routes)
-            .iter()
+            .values()
             .map(|r| (*r.descriptor).clone())
             .collect()
     }
@@ -2062,9 +2083,9 @@ impl Server {
             move || {
                 {
                     let mut routes = lock(&state_add.ws_routes);
-                    routes.push(Arc::clone(&route_add));
-                    ServerState::rebuild_ws_index_locked(
-                        &routes,
+                    routes.insert(route_add.descriptor.id, Arc::clone(&route_add));
+                    ServerState::add_ws_route_locked(
+                        &route_add,
                         &state_add.ws_index,
                         &state_add.ws_index_version,
                     );
@@ -2074,12 +2095,13 @@ impl Server {
                 Ok(EffectOutput::sync(move || {
                     {
                         let mut routes = lock(&state_rm.ws_routes);
-                        routes.retain(|r| r.descriptor.id != route_rm.descriptor.id);
-                        ServerState::rebuild_ws_index_locked(
-                            &routes,
-                            &state_rm.ws_index,
-                            &state_rm.ws_index_version,
-                        );
+                        if routes.remove(&route_rm.descriptor.id).is_some() {
+                            ServerState::remove_ws_route_locked(
+                                route_rm.descriptor.id,
+                                &state_rm.ws_index,
+                                &state_rm.ws_index_version,
+                            );
+                        }
                     }
                     route_rm.close_all_clients();
                     Ok(())
@@ -2098,7 +2120,7 @@ impl Server {
 
         // Close all active WebSocket clients registered on routes and stop heartbeat tasks.
         self.state.ws_shutdown.notify_waiters();
-        let ws_routes = lock(&self.state.ws_routes).clone();
+        let ws_routes: Vec<Arc<WsRoute>> = lock(&self.state.ws_routes).values().cloned().collect();
         for route in ws_routes {
             route.close_all_clients();
         }
@@ -2545,10 +2567,9 @@ fn run_http_routes(
                 schema.validate_non_body_into(&matched, &mut issues);
                 if schema.has_body_schema() {
                     let body_bytes = matched.read_and_cache_bytes().await?;
-                    let body_value: serde_json::Value =
-                        crate::http_util::from_json_slice(&body_bytes)
-                            .map_err(|_| HttpError::invalid_json())?;
-                    schema.validate_body_value_into(&body_value, &mut issues);
+                    schema
+                        .validate_body_bytes_into(&body_bytes, &mut issues)
+                        .map_err(|_| HttpError::invalid_json())?;
                 }
                 if !issues.is_empty() {
                     return Err(ServerError::Validation(ValidationError::with_prefix(

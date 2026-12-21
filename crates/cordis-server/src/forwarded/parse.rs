@@ -19,19 +19,6 @@ pub struct ForwardedInput<'a> {
     pub x_forwarded_proto: Vec<&'a str>,
 }
 
-/// Serializable evaluation request sent over binary `postcard` across the WASM boundary.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForwardedEvalRequest {
-    pub policy_handle: u32,
-    pub remote_addr: Option<String>,
-    pub encrypted: bool,
-    pub host: Option<String>,
-    pub forwarded: Vec<String>,
-    pub x_forwarded_for: Vec<String>,
-    pub x_forwarded_host: Vec<String>,
-    pub x_forwarded_proto: Vec<String>,
-}
-
 /// Resolved request client metadata and sanitized outbound proxy headers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardedEvalResult {

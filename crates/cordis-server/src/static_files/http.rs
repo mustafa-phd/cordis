@@ -103,7 +103,9 @@ pub fn fs_error_status(error: Option<&FsError>) -> (u16, &'static str) {
         | Some(FsErrorCode::NotADirectory)
         | Some(FsErrorCode::IsADirectory)
         | Some(FsErrorCode::InvalidPath) => (404, "Not Found"),
-        Some(FsErrorCode::PermissionDenied) => (403, "Forbidden"),
+        Some(FsErrorCode::PermissionDenied) | Some(FsErrorCode::InterceptDenied) => {
+            (403, "Forbidden")
+        }
         Some(_) => (500, "Internal Server Error"),
     }
 }
@@ -348,5 +350,23 @@ pub fn parse_accept_encoding(header: &str) -> Vec<PrecompressedEncoding> {
         (true, false) => vec![PrecompressedEncoding::Brotli],
         (false, true) => vec![PrecompressedEncoding::Gzip],
         (false, false) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_error_status_maps_intercept_denied_and_permission_denied_to_403() {
+        let intercept_err = FsError::intercept_denied(None, "blocked by intercept");
+        assert_eq!(fs_error_status(Some(&intercept_err)), (403, "Forbidden"));
+
+        let perm_err = FsError::new(FsErrorCode::PermissionDenied, None, "denied");
+        assert_eq!(fs_error_status(Some(&perm_err)), (403, "Forbidden"));
+
+        let not_found = FsError::new(FsErrorCode::NotFound, None, "missing");
+        assert_eq!(fs_error_status(Some(&not_found)), (404, "Not Found"));
+        assert_eq!(fs_error_status(None), (404, "Not Found"));
     }
 }

@@ -70,20 +70,37 @@ pub fn is_compressible_content_type(
     if media_type.is_empty() {
         return false;
     }
-    let lower = media_type.to_ascii_lowercase();
-    if lower == "text/event-stream" {
+    if media_type.eq_ignore_ascii_case("text/event-stream") {
         return false;
     }
 
     if let Some(filters) = custom_filters {
-        return filters.iter().any(|rule| matches_mime_rule(&lower, rule));
+        return filters
+            .iter()
+            .any(|rule| matches_mime_rule(media_type, rule));
     }
 
-    default_compressible_mime(&lower)
+    default_compressible_mime(media_type)
 }
 
-fn matches_mime_rule(media_type_lower: &str, rule: &str) -> bool {
-    let rule = rule.trim().to_ascii_lowercase();
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+fn matches_mime_rule(media_type: &str, rule: &str) -> bool {
+    let rule = rule.trim();
     if rule.is_empty() {
         return false;
     }
@@ -91,35 +108,34 @@ fn matches_mime_rule(media_type_lower: &str, rule: &str) -> bool {
         return true;
     }
     if let Some(prefix) = rule.strip_suffix("/*") {
-        return media_type_lower
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'));
+        return starts_with_ignore_ascii_case(media_type, prefix)
+            && media_type.as_bytes().get(prefix.len()) == Some(&b'/');
     }
     if rule.starts_with('+') {
-        return media_type_lower.ends_with(&rule);
+        return ends_with_ignore_ascii_case(media_type, rule);
     }
-    media_type_lower == rule
+    media_type.eq_ignore_ascii_case(rule)
 }
 
 fn default_compressible_mime(mime: &str) -> bool {
-    if mime.starts_with("text/") {
+    if starts_with_ignore_ascii_case(mime, "text/") {
         return true;
     }
-    if mime.ends_with("+json") || mime.ends_with("+xml") || mime.ends_with("+text") {
+    if ends_with_ignore_ascii_case(mime, "+json")
+        || ends_with_ignore_ascii_case(mime, "+xml")
+        || ends_with_ignore_ascii_case(mime, "+text")
+    {
         return true;
     }
-    matches!(
-        mime,
-        "application/json"
-            | "application/javascript"
-            | "application/ecmascript"
-            | "application/xml"
-            | "application/x-javascript"
-            | "application/x-www-form-urlencoded"
-            | "application/wasm"
-            | "image/x-icon"
-            | "image/vnd.microsoft.icon"
-    )
+    mime.eq_ignore_ascii_case("application/json")
+        || mime.eq_ignore_ascii_case("application/javascript")
+        || mime.eq_ignore_ascii_case("application/ecmascript")
+        || mime.eq_ignore_ascii_case("application/xml")
+        || mime.eq_ignore_ascii_case("application/x-javascript")
+        || mime.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        || mime.eq_ignore_ascii_case("application/wasm")
+        || mime.eq_ignore_ascii_case("image/x-icon")
+        || mime.eq_ignore_ascii_case("image/vnd.microsoft.icon")
 }
 
 /// Evaluates whether a response should be dynamically compressed and returns the negotiated
@@ -510,4 +526,53 @@ pub fn compress_stream(encoding: CompressionEncoding, input: BoxByteStream) -> B
             }
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressible_content_type_matches_case_insensitively() {
+        assert!(is_compressible_content_type(
+            Some("TEXT/HTML; charset=UTF-8"),
+            None
+        ));
+        assert!(is_compressible_content_type(
+            Some("  Application/Vnd.Api+JSON ; version=1 "),
+            None
+        ));
+        assert!(is_compressible_content_type(Some("image/SVG+XML"), None));
+        assert!(!is_compressible_content_type(
+            Some("TEXT/EVENT-STREAM"),
+            None
+        ));
+        assert!(!is_compressible_content_type(Some("IMAGE/PNG"), None));
+
+        let custom = vec![
+            "TEXT/*".to_owned(),
+            "+XML".to_owned(),
+            "application/Custom".to_owned(),
+        ];
+        assert!(is_compressible_content_type(
+            Some("text/plain"),
+            Some(&custom)
+        ));
+        assert!(is_compressible_content_type(
+            Some("application/atom+xml"),
+            Some(&custom)
+        ));
+        assert!(is_compressible_content_type(
+            Some("APPLICATION/CUSTOM; charset=utf-8"),
+            Some(&custom)
+        ));
+        assert!(!is_compressible_content_type(
+            Some("application/json"),
+            Some(&custom)
+        ));
+        assert!(!is_compressible_content_type(
+            Some("text/event-stream"),
+            Some(&custom)
+        ));
+    }
 }

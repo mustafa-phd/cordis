@@ -9,6 +9,16 @@ pub use cordis_core::http_util::{
     decode_percent_strict, decode_query_component, is_valid_header_value, is_valid_http_token,
 };
 
+/// Platform-selected dynamic JSON value (`sonic_rs::Value` on native targets,
+/// `serde_json::Value` on `wasm32`).
+#[cfg(not(target_arch = "wasm32"))]
+pub type JsonValue = sonic_rs::Value;
+
+/// Platform-selected dynamic JSON value (`sonic_rs::Value` on native targets,
+/// `serde_json::Value` on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub type JsonValue = serde_json::Value;
+
 /// Serializes `value` directly to JSON bytes without intermediate DOM allocations.
 ///
 /// Uses SIMD-accelerated `sonic-rs` on native targets and `serde_json` on `wasm32`.
@@ -21,6 +31,18 @@ pub(crate) fn to_json_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Str
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn to_json_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value).map_err(|err| err.to_string())
+}
+
+/// Converts a serializable value into a [`JsonValue`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn to_json_value<T: serde::Serialize>(value: &T) -> Result<JsonValue, String> {
+    sonic_rs::to_value(value).map_err(|err| err.to_string())
+}
+
+/// Converts a serializable value into a [`JsonValue`].
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn to_json_value<T: serde::Serialize>(value: &T) -> Result<JsonValue, String> {
+    serde_json::to_value(value).map_err(|err| err.to_string())
 }
 
 /// Deserializes `T` directly from JSON UTF-8 bytes without an intermediate `String` copy.
@@ -36,6 +58,33 @@ pub(crate) fn from_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> R
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn from_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     serde_json::from_slice(bytes).map_err(|err| err.to_string())
+}
+
+/// Streams JSON UTF-8 bytes directly through a [`serde::de::DeserializeSeed`] without
+/// allocating an intermediate JSON DOM tree.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn from_json_slice_seed<'de, S: serde::de::DeserializeSeed<'de>>(
+    bytes: &'de [u8],
+    seed: S,
+) -> Result<S::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
+    let mut de = sonic_rs::Deserializer::from_str(text);
+    let val = seed.deserialize(&mut de).map_err(|err| err.to_string())?;
+    de.end().map_err(|err| err.to_string())?;
+    Ok(val)
+}
+
+/// Streams JSON UTF-8 bytes directly through a [`serde::de::DeserializeSeed`] without
+/// allocating an intermediate JSON DOM tree.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn from_json_slice_seed<'de, S: serde::de::DeserializeSeed<'de>>(
+    bytes: &'de [u8],
+    seed: S,
+) -> Result<S::Value, String> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let val = seed.deserialize(&mut de).map_err(|err| err.to_string())?;
+    de.end().map_err(|err| err.to_string())?;
+    Ok(val)
 }
 
 #[cfg(test)]

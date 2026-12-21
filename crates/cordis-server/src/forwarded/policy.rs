@@ -1,6 +1,6 @@
-//! Trust-proxy configuration, compiled CIDR policy representation, and handle cache.
+//! Trust-proxy configuration and compiled CIDR policy representation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -183,64 +183,6 @@ impl CompiledTrustProxy {
             Self::Hops(n) => hop_index < *n,
             Self::Cidrs(trie) => trie.contains(ip),
         }
-    }
-}
-
-/// Handle-indexed cache of compiled [`CompiledTrustProxy`] policies for WASM callers.
-///
-/// Handle `0` is permanently reserved for [`CompiledTrustProxy::None`].
-#[derive(Debug)]
-pub struct PolicyStore {
-    next_id: u32,
-    policies: HashMap<u32, CompiledTrustProxy>,
-}
-
-impl Default for PolicyStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PolicyStore {
-    pub fn new() -> Self {
-        Self {
-            next_id: 1,
-            policies: HashMap::new(),
-        }
-    }
-
-    /// Compile and store a policy, returning its handle (`0` for `None`).
-    pub fn insert(&mut self, config: &TrustProxyConfig) -> Result<u32, IpParseError> {
-        let compiled = CompiledTrustProxy::compile(config)?;
-        if compiled.is_none() {
-            return Ok(0);
-        }
-        let id = self.next_id;
-        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
-        while self.next_id == 0 || self.policies.contains_key(&self.next_id) {
-            self.next_id = self.next_id.wrapping_add(1);
-        }
-        self.policies.insert(id, compiled);
-        Ok(id)
-    }
-
-    /// Look up a compiled policy by handle (`0` always returns `CompiledTrustProxy::None`).
-    #[inline]
-    pub fn get(&self, handle: u32) -> Option<&CompiledTrustProxy> {
-        static NONE_POLICY: CompiledTrustProxy = CompiledTrustProxy::None;
-        if handle == 0 {
-            Some(&NONE_POLICY)
-        } else {
-            self.policies.get(&handle)
-        }
-    }
-
-    /// Remove a previously allocated policy handle (`0` is a no-op).
-    pub fn remove(&mut self, handle: u32) -> bool {
-        if handle == 0 {
-            return false;
-        }
-        self.policies.remove(&handle).is_some()
     }
 }
 

@@ -5,13 +5,18 @@
 //! are `wasm32-unknown-unknown` compatible and serialize cleanly with both binary
 //! `postcard` and JSON.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use cordis_core::{ValidationError, ValidationIssue};
 
 use crate::body::{Headers, Request};
+use crate::error::{HttpError, ServerError};
+use crate::http_util::JsonValue;
 use crate::route::RouteParams;
 
 /// Portable JSON-Schema / OpenAPI 3.1 compatible schema type descriptor.
@@ -419,20 +424,165 @@ impl RouteSchema {
     }
 }
 
+/// Precompiled internal schema representation with O(1) string enum `HashSet`
+/// and O(1) required-property index maps.
+#[derive(Debug, Clone)]
+enum CompiledSchema {
+    String {
+        min_length: Option<usize>,
+        max_length: Option<usize>,
+        format: Option<String>,
+        enum_values: Option<HashSet<String>>,
+    },
+    Integer {
+        minimum: Option<i64>,
+        maximum: Option<i64>,
+    },
+    Number {
+        minimum: Option<f64>,
+        maximum: Option<f64>,
+    },
+    Boolean,
+    Array {
+        items: Box<CompiledSchema>,
+        min_items: Option<usize>,
+        max_items: Option<usize>,
+    },
+    Object {
+        properties: BTreeMap<String, CompiledSchema>,
+        required: Vec<String>,
+        required_index: HashMap<String, usize>,
+        additional_properties: bool,
+    },
+    Nullable(Box<CompiledSchema>),
+    Any,
+}
+
+impl CompiledSchema {
+    fn compile(schema: &SchemaType) -> Self {
+        match schema {
+            SchemaType::String {
+                min_length,
+                max_length,
+                format,
+                enum_values,
+            } => Self::String {
+                min_length: *min_length,
+                max_length: *max_length,
+                format: format.clone(),
+                enum_values: enum_values
+                    .as_ref()
+                    .map(|vals| vals.iter().cloned().collect()),
+            },
+            SchemaType::Integer { minimum, maximum } => Self::Integer {
+                minimum: *minimum,
+                maximum: *maximum,
+            },
+            SchemaType::Number { minimum, maximum } => Self::Number {
+                minimum: *minimum,
+                maximum: *maximum,
+            },
+            SchemaType::Boolean => Self::Boolean,
+            SchemaType::Array {
+                items,
+                min_items,
+                max_items,
+            } => Self::Array {
+                items: Box::new(Self::compile(items)),
+                min_items: *min_items,
+                max_items: *max_items,
+            },
+            SchemaType::Object {
+                properties,
+                required,
+                additional_properties,
+            } => {
+                let compiled_props = properties
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Self::compile(v)))
+                    .collect();
+                let required_index = required
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, key)| (key.clone(), idx))
+                    .collect();
+                Self::Object {
+                    properties: compiled_props,
+                    required: required.clone(),
+                    required_index,
+                    additional_properties: *additional_properties,
+                }
+            }
+            SchemaType::Nullable(inner) => Self::Nullable(Box::new(Self::compile(inner))),
+            SchemaType::Any => Self::Any,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledQueryProp {
+    name: String,
+    schema: CompiledSchema,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledQuerySchema {
+    properties: Vec<CompiledQueryProp>,
+    prop_index: HashMap<String, usize>,
+    required: Vec<String>,
+    required_index: HashMap<String, usize>,
+    additional_properties: bool,
+}
+
+impl CompiledQuerySchema {
+    fn compile(schema: &SchemaType) -> Option<Self> {
+        let SchemaType::Object {
+            properties,
+            required,
+            additional_properties,
+        } = schema
+        else {
+            return None;
+        };
+        let mut compiled_props = Vec::with_capacity(properties.len());
+        let mut prop_index = HashMap::with_capacity(properties.len());
+        for (k, v) in properties {
+            let idx = compiled_props.len();
+            prop_index.insert(k.clone(), idx);
+            compiled_props.push(CompiledQueryProp {
+                name: k.clone(),
+                schema: CompiledSchema::compile(v),
+            });
+        }
+        let required_index = required
+            .iter()
+            .enumerate()
+            .map(|(idx, key)| (key.clone(), idx))
+            .collect();
+        Some(Self {
+            properties: compiled_props,
+            prop_index,
+            required: required.clone(),
+            required_index,
+            additional_properties: *additional_properties,
+        })
+    }
+}
+
 /// Precompiled route schema attached to `HttpRoute` for fast O(1) presence checks
 /// and zero-regex validation/coercion.
 #[derive(Debug, Clone)]
 pub struct CompiledRouteSchema {
-    params: Option<SchemaType>,
-    query: Option<SchemaType>,
+    params: Option<CompiledSchema>,
+    query: Option<CompiledQuerySchema>,
     headers: Option<CompiledHeaderSchema>,
-    body: Option<SchemaType>,
+    body: Option<CompiledSchema>,
 }
 
 #[derive(Debug, Clone)]
 struct CompiledHeaderSchema {
     /// `(original_name, lowercase_name, schema)`
-    properties: Vec<(String, String, SchemaType)>,
+    properties: Vec<(String, String, CompiledSchema)>,
     /// `(original_name, lowercase_name)`
     required: Vec<(String, String)>,
 }
@@ -449,7 +599,13 @@ impl CompiledRouteSchema {
             {
                 let compiled_props = properties
                     .iter()
-                    .map(|(k, v)| (k.clone(), k.to_ascii_lowercase(), v.clone()))
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            k.to_ascii_lowercase(),
+                            CompiledSchema::compile(v),
+                        )
+                    })
                     .collect();
                 let compiled_req = required
                     .iter()
@@ -464,10 +620,10 @@ impl CompiledRouteSchema {
             }
         });
         Self {
-            params: schema.params.clone(),
-            query: schema.query.clone(),
+            params: schema.params.as_ref().map(CompiledSchema::compile),
+            query: schema.query.as_ref().and_then(CompiledQuerySchema::compile),
             headers,
-            body: schema.body.clone(),
+            body: schema.body.as_ref().map(CompiledSchema::compile),
         }
     }
 
@@ -513,13 +669,48 @@ impl CompiledRouteSchema {
         }
     }
 
+    /// Validates raw JSON UTF-8 body bytes in a single streaming `DeserializeSeed` pass
+    /// without allocating a JSON DOM tree, appending any [`ValidationIssue`]s to `issues`.
+    ///
+    /// Returns `Err(message)` if `bytes` is not syntactically valid UTF-8 JSON.
+    pub fn validate_body_bytes_into(
+        &self,
+        bytes: &[u8],
+        issues: &mut Vec<ValidationIssue>,
+    ) -> Result<(), String> {
+        let Some(ref body_schema) = self.body else {
+            return Ok(());
+        };
+        let mut path = vec!["body".to_owned()];
+        crate::http_util::from_json_slice_seed(
+            bytes,
+            SchemaSeed {
+                schema: body_schema,
+                path: &mut path,
+                issues,
+            },
+        )
+    }
+
+    /// Validates raw JSON UTF-8 body bytes in a single streaming `DeserializeSeed` pass,
+    /// returning `400 INVALID_JSON` on malformed JSON or `422` [`ValidationError`] on mismatch.
+    pub fn validate_body_bytes(&self, bytes: &[u8]) -> Result<(), ServerError> {
+        let mut issues = Vec::new();
+        self.validate_body_bytes_into(bytes, &mut issues)
+            .map_err(|_| HttpError::invalid_json())?;
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(ServerError::Validation(ValidationError::with_prefix(
+                issues,
+                "request validation failed",
+            )))
+        }
+    }
+
     /// Validates a parsed JSON body value against the configured `body` schema, appending
     /// any [`ValidationIssue`]s to `issues`.
-    pub fn validate_body_value_into(
-        &self,
-        value: &serde_json::Value,
-        issues: &mut Vec<ValidationIssue>,
-    ) {
+    pub fn validate_body_value_into(&self, value: &JsonValue, issues: &mut Vec<ValidationIssue>) {
         if let Some(ref body_schema) = self.body {
             let mut path = vec!["body".to_owned()];
             validate_json_value(body_schema, value, &mut path, issues);
@@ -527,7 +718,7 @@ impl CompiledRouteSchema {
     }
 
     /// Validates a parsed JSON body value, returning a [`ValidationError`] on mismatch.
-    pub fn validate_body_value(&self, value: &serde_json::Value) -> Result<(), ValidationError> {
+    pub fn validate_body_value(&self, value: &JsonValue) -> Result<(), ValidationError> {
         let mut issues = Vec::new();
         self.validate_body_value_into(value, &mut issues);
         if issues.is_empty() {
@@ -541,15 +732,53 @@ impl CompiledRouteSchema {
     }
 }
 
+/// Compact O(1) tracker for required keys (stack bitmask for <= 64 keys, heap fallback otherwise).
+enum RequiredTracker {
+    Inline(u64),
+    Heap(Vec<bool>),
+}
+
+impl RequiredTracker {
+    #[inline]
+    fn new(len: usize) -> Self {
+        if len <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Heap(vec![false; len])
+        }
+    }
+
+    #[inline]
+    fn mark(&mut self, idx: usize) {
+        match self {
+            Self::Inline(bits) => *bits |= 1u64 << idx,
+            Self::Heap(flags) => {
+                if let Some(slot) = flags.get_mut(idx) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_set(&self, idx: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (*bits & (1u64 << idx)) != 0,
+            Self::Heap(flags) => flags.get(idx).copied().unwrap_or(false),
+        }
+    }
+}
+
 fn validate_params_schema(
-    schema: &SchemaType,
+    schema: &CompiledSchema,
     params: &RouteParams,
     issues: &mut Vec<ValidationIssue>,
 ) {
-    let SchemaType::Object {
+    let CompiledSchema::Object {
         properties,
         required,
         additional_properties,
+        ..
     } = schema
     else {
         return;
@@ -584,21 +813,61 @@ fn validate_params_schema(
 }
 
 fn validate_query_schema(
-    schema: &SchemaType,
+    schema: &CompiledQuerySchema,
     query: &[(String, String)],
     issues: &mut Vec<ValidationIssue>,
 ) {
-    let SchemaType::Object {
-        properties,
-        required,
-        additional_properties,
-    } = schema
-    else {
-        return;
+    let mut seen_required = RequiredTracker::new(schema.required.len());
+    let prop_len = schema.properties.len();
+    let mut stack_counts = [0usize; 16];
+    let mut heap_counts = if prop_len > stack_counts.len() {
+        vec![0usize; prop_len]
+    } else {
+        Vec::new()
+    };
+    let counts: &mut [usize] = if prop_len <= stack_counts.len() {
+        &mut stack_counts[..prop_len]
+    } else {
+        &mut heap_counts
     };
 
-    for req_key in required {
-        if !query.iter().any(|(k, _)| k == req_key) {
+    let mut path = Vec::with_capacity(3);
+    path.push("query".to_owned());
+
+    for (key, val) in query {
+        if let Some(&req_idx) = schema.required_index.get(key.as_str()) {
+            seen_required.mark(req_idx);
+        }
+        if let Some(&prop_idx) = schema.prop_index.get(key.as_str()) {
+            let occurrence = counts[prop_idx];
+            counts[prop_idx] = occurrence + 1;
+            let prop = &schema.properties[prop_idx];
+            match &prop.schema {
+                CompiledSchema::Array { items, .. } => {
+                    path.push(prop.name.clone());
+                    path.push(occurrence.to_string());
+                    validate_coerced_scalar(items, val, &mut path, issues);
+                    path.pop();
+                    path.pop();
+                }
+                other => {
+                    if occurrence == 0 {
+                        path.push(prop.name.clone());
+                        validate_coerced_scalar(other, val, &mut path, issues);
+                        path.pop();
+                    }
+                }
+            }
+        } else if !schema.additional_properties {
+            issues.push(ValidationIssue::with_path(
+                format!("unexpected query parameter '{key}'"),
+                vec!["query".to_owned(), key.clone()],
+            ));
+        }
+    }
+
+    for (idx, req_key) in schema.required.iter().enumerate() {
+        if !seen_required.is_set(idx) {
             issues.push(ValidationIssue::with_path(
                 format!("missing required query parameter '{req_key}'"),
                 vec!["query".to_owned(), req_key.clone()],
@@ -606,56 +875,31 @@ fn validate_query_schema(
         }
     }
 
-    for (key, prop_schema) in properties {
-        let matching: Vec<&str> = query
-            .iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-            .collect();
-        if matching.is_empty() {
+    for (idx, prop) in schema.properties.iter().enumerate() {
+        let count = counts[idx];
+        if count == 0 {
             continue;
         }
-        let mut path = vec!["query".to_owned(), key.clone()];
-        match prop_schema {
-            SchemaType::Array {
-                items,
-                min_items,
-                max_items,
-            } => {
-                if let Some(min) = min_items
-                    && matching.len() < *min
-                {
-                    issues.push(ValidationIssue::with_path(
-                        format!("expected at least {min} item(s), got {}", matching.len()),
-                        path.clone(),
-                    ));
-                }
-                if let Some(max) = max_items
-                    && matching.len() > *max
-                {
-                    issues.push(ValidationIssue::with_path(
-                        format!("expected at most {max} item(s), got {}", matching.len()),
-                        path.clone(),
-                    ));
-                }
-                for (idx, val) in matching.iter().enumerate() {
-                    path.push(idx.to_string());
-                    validate_coerced_scalar(items, val, &mut path, issues);
-                    path.pop();
-                }
-            }
-            other => {
-                validate_coerced_scalar(other, matching[0], &mut path, issues);
-            }
-        }
-    }
-
-    if !additional_properties {
-        for (key, _) in query {
-            if !properties.contains_key(key) {
+        if let CompiledSchema::Array {
+            min_items,
+            max_items,
+            ..
+        } = &prop.schema
+        {
+            if let Some(min) = min_items
+                && count < *min
+            {
                 issues.push(ValidationIssue::with_path(
-                    format!("unexpected query parameter '{key}'"),
-                    vec!["query".to_owned(), key.clone()],
+                    format!("expected at least {min} item(s), got {count}"),
+                    vec!["query".to_owned(), prop.name.clone()],
+                ));
+            }
+            if let Some(max) = max_items
+                && count > *max
+            {
+                issues.push(ValidationIssue::with_path(
+                    format!("expected at most {max} item(s), got {count}"),
+                    vec!["query".to_owned(), prop.name.clone()],
                 ));
             }
         }
@@ -687,20 +931,20 @@ fn validate_headers_schema(
 /// Validates and coerces a raw string value from `params`, `query`, or `headers`
 /// without using regex.
 fn validate_coerced_scalar(
-    schema: &SchemaType,
+    schema: &CompiledSchema,
     raw: &str,
     path: &mut Vec<String>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     match schema {
-        SchemaType::Any => {}
-        SchemaType::Nullable(inner) => {
+        CompiledSchema::Any => {}
+        CompiledSchema::Nullable(inner) => {
             if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
                 return;
             }
             validate_coerced_scalar(inner, raw, path, issues);
         }
-        SchemaType::String {
+        CompiledSchema::String {
             min_length,
             max_length,
             format,
@@ -711,19 +955,19 @@ fn validate_coerced_scalar(
                 *min_length,
                 *max_length,
                 format.as_deref(),
-                enum_values.as_deref(),
+                enum_values.as_ref(),
                 path,
                 issues,
             );
         }
-        SchemaType::Integer { minimum, maximum } => match raw.trim().parse::<i64>() {
+        CompiledSchema::Integer { minimum, maximum } => match raw.trim().parse::<i64>() {
             Ok(val) => validate_int_constraints(val, *minimum, *maximum, path, issues),
             Err(_) => issues.push(ValidationIssue::with_path(
                 format!("expected integer, got '{raw}'"),
                 path.clone(),
             )),
         },
-        SchemaType::Number { minimum, maximum } => match raw.trim().parse::<f64>() {
+        CompiledSchema::Number { minimum, maximum } => match raw.trim().parse::<f64>() {
             Ok(val) if val.is_finite() => {
                 validate_num_constraints(val, *minimum, *maximum, path, issues);
             }
@@ -732,7 +976,7 @@ fn validate_coerced_scalar(
                 path.clone(),
             )),
         },
-        SchemaType::Boolean => {
+        CompiledSchema::Boolean => {
             let trimmed = raw.trim();
             if !(trimmed.eq_ignore_ascii_case("true")
                 || trimmed.eq_ignore_ascii_case("false")
@@ -745,7 +989,7 @@ fn validate_coerced_scalar(
                 ));
             }
         }
-        SchemaType::Array {
+        CompiledSchema::Array {
             items,
             min_items,
             max_items,
@@ -777,7 +1021,7 @@ fn validate_coerced_scalar(
                 path.pop();
             }
         }
-        SchemaType::Object { .. } => {
+        CompiledSchema::Object { .. } => {
             issues.push(ValidationIssue::with_path(
                 "expected scalar value, got object schema",
                 path.clone(),
@@ -786,21 +1030,287 @@ fn validate_coerced_scalar(
     }
 }
 
+struct SchemaSeed<'a> {
+    schema: &'a CompiledSchema,
+    path: &'a mut Vec<String>,
+    issues: &'a mut Vec<ValidationIssue>,
+}
+
+impl<'de> DeserializeSeed<'de> for SchemaSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        match self.schema {
+            CompiledSchema::Any => {
+                let _ = IgnoredAny::deserialize(deserializer)?;
+                Ok(())
+            }
+            _ => deserializer.deserialize_any(self),
+        }
+    }
+}
+
+impl<'a> SchemaSeed<'a> {
+    fn unwrap_nullable(&self) -> (&'a CompiledSchema, bool) {
+        let mut cur = self.schema;
+        let mut nullable = false;
+        while let CompiledSchema::Nullable(inner) = cur {
+            nullable = true;
+            cur = inner;
+        }
+        (cur, nullable)
+    }
+
+    fn record_mismatch(&mut self, got: &str) {
+        let (effective, _) = self.unwrap_nullable();
+        let expected = match effective {
+            CompiledSchema::Any => return,
+            CompiledSchema::String { .. } => "string",
+            CompiledSchema::Integer { .. } => "integer",
+            CompiledSchema::Number { .. } => "number",
+            CompiledSchema::Boolean => "boolean",
+            CompiledSchema::Array { .. } => "array",
+            CompiledSchema::Object { .. } => "object",
+            CompiledSchema::Nullable(_) => unreachable!(),
+        };
+        self.issues.push(ValidationIssue::with_path(
+            format!("expected {expected}, got {got}"),
+            self.path.clone(),
+        ));
+    }
+}
+
+impl<'de> Visitor<'de> for SchemaSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: serde::de::Error>(mut self) -> Result<(), E> {
+        let (effective, nullable) = self.unwrap_nullable();
+        if nullable || matches!(effective, CompiledSchema::Any) {
+            return Ok(());
+        }
+        self.record_mismatch("null");
+        Ok(())
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        self.visit_unit()
+    }
+
+    fn visit_bool<E: serde::de::Error>(mut self, _v: bool) -> Result<(), E> {
+        let (effective, _) = self.unwrap_nullable();
+        if matches!(effective, CompiledSchema::Boolean | CompiledSchema::Any) {
+            return Ok(());
+        }
+        self.record_mismatch("boolean");
+        Ok(())
+    }
+
+    fn visit_i64<E: serde::de::Error>(mut self, v: i64) -> Result<(), E> {
+        let (effective, _) = self.unwrap_nullable();
+        match effective {
+            CompiledSchema::Any => {}
+            CompiledSchema::Integer { minimum, maximum } => {
+                validate_int_constraints(v, *minimum, *maximum, self.path, self.issues);
+            }
+            CompiledSchema::Number { minimum, maximum } => {
+                validate_num_constraints(v as f64, *minimum, *maximum, self.path, self.issues);
+            }
+            _ => self.record_mismatch("number"),
+        }
+        Ok(())
+    }
+
+    fn visit_u64<E: serde::de::Error>(mut self, v: u64) -> Result<(), E> {
+        let (effective, _) = self.unwrap_nullable();
+        match effective {
+            CompiledSchema::Any => {}
+            CompiledSchema::Integer { minimum, maximum } => {
+                if let Ok(i) = i64::try_from(v) {
+                    validate_int_constraints(i, *minimum, *maximum, self.path, self.issues);
+                } else {
+                    self.issues.push(ValidationIssue::with_path(
+                        "integer value out of i64 range",
+                        self.path.clone(),
+                    ));
+                }
+            }
+            CompiledSchema::Number { minimum, maximum } => {
+                validate_num_constraints(v as f64, *minimum, *maximum, self.path, self.issues);
+            }
+            _ => self.record_mismatch("number"),
+        }
+        Ok(())
+    }
+
+    fn visit_f64<E: serde::de::Error>(mut self, v: f64) -> Result<(), E> {
+        let (effective, _) = self.unwrap_nullable();
+        match effective {
+            CompiledSchema::Any => {}
+            CompiledSchema::Number { minimum, maximum } => {
+                if v.is_finite() {
+                    validate_num_constraints(v, *minimum, *maximum, self.path, self.issues);
+                } else {
+                    self.issues.push(ValidationIssue::with_path(
+                        "expected finite number",
+                        self.path.clone(),
+                    ));
+                }
+            }
+            _ => self.record_mismatch("number"),
+        }
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(mut self, v: &str) -> Result<(), E> {
+        let (effective, _) = self.unwrap_nullable();
+        match effective {
+            CompiledSchema::Any => {}
+            CompiledSchema::String {
+                min_length,
+                max_length,
+                format,
+                enum_values,
+            } => {
+                validate_string_constraints(
+                    v,
+                    *min_length,
+                    *max_length,
+                    format.as_deref(),
+                    enum_values.as_ref(),
+                    self.path,
+                    self.issues,
+                );
+            }
+            _ => self.record_mismatch("string"),
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        let (effective, _) = self.unwrap_nullable();
+        match effective {
+            CompiledSchema::Any => while seq.next_element::<IgnoredAny>()?.is_some() {},
+            CompiledSchema::Array {
+                items,
+                min_items,
+                max_items,
+            } => {
+                let mut idx = 0usize;
+                loop {
+                    self.path.push(idx.to_string());
+                    let next = seq.next_element_seed(SchemaSeed {
+                        schema: items,
+                        path: self.path,
+                        issues: self.issues,
+                    })?;
+                    self.path.pop();
+                    if next.is_none() {
+                        break;
+                    }
+                    idx += 1;
+                }
+                if let Some(min) = min_items
+                    && idx < *min
+                {
+                    self.issues.push(ValidationIssue::with_path(
+                        format!("expected at least {min} item(s), got {idx}"),
+                        self.path.clone(),
+                    ));
+                }
+                if let Some(max) = max_items
+                    && idx > *max
+                {
+                    self.issues.push(ValidationIssue::with_path(
+                        format!("expected at most {max} item(s), got {idx}"),
+                        self.path.clone(),
+                    ));
+                }
+            }
+            _ => {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                self.record_mismatch("array");
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        let (effective, _) = self.unwrap_nullable();
+        match effective {
+            CompiledSchema::Any => while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {},
+            CompiledSchema::Object {
+                properties,
+                required,
+                required_index,
+                additional_properties,
+            } => {
+                let mut seen_required = RequiredTracker::new(required.len());
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if let Some(&req_idx) = required_index.get(key.as_ref()) {
+                        seen_required.mark(req_idx);
+                    }
+                    if let Some(prop_schema) = properties.get(key.as_ref()) {
+                        self.path.push(key.into_owned());
+                        map.next_value_seed(SchemaSeed {
+                            schema: prop_schema,
+                            path: self.path,
+                            issues: self.issues,
+                        })?;
+                        self.path.pop();
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                        if !additional_properties {
+                            let mut field_path = self.path.clone();
+                            field_path.push(key.as_ref().to_owned());
+                            self.issues.push(ValidationIssue::with_path(
+                                format!("unexpected property '{key}'"),
+                                field_path,
+                            ));
+                        }
+                    }
+                }
+                for (idx, req_key) in required.iter().enumerate() {
+                    if !seen_required.is_set(idx) {
+                        let mut field_path = self.path.clone();
+                        field_path.push(req_key.clone());
+                        self.issues.push(ValidationIssue::with_path(
+                            format!("missing required property '{req_key}'"),
+                            field_path,
+                        ));
+                    }
+                }
+            }
+            _ => {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                self.record_mismatch("object");
+            }
+        }
+        Ok(())
+    }
+}
+
 fn validate_json_value(
-    schema: &SchemaType,
-    value: &serde_json::Value,
+    schema: &CompiledSchema,
+    value: &JsonValue,
     path: &mut Vec<String>,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+
     match schema {
-        SchemaType::Any => {}
-        SchemaType::Nullable(inner) => {
+        CompiledSchema::Any => {}
+        CompiledSchema::Nullable(inner) => {
             if value.is_null() {
                 return;
             }
             validate_json_value(inner, value, path, issues);
         }
-        SchemaType::String {
+        CompiledSchema::String {
             min_length,
             max_length,
             format,
@@ -812,7 +1322,7 @@ fn validate_json_value(
                     *min_length,
                     *max_length,
                     format.as_deref(),
-                    enum_values.as_deref(),
+                    enum_values.as_ref(),
                     path,
                     issues,
                 );
@@ -823,7 +1333,7 @@ fn validate_json_value(
                 ));
             }
         }
-        SchemaType::Integer { minimum, maximum } => {
+        CompiledSchema::Integer { minimum, maximum } => {
             if let Some(i) = value.as_i64() {
                 validate_int_constraints(i, *minimum, *maximum, path, issues);
             } else if let Some(u) = value.as_u64() {
@@ -842,7 +1352,7 @@ fn validate_json_value(
                 ));
             }
         }
-        SchemaType::Number { minimum, maximum } => {
+        CompiledSchema::Number { minimum, maximum } => {
             if let Some(n) = value.as_f64() {
                 if n.is_finite() {
                     validate_num_constraints(n, *minimum, *maximum, path, issues);
@@ -859,7 +1369,7 @@ fn validate_json_value(
                 ));
             }
         }
-        SchemaType::Boolean => {
+        CompiledSchema::Boolean => {
             if !value.is_boolean() {
                 issues.push(ValidationIssue::with_path(
                     format!("expected boolean, got {}", json_type_name(value)),
@@ -867,7 +1377,7 @@ fn validate_json_value(
                 ));
             }
         }
-        SchemaType::Array {
+        CompiledSchema::Array {
             items,
             min_items,
             max_items,
@@ -901,10 +1411,11 @@ fn validate_json_value(
                 path.pop();
             }
         }
-        SchemaType::Object {
+        CompiledSchema::Object {
             properties,
             required,
             additional_properties,
+            ..
         } => {
             let Some(obj) = value.as_object() else {
                 issues.push(ValidationIssue::with_path(
@@ -931,12 +1442,13 @@ fn validate_json_value(
                 }
             }
             if !additional_properties {
-                for key in obj.keys() {
-                    if !properties.contains_key(key) {
+                for (key, _) in obj.iter() {
+                    let key_str: &str = key;
+                    if !properties.contains_key(key_str) {
                         let mut field_path = path.clone();
-                        field_path.push(key.clone());
+                        field_path.push(key_str.to_owned());
                         issues.push(ValidationIssue::with_path(
-                            format!("unexpected property '{key}'"),
+                            format!("unexpected property '{key_str}'"),
                             field_path,
                         ));
                     }
@@ -951,7 +1463,7 @@ fn validate_string_constraints(
     min_length: Option<usize>,
     max_length: Option<usize>,
     format: Option<&str>,
-    enum_values: Option<&[String]>,
+    enum_values: Option<&HashSet<String>>,
     path: &[String],
     issues: &mut Vec<ValidationIssue>,
 ) {
@@ -973,7 +1485,7 @@ fn validate_string_constraints(
         ));
     }
     if let Some(allowed) = enum_values
-        && !allowed.iter().any(|v| v == s)
+        && !allowed.contains(s)
     {
         issues.push(ValidationIssue::with_path(
             format!("value '{s}' is not one of allowed values"),
@@ -1138,7 +1650,26 @@ fn is_valid_date_time(s: &str) -> bool {
     hour <= 23 && min <= 59 && sec <= 60
 }
 
-const fn json_type_name(v: &serde_json::Value) -> &'static str {
+#[cfg(not(target_arch = "wasm32"))]
+fn json_type_name(v: &JsonValue) -> &'static str {
+    use sonic_rs::JsonValueTrait;
+    if v.is_null() {
+        "null"
+    } else if v.is_boolean() {
+        "boolean"
+    } else if v.is_number() {
+        "number"
+    } else if v.is_str() {
+        "string"
+    } else if v.is_array() {
+        "array"
+    } else {
+        "object"
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+const fn json_type_name(v: &JsonValue) -> &'static str {
     match v {
         serde_json::Value::Null => "null",
         serde_json::Value::Bool(_) => "boolean",
@@ -1263,11 +1794,135 @@ mod tests {
         );
         let compiled = schema.compile();
 
-        let valid = serde_json::json!({ "role": "admin", "age": 30, "bio": null });
+        let valid_bytes = br#"{ "role": "admin", "age": 30, "bio": null }"#;
+        let valid: JsonValue = crate::http_util::from_json_slice(valid_bytes).unwrap();
         assert!(compiled.validate_body_value(&valid).is_ok());
+        assert!(compiled.validate_body_bytes(valid_bytes).is_ok());
 
-        let invalid = serde_json::json!({ "role": "guest", "age": -5, "extra": true });
+        let invalid_bytes = br#"{ "role": "guest", "age": -5, "extra": true }"#;
+        let invalid: JsonValue = crate::http_util::from_json_slice(invalid_bytes).unwrap();
         let err = compiled.validate_body_value(&invalid).unwrap_err();
         assert_eq!(err.issues.len(), 3);
+
+        let stream_err = compiled.validate_body_bytes(invalid_bytes).unwrap_err();
+        match stream_err {
+            ServerError::Validation(v_err) => assert_eq!(v_err.issues.len(), 3),
+            other => panic!("expected validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_body_validation_handles_nested_arrays_overflow_and_invalid_json() {
+        let mut big_obj = SchemaType::object().with_additional_properties(false);
+        for i in 0..70 {
+            big_obj = big_obj.required_property(format!("k{i}"), SchemaType::integer());
+        }
+        big_obj = big_obj.property(
+            "items",
+            SchemaType::array(
+                SchemaType::object()
+                    .required_property("name", SchemaType::string().with_min_length(2))
+                    .property("opt", SchemaType::nullable(SchemaType::boolean())),
+            )
+            .with_min_items(1)
+            .with_max_items(2),
+        );
+        let compiled = RouteSchema::new().with_body(big_obj).compile();
+
+        // Build valid JSON with 70 required keys + nested array.
+        let mut valid_json = String::from("{");
+        for i in 0..70 {
+            valid_json.push_str(&format!("\"k{i}\":{i},"));
+        }
+        valid_json.push_str("\"items\":[{\"name\":\"ok\",\"opt\":null}]}");
+        assert!(compiled.validate_body_bytes(valid_json.as_bytes()).is_ok());
+
+        // Missing key > 64 (k69) + array min_items violation + unexpected property.
+        let mut bad_json = String::from("{");
+        for i in 0..69 {
+            bad_json.push_str(&format!("\"k{i}\":{i},"));
+        }
+        bad_json.push_str("\"items\":[],\"extra\":1}");
+        let err = compiled
+            .validate_body_bytes(bad_json.as_bytes())
+            .unwrap_err();
+        match err {
+            ServerError::Validation(v_err) => {
+                assert_eq!(v_err.issues.len(), 3);
+                assert!(
+                    v_err
+                        .issues
+                        .iter()
+                        .any(|i| i.path == vec!["body".to_owned(), "k69".to_owned()])
+                );
+                assert!(
+                    v_err
+                        .issues
+                        .iter()
+                        .any(|i| i.path == vec!["body".to_owned(), "items".to_owned()])
+                );
+                assert!(
+                    v_err
+                        .issues
+                        .iter()
+                        .any(|i| i.path == vec!["body".to_owned(), "extra".to_owned()])
+                );
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
+
+        // Syntax error -> 400 INVALID_JSON.
+        let syntax_err = compiled.validate_body_bytes(b"{invalid").unwrap_err();
+        assert!(
+            matches!(syntax_err, ServerError::Http(ref h) if h.status == 400 && h.code.as_deref() == Some("INVALID_JSON"))
+        );
+
+        // Trailing garbage -> 400 INVALID_JSON.
+        let mut trailing = valid_json;
+        trailing.push_str(" trailing");
+        let trailing_err = compiled
+            .validate_body_bytes(trailing.as_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(trailing_err, ServerError::Http(ref h) if h.status == 400 && h.code.as_deref() == Some("INVALID_JSON"))
+        );
+    }
+
+    #[test]
+    fn single_pass_query_validation_handles_repeated_missing_enum_and_unexpected() {
+        let schema = RouteSchema::new().with_query(
+            SchemaType::object()
+                .required_property("role", SchemaType::string().with_enum(["admin", "user"]))
+                .property(
+                    "tag",
+                    SchemaType::array(SchemaType::string().with_min_length(2))
+                        .with_min_items(1)
+                        .with_max_items(2),
+                )
+                .with_additional_properties(false),
+        );
+        let compiled = schema.compile();
+
+        let ok_req = Request::new(
+            "GET",
+            "/search?role=admin&tag=rs&tag=go",
+            Headers::new(),
+            None,
+            BodyLimit::default(),
+        );
+        assert!(compiled.validate_non_body(&ok_req).is_ok());
+
+        // Invalid enum + too many array items + unexpected key.
+        let bad_req = Request::new(
+            "GET",
+            "/search?role=guest&tag=a&tag=bc&tag=de&rogue=1",
+            Headers::new(),
+            None,
+            BodyLimit::default(),
+        );
+        let err = compiled.validate_non_body(&bad_req).unwrap_err();
+        assert!(err.issues.iter().any(|i| i.path == vec!["query", "role"]));
+        assert!(err.issues.iter().any(|i| i.path == vec!["query", "rogue"]));
+        assert!(err.issues.iter().any(|i| i.path == vec!["query", "tag"]));
     }
 }

@@ -66,6 +66,7 @@ pub use events::{
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
 };
 pub use health::{HealthIndicatorFn, HealthRegistry, encode_health_report, wants_postcard};
+pub use http_util::JsonValue;
 pub use openapi::{
     OpenApiInfo, build_openapi_document_bytes, build_openapi_document_value,
     schema_type_to_openapi, translate_route_pattern,
@@ -105,10 +106,7 @@ pub use server::{
     WsAcceptWithOptionsFn, WsHandler, WsOptionsHandler, WsRoute, resolve_worker_count,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use tls::{
-    DEFAULT_SERVER_ALPN, build_ntex_tls_server_config, build_rustls_server_config,
-    pq_crypto_provider,
-};
+pub use tls::{DEFAULT_SERVER_ALPN, build_ntex_tls_server_config, pq_crypto_provider};
 #[cfg(not(target_arch = "wasm32"))]
 pub use websocket::{
     DEFAULT_WS_SEND_QUEUE_CAPACITY, ServerWebSocket, WsAssembleError, WsConfig, WsMessage,

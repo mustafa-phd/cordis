@@ -16,13 +16,14 @@ use cordis_server::{
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, NamedGroup, ProtocolVersion, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 struct SelfSignedMaterial {
     cert_pem: Vec<u8>,
+    cert_der: CertificateDer<'static>,
     key_pem: Vec<u8>,
 }
 
@@ -32,6 +33,7 @@ fn generate_localhost_cert() -> SelfSignedMaterial {
             .expect("generate self-signed cert");
     SelfSignedMaterial {
         cert_pem: cert.pem().into_bytes(),
+        cert_der: cert.der().clone(),
         key_pem: signing_key.serialize_pem().into_bytes(),
     }
 }
@@ -208,10 +210,7 @@ async fn tls_strict_pq_server_rejects_classical_only_client() {
         .kx_groups
         .retain(|g| g.name() == NamedGroup::X25519);
     let mut roots = RootCertStore::empty();
-    let mut cursor = std::io::Cursor::new(mat.cert_pem.as_slice());
-    for cert in rustls_pemfile::certs(&mut cursor) {
-        roots.add(cert.unwrap()).unwrap();
-    }
+    roots.add(mat.cert_der.clone()).unwrap();
     let classical_cfg = Arc::new(
         ClientConfig::builder_with_provider(Arc::new(classical_provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
