@@ -28,21 +28,22 @@ fn is_local_reference(reference: &str) -> bool {
         || reference.starts_with("portal:")
 }
 
-/// Read the install state of Yarn Berry's `node-modules` linker from `node_modules/.yarn-state.yml`.
-pub async fn read_yarn_berry_hoisted_state(root: &Path) -> Result<InstallState, ReaderError> {
-    Ok(read_yarn_berry_hoisted_graph(root).await?.state)
+struct YarnBerryHoistedCore {
+    state: InstallState,
+    loc_to_locator: Vec<(String, String)>,
 }
 
-/// Read the install state and dependency graph of Yarn Berry's `node-modules` linker from
-/// `node_modules/.yarn-state.yml`, `yarn.lock`, and `package.json`.
-pub async fn read_yarn_berry_hoisted_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+async fn read_yarn_berry_hoisted_core(
+    root: &Path,
+    collect_locators: bool,
+) -> Result<Option<YarnBerryHoistedCore>, ReaderError> {
     let mut state = InstallState::new();
     let Some(text) = read_text(&resolve_path(root, "node_modules/.yarn-state.yml")).await? else {
-        return Ok(InstallGraph::default());
+        return Ok(None);
     };
     let doc = parse_yaml(&text)?;
     let Some(entries) = doc.as_map() else {
-        return Ok(InstallGraph::default());
+        return Ok(None);
     };
 
     struct YarnHoistedItem {
@@ -79,7 +80,9 @@ pub async fn read_yarn_berry_hoisted_graph(root: &Path) -> Result<InstallGraph, 
             if location.is_empty() {
                 continue;
             }
-            loc_to_locator.push((location.to_string(), locator.clone()));
+            if collect_locators {
+                loc_to_locator.push((location.to_string(), locator.clone()));
+            }
             items.push(YarnHoistedItem {
                 location: location.to_string(),
                 locator: locator.clone(),
@@ -118,6 +121,31 @@ pub async fn read_yarn_berry_hoisted_graph(root: &Path) -> Result<InstallGraph, 
         state.insert(location, pkg);
     }
 
+    Ok(Some(YarnBerryHoistedCore {
+        state,
+        loc_to_locator,
+    }))
+}
+
+/// Read the install state of Yarn Berry's `node-modules` linker from `node_modules/.yarn-state.yml`.
+pub async fn read_yarn_berry_hoisted_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_yarn_berry_hoisted_core(root, false)
+        .await?
+        .map(|core| core.state)
+        .unwrap_or_default())
+}
+
+/// Read the install state and dependency graph of Yarn Berry's `node-modules` linker from
+/// `node_modules/.yarn-state.yml`, `yarn.lock`, and `package.json`.
+pub async fn read_yarn_berry_hoisted_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+    let Some(YarnBerryHoistedCore {
+        state,
+        loc_to_locator,
+    }) = read_yarn_berry_hoisted_core(root, true).await?
+    else {
+        return Ok(InstallGraph::default());
+    };
+
     let mut lock_deps: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(lock_text) = read_text(&resolve_path(root, "yarn.lock")).await?
         && let Ok(lock_doc) = parse_yaml(&lock_text)
@@ -153,25 +181,62 @@ pub async fn read_yarn_berry_hoisted_graph(root: &Path) -> Result<InstallGraph, 
         }
     }
 
-    let mut edges = Vec::new();
-    for (parent_loc, locator) in loc_to_locator {
-        let (ident, raw) = split_name(&locator);
+    let mut dep_lists: Vec<Vec<String>> = vec![Vec::new(); loc_to_locator.len()];
+    let mut fallback_items: Vec<(usize, String)> = Vec::new();
+    for (idx, (parent_loc, locator)) in loc_to_locator.iter().enumerate() {
+        let (ident, raw) = split_name(locator);
         let devirt_locator = format!("{ident}@{}", devirtualize(&raw));
-        let dep_names = if let Some(deps) = lock_deps
-            .get(&locator)
+        if let Some(deps) = lock_deps
+            .get(locator)
             .or_else(|| lock_deps.get(&devirt_locator))
         {
-            deps.clone()
-        } else if let Some(pkg_json) =
-            read_text(&resolve_path(root, &parent_loc).join("package.json")).await?
-        {
-            crate::json::from_str::<PackageDepsManifest>(&pkg_json)
-                .map(PackageDepsManifest::runtime_dependency_names)
-                .unwrap_or_default()
+            dep_lists[idx] = deps.clone();
         } else {
-            Vec::new()
-        };
+            fallback_items.push((idx, parent_loc.clone()));
+        }
+    }
 
+    if !fallback_items.is_empty() {
+        let fallback_results = run_bounded_map(
+            CONCURRENCY_LIMIT,
+            fallback_items,
+            |(idx, parent_loc)| async move {
+                let path = resolve_path(root, &parent_loc).join("package.json");
+                let res = match read_text(&path).await {
+                    Ok(Some(pkg_json)) => {
+                        Ok(crate::json::from_str::<PackageDepsManifest>(&pkg_json)
+                            .map(PackageDepsManifest::runtime_dependency_names)
+                            .unwrap_or_default())
+                    }
+                    Ok(None) => Ok(Vec::new()),
+                    Err(err) => Err(ReaderError::Io(err)),
+                };
+                (idx, res)
+            },
+        )
+        .await;
+
+        let mut first_err: Option<(usize, ReaderError)> = None;
+        for (idx, res) in fallback_results {
+            match res {
+                Ok(deps) => dep_lists[idx] = deps,
+                Err(err) => {
+                    if first_err
+                        .as_ref()
+                        .is_none_or(|(prev_idx, _)| idx < *prev_idx)
+                    {
+                        first_err = Some((idx, err));
+                    }
+                }
+            }
+        }
+        if let Some((_, err)) = first_err {
+            return Err(err);
+        }
+    }
+
+    let mut edges = Vec::new();
+    for ((parent_loc, _), dep_names) in loc_to_locator.into_iter().zip(dep_lists) {
         for dep_name in dep_names {
             if let Some(child_loc) = resolve_hoisted_dep(&parent_loc, &dep_name, &state) {
                 edges.push((parent_loc.clone(), child_loc));

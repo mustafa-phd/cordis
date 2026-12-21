@@ -24,6 +24,18 @@ struct YarnIntegrity {
 }
 
 #[derive(Debug, Deserialize)]
+struct StatePackageManifest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default, rename = "bundleDependencies")]
+    bundle_dependencies: Option<BundledDeps>,
+    #[serde(default, rename = "bundledDependencies")]
+    bundled_dependencies: Option<BundledDeps>,
+}
+
+#[derive(Debug, Deserialize)]
 struct PackageManifest {
     #[serde(default)]
     name: Option<String>,
@@ -90,32 +102,29 @@ impl BundlerRule {
     }
 }
 
+type RawDepsList = Vec<(String, Vec<String>)>;
+
 struct WalkContext {
     root: std::path::PathBuf,
     locate: Locator,
     resolved: HashMap<String, HashMap<Option<String>, BTreeSet<String>>>,
     local_names: HashSet<String>,
     state: Mutex<InstallState>,
-    raw_deps: Mutex<Vec<(String, Vec<String>)>>,
+    raw_deps: Option<Mutex<RawDepsList>>,
     sem: Semaphore,
 }
 
-/// Read the install state of Yarn Classic from `node_modules/.yarn-integrity`, `yarn.lock`,
-/// and the `node_modules` directory tree.
-pub async fn read_yarn_classic_state(root: &Path) -> Result<InstallState, ReaderError> {
-    Ok(read_yarn_classic_graph(root).await?.state)
-}
-
-/// Read the install state and dependency graph of Yarn Classic from `node_modules/.yarn-integrity`,
-/// `yarn.lock`, `package.json`, and the `node_modules` directory tree.
-pub async fn read_yarn_classic_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+async fn read_yarn_classic_core(
+    root: &Path,
+    collect_deps: bool,
+) -> Result<Option<(InstallState, RawDepsList)>, ReaderError> {
     let integrity_path = resolve_path(root, "node_modules/.yarn-integrity");
     let lock_path = resolve_path(root, "yarn.lock");
     let (integrity_text, lock_text) =
         tokio::try_join!(read_text(&integrity_path), read_text(&lock_path),)?;
 
     let Some(integrity_text) = integrity_text else {
-        return Ok(InstallGraph::default());
+        return Ok(None);
     };
 
     let integrity: YarnIntegrity = crate::json::from_str(&integrity_text)?;
@@ -145,7 +154,7 @@ pub async fn read_yarn_classic_graph(root: &Path) -> Result<InstallGraph, Reader
         resolved,
         local_names,
         state: Mutex::new(InstallState::new()),
-        raw_deps: Mutex::new(Vec::new()),
+        raw_deps: collect_deps.then(|| Mutex::new(Vec::new())),
         sem: Semaphore::new(CONCURRENCY_LIMIT),
     });
 
@@ -165,8 +174,30 @@ pub async fn read_yarn_classic_graph(root: &Path) -> Result<InstallGraph, Reader
     }
     join_all_tasks(handles).await?;
 
-    let state = ctx.state.lock().await.clone();
-    let raw_deps = ctx.raw_deps.lock().await.clone();
+    let state = std::mem::take(&mut *ctx.state.lock().await);
+    let raw_deps = match ctx.raw_deps {
+        Some(ref deps) => std::mem::take(&mut *deps.lock().await),
+        None => Vec::new(),
+    };
+
+    Ok(Some((state, raw_deps)))
+}
+
+/// Read the install state of Yarn Classic from `node_modules/.yarn-integrity`, `yarn.lock`,
+/// and the `node_modules` directory tree.
+pub async fn read_yarn_classic_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_yarn_classic_core(root, false)
+        .await?
+        .map(|(state, _)| state)
+        .unwrap_or_default())
+}
+
+/// Read the install state and dependency graph of Yarn Classic from `node_modules/.yarn-integrity`,
+/// `yarn.lock`, `package.json`, and the `node_modules` directory tree.
+pub async fn read_yarn_classic_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+    let Some((state, raw_deps)) = read_yarn_classic_core(root, true).await? else {
+        return Ok(InstallGraph::default());
+    };
 
     let root_dep_names = read_root_dependency_names(root).await?;
     let mut root_dependencies = Vec::new();
@@ -312,22 +343,35 @@ async fn visit_package(
             None => return Ok(()),
         }
     };
-    let manifest: PackageManifest = crate::json::from_str(&manifest_text)?;
     let key = name_of(&location);
-
-    let dep_names: Vec<String> = {
-        let mut set = BTreeSet::new();
-        set.extend(manifest.dependencies.keys().cloned());
-        set.extend(manifest.optional_dependencies.keys().cloned());
-        set.extend(manifest.peer_dependencies.keys().cloned());
-        set.into_iter().collect()
-    };
-    if !dep_names.is_empty() {
-        ctx.raw_deps
-            .lock()
-            .await
-            .push((location.clone(), dep_names));
-    }
+    let (manifest_name, manifest_version, bundle_dependencies, bundled_dependencies) =
+        if let Some(ref raw_deps) = ctx.raw_deps {
+            let manifest: PackageManifest = crate::json::from_str(&manifest_text)?;
+            let dep_names: Vec<String> = {
+                let mut set = BTreeSet::new();
+                set.extend(manifest.dependencies.keys().cloned());
+                set.extend(manifest.optional_dependencies.keys().cloned());
+                set.extend(manifest.peer_dependencies.keys().cloned());
+                set.into_iter().collect()
+            };
+            if !dep_names.is_empty() {
+                raw_deps.lock().await.push((location.clone(), dep_names));
+            }
+            (
+                manifest.name,
+                manifest.version,
+                manifest.bundle_dependencies,
+                manifest.bundled_dependencies,
+            )
+        } else {
+            let manifest: StatePackageManifest = crate::json::from_str(&manifest_text)?;
+            (
+                manifest.name,
+                manifest.version,
+                manifest.bundle_dependencies,
+                manifest.bundled_dependencies,
+            )
+        };
 
     if is_symlink {
         let link_target = {
@@ -345,7 +389,7 @@ async fn visit_package(
         ctx.state.lock().await.insert(
             location,
             PackageState {
-                name: manifest.name.unwrap_or(key),
+                name: manifest_name.unwrap_or(key),
                 version: None,
                 resolution: format!("link:{link_target}"),
                 local: true,
@@ -357,12 +401,12 @@ async fn visit_package(
 
     let outer = bundler.resolve(&key);
     let (resolution, local) = if let Some((ref outer_res, outer_local)) = outer {
-        let ver = manifest.version.as_deref().unwrap_or("undefined");
+        let ver = manifest_version.as_deref().unwrap_or("undefined");
         (format!("{key}@{ver} {outer_res}"), outer_local)
     } else {
         let mut sources = BTreeSet::new();
         if let Some(by_version) = ctx.resolved.get(&key) {
-            if let Some(set) = by_version.get(&manifest.version) {
+            if let Some(set) = by_version.get(&manifest_version) {
                 sources.extend(set.iter().cloned());
             }
             if let Some(set) = by_version.get(&None) {
@@ -370,7 +414,7 @@ async fn visit_package(
             }
         }
         let mut parts = Vec::with_capacity(1 + sources.len());
-        parts.push(manifest.version.clone().unwrap_or_default());
+        parts.push(manifest_version.clone().unwrap_or_default());
         parts.extend(sources.iter().cloned());
         let resolution = parts.join(" ");
         let local = ctx.local_names.contains(&key) || sources.len() > 1;
@@ -381,8 +425,8 @@ async fn visit_package(
     ctx.state.lock().await.insert(
         location.clone(),
         PackageState {
-            name: manifest.name.unwrap_or(key),
-            version: manifest.version,
+            name: manifest_name.unwrap_or(key),
+            version: manifest_version,
             resolution: resolution.clone(),
             local,
             realpath,
@@ -392,9 +436,7 @@ async fn visit_package(
     let next_bundler = if let Some((outer_res, outer_local)) = outer {
         BundlerRule::Always(outer_res, outer_local)
     } else {
-        let bundled = manifest
-            .bundle_dependencies
-            .or(manifest.bundled_dependencies);
+        let bundled = bundle_dependencies.or(bundled_dependencies);
         match bundled {
             Some(BundledDeps::Bool(true)) => BundlerRule::Selected {
                 resolution,
@@ -580,13 +622,25 @@ mod tests {
         )
         .unwrap();
 
+        let state = read_yarn_classic_state(&dir).await.unwrap();
         let graph = read_yarn_classic_graph(&dir).await.unwrap();
+        assert_eq!(state, graph.state);
+
         let index = crate::state::PackageIndex::from_graph(graph);
         let why = index.why("beta");
         assert_eq!(why.paths.len(), 1);
         assert!(why.paths[0].reaches_root);
         let names: Vec<&str> = why.paths[0].nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["beta", "alpha"]);
+
+        // State reader must not open or parse root package.json.
+        std::fs::write(dir.join("package.json"), "{invalid root json").unwrap();
+        let state_with_bad_root = read_yarn_classic_state(&dir).await.unwrap();
+        assert_eq!(state_with_bad_root, state);
+        assert!(matches!(
+            read_yarn_classic_graph(&dir).await,
+            Err(ReaderError::Json(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

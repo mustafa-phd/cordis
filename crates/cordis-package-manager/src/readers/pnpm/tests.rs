@@ -149,7 +149,9 @@ async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
     )
     .unwrap();
 
+    let hoisted_state = read_pnpm_hoisted_state(&hoisted_dir).await.unwrap();
     let hoisted_graph = read_pnpm_hoisted_graph(&hoisted_dir).await.unwrap();
+    assert_eq!(hoisted_state, hoisted_graph.state);
     let hoisted_idx = crate::state::PackageIndex::from_graph(hoisted_graph);
     let hoisted_why = hoisted_idx.why("beta");
     assert_eq!(hoisted_why.paths.len(), 1);
@@ -160,6 +162,15 @@ async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
         .map(|n| n.name.as_str())
         .collect();
     assert_eq!(hoisted_names, vec!["beta", "alpha"]);
+
+    // State reader must not open or parse root package.json.
+    std::fs::write(hoisted_dir.join("package.json"), "{invalid root json").unwrap();
+    let hoisted_state_bad_root = read_pnpm_hoisted_state(&hoisted_dir).await.unwrap();
+    assert_eq!(hoisted_state_bad_root, hoisted_state);
+    assert!(matches!(
+        read_pnpm_hoisted_graph(&hoisted_dir).await,
+        Err(crate::readers::ReaderError::Json(_))
+    ));
     let _ = std::fs::remove_dir_all(&hoisted_dir);
 
     // 2. Isolated graph
@@ -184,7 +195,9 @@ async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
     )
     .unwrap();
 
+    let isolated_state = read_pnpm_isolated_state(&isolated_dir).await.unwrap();
     let isolated_graph = read_pnpm_isolated_graph(&isolated_dir).await.unwrap();
+    assert_eq!(isolated_state, isolated_graph.state);
     let isolated_idx = crate::state::PackageIndex::from_graph(isolated_graph);
     let isolated_why = isolated_idx.why("beta");
     assert_eq!(isolated_why.paths.len(), 1);
@@ -195,6 +208,23 @@ async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
         .map(|n| n.name.as_str())
         .collect();
     assert_eq!(isolated_names, vec!["beta", "alpha"]);
+
+    // When importers lacks root '.', graph falls back to root package.json while state skips it.
+    std::fs::write(
+        isolated_dir.join("node_modules/.pnpm/lock.yaml"),
+        "snapshots:\n  alpha@1.0.0:\n    dependencies:\n      beta: 2.0.0\n  beta@2.0.0: {}\n",
+    )
+    .unwrap();
+    std::fs::write(isolated_dir.join("package.json"), "{invalid root json").unwrap();
+    let isolated_state_no_importers = read_pnpm_isolated_state(&isolated_dir).await.unwrap();
+    assert!(
+        isolated_state_no_importers
+            .contains_key("node_modules/.pnpm/alpha@1.0.0/node_modules/alpha")
+    );
+    assert!(matches!(
+        read_pnpm_isolated_graph(&isolated_dir).await,
+        Err(crate::readers::ReaderError::Json(_))
+    ));
     let _ = std::fs::remove_dir_all(&isolated_dir);
 }
 

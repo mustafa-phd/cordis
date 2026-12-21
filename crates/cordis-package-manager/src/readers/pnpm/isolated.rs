@@ -40,16 +40,17 @@ enum LinkSpec {
     },
 }
 
-/// Read the install state of a pnpm isolated layout from `node_modules/.modules.yaml`,
-/// `node_modules/.pnpm/lock.yaml`, and `node_modules/.pnpm-workspace-state-v1.json`.
-pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, ReaderError> {
-    Ok(read_pnpm_isolated_graph(root).await?.state)
+struct PnpmIsolatedCore {
+    real_root: PathBuf,
+    state: InstallState,
+    root_dependencies: Vec<String>,
+    edges: Vec<(String, String)>,
 }
 
-/// Read the install state and dependency graph of a pnpm isolated layout from
-/// `node_modules/.modules.yaml`, `node_modules/.pnpm/lock.yaml`,
-/// `node_modules/.pnpm-workspace-state-v1.json`, and root `package.json`.
-pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+async fn read_pnpm_isolated_core(
+    root: &Path,
+    collect_graph: bool,
+) -> Result<Option<PnpmIsolatedCore>, ReaderError> {
     let real_root = realpath(root)
         .await
         .unwrap_or_else(|_| normalize_lexical(root));
@@ -64,7 +65,7 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
         },)?;
 
     let Some(lock) = lock else {
-        return Ok(InstallGraph::default());
+        return Ok(None);
     };
 
     let version: Option<String> = if let Some(ref m) = modules {
@@ -145,11 +146,12 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
                                 dir: &Path,
                                 alias: &str,
                                 reference: Option<&str>,
-                                store: &mut VirtualStore|
+                                store: &mut VirtualStore,
+                                need_loc: bool|
      -> Option<String> {
         let reference = reference?;
         if let Some(rel) = reference.strip_prefix("link:") {
-            let loc_rel = relative_posix(&real_root, &location);
+            let loc_rel = need_loc.then(|| relative_posix(&real_root, &location));
             pending.push((
                 location,
                 LinkSpec::Linked {
@@ -157,18 +159,19 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
                     alias: alias.to_string(),
                 },
             ));
-            Some(loc_rel)
+            loc_rel
         } else {
             let dep_path = ref_to_relative(reference, alias);
             if let Some(entry) = store.get_entry(&dep_path) {
-                let target_rel = relative_posix(&real_root, Path::new(&entry.target.realpath));
+                let target_rel =
+                    need_loc.then(|| relative_posix(&real_root, Path::new(&entry.target.realpath)));
                 pending.push((
                     location,
                     LinkSpec::StoreTarget {
                         target: entry.target,
                     },
                 ));
-                Some(target_rel)
+                target_rel
             } else {
                 None
             }
@@ -182,7 +185,7 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
 
     for (id, importer) in importers {
         let dir = resolve_path(&real_root, id);
-        let is_root_importer = id == ".";
+        let track_root = collect_graph && id == ".";
         for &field in &importer_fields {
             let Some(deps) = importer.get(field).and_then(YamlValue::as_map) else {
                 continue;
@@ -190,7 +193,7 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
             for (alias, dep_val) in deps {
                 let location = dir.join("node_modules").join(alias);
                 if filtered {
-                    if is_root_importer {
+                    if track_root {
                         root_dependencies.push(relative_posix(&real_root, &location));
                     }
                     pending.push((
@@ -206,8 +209,8 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
                     alias,
                     reference_of(dep_val),
                     &mut store,
-                ) && is_root_importer
-                {
+                    track_root,
+                ) {
                     root_dependencies.push(target_loc);
                 }
             }
@@ -220,7 +223,7 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
                 continue;
             };
             let self_path = PathBuf::from(&entry.target.realpath);
-            let parent_loc = relative_posix(&real_root, &self_path);
+            let parent_loc = collect_graph.then(|| relative_posix(&real_root, &self_path));
             pending.push((self_path, LinkSpec::Direct(entry.target.clone())));
             for &field in &snapshot_fields {
                 let Some(deps) = snapshot.get(field).and_then(YamlValue::as_map) else {
@@ -238,7 +241,9 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
                         alias,
                         ref_val.as_str(),
                         &mut store,
-                    ) {
+                        collect_graph,
+                    ) && let Some(ref parent_loc) = parent_loc
+                    {
                         edges.push((parent_loc.clone(), child_loc));
                     }
                 }
@@ -422,6 +427,37 @@ pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, Reade
         let (location, target) = item;
         insert_isolated_target(&mut state, &real_root, &location, target);
     }
+
+    Ok(Some(PnpmIsolatedCore {
+        real_root,
+        state,
+        root_dependencies,
+        edges,
+    }))
+}
+
+/// Read the install state of a pnpm isolated layout from `node_modules/.modules.yaml`,
+/// `node_modules/.pnpm/lock.yaml`, and `node_modules/.pnpm-workspace-state-v1.json`.
+pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_pnpm_isolated_core(root, false)
+        .await?
+        .map(|core| core.state)
+        .unwrap_or_default())
+}
+
+/// Read the install state and dependency graph of a pnpm isolated layout from
+/// `node_modules/.modules.yaml`, `node_modules/.pnpm/lock.yaml`,
+/// `node_modules/.pnpm-workspace-state-v1.json`, and root `package.json`.
+pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+    let Some(PnpmIsolatedCore {
+        real_root,
+        state,
+        mut root_dependencies,
+        edges,
+    }) = read_pnpm_isolated_core(root, true).await?
+    else {
+        return Ok(InstallGraph::default());
+    };
 
     // Merge root package.json direct dependencies as fallback when importers lacks entries.
     if root_dependencies.is_empty() {

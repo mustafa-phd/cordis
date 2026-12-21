@@ -9,18 +9,20 @@ use crate::yaml::YamlValue;
 
 use super::patterns::{DEPENDENCY_FIELDS, SNAPSHOT_FIELDS, read_records, reference_of};
 
-/// Read the install state of a pnpm hoisted layout from `node_modules/.modules.yaml`.
-pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, ReaderError> {
-    Ok(read_pnpm_hoisted_graph(root).await?.state)
+struct PnpmHoistedCore {
+    state: InstallState,
+    lock: YamlValue,
+    hoisted_dep_paths: Vec<(String, String)>,
 }
 
-/// Read the install state and dependency graph of a pnpm hoisted layout from
-/// `node_modules/.modules.yaml`, `node_modules/.pnpm/lock.yaml`, and root `package.json`.
-pub async fn read_pnpm_hoisted_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+async fn read_pnpm_hoisted_core(
+    root: &Path,
+    collect_graph_inputs: bool,
+) -> Result<Option<PnpmHoistedCore>, ReaderError> {
     let mut state = InstallState::new();
     let (modules, lock) = read_records(root).await?;
     let Some(modules) = modules else {
-        return Ok(InstallGraph::default());
+        return Ok(None);
     };
     let lock = lock.unwrap_or(YamlValue::Null);
     let locate = Locator::new(root).await;
@@ -74,7 +76,9 @@ pub async fn read_pnpm_hoisted_graph(root: &Path) -> Result<InstallGraph, Reader
                     let Some(location) = loc_val.as_str() else {
                         continue;
                     };
-                    hoisted_dep_paths.push((dep_path.clone(), location.to_string()));
+                    if collect_graph_inputs {
+                        hoisted_dep_paths.push((dep_path.clone(), location.to_string()));
+                    }
                     items.push(PnpmHoistedItem::Hoisted {
                         location: location.to_string(),
                         name: name.clone(),
@@ -163,6 +167,33 @@ pub async fn read_pnpm_hoisted_graph(root: &Path) -> Result<InstallGraph, Reader
     {
         state.insert(location, pkg);
     }
+
+    Ok(Some(PnpmHoistedCore {
+        state,
+        lock,
+        hoisted_dep_paths,
+    }))
+}
+
+/// Read the install state of a pnpm hoisted layout from `node_modules/.modules.yaml`.
+pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_pnpm_hoisted_core(root, false)
+        .await?
+        .map(|core| core.state)
+        .unwrap_or_default())
+}
+
+/// Read the install state and dependency graph of a pnpm hoisted layout from
+/// `node_modules/.modules.yaml`, `node_modules/.pnpm/lock.yaml`, and root `package.json`.
+pub async fn read_pnpm_hoisted_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+    let Some(PnpmHoistedCore {
+        state,
+        lock,
+        hoisted_dep_paths,
+    }) = read_pnpm_hoisted_core(root, true).await?
+    else {
+        return Ok(InstallGraph::default());
+    };
 
     let mut root_dep_names = read_root_dependency_names(root).await?;
     if let Some(importers) = lock.get("importers").and_then(YamlValue::as_map)
