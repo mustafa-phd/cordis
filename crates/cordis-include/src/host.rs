@@ -687,6 +687,17 @@ fn parse_decl_inject(decl: &ConfigValue) -> Inject {
     inject
 }
 
+fn extract_group_items(decl: &ConfigValue) -> Vec<ConfigValue> {
+    match decl.get("config") {
+        Some(ConfigValue::RawValue(inner)) => match inner.as_ref() {
+            ConfigValue::Array(items) => items.clone(),
+            _ => Vec::new(),
+        },
+        Some(ConfigValue::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
 fn spawn_decl_fiber(
     parent_ctx: &Context,
     decl: ConfigValue,
@@ -717,14 +728,6 @@ fn spawn_decl_fiber(
     }
 
     if name == GROUP_NAME {
-        let nested_items = match decl.get("config") {
-            Some(ConfigValue::RawValue(inner)) => match inner.as_ref() {
-                ConfigValue::Array(items) => items.clone(),
-                _ => Vec::new(),
-            },
-            Some(ConfigValue::Array(items)) => items.clone(),
-            _ => Vec::new(),
-        };
         #[cfg(not(target_arch = "wasm32"))]
         let spawner = build_spec_spawner_internal(
             components.clone(),
@@ -734,10 +737,32 @@ fn spawn_decl_fiber(
         #[cfg(target_arch = "wasm32")]
         let spawner =
             build_spec_spawner_with_isolates(components.clone(), Arc::clone(active_isolates));
-        let group_comp = Group::component(spawner);
+        let group_comp = Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
+            let group = Group::new(ctx.clone(), Arc::clone(&spawner));
+            group.reconcile(extract_group_items(&cfg))?;
+            let update_group = group.clone();
+            let _update_sub = ctx.fiber().on_update(move |next_cfg, _next| {
+                let update_group = update_group.clone();
+                Box::pin(async move {
+                    let next_decl = next_cfg
+                        .downcast::<ConfigValue>()
+                        .map_err(|_| CoreError::custom("group update config type mismatch"))?;
+                    update_group.reconcile(extract_group_items(&next_decl))?;
+                    Ok(())
+                })
+            })?;
+            let teardown_group = group.clone();
+            Ok(EffectOutput::async_disposer(move || {
+                Box::pin(async move {
+                    teardown_group.dispose().await;
+                    Ok(())
+                })
+            }))
+        })
+        .with_name(GROUP_NAME);
         return effective_parent.use_component_with(
             group_comp,
-            Arc::new(nested_items),
+            Arc::new(decl),
             FiberOptions::default(),
         );
     }

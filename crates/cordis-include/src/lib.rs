@@ -9,6 +9,7 @@
 //! [`cordis_group::Group`], [`cordis_core::Context`], and [`cordis_fs::Fs`].
 
 pub mod host;
+mod tree;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -16,13 +17,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_config_core::{
-    apply_journal, apply_patches, deep_equal, dump_json, dump_yaml, merge_journal, ChangeValue,
-    ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, HostError, Journal, JournalRecord,
+    apply_journal, apply_patches, dump_json, dump_yaml, merge_journal, ChangeValue, ConfigEngine,
+    ConfigValue, Conflict, DiagnosticWarning, HostError, Journal, JournalRecord,
     LoadReconcileError, ParentTarget, PatchOptions, SpecHostBoundary as _, GROUP_NAME,
 };
-use cordis_core::{format_pending_details, AggregateError, Context, CoreError, FiberState};
+use cordis_core::{
+    format_pending_details, AggregateError, Context, CoreError, FiberState, PendingDiagnostic,
+};
 use cordis_fs::{
-    AccessMode, Fs, FsError, FsErrorCode, PathInput, RemoveOptions, WatchOptions, Watcher,
+    AccessMode, Fs, FsError, FsErrorCode, PathInput, StatOptions, WatchOptions, Watcher,
     WriteOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -34,9 +37,7 @@ pub use host::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{build_spec_spawner_with_wasm, ActiveWasmPlugin, WasmPluginTable};
-
-const RENAME_RETRIES: usize = 10;
-const RENAME_BACKOFF_MS: u64 = 20;
+use tree::{ActiveTree, IncrementalOutcome};
 
 /// Supported on-disk configuration file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,12 +153,12 @@ impl From<AggregateError> for IncludeError {
     }
 }
 
-use cordis_core::sleep_ms;
-
 struct IncludeInner {
     engine: ConfigEngine,
     host: NativeSpecHost,
+    active_tree: ActiveTree,
     cached_content: Option<String>,
+    cached_version: Option<String>,
     patches: Vec<PatchOptions>,
     conflicts: Vec<Conflict>,
     warnings: Vec<DiagnosticWarning>,
@@ -175,7 +176,6 @@ struct IncludeState {
     format: ConfigFormat,
     dirty_read: AtomicBool,
     dirty_write: AtomicBool,
-    write_seq: AtomicU64,
     stale_retries: AtomicU64,
     #[cfg(not(target_arch = "wasm32"))]
     watch_notify: Arc<tokio::sync::Notify>,
@@ -320,7 +320,6 @@ impl Include {
             format,
             dirty_read: AtomicBool::new(false),
             dirty_write: AtomicBool::new(false),
-            write_seq: AtomicU64::new(1),
             stale_retries: AtomicU64::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             watch_notify: Arc::clone(&watch_notify),
@@ -329,7 +328,9 @@ impl Include {
             inner: Mutex::new(IncludeInner {
                 engine,
                 host,
+                active_tree: ActiveTree::new(),
                 cached_content: None,
+                cached_version: None,
                 patches: config.patches,
                 conflicts: Vec::new(),
                 warnings: Vec::new(),
@@ -419,8 +420,8 @@ impl Include {
             .inner
             .lock()
             .unwrap()
-            .engine
-            .effective_tree()
+            .active_tree
+            .entries()
             .to_vec()
     }
 
@@ -458,11 +459,13 @@ impl Include {
             let IncludeInner {
                 engine,
                 host,
+                active_tree,
                 conflicts,
                 warnings,
                 ..
             } = &mut *inner;
             let res = engine.load_and_reconcile(&content, host)?;
+            active_tree.rebuild(res.effective_tree);
             conflicts.extend(res.conflicts);
             warnings.extend(res.warnings);
         }
@@ -483,17 +486,33 @@ impl Include {
         }
         {
             let mut inner = self.state.inner.lock().unwrap();
-            merge_journal(
-                inner.engine.journal_mut(),
-                &id,
-                JournalRecord::Upsert {
-                    created: true,
-                    parent,
-                    position,
-                    changes,
-                },
-            );
-            Self::apply_in_memory_locked(&mut inner)?;
+            let needs_fallback =
+                matches!(inner.engine.journal().get(&id), Some(JournalRecord::Remove))
+                    || inner.active_tree.contains(&id);
+            let record = JournalRecord::Upsert {
+                created: true,
+                parent,
+                position,
+                changes,
+            };
+            if needs_fallback {
+                merge_journal(inner.engine.journal_mut(), &id, record);
+                Self::rebuild_in_memory_locked(&mut inner)?;
+            } else {
+                let outcome = match &record {
+                    JournalRecord::Upsert {
+                        parent,
+                        position,
+                        changes,
+                        ..
+                    } => inner
+                        .active_tree
+                        .apply_upsert(&id, changes, parent, *position),
+                    JournalRecord::Remove => unreachable!(),
+                };
+                merge_journal(inner.engine.journal_mut(), &id, record);
+                Self::finish_incremental_locked(&mut inner, outcome)?;
+            }
         }
         self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(id)
@@ -511,17 +530,36 @@ impl Include {
         let id = id.into();
         {
             let mut inner = self.state.inner.lock().unwrap();
-            merge_journal(
-                inner.engine.journal_mut(),
-                &id,
-                JournalRecord::Upsert {
-                    created: false,
-                    parent,
-                    position,
-                    changes,
-                },
-            );
-            Self::apply_in_memory_locked(&mut inner)?;
+            let prev_record = inner.engine.journal().get(&id);
+            let needs_fallback = matches!(prev_record, Some(JournalRecord::Remove))
+                || (matches!(
+                    prev_record,
+                    Some(JournalRecord::Upsert { created: true, .. })
+                ) && matches!(&parent, ParentTarget::Group(g) if !inner.active_tree.contains(g)));
+            let record = JournalRecord::Upsert {
+                created: false,
+                parent,
+                position,
+                changes,
+            };
+            if needs_fallback {
+                merge_journal(inner.engine.journal_mut(), &id, record);
+                Self::rebuild_in_memory_locked(&mut inner)?;
+            } else {
+                let outcome = match &record {
+                    JournalRecord::Upsert {
+                        parent,
+                        position,
+                        changes,
+                        ..
+                    } => inner
+                        .active_tree
+                        .apply_upsert(&id, changes, parent, *position),
+                    JournalRecord::Remove => unreachable!(),
+                };
+                merge_journal(inner.engine.journal_mut(), &id, record);
+                Self::finish_incremental_locked(&mut inner, outcome)?;
+            }
         }
         self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(())
@@ -534,7 +572,8 @@ impl Include {
         {
             let mut inner = self.state.inner.lock().unwrap();
             merge_journal(inner.engine.journal_mut(), &id, JournalRecord::Remove);
-            Self::apply_in_memory_locked(&mut inner)?;
+            let outcome = inner.active_tree.apply_remove(&id);
+            Self::finish_incremental_locked(&mut inner, outcome)?;
         }
         self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(())
@@ -587,40 +626,47 @@ impl Include {
     /// Return structured dependency-injection diagnostics for all managed specs currently
     /// in [`FiberState::Pending`].
     pub fn pending_specs(&self) -> Vec<PendingSpecDiagnostic> {
-        let (effective_tree, children) = {
+        let pending_children: Vec<(String, String, cordis_core::Fiber)> = {
             let inner = self.state.inner.lock().unwrap();
-            (
-                inner.engine.effective_tree().to_vec(),
-                inner.host.group().children(),
-            )
+            inner
+                .host
+                .group()
+                .children()
+                .into_iter()
+                .filter_map(|(id, fiber)| {
+                    if fiber.state() != FiberState::Pending {
+                        return None;
+                    }
+                    let decl_name = inner
+                        .active_tree
+                        .root_decl_name(&id)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if decl_name == GROUP_NAME {
+                        return None;
+                    }
+                    Some((id, decl_name, fiber))
+                })
+                .collect()
         };
 
-        let decl_names: HashMap<&str, &str> = effective_tree
-            .iter()
-            .filter_map(|entry| {
-                let id = entry.get("id").and_then(ConfigValue::as_str)?;
-                let name = entry
-                    .get("name")
-                    .and_then(ConfigValue::as_str)
-                    .unwrap_or_default();
-                Some((id, name))
-            })
+        if pending_children.is_empty() {
+            return Vec::new();
+        }
+
+        let components = self.state.ctx.components();
+        let mut by_fiber: HashMap<u64, PendingDiagnostic> = components
+            .get_pending_diagnostics()
+            .into_iter()
+            .map(|diag| (diag.fiber_id, diag))
             .collect();
 
-        let mut results = Vec::new();
-        for (id, fiber) in children {
-            if fiber.state() != FiberState::Pending {
-                continue;
-            }
-            let decl_name = decl_names
-                .get(id.as_str())
-                .copied()
-                .unwrap_or_default()
-                .to_owned();
-            if decl_name == GROUP_NAME {
-                continue;
-            }
-            if let Some(diag) = self.state.ctx.components().get_pending_diagnostic(&fiber) {
+        let mut results = Vec::with_capacity(pending_children.len());
+        for (id, decl_name, fiber) in pending_children {
+            let diag = by_fiber
+                .remove(&fiber.id())
+                .or_else(|| components.get_pending_diagnostic(&fiber));
+            if let Some(diag) = diag {
                 let details = format_pending_details(
                     &diag.missing,
                     Some(&diag.suggestions),
@@ -709,7 +755,7 @@ impl Include {
                     return Err(IncludeError::NotFound(self.state.url.as_str().to_owned()));
                 };
                 let text = self.dump_declarations(&initial_decls)?;
-                self.write_atomic(&text, None).await?;
+                self.write_atomic(&text, None, None).await?;
                 self.read_and_reconcile().await
             }
             Err(err) => Err(err),
@@ -717,6 +763,16 @@ impl Include {
     }
 
     async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
+        let version = self
+            .state
+            .fs
+            .stat(
+                PathInput::from(self.state.url.clone()),
+                StatOptions::default(),
+            )
+            .await
+            .ok()
+            .and_then(|stats| stats.version);
         let content = self
             .state
             .fs
@@ -727,18 +783,23 @@ impl Include {
         let should_write_after = {
             let mut inner = self.state.inner.lock().unwrap();
             if inner.cached_content.as_deref() == Some(content.as_str()) {
+                inner.cached_version = version;
                 return Ok(());
             }
             let IncludeInner {
                 engine,
                 host,
+                active_tree,
                 cached_content,
+                cached_version,
                 conflicts,
                 warnings,
                 ..
             } = &mut *inner;
             let res = engine.load_and_reconcile(&content, host)?;
+            active_tree.rebuild(res.effective_tree);
             *cached_content = Some(content);
+            *cached_version = version;
             conflicts.extend(res.conflicts);
             warnings.extend(res.warnings);
             warnings.extend(host.take_warnings());
@@ -751,7 +812,28 @@ impl Include {
         Ok(())
     }
 
-    fn apply_in_memory_locked(inner: &mut IncludeInner) -> Result<(), IncludeError> {
+    fn finish_incremental_locked(
+        inner: &mut IncludeInner,
+        outcome: IncrementalOutcome,
+    ) -> Result<(), IncludeError> {
+        match outcome {
+            IncrementalOutcome::Applied { actions, warnings } => {
+                inner.warnings.extend(warnings);
+                if !actions.is_empty() {
+                    if let Err(err) = inner.host.apply_group_actions(&actions) {
+                        // Resync active_tree from live group state so state never drifts.
+                        let live_tree = inner.host.group().config();
+                        inner.active_tree.rebuild(live_tree);
+                        return Err(err.into());
+                    }
+                }
+                Ok(())
+            }
+            IncrementalOutcome::Fallback => Self::rebuild_in_memory_locked(inner),
+        }
+    }
+
+    fn rebuild_in_memory_locked(inner: &mut IncludeInner) -> Result<(), IncludeError> {
         let base = inner.engine.base_data().to_vec();
         let patch_res = apply_patches(&base, &inner.patches);
         inner.warnings.extend(patch_res.warnings);
@@ -762,18 +844,23 @@ impl Include {
         let prev_tree = inner.host.group().config();
         let actions = cordis_config_core::diff_group(&prev_tree, &next_tree);
         if !actions.is_empty() {
-            inner.host.apply_group_actions(&actions)?;
+            if let Err(err) = inner.host.apply_group_actions(&actions) {
+                let live_tree = inner.host.group().config();
+                inner.active_tree.rebuild(live_tree);
+                return Err(err.into());
+            }
         }
+        inner.active_tree.rebuild(next_tree);
         Ok(())
     }
 
     async fn write_pending_journal(&self) -> Result<(), IncludeError> {
-        let expected = {
+        let (expected, expected_version) = {
             let inner = self.state.inner.lock().unwrap();
             if inner.engine.journal().is_empty() {
                 return Ok(());
             }
-            inner.cached_content.clone()
+            (inner.cached_content.clone(), inner.cached_version.clone())
         };
         let Some(expected) = expected else {
             return Ok(());
@@ -804,10 +891,7 @@ impl Include {
         let (batch, routed_data, routed_patches, patched, unchanged) = {
             let mut inner = self.state.inner.lock().unwrap();
             let route = inner.engine.route_pending_journal();
-            let unchanged = deep_equal(
-                &ConfigValue::Array(route.data.clone()),
-                &ConfigValue::Array(inner.engine.base_data().to_vec()),
-            );
+            let unchanged = route.data.as_slice() == inner.engine.base_data();
             inner.warnings.extend(route.warnings);
             let batch: Journal = std::mem::take(inner.engine.journal_mut());
             (batch, route.data, route.patches, route.patched, unchanged)
@@ -822,7 +906,7 @@ impl Include {
 
         let text = self.dump_declarations(&routed_data)?;
 
-        // Check write permission before atomic rename (POSIX rename can overwrite read-only files).
+        // Check write permission before atomic save (POSIX rename can overwrite read-only files).
         if let Err(err) = self
             .state
             .fs
@@ -833,8 +917,24 @@ impl Include {
             return Err(IncludeError::Fs(err));
         }
 
-        match self.write_atomic(&text, Some(&expected)).await {
-            Ok(()) => {
+        match self
+            .write_atomic(&text, Some(&expected), expected_version.as_deref())
+            .await
+        {
+            Ok(written_version) => {
+                let next_version = match written_version {
+                    Some(v) => Some(v),
+                    None => self
+                        .state
+                        .fs
+                        .stat(
+                            PathInput::from(self.state.url.clone()),
+                            StatOptions::default(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|stats| stats.version),
+                };
                 let mut inner = self.state.inner.lock().unwrap();
                 if patched {
                     inner.patches = routed_patches.clone();
@@ -843,13 +943,17 @@ impl Include {
                 let IncludeInner {
                     engine,
                     host,
+                    active_tree,
                     cached_content,
+                    cached_version,
                     conflicts,
                     warnings,
                     ..
                 } = &mut *inner;
                 let res = engine.load_and_reconcile(&text, host)?;
+                active_tree.rebuild(res.effective_tree);
                 *cached_content = Some(text);
+                *cached_version = next_version;
                 conflicts.extend(res.conflicts);
                 warnings.extend(res.warnings);
                 Ok(())
@@ -877,93 +981,65 @@ impl Include {
         *inner.engine.journal_mut() = batch;
     }
 
-    async fn write_atomic(&self, text: &str, expected: Option<&str>) -> Result<(), IncludeError> {
-        let seq = self.state.write_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".cordis-{seq:012x}.tmp");
-        let tmp_url = self
-            .state
-            .url
-            .join(&tmp_name)
-            .map_err(|err| IncludeError::InvalidConfig(err.to_string()))?;
-
-        let write_res = self
+    async fn write_atomic(
+        &self,
+        text: &str,
+        expected_content: Option<&str>,
+        expected_version: Option<&str>,
+    ) -> Result<Option<String>, IncludeError> {
+        let file = self
             .state
             .fs
-            .file(PathInput::from(tmp_url.clone()))?
-            .write(text, WriteOptions::default())
-            .await;
+            .file(PathInput::from(self.state.url.clone()))?;
 
-        if let Err(err) = write_res {
-            let _ = self
-                .state
-                .fs
-                .remove(
-                    PathInput::from(tmp_url),
-                    RemoveOptions {
-                        force: true,
-                        recursive: false,
+        if let Some(version) = expected_version {
+            match file
+                .write(
+                    text,
+                    WriteOptions {
+                        atomic: true,
+                        if_match: Some(version.to_owned()),
+                        ..WriteOptions::default()
                     },
-                )
-                .await;
-            return Err(IncludeError::Fs(err));
-        }
-
-        for attempt in 0..=RENAME_RETRIES {
-            if let Some(expected_content) = expected {
-                let current = self
-                    .state
-                    .fs
-                    .file(PathInput::from(self.state.url.clone()))?
-                    .text(None)
-                    .await
-                    .ok();
-                if current.as_deref() != Some(expected_content) {
-                    let _ = self
-                        .state
-                        .fs
-                        .remove(
-                            PathInput::from(tmp_url),
-                            RemoveOptions {
-                                force: true,
-                                recursive: false,
-                            },
-                        )
-                        .await;
-                    return Err(IncludeError::StaleWrite);
-                }
-            }
-
-            match self
-                .state
-                .fs
-                .rename(
-                    PathInput::from(tmp_url.clone()),
-                    PathInput::from(self.state.url.clone()),
                 )
                 .await
             {
-                Ok(()) => return Ok(()),
-                Err(err) if err.code == FsErrorCode::Busy && attempt < RENAME_RETRIES => {
-                    sleep_ms(RENAME_BACKOFF_MS * (attempt as u64 + 1)).await;
+                Ok(res) => return Ok(res.version),
+                Err(err) if err.code == FsErrorCode::VersionMismatch => {
+                    return Err(IncludeError::StaleWrite);
                 }
-                Err(err) => {
-                    let _ = self
-                        .state
-                        .fs
-                        .remove(
-                            PathInput::from(tmp_url),
-                            RemoveOptions {
-                                force: true,
-                                recursive: false,
-                            },
-                        )
-                        .await;
-                    return Err(IncludeError::Fs(err));
+                Err(err) if err.code == FsErrorCode::NotSupported => {
+                    // Provider does not support conditional `if_match` writes; fall back to
+                    // content-based stale check + unconditional atomic write below.
                 }
+                Err(err) => return Err(IncludeError::Fs(err)),
             }
         }
 
-        unreachable!("rename loop always returns")
+        if let Some(expected) = expected_content {
+            let current = file.text(None).await.ok();
+            if current.as_deref() != Some(expected) {
+                return Err(IncludeError::StaleWrite);
+            }
+        }
+
+        let res = file
+            .write(
+                text,
+                WriteOptions {
+                    atomic: true,
+                    ..WriteOptions::default()
+                },
+            )
+            .await
+            .map_err(|err| {
+                if err.code == FsErrorCode::VersionMismatch {
+                    IncludeError::StaleWrite
+                } else {
+                    IncludeError::Fs(err)
+                }
+            })?;
+        Ok(res.version)
     }
 
     fn dump_declarations(&self, data: &[ConfigValue]) -> Result<String, IncludeError> {
@@ -1749,6 +1825,656 @@ mod tests {
         include.settle().await.unwrap();
         assert_eq!(v1_disposed.load(Ordering::SeqCst), 2);
         assert_eq!(v2_disposed.load(Ordering::SeqCst), 1);
+
+        include.dispose().await.unwrap();
+    }
+
+    /// Helper that computes the ground-truth effective tree via full `apply_patches` + `apply_journal`.
+    fn full_replay_tree(include: &Include) -> Vec<ConfigValue> {
+        let inner = include.state.inner.lock().unwrap();
+        let base = inner.engine.base_data().to_vec();
+        let mut tree = apply_patches(&base, &inner.patches).data;
+        let journal = inner.engine.journal().clone();
+        let _ = apply_journal(&mut tree, &journal, |_, _| true);
+        tree
+    }
+
+    #[tokio::test]
+    async fn incremental_mutations_match_full_replay_for_flat_and_nested_ops() {
+        let yaml = r#"- id: a
+  name: demo
+  config:
+    value: 1
+- id: g1
+  name: "@cordisjs/group"
+  config: !!raw
+    - id: g1_child
+      name: demo
+      config:
+        value: 10
+- id: g2
+  name: "@cordisjs/group"
+  config: !!raw
+    - id: g2_child
+      name: demo
+      config:
+        value: 20
+"#;
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml)]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let components = ComponentMap::new();
+        components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+
+        let patch = PatchOptions {
+            id: Some("a".to_owned()),
+            insert: None,
+            name: None,
+            overrides: vec![(
+                "extra".to_owned(),
+                ConfigValue::String("patched".to_owned()),
+            )],
+        };
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                patches: vec![patch],
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 1. Flat create
+        include
+            .create(
+                "b",
+                vec![
+                    (
+                        "name".to_owned(),
+                        ChangeValue::Set(ConfigValue::String("demo".to_owned())),
+                    ),
+                    (
+                        "config".to_owned(),
+                        ChangeValue::Set(ConfigValue::object(vec![(
+                            "value".to_owned(),
+                            ConfigValue::Int(2),
+                        )])),
+                    ),
+                ],
+                ParentTarget::Root,
+                None,
+            )
+            .unwrap();
+        include.ctx().tick().await;
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 2. Flat update + no-op update (should not trigger extra on_update)
+        let seen_before_noop = seen.lock().unwrap().len();
+        include
+            .update(
+                "b",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(2),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        include.ctx().tick().await;
+        assert_eq!(seen.lock().unwrap().len(), seen_before_noop);
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 3. Nested create inside g1
+        include
+            .create(
+                "g1_child2",
+                vec![
+                    (
+                        "name".to_owned(),
+                        ChangeValue::Set(ConfigValue::String("demo".to_owned())),
+                    ),
+                    (
+                        "config".to_owned(),
+                        ChangeValue::Set(ConfigValue::object(vec![(
+                            "value".to_owned(),
+                            ConfigValue::Int(11),
+                        )])),
+                    ),
+                ],
+                ParentTarget::Group("g1".to_owned()),
+                Some(0),
+            )
+            .unwrap();
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 4. Nested update inside g1 + same-parent reorder
+        include
+            .update(
+                "g1_child",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(15),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                Some(0),
+            )
+            .unwrap();
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 5. Parent transfer: root -> group (b -> g1)
+        include
+            .update("b", vec![], ParentTarget::Group("g1".to_owned()), None)
+            .unwrap();
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 6. Parent transfer: group -> group across different roots (b: g1 -> g2)
+        include
+            .update("b", vec![], ParentTarget::Group("g2".to_owned()), Some(0))
+            .unwrap();
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 7. Parent transfer: group -> root (b: g2 -> root)
+        include
+            .update("b", vec![], ParentTarget::Root, Some(0))
+            .unwrap();
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 8. Missing-group warnings on create and transfer (on base entry `a`)
+        let warnings_before = include.warnings().len();
+        include
+            .create(
+                "orphan",
+                vec![(
+                    "name".to_owned(),
+                    ChangeValue::Set(ConfigValue::String("demo".to_owned())),
+                )],
+                ParentTarget::Group("does-not-exist".to_owned()),
+                None,
+            )
+            .unwrap();
+        include
+            .update(
+                "a",
+                vec![],
+                ParentTarget::Group("does-not-exist".to_owned()),
+                None,
+            )
+            .unwrap();
+        let warnings = include.warnings();
+        assert_eq!(warnings.len(), warnings_before + 2);
+        assert!(warnings[warnings_before]
+            .format
+            .contains("cannot place entry"));
+        assert!(warnings[warnings_before + 1]
+            .format
+            .contains("cannot transfer entry"));
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 9. Nested remove + flat remove
+        include.remove("g1_child2").unwrap();
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+
+        // 10. Remove-then-upsert revival of `a` (must restore base + patched `extra` field!)
+        include.remove("a").unwrap();
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+        include
+            .update(
+                "a",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(42),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        let revived_tree = include.effective_tree();
+        assert_eq!(revived_tree, full_replay_tree(&include));
+        let revived_a = revived_tree
+            .iter()
+            .find(|v| v.spec_id() == Some("a"))
+            .expect("revived entry `a` present");
+        assert_eq!(
+            revived_a.get("extra"),
+            Some(&ConfigValue::String("patched".to_owned())),
+            "revival must preserve patched field from base+patches"
+        );
+        assert_eq!(
+            revived_a.get("name"),
+            Some(&ConfigValue::String("demo".to_owned())),
+            "revival must preserve base `name` field"
+        );
+
+        include.settle().await.unwrap();
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incremental_mutations_scale_and_flush_unchanged_without_rewrite() {
+        let mut yaml = String::new();
+        for i in 0..300 {
+            yaml.push_str(&format!(
+                "- id: item-{i:03}\n  name: demo\n  config:\n    value: {i}\n"
+            ));
+        }
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", &yaml)]);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        // Record file version before no-op create+remove cycle.
+        let version_before = fs
+            .stat(
+                PathInput::from("memory:///cordis.yml"),
+                StatOptions::default(),
+            )
+            .await
+            .unwrap()
+            .version;
+
+        // Create and remove a transient entry so routed data == base_data (slice equality fast path).
+        include
+            .create(
+                "transient",
+                vec![(
+                    "name".to_owned(),
+                    ChangeValue::Set(ConfigValue::String("demo".to_owned())),
+                )],
+                ParentTarget::Root,
+                None,
+            )
+            .unwrap();
+        include.remove("transient").unwrap();
+        include.flush().await.unwrap();
+        let version_after_noop = fs
+            .stat(
+                PathInput::from("memory:///cordis.yml"),
+                StatOptions::default(),
+            )
+            .await
+            .unwrap()
+            .version;
+        assert_eq!(
+            version_before, version_after_noop,
+            "unchanged routed data must not rewrite the file"
+        );
+
+        // Perform 300 incremental updates across the 300-entry tree.
+        for i in 0..300 {
+            include
+                .update(
+                    format!("item-{i:03}"),
+                    vec![(
+                        "config".to_owned(),
+                        ChangeValue::Set(ConfigValue::object(vec![(
+                            "value".to_owned(),
+                            ConfigValue::Int(i + 1000),
+                        )])),
+                    )],
+                    ParentTarget::Unchanged,
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(include.effective_tree(), full_replay_tree(&include));
+        include.settle().await.unwrap();
+        include.dispose().await.unwrap();
+    }
+
+    /// Wrapper provider that records `TransferOptions` passed to `write()` and can optionally
+    /// reject conditional `if_match` writes with `FsErrorCode::NotSupported` (plus optionally
+    /// inject a concurrent modification to test the content-based fallback stale check).
+    struct RecordingFs {
+        inner: Arc<MemoryFs>,
+        recorded_writes: Mutex<Vec<cordis_fs::TransferOptions>>,
+        reject_if_match: bool,
+        inject_before_fallback_write: AtomicUsize,
+        target: Url,
+        concurrent_content: Option<String>,
+    }
+
+    impl FsProvider for RecordingFs {
+        fn capabilities(&self) -> cordis_fs::Capabilities {
+            self.inner.capabilities()
+        }
+        fn supported_ops(&self) -> cordis_fs::SupportedOps {
+            self.inner.supported_ops()
+        }
+        fn read(
+            &self,
+            url: Url,
+            options: cordis_fs::ReadOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::ReadResult>> {
+            self.inner.read(url, options)
+        }
+        fn write(
+            &self,
+            url: Url,
+            data: cordis_fs::ByteStream,
+            options: cordis_fs::TransferOptions,
+        ) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+            self.recorded_writes.lock().unwrap().push(options.clone());
+            if self.reject_if_match && options.if_match.is_some() {
+                return Box::pin(async move {
+                    Err(FsError::new(
+                        FsErrorCode::NotSupported,
+                        Some(url),
+                        "conditional write not supported",
+                    ))
+                });
+            }
+            self.inner.write(url, data, options)
+        }
+        fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.remove(url, recursive)
+        }
+        fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.rename(src, dest)
+        }
+        fn access(&self, url: Url, mode: AccessMode) -> BoxFuture<'_, FsResult<()>> {
+            let should_inject = self.concurrent_content.is_some()
+                && mode == AccessMode::Write
+                && url == self.target
+                && self
+                    .inject_before_fallback_write
+                    .fetch_add(1, Ordering::SeqCst)
+                    == 0;
+            Box::pin(async move {
+                self.inner.access(url, mode).await?;
+                if should_inject {
+                    if let Some(ref content) = self.concurrent_content {
+                        self.inner
+                            .write(
+                                self.target.clone(),
+                                cordis_fs::bytes_stream(content.as_bytes().to_vec()),
+                                cordis_fs::TransferOptions::default(),
+                            )
+                            .await?;
+                    }
+                }
+                Ok(())
+            })
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<cordis_fs::Stats>> {
+            self.inner.stat(url, follow)
+        }
+    }
+
+    #[tokio::test]
+    async fn atomic_write_delegates_to_cordis_fs_atomic_and_if_match() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n";
+        let mem = Arc::new(MemoryFs::new());
+        let tree: BTreeMap<String, MemoryTree> =
+            [("cordis.yml".to_owned(), MemoryTree::text(yaml_v1))]
+                .into_iter()
+                .collect();
+        mem.populate("memory:///", &tree).unwrap();
+        let target = Url::parse("memory:///cordis.yml").unwrap();
+        let recorder = Arc::new(RecordingFs {
+            inner: Arc::clone(&mem),
+            recorded_writes: Mutex::new(Vec::new()),
+            reject_if_match: false,
+            inject_before_fallback_write: AtomicUsize::new(0),
+            target,
+            concurrent_content: None,
+        });
+        let fs = Fs::new();
+        let _guard = fs.mount("memory:", Arc::clone(&recorder) as Arc<dyn FsProvider>);
+        std::mem::forget(_guard);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        include
+            .update(
+                "a",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(2),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        include.settle().await.unwrap();
+
+        {
+            let writes = recorder.recorded_writes.lock().unwrap();
+            assert_eq!(writes.len(), 1, "expected a single atomic cordis-fs write");
+            assert!(writes[0].atomic, "write must set atomic: true");
+            assert!(
+                writes[0].if_match.is_some(),
+                "write must pass if_match version tag"
+            );
+        }
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn atomic_write_falls_back_cleanly_when_conditional_write_not_supported() {
+        let yaml_v1 = "- id: a\n  name: demo\n  config:\n    value: 1\n- id: b\n  name: demo\n  config:\n    value: 2\n";
+        let yaml_concurrent = "- id: a\n  name: demo\n  config:\n    value: 55\n- id: b\n  name: demo\n  config:\n    value: 2\n";
+        let mem = Arc::new(MemoryFs::new());
+        let tree: BTreeMap<String, MemoryTree> =
+            [("cordis.yml".to_owned(), MemoryTree::text(yaml_v1))]
+                .into_iter()
+                .collect();
+        mem.populate("memory:///", &tree).unwrap();
+        let target = Url::parse("memory:///cordis.yml").unwrap();
+        let recorder = Arc::new(RecordingFs {
+            inner: Arc::clone(&mem),
+            recorded_writes: Mutex::new(Vec::new()),
+            reject_if_match: true,
+            inject_before_fallback_write: AtomicUsize::new(0),
+            target,
+            concurrent_content: Some(yaml_concurrent.to_owned()),
+        });
+        let fs = Fs::new();
+        let _guard = fs.mount("memory:", Arc::clone(&recorder) as Arc<dyn FsProvider>);
+        std::mem::forget(_guard);
+
+        let components = ComponentMap::new();
+        components.register(
+            "demo",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("demo"),
+        );
+
+        let ctx = Context::new();
+        let include = Include::start(
+            ctx,
+            fs.clone(),
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        include
+            .update(
+                "b",
+                vec![(
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(66),
+                    )])),
+                )],
+                ParentTarget::Unchanged,
+                None,
+            )
+            .unwrap();
+        include.settle().await.unwrap();
+
+        assert_eq!(include.stale_write_retries(), 1);
+        let text = fs
+            .file(PathInput::from("memory:///cordis.yml"))
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap();
+        assert!(text.contains("55"), "concurrent edit preserved: {text}");
+        assert!(
+            text.contains("66"),
+            "fallback atomic write preserved: {text}"
+        );
+
+        {
+            let writes = recorder.recorded_writes.lock().unwrap();
+            assert!(
+                writes.iter().any(|w| w.atomic && w.if_match.is_none()),
+                "fallback must write with atomic: true and if_match: None"
+            );
+        }
+        include.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_specs_batches_multiple_pending_children_and_returns_empty_when_ready() {
+        let yaml = r#"- id: active-1
+  name: ready-comp
+- id: grp
+  name: "@cordisjs/group"
+  config: !!raw []
+- id: p-zeta
+  name: needs-db
+- id: p-alpha
+  name: needs-cache
+"#;
+        let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml)]);
+
+        let ctx = Context::new();
+        ctx.provide_named("database", Arc::new(1u32)).unwrap();
+        ctx.provide_named("cache", Arc::new(2u32)).unwrap();
+
+        let components = ComponentMap::new();
+        components.register(
+            "ready-comp",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("ready-comp"),
+        );
+        components.register(
+            "needs-db",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("needs-db")
+                .with_inject(Inject::from_names(["databse"])),
+        );
+        components.register(
+            "needs-cache",
+            Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+                .with_name("needs-cache")
+                .with_inject(Inject::from_names(["cahce"])),
+        );
+
+        let include = Include::start(
+            ctx.clone(),
+            fs,
+            IncludeConfig {
+                path: "memory:///cordis.yml".to_owned(),
+                ..IncludeConfig::default()
+            },
+            components,
+        )
+        .await
+        .unwrap();
+        include.settle().await.unwrap();
+
+        let pending = include.pending_specs();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id, "p-alpha");
+        assert_eq!(pending[0].name, "needs-cache");
+        assert_eq!(pending[0].missing, vec!["cahce".to_owned()]);
+        assert_eq!(
+            pending[0].suggestions.get("cahce"),
+            Some(&vec!["cache".to_owned()])
+        );
+        assert_eq!(pending[1].id, "p-zeta");
+        assert_eq!(pending[1].name, "needs-db");
+        assert_eq!(pending[1].missing, vec!["databse".to_owned()]);
+        assert_eq!(
+            pending[1].suggestions.get("databse"),
+            Some(&vec!["database".to_owned()])
+        );
+
+        // Verify exact parity with per-fiber `get_pending_diagnostic`.
+        for (id, fiber) in include.children() {
+            if let Some(single) = ctx.components().get_pending_diagnostic(&fiber) {
+                let batched = pending
+                    .iter()
+                    .find(|d| d.id == id)
+                    .expect("pending child present in batched pending_specs");
+                assert_eq!(batched.component, single.name);
+                assert_eq!(batched.missing, single.missing);
+                assert_eq!(batched.suggestions, single.suggestions);
+                assert_eq!(batched.cycle, single.cycle);
+            }
+        }
+
+        // Satisfy both missing services -> pending_specs() takes early-return empty path.
+        ctx.provide_named("databse", Arc::new(3u32)).unwrap();
+        ctx.provide_named("cahce", Arc::new(4u32)).unwrap();
+        include.settle().await.unwrap();
+        assert!(include.pending_specs().is_empty());
 
         include.dispose().await.unwrap();
     }
