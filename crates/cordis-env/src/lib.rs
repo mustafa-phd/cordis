@@ -13,6 +13,7 @@
 pub mod config;
 pub mod loader;
 pub mod parser;
+pub mod units;
 pub mod wire;
 
 pub use config::{
@@ -33,6 +34,7 @@ pub use parser::{
     EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedDotenv, ParsedEnvEntry, expand_env,
     parse_dotenv, parse_dotenv_with_diagnostics,
 };
+pub use units::{ByteSize, ParseUnitError, parse_byte_size, parse_duration};
 pub use wire::{
     ExpandEnvRequest, LoadEnvRequest, ParseDotenvRequest, ResolveEnvFilesRequest,
     ValidateEnvRequest, ValidateEnvResponse, expand_env_bytes, load_env_bytes, parse_dotenv_bytes,

@@ -429,3 +429,146 @@ fn secret_string_redacts_debug_and_display_and_round_trips_postcard() {
     assert_eq!(decoded.expose_secret(), "s3cr3t-v@lue");
     assert_eq!(format!("{decoded:?}"), "[REDACTED]");
 }
+
+#[test]
+fn schema_validation_coerces_duration_and_byte_size_with_defaults_provenance_and_redaction() {
+    use std::time::Duration;
+
+    use cordis_env::ByteSize;
+
+    let mut reader = MemoryFileReader::new();
+    reader.insert(".env", "HTTP_TIMEOUT=1m30s\nMAX_UPLOAD=16MB\n");
+
+    let schema = EnvSchema {
+        fields: BTreeMap::from([
+            (
+                "HTTP_TIMEOUT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Duration,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "MAX_UPLOAD".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::ByteSize,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "IDLE_TIMEOUT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Duration,
+                    required: true,
+                    default: Some("500ms".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "CACHE_LIMIT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::ByteSize,
+                    required: true,
+                    default: Some("4KiB".into()),
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+
+    let cfg = EnvConfig {
+        schema: Some(schema),
+        ..Default::default()
+    };
+
+    let loaded = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap();
+    assert_eq!(
+        loaded.typed.get("HTTP_TIMEOUT"),
+        Some(&EnvCoercedValue::Duration(Duration::from_secs(90)))
+    );
+    assert_eq!(
+        loaded.typed.get("MAX_UPLOAD"),
+        Some(&EnvCoercedValue::ByteSize(ByteSize(16 * 1024 * 1024)))
+    );
+    assert_eq!(
+        loaded.typed.get("IDLE_TIMEOUT"),
+        Some(&EnvCoercedValue::Duration(Duration::from_millis(500)))
+    );
+    assert_eq!(
+        loaded.typed.get("CACHE_LIMIT"),
+        Some(&EnvCoercedValue::ByteSize(ByteSize(4 * 1024)))
+    );
+    assert_eq!(
+        loaded.sources.get("IDLE_TIMEOUT"),
+        Some(&EnvValueSource::SchemaDefault)
+    );
+    assert_eq!(
+        loaded.sources.get("CACHE_LIMIT"),
+        Some(&EnvValueSource::SchemaDefault)
+    );
+
+    // Invalid Duration and ByteSize values report provenance and redact secrets.
+    let mut bad_reader = MemoryFileReader::new();
+    bad_reader.insert(
+        ".env",
+        "HTTP_TIMEOUT=10w\nSECRET_TTL=99secretunit\nMAX_UPLOAD=-5mb\nAPI_TOKEN_LIMIT=5topsecret\n",
+    );
+    let bad_schema = EnvSchema {
+        fields: BTreeMap::from([
+            (
+                "HTTP_TIMEOUT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Duration,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "SECRET_TTL".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Duration,
+                    required: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "MAX_UPLOAD".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::ByteSize,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "API_TOKEN_LIMIT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::ByteSize,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+
+    let err = load_env_with_config(
+        &bad_reader,
+        &BTreeMap::new(),
+        &EnvConfig {
+            schema: Some(bad_schema),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, EnvError::Validation(ref issues) if issues.len() == 4));
+    assert!(msg.contains("[./.env:1]"), "missing line 1: {msg}");
+    assert!(msg.contains("[./.env:2]"), "missing line 2: {msg}");
+    assert!(msg.contains("[./.env:3]"), "missing line 3: {msg}");
+    assert!(msg.contains("[./.env:4]"), "missing line 4: {msg}");
+    assert!(msg.contains("[REDACTED]"), "missing redaction: {msg}");
+    assert!(!msg.contains("99secretunit"), "secret ttl leaked: {msg}");
+    assert!(!msg.contains("5topsecret"), "secret limit leaked: {msg}");
+}

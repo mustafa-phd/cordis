@@ -76,43 +76,42 @@ fn parse_size_bytes(raw_size: &str, full_raw: &str) -> Result<u64, String> {
         ));
     }
 
-    let bytes = trimmed.as_bytes();
-    let split = bytes
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(bytes.len());
-    let (num_part, unit_part) = trimmed.split_at(split);
-    if num_part.is_empty() {
-        return Err(format!(
-            "invalid log rotation policy \"{full_raw}\": missing positive size value"
-        ));
-    }
-    let count = num_part.parse::<u64>().map_err(|_| {
-        format!("invalid log rotation policy \"{full_raw}\": size value overflows u64")
+    let bytes = cordis_env::parse_byte_size(trimmed).map_err(|err| match err {
+        cordis_env::ParseUnitError::Empty => format!(
+            "invalid log rotation policy \"{full_raw}\": size must be a positive integer with optional unit (b, kb, mb, gb)"
+        ),
+        cordis_env::ParseUnitError::Negative | cordis_env::ParseUnitError::MissingValue => {
+            format!("invalid log rotation policy \"{full_raw}\": missing positive size value")
+        }
+        cordis_env::ParseUnitError::UnknownUnit(unit) => format!(
+            "invalid log rotation policy \"{full_raw}\": unknown size unit \"{unit}\" (expected b, kb, mb, or gb)"
+        ),
+        cordis_env::ParseUnitError::Overflow => {
+            format!("invalid log rotation policy \"{full_raw}\": size exceeds maximum u64 bytes")
+        }
     })?;
-    if count == 0 {
+
+    if bytes == 0 {
         return Err(format!(
             "invalid log rotation policy \"{full_raw}\": rotation size must be greater than zero"
         ));
     }
 
-    let multiplier: u64 = if unit_part.is_empty() || unit_part.eq_ignore_ascii_case("b") {
-        1
-    } else if unit_part.eq_ignore_ascii_case("kb") {
-        1024
-    } else if unit_part.eq_ignore_ascii_case("mb") {
-        1024 * 1024
-    } else if unit_part.eq_ignore_ascii_case("gb") {
-        1024 * 1024 * 1024
-    } else {
+    let unit_part = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim();
+    if !unit_part.is_empty()
+        && !unit_part.eq_ignore_ascii_case("b")
+        && !unit_part.eq_ignore_ascii_case("kb")
+        && !unit_part.eq_ignore_ascii_case("mb")
+        && !unit_part.eq_ignore_ascii_case("gb")
+    {
         return Err(format!(
             "invalid log rotation policy \"{full_raw}\": unknown size unit \"{unit_part}\" (expected b, kb, mb, or gb)"
         ));
-    };
+    }
 
-    count.checked_mul(multiplier).ok_or_else(|| {
-        format!("invalid log rotation policy \"{full_raw}\": size exceeds maximum u64 bytes")
-    })
+    Ok(bytes)
 }
 
 /// Configuration for [`FileExporter`].

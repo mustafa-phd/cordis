@@ -1,11 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::parser::{EnvParseDiagnostic, expand_env, parse_dotenv_with_diagnostics};
+use crate::units::{ByteSize, parse_byte_size, parse_duration};
 
 /// Supported value types for schema-validated environment variables.
+///
+/// `postcard` wire discriminants (0-based): `0=String`, `1=Int`, `2=Float`, `3=Bool`,
+/// `4=Duration`, `5=ByteSize`. Appending new variants preserves existing discriminants.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvValueType {
     #[default]
@@ -13,6 +18,8 @@ pub enum EnvValueType {
     Int,
     Float,
     Bool,
+    Duration,
+    ByteSize,
 }
 
 impl fmt::Display for EnvValueType {
@@ -22,17 +29,24 @@ impl fmt::Display for EnvValueType {
             Self::Int => f.write_str("int"),
             Self::Float => f.write_str("float"),
             Self::Bool => f.write_str("bool"),
+            Self::Duration => f.write_str("duration"),
+            Self::ByteSize => f.write_str("byte_size"),
         }
     }
 }
 
 /// Coerced typed value produced by validating an environment variable against [`EnvSchema`].
+///
+/// `postcard` wire discriminants (0-based): `0=String`, `1=Int`, `2=Float`, `3=Bool`,
+/// `4=Duration` (`(secs: u64, nanos: u32)`), `5=ByteSize` (compact varint `u64`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EnvCoercedValue {
     String(String),
     Int(i64),
     Float(f64),
     Bool(bool),
+    Duration(Duration),
+    ByteSize(ByteSize),
 }
 
 /// Validation and coercion rules for a single environment variable.
@@ -674,6 +688,12 @@ pub fn validate_env_with_sources(
             EnvValueType::Bool => parse_bool(&raw).map(EnvCoercedValue::Bool).ok_or_else(|| {
                 format!("invalid bool value {}", format_display_value(&raw, redact))
             }),
+            EnvValueType::Duration => parse_duration(&raw)
+                .map(EnvCoercedValue::Duration)
+                .map_err(|err| err.format_validation_error("duration", &raw, redact)),
+            EnvValueType::ByteSize => parse_byte_size(&raw)
+                .map(|bytes| EnvCoercedValue::ByteSize(ByteSize(bytes)))
+                .map_err(|err| err.format_validation_error("byte_size", &raw, redact)),
         };
 
         match value {

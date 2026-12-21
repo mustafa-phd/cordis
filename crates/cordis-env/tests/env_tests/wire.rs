@@ -229,3 +229,78 @@ fn postcard_wire_explicit_env_file_errors_and_resolve_round_trip() {
     let blank_res: Result<LoadedEnv, EnvError> = postcard::from_bytes(&blank_bytes).unwrap();
     assert!(matches!(blank_res, Err(EnvError::Config(_))));
 }
+
+#[test]
+fn postcard_wire_duration_and_byte_size_round_trip() {
+    use std::time::Duration;
+
+    use cordis_env::ByteSize;
+
+    let schema = EnvSchema {
+        fields: BTreeMap::from([
+            (
+                "REQUEST_TIMEOUT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Duration,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "MAX_PAYLOAD".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::ByteSize,
+                    required: true,
+                    default: Some("8MiB".into()),
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+
+    let validate_bytes = validate_env_bytes(
+        &postcard::to_allocvec(&ValidateEnvRequest {
+            env: BTreeMap::from([("REQUEST_TIMEOUT".into(), "2m15s".into())]),
+            schema: schema.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let validated: Result<ValidateEnvResponse, Vec<EnvValidationIssue>> =
+        postcard::from_bytes(&validate_bytes).unwrap();
+    let response = validated.expect("validate_env_bytes should succeed");
+    assert_eq!(
+        response.typed.get("REQUEST_TIMEOUT"),
+        Some(&EnvCoercedValue::Duration(Duration::from_secs(135)))
+    );
+    assert_eq!(
+        response.typed.get("MAX_PAYLOAD"),
+        Some(&EnvCoercedValue::ByteSize(ByteSize(8 * 1024 * 1024)))
+    );
+
+    let loaded_bytes = load_env_bytes(
+        &postcard::to_allocvec(&LoadEnvRequest {
+            config: EnvConfig {
+                schema: Some(schema),
+                ..Default::default()
+            },
+            process_env: BTreeMap::new(),
+            files: BTreeMap::from([(
+                "./.env".into(),
+                "REQUEST_TIMEOUT=750ms\nMAX_PAYLOAD=16MB\n".into(),
+            )]),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded: Result<LoadedEnv, EnvError> = postcard::from_bytes(&loaded_bytes).unwrap();
+    let loaded = loaded.expect("load_env_bytes should succeed");
+    assert_eq!(
+        loaded.typed.get("REQUEST_TIMEOUT"),
+        Some(&EnvCoercedValue::Duration(Duration::from_millis(750)))
+    );
+    assert_eq!(
+        loaded.typed.get("MAX_PAYLOAD"),
+        Some(&EnvCoercedValue::ByteSize(ByteSize(16 * 1024 * 1024)))
+    );
+}

@@ -548,6 +548,7 @@ dependencies = [
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
+ "cordis-env",
  "postcard",
  "serde",
  "serde_json",
