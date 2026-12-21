@@ -183,7 +183,10 @@ impl WasmHmr {
         (missed, needs_full_reload, latest_seq, rx)
     }
 
-    pub(super) fn emit_event(&self, event: ReloadEvent) -> ReloadEvent {
+    /// Records `event` in the bounded replay buffer, updates HMR status counters, and broadcasts
+    /// the sequenced [`HmrEventEnvelope`] to all live subscribers (including HTTP SSE and
+    /// `application/x-postcard` streams).
+    pub fn publish_event(&self, event: ReloadEvent) -> HmrEventEnvelope {
         match &event {
             ReloadEvent::Reloaded { .. } => {
                 self.inner.reloaded_count.fetch_add(1, Ordering::Relaxed);
@@ -211,7 +214,11 @@ impl WasmHmr {
             }
             shared
         };
-        shared.envelope().event.clone()
+        shared.envelope().clone()
+    }
+
+    pub(super) fn emit_event(&self, event: ReloadEvent) -> ReloadEvent {
+        self.publish_event(event).event
     }
 }
 

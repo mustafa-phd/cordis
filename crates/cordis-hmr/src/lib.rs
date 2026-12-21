@@ -27,7 +27,8 @@ pub mod watcher;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use http::{
-    HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_STATUS_ROUTE, HmrHttpControl, loopback_bind_addr,
+    HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME,
+    HMR_STATUS_ROUTE, HmrHttpControl, JS_CONTENT_TYPE, loopback_bind_addr,
 };
 pub use protocol::{
     DEFAULT_DEBOUNCE, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_REPLAY_BUFFER_CAPACITY,
