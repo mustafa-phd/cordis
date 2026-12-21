@@ -653,3 +653,80 @@ async fn pending_suspense_with_hoisted_head_preserves_closing_tail_truncation_an
     ));
     assert!(chunks[4].contains("<script>$cordisRC(0)</script></body></html>"));
 }
+
+#[tokio::test]
+async fn render_stream_sanitizes_dangerous_attrs_in_shell_and_deferred_chunks() {
+    let page = document(
+        "en",
+        h("head").child(
+            HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "javascript:alert(1)".to_owned(),
+            }
+            .into_html(),
+        ),
+        h("body")
+            .child(
+                h("a")
+                    .attr("href", "javascript:alert(1)")
+                    .attr("onclick", "evil()")
+                    .attr("ONERROR", "evil2()")
+                    .attr("srcdoc", "<script>x</script>")
+                    .attr("class", "shell-link")
+                    .text("shell"),
+            )
+            .child(h("img").attr("src", "vbscript:msgbox(1)").attr(
+                "srcset",
+                "javascript:evil() 1x, https://example.com/safe.png 2x",
+            ))
+            .child(suspense("loading", async {
+                fragment([
+                    h("form")
+                        .attr("action", "data:text/html,<script>1</script>")
+                        .child(h("button").attr("formaction", "JAVASCRIPT:void(0)")),
+                    h("video").attr("poster", "vbscript:evil"),
+                    h("blockquote").attr("cite", "data:text/plain,evil"),
+                    h("object").attr("data", "javascript:evil"),
+                    h("use").attr("xlink:href", "DATA:image/svg+xml,evil"),
+                    h("iframe")
+                        .attr("src", "https://example.com/ok")
+                        .attr("SRCDOC", "<b>blocked</b>")
+                        .attr("onclick", "blocked()"),
+                    h("a").attr("href", "/safe-deferred").text("ok"),
+                ])
+            })),
+    );
+
+    let mut chunks = Vec::new();
+    let mut stream = render_stream(page);
+    while let Some(item) = stream.next().await {
+        chunks.push(item.expect("chunk"));
+    }
+    let full = chunks.concat();
+
+    assert!(!full.contains("onclick"));
+    assert!(!full.contains("ONERROR"));
+    assert!(!full.contains("srcdoc"));
+    assert!(!full.contains("SRCDOC"));
+    assert!(!full.contains("javascript:"));
+    assert!(!full.contains("JAVASCRIPT:"));
+    assert!(!full.contains("vbscript:"));
+    assert!(!full.contains("data:text/html"));
+    assert!(!full.contains("data:text/plain"));
+    assert!(!full.contains("DATA:image/svg+xml"));
+
+    assert!(full.contains(r#"<link rel="stylesheet" href="about:blank">"#));
+    assert!(full.contains(r#"<a href="about:blank" class="shell-link">shell</a>"#));
+    assert!(full.contains(
+        r#"<img src="about:blank" srcset="about:blank 1x, https://example.com/safe.png 2x">"#
+    ));
+    assert!(full.contains(
+        r#"<form action="about:blank"><button formaction="about:blank"></button></form>"#
+    ));
+    assert!(full.contains(r#"<video poster="about:blank"></video>"#));
+    assert!(full.contains(r#"<blockquote cite="about:blank"></blockquote>"#));
+    assert!(full.contains(r#"<object data="about:blank"></object>"#));
+    assert!(full.contains(r#"<use xlink:href="about:blank"></use>"#));
+    assert!(full.contains(r#"<iframe src="https://example.com/ok"></iframe>"#));
+    assert!(full.contains(r#"<a href="/safe-deferred">ok</a>"#));
+}

@@ -214,3 +214,65 @@ fn script_json_and_script_json_raw_emit_safe_application_json_script() {
         r#"<script id="raw-state" type="application/json">{"a":"\u003cb\u003e\u0026\u003c/b\u003e"}</script>"#
     );
 }
+
+#[test]
+fn render_to_string_sanitizes_dangerous_attrs_and_preserves_safe_urls() {
+    let tree = fragment([
+        h("a")
+            .attr("href", "javascript:alert(1)")
+            .attr("onclick", "alert(1)")
+            .attr("ONERROR", "alert(2)")
+            .attr("srcdoc", "<script>evil()</script>")
+            .attr("class", "link")
+            .text("click"),
+        h("img").attr("src", "vbscript:msgbox(1)").attr(
+            "srcset",
+            "javascript:alert(1) 1x, https://cdn.example.com/ok.png 2x, data:text/html,<svg/> 3x",
+        ),
+        h("form")
+            .attr("action", "data:text/html,<script>1</script>")
+            .child(h("button").attr("formaction", "JAVASCRIPT:void(0)")),
+        h("video").attr("poster", "vbscript:evil"),
+        h("blockquote").attr("cite", "data:text/plain,evil"),
+        h("object").attr("data", "javascript:evil"),
+        h("use").attr("xlink:href", "DATA:image/svg+xml,evil"),
+        h("iframe")
+            .attr("src", "https://example.com/embed")
+            .attr("SRCDOC", "<b>nope</b>"),
+        h("a")
+            .attr("href", "/docs/getting-started")
+            .attr("title", "safe")
+            .text("docs"),
+        h("img").attr("srcset", "/img/a.png 480w, https://example.com/b.png 1024w"),
+    ]);
+
+    let rendered = render_sync(tree);
+
+    assert!(!rendered.contains("onclick"));
+    assert!(!rendered.contains("ONERROR"));
+    assert!(!rendered.contains("srcdoc"));
+    assert!(!rendered.contains("SRCDOC"));
+    assert!(!rendered.contains("javascript:"));
+    assert!(!rendered.contains("JAVASCRIPT:"));
+    assert!(!rendered.contains("vbscript:"));
+    assert!(!rendered.contains("data:text/html"));
+    assert!(!rendered.contains("data:text/plain"));
+    assert!(!rendered.contains("DATA:image/svg+xml"));
+
+    assert!(rendered.contains(r#"<a href="about:blank" class="link">click</a>"#));
+    assert!(rendered.contains(
+        r#"<img src="about:blank" srcset="about:blank 1x, https://cdn.example.com/ok.png 2x, about:blank 3x">"#
+    ));
+    assert!(rendered.contains(
+        r#"<form action="about:blank"><button formaction="about:blank"></button></form>"#
+    ));
+    assert!(rendered.contains(r#"<video poster="about:blank"></video>"#));
+    assert!(rendered.contains(r#"<blockquote cite="about:blank"></blockquote>"#));
+    assert!(rendered.contains(r#"<object data="about:blank"></object>"#));
+    assert!(rendered.contains(r#"<use xlink:href="about:blank"></use>"#));
+    assert!(rendered.contains(r#"<iframe src="https://example.com/embed"></iframe>"#));
+    assert!(rendered.contains(r#"<a href="/docs/getting-started" title="safe">docs</a>"#));
+    assert!(
+        rendered.contains(r#"<img srcset="/img/a.png 480w, https://example.com/b.png 1024w">"#)
+    );
+}

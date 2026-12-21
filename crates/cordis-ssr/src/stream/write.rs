@@ -1,11 +1,14 @@
 //! Low-level HTML serialization, size estimation, island opening tags, and streaming node writers.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use futures_util::future::BoxFuture;
 
 use crate::escape::{
-    is_void_tag, valid_name, write_escaped_attr, write_escaped_template, write_escaped_text,
+    is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag,
+    sanitize_srcset_attr, sanitize_url_attr, valid_name, write_escaped_attr,
+    write_escaped_template, write_escaped_text,
 };
 use crate::head::HeadCollector;
 use crate::html::{ClientDirective, Html, SsrError, write_base64};
@@ -164,6 +167,38 @@ pub(super) struct StreamWriteCtx<'a> {
     pub(super) collect_head_tag: bool,
 }
 
+/// Writes sanitized and HTML-escaped element attributes into `out`.
+///
+/// Skips invalid attribute names, drops inline `on*` event handlers and `srcdoc`
+/// attributes in any ASCII case, sanitizes URL-bearing attributes with
+/// [`sanitize_url_attr`], and sanitizes `srcset` attributes with
+/// [`sanitize_srcset_attr`] before escaping.
+pub(super) fn write_sanitized_attrs(
+    attrs: &[(&'static str, Option<Cow<'static, str>>)],
+    out: &mut String,
+) {
+    for (name, value) in attrs {
+        if !valid_name(name) || is_event_handler_attr(name) || is_srcdoc_attr(name) {
+            continue;
+        }
+        out.push(' ');
+        out.push_str(name);
+        if let Some(v) = value {
+            out.push_str("=\"");
+            if is_url_attr(name) {
+                let sanitized = sanitize_url_attr(v);
+                write_escaped_attr(&sanitized, out);
+            } else if is_srcset_attr(name) {
+                let sanitized = sanitize_srcset_attr(v);
+                write_escaped_attr(&sanitized, out);
+            } else {
+                write_escaped_attr(v, out);
+            }
+            out.push('"');
+        }
+    }
+}
+
 /// Writes an [`Html`] tree for streaming shells or deferred `<template>` chunks.
 ///
 /// Each `Suspense` boundary emits an HTML5-safe empty `<template id="cordis-s-{id}" data-cordis-s="{id}"></template>`
@@ -206,18 +241,7 @@ pub(super) fn write_stream_node(html: Html, out: &mut String, ctx: &mut StreamWr
             }
             out.push('<');
             out.push_str(e.tag);
-            for (name, value) in &e.attrs {
-                if !valid_name(name) {
-                    continue;
-                }
-                out.push(' ');
-                out.push_str(name);
-                if let Some(v) = value {
-                    out.push_str("=\"");
-                    write_escaped_attr(v, out);
-                    out.push('"');
-                }
-            }
+            write_sanitized_attrs(&e.attrs, out);
             out.push('>');
             if is_void_tag(e.tag) {
                 return;
@@ -317,18 +341,7 @@ pub(super) fn write_static_fallback(
             }
             out.push('<');
             out.push_str(e.tag);
-            for (name, value) in &e.attrs {
-                if !valid_name(name) {
-                    continue;
-                }
-                out.push(' ');
-                out.push_str(name);
-                if let Some(v) = value {
-                    out.push_str("=\"");
-                    write_escaped_attr(v, out);
-                    out.push('"');
-                }
-            }
+            write_sanitized_attrs(&e.attrs, out);
             out.push('>');
             if is_void_tag(e.tag) {
                 return;
@@ -353,5 +366,77 @@ pub(super) fn write_static_fallback(
         Html::Suspense { fallback, .. } => {
             write_static_fallback(*fallback, out, head_collector);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html::{fragment, h};
+
+    #[test]
+    fn write_static_fallback_sanitizes_attrs_and_preserves_safe_urls() {
+        let tree = fragment([
+            h("a")
+                .attr("href", "javascript:alert(1)")
+                .attr("onclick", "evil()")
+                .attr("ONERROR", "evil2()")
+                .flag("srcdoc")
+                .attr("class", "btn")
+                .text("bad link"),
+            h("iframe")
+                .attr("src", "vbscript:msgbox(1)")
+                .attr("srcdoc", "<script>alert(1)</script>")
+                .attr("SRCDOC", "<b>x</b>"),
+            h("form")
+                .attr("action", "data:text/html,<script>alert(1)</script>")
+                .child(h("button").attr("formaction", "JAVASCRIPT:void(0)")),
+            h("video")
+                .attr("poster", "data:image/svg+xml,<svg/>")
+                .child(h("blockquote").attr("cite", "vbscript:foo")),
+            h("object")
+                .attr("data", "javascript:alert(2)")
+                .child(h("use").attr("xlink:href", "DATA:text/html,hi")),
+            h("img").attr(
+                "srcset",
+                "javascript:alert(1) 1x, https://example.com/ok.png 2x, data:text/html,x 3x",
+            ),
+            h("a")
+                .attr("href", "https://example.com/safe?a=1&b=2")
+                .attr("data-href", "javascript:kept-custom-attr")
+                .text("ok"),
+        ]);
+
+        let mut out = String::new();
+        write_static_fallback(tree, &mut out, None);
+
+        assert!(!out.contains("onclick"));
+        assert!(!out.contains("ONERROR"));
+        assert!(!out.contains("srcdoc"));
+        assert!(!out.contains("SRCDOC"));
+        assert!(!out.contains("javascript:alert"));
+        assert!(!out.contains("JAVASCRIPT:"));
+        assert!(!out.contains("vbscript:"));
+        assert!(!out.contains("data:text/html"));
+        assert!(!out.contains("DATA:text/html"));
+        assert!(!out.contains("data:image/svg+xml"));
+
+        assert!(out.contains(r#"<a href="about:blank" class="btn">bad link</a>"#));
+        assert!(out.contains(r#"<iframe src="about:blank"></iframe>"#));
+        assert!(out.contains(
+            r#"<form action="about:blank"><button formaction="about:blank"></button></form>"#
+        ));
+        assert!(out.contains(
+            r#"<video poster="about:blank"><blockquote cite="about:blank"></blockquote></video>"#
+        ));
+        assert!(out.contains(
+            r#"<object data="about:blank"><use xlink:href="about:blank"></use></object>"#
+        ));
+        assert!(out.contains(
+            r#"<img srcset="about:blank 1x, https://example.com/ok.png 2x, about:blank 3x">"#
+        ));
+        assert!(out.contains(
+            r#"<a href="https://example.com/safe?a=1&amp;b=2" data-href="javascript:kept-custom-attr">ok</a>"#
+        ));
     }
 }

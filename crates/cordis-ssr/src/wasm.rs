@@ -1,9 +1,11 @@
 //! WASM-safe deferred fragment request and response envelopes encoded with
 //! binary `postcard` (no JSON).
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
-use crate::escape::escape_template;
+use crate::escape::{escape_template, sanitize_url_attr};
 use crate::html::{Html, SsrError, fragment, h, raw, style, text};
 
 /// Host-to-WASM-guest request to render a deferred SSR fragment.
@@ -38,7 +40,13 @@ impl HeadElement {
     pub fn into_html(self) -> Html {
         match self {
             Self::Meta { name, content } => h("meta").attr("name", name).attr("content", content),
-            Self::Link { rel, href } => h("link").attr("rel", rel).attr("href", href),
+            Self::Link { rel, href } => {
+                let sanitized_href = match sanitize_url_attr(&href) {
+                    Cow::Borrowed(s) if s == href => href,
+                    sanitized => sanitized.into_owned(),
+                };
+                h("link").attr("rel", rel).attr("href", sanitized_href)
+            }
             Self::Style(css) => style(css),
         }
     }

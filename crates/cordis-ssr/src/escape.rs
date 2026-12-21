@@ -43,6 +43,44 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
 }
 
+/// Classifies URL-bearing HTML/SVG attributes in O(1) time using a length-switched
+/// ASCII case-insensitive matcher (`href`, `src`, `action`, `formaction`, `poster`,
+/// `cite`, `data`, `xlink:href`).
+#[inline]
+pub fn is_url_attr(name: &str) -> bool {
+    match name.len() {
+        3 => name.eq_ignore_ascii_case("src"),
+        4 => {
+            name.eq_ignore_ascii_case("href")
+                || name.eq_ignore_ascii_case("cite")
+                || name.eq_ignore_ascii_case("data")
+        }
+        6 => name.eq_ignore_ascii_case("action") || name.eq_ignore_ascii_case("poster"),
+        10 => name.eq_ignore_ascii_case("formaction") || name.eq_ignore_ascii_case("xlink:href"),
+        _ => false,
+    }
+}
+
+/// Classifies inline HTML/SVG event handler attributes (`on*` in any ASCII case)
+/// in O(1) time without regular expressions.
+#[inline]
+pub fn is_event_handler_attr(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 2 && bytes[0].eq_ignore_ascii_case(&b'o') && bytes[1].eq_ignore_ascii_case(&b'n')
+}
+
+/// Classifies the `iframe` `srcdoc` attribute (ASCII case-insensitive) in O(1) time.
+#[inline]
+pub fn is_srcdoc_attr(name: &str) -> bool {
+    name.len() == 6 && name.eq_ignore_ascii_case("srcdoc")
+}
+
+/// Classifies the `srcset` attribute (ASCII case-insensitive) in O(1) time.
+#[inline]
+pub fn is_srcset_attr(name: &str) -> bool {
+    name.len() == 6 && name.eq_ignore_ascii_case("srcset")
+}
+
 /// Escapes HTML text content (`&`, `<`, `>`).
 ///
 /// Returns `Cow::Borrowed(s)` with zero heap allocation when `s` contains no
@@ -474,6 +512,63 @@ pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attr_classifiers_match_case_insensitively() {
+        for url_attr in [
+            "href",
+            "HREF",
+            "src",
+            "SrC",
+            "action",
+            "ACTION",
+            "formaction",
+            "FormAction",
+            "poster",
+            "POSTER",
+            "cite",
+            "CITE",
+            "data",
+            "DATA",
+            "xlink:href",
+            "XLINK:HREF",
+        ] {
+            assert!(is_url_attr(url_attr), "{url_attr} must be a URL attr");
+        }
+        for non_url in [
+            "class",
+            "id",
+            "srcset",
+            "srcdoc",
+            "data-href",
+            "onclick",
+            "",
+        ] {
+            assert!(!is_url_attr(non_url), "{non_url} must not be a URL attr");
+        }
+
+        for ev in ["onclick", "ONERROR", "OnMouseOver", "onx"] {
+            assert!(is_event_handler_attr(ev), "{ev} must be an event handler");
+        }
+        for non_ev in ["", "o", "on", "ON", "class", "data-onclick"] {
+            assert!(
+                !is_event_handler_attr(non_ev),
+                "{non_ev} must not be an event handler"
+            );
+        }
+
+        for sd in ["srcdoc", "SRCDOC", "SrCdOc"] {
+            assert!(is_srcdoc_attr(sd), "{sd} must be srcdoc");
+        }
+        assert!(!is_srcdoc_attr("src"));
+        assert!(!is_srcdoc_attr("srcset"));
+
+        for ss in ["srcset", "SRCSET", "SrCsEt"] {
+            assert!(is_srcset_attr(ss), "{ss} must be srcset");
+        }
+        assert!(!is_srcset_attr("src"));
+        assert!(!is_srcset_attr("srcdoc"));
+    }
 
     #[test]
     fn sanitize_url_attr_allows_relative_and_safe_schemes_zero_alloc() {

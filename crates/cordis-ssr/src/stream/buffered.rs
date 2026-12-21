@@ -4,13 +4,15 @@ use std::borrow::Cow;
 
 use futures_util::future::{BoxFuture, join_all};
 
-use crate::escape::{is_void_tag, valid_name, write_escaped_attr, write_escaped_text};
+use crate::escape::{is_void_tag, valid_name, write_escaped_text};
 use crate::head::HeadCollector;
 use crate::html::{FALLBACK, Html, SsrError};
 
 use super::options::{ErrorMode, RenderOptions};
 use super::timeout::{RenderDeadline, await_with_timeout, effective_timeout};
-use super::write::{estimate_html_size, splice_head_markup, write_island_open};
+use super::write::{
+    estimate_html_size, splice_head_markup, write_island_open, write_sanitized_attrs,
+};
 
 enum BufferedPiece {
     Static(String),
@@ -79,18 +81,7 @@ fn write_buffered(html: Html, current: &mut String, ctx: &mut BufferedWriteCtx<'
             }
             current.push('<');
             current.push_str(e.tag);
-            for (name, value) in &e.attrs {
-                if !valid_name(name) {
-                    continue;
-                }
-                current.push(' ');
-                current.push_str(name);
-                if let Some(v) = value {
-                    current.push_str("=\"");
-                    write_escaped_attr(v, current);
-                    current.push('"');
-                }
-            }
+            write_sanitized_attrs(&e.attrs, current);
             current.push('>');
             if is_void_tag(e.tag) {
                 return;

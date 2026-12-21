@@ -154,7 +154,7 @@ impl SsrBridge {
             },
             SsrHeadElement::Link { rel, href } => cordis_ssr::HeadElement::Link {
                 rel: rel.clone(),
-                href: href.clone(),
+                href: cordis_ssr::sanitize_url_attr(href).into_owned(),
             },
             SsrHeadElement::Style(css) => cordis_ssr::HeadElement::Style(css.clone()),
         }
