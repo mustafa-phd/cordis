@@ -537,6 +537,11 @@ impl NativeRuntime {
         &self.fs
     }
 
+    /// Returns the active [`WasmPluginLoader`] for this runtime.
+    pub fn wasm_loader(&self) -> &WasmPluginLoader {
+        &self.loader
+    }
+
     /// Returns the active [`Include`] instance managing the entry config file.
     pub fn include(&self) -> &Include {
         &self.include

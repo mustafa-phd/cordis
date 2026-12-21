@@ -406,6 +406,7 @@ dependencies = [
  "cordis-wasm-host",
  "create-cordis",
  "futures-util",
+ "ntex",
  "postcard",
  "serde",
  "sonic-rs",

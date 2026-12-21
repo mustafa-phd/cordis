@@ -429,6 +429,29 @@ pub(super) fn extract_posint_option(
     }
 }
 
+pub(super) fn extract_u16_option(
+    argv: &Argv,
+    key: &str,
+    flag: &str,
+) -> Result<Option<u16>, String> {
+    match argv.options.get(key) {
+        None => Ok(None),
+        Some(Value::Number(n))
+            if n.is_finite() && *n >= 0.0 && *n <= f64::from(u16::MAX) && n.fract() == 0.0 =>
+        {
+            Ok(Some(*n as u16))
+        }
+        Some(Value::String(s)) => {
+            let parsed = s
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("{flag} requires an integer between 0 and 65535"))?;
+            Ok(Some(parsed))
+        }
+        Some(_) => Err(format!("{flag} requires an integer between 0 and 65535")),
+    }
+}
+
 pub(super) fn extract_raw_string_list(
     opt: &Value,
     error_msg: &str,

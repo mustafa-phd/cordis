@@ -11,6 +11,8 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use super::compile::{build_all_plugins_with_signing, build_single_plugin_with_signing};
+#[cfg(feature = "hmr")]
+use super::hmr::DevHmrServer;
 use super::types::{
     BuildError, BuildRunOptions, PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild,
     canonicalize_best_effort, load_plugin_builds_from_file,
@@ -200,6 +202,14 @@ impl DevWatchCoordinator {
     /// Returns the number of active source watchers.
     pub fn watched_count(&self) -> usize {
         self.watches.len()
+    }
+
+    /// Returns the configured `.wasm` output path for `plugin_id`, if present.
+    pub fn plugin_output_path(&self, plugin_id: &str) -> Option<&Path> {
+        self.specs
+            .iter()
+            .find(|spec| spec.id == plugin_id)
+            .map(|spec| spec.output_path.as_path())
     }
 
     /// Manually notifies the coordinator of a changed file path (useful for deterministic tests).
@@ -517,12 +527,28 @@ pub async fn run_dev(
             .await
             .map_err(|err| BuildError::Io(err.to_string()))?;
 
-    let mut coordinator = DevWatchCoordinator::start_with_signing(
+    let mut coordinator = match DevWatchCoordinator::start_with_signing(
         runtime.fs(),
         specs,
         Duration::from_millis(options.debounce_ms),
         signing_key,
-    )?;
+    ) {
+        Ok(coordinator) => coordinator,
+        Err(err) => {
+            runtime.shutdown(None).await;
+            return Err(err);
+        }
+    };
+
+    #[cfg(feature = "hmr")]
+    let hmr_server = match DevHmrServer::start_for_runtime(&runtime, options.hmr_port).await {
+        Ok(server) => server,
+        Err(err) => {
+            coordinator.shutdown().await;
+            runtime.shutdown(None).await;
+            return Err(err);
+        }
+    };
 
     let mut shortcut_rx = spawn_tty_shortcut_listener();
 
@@ -532,6 +558,14 @@ pub async fn run_dev(
             runtime.include().url(),
             coordinator.watched_count(),
             runtime.watched_wasm_count()
+        )
+        .into(),
+    ]);
+    #[cfg(feature = "hmr")]
+    logger.info(vec![
+        format!(
+            "cordis dev HMR client ready at {}",
+            hmr_server.client_script_url()
         )
         .into(),
     ]);
@@ -546,7 +580,16 @@ pub async fn run_dev(
                 break Some(sig);
             }
             () = runtime.next_watch_event(&logger) => {}
-            _event = coordinator.next_event(&logger) => {}
+            event = coordinator.next_event(&logger) => {
+                #[cfg(feature = "hmr")]
+                {
+                    hmr_server.forward_build_event(&event, |plugin_id| {
+                        coordinator.plugin_output_path(plugin_id)
+                    });
+                }
+                #[cfg(not(feature = "hmr"))]
+                let _ = event;
+            }
             maybe_cmd = async {
                 match shortcut_rx.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -592,6 +635,8 @@ pub async fn run_dev(
         }
     };
 
+    #[cfg(feature = "hmr")]
+    hmr_server.shutdown().await;
     coordinator.shutdown().await;
     runtime.shutdown(shutdown_signal).await;
     logger_service.flush();

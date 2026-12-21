@@ -28,7 +28,7 @@ http = ["dep:cordis-http", "cordis-wasm-host?/http-bridge"]
 timer = ["dep:cordis-timer"]
 ssr = ["dep:cordis-ssr", "cordis-wasm-host?/ssr-bridge"]
 template = ["dep:cordis-template"]
-hmr = ["dep:cordis-hmr"]
+hmr = ["dep:cordis-hmr", "cordis-hmr?/ntex", "dep:ntex"]
 package-manager = ["dep:cordis-package-manager", "cordis-wasm-host?/package-manager-bridge"]
 
 [[bin]]
@@ -93,6 +93,7 @@ cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
+ntex = { workspace = true, features = ["tokio"], optional = true }
 sonic-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "fs",

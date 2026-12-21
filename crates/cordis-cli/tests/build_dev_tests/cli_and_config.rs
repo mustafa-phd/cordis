@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use cordis_cli::{
-    CliAction, CliError, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, PluginBuildConfig,
-    Shell, WorkerConfig, check_yaml_content, extract_plugin_builds, parse_args, render_completions,
+    CliAction, CliError, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_WASM_BUILD_TARGET,
+    PluginBuildConfig, Shell, WorkerConfig, check_yaml_content, extract_plugin_builds, parse_args,
+    render_completions,
 };
 use cordis_config_core::parse_yaml;
 
@@ -65,6 +66,7 @@ fn cli_parses_build_and_dev_subcommands_and_flags() {
             assert!(!opts.release);
             assert_eq!(opts.target, DEFAULT_WASM_BUILD_TARGET);
             assert_eq!(opts.debounce_ms, DEFAULT_DEV_DEBOUNCE_MS);
+            assert_eq!(opts.hmr_port, DEFAULT_DEV_HMR_PORT);
             assert_eq!(opts.jobs, None);
         }
         other => panic!("expected Dev action, got {other:?}"),
@@ -80,6 +82,8 @@ fn cli_parses_build_and_dev_subcommands_and_flags() {
             "wasm32-wasip2",
             "--debounce",
             "75",
+            "--hmr-port",
+            "24678",
             "--jobs",
             "2",
             "--log-level",
@@ -105,6 +109,7 @@ fn cli_parses_build_and_dev_subcommands_and_flags() {
             assert!(opts.release);
             assert_eq!(opts.target, "wasm32-wasip2");
             assert_eq!(opts.debounce_ms, 75);
+            assert_eq!(opts.hmr_port, 24678);
             assert_eq!(opts.jobs, Some(2));
             assert_eq!(opts.config.log_level.as_deref(), Some("debug"));
             assert_eq!(opts.config.wasm_plugins, vec!["./extra.wasm".to_string()]);

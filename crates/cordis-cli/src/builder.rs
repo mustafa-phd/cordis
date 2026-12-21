@@ -6,6 +6,8 @@
 
 mod compile;
 mod dev;
+#[cfg(feature = "hmr")]
+mod hmr;
 mod types;
 mod watch;
 
@@ -15,6 +17,8 @@ pub use compile::{
     run_build,
 };
 pub use dev::{DevBuildEvent, DevWatchCoordinator, resolve_dev_signing_session, run_dev};
+#[cfg(feature = "hmr")]
+pub use hmr::{DevHmrServer, dev_build_event_to_reload_event};
 pub use types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
     ResolvedPluginBuild, load_plugin_builds_from_file, resolve_plugin_builds,
