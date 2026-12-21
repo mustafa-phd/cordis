@@ -1,10 +1,10 @@
 //! Shared WebAssembly host boundary error helpers and canonical `postcard` HTTP
-//! request/response envelopes folded from `cordis-wasm-bridge`.
+//! request/response envelopes re-exported from `cordis-core`.
 
+pub use cordis_core::http_envelope::{
+    HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
+};
 pub use cordis_core::wasm_bridge::format_op_error;
-#[cfg(target_arch = "wasm32")]
-pub use cordis_core::wasm_bridge::{js_error, js_type_error, postcard_error};
-pub use cordis_guest::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 
 #[cfg(test)]
 mod tests {

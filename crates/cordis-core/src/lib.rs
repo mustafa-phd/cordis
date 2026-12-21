@@ -14,6 +14,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod events;
 pub mod fiber;
+pub mod http_envelope;
 pub mod http_util;
 pub mod lock;
 pub mod reflect;
@@ -47,6 +48,7 @@ pub use fiber::{
     EffectMetadata, EffectOutput, Fiber, FiberConfigHook, FiberOptions, FiberSnapshot, FiberState,
     FiberUpdateEvent, SleepFn, TimeoutPolicy,
 };
+pub use http_envelope::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use http_util::{
     HOP_BY_HOP_HEADERS, collect_blocked_headers, collect_connection_tokens, decode_percent_lenient,
     decode_percent_strict, decode_query_component, hex_nibble, is_scheme_only,

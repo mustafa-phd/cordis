@@ -10,9 +10,6 @@ pub mod value;
 pub mod wire;
 pub mod yaml;
 
-#[cfg(target_arch = "wasm32")]
-pub mod wasm;
-
 pub use group::{GroupAction, diff_group};
 pub use host::{
     ApplySnapshotResult, ConfigEngine, HostError, LoadReconcileError, ModuleHandle,

@@ -392,11 +392,9 @@ dependencies = [
 name = "cordis-config-core"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "postcard",
  "saphyr-parser",
  "serde",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -404,22 +402,18 @@ name = "cordis-core"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "js-sys",
  "postcard",
  "serde",
  "tokio",
- "wasm-bindgen",
 ]
 
 [[package]]
 name = "cordis-env"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "postcard",
  "serde",
  "serde_json",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -527,7 +521,6 @@ dependencies = [
 name = "cordis-package-manager"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "flate2",
  "futures-util",
  "libc",
@@ -536,7 +529,6 @@ dependencies = [
  "serde",
  "sha2",
  "tokio",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -547,7 +539,6 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
- "cordis-guest",
  "cordis-http",
  "cordis-ssr",
  "flate2",
@@ -565,7 +556,6 @@ dependencies = [
  "sonic-rs",
  "tokio",
  "url",
- "wasm-bindgen",
 ]
 
 [[package]]

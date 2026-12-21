@@ -32,7 +32,7 @@ pub use abi::{
     LogRpcLevel, LogRpcRequest, POSTCARD_CONTENT_TYPE, RegisterRouteRequest, RegisterRouteResponse,
     SERVICE_ENV, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, ScheduleTimerRequest,
     ScheduleTimerResponse, UnregisterRouteRequest, UnregisterRouteResponse, WasmEventEnvelope,
-    WasmPluginConfig, decode_postcard, encode_postcard,
+    WasmPluginConfig, decode_postcard, encode_postcard, format_op_error,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridges::{
