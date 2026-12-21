@@ -6,11 +6,14 @@
 
 use std::path::{Path, PathBuf};
 
-use cordis_core::integrity::{Blake3Hash, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey};
+use cordis_core::integrity::{
+    Blake3Hash, IntegrityLedger, LedgerCheckpoint, MlDsa65Keypair, MlDsa65PublicKey,
+    MlDsa65SecretKey,
+};
 use cordis_wasm_host::{WasmSignatureEnvelope, WasmTrustStore};
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{KeygenOptions, SignWasmOptions, VerifyWasmOptions};
+use crate::cli::{KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
 use crate::config::validate_wasm_plugin_path;
 
 const SECRET_KEY_FILE_VERSION: u16 = 1;
@@ -37,6 +40,16 @@ pub struct SignWasmOutput {
     pub digest: Blake3Hash,
     pub signer_key_id: Blake3Hash,
     pub plugin_name: String,
+}
+
+/// Result returned by [`run_sign_ledger`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignLedgerOutput {
+    pub ledger_path: PathBuf,
+    pub signature_path: PathBuf,
+    pub entry_count: u64,
+    pub head_hash: Blake3Hash,
+    pub signer_key_id: Blake3Hash,
 }
 
 /// Result returned by [`run_verify_wasm`].
@@ -320,6 +333,62 @@ pub fn run_sign_wasm(options: &SignWasmOptions) -> Result<SignWasmOutput, String
     })
 }
 
+/// Validates a `postcard`-encoded [`IntegrityLedger`], signs its head checkpoint with an
+/// ML-DSA-65 secret key, and writes a detached `postcard`-encoded [`LedgerCheckpoint`] sidecar
+/// (`<ledger>.sig`).
+pub fn run_sign_ledger(options: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
+    let ledger_path = PathBuf::from(&options.ledger_path);
+    let ledger_bytes = std::fs::read(&ledger_path).map_err(|err| {
+        format!(
+            "failed to read integrity ledger {}: {err}",
+            ledger_path.display()
+        )
+    })?;
+    let ledger = IntegrityLedger::from_postcard_verified(&ledger_bytes).map_err(|err| {
+        format!(
+            "failed to verify integrity ledger {}: {err}",
+            ledger_path.display()
+        )
+    })?;
+
+    let secret_key = load_secret_key(Path::new(&options.secret_key_path))?;
+    let checkpoint = ledger.sign_checkpoint(&secret_key).map_err(|err| {
+        format!(
+            "failed to sign ledger checkpoint {}: {err}",
+            ledger_path.display()
+        )
+    })?;
+    let sig_bytes = checkpoint
+        .to_postcard()
+        .map_err(|err| format!("failed to encode ledger checkpoint: {err}"))?;
+
+    let signature_path = match options.out_path {
+        Some(ref custom) => PathBuf::from(custom),
+        None => LedgerCheckpoint::sidecar_path_for(&ledger_path),
+    };
+    if let Some(parent) = signature_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
+    }
+    std::fs::write(&signature_path, &sig_bytes).map_err(|err| {
+        format!(
+            "failed to write ledger checkpoint sidecar {}: {err}",
+            signature_path.display()
+        )
+    })?;
+
+    Ok(SignLedgerOutput {
+        ledger_path,
+        signature_path,
+        entry_count: checkpoint.entry_count,
+        head_hash: checkpoint.head_hash,
+        signer_key_id: checkpoint.key_id,
+    })
+}
+
 /// Verifies a `.wasm` plugin artifact against its detached `.wasm.sig` ML-DSA-65 signature
 /// envelope and one or more trusted public key files.
 pub fn run_verify_wasm(options: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
@@ -397,6 +466,23 @@ pub fn format_sign_wasm_output(out: &SignWasmOutput) -> String {
         out.digest.to_hex(),
         out.signer_key_id.to_hex(),
         out.plugin_name,
+    )
+}
+
+/// Formats [`SignLedgerOutput`] for stdout.
+pub fn format_sign_ledger_output(out: &SignLedgerOutput) -> String {
+    format!(
+        "Signed IntegrityLedger checkpoint with ML-DSA-65\n\
+         Ledger Path     : {}\n\
+         Signature Path  : {}\n\
+         Entries         : {}\n\
+         Head Hash       : {}\n\
+         Signer Key ID   : {}",
+        out.ledger_path.display(),
+        out.signature_path.display(),
+        out.entry_count,
+        out.head_hash.to_hex(),
+        out.signer_key_id.to_hex(),
     )
 }
 

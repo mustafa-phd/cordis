@@ -168,12 +168,13 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
             Ok(env_res) => env_res.loaded.env.as_map(),
             Err(_) => &fallback_env,
         };
-        let mut report = run_doctor_with_options(
+        let mut report = run_doctor_internal(
             std::path::Path::new(&options.path),
             env_map,
             &options.extra_plugins,
             &temp_dir,
             options.allow_unsigned_wasm,
+            options.allow_unsigned_ledger,
             &options.trust_keys,
             &options.ledgers,
         );
@@ -218,6 +219,30 @@ pub fn run_doctor_with_options(
     extra_plugins: &[String],
     temp_dir: &std::path::Path,
     allow_unsigned_wasm: bool,
+    trust_keys: &[String],
+    ledgers: &[String],
+) -> DoctorReport {
+    run_doctor_internal(
+        config_path,
+        env,
+        extra_plugins,
+        temp_dir,
+        allow_unsigned_wasm,
+        false,
+        trust_keys,
+        ledgers,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn run_doctor_internal(
+    config_path: &std::path::Path,
+    env: &BTreeMap<String, String>,
+    extra_plugins: &[String],
+    temp_dir: &std::path::Path,
+    allow_unsigned_wasm: bool,
+    allow_unsigned_ledger: bool,
     trust_keys: &[String],
     ledgers: &[String],
 ) -> DoctorReport {
@@ -376,7 +401,11 @@ pub fn run_doctor_with_options(
         ledger_paths.push(adjacent_ledger_path);
     }
     for ledger_path in &ledger_paths {
-        checks.push(verify_ledger_file(ledger_path));
+        checks.push(verify_ledger_file(
+            ledger_path,
+            allow_unsigned_ledger,
+            &trust_store,
+        ));
     }
 
     // 5. Writability of the system temp directory used for supervisor IPC sockets.
@@ -618,7 +647,11 @@ fn verify_wasm_plugin_file(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn verify_ledger_file(path: &std::path::Path) -> DoctorCheck {
+fn verify_ledger_file(
+    path: &std::path::Path,
+    allow_unsigned_ledger: bool,
+    trust_store: &cordis_wasm_host::WasmTrustStore,
+) -> DoctorCheck {
     let label = format!("Integrity ledger ({})", path.display());
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -634,15 +667,152 @@ fn verify_ledger_file(path: &std::path::Path) -> DoctorCheck {
             };
         }
     };
-    match cordis_core::integrity::IntegrityLedger::from_postcard_verified(&bytes) {
-        Ok(ledger) => DoctorCheck {
+    let ledger = match cordis_core::integrity::IntegrityLedger::from_postcard_verified(&bytes) {
+        Ok(ledger) => ledger,
+        Err(err) => {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "integrity ledger verification failed for {}: {err}",
+                    path.display()
+                ),
+                fix: Some(
+                    "The BLAKE3 hash chain is corrupted or tampered; investigate before trusting runtime state."
+                        .to_string(),
+                ),
+            };
+        }
+    };
+
+    let sig_path = cordis_core::integrity::LedgerCheckpoint::sidecar_path_for(path);
+    if !sig_path.is_file() {
+        if allow_unsigned_ledger {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{} hash chain verified ({} entry(ies), head={}) but is unsigned (missing {}; permitted by --allow-unsigned-ledger)",
+                    path.display(),
+                    ledger.len(),
+                    ledger.head().to_hex(),
+                    sig_path.display()
+                ),
+                fix: Some(format!(
+                    "Sign with `cordis sign-ledger {} --key <secret-key.sk>` and supply `--trust-key <public-key.pk>` before production use.",
+                    path.display()
+                )),
+            };
+        }
+        if trust_store.is_empty() {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{} hash chain verified ({} entry(ies), head={}) but is unsigned (missing {} and no --trust-key configured)",
+                    path.display(),
+                    ledger.len(),
+                    ledger.head().to_hex(),
+                    sig_path.display()
+                ),
+                fix: Some(format!(
+                    "Sign with `cordis sign-ledger {} --key <secret-key.sk>` and verify with `--trust-key <public-key.pk>`.",
+                    path.display()
+                )),
+            };
+        }
+        return DoctorCheck {
+            name: label,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "{} hash chain verified ({} entry(ies), head={}) but is missing detached ML-DSA-65 checkpoint signature {}",
+                path.display(),
+                ledger.len(),
+                ledger.head().to_hex(),
+                sig_path.display()
+            ),
+            fix: Some(format!(
+                "Sign with `cordis sign-ledger {} --key <secret-key.sk>` or pass `--allow-unsigned-ledger` for local dev.",
+                path.display()
+            )),
+        };
+    }
+
+    let sig_bytes = match std::fs::read(&sig_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "cannot read ledger checkpoint sidecar {}: {err}",
+                    sig_path.display()
+                ),
+                fix: Some(format!(
+                    "Check read permissions on {} or re-sign with `cordis sign-ledger {} --key <secret-key.sk>`.",
+                    sig_path.display(),
+                    path.display()
+                )),
+            };
+        }
+    };
+
+    let checkpoint = match cordis_core::integrity::LedgerCheckpoint::from_postcard(&sig_bytes) {
+        Ok(cp) => cp,
+        Err(err) => {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "invalid ML-DSA-65 ledger checkpoint sidecar {}: {err}",
+                    sig_path.display()
+                ),
+                fix: Some(format!(
+                    "Re-sign {} with `cordis sign-ledger {} --key <secret-key.sk>`.",
+                    path.display(),
+                    path.display()
+                )),
+            };
+        }
+    };
+
+    let Some(public_key) = trust_store.get(&checkpoint.key_id) else {
+        let detail = if trust_store.is_empty() {
+            format!(
+                "{} has checkpoint signature {} (key_id={}) but no trusted ML-DSA-65 public keys were configured",
+                path.display(),
+                sig_path.display(),
+                checkpoint.key_id.to_hex()
+            )
+        } else {
+            format!(
+                "{} checkpoint signature {} was signed by untrusted ML-DSA-65 key_id={}",
+                path.display(),
+                sig_path.display(),
+                checkpoint.key_id.to_hex()
+            )
+        };
+        return DoctorCheck {
+            name: label,
+            status: CheckStatus::Fail,
+            detail,
+            fix: Some(
+                "Pass `--trust-key <public-key.pk>` matching the ledger checkpoint signer key, or re-sign with a trusted key."
+                    .to_string(),
+            ),
+        };
+    };
+
+    match ledger.verify_checkpoint(&checkpoint, public_key) {
+        Ok(()) => DoctorCheck {
             name: label,
             status: CheckStatus::Pass,
             detail: format!(
-                "{} hash chain verified ({} entry(ies), head={})",
+                "{} hash chain and ML-DSA-65 checkpoint verified ({} entry(ies), head={}, key_id={})",
                 path.display(),
                 ledger.len(),
-                ledger.head().to_hex()
+                ledger.head().to_hex(),
+                checkpoint.key_id.to_hex()
             ),
             fix: None,
         },
@@ -650,13 +820,13 @@ fn verify_ledger_file(path: &std::path::Path) -> DoctorCheck {
             name: label,
             status: CheckStatus::Fail,
             detail: format!(
-                "integrity ledger verification failed for {}: {err}",
+                "ML-DSA-65 ledger checkpoint verification failed for {}: {err}",
                 path.display()
             ),
-            fix: Some(
-                "The BLAKE3 hash chain is corrupted or tampered; investigate before trusting runtime state."
-                    .to_string(),
-            ),
+            fix: Some(format!(
+                "The ledger may have been forged or modified after signing; investigate before re-signing with `cordis sign-ledger {} --key <secret-key.sk>`.",
+                path.display()
+            )),
         },
     }
 }

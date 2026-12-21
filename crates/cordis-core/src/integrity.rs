@@ -993,6 +993,187 @@ impl IntegrityLedger {
         ledger.verify()?;
         Ok(ledger)
     }
+
+    /// Sign the current head state of this ledger with an ML-DSA-65 secret key using the OS CSPRNG
+    /// (hedged FIPS 204 ML-DSA-65), returning a detached [`LedgerCheckpoint`] sidecar.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign_checkpoint(
+        &self,
+        secret_key: &MlDsa65SecretKey,
+    ) -> Result<LedgerCheckpoint, IntegrityError> {
+        self.verify()?;
+        let entry_count = self.entries.len() as u64;
+        let head_hash = self.head();
+        let key_id = secret_key.public_key().key_id();
+        let payload = LedgerCheckpoint::signing_payload(
+            LEDGER_CHECKPOINT_VERSION,
+            entry_count,
+            &head_hash,
+            &key_id,
+        );
+        let signature = secret_key.sign(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)?;
+        Ok(LedgerCheckpoint {
+            version: LEDGER_CHECKPOINT_VERSION,
+            entry_count,
+            head_hash,
+            key_id,
+            signature,
+        })
+    }
+
+    /// Sign the current head state of this ledger with an ML-DSA-65 secret key using deterministic
+    /// FIPS 204 ML-DSA-65 (`rnd = 0^32`), returning a detached [`LedgerCheckpoint`] sidecar.
+    ///
+    /// Works identically on both native targets and `wasm32-unknown-unknown`.
+    pub fn sign_checkpoint_deterministic(
+        &self,
+        secret_key: &MlDsa65SecretKey,
+    ) -> Result<LedgerCheckpoint, IntegrityError> {
+        self.verify()?;
+        let entry_count = self.entries.len() as u64;
+        let head_hash = self.head();
+        let key_id = secret_key.public_key().key_id();
+        let payload = LedgerCheckpoint::signing_payload(
+            LEDGER_CHECKPOINT_VERSION,
+            entry_count,
+            &head_hash,
+            &key_id,
+        );
+        let signature =
+            secret_key.sign_deterministic(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)?;
+        Ok(LedgerCheckpoint {
+            version: LEDGER_CHECKPOINT_VERSION,
+            entry_count,
+            head_hash,
+            key_id,
+            signature,
+        })
+    }
+
+    /// Verify both this ledger's hash chain and a detached [`LedgerCheckpoint`] against `public_key`.
+    pub fn verify_checkpoint(
+        &self,
+        checkpoint: &LedgerCheckpoint,
+        public_key: &MlDsa65PublicKey,
+    ) -> Result<(), IntegrityError> {
+        if checkpoint.version != LEDGER_CHECKPOINT_VERSION {
+            return Err(IntegrityError::Serialization(format!(
+                "unsupported ledger checkpoint version {} (expected {})",
+                checkpoint.version, LEDGER_CHECKPOINT_VERSION
+            )));
+        }
+        self.verify()?;
+        let actual_count = self.entries.len() as u64;
+        if checkpoint.entry_count != actual_count {
+            return Err(IntegrityError::SequenceMismatch {
+                index: self.entries.len(),
+                expected: checkpoint.entry_count,
+                actual: actual_count,
+            });
+        }
+        let actual_head = self.head();
+        if checkpoint.head_hash != actual_head {
+            return Err(IntegrityError::DigestMismatch {
+                label: "ledger checkpoint head".to_string(),
+                expected: checkpoint.head_hash,
+                actual: actual_head,
+            });
+        }
+        if checkpoint.key_id != public_key.key_id() {
+            return Err(IntegrityError::VerificationFailed);
+        }
+        let payload = LedgerCheckpoint::signing_payload(
+            checkpoint.version,
+            checkpoint.entry_count,
+            &checkpoint.head_hash,
+            &checkpoint.key_id,
+        );
+        public_key.verify_strict(
+            payload.as_bytes(),
+            &checkpoint.signature,
+            LEDGER_CHECKPOINT_CONTEXT,
+        )
+    }
+}
+
+/// Current binary format version of [`LedgerCheckpoint`].
+pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
+
+/// FIPS 204 ML-DSA-65 domain-separation context for integrity ledger checkpoints.
+pub const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
+
+/// Detached checkpoint sidecar extension appended to ledger paths (`<ledger>.sig`).
+pub const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
+
+const LEDGER_CHECKPOINT_PAYLOAD_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
+
+/// Detached `postcard`-encoded FIPS 204 ML-DSA-65 checkpoint sidecar authenticating
+/// the head state of an [`IntegrityLedger`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerCheckpoint {
+    /// Binary format version (must equal [`LEDGER_CHECKPOINT_VERSION`]).
+    pub version: u16,
+    /// Total number of entries in the ledger at the checkpointed head.
+    pub entry_count: u64,
+    /// Head BLAKE3 hash of the ledger ([`Blake3Hash::ZERO`] for an empty ledger).
+    pub head_hash: Blake3Hash,
+    /// 32-byte BLAKE3 fingerprint (`MlDsa65PublicKey::key_id`) of the signing key.
+    pub key_id: Blake3Hash,
+    /// FIPS 204 ML-DSA-65 signature (3,309 bytes) over the canonical checkpoint payload.
+    pub signature: MlDsa65Signature,
+}
+
+impl LedgerCheckpoint {
+    /// Compute the canonical domain-separated BLAKE3 payload signed by ML-DSA-65,
+    /// binding `(version, entry_count, head_hash, key_id)`.
+    pub fn signing_payload(
+        version: u16,
+        entry_count: u64,
+        head_hash: &Blake3Hash,
+        key_id: &Blake3Hash,
+    ) -> Blake3Hash {
+        let mut hasher = Blake3Hasher::new();
+        hasher
+            .update(LEDGER_CHECKPOINT_PAYLOAD_DOMAIN)
+            .update(&version.to_le_bytes())
+            .update(&entry_count.to_le_bytes())
+            .update(head_hash.as_bytes())
+            .update(key_id.as_bytes());
+        hasher.finalize()
+    }
+
+    /// Serialize this checkpoint to strict binary `postcard` bytes.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+        postcard::to_allocvec(self).map_err(|err| IntegrityError::Serialization(err.to_string()))
+    }
+
+    /// Deserialize a [`LedgerCheckpoint`] from strict binary `postcard` bytes,
+    /// rejecting trailing bytes and unsupported format versions.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
+        let (checkpoint, trailing): (Self, &[u8]) = postcard::take_from_bytes(bytes)
+            .map_err(|err| IntegrityError::Serialization(err.to_string()))?;
+        if !trailing.is_empty() {
+            return Err(IntegrityError::Serialization(format!(
+                "unexpected {} trailing byte(s) after ledger checkpoint",
+                trailing.len()
+            )));
+        }
+        if checkpoint.version != LEDGER_CHECKPOINT_VERSION {
+            return Err(IntegrityError::Serialization(format!(
+                "unsupported ledger checkpoint version {} (expected {})",
+                checkpoint.version, LEDGER_CHECKPOINT_VERSION
+            )));
+        }
+        Ok(checkpoint)
+    }
+
+    /// Return the detached sidecar path `<ledger_path>.sig` for a ledger file.
+    pub fn sidecar_path_for(ledger_path: &std::path::Path) -> std::path::PathBuf {
+        let mut os = ledger_path.as_os_str().to_os_string();
+        os.push(".");
+        os.push(LEDGER_CHECKPOINT_SIDECAR_EXT);
+        std::path::PathBuf::from(os)
+    }
 }
 
 #[cfg(test)]
@@ -1275,5 +1456,121 @@ mod tests {
             ],
             blob: (0..2048).map(|i| (i % 251) as u8).collect(),
         });
+    }
+
+    #[test]
+    fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
+        let kp = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
+        let wrong_kp = MlDsa65Keypair::from_seed(&[0x44u8; ML_DSA_65_SEED_LEN]);
+
+        // Empty ledger checkpoint works cleanly.
+        let empty = IntegrityLedger::new();
+        let empty_cp = empty
+            .sign_checkpoint_deterministic(kp.secret_key())
+            .expect("sign empty ledger checkpoint");
+        assert_eq!(empty_cp.version, LEDGER_CHECKPOINT_VERSION);
+        assert_eq!(empty_cp.entry_count, 0);
+        assert_eq!(empty_cp.head_hash, Blake3Hash::ZERO);
+        assert_eq!(empty_cp.key_id, kp.public_key().key_id());
+        assert!(empty.verify_checkpoint(&empty_cp, kp.public_key()).is_ok());
+
+        // Non-empty ledger checkpoint + strict postcard round-trip.
+        let mut ledger = IntegrityLedger::new();
+        ledger.append_bytes("wasm.load", b"plugin-a");
+        ledger.append_bytes("config.reconcile", b"rev-1");
+        ledger.append_bytes("backup.create", b"snap-1");
+
+        let checkpoint = ledger
+            .sign_checkpoint_deterministic(kp.secret_key())
+            .expect("sign ledger checkpoint");
+        let checkpoint_det_2 = ledger
+            .sign_checkpoint_deterministic(kp.secret_key())
+            .expect("deterministic checkpoint");
+        assert_eq!(checkpoint, checkpoint_det_2);
+        assert_eq!(checkpoint.entry_count, 3);
+        assert_eq!(checkpoint.head_hash, ledger.head());
+
+        let wire = checkpoint.to_postcard().expect("encode checkpoint");
+        let decoded = LedgerCheckpoint::from_postcard(&wire).expect("decode checkpoint");
+        assert_eq!(decoded, checkpoint);
+        assert!(ledger.verify_checkpoint(&decoded, kp.public_key()).is_ok());
+
+        // 1. Forged ledger with recomputed valid BLAKE3 chain (same length, different head).
+        let mut forged = IntegrityLedger::new();
+        forged.append_bytes("wasm.load", b"evil-plugin");
+        forged.append_bytes("config.reconcile", b"rev-1");
+        forged.append_bytes("backup.create", b"snap-1");
+        assert!(forged.verify().is_ok());
+        assert!(matches!(
+            forged.verify_checkpoint(&decoded, kp.public_key()),
+            Err(IntegrityError::DigestMismatch { .. })
+        ));
+
+        // 2. Truncated ledger (valid prefix hash chain, fewer entries).
+        let truncated = IntegrityLedger::from_entries_unverified(ledger.entries()[..2].to_vec());
+        assert!(truncated.verify().is_ok());
+        assert!(matches!(
+            truncated.verify_checkpoint(&decoded, kp.public_key()),
+            Err(IntegrityError::SequenceMismatch {
+                index: 2,
+                expected: 3,
+                actual: 2
+            })
+        ));
+
+        // 3. Wrong public key.
+        assert!(matches!(
+            ledger.verify_checkpoint(&decoded, wrong_kp.public_key()),
+            Err(IntegrityError::VerificationFailed)
+        ));
+
+        // 4. Tampered signature bytes.
+        let mut bad_sig_cp = decoded.clone();
+        let mut sig_bytes = *bad_sig_cp.signature.as_bytes();
+        sig_bytes[0] ^= 0x80;
+        bad_sig_cp.signature = MlDsa65Signature::from_bytes(sig_bytes);
+        assert!(matches!(
+            ledger.verify_checkpoint(&bad_sig_cp, kp.public_key()),
+            Err(IntegrityError::VerificationFailed)
+        ));
+
+        // 5. Reject trailing postcard bytes.
+        let mut with_trailing = wire.clone();
+        with_trailing.push(0x00);
+        assert!(matches!(
+            LedgerCheckpoint::from_postcard(&with_trailing),
+            Err(IntegrityError::Serialization(msg)) if msg.contains("trailing")
+        ));
+
+        // 6. Reject unsupported checkpoint version (both decode and verify).
+        let mut future_cp = decoded.clone();
+        future_cp.version = LEDGER_CHECKPOINT_VERSION + 1;
+        let future_wire = future_cp.to_postcard().unwrap();
+        assert!(matches!(
+            LedgerCheckpoint::from_postcard(&future_wire),
+            Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version")
+        ));
+        assert!(matches!(
+            ledger.verify_checkpoint(&future_cp, kp.public_key()),
+            Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version")
+        ));
+
+        // 7. Sidecar path helper appends `.sig`.
+        let sidecar =
+            LedgerCheckpoint::sidecar_path_for(std::path::Path::new("/tmp/cordis.ledger.postcard"));
+        assert_eq!(
+            sidecar,
+            std::path::PathBuf::from("/tmp/cordis.ledger.postcard.sig")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ledger_checkpoint_os_rng_sign_and_verify() {
+        let kp = MlDsa65Keypair::generate().unwrap();
+        let mut ledger = IntegrityLedger::new();
+        ledger.append_bytes("boot", b"native-checkpoint");
+        let cp = ledger.sign_checkpoint(kp.secret_key()).unwrap();
+        assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
     }
 }

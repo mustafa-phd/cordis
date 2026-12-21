@@ -14,7 +14,8 @@ use super::options::{
 };
 use super::types::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
-    DoctorOptions, InfoOptions, KeygenOptions, RunOptions, SignWasmOptions, VerifyWasmOptions,
+    DoctorOptions, InfoOptions, KeygenOptions, RunOptions, SignLedgerOptions, SignWasmOptions,
+    VerifyWasmOptions,
 };
 use crate::config::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, WorkerConfig};
 use crate::{
@@ -276,6 +277,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         &doctor_cmd,
         "Downgrade missing WASM ML-DSA-65 signatures from FAIL to WARN (dev only)",
     );
+    doctor_cmd
+        .option(
+            "--allow-unsigned-ledger",
+            "Downgrade missing ledger ML-DSA-65 checkpoint signatures from FAIL to WARN (dev only)",
+            OptionConfig::default(),
+        )
+        .expect("--allow-unsigned-ledger option should register");
     register_trust_key_option(&doctor_cmd);
     doctor_cmd
         .option(
@@ -309,6 +317,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .get("allowUnsignedWasm")
             .and_then(Value::as_bool)
             .unwrap_or(doctor_base_allow_unsigned);
+        let allow_unsigned_ledger = argv
+            .options
+            .get("allowUnsignedLedger")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut trust_keys = doctor_base_trust_keys.clone();
         if let Some(opt) = argv.options.get("trustKey") {
             extract_string_list(opt, "--trust-key", &mut trust_keys)?;
@@ -323,6 +336,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             extra_plugins,
             env,
             allow_unsigned_wasm,
+            allow_unsigned_ledger,
             trust_keys,
             ledgers,
             json,
@@ -451,6 +465,58 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             secret_key_path,
             out_path,
             plugin_name,
+        }));
+        Ok(None)
+    });
+
+    // `cordis sign-ledger <ledger>`
+    let sign_ledger_cmd = cli
+        .command(
+            "sign-ledger <ledger:string>",
+            "Sign a postcard-encoded IntegrityLedger with an ML-DSA-65 secret key (<ledger>.sig)",
+            CommandConfig::default(),
+        )
+        .expect("sign-ledger command should register");
+    sign_ledger_cmd
+        .option(
+            "-k, --key [path:string]",
+            "Path to the ML-DSA-65 secret key file (required)",
+            OptionConfig::default(),
+        )
+        .expect("--key option should register");
+    sign_ledger_cmd
+        .option(
+            "-o, --out [path:string]",
+            "Output path for the detached postcard checkpoint signature (defaults to <ledger>.sig)",
+            OptionConfig::default(),
+        )
+        .expect("--out option should register");
+    let sign_ledger_slot = Arc::clone(&pending_action);
+    sign_ledger_cmd.action(move |argv| {
+        let ledger_path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "sign-ledger requires a <ledger> file path".to_string())?;
+        let secret_key_path = argv
+            .options
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "sign-ledger requires --key <secret-key-path>".to_string())?;
+        let out_path = argv
+            .options
+            .get("out")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        *lock(&sign_ledger_slot) = Some(CliAction::SignLedger(SignLedgerOptions {
+            ledger_path,
+            secret_key_path,
+            out_path,
         }));
         Ok(None)
     });
