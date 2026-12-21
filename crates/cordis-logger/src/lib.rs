@@ -1094,6 +1094,9 @@ fn redact_message_compiled<'a>(
         args: new_args.unwrap_or_else(|| message.args.clone()),
         fiber: message.fiber.clone(),
         bindings: bindings_cow.into_owned(),
+        trace_id: message.trace_id.clone(),
+        span_id: message.span_id.clone(),
+        trace_flags: message.trace_flags,
     })
 }
 
@@ -1657,6 +1660,9 @@ pub fn encode_message_postcard(
         args: new_args.unwrap_or_else(|| redacted.args.clone()),
         fiber: redacted.fiber.clone(),
         bindings: new_bindings.unwrap_or_else(|| redacted.bindings.clone()),
+        trace_id: redacted.trace_id.clone(),
+        span_id: redacted.span_id.clone(),
+        trace_flags: redacted.trace_flags,
     };
     prepared.to_postcard()
 }
@@ -2210,8 +2216,199 @@ fn write_escaped_json_error<S: TextSink>(out: &mut S, err: &LogError) {
     out.push_char('"');
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+const fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_lower_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    Some((decode_lower_hex_nibble(hi)? << 4) | decode_lower_hex_nibble(lo)?)
+}
+
+fn write_hex_lower(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    }
+}
+
+/// Compact W3C Trace Context identifier triple (`trace_id`, `span_id`, `trace_flags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TraceContext {
+    /// 16-byte W3C trace identifier (must not be all-zero in valid `traceparent` headers).
+    pub trace_id: [u8; 16],
+    /// 8-byte W3C parent/span identifier (must not be all-zero in valid `traceparent` headers).
+    pub span_id: [u8; 8],
+    /// 8-bit W3C trace flags bitfield (bit 0 = sampled).
+    pub trace_flags: u8,
+}
+
+impl TraceContext {
+    /// Constructs a [`TraceContext`] from raw bytes and flags.
+    pub const fn new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self {
+        Self {
+            trace_id,
+            span_id,
+            trace_flags,
+        }
+    }
+
+    /// Returns `true` if the W3C sampled flag (bit `0x01`) is set.
+    pub const fn is_sampled(&self) -> bool {
+        (self.trace_flags & 0x01) != 0
+    }
+
+    /// Formats `trace_id` as 32 lowercase hexadecimal characters.
+    pub fn trace_id_hex(&self) -> String {
+        let mut out = String::with_capacity(32);
+        write_hex_lower(&mut out, &self.trace_id);
+        out
+    }
+
+    /// Formats `span_id` as 16 lowercase hexadecimal characters.
+    pub fn span_id_hex(&self) -> String {
+        let mut out = String::with_capacity(16);
+        write_hex_lower(&mut out, &self.span_id);
+        out
+    }
+
+    /// Formats `trace_flags` as 2 lowercase hexadecimal characters.
+    pub fn trace_flags_hex(&self) -> String {
+        let mut out = String::with_capacity(2);
+        write_hex_lower(&mut out, &[self.trace_flags]);
+        out
+    }
+
+    /// Parses a fixed-length 55-byte W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+    ///
+    /// Rejects wrong lengths, invalid separators, non-lowercase hex digits, version `ff`,
+    /// all-zero `trace_id`, and all-zero `span_id`.
+    pub fn parse_traceparent(header: &str) -> Option<Self> {
+        let bytes = header.as_bytes();
+        if bytes.len() != 55 || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
+            return None;
+        }
+        let version = decode_lower_hex_byte(bytes[0], bytes[1])?;
+        if version == 0xff {
+            return None;
+        }
+
+        let mut trace_id = [0u8; 16];
+        for (i, slot) in trace_id.iter_mut().enumerate() {
+            let offset = 3 + i * 2;
+            *slot = decode_lower_hex_byte(bytes[offset], bytes[offset + 1])?;
+        }
+        if trace_id == [0u8; 16] {
+            return None;
+        }
+
+        let mut span_id = [0u8; 8];
+        for (i, slot) in span_id.iter_mut().enumerate() {
+            let offset = 36 + i * 2;
+            *slot = decode_lower_hex_byte(bytes[offset], bytes[offset + 1])?;
+        }
+        if span_id == [0u8; 8] {
+            return None;
+        }
+
+        let trace_flags = decode_lower_hex_byte(bytes[53], bytes[54])?;
+        Some(Self {
+            trace_id,
+            span_id,
+            trace_flags,
+        })
+    }
+
+    /// Formats this context as a 55-byte W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+    pub fn to_traceparent(&self) -> String {
+        let mut out = String::with_capacity(55);
+        out.push_str("00-");
+        write_hex_lower(&mut out, &self.trace_id);
+        out.push('-');
+        write_hex_lower(&mut out, &self.span_id);
+        out.push('-');
+        write_hex_lower(&mut out, &[self.trace_flags]);
+        out
+    }
+}
+
+thread_local! {
+    static SYNC_TRACE_CONTEXT: RefCell<Option<TraceContext>> = const { RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+tokio::task_local! {
+    static ASYNC_TRACE_CONTEXT: TraceContext;
+}
+
+struct SyncTraceContextGuard(Option<TraceContext>);
+
+impl Drop for SyncTraceContextGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        SYNC_TRACE_CONTEXT.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                *guard = prev;
+            }
+        });
+    }
+}
+
+/// Runs a synchronous closure with `ctx` installed in the current thread's trace context,
+/// restoring any previous synchronous context when the closure returns or unwinds.
+pub fn with_sync_trace_context<R>(ctx: TraceContext, f: impl FnOnce() -> R) -> R {
+    let prev = SYNC_TRACE_CONTEXT.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.replace(ctx))
+    });
+    let _guard = SyncTraceContextGuard(prev);
+    f()
+}
+
+/// Runs an asynchronous future with `ctx` bound to the current Tokio task in O(1) time.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn scope_trace_context<F>(ctx: TraceContext, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    ASYNC_TRACE_CONTEXT.scope(ctx, fut).await
+}
+
+/// Spawns a Tokio task with `ctx` automatically bound via [`scope_trace_context`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn_with_trace_context<F>(ctx: TraceContext, fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(scope_trace_context(ctx, fut))
+}
+
+/// Returns the active [`TraceContext`] from the innermost synchronous thread-local scope
+/// or (on native targets) active Tokio task-local scope in O(1) time.
+pub fn current_trace_context() -> Option<TraceContext> {
+    let sync = SYNC_TRACE_CONTEXT.with(|cell| cell.try_borrow().ok().and_then(|g| *g));
+    if sync.is_some() {
+        return sync;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ASYNC_TRACE_CONTEXT.try_with(|ctx| *ctx).ok()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
 /// Structured log record emitted by [`Logger`] and delivered to exporters.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     /// Monotonically increasing sequence number assigned on dispatch.
     pub sn: u64,
@@ -2220,7 +2417,6 @@ pub struct Message {
     /// Logger name.
     pub name: String,
     /// Severity method name.
-    #[serde(rename = "type")]
     pub kind: LoggerType,
     /// Numeric severity level (`LoggerLevel`).
     pub level: u8,
@@ -2229,8 +2425,143 @@ pub struct Message {
     /// Optional originating fiber identifier.
     pub fiber: Option<String>,
     /// Structured key-value bindings inherited from parent and child loggers.
-    #[serde(default)]
     pub bindings: BTreeMap<String, LogValue>,
+    /// Optional W3C trace identifier (32 lowercase hex characters).
+    pub trace_id: Option<String>,
+    /// Optional W3C span identifier (16 lowercase hex characters).
+    pub span_id: Option<String>,
+    /// Optional W3C trace flags byte.
+    pub trace_flags: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct MessageHumanRef<'a> {
+    sn: u64,
+    ts: u64,
+    name: &'a str,
+    #[serde(rename = "type")]
+    kind: LoggerType,
+    level: u8,
+    args: &'a [LogValue],
+    fiber: &'a Option<String>,
+    bindings: &'a BTreeMap<String, LogValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_flags: &'a Option<u8>,
+}
+
+#[derive(Serialize)]
+struct MessageBinaryRef<'a> {
+    sn: u64,
+    ts: u64,
+    name: &'a str,
+    #[serde(rename = "type")]
+    kind: LoggerType,
+    level: u8,
+    args: &'a [LogValue],
+    fiber: &'a Option<String>,
+    bindings: &'a BTreeMap<String, LogValue>,
+    trace_id: &'a Option<String>,
+    span_id: &'a Option<String>,
+    trace_flags: &'a Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct MessageWire {
+    sn: u64,
+    ts: u64,
+    name: String,
+    #[serde(rename = "type")]
+    kind: LoggerType,
+    level: u8,
+    args: Vec<LogValue>,
+    fiber: Option<String>,
+    #[serde(default)]
+    bindings: BTreeMap<String, LogValue>,
+    #[serde(default)]
+    trace_id: Option<String>,
+    #[serde(default)]
+    span_id: Option<String>,
+    #[serde(default)]
+    trace_flags: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct LegacyMessageWire {
+    sn: u64,
+    ts: u64,
+    name: String,
+    #[serde(rename = "type")]
+    kind: LoggerType,
+    level: u8,
+    args: Vec<LogValue>,
+    fiber: Option<String>,
+    #[serde(default)]
+    bindings: BTreeMap<String, LogValue>,
+}
+
+impl Serialize for Message {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if serializer.is_human_readable() {
+            MessageHumanRef {
+                sn: self.sn,
+                ts: self.ts,
+                name: &self.name,
+                kind: self.kind,
+                level: self.level,
+                args: &self.args,
+                fiber: &self.fiber,
+                bindings: &self.bindings,
+                trace_id: &self.trace_id,
+                span_id: &self.span_id,
+                trace_flags: &self.trace_flags,
+            }
+            .serialize(serializer)
+        } else {
+            MessageBinaryRef {
+                sn: self.sn,
+                ts: self.ts,
+                name: &self.name,
+                kind: self.kind,
+                level: self.level,
+                args: &self.args,
+                fiber: &self.fiber,
+                bindings: &self.bindings,
+                trace_id: &self.trace_id,
+                span_id: &self.span_id,
+                trace_flags: &self.trace_flags,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = MessageWire::deserialize(deserializer)?;
+        Ok(Self {
+            sn: wire.sn,
+            ts: wire.ts,
+            name: wire.name,
+            kind: wire.kind,
+            level: wire.level,
+            args: wire.args,
+            fiber: wire.fiber,
+            bindings: wire.bindings,
+            trace_id: wire.trace_id,
+            span_id: wire.span_id,
+            trace_flags: wire.trace_flags,
+        })
+    }
 }
 
 impl Message {
@@ -2239,9 +2570,29 @@ impl Message {
         postcard::to_allocvec(self)
     }
 
-    /// Decodes a [`Message`] from `postcard` binary bytes.
+    /// Decodes a [`Message`] from `postcard` binary bytes, falling back to legacy
+    /// payloads encoded without trace context fields.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        match postcard::from_bytes::<Self>(bytes) {
+            Ok(msg) => Ok(msg),
+            Err(postcard::Error::DeserializeUnexpectedEnd) => {
+                let legacy: LegacyMessageWire = postcard::from_bytes(bytes)?;
+                Ok(Self {
+                    sn: legacy.sn,
+                    ts: legacy.ts,
+                    name: legacy.name,
+                    kind: legacy.kind,
+                    level: legacy.level,
+                    args: legacy.args,
+                    fiber: legacy.fiber,
+                    bindings: legacy.bindings,
+                    trace_id: None,
+                    span_id: None,
+                    trace_flags: None,
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -2598,6 +2949,40 @@ pub fn detect_color_depth() -> u8 {
     }
 }
 
+/// Detects independent ANSI color depths `(stdout_depth, stderr_depth)` from explicit
+/// stream TTY flags and environment lookup.
+pub fn detect_stream_color_depths_from<F>(
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    get_var: F,
+) -> (u8, u8)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    (
+        detect_color_depth_from(stdout_is_tty, &get_var),
+        detect_color_depth_from(stderr_is_tty, &get_var),
+    )
+}
+
+/// Detects independent ANSI color depths `(stdout_depth, stderr_depth)` for the current
+/// process `stdout` and `stderr` using [`std::io::IsTerminal`]. Always returns `(0, 0)` on `wasm32`.
+pub fn detect_stream_color_depths() -> (u8, u8) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::IsTerminal;
+        detect_stream_color_depths_from(
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+            |key| std::env::var(key).ok(),
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        (0, 0)
+    }
+}
+
 /// Converts a Unix timestamp in milliseconds to UTC `(year, month, day, hour, minute, second, ms)`.
 fn utc_parts_from_millis(ts_ms: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
     let total_secs = ts_ms / 1_000;
@@ -2762,6 +3147,10 @@ enum WorkerSink {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WorkerSink {
+    fn is_single(&self) -> bool {
+        matches!(self, Self::Single(_))
+    }
+
     fn write_bytes(&mut self, stream: ConsoleStream, bytes: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Stdio { stdout, stderr } => match stream {
@@ -2808,25 +3197,43 @@ impl WorkerSink {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+enum SettlementEvent {
+    Resolve(u64),
+    Reject(u64, LogError),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SettlementEvent {
+    fn sort_key(&self) -> (u64, u8) {
+        match self {
+            Self::Reject(sn, _) => (*sn, 0),
+            Self::Resolve(sn) => (*sn, 1),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct BatchSettlement {
+    single_dirty: bool,
     stdout_dirty: bool,
     stderr_dirty: bool,
-    max_ok_sn: u64,
-    pending_stdout_sn: u64,
-    pending_stderr_sn: u64,
-    errors: Vec<(u64, LogError)>,
+    pending_single_sns: Vec<u64>,
+    pending_stdout_sns: Vec<u64>,
+    pending_stderr_sns: Vec<u64>,
+    events: Vec<SettlementEvent>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BatchSettlement {
     fn new() -> Self {
         Self {
+            single_dirty: false,
             stdout_dirty: false,
             stderr_dirty: false,
-            max_ok_sn: 0,
-            pending_stdout_sn: 0,
-            pending_stderr_sn: 0,
-            errors: Vec::new(),
+            pending_single_sns: Vec::new(),
+            pending_stdout_sns: Vec::new(),
+            pending_stderr_sns: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -2838,32 +3245,71 @@ impl BatchSettlement {
         sn: u64,
         is_report: bool,
     ) {
+        let is_single = sink.is_single();
         match sink.write_bytes(stream, bytes) {
-            Ok(()) => match stream {
-                ConsoleStream::Stdout => {
-                    self.stdout_dirty = true;
-                    if !is_report && sn > self.pending_stdout_sn {
-                        self.pending_stdout_sn = sn;
+            Ok(()) => {
+                if is_single {
+                    self.single_dirty = true;
+                    if !is_report && sn > 0 {
+                        self.pending_single_sns.push(sn);
+                    }
+                } else {
+                    match stream {
+                        ConsoleStream::Stdout => {
+                            self.stdout_dirty = true;
+                            if !is_report && sn > 0 {
+                                self.pending_stdout_sns.push(sn);
+                            }
+                        }
+                        ConsoleStream::Stderr => {
+                            self.stderr_dirty = true;
+                            if !is_report && sn > 0 {
+                                self.pending_stderr_sns.push(sn);
+                            }
+                        }
                     }
                 }
-                ConsoleStream::Stderr => {
-                    self.stderr_dirty = true;
-                    if !is_report && sn > self.pending_stderr_sn {
-                        self.pending_stderr_sn = sn;
-                    }
-                }
-            },
+            }
             Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
-                if !is_report && sn > self.max_ok_sn {
-                    self.max_ok_sn = sn;
+                if !is_report && sn > 0 {
+                    self.events.push(SettlementEvent::Resolve(sn));
                 }
             }
             Err(err) => {
                 if !is_report && sn > 0 {
-                    self.errors.push((sn, LogError::new(err.to_string())));
+                    self.events
+                        .push(SettlementEvent::Reject(sn, LogError::new(err.to_string())));
                 }
             }
         }
+    }
+
+    fn settle_flush_result(
+        res: std::io::Result<()>,
+        pending_sns: &mut Vec<u64>,
+        events: &mut Vec<SettlementEvent>,
+    ) {
+        match res {
+            Ok(()) => {
+                for &sn in pending_sns.iter() {
+                    events.push(SettlementEvent::Resolve(sn));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                for &sn in pending_sns.iter() {
+                    events.push(SettlementEvent::Resolve(sn));
+                }
+            }
+            Err(err) => {
+                if let Some(&first_sn) = pending_sns.iter().min() {
+                    events.push(SettlementEvent::Reject(
+                        first_sn,
+                        LogError::new(err.to_string()),
+                    ));
+                }
+            }
+        }
+        pending_sns.clear();
     }
 
     fn flush_and_settle(
@@ -2872,46 +3318,26 @@ impl BatchSettlement {
         settlement: &Mutex<Option<SettlementCallbacks>>,
         force_flush: bool,
     ) {
-        if self.stdout_dirty || force_flush {
-            let res = sink.flush_stream(ConsoleStream::Stdout);
-            self.stdout_dirty = false;
-            match res {
-                Ok(()) => {
-                    self.max_ok_sn = self.max_ok_sn.max(self.pending_stdout_sn);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
-                    self.max_ok_sn = self.max_ok_sn.max(self.pending_stdout_sn);
-                }
-                Err(err) => {
-                    if self.pending_stdout_sn > 0 {
-                        self.errors
-                            .push((self.pending_stdout_sn, LogError::new(err.to_string())));
-                    }
-                }
+        if sink.is_single() {
+            if self.single_dirty || force_flush {
+                let res = sink.flush_all();
+                self.single_dirty = false;
+                Self::settle_flush_result(res, &mut self.pending_single_sns, &mut self.events);
             }
-            self.pending_stdout_sn = 0;
-        }
-        if self.stderr_dirty || force_flush {
-            let res = sink.flush_stream(ConsoleStream::Stderr);
-            self.stderr_dirty = false;
-            match res {
-                Ok(()) => {
-                    self.max_ok_sn = self.max_ok_sn.max(self.pending_stderr_sn);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
-                    self.max_ok_sn = self.max_ok_sn.max(self.pending_stderr_sn);
-                }
-                Err(err) => {
-                    if self.pending_stderr_sn > 0 {
-                        self.errors
-                            .push((self.pending_stderr_sn, LogError::new(err.to_string())));
-                    }
-                }
+        } else {
+            if self.stdout_dirty || force_flush {
+                let res = sink.flush_stream(ConsoleStream::Stdout);
+                self.stdout_dirty = false;
+                Self::settle_flush_result(res, &mut self.pending_stdout_sns, &mut self.events);
             }
-            self.pending_stderr_sn = 0;
+            if self.stderr_dirty || force_flush {
+                let res = sink.flush_stream(ConsoleStream::Stderr);
+                self.stderr_dirty = false;
+                Self::settle_flush_result(res, &mut self.pending_stderr_sns, &mut self.events);
+            }
         }
 
-        if self.max_ok_sn > 0 || !self.errors.is_empty() {
+        if !self.events.is_empty() {
             let callbacks = {
                 let guard = lock(settlement);
                 guard
@@ -2919,16 +3345,16 @@ impl BatchSettlement {
                     .map(|cb| (Arc::clone(&cb.on_resolve), Arc::clone(&cb.on_reject)))
             };
             if let Some((on_resolve, on_reject)) = callbacks {
-                if self.max_ok_sn > 0 {
-                    on_resolve(self.max_ok_sn);
-                }
-                for (sn, err) in self.errors.drain(..) {
-                    on_reject(sn, err);
+                self.events.sort_by_key(SettlementEvent::sort_key);
+                for event in self.events.drain(..) {
+                    match event {
+                        SettlementEvent::Resolve(sn) => on_resolve(sn),
+                        SettlementEvent::Reject(sn, err) => on_reject(sn, err),
+                    }
                 }
             } else {
-                self.errors.clear();
+                self.events.clear();
             }
-            self.max_ok_sn = 0;
         }
     }
 }
@@ -3050,9 +3476,17 @@ impl BackgroundConsoleWriter {
                     ExportOutcome::Delivered
                 }
             }
-            Err(_) => {
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
-                ExportOutcome::Delivered
+                ExportOutcome::Failed(LogError::new(
+                    "console exporter queue full (backpressure): record dropped",
+                ))
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                ExportOutcome::Failed(LogError::new(
+                    "console exporter background writer disconnected: record dropped",
+                ))
             }
         }
     }
@@ -3121,6 +3555,8 @@ fn handle_write_result(result: std::io::Result<()>) -> ExportOutcome {
 /// gracefully, and acts as a safe no-op for stdio on `wasm32`.
 pub struct ConsoleExporter {
     config: Arc<ExporterConfig>,
+    stdout_colors: Option<u8>,
+    stderr_colors: Option<u8>,
     #[cfg(not(target_arch = "wasm32"))]
     writer: BackgroundConsoleWriter,
     #[cfg(target_arch = "wasm32")]
@@ -3149,17 +3585,19 @@ impl Default for ConsoleExporter {
 }
 
 impl ConsoleExporter {
-    /// Creates a `ConsoleExporter` with auto-detected terminal color depth, routing
-    /// `error`/`warn` to `stderr` and `info`/`debug` to `stdout` on native targets
-    /// (and acting as a safe no-op on `wasm32`).
+    /// Creates a `ConsoleExporter` with independent auto-detected terminal color depths for
+    /// `stdout` and `stderr`, routing `error`/`warn` to `stderr` and `info`/`debug` to `stdout`
+    /// on native targets (and acting as a safe no-op on `wasm32`).
     pub fn new() -> Self {
-        let depth = detect_color_depth();
-        let config = if depth > 0 {
+        let (stdout_depth, stderr_depth) = detect_stream_color_depths();
+        let stdout_colors = (stdout_depth > 0).then_some(stdout_depth);
+        let stderr_colors = (stderr_depth > 0).then_some(stderr_depth);
+        let config = if let Some(depth) = stdout_colors {
             ExporterConfig::new().with_colors(Some(depth))
         } else {
             ExporterConfig::new()
         };
-        Self::with_config(config)
+        Self::with_config(config).with_stream_colors(stdout_colors, stderr_colors)
     }
 
     /// Creates a `ConsoleExporter` with an explicit [`ExporterConfig`], routing
@@ -3167,8 +3605,11 @@ impl ConsoleExporter {
     /// (and acting as a safe no-op on `wasm32`).
     pub fn with_config(mut config: ExporterConfig) -> Self {
         config.sync_compiled_redact();
+        let colors = config.meta.colors;
         Self {
             config: Arc::new(config),
+            stdout_colors: colors,
+            stderr_colors: colors,
             #[cfg(not(target_arch = "wasm32"))]
             writer: BackgroundConsoleWriter::spawn(
                 WorkerSink::Stdio {
@@ -3202,10 +3643,13 @@ impl ConsoleExporter {
         capacity: usize,
     ) -> Self {
         config.sync_compiled_redact();
+        let colors = config.meta.colors;
         #[cfg(target_arch = "wasm32")]
         let _ = capacity;
         Self {
             config: Arc::new(config),
+            stdout_colors: colors,
+            stderr_colors: colors,
             #[cfg(not(target_arch = "wasm32"))]
             writer: BackgroundConsoleWriter::spawn(
                 WorkerSink::Single(std::io::BufWriter::new(Box::new(writer))),
@@ -3231,8 +3675,11 @@ impl ConsoleExporter {
         E: Write + Send + 'static,
     {
         config.sync_compiled_redact();
+        let colors = config.meta.colors;
         Self {
             config: Arc::new(config),
+            stdout_colors: colors,
+            stderr_colors: colors,
             #[cfg(not(target_arch = "wasm32"))]
             writer: BackgroundConsoleWriter::spawn(
                 WorkerSink::Split {
@@ -3252,6 +3699,27 @@ impl ConsoleExporter {
             show_time: None,
             show_diff: false,
             last_timestamp: Mutex::new(None),
+        }
+    }
+
+    /// Overrides the ANSI color depths independently for `stdout` (`info`/`debug`) and
+    /// `stderr` (`error`/`warn`).
+    pub fn with_stream_colors(
+        mut self,
+        stdout_colors: Option<u8>,
+        stderr_colors: Option<u8>,
+    ) -> Self {
+        self.stdout_colors = stdout_colors;
+        self.stderr_colors = stderr_colors;
+        self
+    }
+
+    #[inline]
+    fn colors_for_kind(&self, kind: LoggerType) -> Option<u8> {
+        if matches!(kind, LoggerType::Error | LoggerType::Warn) {
+            self.stderr_colors
+        } else {
+            self.stdout_colors
         }
     }
 
@@ -3339,6 +3807,7 @@ impl ConsoleExporter {
             return;
         }
 
+        let colors = self.colors_for_kind(message.kind);
         let prefix = match message.kind {
             LoggerType::Error => "[E]",
             LoggerType::Warn => "[W]",
@@ -3348,19 +3817,19 @@ impl ConsoleExporter {
         let mut indent = 3 + self.label.margin;
 
         if let Some(tpl) = &self.show_time {
-            write_color_prefix(output, self.config.meta.colors, 8, "");
+            write_color_prefix(output, colors, 8, "");
             indent += write_timestamp_template(output, tpl, message.ts);
-            write_color_suffix(output, self.config.meta.colors);
+            write_color_suffix(output, colors);
         }
 
-        let code = Logger::code(&message.name, self.config.meta.colors).unwrap_or(0);
+        let code = Logger::code(&message.name, colors).unwrap_or(0);
         let name_width = message.name.chars().count();
         let pad_len = self.label.width.saturating_sub(name_width);
 
         match self.label.align {
             LabelAlign::Right => {
                 write_spaces(output, pad_len);
-                write_color(output, self.config.meta.colors, code, &message.name, ";1");
+                write_color(output, colors, code, &message.name, ";1");
                 write_spaces(output, self.label.margin);
                 output.push_str(prefix);
                 write_spaces(output, self.label.margin);
@@ -3369,23 +3838,30 @@ impl ConsoleExporter {
             LabelAlign::Left => {
                 output.push_str(prefix);
                 write_spaces(output, self.label.margin);
-                write_color(output, self.config.meta.colors, code, &message.name, ";1");
+                write_color(output, colors, code, &message.name, ";1");
                 write_spaces(output, pad_len);
                 write_spaces(output, self.label.margin);
             }
         }
 
-        Logger::format_redacted_with_colors_into(
-            &self.config,
-            message,
-            self.config.meta.colors,
-            indent,
-            output,
-        );
+        Logger::format_redacted_with_colors_into(&self.config, message, colors, indent, output);
 
         if !message.bindings.is_empty() {
             output.push(' ');
             write_bindings_json_or_empty(output, &message.bindings);
+        }
+
+        if let Some(trace_id) = &message.trace_id {
+            output.push_str(" trace_id=");
+            output.push_str(trace_id);
+        }
+        if let Some(span_id) = &message.span_id {
+            output.push_str(" span_id=");
+            output.push_str(span_id);
+        }
+        if let Some(trace_flags) = message.trace_flags {
+            output.push_str(" trace_flags=");
+            write_hex_lower(output, &[trace_flags]);
         }
 
         if self.show_diff {
@@ -3395,10 +3871,10 @@ impl ConsoleExporter {
             };
             if let Some(prev) = prev_ts {
                 let diff = message.ts.saturating_sub(prev);
-                write_color_prefix(output, self.config.meta.colors, code, "");
+                write_color_prefix(output, colors, code, "");
                 output.push_str(" +");
                 write_duration_ms(output, diff);
-                write_color_suffix(output, self.config.meta.colors);
+                write_color_suffix(output, colors);
             }
         }
     }
@@ -3542,6 +4018,7 @@ pub struct Logger {
     pub level: Option<u8>,
     pub fiber: Option<String>,
     pub bindings: BTreeMap<String, LogValue>,
+    pub trace_context: Option<TraceContext>,
     service: LoggerService,
 }
 
@@ -3770,6 +4247,17 @@ impl Logger {
             write_escaped_json_string(out, &message.name);
             out.push_str(",\"msg\":");
             write_escaped_json_string(out, msg_buf);
+            if let Some(trace_id) = &message.trace_id {
+                out.push_str(",\"trace_id\":");
+                write_escaped_json_string(out, trace_id);
+            }
+            if let Some(span_id) = &message.span_id {
+                out.push_str(",\"span_id\":");
+                write_escaped_json_string(out, span_id);
+            }
+            if let Some(trace_flags) = message.trace_flags {
+                let _ = write!(out, ",\"trace_flags\":{trace_flags}");
+            }
             out.push_str(",\"bindings\":");
             write_bindings_json_or_empty(out, &message.bindings);
             out.push('}');
@@ -3818,6 +4306,7 @@ impl Logger {
             level: self.level,
             fiber: self.fiber.clone(),
             bindings: merge_bindings(&self.bindings, &overrides),
+            trace_context: self.trace_context,
             service: self.service.clone(),
         }
     }
@@ -3842,8 +4331,25 @@ impl Logger {
         cloned
     }
 
+    /// Returns a cloned [`Logger`] bound to an explicit [`TraceContext`] without mutating `self`.
+    ///
+    /// Explicit logger trace context takes precedence over any active task-local or
+    /// thread-local trace context during dispatch.
+    pub fn with_trace_context(&self, ctx: TraceContext) -> Self {
+        let mut cloned = self.clone();
+        cloned.trace_context = Some(ctx);
+        cloned
+    }
+
+    /// Returns a cloned [`Logger`] with any explicit [`TraceContext`] cleared without mutating `self`.
+    pub fn without_trace_context(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.trace_context = None;
+        cloned
+    }
+
     pub fn error(&self, args: Vec<LogValue>) {
-        self.service.log_with_bindings(
+        self.service.log_with_bindings_and_trace(
             LoggerType::Error,
             LoggerLevel::Error.as_u8(),
             args,
@@ -3851,11 +4357,12 @@ impl Logger {
             self.level,
             self.fiber.as_deref(),
             &self.bindings,
+            self.trace_context,
         );
     }
 
     pub fn warn(&self, args: Vec<LogValue>) {
-        self.service.log_with_bindings(
+        self.service.log_with_bindings_and_trace(
             LoggerType::Warn,
             LoggerLevel::Warn.as_u8(),
             args,
@@ -3863,11 +4370,12 @@ impl Logger {
             self.level,
             self.fiber.as_deref(),
             &self.bindings,
+            self.trace_context,
         );
     }
 
     pub fn info(&self, args: Vec<LogValue>) {
-        self.service.log_with_bindings(
+        self.service.log_with_bindings_and_trace(
             LoggerType::Info,
             LoggerLevel::Info.as_u8(),
             args,
@@ -3875,11 +4383,12 @@ impl Logger {
             self.level,
             self.fiber.as_deref(),
             &self.bindings,
+            self.trace_context,
         );
     }
 
     pub fn debug(&self, args: Vec<LogValue>) {
-        self.service.log_with_bindings(
+        self.service.log_with_bindings_and_trace(
             LoggerType::Debug,
             LoggerLevel::Debug.as_u8(),
             args,
@@ -3887,6 +4396,7 @@ impl Logger {
             self.level,
             self.fiber.as_deref(),
             &self.bindings,
+            self.trace_context,
         );
     }
 }
@@ -4580,6 +5090,7 @@ impl LoggerService {
             level: None,
             fiber: None,
             bindings: BTreeMap::new(),
+            trace_context: None,
             service: self.clone(),
         }
     }
@@ -4596,6 +5107,7 @@ impl LoggerService {
             level,
             fiber,
             bindings: BTreeMap::new(),
+            trace_context: None,
             service: self.clone(),
         }
     }
@@ -4776,6 +5288,30 @@ impl LoggerService {
         fiber: Option<&str>,
         bindings: &BTreeMap<String, LogValue>,
     ) {
+        self.log_with_bindings_and_trace(
+            kind,
+            level,
+            args,
+            name,
+            logger_level,
+            fiber,
+            bindings,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_with_bindings_and_trace(
+        &self,
+        kind: LoggerType,
+        level: u8,
+        args: Vec<LogValue>,
+        name: &str,
+        logger_level: Option<u8>,
+        fiber: Option<&str>,
+        bindings: &BTreeMap<String, LogValue>,
+        explicit_trace: Option<TraceContext>,
+    ) {
         if args.len() == 1
             && let LogValue::Error(err) = &args[0]
         {
@@ -4805,6 +5341,7 @@ impl LoggerService {
                     logger_level,
                     fiber,
                     bindings,
+                    explicit_trace,
                 );
             }
             return;
@@ -4818,6 +5355,7 @@ impl LoggerService {
             logger_level,
             fiber,
             bindings,
+            explicit_trace,
         );
     }
 
@@ -4833,6 +5371,7 @@ impl LoggerService {
                 None,
                 None,
                 &empty,
+                None,
             );
         }
     }
@@ -4848,6 +5387,7 @@ impl LoggerService {
         logger_level: Option<u8>,
         fiber: Option<&str>,
         bindings: &BTreeMap<String, LogValue>,
+        explicit_trace: Option<TraceContext>,
     ) {
         let max_active = self.state.max_active_level.load(Ordering::Acquire);
         if max_active != DYNAMIC_MAX_LEVEL {
@@ -4955,6 +5495,15 @@ impl LoggerService {
                     }
                     None => (owned_args, bindings.clone()),
                 };
+                let active_trace = explicit_trace.or_else(current_trace_context);
+                let (trace_id, span_id, trace_flags) = match active_trace {
+                    Some(ctx) => (
+                        Some(ctx.trace_id_hex()),
+                        Some(ctx.span_id_hex()),
+                        Some(ctx.trace_flags),
+                    ),
+                    None => (None, None, None),
+                };
                 Arc::new(Message {
                     sn: cur_sn,
                     ts: ts.unwrap(),
@@ -4964,6 +5513,9 @@ impl LoggerService {
                     args: final_args,
                     fiber: fiber.map(ToString::to_string),
                     bindings: final_bindings,
+                    trace_id,
+                    span_id,
+                    trace_flags,
                 })
             });
 
