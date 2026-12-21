@@ -53,6 +53,9 @@ pub struct ProxyConfig {
     pub target: String,
     /// Filter incoming `Cookie`, strip `Set-Cookie`/`Clear-Site-Data`, and sandbox upstream responses.
     pub isolate_origin: bool,
+    /// Permit private/loopback/link-local/metadata IP targets in `TargetKind::Any` and
+    /// `TargetKind::Scheme` modes (default: `false`).
+    pub allow_private_targets: bool,
     /// Maps each upstream request header name to the incoming header name to forward from.
     pub request_headers: BTreeMap<String, String>,
 }
@@ -63,6 +66,7 @@ impl ProxyConfig {
         Self {
             target: target.into(),
             isolate_origin: false,
+            allow_private_targets: false,
             request_headers: BTreeMap::new(),
         }
     }
@@ -70,6 +74,13 @@ impl ProxyConfig {
     /// Enables or disables `isolate_origin` hardening.
     pub fn with_isolate_origin(mut self, isolate_origin: bool) -> Self {
         self.isolate_origin = isolate_origin;
+        self
+    }
+
+    /// Enables or disables forwarding to private/internal IP targets in open (`""`) and
+    /// scheme-only (`"http:"`/`"https:"`) proxy modes.
+    pub fn with_allow_private_targets(mut self, allow_private_targets: bool) -> Self {
+        self.allow_private_targets = allow_private_targets;
         self
     }
 

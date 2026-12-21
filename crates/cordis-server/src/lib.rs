@@ -76,10 +76,7 @@ pub use events::{
 };
 pub use health::{HealthIndicatorFn, HealthRegistry, encode_health_report, wants_postcard};
 pub use http_util::JsonValue;
-pub use openapi::{
-    OpenApiInfo, build_openapi_document_bytes, build_openapi_document_value,
-    schema_type_to_openapi, translate_route_pattern,
-};
+pub use openapi::{OpenApiInfo, build_openapi_document_bytes, translate_route_pattern};
 pub use protocol::{
     BodyLimit, CompressionConfig, CompressionEncoding, CompressionOptions, DEFAULT_BODY_LIMIT,
     DEFAULT_CLIENT_REQUEST_TIMEOUT_MS, DEFAULT_CLOSE_TIMEOUT_MS, DEFAULT_COMPRESSION_THRESHOLD,

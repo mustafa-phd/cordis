@@ -22,7 +22,7 @@ use super::headers::{
     RESERVED_REQUEST_HEADERS, WS_HANDSHAKE_HEADERS, filter_response_headers,
     forward_request_headers, sanitize_ws_close_code,
 };
-use super::policy::Policy;
+use super::policy::{Policy, TargetKind, is_blocked_hostname, is_private_ip};
 
 /// Handle owning the registered HTTP and WebSocket proxy routes and live policy cell.
 pub struct ProxyHandle {
@@ -84,6 +84,11 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                     HttpResponseData::empty(400).with_status_text("Bad Request"),
                 ));
             };
+            if is_ssrf_blocked(&policy, &url).await {
+                return Ok(Some(
+                    HttpResponseData::empty(400).with_status_text("Bad Request"),
+                ));
+            }
 
             let method = req.method().to_owned();
             let body_limit_exceeded = Arc::new(AtomicBool::new(false));
@@ -210,6 +215,11 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                     HttpResponseData::empty(400).with_status_text("Bad Request"),
                 ));
             };
+            if is_ssrf_blocked(&policy, &ws_url).await {
+                return Ok(Some(
+                    HttpResponseData::empty(400).with_status_text("Bad Request"),
+                ));
+            }
             convert_http_to_ws_scheme(&mut ws_url);
 
             let forwarded_patch = req.with_headers(|incoming_headers| {
@@ -349,5 +359,34 @@ fn convert_http_to_ws_scheme(url: &mut Url) {
             let _ = url.set_scheme("wss");
         }
         _ => {}
+    }
+}
+
+/// Checks whether `url` resolves to a private/internal IP address when `policy` uses
+/// [`TargetKind::Any`] or [`TargetKind::Scheme`] and `allow_private_targets` is `false`.
+async fn is_ssrf_blocked(policy: &Policy, url: &Url) -> bool {
+    if policy.allow_private_targets || matches!(policy.target_kind, TargetKind::Prefix { .. }) {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => is_private_ip(std::net::IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => is_private_ip(std::net::IpAddr::V6(v6)),
+        Some(url::Host::Domain(domain)) => {
+            if is_blocked_hostname(domain) {
+                return true;
+            }
+            let host = domain.to_owned();
+            let port = url.port_or_known_default().unwrap_or(80);
+            tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                match (host.as_str(), port).to_socket_addrs() {
+                    Ok(addrs) => addrs.into_iter().any(|addr| is_private_ip(addr.ip())),
+                    Err(_) => false,
+                }
+            })
+            .await
+            .unwrap_or(false)
+        }
+        None => true,
     }
 }

@@ -199,4 +199,79 @@ mod tests {
         }
         assert_eq!(store.len(), max_entries);
     }
+
+    #[test]
+    fn shard_placement_is_randomized_per_store() {
+        let cfg = RateLimitConfig::new(10, 60_000)
+            .with_max_entries(1024)
+            .with_shards(64);
+        let store_a = RateLimitStore::new(cfg.clone()).unwrap();
+        let store_b = RateLimitStore::new(cfg).unwrap();
+
+        let diffs = (0..64)
+            .filter(|i| {
+                let key = format!("client-key-{i}");
+                store_a.shard_index(&key) != store_b.shard_index(&key)
+            })
+            .count();
+        assert!(
+            diffs > 0,
+            "expected independently seeded RateLimitStore instances to assign different shards"
+        );
+    }
+
+    #[test]
+    fn active_bans_survive_shard_flooding() {
+        // Single shard of capacity 8 so every key lands in the same shard.
+        let cfg = RateLimitConfig::new(1, 60_000)
+            .with_max_entries(8)
+            .with_shards(1)
+            .with_ban(1, 30_000);
+        let store = RateLimitStore::new(cfg).unwrap();
+
+        // Trigger an active temporary ban for attacker at t=0.
+        assert!(store.check_at("attacker", 0).is_allowed());
+        assert!(matches!(
+            store.check_at("attacker", 0),
+            RateLimitDecision::Limited { banned: true, .. }
+        ));
+
+        // Flood the same shard with 200 distinct non-banned keys while the ban is active.
+        for i in 0..200 {
+            let key = format!("flood-{i}");
+            assert!(store.check_at(&key, 1_000).is_allowed());
+            assert!(store.len() <= 8);
+        }
+
+        // The active ban must still be enforced (not evicted by FIFO flooding).
+        assert!(matches!(
+            store.check_at("attacker", 5_000_000_000),
+            RateLimitDecision::Limited { banned: true, .. }
+        ));
+    }
+
+    #[test]
+    fn max_entries_bound_holds_when_all_entries_are_banned() {
+        let max_entries = 6;
+        let cfg = RateLimitConfig::new(1, 60_000)
+            .with_max_entries(max_entries)
+            .with_shards(1)
+            .with_ban(1, 60_000);
+        let store = RateLimitStore::new(cfg).unwrap();
+
+        for i in 0..25 {
+            let key = format!("banned-{i}");
+            assert!(store.check_at(&key, 0).is_allowed());
+            assert!(matches!(
+                store.check_at(&key, 0),
+                RateLimitDecision::Limited { banned: true, .. }
+            ));
+            assert!(
+                store.len() <= max_entries,
+                "store exceeded max_entries under all-banned load: {} > {max_entries}",
+                store.len()
+            );
+        }
+        assert_eq!(store.len(), max_entries);
+    }
 }

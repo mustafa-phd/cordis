@@ -1,8 +1,9 @@
 //! Pure-Rust, `wasm32-unknown-unknown`-compatible O(1) GCRA rate-limit store with
 //! sharded bounded FIFO eviction, CIDR/exact allowlist matching, and `forwarded` IP extraction.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::BuildHasher;
 use std::sync::Mutex;
 
 use cordis_core::lock::lock;
@@ -194,6 +195,7 @@ struct Shard {
     capacity: usize,
     entries: HashMap<String, BucketEntry>,
     order: VecDeque<String>,
+    banned_order: VecDeque<String>,
 }
 
 impl Shard {
@@ -202,33 +204,67 @@ impl Shard {
             capacity: capacity.max(1),
             entries: HashMap::new(),
             order: VecDeque::new(),
+            banned_order: VecDeque::new(),
         }
     }
 
-    /// Evicts one entry in O(1) time when at capacity, preferring already-expired entries
-    /// from the head of the FIFO ring.
+    /// Evicts one entry in O(1) amortized time when at capacity, preferring already-expired
+    /// entries and protecting active temporary bans from FIFO flooding.
     fn evict_one(&mut self, now_ns: u64) {
         if self.entries.len() < self.capacity {
             return;
         }
-        // Probe up to 4 oldest entries to prefer evicting expired cells first.
-        let probes = self.order.len().min(4);
-        for _ in 0..probes {
+        // 1. Probe up to 4 oldest regular entries to prefer evicting expired cells first,
+        //    migrating any active bans into `banned_order`.
+        let order_probes = self.order.len().min(4);
+        for _ in 0..order_probes {
             let Some(candidate) = self.order.pop_front() else {
                 break;
             };
             if let Some(entry) = self.entries.get(&candidate) {
-                if entry.tat_ns <= now_ns && entry.banned_until_ns <= now_ns {
+                if entry.banned_until_ns > now_ns {
+                    self.banned_order.push_back(candidate);
+                } else if entry.tat_ns <= now_ns {
                     self.entries.remove(&candidate);
                     return;
+                } else {
+                    self.order.push_back(candidate);
                 }
-                self.order.push_back(candidate);
             }
         }
-        // Fallback: evict the oldest live entry in O(1).
-        while let Some(oldest) = self.order.pop_front() {
-            if self.entries.remove(&oldest).is_some() {
+        // 2. Probe up to 4 oldest banned entries to reclaim expired bans/records.
+        let banned_probes = self.banned_order.len().min(4);
+        for _ in 0..banned_probes {
+            let Some(candidate) = self.banned_order.pop_front() else {
                 break;
+            };
+            if let Some(entry) = self.entries.get(&candidate) {
+                if entry.banned_until_ns > now_ns {
+                    self.banned_order.push_back(candidate);
+                } else if entry.tat_ns <= now_ns {
+                    self.entries.remove(&candidate);
+                    return;
+                } else {
+                    self.order.push_back(candidate);
+                }
+            }
+        }
+        // 3. Evict the oldest non-banned entry from `order`, migrating active bans to `banned_order`.
+        while let Some(oldest) = self.order.pop_front() {
+            if let Some(entry) = self.entries.get(&oldest) {
+                if entry.banned_until_ns > now_ns {
+                    self.banned_order.push_back(oldest);
+                    continue;
+                }
+                self.entries.remove(&oldest);
+                return;
+            }
+        }
+        // 4. Only when `order` is empty, evict the oldest entry from `banned_order`
+        //    so `entries.len() <= capacity` always holds.
+        while let Some(oldest) = self.banned_order.pop_front() {
+            if self.entries.remove(&oldest).is_some() {
+                return;
             }
         }
     }
@@ -238,6 +274,7 @@ impl Shard {
 pub struct RateLimitStore {
     policy: CompiledRateLimitPolicy,
     shards: Vec<Mutex<Shard>>,
+    hasher_state: RandomState,
     #[cfg(not(target_arch = "wasm32"))]
     epoch: std::time::Instant,
 }
@@ -271,6 +308,7 @@ impl RateLimitStore {
         Ok(Self {
             policy,
             shards,
+            hasher_state: RandomState::new(),
             #[cfg(not(target_arch = "wasm32"))]
             epoch: std::time::Instant::now(),
         })
@@ -333,7 +371,7 @@ impl RateLimitStore {
             };
         }
 
-        let shard_idx = shard_index(key, self.shards.len());
+        let shard_idx = self.shard_index(key);
         let mut shard = lock(&self.shards[shard_idx]);
 
         let existing = shard.entries.get(key).copied();
@@ -424,16 +462,14 @@ impl RateLimitStore {
             allowlisted: false,
         }
     }
+
+    #[inline]
+    pub(crate) fn shard_index(&self, key: &str) -> usize {
+        (self.hasher_state.hash_one(key) as usize) % self.shards.len()
+    }
 }
 
 #[inline]
 fn ns_to_ceil_secs(ns: u64) -> u64 {
     ns.div_ceil(1_000_000_000)
-}
-
-#[inline]
-fn shard_index(key: &str, shard_count: usize) -> usize {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut hasher);
-    (hasher.finish() as usize) % shard_count
 }
