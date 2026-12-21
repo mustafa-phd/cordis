@@ -38,5 +38,6 @@ pub use units::{ByteSize, ParseUnitError, parse_byte_size, parse_duration};
 pub use wire::{
     ExpandEnvRequest, LoadEnvRequest, ParseDotenvRequest, ResolveEnvFilesRequest,
     ValidateEnvRequest, ValidateEnvResponse, expand_env_bytes, load_env_bytes, parse_dotenv_bytes,
-    parse_dotenv_with_diagnostics_bytes, resolve_env_files_bytes, validate_env_bytes,
+    parse_dotenv_with_diagnostics_bytes, render_dotenv_example_bytes, resolve_env_files_bytes,
+    validate_env_bytes,
 };
