@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::files::{
-    read_text, resolve_path, run_bounded, Locator, ManifestReader, CONCURRENCY_LIMIT,
+    read_text, resolve_path, run_bounded_map, Locator, ManifestReader, CONCURRENCY_LIMIT,
 };
 use crate::readers::ReaderError;
 use crate::state::{name_of, InstallState, PackageState};
@@ -81,7 +81,22 @@ pub async fn read_npm_state(root: &Path) -> Result<InstallState, ReaderError> {
     let locate = Locator::new(root).await;
     let manifests = ManifestReader::new();
 
-    let mut tasks = Vec::new();
+    enum NpmWorkItem {
+        Link {
+            location: String,
+            resolved: String,
+            target_name: Option<String>,
+        },
+        Package {
+            location: String,
+            name: String,
+            version: Option<String>,
+            resolution: String,
+            local: bool,
+        },
+    }
+
+    let mut items = Vec::new();
     for (location, entry) in &packages {
         if !location.contains("node_modules/") {
             continue;
@@ -89,54 +104,81 @@ pub async fn read_npm_state(root: &Path) -> Result<InstallState, ReaderError> {
         if entry.link {
             let resolved = entry.resolved.clone().unwrap_or_default();
             let target_name = packages.get(&resolved).and_then(|e| e.name.clone());
-            let loc = location.clone();
-            let locate = locate.clone();
-            let manifests = manifests.clone();
-            let target_path = resolve_path(root, &resolved);
-            tasks.push(tokio::spawn(async move {
-                let name = match target_name {
-                    Some(n) => n,
-                    None => manifests
-                        .read_name(&target_path)
-                        .await
-                        .unwrap_or_else(|| name_of(&loc)),
-                };
-                let realpath = locate.locate(&loc, true).await;
-                (
-                    loc,
-                    PackageState {
-                        name,
-                        version: None,
-                        resolution: format!("link:{resolved}"),
-                        local: true,
-                        realpath,
-                    },
-                )
-            }));
+            items.push(NpmWorkItem::Link {
+                location: location.clone(),
+                resolved,
+                target_name,
+            });
         } else {
             let (resolution, local) = identify(location, &packages);
             let name = entry.name.clone().unwrap_or_else(|| name_of(location));
             let version = entry.version.clone();
-            let loc = location.clone();
-            let locate = locate.clone();
-            tasks.push(tokio::spawn(async move {
-                let realpath = locate.locate(&loc, local).await;
-                (
-                    loc,
-                    PackageState {
-                        name,
-                        version,
-                        resolution,
-                        local,
-                        realpath,
-                    },
-                )
-            }));
+            items.push(NpmWorkItem::Package {
+                location: location.clone(),
+                name,
+                version,
+                resolution,
+                local,
+            });
         }
     }
 
-    let results = run_bounded(CONCURRENCY_LIMIT, tasks).await;
-    for (location, pkg) in results.into_iter().flatten() {
+    let results = run_bounded_map(CONCURRENCY_LIMIT, items, |item| {
+        let locate = &locate;
+        let manifests = &manifests;
+        async move {
+            match item {
+                NpmWorkItem::Link {
+                    location,
+                    resolved,
+                    target_name,
+                } => {
+                    let name = match target_name {
+                        Some(n) => n,
+                        None => {
+                            let target_path = resolve_path(root, &resolved);
+                            manifests
+                                .read_name(&target_path)
+                                .await
+                                .unwrap_or_else(|| name_of(&location))
+                        }
+                    };
+                    let realpath = locate.locate(&location, true).await;
+                    (
+                        location,
+                        PackageState {
+                            name,
+                            version: None,
+                            resolution: format!("link:{resolved}"),
+                            local: true,
+                            realpath,
+                        },
+                    )
+                }
+                NpmWorkItem::Package {
+                    location,
+                    name,
+                    version,
+                    resolution,
+                    local,
+                } => {
+                    let realpath = locate.locate(&location, local).await;
+                    (
+                        location,
+                        PackageState {
+                            name,
+                            version,
+                            resolution,
+                            local,
+                            realpath,
+                        },
+                    )
+                }
+            }
+        }
+    })
+    .await;
+    for (location, pkg) in results {
         state.insert(location, pkg);
     }
 
