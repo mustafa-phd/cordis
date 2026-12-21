@@ -529,3 +529,157 @@ impl DecodedValue {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde::{Deserialize, Serialize, Serializer};
+
+    use super::*;
+    use crate::error::HttpErrorCode;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct SamplePayload {
+        id: u64,
+        name: String,
+        active: bool,
+    }
+
+    struct CountingPayload<'a> {
+        inner: &'a SamplePayload,
+        serialize_calls: &'a AtomicUsize,
+    }
+
+    impl Serialize for CountingPayload<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.serialize_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.serialize(serializer)
+        }
+    }
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("intentional serialize failure"))
+        }
+    }
+
+    #[test]
+    fn request_body_json_serializes_once_and_encodes_buffered_in_o1() {
+        let payload = SamplePayload {
+            id: 42,
+            name: "cordis".to_owned(),
+            active: true,
+        };
+        let calls = AtomicUsize::new(0);
+        let counting = CountingPayload {
+            inner: &payload,
+            serialize_calls: &calls,
+        };
+
+        let body = RequestBody::json(&counting).unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "RequestBody::json must serialize the payload in a single pass"
+        );
+        assert_eq!(body.default_content_type(), Some("application/json"));
+
+        // Repeated encode_buffered calls (e.g. across HTTP retries) must not re-serialize
+        // and must share the same underlying Bytes buffer in O(1) time.
+        let (ct1, bytes1) = body.encode_buffered().unwrap();
+        let (ct2, bytes2) = body.encode_buffered().unwrap();
+        let cloned = body.clone();
+        let (ct3, bytes3) = cloned.encode_buffered().unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ct1, Some("application/json"));
+        assert_eq!(ct2, Some("application/json"));
+        assert_eq!(ct3, Some("application/json"));
+        assert_eq!(bytes1, bytes2);
+        assert_eq!(bytes1, bytes3);
+        assert_eq!(bytes1.as_ptr(), bytes2.as_ptr());
+        assert_eq!(bytes1.as_ptr(), bytes3.as_ptr());
+
+        let decoded: SamplePayload = decode_json_bytes(&bytes1).unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn request_body_json_propagates_serialize_error_as_config_error() {
+        let err = RequestBody::json(&FailingSerialize).unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+        assert!(
+            err.to_string().contains("JSON encode failed"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn decoded_value_json_round_trip_and_invalid_payloads() {
+        let payload = SamplePayload {
+            id: 7,
+            name: "fast-json".to_owned(),
+            active: false,
+        };
+
+        let encoded = DecodedValue::from_json(&payload).unwrap();
+        let raw_bytes = encoded.into_json_bytes().unwrap();
+        let decoded: SamplePayload = DecodedValue::Json(raw_bytes).into_json().unwrap();
+        assert_eq!(decoded, payload);
+
+        let syntax_err = DecodedValue::Json(Bytes::from_static(b"{invalid"))
+            .into_json::<SamplePayload>()
+            .unwrap_err();
+        assert_eq!(syntax_err.code(), Some(HttpErrorCode::DecodeError));
+
+        let utf8_err = DecodedValue::Json(Bytes::from_static(&[0xff, 0xfe, 0xfd]))
+            .into_json::<SamplePayload>()
+            .unwrap_err();
+        assert_eq!(utf8_err.code(), Some(HttpErrorCode::DecodeError));
+
+        let wrong_variant = DecodedValue::Text("hello".to_owned())
+            .into_json::<SamplePayload>()
+            .unwrap_err();
+        assert_eq!(wrong_variant.code(), Some(HttpErrorCode::DecodeError));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn http_response_json_and_json_bytes_decode_and_reject_invalid_inputs() {
+        let payload = SamplePayload {
+            id: 99,
+            name: "sonic".to_owned(),
+            active: true,
+        };
+        let encoded = encode_json_bytes(&payload).unwrap();
+
+        let ok_resp = HttpResponse::new(200, "OK", encoded.clone());
+        let decoded: SamplePayload = ok_resp.json().await.unwrap();
+        assert_eq!(decoded, payload);
+
+        let ok_bytes_resp = HttpResponse::new(200, "OK", encoded.clone());
+        let validated = ok_bytes_resp.json_bytes().await.unwrap();
+        assert_eq!(validated, encoded);
+
+        let invalid_json_resp = HttpResponse::new(200, "OK", Bytes::from_static(b"{\"id\":}"));
+        let err = invalid_json_resp.json::<SamplePayload>().await.unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+        let invalid_utf8_resp =
+            HttpResponse::new(200, "OK", Bytes::from_static(&[b'"', 0xff, 0xfe, b'"']));
+        let err = invalid_utf8_resp.json::<SamplePayload>().await.unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+        let invalid_json_bytes_resp = HttpResponse::new(200, "OK", Bytes::from_static(b"[1, 2,"));
+        let err = invalid_json_bytes_resp.json_bytes().await.unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+        let invalid_utf8_bytes_resp =
+            HttpResponse::new(200, "OK", Bytes::from_static(&[0x80, 0x81]));
+        let err = invalid_utf8_bytes_resp.json_bytes().await.unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+    }
+}
