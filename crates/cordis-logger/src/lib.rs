@@ -12,11 +12,12 @@
 //! - Per-exporter failure suppression ordered by `sn`
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,9 @@ pub const DEFAULT_MAX_LENGTH: usize = 10_240;
 
 /// Default bounded buffer capacity in [`LoggerService`].
 pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
+
+/// Default bounded channel capacity for the native [`ConsoleExporter`] background writer.
+pub const DEFAULT_CONSOLE_CHANNEL_CAPACITY: usize = 4_096;
 
 /// Default replacement string for redacted values.
 pub const DEFAULT_REDACT_CENSOR: &str = "[Redacted]";
@@ -1628,26 +1632,39 @@ impl LogValue {
     }
 
     pub fn to_display_string(&self) -> String {
+        let mut out = String::new();
+        self.write_display_into(&mut out);
+        out
+    }
+
+    fn write_display_into<S: TextSink>(&self, out: &mut S) {
         match self {
-            Self::Null => "null".to_string(),
-            Self::Bool(b) => b.to_string(),
-            Self::Int(n) => n.to_string(),
-            Self::Float(n) => format_js_number(*n),
-            Self::BigInt(s) => s.clone(),
-            Self::String(s) => s.clone(),
-            Self::Date(iso) => iso.clone(),
-            Self::Bytes(bytes) => format!("[Bytes({})]", bytes.len()),
-            Self::Error(err) => err.to_string(),
-            Self::Array(_) | Self::Object(_) => "[object Object]".to_string(),
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Float(n) => write_js_number(out, *n),
+            Self::BigInt(s) | Self::String(s) | Self::Date(s) => out.push_str(s),
+            Self::Bytes(bytes) => {
+                let _ = write!(out, "[Bytes({})]", bytes.len());
+            }
+            Self::Error(err) => {
+                let _ = write!(out, "{err}");
+            }
+            Self::Array(_) | Self::Object(_) => out.push_str("[object Object]"),
             Self::TaggedObject { tag, .. } => {
                 if tag.is_empty() {
-                    "[object Object]".to_string()
+                    out.push_str("[object Object]");
                 } else {
-                    format!("[object {tag}]")
+                    out.push_str("[object ");
+                    out.push_str(tag);
+                    out.push_char(']');
                 }
             }
-            Self::Circular => "[Circular]".to_string(),
-            Self::Unformattable => "[unformattable]".to_string(),
+            Self::Circular => out.push_str("[Circular]"),
+            Self::Unformattable => out.push_str("[unformattable]"),
         }
     }
 
@@ -1673,102 +1690,241 @@ impl LogValue {
 
     /// Serializes a [`LogValue`] to JSON-like string matching `packages/logger/src/index.ts:L63-L74`.
     pub fn stringify(&self) -> Result<String, &'static str> {
+        let mut out = String::new();
+        self.write_stringify_into(&mut out)?;
+        Ok(out)
+    }
+
+    fn write_stringify_into<S: TextSink>(&self, out: &mut S) -> Result<(), &'static str> {
         match self {
-            Self::Null => Ok("null".to_string()),
-            Self::Bool(b) => Ok(b.to_string()),
-            Self::Int(n) => Ok(n.to_string()),
+            Self::Null => {
+                out.push_str("null");
+                Ok(())
+            }
+            Self::Bool(true) => {
+                out.push_str("true");
+                Ok(())
+            }
+            Self::Bool(false) => {
+                out.push_str("false");
+                Ok(())
+            }
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+                Ok(())
+            }
             Self::Float(n) => {
                 if n.is_finite() {
-                    Ok(format_js_number(*n))
+                    write_js_number(out, *n);
                 } else {
-                    Ok("null".to_string())
+                    out.push_str("null");
                 }
+                Ok(())
             }
-            Self::BigInt(s) => Ok(format!("\"{s}n\"")),
-            Self::String(s) => Ok(escape_json_string(s)),
-            Self::Date(iso) => Ok(escape_json_string(iso)),
+            Self::BigInt(s) => {
+                out.push_char('"');
+                out.push_str(s);
+                out.push_str("n\"");
+                Ok(())
+            }
+            Self::String(s) | Self::Date(s) => {
+                write_escaped_json_string(out, s);
+                Ok(())
+            }
             Self::Bytes(bytes) => {
-                let mut out = String::with_capacity(bytes.len() * 4 + 2);
-                out.push('[');
+                out.push_char('[');
                 for (idx, b) in bytes.iter().enumerate() {
                     if idx > 0 {
-                        out.push(',');
+                        out.push_char(',');
                     }
-                    use std::fmt::Write as _;
                     let _ = write!(out, "{b}");
                 }
-                out.push(']');
-                Ok(out)
+                out.push_char(']');
+                Ok(())
             }
-            Self::Error(err) => Ok(escape_json_string(&err.to_string())),
-            Self::Circular => Ok("\"[Circular]\"".to_string()),
+            Self::Error(err) => {
+                write_escaped_json_error(out, err);
+                Ok(())
+            }
+            Self::Circular => {
+                out.push_str("\"[Circular]\"");
+                Ok(())
+            }
             Self::Unformattable => Err("unformattable"),
             Self::Array(items) => {
-                let mut out = String::from("[");
+                out.push_char('[');
                 for (idx, item) in items.iter().enumerate() {
                     if idx > 0 {
-                        out.push(',');
+                        out.push_char(',');
                     }
-                    out.push_str(&item.stringify()?);
+                    item.write_stringify_into(out)?;
                 }
-                out.push(']');
-                Ok(out)
+                out.push_char(']');
+                Ok(())
             }
             Self::Object(map) | Self::TaggedObject { fields: map, .. } => {
-                let mut out = String::from("{");
-                for (idx, (k, v)) in map.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&escape_json_string(k));
-                    out.push(':');
-                    out.push_str(&v.stringify()?);
-                }
-                out.push('}');
-                Ok(out)
+                write_bindings_json_into(out, map)
             }
         }
     }
 }
 
-fn format_js_number(n: f64) -> String {
+trait TextSink: fmt::Write {
+    fn push_str(&mut self, s: &str);
+    fn push_char(&mut self, ch: char);
+}
+
+impl TextSink for String {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        String::push(self, ch);
+    }
+}
+
+fn write_spaces<S: TextSink>(out: &mut S, mut count: usize) {
+    const SPACES: &str = "                                ";
+    while count >= SPACES.len() {
+        out.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    if count > 0 {
+        out.push_str(&SPACES[..count]);
+    }
+}
+
+fn write_color_prefix<S: TextSink>(out: &mut S, colors: Option<u8>, code: u8, decoration: &str) {
+    let Some(depth) = colors else {
+        return;
+    };
+    if depth == 0 {
+        return;
+    }
+    out.push_str("\u{001b}[3");
+    if code < 8 {
+        let _ = write!(out, "{code}");
+    } else {
+        let _ = write!(out, "8;5;{code}");
+    }
+    if depth >= 2 {
+        out.push_str(decoration);
+    }
+    out.push_char('m');
+}
+
+fn write_color_suffix<S: TextSink>(out: &mut S, colors: Option<u8>) {
+    if matches!(colors, Some(depth) if depth > 0) {
+        out.push_str("\u{001b}[0m");
+    }
+}
+
+fn write_color<S: TextSink>(
+    out: &mut S,
+    colors: Option<u8>,
+    code: u8,
+    value: &str,
+    decoration: &str,
+) {
+    write_color_prefix(out, colors, code, decoration);
+    out.push_str(value);
+    write_color_suffix(out, colors);
+}
+
+fn write_bindings_json_into<S: TextSink>(
+    out: &mut S,
+    map: &BTreeMap<String, LogValue>,
+) -> Result<(), &'static str> {
+    out.push_char('{');
+    for (idx, (k, v)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push_char(',');
+        }
+        write_escaped_json_string(out, k);
+        out.push_char(':');
+        v.write_stringify_into(out)?;
+    }
+    out.push_char('}');
+    Ok(())
+}
+
+fn write_bindings_json_or_empty(out: &mut String, map: &BTreeMap<String, LogValue>) {
+    if map.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    let saved_len = out.len();
+    if write_bindings_json_into(out, map).is_err() {
+        out.truncate(saved_len);
+        out.push_str("{}");
+    }
+}
+
+fn write_js_number<S: TextSink>(out: &mut S, n: f64) {
     if n.is_nan() {
-        "NaN".to_string()
+        out.push_str("NaN");
     } else if n.is_infinite() {
         if n.is_sign_positive() {
-            "Infinity".to_string()
+            out.push_str("Infinity");
         } else {
-            "-Infinity".to_string()
+            out.push_str("-Infinity");
         }
     } else if n == 0.0 {
-        "0".to_string()
+        out.push_char('0');
     } else if n.fract() == 0.0 && n.abs() < 1e20 {
-        format!("{:.0}", n)
+        let _ = write!(out, "{n:.0}");
     } else {
-        n.to_string()
+        let _ = write!(out, "{n}");
     }
 }
 
-fn escape_json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+fn write_escaped_json_body<S: TextSink>(out: &mut S, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
         }
+        if let Some(esc) = esc {
+            out.push_str(esc);
+        } else {
+            let _ = write!(out, "\\u{:04x}", b);
+        }
+        start = i + 1;
     }
-    out.push('"');
-    out
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+fn write_escaped_json_string<S: TextSink>(out: &mut S, s: &str) {
+    out.push_char('"');
+    write_escaped_json_body(out, s);
+    out.push_char('"');
+}
+
+fn write_escaped_json_error<S: TextSink>(out: &mut S, err: &LogError) {
+    out.push_char('"');
+    write_escaped_json_body(out, &err.name);
+    if !err.message.is_empty() {
+        out.push_str(": ");
+        write_escaped_json_body(out, &err.message);
+    }
+    out.push_char('"');
 }
 
 /// Structured log record emitted by [`Logger`] and delivered to exporters.
@@ -1999,6 +2155,26 @@ pub trait Exporter: Send + Sync {
     fn export_pre_redacted(&self, message: &Message) -> ExportOutcome {
         self.export(message)
     }
+
+    /// Flushes any buffered output held by this exporter.
+    fn flush(&self) {}
+
+    #[doc(hidden)]
+    fn export_pre_redacted_with_context(
+        &self,
+        message: &Message,
+        _is_report: bool,
+    ) -> ExportOutcome {
+        self.export_pre_redacted(message)
+    }
+
+    #[doc(hidden)]
+    fn attach_settlement(
+        &self,
+        _on_resolve: Arc<dyn Fn(u64) + Send + Sync>,
+        _on_reject: Arc<dyn Fn(u64, LogError) + Send + Sync>,
+    ) {
+    }
 }
 
 /// Default timestamp template prefixed by [`ConsoleExporter`] when `show_time` is enabled.
@@ -2150,33 +2326,40 @@ fn utc_parts_from_millis(ts_ms: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
 /// Formats a Unix millisecond timestamp using a `cosmokit`-style template
 /// (`yyyy`, `yy`, `MM`, `dd`, `hh`/`HH`, `mm`, `ss`, `SSS`) in UTC.
 pub fn format_timestamp_template(template: &str, ts_ms: u64) -> String {
-    let (year, month, day, hour, minute, second, millis) = utc_parts_from_millis(ts_ms);
     let mut out = String::with_capacity(template.len() + 4);
+    write_timestamp_template(&mut out, template, ts_ms);
+    out
+}
+
+fn write_timestamp_template(out: &mut String, template: &str, ts_ms: u64) -> usize {
+    use std::fmt::Write as _;
+    let (year, month, day, hour, minute, second, millis) = utc_parts_from_millis(ts_ms);
+    let before = out.len();
     let mut rest = template;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("yyyy") {
-            out.push_str(&format!("{year:04}"));
+            let _ = write!(out, "{year:04}");
             rest = after;
         } else if let Some(after) = rest.strip_prefix("yy") {
-            out.push_str(&format!("{:02}", year.rem_euclid(100)));
+            let _ = write!(out, "{:02}", year.rem_euclid(100));
             rest = after;
         } else if let Some(after) = rest.strip_prefix("MM") {
-            out.push_str(&format!("{month:02}"));
+            let _ = write!(out, "{month:02}");
             rest = after;
         } else if let Some(after) = rest.strip_prefix("dd") {
-            out.push_str(&format!("{day:02}"));
+            let _ = write!(out, "{day:02}");
             rest = after;
         } else if let Some(after) = rest.strip_prefix("hh").or_else(|| rest.strip_prefix("HH")) {
-            out.push_str(&format!("{hour:02}"));
+            let _ = write!(out, "{hour:02}");
             rest = after;
         } else if let Some(after) = rest.strip_prefix("mm") {
-            out.push_str(&format!("{minute:02}"));
+            let _ = write!(out, "{minute:02}");
             rest = after;
         } else if let Some(after) = rest.strip_prefix("ss") {
-            out.push_str(&format!("{second:02}"));
+            let _ = write!(out, "{second:02}");
             rest = after;
         } else if let Some(after) = rest.strip_prefix("SSS") {
-            out.push_str(&format!("{millis:03}"));
+            let _ = write!(out, "{millis:03}");
             rest = after;
         } else {
             let ch = rest.chars().next().unwrap();
@@ -2184,29 +2367,437 @@ pub fn format_timestamp_template(template: &str, ts_ms: u64) -> String {
             rest = &rest[ch.len_utf8()..];
         }
     }
-    out
+    out[before..].chars().count()
 }
 
 /// Formats an elapsed duration in milliseconds for `show_diff` (matching `cosmokit`'s `Time.format`).
 pub fn format_duration_ms(ms: u64) -> String {
+    let mut out = String::with_capacity(16);
+    write_duration_ms(&mut out, ms);
+    out
+}
+
+fn write_duration_ms(out: &mut String, ms: u64) {
+    use std::fmt::Write as _;
     const SECOND: u64 = 1_000;
     const MINUTE: u64 = 60 * SECOND;
     const HOUR: u64 = 60 * MINUTE;
     const DAY: u64 = 24 * HOUR;
 
     if ms >= DAY {
-        format!("{}d", (ms + DAY / 2) / DAY)
+        let _ = write!(out, "{}d", (ms + DAY / 2) / DAY);
     } else if ms >= HOUR {
-        format!("{}h", (ms + HOUR / 2) / HOUR)
+        let _ = write!(out, "{}h", (ms + HOUR / 2) / HOUR);
     } else if ms >= MINUTE {
-        format!("{}m", (ms + MINUTE / 2) / MINUTE)
+        let _ = write!(out, "{}m", (ms + MINUTE / 2) / MINUTE);
     } else if ms >= SECOND {
-        format!("{}s", (ms + SECOND / 2) / SECOND)
+        let _ = write!(out, "{}s", (ms + SECOND / 2) / SECOND);
     } else {
-        format!("{ms}ms")
+        let _ = write!(out, "{ms}ms");
     }
 }
 
+const SCRATCH_MAX_CAPACITY: usize = 64 * 1024;
+
+thread_local! {
+    static FORMAT_SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(512));
+    static MSG_SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(256));
+}
+
+fn with_scratch_buf<R>(
+    tls: &'static std::thread::LocalKey<RefCell<String>>,
+    f: impl FnOnce(&mut String) -> R,
+) -> R {
+    tls.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            let result = f(&mut buf);
+            if buf.capacity() > SCRATCH_MAX_CAPACITY {
+                buf.clear();
+                buf.shrink_to(SCRATCH_MAX_CAPACITY);
+            }
+            result
+        } else {
+            let mut fallback = String::with_capacity(256);
+            f(&mut fallback)
+        }
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum ConsoleStream {
+    Stdout,
+    Stderr,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum ConsoleWriteOp {
+    Write {
+        stream: ConsoleStream,
+        bytes: Vec<u8>,
+        sn: u64,
+        is_report: bool,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SettlementCallbacks {
+    on_resolve: Arc<dyn Fn(u64) + Send + Sync>,
+    on_reject: Arc<dyn Fn(u64, LogError) + Send + Sync>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum WorkerSink {
+    Stdio {
+        stdout: std::io::BufWriter<std::io::Stdout>,
+        stderr: std::io::BufWriter<std::io::Stderr>,
+    },
+    Single(std::io::BufWriter<Box<dyn Write + Send>>),
+    Split {
+        stdout: std::io::BufWriter<Box<dyn Write + Send>>,
+        stderr: std::io::BufWriter<Box<dyn Write + Send>>,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WorkerSink {
+    fn write_bytes(&mut self, stream: ConsoleStream, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Stdio { stdout, stderr } => match stream {
+                ConsoleStream::Stdout => stdout.write_all(bytes),
+                ConsoleStream::Stderr => stderr.write_all(bytes),
+            },
+            Self::Single(writer) => writer.write_all(bytes),
+            Self::Split { stdout, stderr } => match stream {
+                ConsoleStream::Stdout => stdout.write_all(bytes),
+                ConsoleStream::Stderr => stderr.write_all(bytes),
+            },
+        }
+    }
+
+    fn flush_stream(&mut self, stream: ConsoleStream) -> std::io::Result<()> {
+        match self {
+            Self::Stdio { stdout, stderr } => match stream {
+                ConsoleStream::Stdout => stdout.flush(),
+                ConsoleStream::Stderr => stderr.flush(),
+            },
+            Self::Single(writer) => writer.flush(),
+            Self::Split { stdout, stderr } => match stream {
+                ConsoleStream::Stdout => stdout.flush(),
+                ConsoleStream::Stderr => stderr.flush(),
+            },
+        }
+    }
+
+    fn flush_all(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Stdio { stdout, stderr } => {
+                let out_res = stdout.flush();
+                let err_res = stderr.flush();
+                out_res.and(err_res)
+            }
+            Self::Single(writer) => writer.flush(),
+            Self::Split { stdout, stderr } => {
+                let out_res = stdout.flush();
+                let err_res = stderr.flush();
+                out_res.and(err_res)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct BatchSettlement {
+    stdout_dirty: bool,
+    stderr_dirty: bool,
+    max_ok_sn: u64,
+    pending_stdout_sn: u64,
+    pending_stderr_sn: u64,
+    errors: Vec<(u64, LogError)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BatchSettlement {
+    fn new() -> Self {
+        Self {
+            stdout_dirty: false,
+            stderr_dirty: false,
+            max_ok_sn: 0,
+            pending_stdout_sn: 0,
+            pending_stderr_sn: 0,
+            errors: Vec::new(),
+        }
+    }
+
+    fn apply_write(
+        &mut self,
+        sink: &mut WorkerSink,
+        stream: ConsoleStream,
+        bytes: &[u8],
+        sn: u64,
+        is_report: bool,
+    ) {
+        match sink.write_bytes(stream, bytes) {
+            Ok(()) => match stream {
+                ConsoleStream::Stdout => {
+                    self.stdout_dirty = true;
+                    if !is_report && sn > self.pending_stdout_sn {
+                        self.pending_stdout_sn = sn;
+                    }
+                }
+                ConsoleStream::Stderr => {
+                    self.stderr_dirty = true;
+                    if !is_report && sn > self.pending_stderr_sn {
+                        self.pending_stderr_sn = sn;
+                    }
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                if !is_report && sn > self.max_ok_sn {
+                    self.max_ok_sn = sn;
+                }
+            }
+            Err(err) => {
+                if !is_report && sn > 0 {
+                    self.errors.push((sn, LogError::new(err.to_string())));
+                }
+            }
+        }
+    }
+
+    fn flush_and_settle(
+        &mut self,
+        sink: &mut WorkerSink,
+        settlement: &Mutex<Option<SettlementCallbacks>>,
+        force_flush: bool,
+    ) {
+        if self.stdout_dirty || force_flush {
+            let res = sink.flush_stream(ConsoleStream::Stdout);
+            self.stdout_dirty = false;
+            match res {
+                Ok(()) => {
+                    self.max_ok_sn = self.max_ok_sn.max(self.pending_stdout_sn);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                    self.max_ok_sn = self.max_ok_sn.max(self.pending_stdout_sn);
+                }
+                Err(err) => {
+                    if self.pending_stdout_sn > 0 {
+                        self.errors
+                            .push((self.pending_stdout_sn, LogError::new(err.to_string())));
+                    }
+                }
+            }
+            self.pending_stdout_sn = 0;
+        }
+        if self.stderr_dirty || force_flush {
+            let res = sink.flush_stream(ConsoleStream::Stderr);
+            self.stderr_dirty = false;
+            match res {
+                Ok(()) => {
+                    self.max_ok_sn = self.max_ok_sn.max(self.pending_stderr_sn);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                    self.max_ok_sn = self.max_ok_sn.max(self.pending_stderr_sn);
+                }
+                Err(err) => {
+                    if self.pending_stderr_sn > 0 {
+                        self.errors
+                            .push((self.pending_stderr_sn, LogError::new(err.to_string())));
+                    }
+                }
+            }
+            self.pending_stderr_sn = 0;
+        }
+
+        if self.max_ok_sn > 0 || !self.errors.is_empty() {
+            let callbacks = {
+                let guard = settlement.lock().unwrap();
+                guard
+                    .as_ref()
+                    .map(|cb| (Arc::clone(&cb.on_resolve), Arc::clone(&cb.on_reject)))
+            };
+            if let Some((on_resolve, on_reject)) = callbacks {
+                if self.max_ok_sn > 0 {
+                    on_resolve(self.max_ok_sn);
+                }
+                for (sn, err) in self.errors.drain(..) {
+                    on_reject(sn, err);
+                }
+            } else {
+                self.errors.clear();
+            }
+            self.max_ok_sn = 0;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct BackgroundConsoleWriter {
+    sender: Mutex<Option<std::sync::mpsc::SyncSender<ConsoleWriteOp>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    dropped: AtomicU64,
+    settlement: Arc<Mutex<Option<SettlementCallbacks>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BackgroundConsoleWriter {
+    fn spawn(mut sink: WorkerSink, capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ConsoleWriteOp>(cap);
+        let settlement = Arc::new(Mutex::new(None));
+        let worker_settlement = Arc::clone(&settlement);
+        let handle = std::thread::Builder::new()
+            .name("cordis-logger-console".to_string())
+            .spawn(move || {
+                let mut batch = BatchSettlement::new();
+                while let Ok(first) = rx.recv() {
+                    match first {
+                        ConsoleWriteOp::Write {
+                            stream,
+                            bytes,
+                            sn,
+                            is_report,
+                        } => {
+                            batch.apply_write(&mut sink, stream, &bytes, sn, is_report);
+                        }
+                        ConsoleWriteOp::Flush(ack) => {
+                            batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                            let _ = ack.send(());
+                            continue;
+                        }
+                        ConsoleWriteOp::Shutdown => {
+                            batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                            break;
+                        }
+                    }
+
+                    let mut shutdown = false;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ConsoleWriteOp::Write {
+                                stream,
+                                bytes,
+                                sn,
+                                is_report,
+                            }) => {
+                                batch.apply_write(&mut sink, stream, &bytes, sn, is_report);
+                            }
+                            Ok(ConsoleWriteOp::Flush(ack)) => {
+                                batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                                let _ = ack.send(());
+                                break;
+                            }
+                            Ok(ConsoleWriteOp::Shutdown) => {
+                                batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                                shutdown = true;
+                                break;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                batch.flush_and_settle(&mut sink, &worker_settlement, false);
+                                break;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                batch.flush_and_settle(&mut sink, &worker_settlement, true);
+                                shutdown = true;
+                                break;
+                            }
+                        }
+                    }
+                    if shutdown {
+                        break;
+                    }
+                }
+                let _ = sink.flush_all();
+            })
+            .expect("failed to spawn cordis-logger console writer thread");
+        Self {
+            sender: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(handle)),
+            dropped: AtomicU64::new(0),
+            settlement,
+        }
+    }
+
+    fn enqueue(
+        &self,
+        stream: ConsoleStream,
+        bytes: Vec<u8>,
+        sn: u64,
+        is_report: bool,
+    ) -> ExportOutcome {
+        let has_settlement = self.settlement.lock().unwrap().is_some();
+        let sent = {
+            let guard = self.sender.lock().unwrap();
+            match guard.as_ref() {
+                Some(tx) => tx.try_send(ConsoleWriteOp::Write {
+                    stream,
+                    bytes,
+                    sn,
+                    is_report,
+                }),
+                None => Err(std::sync::mpsc::TrySendError::Disconnected(
+                    ConsoleWriteOp::Shutdown,
+                )),
+            }
+        };
+        match sent {
+            Ok(()) => {
+                if has_settlement && !is_report && sn > 0 {
+                    ExportOutcome::Pending
+                } else {
+                    ExportOutcome::Delivered
+                }
+            }
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                ExportOutcome::Delivered
+            }
+        }
+    }
+
+    fn flush(&self) {
+        let tx = self.sender.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(ConsoleWriteOp::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+
+    fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn attach_settlement(
+        &self,
+        on_resolve: Arc<dyn Fn(u64) + Send + Sync>,
+        on_reject: Arc<dyn Fn(u64, LogError) + Send + Sync>,
+    ) {
+        *self.settlement.lock().unwrap() = Some(SettlementCallbacks {
+            on_resolve,
+            on_reject,
+        });
+    }
+
+    fn shutdown_and_join(&self) {
+        if let Some(tx) = self.sender.lock().unwrap().take() {
+            let _ = tx.try_send(ConsoleWriteOp::Shutdown);
+            drop(tx);
+        }
+        if let Some(handle) = self.worker.lock().unwrap().take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 enum ConsoleTarget {
     Stdio,
     SingleWriter(Mutex<Box<dyn Write + Send>>),
@@ -2216,6 +2807,7 @@ enum ConsoleTarget {
     },
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_write_result(result: std::io::Result<()>) -> ExportOutcome {
     match result {
         Ok(()) => ExportOutcome::Delivered,
@@ -2226,15 +2818,30 @@ fn handle_write_result(result: std::io::Result<()>) -> ExportOutcome {
 
 /// Built-in console exporter that formats log records using [`Logger::format`] (or
 /// [`Logger::format_json`] / `postcard` according to [`ExporterMeta::format`]), routes
-/// `error`/`warn` to `stderr` and `info`/`debug` to `stdout` on native targets, swallows
-/// `EPIPE` (`BrokenPipe`) errors gracefully, and acts as a safe no-op on `wasm32`.
+/// `error`/`warn` to `stderr` and `info`/`debug` to `stdout` on native targets via a
+/// bounded non-blocking background writer, swallows `EPIPE` (`BrokenPipe`) errors
+/// gracefully, and acts as a safe no-op for stdio on `wasm32`.
 pub struct ConsoleExporter {
     config: Arc<ExporterConfig>,
+    #[cfg(not(target_arch = "wasm32"))]
+    writer: BackgroundConsoleWriter,
+    #[cfg(target_arch = "wasm32")]
     target: ConsoleTarget,
+    #[cfg(target_arch = "wasm32")]
+    dropped: AtomicU64,
     label: LabelStyle,
     show_time: Option<String>,
     show_diff: bool,
     last_timestamp: Mutex<Option<u64>>,
+}
+
+impl Drop for ConsoleExporter {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.writer.shutdown_and_join();
+        }
+    }
 }
 
 impl Default for ConsoleExporter {
@@ -2264,7 +2871,18 @@ impl ConsoleExporter {
         config.sync_compiled_redact();
         Self {
             config: Arc::new(config),
+            #[cfg(not(target_arch = "wasm32"))]
+            writer: BackgroundConsoleWriter::spawn(
+                WorkerSink::Stdio {
+                    stdout: std::io::BufWriter::new(std::io::stdout()),
+                    stderr: std::io::BufWriter::new(std::io::stderr()),
+                },
+                DEFAULT_CONSOLE_CHANNEL_CAPACITY,
+            ),
+            #[cfg(target_arch = "wasm32")]
             target: ConsoleTarget::Stdio,
+            #[cfg(target_arch = "wasm32")]
+            dropped: AtomicU64::new(0),
             label: LabelStyle::default(),
             show_time: None,
             show_diff: false,
@@ -2274,11 +2892,31 @@ impl ConsoleExporter {
 
     /// Creates a `ConsoleExporter` backed by a single custom [`Write`] sink (useful for
     /// deterministic tests and custom destinations on both native and `wasm32` targets).
-    pub fn with_writer<W: Write + Send + 'static>(mut config: ExporterConfig, writer: W) -> Self {
+    pub fn with_writer<W: Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
+        Self::with_writer_capacity(config, writer, DEFAULT_CONSOLE_CHANNEL_CAPACITY)
+    }
+
+    /// Creates a `ConsoleExporter` backed by a single custom [`Write`] sink with an explicit
+    /// bounded channel capacity on native targets (ignored on `wasm32`).
+    pub fn with_writer_capacity<W: Write + Send + 'static>(
+        mut config: ExporterConfig,
+        writer: W,
+        capacity: usize,
+    ) -> Self {
         config.sync_compiled_redact();
+        #[cfg(target_arch = "wasm32")]
+        let _ = capacity;
         Self {
             config: Arc::new(config),
+            #[cfg(not(target_arch = "wasm32"))]
+            writer: BackgroundConsoleWriter::spawn(
+                WorkerSink::Single(std::io::BufWriter::new(Box::new(writer))),
+                capacity,
+            ),
+            #[cfg(target_arch = "wasm32")]
             target: ConsoleTarget::SingleWriter(Mutex::new(Box::new(writer))),
+            #[cfg(target_arch = "wasm32")]
+            dropped: AtomicU64::new(0),
             label: LabelStyle::default(),
             show_time: None,
             show_diff: false,
@@ -2297,10 +2935,21 @@ impl ConsoleExporter {
         config.sync_compiled_redact();
         Self {
             config: Arc::new(config),
+            #[cfg(not(target_arch = "wasm32"))]
+            writer: BackgroundConsoleWriter::spawn(
+                WorkerSink::Split {
+                    stdout: std::io::BufWriter::new(Box::new(stdout)),
+                    stderr: std::io::BufWriter::new(Box::new(stderr)),
+                },
+                DEFAULT_CONSOLE_CHANNEL_CAPACITY,
+            ),
+            #[cfg(target_arch = "wasm32")]
             target: ConsoleTarget::SplitWriters {
                 stdout: Mutex::new(Box::new(stdout)),
                 stderr: Mutex::new(Box::new(stderr)),
             },
+            #[cfg(target_arch = "wasm32")]
+            dropped: AtomicU64::new(0),
             label: LabelStyle::default(),
             show_time: None,
             show_diff: false,
@@ -2334,6 +2983,39 @@ impl ConsoleExporter {
         self
     }
 
+    /// Flushes all queued records to the underlying writer(s) and waits until flushing completes.
+    pub fn flush(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.writer.flush();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            match &self.target {
+                ConsoleTarget::Stdio => {}
+                ConsoleTarget::SingleWriter(writer) => {
+                    let _ = writer.lock().unwrap().flush();
+                }
+                ConsoleTarget::SplitWriters { stdout, stderr } => {
+                    let _ = stdout.lock().unwrap().flush();
+                    let _ = stderr.lock().unwrap().flush();
+                }
+            }
+        }
+    }
+
+    /// Returns the number of records dropped due to channel backpressure.
+    pub fn dropped_count(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.writer.dropped_count()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.dropped.load(Ordering::Relaxed)
+        }
+    }
+
     /// Formats `message` into a single console text record (`Pretty` or `Json`), applying
     /// `self.config.meta.redact` when configured.
     pub fn render(&self, message: &Message) -> String {
@@ -2345,11 +3027,18 @@ impl ConsoleExporter {
     }
 
     fn render_pre_redacted(&self, message: &Message) -> String {
+        let mut out = String::with_capacity(128);
+        self.render_pre_redacted_into(message, &mut out);
+        out
+    }
+
+    fn render_pre_redacted_into(&self, message: &Message, output: &mut String) {
         if self.config.meta.format == OutputFormat::Json {
             if self.show_diff {
                 *self.last_timestamp.lock().unwrap() = Some(message.ts);
             }
-            return Logger::format_json_redacted(&self.config, message);
+            Logger::format_json_redacted_into(&self.config, message, output);
+            return;
         }
 
         let prefix = match message.kind {
@@ -2358,54 +3047,47 @@ impl ConsoleExporter {
             LoggerType::Info => "[I]",
             LoggerType::Debug => "[D]",
         };
-        let space = " ".repeat(self.label.margin);
         let mut indent = 3 + self.label.margin;
-        let mut output = String::new();
 
         if let Some(tpl) = &self.show_time {
-            let formatted_time = format_timestamp_template(tpl, message.ts);
-            indent += formatted_time.chars().count();
-            output.push_str(&Logger::color(
-                self.config.meta.colors,
-                8,
-                &formatted_time,
-                "",
-            ));
+            write_color_prefix(output, self.config.meta.colors, 8, "");
+            indent += write_timestamp_template(output, tpl, message.ts);
+            write_color_suffix(output, self.config.meta.colors);
         }
 
         let code = Logger::code(&message.name, self.config.meta.colors).unwrap_or(0);
-        let label = Logger::color(self.config.meta.colors, code, &message.name, ";1");
         let name_width = message.name.chars().count();
-        let pad = " ".repeat(self.label.width.saturating_sub(name_width));
+        let pad_len = self.label.width.saturating_sub(name_width);
 
         match self.label.align {
             LabelAlign::Right => {
-                output.push_str(&pad);
-                output.push_str(&label);
-                output.push_str(&space);
+                write_spaces(output, pad_len);
+                write_color(output, self.config.meta.colors, code, &message.name, ";1");
+                write_spaces(output, self.label.margin);
                 output.push_str(prefix);
-                output.push_str(&space);
+                write_spaces(output, self.label.margin);
                 indent += self.label.width + self.label.margin;
             }
             LabelAlign::Left => {
                 output.push_str(prefix);
-                output.push_str(&space);
-                output.push_str(&label);
-                output.push_str(&pad);
-                output.push_str(&space);
+                write_spaces(output, self.label.margin);
+                write_color(output, self.config.meta.colors, code, &message.name, ";1");
+                write_spaces(output, pad_len);
+                write_spaces(output, self.label.margin);
             }
         }
 
-        let indent_str = format!("\n{}", " ".repeat(indent));
-        let body = Logger::format_redacted(&self.config, message).replace('\n', &indent_str);
-        output.push_str(&body);
+        Logger::format_redacted_with_colors_into(
+            &self.config,
+            message,
+            self.config.meta.colors,
+            indent,
+            output,
+        );
 
         if !message.bindings.is_empty() {
-            let bindings = LogValue::Object(message.bindings.clone())
-                .stringify()
-                .unwrap_or_else(|_| "{}".to_string());
             output.push(' ');
-            output.push_str(&bindings);
+            write_bindings_json_or_empty(output, &message.bindings);
         }
 
         if self.show_diff {
@@ -2415,74 +3097,78 @@ impl ConsoleExporter {
             };
             if let Some(prev) = prev_ts {
                 let diff = message.ts.saturating_sub(prev);
-                let diff_text = format!(" +{}", format_duration_ms(diff));
-                output.push_str(&Logger::color(
-                    self.config.meta.colors,
-                    code,
-                    &diff_text,
-                    "",
-                ));
+                write_color_prefix(output, self.config.meta.colors, code, "");
+                output.push_str(" +");
+                write_duration_ms(output, diff);
+                write_color_suffix(output, self.config.meta.colors);
             }
         }
-
-        output
     }
 
     fn encode_pre_redacted(&self, message: &Message) -> Result<EncodedRecord, postcard::Error> {
         Logger::encode_redacted(&self.config, message)
     }
 
-    fn write_line(&self, kind: LoggerType, line: &str) -> ExportOutcome {
+    fn write_line_bytes(
+        &self,
+        kind: LoggerType,
+        bytes: &[u8],
+        sn: u64,
+        is_report: bool,
+    ) -> ExportOutcome {
         let to_stderr = matches!(kind, LoggerType::Error | LoggerType::Warn);
-        match &self.target {
-            ConsoleTarget::Stdio => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let res = if to_stderr {
-                        writeln!(std::io::stderr(), "{line}")
-                    } else {
-                        writeln!(std::io::stdout(), "{line}")
-                    };
-                    handle_write_result(res)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = (to_stderr, line);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let stream = if to_stderr {
+                ConsoleStream::Stderr
+            } else {
+                ConsoleStream::Stdout
+            };
+            self.writer.enqueue(stream, bytes.to_vec(), sn, is_report)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (sn, is_report);
+            match &self.target {
+                ConsoleTarget::Stdio => {
+                    let _ = (to_stderr, bytes);
                     ExportOutcome::Delivered
                 }
-            }
-            ConsoleTarget::SingleWriter(writer) => {
-                let mut guard = writer.lock().unwrap();
-                handle_write_result(writeln!(guard, "{line}"))
-            }
-            ConsoleTarget::SplitWriters { stdout, stderr } => {
-                let target = if to_stderr { stderr } else { stdout };
-                let mut guard = target.lock().unwrap();
-                handle_write_result(writeln!(guard, "{line}"))
+                ConsoleTarget::SingleWriter(writer) => {
+                    let mut guard = writer.lock().unwrap();
+                    handle_write_result(guard.write_all(bytes))
+                }
+                ConsoleTarget::SplitWriters { stdout, stderr } => {
+                    let target = if to_stderr { stderr } else { stdout };
+                    let mut guard = target.lock().unwrap();
+                    handle_write_result(guard.write_all(bytes))
+                }
             }
         }
     }
 
-    fn write_bytes(&self, bytes: &[u8]) -> ExportOutcome {
-        match &self.target {
-            ConsoleTarget::Stdio => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    handle_write_result(std::io::stdout().write_all(bytes))
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
+    fn write_bytes(&self, bytes: Vec<u8>, sn: u64, is_report: bool) -> ExportOutcome {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.writer
+                .enqueue(ConsoleStream::Stdout, bytes, sn, is_report)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (sn, is_report);
+            match &self.target {
+                ConsoleTarget::Stdio => {
                     let _ = bytes;
                     ExportOutcome::Delivered
                 }
-            }
-            ConsoleTarget::SingleWriter(writer) => {
-                let mut guard = writer.lock().unwrap();
-                handle_write_result(guard.write_all(bytes))
-            }
-            ConsoleTarget::SplitWriters { stdout, .. } => {
-                let mut guard = stdout.lock().unwrap();
-                handle_write_result(guard.write_all(bytes))
+                ConsoleTarget::SingleWriter(writer) => {
+                    let mut guard = writer.lock().unwrap();
+                    handle_write_result(guard.write_all(&bytes))
+                }
+                ConsoleTarget::SplitWriters { stdout, .. } => {
+                    let mut guard = stdout.lock().unwrap();
+                    handle_write_result(guard.write_all(&bytes))
+                }
             }
         }
     }
@@ -2506,15 +3192,48 @@ impl Exporter for ConsoleExporter {
     }
 
     fn export_pre_redacted(&self, message: &Message) -> ExportOutcome {
+        self.export_pre_redacted_with_context(message, false)
+    }
+
+    fn flush(&self) {
+        ConsoleExporter::flush(self);
+    }
+
+    fn export_pre_redacted_with_context(
+        &self,
+        message: &Message,
+        is_report: bool,
+    ) -> ExportOutcome {
         if self.config.meta.format == OutputFormat::Postcard {
             return match self.encode_pre_redacted(message) {
-                Ok(EncodedRecord::Binary(bytes)) => self.write_bytes(&bytes),
-                Ok(EncodedRecord::Text(text)) => self.write_line(message.kind, &text),
+                Ok(EncodedRecord::Binary(bytes)) => self.write_bytes(bytes, message.sn, is_report),
+                Ok(EncodedRecord::Text(mut text)) => {
+                    text.push('\n');
+                    self.write_line_bytes(message.kind, text.as_bytes(), message.sn, is_report)
+                }
                 Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
             };
         }
-        let line = self.render_pre_redacted(message);
-        self.write_line(message.kind, &line)
+        with_scratch_buf(&FORMAT_SCRATCH, |buf| {
+            self.render_pre_redacted_into(message, buf);
+            buf.push('\n');
+            self.write_line_bytes(message.kind, buf.as_bytes(), message.sn, is_report)
+        })
+    }
+
+    fn attach_settlement(
+        &self,
+        on_resolve: Arc<dyn Fn(u64) + Send + Sync>,
+        on_reject: Arc<dyn Fn(u64, LogError) + Send + Sync>,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.writer.attach_settlement(on_resolve, on_reject);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (on_resolve, on_reject);
+        }
     }
 }
 
@@ -2532,19 +3251,9 @@ impl Logger {
     /// Wrap `value` in ANSI color escape sequences according to `colors`, or return
     /// `value` unchanged when color output is disabled (`None` or `Some(0)`).
     pub fn color(colors: Option<u8>, code: u8, value: &str, decoration: &str) -> String {
-        let Some(depth) = colors else {
-            return value.to_string();
-        };
-        if depth == 0 {
-            return value.to_string();
-        }
-        let color_part = if code < 8 {
-            code.to_string()
-        } else {
-            format!("8;5;{code}")
-        };
-        let dec = if depth >= 2 { decoration } else { "" };
-        format!("\u{001b}[3{color_part}{dec}m{value}\u{001b}[0m")
+        let mut out = String::with_capacity(value.len() + 16);
+        write_color(&mut out, colors, code, value, decoration);
+        out
     }
 
     /// Compute a deterministic ANSI palette index for `name` based on color depth `level`.
@@ -2589,90 +3298,137 @@ impl Logger {
         message: &Message,
         colors: Option<u8>,
     ) -> String {
-        let mut args: VecDeque<LogValue> = message.args.iter().cloned().collect();
-        match args.front() {
+        let mut out = String::with_capacity(64);
+        Self::format_redacted_with_colors_into(exporter, message, colors, 0, &mut out);
+        out
+    }
+
+    fn format_redacted_with_colors_into(
+        exporter: &ExporterConfig,
+        message: &Message,
+        colors: Option<u8>,
+        indent: usize,
+        out: &mut String,
+    ) {
+        let max_length = exporter.meta.max_length.unwrap_or(DEFAULT_MAX_LENGTH);
+        let mut writer = LineTruncatingWriter::new(out, max_length, indent);
+
+        let arg_idx = match message.args.first() {
             Some(LogValue::Error(err)) => {
-                let text = err.display_text();
-                args[0] = LogValue::String(text);
-                args.push_front(LogValue::String("%s".to_string()));
+                if let Some(custom) = exporter.formatters.get(&'s') {
+                    let val = LogValue::String(err.display_text());
+                    match custom(&val, exporter, message) {
+                        Ok(s) => writer.push_str(&s),
+                        Err(_) => writer.push_str("[unformattable]"),
+                    }
+                } else {
+                    write_error_display_text(&mut writer, err);
+                }
+                1
             }
-            Some(LogValue::String(_)) => {}
-            _ => {
-                args.push_front(LogValue::String("%o".to_string()));
+            Some(LogValue::String(template)) => Self::format_template_into(
+                template,
+                &message.args,
+                1,
+                exporter,
+                message,
+                colors,
+                &mut writer,
+            ),
+            _ => Self::format_template_into(
+                "%o",
+                &message.args,
+                0,
+                exporter,
+                message,
+                colors,
+                &mut writer,
+            ),
+        };
+
+        let custom_o = exporter.formatters.get(&'o');
+        for arg in message.args.iter().skip(arg_idx) {
+            writer.push_char(' ');
+            if arg.is_object_like() {
+                if let Some(custom) = custom_o {
+                    match custom(arg, exporter, message) {
+                        Ok(s) => writer.push_str(&s),
+                        Err(_) => writer.push_str("[unformattable]"),
+                    }
+                } else {
+                    write_builtin_into('o', arg, colors, message, &mut writer);
+                }
+            } else {
+                arg.write_display_into(&mut writer);
             }
         }
 
-        let template = match args.pop_front() {
-            Some(LogValue::String(s)) => s,
-            Some(other) => other.to_display_string(),
-            None => String::new(),
-        };
+        writer.finish();
+    }
 
-        let mut output = String::with_capacity(template.len());
-        let chars: Vec<char> = template.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '%' && i + 1 < chars.len() {
-                let next = chars[i + 1];
-                if next == '%' {
-                    output.push('%');
-                    i += 2;
+    fn format_template_into(
+        template: &str,
+        args: &[LogValue],
+        mut arg_idx: usize,
+        exporter: &ExporterConfig,
+        message: &Message,
+        colors: Option<u8>,
+        writer: &mut LineTruncatingWriter<'_>,
+    ) -> usize {
+        let bytes = template.as_bytes();
+        let mut pos = 0;
+        let mut seg_start = 0;
+        while pos < bytes.len() {
+            if bytes[pos] == b'%' && pos + 1 < bytes.len() {
+                let next_byte = bytes[pos + 1];
+                if next_byte == b'%' {
+                    if seg_start < pos {
+                        writer.push_str(&template[seg_start..pos]);
+                    }
+                    writer.push_char('%');
+                    pos += 2;
+                    seg_start = pos;
                     continue;
                 }
-                if next.is_ascii_alphabetic() {
+                if next_byte.is_ascii_alphabetic() {
+                    let next = next_byte as char;
                     if let Some(custom) = exporter.formatters.get(&next) {
-                        let val = args.pop_front().unwrap_or(LogValue::Null);
-                        match custom(&val, exporter, message) {
-                            Ok(s) => output.push_str(&s),
-                            Err(_) => output.push_str("[unformattable]"),
+                        if seg_start < pos {
+                            writer.push_str(&template[seg_start..pos]);
                         }
-                        i += 2;
+                        let val = args.get(arg_idx).unwrap_or(&LogValue::Null);
+                        if arg_idx < args.len() {
+                            arg_idx += 1;
+                        }
+                        match custom(val, exporter, message) {
+                            Ok(s) => writer.push_str(&s),
+                            Err(_) => writer.push_str("[unformattable]"),
+                        }
+                        pos += 2;
+                        seg_start = pos;
                         continue;
                     }
                     if is_builtin_specifier(next) {
-                        let val = args.pop_front().unwrap_or(LogValue::Null);
-                        output.push_str(&format_builtin(next, &val, colors, message));
-                        i += 2;
+                        if seg_start < pos {
+                            writer.push_str(&template[seg_start..pos]);
+                        }
+                        let val = args.get(arg_idx).unwrap_or(&LogValue::Null);
+                        if arg_idx < args.len() {
+                            arg_idx += 1;
+                        }
+                        write_builtin_into(next, val, colors, message, writer);
+                        pos += 2;
+                        seg_start = pos;
                         continue;
                     }
                 }
             }
-            output.push(chars[i]);
-            i += 1;
+            pos += 1;
         }
-
-        let custom_o = exporter.formatters.get(&'o');
-        for arg in args {
-            output.push(' ');
-            if arg.is_object_like() {
-                if let Some(custom) = custom_o {
-                    match custom(&arg, exporter, message) {
-                        Ok(s) => output.push_str(&s),
-                        Err(_) => output.push_str("[unformattable]"),
-                    }
-                } else {
-                    output.push_str(&format_builtin('o', &arg, colors, message));
-                }
-            } else {
-                output.push_str(&arg.to_display_string());
-            }
+        if seg_start < bytes.len() {
+            writer.push_str(&template[seg_start..]);
         }
-
-        let max_length = exporter.meta.max_length.unwrap_or(DEFAULT_MAX_LENGTH);
-        output
-            .replace("\r\n", "\n")
-            .split('\n')
-            .map(|line| {
-                let char_count = line.chars().count();
-                if char_count > max_length {
-                    let truncated: String = line.chars().take(max_length).collect();
-                    format!("{truncated}...")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        arg_idx
     }
 
     /// Formats `message` as a single-line NDJSON record containing `ts`, `level`, `type`, `name`,
@@ -2686,33 +3442,40 @@ impl Logger {
     }
 
     fn format_json_redacted(exporter: &ExporterConfig, message: &Message) -> String {
-        let msg = if exporter.formatters.is_empty()
-            || (exporter.meta.colors.is_none() && exporter.meta.redact.is_none())
-        {
-            Self::format_redacted_with_colors(exporter, message, None)
-        } else {
-            let mut plain_cfg = exporter.clone();
-            plain_cfg.meta.colors = None;
-            plain_cfg.meta.redact = None;
-            plain_cfg.compiled_redact = None;
-            Self::format_redacted_with_colors(&plain_cfg, message, None)
-        };
-        let bindings_json = if message.bindings.is_empty() {
-            "{}".to_string()
-        } else {
-            LogValue::Object(message.bindings.clone())
-                .stringify()
-                .unwrap_or_else(|_| "{}".to_string())
-        };
-        format!(
-            "{{\"ts\":{},\"level\":{},\"type\":{},\"name\":{},\"msg\":{},\"bindings\":{}}}",
-            message.ts,
-            message.level,
-            escape_json_string(message.kind.as_str()),
-            escape_json_string(&message.name),
-            escape_json_string(&msg),
-            bindings_json,
-        )
+        let mut out = String::with_capacity(128);
+        Self::format_json_redacted_into(exporter, message, &mut out);
+        out
+    }
+
+    fn format_json_redacted_into(exporter: &ExporterConfig, message: &Message, out: &mut String) {
+        use std::fmt::Write as _;
+        with_scratch_buf(&MSG_SCRATCH, |msg_buf| {
+            if exporter.formatters.is_empty()
+                || (exporter.meta.colors.is_none() && exporter.meta.redact.is_none())
+            {
+                Self::format_redacted_with_colors_into(exporter, message, None, 0, msg_buf);
+            } else {
+                let mut plain_cfg = exporter.clone();
+                plain_cfg.meta.colors = None;
+                plain_cfg.meta.redact = None;
+                plain_cfg.compiled_redact = None;
+                Self::format_redacted_with_colors_into(&plain_cfg, message, None, 0, msg_buf);
+            }
+
+            let _ = write!(
+                out,
+                "{{\"ts\":{},\"level\":{},\"type\":",
+                message.ts, message.level
+            );
+            write_escaped_json_string(out, message.kind.as_str());
+            out.push_str(",\"name\":");
+            write_escaped_json_string(out, &message.name);
+            out.push_str(",\"msg\":");
+            write_escaped_json_string(out, msg_buf);
+            out.push_str(",\"bindings\":");
+            write_bindings_json_or_empty(out, &message.bindings);
+            out.push('}');
+        });
     }
 
     /// Encodes `message` according to `exporter.meta.format` (`Pretty`, `Json`, or `Postcard`),
@@ -2810,33 +3573,184 @@ impl Logger {
     }
 }
 
+struct LineTruncatingWriter<'a> {
+    out: &'a mut String,
+    max_length: usize,
+    indent: usize,
+    line_chars: usize,
+    truncated: bool,
+    pending_cr: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LineWriterCheckpoint {
+    out_len: usize,
+    line_chars: usize,
+    truncated: bool,
+    pending_cr: bool,
+}
+
+impl<'a> LineTruncatingWriter<'a> {
+    fn new(out: &'a mut String, max_length: usize, indent: usize) -> Self {
+        Self {
+            out,
+            max_length,
+            indent,
+            line_chars: 0,
+            truncated: false,
+            pending_cr: false,
+        }
+    }
+
+    fn checkpoint(&self) -> LineWriterCheckpoint {
+        LineWriterCheckpoint {
+            out_len: self.out.len(),
+            line_chars: self.line_chars,
+            truncated: self.truncated,
+            pending_cr: self.pending_cr,
+        }
+    }
+
+    fn restore(&mut self, cp: LineWriterCheckpoint) {
+        self.out.truncate(cp.out_len);
+        self.line_chars = cp.line_chars;
+        self.truncated = cp.truncated;
+        self.pending_cr = cp.pending_cr;
+    }
+
+    #[inline]
+    fn emit_regular_char(&mut self, ch: char) {
+        if !self.truncated {
+            if self.line_chars < self.max_length {
+                self.out.push(ch);
+                self.line_chars += 1;
+            } else {
+                self.out.push_str("...");
+                self.truncated = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn emit_newline(&mut self) {
+        self.out.push('\n');
+        if self.indent > 0 {
+            write_spaces(self.out, self.indent);
+        }
+        self.line_chars = 0;
+        self.truncated = false;
+    }
+
+    fn finish(mut self) {
+        if self.pending_cr {
+            self.pending_cr = false;
+            self.emit_regular_char('\r');
+        }
+    }
+}
+
+impl fmt::Write for LineTruncatingWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        TextSink::push_str(self, s);
+        Ok(())
+    }
+
+    fn write_char(&mut self, c: char) -> fmt::Result {
+        TextSink::push_char(self, c);
+        Ok(())
+    }
+}
+
+impl TextSink for LineTruncatingWriter<'_> {
+    fn push_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if !self.pending_cr
+            && !self.truncated
+            && s.is_ascii()
+            && self.line_chars.saturating_add(s.len()) <= self.max_length
+            && !s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+        {
+            self.out.push_str(s);
+            self.line_chars += s.len();
+            return;
+        }
+        for ch in s.chars() {
+            self.push_char(ch);
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        if self.pending_cr {
+            self.pending_cr = false;
+            if ch == '\n' {
+                self.emit_newline();
+                return;
+            }
+            self.emit_regular_char('\r');
+        }
+        if ch == '\r' {
+            self.pending_cr = true;
+        } else if ch == '\n' {
+            self.emit_newline();
+        } else {
+            self.emit_regular_char(ch);
+        }
+    }
+}
+
+fn write_error_display_text<S: TextSink>(out: &mut S, err: &LogError) {
+    if let Some(stack) = &err.stack {
+        if !stack.is_empty() {
+            out.push_str(stack);
+            return;
+        }
+    }
+    out.push_str(&err.name);
+    if !err.message.is_empty() {
+        out.push_str(": ");
+        out.push_str(&err.message);
+    }
+}
+
 fn is_builtin_specifier(ch: char) -> bool {
     matches!(ch, 's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'c' | 'C')
 }
 
-fn format_builtin(
+fn write_builtin_into(
     specifier: char,
     value: &LogValue,
     colors: Option<u8>,
     message: &Message,
-) -> String {
+    out: &mut LineTruncatingWriter<'_>,
+) {
     match specifier {
-        's' => value.to_display_string(),
+        's' => value.write_display_into(out),
         'd' | 'i' => {
             let n = value.to_number().trunc();
-            format_js_number(n)
+            write_js_number(out, n);
         }
-        'f' => format_js_number(value.to_number()),
-        'o' | 'O' => match value.stringify() {
-            Ok(s) => s,
-            Err(_) => value.to_display_string(),
-        },
-        'c' => String::new(),
+        'f' => write_js_number(out, value.to_number()),
+        'o' | 'O' => {
+            let cp = out.checkpoint();
+            if value.write_stringify_into(out).is_err() {
+                out.restore(cp);
+                value.write_display_into(out);
+            }
+        }
+        'c' => {}
         'C' => {
             let code = Logger::code(&message.name, colors).unwrap_or(0);
-            Logger::color(colors, code, &value.to_display_string(), "")
+            write_color_prefix(out, colors, code, "");
+            value.write_display_into(out);
+            write_color_suffix(out, colors);
         }
-        _ => format!("%{specifier}"),
+        _ => {
+            out.push_char('%');
+            out.push_char(specifier);
+        }
     }
 }
 
@@ -2967,6 +3881,7 @@ struct RegistryState {
     buffer_exporter_id: Option<u64>,
     console_exporter_id: Option<u64>,
     exporters: Arc<Vec<Arc<RegisteredExporter>>>,
+    exporter_index: HashMap<u64, Arc<RegisteredExporter>>,
     redact: Option<Arc<CompiledRedact>>,
 }
 
@@ -2976,7 +3891,7 @@ struct ServiceState {
     max_active_level: AtomicU8,
     clock: ClockFn,
     buffer: Mutex<RingBuffer>,
-    registry: Mutex<RegistryState>,
+    registry: RwLock<RegistryState>,
 }
 
 /// Central logging service managing registered exporters, bounded message buffering,
@@ -3012,11 +3927,12 @@ impl LoggerService {
                     limit: DEFAULT_BUFFER_SIZE,
                     messages: VecDeque::new(),
                 }),
-                registry: Mutex::new(RegistryState {
+                registry: RwLock::new(RegistryState {
                     sn_exporter: 0,
                     buffer_exporter_id: None,
                     console_exporter_id: None,
                     exporters: Arc::new(Vec::new()),
+                    exporter_index: HashMap::new(),
                     redact: None,
                 }),
             }),
@@ -3051,11 +3967,19 @@ impl LoggerService {
         );
         let console_id = service.register_exporter_inner(Arc::new(ConsoleExporter::new()), false);
         {
-            let mut guard = service.state.registry.lock().unwrap();
+            let mut guard = service.state.registry.write().unwrap();
             guard.buffer_exporter_id = Some(buffer_id);
             guard.console_exporter_id = Some(console_id);
         }
         service
+    }
+
+    /// Flushes all registered exporters (including the built-in [`ConsoleExporter`]).
+    pub fn flush(&self) {
+        let exporters = Arc::clone(&self.state.registry.read().unwrap().exporters);
+        for entry in exporters.iter() {
+            entry.exporter.flush();
+        }
     }
 
     /// Re-reads `CORDIS_LOG_LEVEL` / `LOG_LEVEL` from the process environment, updates the
@@ -3074,7 +3998,7 @@ impl LoggerService {
     }
 
     fn apply_env_log_level(&self, next: Option<u8>) -> Option<u8> {
-        let guard = self.state.registry.lock().unwrap();
+        let guard = self.state.registry.read().unwrap();
         self.state
             .env_level
             .store(encode_env_level(next), Ordering::Release);
@@ -3088,7 +4012,7 @@ impl LoggerService {
     /// Returns `true` if at least one external log exporter (excluding the built-in
     /// in-memory buffer exporter) is currently registered.
     pub fn has_external_exporter(&self) -> bool {
-        let guard = self.state.registry.lock().unwrap();
+        let guard = self.state.registry.read().unwrap();
         guard
             .exporters
             .iter()
@@ -3098,7 +4022,7 @@ impl LoggerService {
     /// Returns the numeric exporter ID of the default [`ConsoleExporter`] if it is still
     /// registered, or `None` if it has been removed or cleared.
     pub fn console_exporter_id(&self) -> Option<u64> {
-        self.state.registry.lock().unwrap().console_exporter_id
+        self.state.registry.read().unwrap().console_exporter_id
     }
 
     /// Configures service-wide declarative path redaction applied before dispatch to all
@@ -3108,7 +4032,7 @@ impl LoggerService {
             .as_ref()
             .and_then(CompiledRedact::from_config)
             .map(Arc::new);
-        self.state.registry.lock().unwrap().redact = compiled;
+        self.state.registry.write().unwrap().redact = compiled;
     }
 
     /// Creates a named [`Logger`] backed by this service.
@@ -3181,36 +4105,60 @@ impl LoggerService {
                 })
         });
 
-        let mut guard = self.state.registry.lock().unwrap();
-        guard.sn_exporter += 1;
-        let id = guard.sn_exporter;
-        let mut next = (*guard.exporters).clone();
-        next.push(Arc::new(RegisteredExporter {
-            id,
-            exporter,
-            static_config,
-            static_redact,
-            is_buffer,
-            success: AtomicU64::new(0),
-            reported: Mutex::new(None),
-        }));
-        let env_level = decode_env_level(self.state.env_level.load(Ordering::Acquire));
-        let max_level = recompute_max_active_level(&next, env_level);
-        guard.exporters = Arc::new(next);
-        self.state
-            .max_active_level
-            .store(max_level, Ordering::Release);
+        let (id, registered) = {
+            let mut guard = self.state.registry.write().unwrap();
+            guard.sn_exporter += 1;
+            let id = guard.sn_exporter;
+            let entry = Arc::new(RegisteredExporter {
+                id,
+                exporter: Arc::clone(&exporter),
+                static_config,
+                static_redact,
+                is_buffer,
+                success: AtomicU64::new(0),
+                reported: Mutex::new(None),
+            });
+            let mut next = (*guard.exporters).clone();
+            next.push(Arc::clone(&entry));
+            guard.exporter_index.insert(id, Arc::clone(&entry));
+            let env_level = decode_env_level(self.state.env_level.load(Ordering::Acquire));
+            let max_level = recompute_max_active_level(&next, env_level);
+            guard.exporters = Arc::new(next);
+            self.state
+                .max_active_level
+                .store(max_level, Ordering::Release);
+            (id, entry)
+        };
+        if !is_buffer {
+            let weak_resolve = Arc::downgrade(&self.state);
+            let weak_reject = Arc::downgrade(&self.state);
+            registered.exporter.attach_settlement(
+                Arc::new(move |sn| {
+                    if let Some(state) = weak_resolve.upgrade() {
+                        let guard = state.registry.read().unwrap();
+                        if let Some(entry) = guard.exporter_index.get(&id) {
+                            entry.success.fetch_max(sn, Ordering::AcqRel);
+                        }
+                    }
+                }),
+                Arc::new(move |sn, err| {
+                    if let Some(state) = weak_reject.upgrade() {
+                        let service = LoggerService { state };
+                        service.reject_export(id, sn, false, err);
+                    }
+                }),
+            );
+        }
         id
     }
 
     /// Removes a previously registered exporter by ID. Returns `true` if removed.
     pub fn remove_exporter(&self, id: u64) -> bool {
-        let mut guard = self.state.registry.lock().unwrap();
-        let before = guard.exporters.len();
-        let mut next = (*guard.exporters).clone();
-        next.retain(|entry| entry.id != id);
-        let removed = next.len() < before;
+        let mut guard = self.state.registry.write().unwrap();
+        let removed = guard.exporter_index.remove(&id).is_some();
         if removed {
+            let mut next = (*guard.exporters).clone();
+            next.retain(|entry| entry.id != id);
             if guard.buffer_exporter_id == Some(id) {
                 guard.buffer_exporter_id = None;
             }
@@ -3229,8 +4177,9 @@ impl LoggerService {
 
     /// Removes all registered exporters (including the default buffer and console exporters).
     pub fn clear_exporters(&self) {
-        let mut guard = self.state.registry.lock().unwrap();
+        let mut guard = self.state.registry.write().unwrap();
         guard.exporters = Arc::new(Vec::new());
+        guard.exporter_index.clear();
         guard.buffer_exporter_id = None;
         guard.console_exporter_id = None;
         self.state.max_active_level.store(0, Ordering::Release);
@@ -3241,8 +4190,8 @@ impl LoggerService {
         if is_report {
             return;
         }
-        let exporters = Arc::clone(&self.state.registry.lock().unwrap().exporters);
-        if let Some(entry) = exporters.iter().find(|e| e.id == exporter_id) {
+        let guard = self.state.registry.read().unwrap();
+        if let Some(entry) = guard.exporter_index.get(&exporter_id) {
             entry.success.fetch_max(sn, Ordering::AcqRel);
         }
     }
@@ -3253,11 +4202,11 @@ impl LoggerService {
         if is_report {
             return;
         }
-        let exporters = Arc::clone(&self.state.registry.lock().unwrap().exporters);
-        let should_report = exporters
-            .iter()
-            .find(|e| e.id == exporter_id)
-            .is_some_and(|entry| reject_entry(entry, sn));
+        let entry = {
+            let guard = self.state.registry.read().unwrap();
+            guard.exporter_index.get(&exporter_id).cloned()
+        };
+        let should_report = entry.is_some_and(|entry| reject_entry(&entry, sn));
         if should_report {
             self.report_error(&error);
         }
@@ -3296,7 +4245,7 @@ impl LoggerService {
     ) {
         if args.len() == 1 {
             if let LogValue::Error(err) = &args[0] {
-                let service_redact = self.state.registry.lock().unwrap().redact.clone();
+                let service_redact = self.state.registry.read().unwrap().redact.clone();
                 let effective_err = match &service_redact {
                     Some(compiled) => {
                         let refs = compiled.pattern_refs();
@@ -3375,10 +4324,10 @@ impl LoggerService {
             }
         }
 
-        // Snapshot immutable exporter list and pre-compiled service redaction config in one
-        // brief lock so exporters execute without holding the registry lock.
+        // Snapshot immutable exporter list and pre-compiled service redaction config under a
+        // shared read lock so exporters execute without holding the registry lock.
         let (exporters, service_redact) = {
-            let guard = self.state.registry.lock().unwrap();
+            let guard = self.state.registry.read().unwrap();
             (Arc::clone(&guard.exporters), guard.redact.clone())
         };
         if exporters.is_empty() {
@@ -3491,14 +4440,22 @@ impl LoggerService {
 
             let outcome = if let Some(compiled) = &entry.static_redact {
                 let redacted = redact_message_compiled(base_msg, compiled);
-                entry.exporter.export_pre_redacted(redacted.as_ref())
+                entry
+                    .exporter
+                    .export_pre_redacted_with_context(redacted.as_ref(), is_report)
             } else if entry.static_config.is_some() {
-                entry.exporter.export_pre_redacted(base_msg)
+                entry
+                    .exporter
+                    .export_pre_redacted_with_context(base_msg, is_report)
             } else if let Some(compiled) = cfg.resolve_compiled_redact() {
                 let redacted = redact_message_compiled(base_msg, &compiled);
-                entry.exporter.export_pre_redacted(redacted.as_ref())
+                entry
+                    .exporter
+                    .export_pre_redacted_with_context(redacted.as_ref(), is_report)
             } else {
-                entry.exporter.export_pre_redacted(base_msg)
+                entry
+                    .exporter
+                    .export_pre_redacted_with_context(base_msg, is_report)
             };
 
             match outcome {
