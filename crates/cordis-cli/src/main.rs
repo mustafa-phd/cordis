@@ -20,7 +20,8 @@ fn main() {
         Cli, CliAction, CliError, Supervisor, WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec,
         build_cli, collect_info, extra_env_pairs, format_check_report, format_doctor_report,
         format_error, format_info, format_startup_error, load_cli_env_for_config, parse_args,
-        render_completions, run_check, run_doctor, run_in_process, run_supervised_worker_default,
+        render_completions, run_build, run_check, run_dev, run_doctor, run_in_process,
+        run_supervised_worker_default,
     };
     use cordis_env::PopulateGuard;
 
@@ -81,6 +82,51 @@ fn main() {
         }
         Ok(CliAction::Completions(shell)) => {
             print!("{}", render_completions(shell));
+        }
+        Ok(CliAction::Build(options)) => {
+            let env_res = match load_cli_env_for_config(&options.path, &options.env) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("cordis error: failed to load .env files: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let rt = build_tokio_runtime();
+            let result = rt.block_on(run_build(&options, env_res.loaded.env.as_map()));
+            drop(rt);
+            match result {
+                Ok(code) if code != 0 => std::process::exit(code),
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("cordis build error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(CliAction::Dev(options)) => {
+            let config_path = options.config.path.clone();
+            let env_res = match load_cli_env_for_config(&config_path, &options.env) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("cordis error: failed to load .env files: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let env_map = env_res.loaded.env.as_map().clone();
+            let env_guard = (!env_res.disabled).then(|| PopulateGuard::apply(&env_res.loaded));
+            let rt = build_tokio_runtime();
+            let result = rt.block_on(run_dev(*options, &env_map));
+            drop(rt);
+            drop(env_guard);
+
+            match result {
+                Ok(code) if code != 0 => std::process::exit(code),
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("cordis dev error: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
         Ok(CliAction::None) => {}
         Ok(CliAction::Run(run)) => {

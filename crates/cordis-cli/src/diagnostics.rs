@@ -544,6 +544,16 @@ fn collect_plugin_paths(
                             push_unique_plugin(s, seen, out);
                         }
                     }
+                    "builds" | "plugin_builds" | "pluginBuilds" => {
+                        collect_plugin_paths(val, false, seen, out);
+                    }
+                    "output" => {
+                        if value.get("source").is_some()
+                            && let Some(s) = val.as_str()
+                        {
+                            push_unique_plugin(s, seen, out);
+                        }
+                    }
                     "name" => {
                         if let Some(s) = val.as_str()
                             && (strict_list || looks_like_plugin_file_path(s))

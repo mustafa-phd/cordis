@@ -1,5 +1,6 @@
 use std::fmt;
 
+use cordis_config_core::{ConfigValue, GROUP_NAME};
 use cordis_core::{find_forbidden_native_extension, is_wasm_path};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,12 @@ pub const EXIT_CODE_FATAL: i32 = 52;
 
 /// Default entry configuration path.
 pub const DEFAULT_CONFIG_PATH: &str = "./cordis.yml";
+
+/// Default Rust WebAssembly compilation target for source-backed Cordis plugins.
+pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
+
+/// Default debounce window in milliseconds for `cordis dev` source watching.
+pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
 
 /// Process signal kinds forwarded between supervisor and worker over IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -105,6 +112,315 @@ pub struct EnvLoadOptions {
     pub no_env: bool,
 }
 
+/// Declarative source-to-WASM build configuration for a single Cordis plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginBuildConfig {
+    /// Optional human-readable identifier for this plugin build.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Source crate or project directory to compile (relative to config directory or absolute).
+    pub source: String,
+    /// Additional watch paths (files or directories) relative to `source` or the config directory.
+    /// When empty, defaults to watching `source` for `.rs`, `Cargo.toml`, and `Cargo.lock`.
+    #[serde(default)]
+    pub watch: Vec<String>,
+    /// Optional explicit build command argument vector (`[program, arg1, ...]`).
+    /// Executed directly via `tokio::process::Command` without shell interpolation.
+    /// When empty, defaults to `["cargo", "build", "--target", <target>]` (plus `--release` if enabled).
+    #[serde(default)]
+    pub build: Vec<String>,
+    /// Destination `.wasm` plugin artifact path (strictly `.wasm` only; native addons rejected).
+    pub output: String,
+    /// Optional intermediate `.wasm` artifact path produced by the build command when different
+    /// from `output`, which is validated and atomically copied into `output`.
+    #[serde(default)]
+    pub artifact: Option<String>,
+}
+
+impl PluginBuildConfig {
+    /// Validates that this plugin build configuration satisfies the WASM-only execution policy
+    /// and has a non-empty source path and valid argv (when custom `build` is provided).
+    pub fn validate(&self) -> Result<(), PluginPolicyError> {
+        if self.source.trim().is_empty() {
+            return Err(PluginPolicyError {
+                path: self.output.clone(),
+                reason: "plugin build `source` path cannot be empty".to_string(),
+            });
+        }
+        validate_wasm_plugin_path(&self.output)?;
+        if let Some(ref artifact) = self.artifact {
+            validate_wasm_plugin_path(artifact)?;
+        }
+        if let Some(program) = self.build.first()
+            && program.trim().is_empty()
+        {
+            return Err(PluginPolicyError {
+                path: self.output.clone(),
+                reason: "plugin build command program (argv[0]) cannot be empty".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Error returned when extracting declarative [`PluginBuildConfig`] entries from a config tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginBuildConfigError {
+    Policy(PluginPolicyError),
+    InvalidField { entry: String, message: String },
+}
+
+impl fmt::Display for PluginBuildConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Policy(err) => write!(f, "{err}"),
+            Self::InvalidField { entry, message } => {
+                write!(f, "invalid plugin build config for {entry:?}: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PluginBuildConfigError {}
+
+impl From<PluginPolicyError> for PluginBuildConfigError {
+    fn from(err: PluginPolicyError) -> Self {
+        Self::Policy(err)
+    }
+}
+
+/// Extracts and validates all declarative [`PluginBuildConfig`] entries from a parsed
+/// `cordis-config-core` [`ConfigValue`] tree.
+///
+/// Recognizes plugin objects with a `source` field inside:
+/// - Top-level entry arrays (`cordis.yml` spec lists)
+/// - `@cordisjs/group` nested `config` arrays
+/// - `plugins`, `wasm_plugins` / `wasmPlugins`, and `builds` / `plugin_builds` / `pluginBuilds`
+pub fn extract_plugin_builds(
+    value: &ConfigValue,
+) -> Result<Vec<PluginBuildConfig>, PluginBuildConfigError> {
+    let mut out = Vec::new();
+    collect_plugin_builds(value, &mut out)?;
+    Ok(out)
+}
+
+fn collect_plugin_builds(
+    value: &ConfigValue,
+    out: &mut Vec<PluginBuildConfig>,
+) -> Result<(), PluginBuildConfigError> {
+    match value {
+        ConfigValue::RawValue(inner) => collect_plugin_builds(inner, out),
+        ConfigValue::Array(items) => {
+            for item in items {
+                collect_plugin_builds(item, out)?;
+            }
+            Ok(())
+        }
+        ConfigValue::Object(entries) => {
+            if value.spec_name() == Some(GROUP_NAME) {
+                if let Some(cfg) = value.get("config") {
+                    collect_plugin_builds(cfg, out)?;
+                }
+                return Ok(());
+            }
+
+            if let Some(source_val) = value.get("source") {
+                let id = value
+                    .get("id")
+                    .and_then(ConfigValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let entry_label = id
+                    .clone()
+                    .or_else(|| {
+                        value
+                            .get("name")
+                            .and_then(ConfigValue::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "<plugin>".to_string());
+
+                let Some(source) = source_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                else {
+                    return Err(PluginBuildConfigError::InvalidField {
+                        entry: entry_label,
+                        message: "`source` must be a non-empty string path".to_string(),
+                    });
+                };
+
+                let output = value
+                    .get("output")
+                    .and_then(ConfigValue::as_str)
+                    .or_else(|| value.get("name").and_then(ConfigValue::as_str))
+                    .or_else(|| value.get("wasm").and_then(ConfigValue::as_str))
+                    .or_else(|| value.get("path").and_then(ConfigValue::as_str))
+                    .map(str::trim)
+                    .map(ToString::to_string)
+                    .ok_or_else(|| PluginBuildConfigError::InvalidField {
+                        entry: entry_label.clone(),
+                        message:
+                            "plugin with `source` must declare a `.wasm` `output` (or `name`) path"
+                                .to_string(),
+                    })?;
+
+                let artifact = match value.get("artifact") {
+                    None | Some(ConfigValue::Null) => None,
+                    Some(v) => {
+                        let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            return Err(PluginBuildConfigError::InvalidField {
+                                entry: entry_label,
+                                message: "`artifact` must be a non-empty `.wasm` path string"
+                                    .to_string(),
+                            });
+                        };
+                        Some(s.to_string())
+                    }
+                };
+
+                let watch = parse_watch_list(value.get("watch"), &entry_label)?;
+                let build = parse_build_argv(value.get("build"), &entry_label)?;
+
+                let cfg = PluginBuildConfig {
+                    id,
+                    source,
+                    watch,
+                    build,
+                    output,
+                    artifact,
+                };
+                cfg.validate()?;
+                out.push(cfg);
+                return Ok(());
+            }
+
+            for (key, val) in entries {
+                match key.as_str() {
+                    "plugins" | "wasm_plugins" | "wasmPlugins" | "builds" | "plugin_builds"
+                    | "pluginBuilds" => match val {
+                        ConfigValue::Object(map) => {
+                            for (plugin_key, plugin_val) in map {
+                                if plugin_val.get("source").is_some() {
+                                    // If `output` is omitted in a map entry, allow the map key as fallback.
+                                    if plugin_val.get("output").is_none()
+                                        && plugin_val.get("name").is_none()
+                                        && let ConfigValue::Object(inner_map) = plugin_val
+                                    {
+                                        let mut cloned = inner_map.clone();
+                                        cloned.insert(
+                                            "output".to_string(),
+                                            ConfigValue::String(plugin_key.clone()),
+                                        );
+                                        collect_plugin_builds(&ConfigValue::Object(cloned), out)?;
+                                        continue;
+                                    }
+                                }
+                                collect_plugin_builds(plugin_val, out)?;
+                            }
+                        }
+                        _ => collect_plugin_builds(val, out)?,
+                    },
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_watch_list(
+    raw: Option<&ConfigValue>,
+    entry_label: &str,
+) -> Result<Vec<String>, PluginBuildConfigError> {
+    match raw {
+        None | Some(ConfigValue::Null) => Ok(Vec::new()),
+        Some(ConfigValue::RawValue(inner)) => parse_watch_list(Some(inner), entry_label),
+        Some(ConfigValue::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(PluginBuildConfigError::InvalidField {
+                    entry: entry_label.to_string(),
+                    message: "`watch` entries must be non-empty path strings".to_string(),
+                });
+            }
+            Ok(vec![trimmed.to_string()])
+        }
+        Some(ConfigValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(PluginBuildConfigError::InvalidField {
+                        entry: entry_label.to_string(),
+                        message: "`watch` must contain only non-empty path strings".to_string(),
+                    });
+                };
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(PluginBuildConfigError::InvalidField {
+            entry: entry_label.to_string(),
+            message: "`watch` must be a path string or list of path strings".to_string(),
+        }),
+    }
+}
+
+fn parse_build_argv(
+    raw: Option<&ConfigValue>,
+    entry_label: &str,
+) -> Result<Vec<String>, PluginBuildConfigError> {
+    match raw {
+        None | Some(ConfigValue::Null) => Ok(Vec::new()),
+        Some(ConfigValue::RawValue(inner)) => parse_build_argv(Some(inner), entry_label),
+        Some(ConfigValue::Array(items)) => {
+            let mut argv = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(PluginBuildConfigError::InvalidField {
+                        entry: entry_label.to_string(),
+                        message: "`build` argv entries must be strings".to_string(),
+                    });
+                };
+                argv.push(s.to_string());
+            }
+            if argv.first().is_some_and(|p| p.trim().is_empty()) {
+                return Err(PluginBuildConfigError::InvalidField {
+                    entry: entry_label.to_string(),
+                    message: "`build` command program (argv[0]) cannot be empty".to_string(),
+                });
+            }
+            Ok(argv)
+        }
+        Some(ConfigValue::Object(map)) => {
+            if let Some(cmd) = map.get("command") {
+                let mut argv = parse_build_argv(Some(cmd), entry_label)?;
+                if let Some(args) = map.get("args") {
+                    argv.extend(parse_build_argv(Some(args), entry_label)?);
+                }
+                Ok(argv)
+            } else {
+                Err(PluginBuildConfigError::InvalidField {
+                    entry: entry_label.to_string(),
+                    message: "`build` object must contain a `command` argv array".to_string(),
+                })
+            }
+        }
+        Some(ConfigValue::String(_)) => Err(PluginBuildConfigError::InvalidField {
+            entry: entry_label.to_string(),
+            message: "`build` must be an explicit argv array (e.g. [\"cargo\", \"build\", \"--target\", \"wasm32-wasip2\"]); shell command strings are forbidden".to_string(),
+        }),
+        Some(_) => Err(PluginBuildConfigError::InvalidField {
+            entry: entry_label.to_string(),
+            message: "`build` must be an explicit argv array of strings".to_string(),
+        }),
+    }
+}
+
 /// Configuration transmitted from supervisor to worker via `IpcMessage::ConfigBootstrap`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerConfig {
@@ -129,6 +445,9 @@ pub struct WorkerConfig {
     /// Empty by default so no host secrets leak to WASM plugins.
     #[serde(default)]
     pub env_allow: Vec<String>,
+    /// Optional declarative source-to-WASM plugin build configurations.
+    #[serde(default)]
+    pub plugin_builds: Vec<PluginBuildConfig>,
 }
 
 impl Default for WorkerConfig {
@@ -142,6 +461,7 @@ impl Default for WorkerConfig {
             wasm_plugins: Vec::new(),
             wasm_inject: Vec::new(),
             env_allow: Vec::new(),
+            plugin_builds: Vec::new(),
         }
     }
 }
@@ -151,6 +471,9 @@ impl WorkerConfig {
     pub fn validate_plugins(&self) -> Result<(), PluginPolicyError> {
         for path in &self.wasm_plugins {
             validate_wasm_plugin_path(path)?;
+        }
+        for build in &self.plugin_builds {
+            build.validate()?;
         }
         Ok(())
     }
