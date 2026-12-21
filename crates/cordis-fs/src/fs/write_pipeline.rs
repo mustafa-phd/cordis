@@ -51,7 +51,7 @@ impl Fs {
                 let staged = options.atomic && !mount.provider.capabilities().atomic;
                 if staged {
                     let bytes = Arc::new(bytes);
-                    self.write_file(
+                    self.write_file_pipeline(
                         mount,
                         url,
                         &options,
@@ -68,7 +68,7 @@ impl Fs {
                     .await
                 } else {
                     let bytes_cell = Arc::new(Mutex::new(Some(bytes)));
-                    self.write_file(
+                    self.write_file_pipeline(
                         mount,
                         url,
                         &options,
@@ -92,7 +92,7 @@ impl Fs {
             }
             WriteSource::Stream(body) => {
                 let body_cell = Arc::new(Mutex::new(Some(body)));
-                self.write_file(
+                self.write_file_pipeline(
                     mount,
                     url,
                     &options,
@@ -115,7 +115,7 @@ impl Fs {
         }
     }
 
-    pub(super) async fn write_file<F>(
+    pub(super) async fn write_file_pipeline<F>(
         &self,
         mount: Mount,
         url: &Url,

@@ -241,7 +241,7 @@ impl Fs {
 
         let fs = self.clone();
         let src_mode = stats.as_ref().and_then(|s| s.mode);
-        self.write_file(
+        self.write_file_pipeline(
             dest_mount,
             &to,
             &write_opts,

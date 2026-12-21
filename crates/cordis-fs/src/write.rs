@@ -27,7 +27,7 @@ pub fn is_temporary_file(name: &str) -> bool {
     bytes[8..20].iter().all(|b| b.is_ascii_hexdigit())
 }
 
-fn random_u48() -> u64 {
+pub(crate) fn random_u48() -> u64 {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed));
     hasher.finish() & ((1u64 << 48) - 1)

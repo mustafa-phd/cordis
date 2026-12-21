@@ -874,3 +874,276 @@ async fn local_read_with_version_matches_stat_for_empty_small_and_large_files() 
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn top_level_read_and_write_helpers_cover_bom_if_match_and_options() {
+    use crate::intercept::{FsIntercept, FsPermissionSet};
+    use crate::memory::MemoryFs;
+    use crate::provider::bytes_stream;
+
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    let _guard = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+    fs.mkdir("bin", MkdirOptions { recursive: true })
+        .await
+        .unwrap();
+
+    // write_file with raw bytes + read_bytes roundtrip
+    let raw = vec![0x00, 0xFF, 0x10, 0x20];
+    let write_res = fs
+        .write_file("bin/data.bin", raw.clone(), WriteOptions::default())
+        .await
+        .unwrap();
+    assert!(write_res.version.is_some());
+    assert_eq!(fs.read_bytes("bin/data.bin", None).await.unwrap(), raw);
+
+    // write_file with a ByteStream
+    fs.write_file(
+        "bin/stream.bin",
+        bytes_stream(b"streamed".to_vec()),
+        WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs.read_bytes("bin/stream.bin", None).await.unwrap(),
+        b"streamed"
+    );
+
+    // write_text with UTF-8 BOM + read_text strips BOM + read_bytes preserves BOM
+    let text_res = fs
+        .write_text("notes.txt", "\u{FEFF}hello world", WriteOptions::default())
+        .await
+        .unwrap();
+    let version = text_res.version.expect("MemoryFs reports version");
+    assert_eq!(
+        fs.read_bytes("notes.txt", None).await.unwrap(),
+        "\u{FEFF}hello world".as_bytes()
+    );
+    assert_eq!(
+        fs.read_text("notes.txt", None).await.unwrap(),
+        "hello world"
+    );
+
+    // Conditional if_match succeeds on matching version and fails on mismatch
+    assert_eq!(
+        fs.read_text("notes.txt", Some(version.clone()))
+            .await
+            .unwrap(),
+        "hello world"
+    );
+    assert_eq!(
+        fs.read_bytes("notes.txt", Some(version)).await.unwrap(),
+        "\u{FEFF}hello world".as_bytes()
+    );
+    assert_eq!(
+        fs.read_text("notes.txt", Some("stale-version".to_owned()))
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::VersionMismatch
+    );
+    assert_eq!(
+        fs.read_bytes("notes.txt", Some("stale-version".to_owned()))
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::VersionMismatch
+    );
+
+    // write_text respects WriteOptions (exclusive rejects existing file)
+    assert_eq!(
+        fs.write_text(
+            "notes.txt",
+            "overwrite",
+            WriteOptions {
+                exclusive: true,
+                ..WriteOptions::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .code,
+        FsErrorCode::AlreadyExists
+    );
+
+    // Intercept policy enforcement applies to top-level helpers
+    let read_only = fs
+        .with_intercept(FsIntercept::allow(
+            "memory:///notes.txt",
+            FsPermissionSet::READ,
+        ))
+        .unwrap();
+    assert_eq!(
+        read_only.read_text("notes.txt", None).await.unwrap(),
+        "hello world"
+    );
+    assert_eq!(
+        read_only
+            .write_text("notes.txt", "blocked", WriteOptions::default())
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::InterceptDenied
+    );
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn mkdtemp_supports_trailing_slash_and_name_prefixes_and_rejects_missing_parent_or_policy() {
+    use crate::intercept::{FsIntercept, FsPermissionSet};
+    use crate::memory::MemoryFs;
+
+    let fs = Fs::with_base_url("memory:///workspace/").unwrap();
+    let _guard = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+    fs.mkdir("tmp", MkdirOptions { recursive: true })
+        .await
+        .unwrap();
+
+    // Trailing-slash prefix: `tmp/` -> `memory:///workspace/tmp/<12 hex>`
+    let dir1 = fs.mkdtemp("tmp/").await.unwrap();
+    let dir2 = fs.mkdtemp("tmp/").await.unwrap();
+    assert_ne!(dir1, dir2);
+    for dir in [&dir1, &dir2] {
+        let suffix = dir
+            .as_str()
+            .strip_prefix("memory:///workspace/tmp/")
+            .expect("should preserve trailing-slash prefix");
+        assert_eq!(suffix.len(), 12);
+        assert!(
+            suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        let stats = fs.stat(dir.clone(), StatOptions::default()).await.unwrap();
+        assert_eq!(stats.entry_type, EntryType::Directory);
+    }
+
+    // Name prefix: `tmp/app-` -> `memory:///workspace/tmp/app-<12 hex>`
+    let named = fs.mkdtemp("tmp/app-").await.unwrap();
+    let suffix = named
+        .as_str()
+        .strip_prefix("memory:///workspace/tmp/app-")
+        .expect("should preserve name prefix");
+    assert_eq!(suffix.len(), 12);
+    assert!(
+        suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    let stats = fs
+        .stat(named.clone(), StatOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stats.entry_type, EntryType::Directory);
+
+    // Non-hierarchical prefix rejected with InvalidPath
+    let err = fs.mkdtemp("urn:ns").await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InvalidPath);
+
+    // Missing parent directory fails with NotFound (does not create parents)
+    let err = fs.mkdtemp("nonexistent/app-").await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotFound);
+
+    // Intercept policy denial fails with InterceptDenied
+    let restricted = fs
+        .with_intercept(FsIntercept::allow(
+            "memory:///workspace/allowed/",
+            FsPermissionSet::WRITE,
+        ))
+        .unwrap();
+    let err = restricted.mkdtemp("tmp/app-").await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+}
+
+#[tokio::test]
+async fn mkdtemp_retries_collisions_up_to_16_and_stops_immediately_on_other_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MkdirScriptProvider {
+        fail_code: FsErrorCode,
+        failures_left: AtomicUsize,
+        calls: AtomicUsize,
+        recursive_seen: Mutex<Vec<bool>>,
+    }
+
+    impl MkdirScriptProvider {
+        fn new(fail_code: FsErrorCode, failures: usize) -> Arc<Self> {
+            Arc::new(Self {
+                fail_code,
+                failures_left: AtomicUsize::new(failures),
+                calls: AtomicUsize::new(0),
+                recursive_seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl FsProvider for MkdirScriptProvider {
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                mkdir: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn mkdir(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            lock(&self.recursive_seen).push(recursive);
+            let fail = self
+                .failures_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            let code = self.fail_code;
+            Box::pin(async move {
+                if fail {
+                    Err(FsError::new(code, Some(url), "simulated mkdir error"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let fs = Fs::new();
+
+    // 1. Retries AlreadyExists collisions and succeeds once a slot is free
+    let retry_ok = MkdirScriptProvider::new(FsErrorCode::AlreadyExists, 3);
+    let _g1 = fs
+        .mount("retry:", Arc::clone(&retry_ok) as Arc<dyn FsProvider>)
+        .unwrap();
+    let created = fs.mkdtemp("retry:///tmp/job-").await.unwrap();
+    assert!(created.as_str().starts_with("retry:///tmp/job-"));
+    assert_eq!(retry_ok.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(*lock(&retry_ok.recursive_seen), vec![false; 4]);
+
+    // 2. Exhausts all 16 attempts on persistent AlreadyExists and returns AlreadyExists
+    let always_collide = MkdirScriptProvider::new(FsErrorCode::AlreadyExists, 100);
+    let _g2 = fs
+        .mount(
+            "collide:",
+            Arc::clone(&always_collide) as Arc<dyn FsProvider>,
+        )
+        .unwrap();
+    let err = fs.mkdtemp("collide:///tmp/").await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::AlreadyExists);
+    assert_eq!(always_collide.calls.load(Ordering::SeqCst), 16);
+
+    // 3. Stops immediately on non-collision errors (e.g. NotFound) without retrying
+    let missing_parent = MkdirScriptProvider::new(FsErrorCode::NotFound, 100);
+    let _g3 = fs
+        .mount(
+            "missing:",
+            Arc::clone(&missing_parent) as Arc<dyn FsProvider>,
+        )
+        .unwrap();
+    let err = fs.mkdtemp("missing:///nope/app-").await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotFound);
+    assert_eq!(missing_parent.calls.load(Ordering::SeqCst), 1);
+
+    // 4. Stops immediately on NotSupported when provider lacks mkdir
+    let _g4 = fs
+        .mount("nomkdir:", MockProvider::with_ops(SupportedOps::default()))
+        .unwrap();
+    let err = fs.mkdtemp("nomkdir:///tmp/").await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotSupported);
+}
