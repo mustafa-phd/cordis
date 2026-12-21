@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use cordis_core::integrity::Blake3Hash;
-use cordis_ssr::{ClientDirective, encode_island_props, sanitize_url_attr};
+use cordis_ssr::{ClientDirective, encode_island_props, sanitize_srcset_attr, sanitize_url_attr};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{CompiledTemplate, DEFAULT_SLOT, IrOp, PropArg, PropBinding};
+use crate::ir::{AttrSanitizer, CompiledTemplate, DEFAULT_SLOT, IrOp, PropArg, PropBinding};
 use crate::value::TemplateValue;
 use crate::vm::{
     BytecodeChunk, EvalValue, LocalEnv, VmBudget, eval_expression_borrowed_with_budget,
@@ -54,7 +54,22 @@ fn write_text_value(val: &TemplateValue, sink: &mut RenderSink<'_>) {
 }
 
 #[inline]
-fn write_attr_value(val: &TemplateValue, is_url: bool, sink: &mut RenderSink<'_>) {
+fn write_sanitized_attr_str(s: &str, sanitizer: AttrSanitizer, sink: &mut RenderSink<'_>) {
+    match sanitizer {
+        AttrSanitizer::Plain => sink.push_escaped_attr(s),
+        AttrSanitizer::Url => {
+            let sanitized = sanitize_url_attr(s);
+            sink.push_escaped_attr(sanitized.as_ref());
+        }
+        AttrSanitizer::Srcset => {
+            let sanitized = sanitize_srcset_attr(s);
+            sink.push_escaped_attr(sanitized.as_ref());
+        }
+    }
+}
+
+#[inline]
+fn write_attr_value(val: &TemplateValue, sanitizer: AttrSanitizer, sink: &mut RenderSink<'_>) {
     match val {
         TemplateValue::Null => {}
         TemplateValue::Bool(true) => sink.push_str("true"),
@@ -65,22 +80,10 @@ fn write_attr_value(val: &TemplateValue, is_url: bool, sink: &mut RenderSink<'_>
         TemplateValue::Float(f) => {
             let _ = write!(sink, "{f}");
         }
-        TemplateValue::String(s) => {
-            if is_url {
-                let sanitized = sanitize_url_attr(s);
-                sink.push_escaped_attr(sanitized.as_ref());
-            } else {
-                sink.push_escaped_attr(s);
-            }
-        }
+        TemplateValue::String(s) => write_sanitized_attr_str(s, sanitizer, sink),
         TemplateValue::List(_) | TemplateValue::Map(_) => {
             let json = val.to_json_string();
-            if is_url {
-                let sanitized = sanitize_url_attr(&json);
-                sink.push_escaped_attr(sanitized.as_ref());
-            } else {
-                sink.push_escaped_attr(&json);
-            }
+            write_sanitized_attr_str(&json, sanitizer, sink);
         }
     }
 }
@@ -352,7 +355,7 @@ fn eval_ops_into(
                 name,
                 expr,
                 standalone,
-                is_url,
+                sanitizer,
             } => {
                 let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
                 charge_borrowed_for_render(&val, budget, expr_span(expr))?;
@@ -367,12 +370,12 @@ fn eval_ops_into(
                             sink.push_str(" ");
                             sink.push_str(name);
                             sink.push_str("=\"");
-                            write_attr_value(other, *is_url, sink);
+                            write_attr_value(other, *sanitizer, sink);
                             sink.push_str("\"");
                         }
                     }
                 } else {
-                    write_attr_value(val.as_ref(), *is_url, sink);
+                    write_attr_value(val.as_ref(), *sanitizer, sink);
                 }
             }
             IrOp::StyleExpr(expr) => {

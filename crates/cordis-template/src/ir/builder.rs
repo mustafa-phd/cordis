@@ -10,10 +10,13 @@ use crate::value::TemplateValue;
 use crate::vm::{VmLimits, compile_expression};
 
 use super::helpers::{
-    build_interpolated_expr, extract_static_attr, has_is_global_attr, has_non_empty_raw_body,
-    is_unscoped_metadata_tag, is_url_attr, parse_client_directive, strip_slot_projection,
+    attr_sanitizer, build_interpolated_expr, extract_static_attr, has_is_global_attr,
+    has_non_empty_raw_body, is_event_handler_attr, is_srcdoc_attr, is_unscoped_metadata_tag,
+    parse_client_directive, strip_slot_projection,
 };
-use super::types::{ConditionalBranch, DEFAULT_SLOT, IrOp, PropArg, PropBinding, SlotSchema};
+use super::types::{
+    AttrSanitizer, ConditionalBranch, DEFAULT_SLOT, IrOp, PropArg, PropBinding, SlotSchema,
+};
 
 pub(super) struct IrBuilder<'a> {
     pub(super) slot_map: HashMap<String, u16>,
@@ -671,19 +674,22 @@ impl<'a> IrBuilder<'a> {
                     Self::push_static(ops, "\"");
                 }
                 ParsedAttr::Expr { name, expr, span } => {
+                    Self::reject_forbidden_dynamic_attr(name, *span)?;
                     let compiled = compile_expression(expr, &self.slot_map, *span, &self.limits)?;
                     ops.push(IrOp::AttrExpr {
                         name: name.clone(),
                         expr: compiled,
                         standalone: true,
-                        is_url: is_url_attr(name),
+                        sanitizer: attr_sanitizer(name),
                     });
                 }
                 ParsedAttr::Interpolated { name, parts, span } => {
+                    Self::reject_forbidden_dynamic_attr(name, *span)?;
                     Self::push_static(ops, " ");
                     Self::push_static(ops, name);
                     Self::push_static(ops, "=\"");
-                    if is_url_attr(name) {
+                    let sanitizer = attr_sanitizer(name);
+                    if sanitizer != AttrSanitizer::Plain {
                         let concat_src = build_interpolated_expr(parts);
                         let compiled =
                             compile_expression(&concat_src, &self.slot_map, *span, &self.limits)?;
@@ -691,7 +697,7 @@ impl<'a> IrBuilder<'a> {
                             name: name.clone(),
                             expr: compiled,
                             standalone: false,
-                            is_url: true,
+                            sanitizer,
                         });
                     } else {
                         for part in parts {
@@ -711,7 +717,7 @@ impl<'a> IrBuilder<'a> {
                                         name: name.clone(),
                                         expr: compiled,
                                         standalone: false,
-                                        is_url: false,
+                                        sanitizer: AttrSanitizer::Plain,
                                     });
                                 }
                             }
@@ -720,6 +726,27 @@ impl<'a> IrBuilder<'a> {
                     Self::push_static(ops, "\"");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn reject_forbidden_dynamic_attr(name: &str, span: SourceSpan) -> Result<(), TemplateError> {
+        if is_event_handler_attr(name) {
+            return Err(TemplateError::compile(
+                format!(
+                    "dynamic inline event handler attribute `{name}` is not allowed; attach event listeners in a static script or hydrated client island instead"
+                ),
+                span,
+            ));
+        }
+        if is_srcdoc_attr(name) {
+            return Err(TemplateError::compile(
+                format!(
+                    "dynamic `{name}` attribute is not allowed because HTML entities are decoded into executable markup; use a sandboxed `src` URL or static `srcdoc` instead"
+                ),
+                span,
+            ));
         }
         Ok(())
     }

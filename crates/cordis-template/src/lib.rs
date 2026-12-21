@@ -44,14 +44,15 @@ pub use cache::{
 };
 pub use cordis_ssr::{
     ClientDirective, VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template,
-    escape_text, is_void_tag, sanitize_url_attr,
+    escape_text, is_void_tag, sanitize_srcset_attr, sanitize_url_attr,
 };
 pub use css::{derive_scope_attr, scope_css};
 pub use error::{SourceSpan, TemplateError, VmErrorKind};
 pub use ir::{
-    CompiledTemplate, ComponentLibrary, ConditionalBranch, DEFAULT_SLOT, IrOp, PropArg,
-    PropBinding, PropSchema, SlotSchema, TEMPLATE_HASH_DOMAIN, TemplateCompiler,
-    compute_template_hash, is_url_attr,
+    AttrSanitizer, CompiledTemplate, ComponentLibrary, ConditionalBranch, DEFAULT_SLOT, IrOp,
+    PropArg, PropBinding, PropSchema, SlotSchema, TEMPLATE_HASH_DOMAIN, TemplateCompiler,
+    attr_sanitizer, compute_template_hash, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr,
+    is_url_attr,
 };
 pub use parser::{
     AttrPart, DEFAULT_MAX_HTML_DEPTH, DEFAULT_MAX_PARSE_DEPTH, FrontmatterSplit, IfBranch,
