@@ -67,6 +67,10 @@ jobs:
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Clippy (all features)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+
       - name: Clippy (wasm32)
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings
@@ -75,13 +79,25 @@ jobs:
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo check --locked --workspace --all-targets
 
+      - name: Check (all features)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo check --locked --workspace --all-features --all-targets
+
       - name: Test
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo test --locked --workspace --all-targets
 
+      - name: Test (all features)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo test --locked --workspace --all-features --all-targets
+
       - name: Doctests
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo test --locked --workspace --doc
+
+      - name: Doctests (all features)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo test --locked --workspace --all-features --doc
 
       - name: Example WASM Plugin Format Check
         if: steps.detect.outputs.has_cargo == 'true'
