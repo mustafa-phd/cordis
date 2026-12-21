@@ -128,6 +128,7 @@ pub async fn reserve_file(
                 atomic: false,
                 mode: if private_first { Some(0o600) } else { None },
                 if_match: None,
+                append: false,
             };
             async move {
                 provider.write(candidate, empty_stream(), opts).await?;
@@ -182,6 +183,7 @@ pub async fn reserve_file(
                 atomic: false,
                 mode: Some(0o600),
                 if_match: None,
+                append: false,
             };
             async move {
                 provider.write(candidate, empty_stream(), opts).await?;

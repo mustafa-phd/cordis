@@ -62,6 +62,7 @@ impl ConformanceHarness for MemoryComposedHarness {
                     read: false,
                     write: false,
                 },
+                append: true,
             }));
             fs.mount("memory:", provider).unwrap().detach();
             ConformanceFixture::new(
@@ -101,6 +102,7 @@ impl ConformanceHarness for MemoryReadWriteVersionedHarness {
                     read: true,
                     write: true,
                 },
+                append: true,
             }));
             fs.mount("memory:", Arc::clone(&provider) as Arc<dyn FsProvider>)
                 .unwrap()

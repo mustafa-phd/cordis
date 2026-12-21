@@ -311,11 +311,20 @@ fn has_trailing_sep_str(s: &str) -> bool {
     }
 }
 
-/// Open a file for conditional write using `O_WRONLY | O_NONBLOCK` (no create, no truncate),
-/// then verify its version on the open descriptor.
-async fn open_matching_write(path: &Path, url: &Url, if_match: &str) -> FsResult<tokio::fs::File> {
+/// Open a file for conditional write using `O_WRONLY | O_NONBLOCK` (or `O_APPEND | O_NONBLOCK`
+/// when `append` is true), with no create and no truncate, then verify its version on the open descriptor.
+async fn open_matching_write(
+    path: &Path,
+    url: &Url,
+    if_match: &str,
+    append: bool,
+) -> FsResult<tokio::fs::File> {
     let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.write(true);
+    }
     #[cfg(unix)]
     opts.custom_flags(libc::O_NONBLOCK);
 
@@ -377,6 +386,7 @@ impl FsProvider for LocalFs {
                 read: true,
                 write: true,
             },
+            append: true,
         }
     }
 
@@ -521,14 +531,23 @@ impl FsProvider for LocalFs {
             assert_file(&resolved, &url)?;
 
             let mut file = if let Some(ref if_match) = options.if_match {
-                open_matching_write(&resolved.path, &url, if_match).await?
+                open_matching_write(&resolved.path, &url, if_match, options.append).await?
             } else {
                 let mut opts = tokio::fs::OpenOptions::new();
-                opts.write(true);
-                if options.exclusive {
-                    opts.create_new(true);
+                if options.append {
+                    opts.append(true);
+                    if options.exclusive {
+                        opts.create_new(true);
+                    } else {
+                        opts.create(true);
+                    }
                 } else {
-                    opts.create(true).truncate(true);
+                    opts.write(true);
+                    if options.exclusive {
+                        opts.create_new(true);
+                    } else {
+                        opts.create(true).truncate(true);
+                    }
                 }
                 #[cfg(unix)]
                 if let Some(mode) = options.mode {
@@ -560,7 +579,7 @@ impl FsProvider for LocalFs {
                         .await
                         .map_err(|err| to_fs_error(err, &url, Operation::Write))?;
                 }
-                if options.if_match.is_some() {
+                if options.if_match.is_some() && !options.append {
                     file.set_len(0)
                         .await
                         .map_err(|err| to_fs_error(err, &url, Operation::Write))?;

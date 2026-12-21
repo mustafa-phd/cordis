@@ -7,8 +7,9 @@ use cordis_core::lock::lock;
 use std::collections::BTreeMap;
 
 use crate::{
-    AccessMode, BoxFuture, ByteStream, CopyOptions, DirEntryRef, DirRef, EntryType, Fs, FsError,
-    FsErrorCode, FsResult, MkdirOptions, RemoveOptions, StatOptions, WriteOptions,
+    AccessMode, BoxFuture, ByteStream, CopyOptions, DirEntryRef, EntryType, Fs, FsError,
+    FsErrorCode, FsResult, GlobOptions, MkdirOptions, RemoveOptions, StatOptions, WalkOptions,
+    WriteOptions,
 };
 use futures_util::{StreamExt, future, stream};
 use serde::{Deserialize, Serialize};
@@ -1096,27 +1097,21 @@ pub async fn list_entries_of_listed_directory(h: &dyn ConformanceHarness) {
     f.write_text("dir/a.txt", "foo").await;
     f.write_text("dir/sub/b.txt", "bar").await;
     let mut contents = BTreeMap::new();
-    fn walk(dir: DirRef, prefix: String) -> BoxFuture<'static, BTreeMap<String, String>> {
-        Box::pin(async move {
-            let mut out = BTreeMap::new();
-            for entry in dir.list().await.unwrap() {
-                match entry {
-                    DirEntryRef::Directory(sub) => {
-                        let next_prefix = format!("{prefix}{}/", sub.name());
-                        out.extend(walk(sub, next_prefix).await);
-                    }
-                    DirEntryRef::File(file) => {
-                        let key = format!("{prefix}{}", file.name());
-                        let text = file.text(None).await.unwrap();
-                        out.insert(key, text);
-                    }
-                    DirEntryRef::Other { .. } => {}
-                }
-            }
-            out
-        })
+    let mut stream =
+        f.fs.dir(f.url("dir"))
+            .unwrap()
+            .walk(WalkOptions {
+                include_dirs: false,
+                ..WalkOptions::default()
+            })
+            .unwrap();
+    while let Some(item) = stream.next().await {
+        let entry = item.unwrap();
+        if entry.is_file() {
+            let text = f.fs.file(entry.url).unwrap().text(None).await.unwrap();
+            contents.insert(entry.relative_path, text);
+        }
     }
-    contents.extend(walk(f.fs.dir(f.url("dir")).unwrap(), String::new()).await);
     assert_eq!(
         contents,
         BTreeMap::from([
@@ -2329,6 +2324,287 @@ pub async fn location_does_not_apply_directory_ops_to_file(h: &dyn ConformanceHa
     assert_eq!(f.text("a.txt").await, "foo");
 }
 
+// =========================================================================
+// 15. append
+// =========================================================================
+
+pub async fn append_creates_missing_and_appends_multiple_writes(h: &dyn ConformanceHarness) {
+    let f = h.setup().await;
+    let file = f.fs.file(f.url("log.txt")).unwrap();
+
+    file.append("hello", WriteOptions::default()).await.unwrap();
+    assert_eq!(f.text("log.txt").await, "hello");
+
+    f.fs.append_file(f.url("log.txt"), ", ", WriteOptions::default())
+        .await
+        .unwrap();
+    let chunks: ByteStream = Box::pin(stream::iter(vec![Ok(b"world".to_vec()), Ok(b"!".to_vec())]));
+    file.append(chunks, WriteOptions::default()).await.unwrap();
+    assert_eq!(f.text("log.txt").await, "hello, world!");
+}
+
+pub async fn append_rejects_atomic_sliced_and_directory(h: &dyn ConformanceHarness) {
+    let f = h.setup().await;
+    f.write_text("a.txt", "abc").await;
+    f.fs.mkdir(f.url("dir"), MkdirOptions::default())
+        .await
+        .unwrap();
+
+    assert_code(
+        f.fs.append_file(
+            f.url("a.txt"),
+            "def",
+            WriteOptions {
+                atomic: true,
+                ..WriteOptions::default()
+            },
+        )
+        .await,
+        &[FsErrorCode::InvalidPath],
+    );
+    assert_code(
+        f.fs.file(f.url("a.txt"))
+            .unwrap()
+            .slice(Some(0), Some(2))
+            .append("def", WriteOptions::default())
+            .await,
+        &[FsErrorCode::InvalidPath],
+    );
+    assert_code(
+        f.fs.append_file(f.url("dir"), "def", WriteOptions::default())
+            .await,
+        &[FsErrorCode::IsADirectory],
+    );
+    assert_eq!(f.text("a.txt").await, "abc");
+}
+
+pub async fn append_supports_conditional_if_match(h: &dyn ConformanceHarness) {
+    let f = h.setup().await;
+    if !f.capabilities.conditional.write {
+        return;
+    }
+    f.write_text("ver.txt", "line1\n").await;
+    let v1 = f.version("ver.txt").await;
+
+    f.fs.append_file(
+        f.url("ver.txt"),
+        "line2\n",
+        WriteOptions {
+            if_match: Some(v1.clone()),
+            ..WriteOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.text("ver.txt").await, "line1\nline2\n");
+
+    // Stale version fails with VersionMismatch without modifying file.
+    assert_code(
+        f.fs.append_file(
+            f.url("ver.txt"),
+            "line3\n",
+            WriteOptions {
+                if_match: Some(v1),
+                ..WriteOptions::default()
+            },
+        )
+        .await,
+        &[FsErrorCode::VersionMismatch],
+    );
+    assert_eq!(f.text("ver.txt").await, "line1\nline2\n");
+}
+
+// =========================================================================
+// 16. walk and glob
+// =========================================================================
+
+pub async fn walk_streams_nested_entries_with_depth_and_entry_caps(h: &dyn ConformanceHarness) {
+    let f = h.setup().await;
+    f.write_text("root/a.txt", "a").await;
+    f.write_text("root/.hidden", "h").await;
+    f.write_text("root/sub/b.txt", "b").await;
+    f.write_text("root/sub/deep/c.txt", "c").await;
+
+    // Full walk includes directories and dotfiles by default.
+    let mut all: Vec<String> =
+        f.fs.walk(f.url("root"), WalkOptions::default())
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap().relative_path)
+            .collect();
+    all.sort();
+    assert_eq!(
+        all,
+        vec![
+            ".hidden",
+            "a.txt",
+            "sub",
+            "sub/b.txt",
+            "sub/deep",
+            "sub/deep/c.txt",
+        ]
+    );
+
+    // Depth cap = 1 yields only direct children.
+    let mut depth1: Vec<String> =
+        f.fs.walk(
+            f.url("root"),
+            WalkOptions {
+                max_depth: Some(1),
+                dot: false,
+                ..WalkOptions::default()
+            },
+        )
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap().relative_path)
+        .collect();
+    depth1.sort();
+    assert_eq!(depth1, vec!["a.txt", "sub"]);
+
+    // Entry cap = 2 stops cleanly after 2 entries.
+    let capped: Vec<_> =
+        f.fs.dir(f.url("root"))
+            .unwrap()
+            .walk(WalkOptions {
+                max_entries: Some(2),
+                include_dirs: false,
+                ..WalkOptions::default()
+            })
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+    assert_eq!(capped.len(), 2);
+}
+
+pub async fn glob_matches_include_exclude_dotfiles_and_percent_encoded_names(
+    h: &dyn ConformanceHarness,
+) {
+    let f = h.setup().await;
+    f.write_text("ws/src/lib.rs", "lib").await;
+    f.write_text("ws/src/nested/mod.rs", "mod").await;
+    f.write_text("ws/src/target/gen.rs", "gen").await;
+    f.write_text("ws/src/.secret.rs", "sec").await;
+    f.write_text("ws/docs/readme.md", "doc").await;
+    f.write_text("ws/special/a%20%23%25b.txt", "enc").await;
+
+    // Include src/**/*.rs, exclude **/target/**, default dot=false.
+    let mut matched: Vec<String> =
+        f.fs.glob(
+            f.url("ws"),
+            GlobOptions::pattern("src/**/*.rs").with_exclude(["**/target/**"]),
+        )
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap().relative_path)
+        .collect();
+    matched.sort();
+    assert_eq!(matched, vec!["src/lib.rs", "src/nested/mod.rs"]);
+
+    // With dot=true, dotfiles are included.
+    let mut with_dot: Vec<String> =
+        f.fs.dir(f.url("ws"))
+            .unwrap()
+            .glob(
+                GlobOptions::pattern("src/**/*.rs")
+                    .with_exclude(["**/target/**"])
+                    .with_dot(true),
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap().relative_path)
+            .collect();
+    with_dot.sort();
+    assert_eq!(
+        with_dot,
+        vec!["src/.secret.rs", "src/lib.rs", "src/nested/mod.rs"]
+    );
+
+    // Percent-encoded filename round-trips cleanly.
+    let enc_entries: Vec<_> =
+        f.fs.glob(f.url("ws"), GlobOptions::pattern("special/*.txt"))
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+    assert_eq!(enc_entries.len(), 1);
+    assert_eq!(enc_entries[0].name, "a #%b.txt");
+    assert_eq!(enc_entries[0].relative_path, "special/a #%b.txt");
+    assert_eq!(
+        f.fs.file(enc_entries[0].url.clone())
+            .unwrap()
+            .text(None)
+            .await
+            .unwrap(),
+        "enc"
+    );
+}
+
+pub async fn walk_and_glob_symlink_default_and_cycle_detection(h: &dyn ConformanceHarness) {
+    let f = h.setup().await;
+    if !f.capabilities.symlink {
+        return;
+    }
+    f.write_text("tree/real/file.txt", "ok").await;
+    f.fs.symlink("real", f.url("tree/link_to_real"))
+        .await
+        .unwrap();
+    f.fs.symlink(".", f.url("tree/self_loop")).await.unwrap();
+
+    // Default follow_symlinks=false reports symlinks as Symlink and does not descend or loop.
+    let entries: Vec<_> =
+        f.fs.walk(f.url("tree"), WalkOptions::default())
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.relative_path == "self_loop" && e.is_symlink())
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.relative_path.starts_with("self_loop/"))
+    );
+
+    // With follow_symlinks=true, symlink loop fails closed immediately with InvalidPath.
+    let mut saw_error = false;
+    let mut stream =
+        f.fs.walk(
+            f.url("tree"),
+            WalkOptions {
+                follow_symlinks: true,
+                ..WalkOptions::default()
+            },
+        )
+        .unwrap();
+    while let Some(item) = stream.next().await {
+        if let Err(err) = item {
+            assert_eq!(err.code, FsErrorCode::InvalidPath);
+            saw_error = true;
+            break;
+        }
+    }
+    assert!(saw_error, "expected symlink loop to fail closed");
+}
+
 /// Generate all 94 conformance `#[tokio::test]` functions inside a module for any [`ConformanceHarness`].
 #[macro_export]
 macro_rules! define_conformance_tests {
@@ -2471,6 +2747,16 @@ macro_rules! define_conformance_tests {
 
             // 14. location (1)
             conformance_case!(location_does_not_apply_directory_ops_to_file);
+
+            // 15. append (3)
+            conformance_case!(append_creates_missing_and_appends_multiple_writes);
+            conformance_case!(append_rejects_atomic_sliced_and_directory);
+            conformance_case!(append_supports_conditional_if_match);
+
+            // 16. walk and glob (3)
+            conformance_case!(walk_streams_nested_entries_with_depth_and_entry_caps);
+            conformance_case!(glob_matches_include_exclude_dotfiles_and_percent_encoded_names);
+            conformance_case!(walk_and_glob_symlink_default_and_cycle_detection);
         }
     };
 }
