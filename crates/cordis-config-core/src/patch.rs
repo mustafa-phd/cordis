@@ -803,7 +803,7 @@ pub fn route_journal(
     let mut warnings = Vec::new();
     let mut patched = false;
 
-    for (id, record) in &journal.entries {
+    for (id, record) in journal.entries() {
         state.ensure_fresh(&data, &patches, &override_indexes);
 
         let owner = state.index.entry(Some(id));

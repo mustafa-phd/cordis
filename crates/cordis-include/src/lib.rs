@@ -1056,7 +1056,7 @@ impl Include {
     fn restore_journal(&self, mut batch: Journal) {
         let mut inner = lock(&self.state.inner);
         let later = std::mem::take(inner.engine.journal_mut());
-        for (id, record) in later.entries {
+        for (id, record) in later.into_entries() {
             merge_journal(&mut batch, &id, record);
         }
         *inner.engine.journal_mut() = batch;

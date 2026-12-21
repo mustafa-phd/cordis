@@ -9,15 +9,48 @@ use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, deep_equal};
 
 const JOURNAL_PAYLOAD_DOMAIN: &[u8] = b"cordis:config:journal:v1\0";
 
-fn hash_journal_payload<T: Serialize>(kind: &str, payload: &T) -> Blake3Hash {
+fn hash_journal_payload<T: Serialize>(
+    kind: &str,
+    payload: &T,
+) -> Result<Blake3Hash, IntegrityError> {
+    let digest = blake3_hash_postcard(payload)?;
     let mut hasher = Blake3Hasher::new();
     hasher
         .update(JOURNAL_PAYLOAD_DOMAIN)
-        .update_len_prefixed(kind.as_bytes());
-    if let Ok(digest) = blake3_hash_postcard(payload) {
-        hasher.update(digest.as_bytes());
+        .update_len_prefixed(kind.as_bytes())
+        .update(digest.as_bytes());
+    Ok(hasher.finalize())
+}
+
+fn hash_journal_state(entries: &[(String, JournalRecord)]) -> Result<Blake3Hash, IntegrityError> {
+    hash_journal_payload("journal.state", &entries)
+}
+
+fn verify_journal_state(
+    entries: &[(String, JournalRecord)],
+    ledger: &IntegrityLedger,
+) -> Result<(), IntegrityError> {
+    ledger.verify()?;
+    match ledger.head_entry() {
+        None => {
+            if !entries.is_empty() {
+                return Err(IntegrityError::Serialization(
+                    "non-empty journal has empty integrity ledger".to_string(),
+                ));
+            }
+        }
+        Some(head) => {
+            let actual = hash_journal_state(entries)?;
+            if actual != head.payload_hash {
+                return Err(IntegrityError::DigestMismatch {
+                    label: "journal entries".to_string(),
+                    expected: head.payload_hash,
+                    actual,
+                });
+            }
+        }
     }
-    hasher.finalize()
+    Ok(())
 }
 
 /// Target parent group for an upsert journal record.
@@ -76,8 +109,15 @@ pub enum JournalRecord {
 /// BLAKE3 hash-chained [`IntegrityLedger`] of transitions.
 #[derive(Debug, Clone, Default)]
 pub struct Journal {
-    pub entries: Vec<(String, JournalRecord)>,
+    entries: Vec<(String, JournalRecord)>,
     index: HashMap<String, usize>,
+    ledger: IntegrityLedger,
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "Journal")]
+struct JournalWire {
+    entries: Vec<(String, JournalRecord)>,
     ledger: IntegrityLedger,
 }
 
@@ -105,23 +145,12 @@ impl<'de> Deserialize<'de> for Journal {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(rename = "Journal")]
-        struct JournalWire {
-            entries: Vec<(String, JournalRecord)>,
-            ledger: IntegrityLedger,
-        }
         let wire = JournalWire::deserialize(deserializer)?;
-        wire.ledger.verify().map_err(|err| {
+        verify_journal_state(&wire.entries, &wire.ledger).map_err(|err| {
             serde::de::Error::custom(format!(
                 "journal integrity ledger verification failed: {err}"
             ))
         })?;
-        if !wire.entries.is_empty() && wire.ledger.is_empty() {
-            return Err(serde::de::Error::custom(
-                "journal integrity ledger verification failed: non-empty journal has empty ledger",
-            ));
-        }
         let mut journal = Self {
             entries: wire.entries,
             index: HashMap::new(),
@@ -153,15 +182,21 @@ impl Journal {
         self.ledger.head()
     }
 
-    /// Verify the journal's BLAKE3 hash-chain ledger in O(n) time.
+    /// Borrow all journal entries in insertion order.
+    #[inline]
+    pub fn entries(&self) -> &[(String, JournalRecord)] {
+        &self.entries
+    }
+
+    /// Consume the journal and return its insertion-ordered entries.
+    #[inline]
+    pub fn into_entries(self) -> Vec<(String, JournalRecord)> {
+        self.entries
+    }
+
+    /// Verify the journal's BLAKE3 hash-chain ledger and canonical entries state digest in O(n) time.
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
-        self.ledger.verify()?;
-        if !self.entries.is_empty() && self.ledger.is_empty() {
-            return Err(IntegrityError::Serialization(
-                "non-empty journal has empty integrity ledger".to_string(),
-            ));
-        }
-        Ok(())
+        verify_journal_state(&self.entries, &self.ledger)
     }
 
     /// Serialize this journal (including its BLAKE3 hash-chain ledger) to binary `postcard`.
@@ -170,16 +205,22 @@ impl Journal {
     }
 
     /// Deserialize a journal from binary `postcard` bytes, rejecting trailing bytes or
-    /// any tampered/broken BLAKE3 hash chain.
+    /// any tampered/broken BLAKE3 hash chain or state digest mismatch.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-        let (journal, trailing): (Self, &[u8]) = postcard::take_from_bytes(bytes)
+        let (wire, trailing): (JournalWire, &[u8]) = postcard::take_from_bytes(bytes)
             .map_err(|err| IntegrityError::Serialization(err.to_string()))?;
         if !trailing.is_empty() {
             return Err(IntegrityError::Serialization(
                 "unexpected trailing bytes after journal".to_string(),
             ));
         }
-        journal.verify_ledger()?;
+        verify_journal_state(&wire.entries, &wire.ledger)?;
+        let mut journal = Self {
+            entries: wire.entries,
+            index: HashMap::new(),
+            ledger: wire.ledger,
+        };
+        journal.rebuild_index();
         Ok(journal)
     }
 
@@ -196,14 +237,8 @@ impl Journal {
         self.entries.get(pos).map(|(_, v)| v)
     }
 
-    pub fn get_mut(&mut self, id: &str) -> Option<&mut JournalRecord> {
-        let &pos = self.index.get(id)?;
-        self.entries.get_mut(pos).map(|(_, v)| v)
-    }
-
     pub fn set(&mut self, id: impl Into<String>, record: JournalRecord) {
         let id = id.into();
-        let payload_hash = hash_journal_payload("journal.set", &(&id, &record));
         if let Some(&pos) = self.index.get(&id) {
             self.entries[pos].1 = record;
         } else {
@@ -211,6 +246,8 @@ impl Journal {
             self.index.insert(id.clone(), pos);
             self.entries.push((id, record));
         }
+        let payload_hash =
+            hash_journal_state(&self.entries).expect("journal state postcard serialization failed");
         self.ledger.append("journal.set", payload_hash);
     }
 
@@ -224,7 +261,8 @@ impl Journal {
                 *slot = idx;
             }
         }
-        let payload_hash = hash_journal_payload("journal.delete", &id);
+        let payload_hash =
+            hash_journal_state(&self.entries).expect("journal state postcard serialization failed");
         self.ledger.append("journal.delete", payload_hash);
         true
     }
@@ -530,17 +568,17 @@ pub fn place(
 
 /// Location of a tree node identified by its `spec_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NodeLoc {
+struct NodeLoc {
     /// Parent group id, or `None` for the root list.
-    pub parent: Option<String>,
+    parent: Option<String>,
     /// Index within the parent list.
-    pub pos: usize,
+    pos: usize,
 }
 
 /// Single-pass index mapping each `spec_id` to its parent group id and child position,
 /// enabling O(depth) lookups, updates, removals, and transfers without full-tree DFS scans.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TreeIndex {
+pub struct TreeIndex {
     nodes: HashMap<String, NodeLoc>,
     has_unindexed_groups: bool,
 }
@@ -560,29 +598,67 @@ fn find_entry_ref<'a>(list: &'a [ConfigValue], id: &str) -> Option<&'a ConfigVal
 }
 
 impl TreeIndex {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn build(data: &[ConfigValue]) -> Self {
+    pub fn build(data: &[ConfigValue]) -> Self {
         let mut index = Self::new();
         index.index_list(data, None);
         index
     }
 
-    pub(crate) fn contains(&self, id: &str) -> bool {
+    /// Clear all indexed nodes while retaining `HashMap` capacity and resetting unindexed-group tracking.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.has_unindexed_groups = false;
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
         self.nodes.contains_key(id)
     }
 
-    pub(crate) fn parent_of(&self, id: &str) -> Option<Option<&str>> {
+    pub fn has_unindexed_groups(&self) -> bool {
+        self.has_unindexed_groups
+    }
+
+    pub fn parent_of(&self, id: &str) -> Option<Option<&str>> {
         self.nodes.get(id).map(|loc| loc.parent.as_deref())
     }
 
-    pub(crate) fn position_of(&self, id: &str) -> Option<usize> {
+    pub fn position_of(&self, id: &str) -> Option<usize> {
         self.nodes.get(id).map(|loc| loc.pos)
     }
 
-    pub(crate) fn ids(&self) -> impl Iterator<Item = &String> {
+    /// Walk up the indexed parent chain for `id` and return `(root_id, root_pos)`.
+    pub fn root_ancestor(&self, id: &str) -> Option<(String, usize)> {
+        let mut current = id;
+        let max_depth = self.nodes.len();
+        let mut steps = 0usize;
+        while let Some(loc) = self.nodes.get(current) {
+            steps += 1;
+            if steps > max_depth {
+                return None;
+            }
+            match loc.parent.as_deref() {
+                Some(parent_id) => current = parent_id,
+                None => return Some((current.to_owned(), loc.pos)),
+            }
+        }
+        None
+    }
+
+    /// Return the root-list position of `root_id` if it is a top-level entry within `entries_len`.
+    pub fn root_pos(&self, root_id: &str, entries_len: usize) -> Option<usize> {
+        let loc = self.nodes.get(root_id)?;
+        if loc.parent.is_none() && loc.pos < entries_len {
+            Some(loc.pos)
+        } else {
+            None
+        }
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &String> {
         self.nodes.keys()
     }
 
@@ -608,13 +684,13 @@ impl TreeIndex {
         }
     }
 
-    pub(crate) fn index_list(&mut self, list: &[ConfigValue], parent: Option<&str>) {
+    pub fn index_list(&mut self, list: &[ConfigValue], parent: Option<&str>) {
         for (pos, item) in list.iter().enumerate() {
             self.index_subtree(item, parent, pos);
         }
     }
 
-    pub(crate) fn index_subtree(&mut self, item: &ConfigValue, parent: Option<&str>, pos: usize) {
+    pub fn index_subtree(&mut self, item: &ConfigValue, parent: Option<&str>, pos: usize) {
         let id = item.spec_id();
         if let Some(id_str) = id {
             self.set_node(id_str, parent, pos);
@@ -628,13 +704,13 @@ impl TreeIndex {
         }
     }
 
-    pub(crate) fn unindex_list(&mut self, list: &[ConfigValue], parent: Option<&str>) {
+    pub fn unindex_list(&mut self, list: &[ConfigValue], parent: Option<&str>) {
         for item in list {
             self.unindex_subtree(item, parent);
         }
     }
 
-    pub(crate) fn unindex_subtree(&mut self, item: &ConfigValue, parent: Option<&str>) {
+    pub fn unindex_subtree(&mut self, item: &ConfigValue, parent: Option<&str>) {
         let id = item.spec_id();
         if let Some(id_str) = id {
             self.remove_node(id_str, parent);
@@ -677,11 +753,7 @@ impl TreeIndex {
         Some(list)
     }
 
-    pub(crate) fn get_entry<'a>(
-        &self,
-        data: &'a [ConfigValue],
-        id: &str,
-    ) -> Option<&'a ConfigValue> {
+    pub fn get_entry<'a>(&self, data: &'a [ConfigValue], id: &str) -> Option<&'a ConfigValue> {
         if let Some(path) = self.path_to(id) {
             let mut list = data;
             for &idx in &path[..path.len() - 1] {
@@ -698,7 +770,7 @@ impl TreeIndex {
         None
     }
 
-    pub(crate) fn get_entry_mut<'a>(
+    pub fn get_entry_mut<'a>(
         &self,
         data: &'a mut [ConfigValue],
         id: &str,
@@ -717,7 +789,7 @@ impl TreeIndex {
         None
     }
 
-    pub(crate) fn get_group_members_mut<'a>(
+    pub fn get_group_members_mut<'a>(
         &self,
         data: &'a mut [ConfigValue],
         group_id: &str,
@@ -741,7 +813,7 @@ impl TreeIndex {
         }
     }
 
-    pub(crate) fn detach(
+    pub fn detach(
         &mut self,
         data: &mut Vec<ConfigValue>,
         id: &str,
@@ -763,7 +835,7 @@ impl TreeIndex {
         None
     }
 
-    pub(crate) fn place(
+    pub fn place(
         &mut self,
         data: &mut Vec<ConfigValue>,
         options: ConfigValue,
@@ -892,7 +964,7 @@ where
 {
     journal.verify_ledger()?;
     let warnings = apply_journal(data, journal, filter);
-    let payload_hash = hash_journal_payload("journal.apply", &(&*data, &warnings));
+    let payload_hash = hash_journal_state(&journal.entries)?;
     journal.ledger.append("journal.apply", payload_hash);
     Ok(warnings)
 }
@@ -1046,7 +1118,8 @@ where
 
     journal.entries = next_entries;
     journal.rebuild_index();
-    let payload_hash = hash_journal_payload("journal.reconcile", &(&journal.entries, &conflicts));
+    let payload_hash =
+        hash_journal_state(&journal.entries).expect("journal state postcard serialization failed");
     journal.ledger.append("journal.reconcile", payload_hash);
     conflicts
 }
@@ -1187,5 +1260,168 @@ mod tests {
         let mut valid_bytes = journal.to_postcard().unwrap();
         valid_bytes.push(0x42);
         assert!(Journal::from_postcard(&valid_bytes).is_err());
+    }
+
+    #[test]
+    fn journal_rejects_tampered_entries_with_valid_ledger() {
+        #[derive(Serialize)]
+        struct RawJournalWire {
+            entries: Vec<(String, JournalRecord)>,
+            ledger: IntegrityLedger,
+        }
+
+        #[derive(Serialize)]
+        struct RawApplyJournalRequest {
+            data: Vec<ConfigValue>,
+            journal: RawJournalWire,
+            patch_index: Option<crate::patch::PatchIndex>,
+            file_owned_only: bool,
+        }
+
+        let mut legitimate = Journal::new();
+        legitimate.set("original-entry", JournalRecord::Remove);
+        let valid_ledger = legitimate.ledger().clone();
+
+        let assert_tampered_rejected = |tampered_entries: Vec<(String, JournalRecord)>| {
+            let tampered_wire = RawJournalWire {
+                entries: tampered_entries.clone(),
+                ledger: valid_ledger.clone(),
+            };
+            let tampered_bytes = postcard::to_allocvec(&tampered_wire).unwrap();
+
+            assert!(postcard::from_bytes::<Journal>(&tampered_bytes).is_err());
+            assert!(matches!(
+                Journal::from_postcard(&tampered_bytes),
+                Err(IntegrityError::DigestMismatch { .. })
+            ));
+
+            // Direct verify_ledger check on an in-memory tampered Journal.
+            let tampered_journal = Journal {
+                entries: tampered_entries,
+                index: HashMap::new(),
+                ledger: valid_ledger.clone(),
+            };
+            assert!(matches!(
+                tampered_journal.verify_ledger(),
+                Err(IntegrityError::DigestMismatch { .. })
+            ));
+
+            // Wire endpoint rejects tampered journal payload.
+            let apply_req = RawApplyJournalRequest {
+                data: vec![sample_entry("original-entry", 80)],
+                journal: tampered_wire,
+                patch_index: None,
+                file_owned_only: false,
+            };
+            let apply_bytes = postcard::to_allocvec(&apply_req).unwrap();
+            assert!(crate::wire::apply_journal_bytes(&apply_bytes).is_err());
+        };
+
+        // 1. Replacing an entry while keeping a valid ledger
+        assert_tampered_rejected(vec![(
+            "tampered-marker-entry".into(),
+            JournalRecord::Remove,
+        )]);
+
+        // 2. Adding an extra entry while keeping a valid ledger
+        assert_tampered_rejected(vec![
+            ("original-entry".into(), JournalRecord::Remove),
+            ("injected-entry".into(), JournalRecord::Remove),
+        ]);
+
+        // 3. Deleting all entries while keeping a valid ledger from a non-empty state
+        assert_tampered_rejected(Vec::new());
+    }
+
+    #[test]
+    fn empty_journal_and_all_deleted_journal_verify_and_round_trip() {
+        // Fresh empty journal with empty ledger
+        let empty = Journal::new();
+        assert!(empty.verify_ledger().is_ok());
+        let empty_bytes = empty.to_postcard().unwrap();
+        let restored_empty = Journal::from_postcard(&empty_bytes).unwrap();
+        assert!(restored_empty.is_empty());
+        assert!(restored_empty.ledger().is_empty());
+
+        // Journal where entries were set and then all deleted (empty entries, non-empty ledger)
+        let mut emptied = Journal::new();
+        emptied.set("a", JournalRecord::Remove);
+        assert!(emptied.delete("a"));
+        assert!(emptied.is_empty());
+        assert_eq!(emptied.ledger().len(), 2);
+        assert!(emptied.verify_ledger().is_ok());
+
+        let emptied_bytes = emptied.to_postcard().unwrap();
+        let restored_emptied = Journal::from_postcard(&emptied_bytes).unwrap();
+        assert!(restored_emptied.is_empty());
+        assert_eq!(restored_emptied.ledger(), emptied.ledger());
+        let restored_std: Journal = postcard::from_bytes(&emptied_bytes).unwrap();
+        assert_eq!(restored_std, emptied);
+    }
+
+    #[test]
+    fn tree_index_helpers_clear_unindexed_groups_root_ancestor_and_root_pos() {
+        fn group_entry(id: Option<&str>, members: Vec<ConfigValue>) -> ConfigValue {
+            let mut fields = vec![
+                (
+                    "name".to_string(),
+                    ConfigValue::String(crate::value::GROUP_NAME.to_string()),
+                ),
+                (
+                    "config".to_string(),
+                    ConfigValue::RawValue(Box::new(ConfigValue::Array(members))),
+                ),
+            ];
+            if let Some(id_str) = id {
+                fields.insert(
+                    0,
+                    ("id".to_string(), ConfigValue::String(id_str.to_string())),
+                );
+            }
+            ConfigValue::object(fields)
+        }
+
+        let tree = vec![
+            sample_entry("r0", 80),
+            group_entry(
+                Some("g1"),
+                vec![group_entry(Some("g2"), vec![sample_entry("leaf", 81)])],
+            ),
+            group_entry(None, vec![sample_entry("unindexed_leaf", 82)]),
+        ];
+
+        let mut index = TreeIndex::build(&tree);
+        assert!(index.has_unindexed_groups());
+        assert!(index.contains("r0"));
+        assert!(index.contains("g1"));
+        assert!(index.contains("g2"));
+        assert!(index.contains("leaf"));
+        assert!(!index.contains("unindexed_leaf"));
+
+        // root_ancestor resolves root and deeply nested descendants
+        assert_eq!(index.root_ancestor("r0"), Some(("r0".to_string(), 0)));
+        assert_eq!(index.root_ancestor("g1"), Some(("g1".to_string(), 1)));
+        assert_eq!(index.root_ancestor("g2"), Some(("g1".to_string(), 1)));
+        assert_eq!(index.root_ancestor("leaf"), Some(("g1".to_string(), 1)));
+        assert_eq!(index.root_ancestor("missing"), None);
+
+        // root_pos returns position only for top-level entries within bounds
+        assert_eq!(index.root_pos("r0", tree.len()), Some(0));
+        assert_eq!(index.root_pos("g1", tree.len()), Some(1));
+        assert_eq!(index.root_pos("g1", 1), None);
+        assert_eq!(index.root_pos("g2", tree.len()), None);
+        assert_eq!(index.root_pos("leaf", tree.len()), None);
+        assert_eq!(index.root_pos("missing", tree.len()), None);
+
+        // clear resets nodes and has_unindexed_groups while retaining HashMap capacity
+        let capacity_before = index.nodes.capacity();
+        assert!(capacity_before > 0);
+        index.clear();
+        assert!(!index.has_unindexed_groups());
+        assert!(!index.contains("r0"));
+        assert!(!index.contains("leaf"));
+        assert_eq!(index.root_ancestor("r0"), None);
+        assert_eq!(index.root_pos("r0", tree.len()), None);
+        assert_eq!(index.nodes.capacity(), capacity_before);
     }
 }

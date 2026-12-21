@@ -49,7 +49,7 @@ fn route_step_by_step(
     let mut any_patched = false;
     let mut all_warnings = Vec::new();
 
-    for (id, record) in &journal.entries {
+    for (id, record) in journal.entries() {
         let mut single = Journal::new();
         single.set(id.clone(), record.clone());
         let res = route_journal(&single, &cur_data, &cur_patches);
