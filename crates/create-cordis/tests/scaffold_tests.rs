@@ -148,7 +148,10 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     let main1 = std::fs::read_to_string(r1.cwd.join("demo/src/main.rs")).unwrap();
     let tc1 = std::fs::read_to_string(r1.cwd.join("demo/rust-toolchain.toml")).unwrap();
     let yml1 = std::fs::read_to_string(r1.cwd.join("demo/cordis.yml")).unwrap();
+    assert!(cargo1.contains("resolver = \"3\""));
     assert!(cargo1.contains("name = \"demo\""));
+    assert!(cargo1.contains("edition = \"2024\""));
+    assert!(cargo1.contains("rust-version = \"1.99.1\""));
     assert!(cargo1.contains("cordis-core"));
     assert!(cargo1.contains("cordis-server"));
     assert!(cargo1.contains("ntex"));
@@ -190,7 +193,10 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     let tc2 = std::fs::read_to_string(r2.cwd.join("my-plugin/rust-toolchain.toml")).unwrap();
     let yml2 = std::fs::read_to_string(r2.cwd.join("my-plugin/cordis.yml")).unwrap();
     let readme2 = std::fs::read_to_string(r2.cwd.join("my-plugin/README.md")).unwrap();
+    assert!(cargo2.contains("resolver = \"3\""));
     assert!(cargo2.contains("name = \"my-plugin\""));
+    assert!(cargo2.contains("edition = \"2024\""));
+    assert!(cargo2.contains("rust-version = \"1.99.1\""));
     assert!(cargo2.contains("cdylib"));
     assert!(cargo2.contains("cordis-guest"));
     assert!(cargo2.contains("serde"));
@@ -204,6 +210,14 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(tc2.contains("wasm32-wasip2"));
     assert!(yml2.contains("- id: my-plugin"));
     assert!(yml2.contains("name: ./target/wasm32-wasip2/release/my_plugin.wasm"));
+    assert!(yml2.contains("source: ."));
+    assert!(yml2.contains("cordis dev"));
+    assert!(yml2.contains("cordis build"));
+    assert!(readme2.contains("cordis dev"));
+    assert!(readme2.contains("cordis build"));
+    assert!(readme2.contains("cordis check"));
+    assert!(readme2.contains("cordis doctor"));
+    assert!(readme2.contains("cargo test"));
     for content in [&cargo2, &lib2, &tc2, &yml2, &readme2] {
         for forbidden in [
             "wasm-bindgen",
@@ -220,8 +234,10 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(!r2.cwd.join("my-plugin/package.json").exists());
     assert!(r2.stdout.contains("  cd my-plugin"));
     assert!(r2.stdout.contains("  cargo test"));
+    assert!(r2.stdout.contains("  cordis dev"));
+    assert!(r2.stdout.contains("  cordis build"));
     assert!(
-        r2.stdout
+        !r2.stdout
             .contains("  cargo build --target wasm32-wasip2 --release")
     );
     assert!(r2.stdout.contains("  cordis check"));
@@ -383,10 +399,8 @@ fn interactive_template_picker_selects_templates_and_handles_retry() {
     assert!(r1.stdout.contains("wasm-plugin"));
     assert!(r1.cwd.join("demo/src/lib.rs").exists());
     assert!(r1.cwd.join("demo/cordis.yml").exists());
-    assert!(
-        r1.stdout
-            .contains("  cargo build --target wasm32-wasip2 --release")
-    );
+    assert!(r1.stdout.contains("  cordis dev"));
+    assert!(r1.stdout.contains("  cordis build"));
     assert!(r1.stdout.contains("  cordis run"));
 
     // 2. Invalid input followed by valid template name (rust-app)
@@ -694,6 +708,69 @@ fn init_git_success_and_failure_reporting() {
         r.stderr
     );
     assert!(!r.stdout.contains("You can build and run it with:"));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_git_with_git_flag_exits_nonzero_without_partial_files() {
+    let empty_path_dir = make_temp_dir("empty-path");
+    let empty_path = empty_path_dir.to_string_lossy().into_owned();
+
+    // 1. Passing --git when `git` is absent from PATH fails before writing any files
+    let cwd = make_temp_dir("missing-git-cwd");
+    let r = run_cli_with(CliRunOptions {
+        cwd,
+        cleanup: true,
+        args: &["no-git-app", "--yes", "--git"],
+        stdin_data: None,
+        extra_env: &[("PATH", &empty_path)],
+    });
+    assert_eq!(r.code, 1, "output: {}", r.output);
+    assert!(
+        r.stderr.contains("git") && r.stderr.contains("--git"),
+        "expected actionable missing git error, got stderr: {}",
+        r.stderr
+    );
+    assert!(
+        !r.cwd.join("no-git-app").exists(),
+        "must not leave partial scaffolded directory when --git fails"
+    );
+
+    // 2. --dry-run --git when `git` is absent reports missing git clearly and exits non-zero
+    let cwd_dry = make_temp_dir("missing-git-dry-run");
+    let r_dry = run_cli_with(CliRunOptions {
+        cwd: cwd_dry,
+        cleanup: true,
+        args: &["no-git-dry", "--yes", "--dry-run", "--git"],
+        stdin_data: None,
+        extra_env: &[("PATH", &empty_path)],
+    });
+    assert_eq!(r_dry.code, 1, "output: {}", r_dry.output);
+    assert!(
+        r_dry.stdout.contains("Planned git: unavailable"),
+        "expected missing git in dry-run plan, got stdout: {}",
+        r_dry.stdout
+    );
+    assert!(
+        r_dry.stderr.contains("git") && r_dry.stderr.contains("--git"),
+        "expected missing git error on stderr, got: {}",
+        r_dry.stderr
+    );
+    assert!(!r_dry.cwd.join("no-git-dry").exists());
+
+    // 3. Omitting --git when `git` is absent from PATH still succeeds cleanly
+    let cwd_ok = make_temp_dir("no-git-flag-cwd");
+    let r_ok = run_cli_with(CliRunOptions {
+        cwd: cwd_ok,
+        cleanup: true,
+        args: &["plain-app", "--yes"],
+        stdin_data: None,
+        extra_env: &[("PATH", &empty_path)],
+    });
+    assert_eq!(r_ok.code, 0, "output: {}", r_ok.output);
+    assert!(r_ok.cwd.join("plain-app/Cargo.toml").exists());
+
+    let _ = std::fs::remove_dir_all(&empty_path_dir);
 }
 
 #[test]

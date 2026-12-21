@@ -1,9 +1,11 @@
 [workspace]
+resolver = "3"
 
 [package]
 name = "cordis-example-wasmtime-plugin"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.99.1"
 license = "MIT"
 publish = false
 description = "Minimal Wasmtime Component Model plugin host example using cordis-core, cordis-wasm-host, and binary postcard payloads"

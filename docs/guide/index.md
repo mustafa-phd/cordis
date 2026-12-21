@@ -127,16 +127,16 @@ npx cordis ./cordis.yml
 
 For full runnable starter projects in this repository, see:
 
-- [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api) — Minimal `@cordisjs/server` HTTP API with `cordis.yml`, route component, and ephemeral-port smoke test.
-- [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) — Standalone native Rust `1.99.1` HTTP server built on `cordis-server` (`ntex` + `tokio`) with fiber-scoped routes and binary `postcard` RPC.
-- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.99.1` WASM-only plugin targeting `wasm32-unknown-unknown` with binary `postcard` and `serde-wasm-bindgen` round-trip tests.
+- [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) — Primary native Rust `1.99.1` (edition `2024`) HTTP server built on `cordis-server` (`ntex` + `tokio`) with fiber-scoped routes and binary `postcard` RPC.
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.99.1` (edition `2024`) WASM Component Model plugin targeting `wasm32-wasip2` with `cordis-guest` and binary `postcard`.
 - [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Standalone Wasmtime Component Model plugin host (`cordis-wasm-host`) implementing `cordis:plugin@0.1.0` over binary `postcard`.
+- [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api) — Legacy Node.js `@cordisjs/server` HTTP API example with `cordis.yml`, route component, and ephemeral-port smoke test.
 
 ## Next Steps
 
 - [Rust Quickstart](./rust-quickstart.md): build and run a native `cordis-server` HTTP server, `cordis-cli-cordis`, and a Wasmtime plugin without Node.js.
 - [Effects](./essentials/effects.md): learn how `ctx.effect()` handles synchronous, asynchronous, and generator teardowns.
-- [HTTP Server](./essentials/http-server.md): build HTTP and WebSocket routes with `@cordisjs/server` and `examples/http-api`.
+- [HTTP Server](./essentials/http-server.md): build HTTP and WebSocket routes with native Rust `cordis-server` (`examples/rust-server`) or the legacy Node.js `@cordisjs/server` (`examples/http-api`).
 - [CLI Reference](./essentials/cli.md): exact usage for `npx cordis ./cordis.yml` and `@cordisjs/cli-cordis` (`run --watch --inspect --log-level --daemon`).
 - [Fiber](./advanced/fiber.md): explore fiber lifecycle states, dynamic configuration updates, and graceful shutdown.
 - [Rust & WASM Plugins](./advanced/rust-wasm-plugins.md): author WASM-only Rust `1.99.1` plugins with binary `postcard`, `serde-wasm-bindgen`, and `cordis-wasm-host`.

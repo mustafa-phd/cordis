@@ -6,7 +6,7 @@ description: Build and run an HTTP and WebSocket server with @cordisjs/server, d
 
 Cordis provides HTTP and WebSocket routing through the [`@cordisjs/server`](https://github.com/cordiverse/cordis/tree/main/packages/server/core) service (`std:server`). Every route registered on `ctx.std.server` is backed by `ctx.effect()`, so routes and WebSocket connections are automatically cleaned up when their owning fiber reloads or disposes.
 
-For a complete runnable starter project, see [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api).
+For the primary native Rust HTTP starter project, see [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server). For the legacy Node.js `@cordisjs/server` example, see [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api).
 
 ## Installation
 
