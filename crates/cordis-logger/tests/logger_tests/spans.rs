@@ -54,7 +54,7 @@ fn span_emits_structured_completion_record_on_drop_and_preserves_wire_formats() 
     assert_eq!(&decoded, msg);
 
     let json = Logger::format_json(&ExporterConfig::new(), msg);
-    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    let parsed: sonic_rs::Value = sonic_rs::from_str(&json).expect("valid json");
     assert_eq!(parsed["bindings"]["span"], "op");
     assert_eq!(parsed["bindings"]["duration_ms"], 42);
     assert_eq!(parsed["bindings"]["status"], "ok");

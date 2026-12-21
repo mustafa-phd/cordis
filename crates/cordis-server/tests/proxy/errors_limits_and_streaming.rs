@@ -1,3 +1,5 @@
+use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+
 use super::harness::*;
 
 #[tokio::test]
@@ -242,8 +244,8 @@ async fn proxy_31_body_limit_enforcement_413_fixed_chunked_and_per_route_overrid
         .unwrap();
     assert_eq!(res.status, 413);
     assert_eq!(
-        res.json::<serde_json::Value>().await.unwrap(),
-        serde_json::json!({
+        res.json::<sonic_rs::Value>().await.unwrap(),
+        sonic_rs::json!({
             "status": 413,
             "message": "Payload Too Large",
             "code": "PAYLOAD_TOO_LARGE",
@@ -257,8 +259,8 @@ async fn proxy_31_body_limit_enforcement_413_fixed_chunked_and_per_route_overrid
     let chunked_res = send_chunked_post(limited_srv.port(), "/chunked", &chunks).await;
     assert_eq!(chunked_res.status, 413);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&chunked_res.body).unwrap(),
-        serde_json::json!({
+        sonic_rs::from_str::<sonic_rs::Value>(&chunked_res.body).unwrap(),
+        sonic_rs::json!({
             "status": 413,
             "message": "Payload Too Large",
             "code": "PAYLOAD_TOO_LARGE",
@@ -419,7 +421,7 @@ async fn proxy_33_preserves_multi_value_request_and_response_headers() {
                         .collect();
                     res.append_header("set-cookie", "sid=one; Path=/");
                     res.append_header("set-cookie", "prefs=dark; HttpOnly");
-                    let _ = res.json(&serde_json::json!({
+                    let _ = res.json(&sonic_rs::json!({
                         "cookies": cookies,
                         "accepts": accepts,
                     }));
@@ -452,7 +454,7 @@ async fn proxy_33_preserves_multi_value_request_and_response_headers() {
         .collect();
     assert_eq!(set_cookies, vec!["sid=one; Path=/", "prefs=dark; HttpOnly"]);
 
-    let json: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+    let json: sonic_rs::Value = sonic_rs::from_str(&resp.body).unwrap();
     let cookie_joined = json["cookies"]
         .as_array()
         .unwrap()

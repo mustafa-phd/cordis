@@ -18,9 +18,9 @@ all-bridges = ["ntex", "http-bridge", "ssr-bridge", "template-bridge", "package-
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
-cordis-guest = { path = "../cordis-guest", default-features = false }
+cordis-guest = { workspace = true }
 postcard = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs" }

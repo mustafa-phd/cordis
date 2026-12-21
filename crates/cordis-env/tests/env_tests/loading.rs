@@ -193,7 +193,7 @@ fn env_expansion_matches_shared_json_parity_fixture() {
     }
 
     let raw = include_str!("../fixtures/env_expansion_parity.json");
-    let cases: Vec<FixtureCase> = serde_json::from_str(raw).unwrap();
+    let cases: Vec<FixtureCase> = sonic_rs::from_str(raw).unwrap();
     for case in cases {
         let mut reader = MemoryFileReader::new();
         for (path, content) in case.files {

@@ -338,8 +338,8 @@ fn cli_syntax_error_token_and_postcard_roundtrip() {
     assert_eq!(decoded_none, err_no_token);
     assert_eq!(decoded_none.token, None);
 
-    let json = serde_json::to_string(&err_with_token).unwrap();
-    let from_json: CliSyntaxError = serde_json::from_str(&json).unwrap();
+    let json = sonic_rs::to_string(&err_with_token).unwrap();
+    let from_json: CliSyntaxError = sonic_rs::from_str(&json).unwrap();
     assert_eq!(from_json, err_with_token);
 }
 

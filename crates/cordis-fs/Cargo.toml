@@ -15,7 +15,7 @@ conformance = []
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
-cordis-guest = { path = "../cordis-guest" }
+cordis-guest = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
 url = { workspace = true, features = ["serde"] }

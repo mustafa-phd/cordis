@@ -310,7 +310,7 @@ async fn proxy_09_post_json_body() {
 
     let mut cfg = RequestConfig::new();
     cfg.method = Some("POST".to_owned());
-    cfg.body = RequestBody::json(&serde_json::json!({ "foo": "bar" })).unwrap();
+    cfg.body = RequestBody::json(&sonic_rs::json!({ "foo": "bar" })).unwrap();
     let res = env
         .client
         .request(&format!("{}/json", env.proxy.public_url()), cfg)
@@ -318,8 +318,8 @@ async fn proxy_09_post_json_body() {
         .unwrap();
     assert_eq!(res.status, 200);
     assert_eq!(
-        res.json::<serde_json::Value>().await.unwrap(),
-        serde_json::json!({ "foo": "bar" })
+        res.json::<sonic_rs::Value>().await.unwrap(),
+        sonic_rs::json!({ "foo": "bar" })
     );
     env.dispose().await;
 }
@@ -382,7 +382,7 @@ async fn spawn_raw_upstream(
                         map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
                     }
                 }
-                serde_json::to_string(&map).unwrap()
+                sonic_rs::to_string(&map).unwrap()
             } else {
                 "ok".to_owned()
             };
@@ -474,7 +474,7 @@ async fn proxy_12_ignores_empty_connection_tokens() {
     )
     .await;
     assert_eq!(res.status, 200);
-    let forwarded: BTreeMap<String, String> = serde_json::from_str(&res.body).unwrap();
+    let forwarded: BTreeMap<String, String> = sonic_rs::from_str(&res.body).unwrap();
     assert_eq!(
         forwarded.get("x-client-end-to-end").map(String::as_str),
         Some("forwarded")

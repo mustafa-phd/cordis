@@ -65,8 +65,8 @@ impl RawHttpResponse {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    pub(crate) fn json(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.body)
+    pub(crate) fn json(&self) -> sonic_rs::Value {
+        sonic_rs::from_slice(&self.body)
             .unwrap_or_else(|e| panic!("invalid JSON body {:?}: {e}", self.text()))
     }
 }

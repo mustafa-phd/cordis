@@ -197,7 +197,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     let env_manifest_path = ws.path().join("env_caller.manifest.json");
     std::fs::write(
         &env_manifest_path,
-        serde_json::to_string(&env_manifest).unwrap(),
+        sonic_rs::to_string(&env_manifest).unwrap(),
     )
     .unwrap();
 
@@ -529,7 +529,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     let dup_manifest_path = ws.path().join("http_dup.manifest.json");
     std::fs::write(
         &dup_manifest_path,
-        serde_json::to_string(&dup_manifest).unwrap(),
+        sonic_rs::to_string(&dup_manifest).unwrap(),
     )
     .unwrap();
     let dup_ssrf_cfg = WorkerConfig {
@@ -594,7 +594,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     let tiny_manifest_path = ws.path().join("http_big.manifest.json");
     std::fs::write(
         &tiny_manifest_path,
-        serde_json::to_string(&tiny_manifest).unwrap(),
+        sonic_rs::to_string(&tiny_manifest).unwrap(),
     )
     .unwrap();
     let big_cfg = WorkerConfig {
@@ -693,7 +693,7 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
         .with_allowed_outbound_hosts(vec!["169.254.169.254".to_owned()]);
     std::fs::write(
         ws.path().join("meta_probe.manifest.json"),
-        serde_json::to_string(&meta_manifest).unwrap(),
+        sonic_rs::to_string(&meta_manifest).unwrap(),
     )
     .unwrap();
     let meta_cfg = WorkerConfig {
@@ -1114,7 +1114,7 @@ async fn preloaded_wasm_http_uses_declarative_http_client_and_honors_allow_loopb
         .with_allowed_outbound_hosts(vec![loopback_host]);
     std::fs::write(
         ws.path().join("http_caller.manifest.json"),
-        serde_json::to_string(&manifest).unwrap(),
+        sonic_rs::to_string(&manifest).unwrap(),
     )
     .unwrap();
     std::fs::write(

@@ -462,11 +462,16 @@ mod tests {
         let decoded: ByteSize = postcard::from_bytes(&bytes).expect("decode ByteSize");
         assert_eq!(decoded, size);
 
-        let from_str_json: ByteSize = serde_json::from_str("\"16MB\"").unwrap();
+        #[cfg(target_arch = "wasm32")]
+        use serde_json::from_str;
+        #[cfg(not(target_arch = "wasm32"))]
+        use sonic_rs::from_str;
+
+        let from_str_json: ByteSize = from_str("\"16MB\"").unwrap();
         assert_eq!(from_str_json, size);
-        let from_int_json: ByteSize = serde_json::from_str("4096").unwrap();
+        let from_int_json: ByteSize = from_str("4096").unwrap();
         assert_eq!(from_int_json, ByteSize(4096));
-        assert!(serde_json::from_str::<ByteSize>("-1").is_err());
-        assert!(serde_json::from_str::<ByteSize>("\"bad\"").is_err());
+        assert!(from_str::<ByteSize>("-1").is_err());
+        assert!(from_str::<ByteSize>("\"bad\"").is_err());
     }
 }

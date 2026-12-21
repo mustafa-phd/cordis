@@ -182,7 +182,7 @@ fn ansi_hashing_matches_shared_json_parity_fixture() {
     }
 
     let raw = include_str!("../fixtures/ansi_hashing_parity.json");
-    let cases: Vec<FixtureCase> = serde_json::from_str(raw).unwrap();
+    let cases: Vec<FixtureCase> = sonic_rs::from_str(raw).unwrap();
     for case in cases {
         let c16 = Logger::code(&case.name, Some(1)).unwrap();
         let c256 = Logger::code(&case.name, Some(2)).unwrap();
@@ -306,15 +306,15 @@ fn single_pass_formatter_preserves_exact_parity_across_edge_cases() {
     let mut bindings = BTreeMap::new();
     bindings.insert("k\"1".to_string(), LogValue::from(tricky));
     let json_line = Logger::format_json(&cfg, &mk(vec!["%s".into(), tricky.into()], bindings));
-    let parsed: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+    let parsed: sonic_rs::Value = sonic_rs::from_str(&json_line).unwrap();
     assert_eq!(parsed["msg"], tricky);
     assert_eq!(parsed["bindings"]["k\"1"], tricky);
 
     let mut bad_bindings = BTreeMap::new();
     bad_bindings.insert("bad".to_string(), LogValue::Unformattable);
     let fallback_json = Logger::format_json(&cfg, &mk(vec!["ok".into()], bad_bindings));
-    let parsed_fallback: serde_json::Value = serde_json::from_str(&fallback_json).unwrap();
-    assert_eq!(parsed_fallback["bindings"], serde_json::json!({}));
+    let parsed_fallback: sonic_rs::Value = sonic_rs::from_str(&fallback_json).unwrap();
+    assert_eq!(parsed_fallback["bindings"], sonic_rs::json!({}));
 
     // 6. ConsoleExporter multiline indentation with \r\n + max_length truncation + bindings.
     let exporter = ConsoleExporter::with_writer(

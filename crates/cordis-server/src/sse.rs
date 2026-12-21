@@ -370,7 +370,8 @@ mod tests {
             .lines()
             .find_map(|l| l.strip_prefix("data: "))
             .expect("data line");
-        let parsed: serde_json::Value = serde_json::from_str(json_line).expect("valid json");
+        let parsed: crate::http_util::JsonValue =
+            crate::http_util::from_json_slice(json_line.as_bytes()).expect("valid json");
         assert_eq!(parsed["seq"], 7);
         assert_eq!(parsed["msg"], "hello\nworld");
 

@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use sonic_rs::JsonValueTrait;
+
 use cordis_logger::{
     ConsoleExporter, ExportOutcome, Exporter, ExporterConfig, LogError, LogLevelFilter, LogValue,
     LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, TraceContext,
@@ -559,9 +561,9 @@ async fn async_scope_trace_context_attaches_fields_in_message_json_pretty_and_po
 
     // Verify JSON output omits trace fields when None and includes them when Some.
     let json_text = json_writer.take_string();
-    let json_lines: Vec<serde_json::Value> = json_text
+    let json_lines: Vec<sonic_rs::Value> = json_text
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+        .map(|l| sonic_rs::from_str(l).unwrap())
         .collect();
     assert_eq!(json_lines.len(), 4);
     assert!(json_lines[0].get("trace_id").is_none());
@@ -677,12 +679,12 @@ fn message_serialization_backwards_compatible_for_json_and_legacy_postcard() {
     assert_eq!(decoded.trace_flags, None);
 
     // JSON serialization omits trace fields when None, and legacy JSON deserializes cleanly.
-    let json_val = serde_json::to_value(&decoded).unwrap();
+    let json_val = sonic_rs::to_value(&decoded).unwrap();
     assert!(json_val.get("trace_id").is_none());
     assert!(json_val.get("span_id").is_none());
     assert!(json_val.get("trace_flags").is_none());
 
-    let legacy_json = serde_json::to_string(&legacy).unwrap();
-    let from_legacy_json: Message = serde_json::from_str(&legacy_json).unwrap();
+    let legacy_json = sonic_rs::to_string(&legacy).unwrap();
+    let from_legacy_json: Message = sonic_rs::from_str(&legacy_json).unwrap();
     assert_eq!(from_legacy_json, decoded);
 }

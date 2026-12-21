@@ -32,10 +32,13 @@ panic = "unwind"
 
 [workspace.dependencies]
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
 bytes = "1"
+cordis-guest = { path = "crates/cordis-guest", default-features = false }
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"] }
 flate2 = "1.1"
 futures-util = "0.3.34"
+getrandom = "0.4"
 httpdate = "1"
 libc = "0.2"
 ntex = "4.13.2"

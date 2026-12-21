@@ -182,8 +182,8 @@ mod tests {
         drop(worker_service);
 
         let contents = std::fs::read_to_string(&log_path).expect("worker log file readable");
-        let parsed: serde_json::Value =
-            serde_json::from_str(contents.trim()).expect("valid NDJSON line");
+        let parsed: sonic_rs::Value =
+            sonic_rs::from_str(contents.trim()).expect("valid NDJSON line");
         assert_eq!(parsed["name"], "worker");
         assert_eq!(parsed["msg"], "worker message");
 

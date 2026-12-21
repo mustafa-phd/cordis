@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use sonic_rs::JsonValueTrait;
+
 use crate::exporter::{Exporter, ExporterConfig, OutputFormat};
 use crate::file::{FileExporter, FileExporterConfig, RotationPolicy, UTC_DAY_MS};
 use crate::service::LoggerService;
@@ -150,14 +152,14 @@ fn json_mode_writes_valid_ndjson() {
     let lines: Vec<&str> = contents.lines().collect();
     assert_eq!(lines.len(), 2);
 
-    let first: serde_json::Value = serde_json::from_str(lines[0]).expect("line 0 valid json");
+    let first: sonic_rs::Value = sonic_rs::from_str(lines[0]).expect("line 0 valid json");
     assert_eq!(first["ts"], 1_700_000_001_000u64);
     assert_eq!(first["type"], "info");
     assert_eq!(first["name"], "http");
     assert_eq!(first["msg"], "hello world");
     assert_eq!(first["bindings"]["req_id"], "abc-123");
 
-    let second: serde_json::Value = serde_json::from_str(lines[1]).expect("line 1 valid json");
+    let second: sonic_rs::Value = sonic_rs::from_str(lines[1]).expect("line 1 valid json");
     assert_eq!(second["type"], "warn");
     assert_eq!(second["msg"], "slow request");
 }
@@ -437,7 +439,7 @@ fn multithreaded_file_export_and_clean_shutdown_with_cached_senders() {
         let seq: Vec<usize> = lines
             .iter()
             .filter_map(|line| {
-                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                let v: sonic_rs::Value = sonic_rs::from_str(line).ok()?;
                 if v["name"].as_str()? != expected_name {
                     return None;
                 }

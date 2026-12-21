@@ -182,7 +182,7 @@ async fn routing_get_post_response_params_decoding_wildcard_query_optional_all()
                 Box::pin(async move {
                     Ok(Some(HttpResponseData::json(
                         200,
-                        &serde_json::json!({ "ok": true }),
+                        &sonic_rs::json!({ "ok": true }),
                     )?))
                 })
             }),
@@ -307,7 +307,7 @@ async fn routing_get_post_response_params_decoding_wildcard_query_optional_all()
 
     let r = http_request(p, "GET", "/response", &[], None).await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.json(), serde_json::json!({ "ok": true }));
+    assert_eq!(r.json(), sonic_rs::json!({ "ok": true }));
 
     let r = http_request(p, "GET", "/users/42", &[], None).await;
     assert_eq!(r.status, 200);

@@ -269,7 +269,7 @@ async fn request_accepts_header_only_negotiation() {
             "/negotiate",
             Arc::new(|req, res, _next| {
                 Box::pin(async move {
-                    res.json(&serde_json::json!({
+                    res.json(&sonic_rs::json!({
                         "all": req.accepts_all(),
                         "jsonOrHtml": req.accepts(&["json", "html"]),
                         "arrayMatch": req.accepts(&["text/plain", "application/json"]),
@@ -289,7 +289,7 @@ async fn request_accepts_header_only_negotiation() {
             Arc::new(|req, res, _next| {
                 Box::pin(async move {
                     req.with_headers_mut(|h| h.delete("accept"));
-                    res.json(&serde_json::json!({
+                    res.json(&sonic_rs::json!({
                         "all": req.accepts_all(),
                         "first": req.accepts(&["json", "html"]),
                     }))?;
@@ -315,7 +315,7 @@ async fn request_accepts_header_only_negotiation() {
     .await;
     assert_eq!(
         r1.json(),
-        serde_json::json!({
+        sonic_rs::json!({
             "all": ["application/json", "text/*", "text/html"],
             "jsonOrHtml": "json",
             "arrayMatch": "application/json",
@@ -333,7 +333,7 @@ async fn request_accepts_header_only_negotiation() {
     .await;
     assert_eq!(
         r2.json(),
-        serde_json::json!({
+        sonic_rs::json!({
             "all": ["text/html"],
             "jsonOrHtml": "html",
             "arrayMatch": null,
@@ -344,7 +344,7 @@ async fn request_accepts_header_only_negotiation() {
     let r3 = http_request(p, "GET", "/no-accept", &[], None).await;
     assert_eq!(
         r3.json(),
-        serde_json::json!({
+        sonic_rs::json!({
             "all": ["*/*"],
             "first": "json",
         })
@@ -471,7 +471,7 @@ async fn body_limit_enforcement_all_cases() {
     assert_eq!(too_large.status, 413);
     assert_eq!(
         too_large.json(),
-        serde_json::json!({
+        sonic_rs::json!({
             "status": 413,
             "message": "Payload Too Large",
             "code": "PAYLOAD_TOO_LARGE",

@@ -1,3 +1,5 @@
+use sonic_rs::JsonContainerTrait;
+
 use super::harness::*;
 
 #[tokio::test]
@@ -411,7 +413,7 @@ async fn response_apply_overrides_non_set_cookie_and_preserves_set_cookie() {
             "/merge",
             Arc::new(|_req, _res, _next| {
                 Box::pin(async move {
-                    let mut data = HttpResponseData::json(200, &serde_json::json!({"ok": true}))?;
+                    let mut data = HttpResponseData::json(200, &sonic_rs::json!({"ok": true}))?;
                     data.headers.append("x-custom", "handler-a");
                     data.headers.append("x-custom", "handler-b");
                     data.headers.append("set-cookie", "h1=a; HttpOnly");

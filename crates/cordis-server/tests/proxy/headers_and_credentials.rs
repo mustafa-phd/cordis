@@ -206,7 +206,7 @@ async fn proxy_27_keeps_proxy_credentials_and_connection_fields_on_incoming_hop(
     )
     .await;
     assert_eq!(res.status, 200);
-    let headers: BTreeMap<String, String> = serde_json::from_str(&res.body).unwrap();
+    let headers: BTreeMap<String, String> = sonic_rs::from_str(&res.body).unwrap();
     assert_eq!(
         headers.get("authorization").map(String::as_str),
         Some("api")

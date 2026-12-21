@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+
 use cordis_logger::{
     ConsoleExporter, DEFAULT_REDACT_MAX_DEPTH, EncodedRecord, ExporterConfig, ExporterMeta,
     LogError, LogValue, Logger, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat,
@@ -78,7 +80,7 @@ fn redaction_applies_before_buffer_json_and_postcard_encoding() {
     assert!(!ndjson.contains("Bearer top-secret"));
     assert!(!ndjson.contains("hunter2"));
 
-    let parsed: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
+    let parsed: sonic_rs::Value = sonic_rs::from_str(&ndjson).unwrap();
     assert_eq!(parsed["ts"], 1_700_000_000_123u64);
     assert_eq!(parsed["level"], 2);
     assert_eq!(parsed["type"], "info");
@@ -111,7 +113,7 @@ fn exporter_meta_deserializes_string_and_numeric_levels_and_roundtrips_postcard(
         "levels": { "default": "debug", "http": "warn", "db": 0 },
         "redact": { "paths": ["req.headers.authorization"], "remove": true }
     }"#;
-    let meta: ExporterMeta = serde_json::from_str(raw).unwrap();
+    let meta: ExporterMeta = sonic_rs::from_str(raw).unwrap();
     assert_eq!(meta.format, OutputFormat::Json);
     let levels = meta.levels.as_ref().unwrap();
     assert_eq!(levels.get("default"), Some(&3));
@@ -128,7 +130,7 @@ fn exporter_meta_deserializes_string_and_numeric_levels_and_roundtrips_postcard(
 #[test]
 fn structured_logging_matches_shared_conformance_fixture() {
     let raw = include_str!("../fixtures/structured_logging_conformance.json");
-    let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let fixture: sonic_rs::Value = sonic_rs::from_str(raw).unwrap();
 
     // 1. Redaction conformance
     for case in fixture["redaction"].as_array().unwrap() {
@@ -244,7 +246,7 @@ fn redacts_tagged_non_plain_objects_across_json_postcard_format_and_buffer() {
     );
     let sanitized_json = sanitized.stringify().unwrap();
     assert!(!sanitized_json.contains(MARKER));
-    let parsed_sanitized: serde_json::Value = serde_json::from_str(&sanitized_json).unwrap();
+    let parsed_sanitized: sonic_rs::Value = sonic_rs::from_str(&sanitized_json).unwrap();
     assert_eq!(parsed_sanitized["auth"]["user"], "alice");
     assert_eq!(parsed_sanitized["auth"]["token"], "[Redacted]");
 
@@ -299,7 +301,7 @@ fn redacts_tagged_non_plain_objects_across_json_postcard_format_and_buffer() {
     let json_line = Logger::format_json(&cfg, &msg);
     assert!(!json_line.contains(MARKER));
     assert!(!json_line.contains(BINDING_MARKER));
-    let parsed_json: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+    let parsed_json: sonic_rs::Value = sonic_rs::from_str(&json_line).unwrap();
     assert!(parsed_json["msg"].as_str().unwrap().contains("[Redacted]"));
     assert_eq!(parsed_json["bindings"]["session"]["token"], "[Redacted]");
     assert_eq!(parsed_json["bindings"]["session"]["id"], "sess-1");
@@ -412,7 +414,7 @@ fn redacts_error_chains_and_own_properties_without_mutating_inputs() {
     assert!(!sanitized_json.contains("CANARY_CAUSE_TOKEN"));
     assert!(!sanitized_json.contains("CANARY_OUTER_TOKEN"));
 
-    let parsed: serde_json::Value = serde_json::from_str(&sanitized_json).unwrap();
+    let parsed: sonic_rs::Value = sonic_rs::from_str(&sanitized_json).unwrap();
     assert_eq!(parsed["name"], "Error");
     assert_eq!(parsed["message"], "request failed");
     assert_eq!(parsed["code"], "E_AUTH");
@@ -440,8 +442,8 @@ fn redacts_error_chains_and_own_properties_without_mutating_inputs() {
         &input,
         &SanitizeOptions::new().with_redact(RedactConfig::new(["*"])),
     );
-    let wc_json: serde_json::Value =
-        serde_json::from_str(&wildcard_sanitized.stringify().unwrap()).unwrap();
+    let wc_json: sonic_rs::Value =
+        sonic_rs::from_str(&wildcard_sanitized.stringify().unwrap()).unwrap();
     assert_eq!(wc_json["name"], "Error");
     assert_eq!(wc_json["message"], "request failed");
     assert!(wc_json["stack"].as_str().unwrap().contains("at handler"));
@@ -548,12 +550,9 @@ fn leaves_atomic_values_intact_and_handles_cycles_and_depth_limits_safely() {
     );
     let json = sanitized.stringify().unwrap();
     assert!(!json.contains("INERT_ATOMIC_TEST_SECRET"));
-    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let parsed: sonic_rs::Value = sonic_rs::from_str(&json).unwrap();
     assert_eq!(parsed["createdAt"], "2026-12-20T14:30:00.000Z");
-    assert_eq!(
-        parsed["digest"],
-        serde_json::json!([0xde, 0xad, 0xbe, 0xef])
-    );
+    assert_eq!(parsed["digest"], sonic_rs::json!([0xde, 0xad, 0xbe, 0xef]));
     assert_eq!(parsed["token"], "[Redacted]");
 
     // Cyclic LogError (same id in cause) resolves safely to [Circular].
@@ -566,8 +565,8 @@ fn leaves_atomic_values_intact_and_handles_cycles_and_depth_limits_safely() {
         &cyclic_err,
         &SanitizeOptions::new().with_redact(redact.clone()),
     );
-    let cyc_json: serde_json::Value =
-        serde_json::from_str(&cyc_sanitized.stringify().unwrap()).unwrap();
+    let cyc_json: sonic_rs::Value =
+        sonic_rs::from_str(&cyc_sanitized.stringify().unwrap()).unwrap();
     assert_eq!(cyc_json["name"], "Error");
     assert_eq!(cyc_json["message"], "cyclic boom");
     assert_eq!(cyc_json["cause"], "[Circular]");

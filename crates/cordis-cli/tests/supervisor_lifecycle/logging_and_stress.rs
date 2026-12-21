@@ -99,7 +99,8 @@ pub(crate) async fn test_in_process_log_format_json_and_postcard_file_and_env_fa
             .expect("read stdout line")
             .expect("expected non-empty NDJSON stdout");
 
-        let parsed: serde_json::Value = serde_json::from_str(&first_line)
+        use sonic_rs::JsonValueTrait;
+        let parsed: sonic_rs::Value = sonic_rs::from_str(&first_line)
             .unwrap_or_else(|err| panic!("expected valid NDJSON, got {first_line:?}: {err}"));
         assert_eq!(parsed["type"], "info");
         assert_eq!(parsed["name"], "app");
@@ -129,7 +130,7 @@ pub(crate) async fn test_in_process_log_format_json_and_postcard_file_and_env_fa
             .expect("read stdout line")
             .expect("expected non-empty NDJSON stdout");
 
-        let parsed: serde_json::Value = serde_json::from_str(&first_line).unwrap_or_else(|err| {
+        let parsed: sonic_rs::Value = sonic_rs::from_str(&first_line).unwrap_or_else(|err| {
             panic!("expected valid NDJSON from env, got {first_line:?}: {err}")
         });
         assert_eq!(parsed["name"], "app");
@@ -275,7 +276,7 @@ pub(crate) async fn test_supervised_worker_ipc_log_propagation_without_rotation_
     let contents = std::fs::read_to_string(&log_path).expect("worker log file should exist");
     let mut saw_worker_record = false;
     for line in contents.lines() {
-        let parsed: serde_json::Value = serde_json::from_str(line)
+        let parsed: sonic_rs::Value = sonic_rs::from_str(line)
             .unwrap_or_else(|err| panic!("expected valid NDJSON line, got {line:?}: {err}"));
         assert_ne!(
             parsed["name"], "daemon",

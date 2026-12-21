@@ -435,11 +435,16 @@ fn http_headers_case_insensitive_o1_lookups_long_keys_and_deterministic_serde() 
     let decoded: HttpHeaders = from_postcard_bytes(&bytes1).expect("postcard decode");
     assert_eq!(decoded, h1);
 
-    let json1 = serde_json::to_string(&h1).expect("json encode h1");
-    let json2 = serde_json::to_string(&h2).expect("json encode h2");
+    #[cfg(target_arch = "wasm32")]
+    use serde_json::{from_str, to_string};
+    #[cfg(not(target_arch = "wasm32"))]
+    use sonic_rs::{from_str, to_string};
+
+    let json1 = to_string(&h1).expect("json encode h1");
+    let json2 = to_string(&h2).expect("json encode h2");
     assert_eq!(json1, json2, "JSON output must be deterministic");
 
-    let decoded_json: HttpHeaders = serde_json::from_str(&json1).expect("json decode");
+    let decoded_json: HttpHeaders = from_str(&json1).expect("json decode");
     assert_eq!(decoded_json, h1);
 
     // Case-insensitive remove works for both standard and >64-byte names.

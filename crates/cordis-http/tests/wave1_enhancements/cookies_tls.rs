@@ -5,6 +5,7 @@ use cordis_http::{
     CookieStore, Http, HttpConfig, HttpTlsConfig, MemoryCookieJar, RedirectMode, RequestConfig,
     from_postcard_bytes, to_postcard_bytes, validate_http_config,
 };
+use sonic_rs::JsonValueTrait;
 use url::Url;
 
 use crate::harness::spawn_http_server;
@@ -26,11 +27,11 @@ async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
                 b"seeded".to_vec(),
             );
         }
-        let body = serde_json::json!({ "origin": "B", "cookie": cookie });
+        let body = sonic_rs::json!({ "origin": "B", "cookie": cookie });
         (
             200,
             vec![("Content-Type".into(), "application/json".into())],
-            serde_json::to_vec(&body).unwrap(),
+            sonic_rs::to_vec(&body).unwrap(),
         )
     })
     .await;
@@ -60,11 +61,11 @@ async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
                     vec![],
                 ),
                 "/final" => {
-                    let body = serde_json::json!({ "origin": "A", "cookie": cookie });
+                    let body = sonic_rs::json!({ "origin": "A", "cookie": cookie });
                     (
                         200,
                         vec![("Content-Type".into(), "application/json".into())],
-                        serde_json::to_vec(&body).unwrap(),
+                        sonic_rs::to_vec(&body).unwrap(),
                     )
                 }
                 "/cross-origin" => (
@@ -101,7 +102,7 @@ async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
     .unwrap();
 
     // 1. Multi-hop redirect chain accumulates Set-Cookie on each hop
-    let resp: serde_json::Value = http
+    let resp: sonic_rs::Value = http
         .request(&format!("{origin_a}/start"), RequestConfig::default())
         .await
         .unwrap()
@@ -113,7 +114,7 @@ async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
     assert!(cookie_hdr.contains("a_step=222"));
 
     // 2. Explicit caller Cookie header is respected on initial request (not overwritten by jar)
-    let resp: serde_json::Value = http
+    let resp: sonic_rs::Value = http
         .request(
             &format!("{origin_a}/final"),
             RequestConfig::new().header("Cookie", "explicit=yes"),
@@ -134,7 +135,7 @@ async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
         .text()
         .await
         .unwrap();
-    let resp: serde_json::Value = http
+    let resp: sonic_rs::Value = http
         .request(
             &format!("{origin_a}/cross-origin"),
             RequestConfig::new().header("Cookie", "caller_secret=nope"),
@@ -169,7 +170,7 @@ async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
         fn store_response_cookies(&self, _url: &Url, _set_cookie_headers: &[String]) {}
     }
 
-    let resp: serde_json::Value = http
+    let resp: sonic_rs::Value = http
         .request(
             &format!("{origin_a}/final"),
             RequestConfig::new().cookie_store(Arc::new(StaticCookieStore)),

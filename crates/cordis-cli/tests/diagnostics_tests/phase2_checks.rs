@@ -108,8 +108,9 @@ fn binary_json_output_and_missing_explicit_env_file_across_info_check_doctor() {
     assert!(info_out.status.success());
     let info_stdout = String::from_utf8(info_out.stdout).unwrap();
     assert!(!info_stdout.contains('\x1b'));
-    let info_json: serde_json::Value =
-        serde_json::from_str(info_stdout.trim()).expect("valid info JSON");
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    let info_json: sonic_rs::Value =
+        sonic_rs::from_str(info_stdout.trim()).expect("valid info JSON");
     assert_eq!(info_json["version"], CORDIS_VERSION);
     assert_eq!(info_json["log_level"], "debug");
     assert!(
@@ -127,8 +128,8 @@ fn binary_json_output_and_missing_explicit_env_file_across_info_check_doctor() {
     assert!(check_ok.status.success());
     let check_ok_stdout = String::from_utf8(check_ok.stdout).unwrap();
     assert!(!check_ok_stdout.contains('\x1b'));
-    let check_ok_json: serde_json::Value =
-        serde_json::from_str(check_ok_stdout.trim()).expect("valid check JSON");
+    let check_ok_json: sonic_rs::Value =
+        sonic_rs::from_str(check_ok_stdout.trim()).expect("valid check JSON");
     assert_eq!(check_ok_json["files_verified"], true);
     assert_eq!(check_ok_json["diagnostics"].as_array().unwrap().len(), 0);
 
@@ -146,8 +147,8 @@ fn binary_json_output_and_missing_explicit_env_file_across_info_check_doctor() {
     assert_eq!(check_missing_env.status.code(), Some(1));
     let check_fail_stdout = String::from_utf8(check_missing_env.stdout).unwrap();
     assert!(!check_fail_stdout.contains('\x1b'));
-    let check_fail_json: serde_json::Value =
-        serde_json::from_str(check_fail_stdout.trim()).expect("valid failing check JSON");
+    let check_fail_json: sonic_rs::Value =
+        sonic_rs::from_str(check_fail_stdout.trim()).expect("valid failing check JSON");
     assert!(
         !check_fail_json["diagnostics"]
             .as_array()
@@ -169,8 +170,8 @@ fn binary_json_output_and_missing_explicit_env_file_across_info_check_doctor() {
     assert_eq!(doctor_missing_env.status.code(), Some(1));
     let doctor_stdout = String::from_utf8(doctor_missing_env.stdout).unwrap();
     assert!(!doctor_stdout.contains('\x1b'));
-    let doctor_json: serde_json::Value =
-        serde_json::from_str(doctor_stdout.trim()).expect("valid doctor JSON");
+    let doctor_json: sonic_rs::Value =
+        sonic_rs::from_str(doctor_stdout.trim()).expect("valid doctor JSON");
     let checks = doctor_json["checks"].as_array().unwrap();
     assert!(
         checks
@@ -351,13 +352,13 @@ fn cli_graph_export_formats_dot_mermaid_json_and_postcard() {
     assert!(mermaid.starts_with("graph LR\n"));
     assert!(mermaid.contains("@cordisjs/server"));
 
-    // JSON (serialized via sonic-rs, round-tripped via serde_json)
+    // JSON (serialized and round-tripped via sonic-rs)
     let json = match format_dependency_graph(&snap, GraphFormat::Json).unwrap() {
         GraphOutput::Text(t) => t,
         other => panic!("expected Text, got {other:?}"),
     };
     let parsed_json: cordis_core::DependencyGraphSnapshot =
-        serde_json::from_str(&json).expect("JSON output must deserialize to snapshot");
+        sonic_rs::from_str(&json).expect("JSON output must deserialize to snapshot");
     assert_eq!(parsed_json, snap);
 
     // Postcard binary round-trip
@@ -401,7 +402,7 @@ fn cli_graph_export_formats_dot_mermaid_json_and_postcard() {
         .unwrap();
     assert!(info_json.status.success());
     let info_decoded: cordis_core::DependencyGraphSnapshot =
-        serde_json::from_slice(&info_json.stdout)
+        sonic_rs::from_slice(&info_json.stdout)
             .expect("CLI info --graph json must be valid JSON snapshot");
     assert!(info_decoded.nodes.iter().any(|n| n.name == "@cordisjs/ssr"));
 

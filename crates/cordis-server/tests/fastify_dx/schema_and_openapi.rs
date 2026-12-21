@@ -1,3 +1,5 @@
+use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+
 use super::harness::*;
 
 #[tokio::test]
@@ -46,7 +48,7 @@ async fn route_schema_validation_coercion_body_caching_and_limits() {
                 Box::pin(async move {
                     // Handler can still call req.json() even though schema validation already read the body!
                     let parsed: ItemBody = req.json().await?;
-                    res.json(&serde_json::json!({
+                    res.json(&sonic_rs::json!({
                         "id": req.params().get("id"),
                         "name": parsed.name,
                         "count": parsed.count,

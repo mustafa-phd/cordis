@@ -1,3 +1,5 @@
+use sonic_rs::JsonContainerTrait;
+
 use super::harness::*;
 
 #[cfg(feature = "rate-limit")]
@@ -222,7 +224,7 @@ async fn route_schema_query_arrays_additional_properties_nested_body_and_invalid
                         .filter(|(k, _)| k == "tag")
                         .map(|(_, v)| v.as_str())
                         .collect();
-                    res.json(&serde_json::json!({
+                    res.json(&sonic_rs::json!({
                         "count": parsed.items.len(),
                         "first": parsed.items[0].name,
                         "tags": tags,
@@ -249,7 +251,7 @@ async fn route_schema_query_arrays_additional_properties_nested_body_and_invalid
     let ok_json = ok.json();
     assert_eq!(ok_json["count"], 1);
     assert_eq!(ok_json["first"], "widget");
-    assert_eq!(ok_json["tags"], serde_json::json!(["alpha", "beta"]));
+    assert_eq!(ok_json["tags"], sonic_rs::json!(["alpha", "beta"]));
 
     // 2. Repeated query array item violation + additional_properties: false on query -> 422.
     let bad_query = http_request(
@@ -266,13 +268,13 @@ async fn route_schema_query_arrays_additional_properties_nested_body_and_invalid
     assert!(
         q_issues
             .iter()
-            .any(|i| i["path"] == serde_json::json!(["query", "tag", "1"])),
+            .any(|i| i["path"] == sonic_rs::json!(["query", "tag", "1"])),
         "expected query.tag.1 issue, got {q_issues:?}"
     );
     assert!(
         q_issues
             .iter()
-            .any(|i| i["path"] == serde_json::json!(["query", "unexpected"])),
+            .any(|i| i["path"] == sonic_rs::json!(["query", "unexpected"])),
         "expected query.unexpected issue, got {q_issues:?}"
     );
 
@@ -291,25 +293,25 @@ async fn route_schema_query_arrays_additional_properties_nested_body_and_invalid
     assert!(
         b_issues
             .iter()
-            .any(|i| i["path"] == serde_json::json!(["body", "items", "0", "name"])),
+            .any(|i| i["path"] == sonic_rs::json!(["body", "items", "0", "name"])),
         "expected body.items.0.name issue, got {b_issues:?}"
     );
     assert!(
         b_issues
             .iter()
-            .any(|i| i["path"] == serde_json::json!(["body", "items", "0", "qty"])),
+            .any(|i| i["path"] == sonic_rs::json!(["body", "items", "0", "qty"])),
         "expected body.items.0.qty issue, got {b_issues:?}"
     );
     assert!(
         b_issues
             .iter()
-            .any(|i| i["path"] == serde_json::json!(["body", "items", "0", "rogue"])),
+            .any(|i| i["path"] == sonic_rs::json!(["body", "items", "0", "rogue"])),
         "expected body.items.0.rogue issue, got {b_issues:?}"
     );
     assert!(
         b_issues
             .iter()
-            .any(|i| i["path"] == serde_json::json!(["body", "extra"])),
+            .any(|i| i["path"] == sonic_rs::json!(["body", "extra"])),
         "expected body.extra issue, got {b_issues:?}"
     );
 
