@@ -22,7 +22,7 @@ use cordis_core::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -57,6 +57,74 @@ fn reject_native_addon_path(path: &Path) -> Result<(), WasmHostError> {
         }
     }
     Ok(())
+}
+
+/// Validates that `path` is not a forbidden native addon and ends with `.wasm` (ASCII case-insensitive).
+fn validate_wasm_file_path(path: &Path) -> Result<(), WasmHostError> {
+    reject_native_addon_path(path)?;
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if ext.as_deref() != Some("wasm") {
+        return Err(WasmHostError::InvalidArtifact {
+            message: format!("expected a .wasm component file, got {}", path.display()),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that `bytes` starts with the 4-byte WebAssembly magic header (`\0asm`).
+fn validate_wasm_magic(path: &Path, bytes: &[u8]) -> Result<(), WasmHostError> {
+    if !bytes.starts_with(b"\0asm") {
+        return Err(WasmHostError::InvalidArtifact {
+            message: format!(
+                "file {} does not start with WebAssembly magic header",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Derives a default plugin name from `path`'s UTF-8 file stem, falling back to `"wasm-plugin"`.
+fn default_plugin_name_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wasm-plugin")
+        .to_owned()
+}
+
+/// Resolves the logical plugin name from `manifest.name` when non-blank, otherwise falling back
+/// to the file stem (if a path is provided) or `"wasm-plugin"`.
+fn resolve_manifest_plugin_name(manifest: &WasmPluginManifest, path: Option<&Path>) -> String {
+    if manifest.name.trim().is_empty() {
+        path.map_or_else(|| "wasm-plugin".to_owned(), default_plugin_name_from_path)
+    } else {
+        manifest.name.clone()
+    }
+}
+
+/// Extracts the ML-DSA-65 signer key ID from `manifest.signature`, if present and valid.
+fn extract_manifest_signer_key_id(manifest: &WasmPluginManifest) -> Option<Blake3Hash> {
+    manifest
+        .signature
+        .as_ref()
+        .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
+        .map(|pk| pk.key_id())
+}
+
+/// Maps a sidecar `.wasm.sig` read error to [`WasmHostError::MissingSignature`] or [`WasmHostError::Io`].
+fn map_sidecar_read_error(sig_path: PathBuf, err: std::io::Error) -> WasmHostError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        WasmHostError::MissingSignature { path: sig_path }
+    } else {
+        WasmHostError::Io {
+            path: sig_path,
+            source: err,
+        }
+    }
 }
 
 /// Compiled and pre-linked WebAssembly Component Model artifact ready for fast
@@ -1159,6 +1227,16 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
         let digest = blake3_hash(bytes);
+        self.compile_signed_bytes_with_digest(name, bytes, digest, envelope)
+    }
+
+    fn compile_signed_bytes_with_digest(
+        &self,
+        name: String,
+        bytes: &[u8],
+        digest: Blake3Hash,
+        envelope: &WasmSignatureEnvelope,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let verified = match self
             .trust_store
             .verify_envelope_with_digest(digest, envelope)
@@ -1433,6 +1511,118 @@ impl WasmPluginLoader {
         }
     }
 
+    fn load_sidecar_envelope(
+        &self,
+        path: &Path,
+        name: &str,
+        bytes: &[u8],
+        digest: Option<Blake3Hash>,
+    ) -> Result<WasmSignatureEnvelope, WasmHostError> {
+        let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+        let sig_bytes = std::fs::read(&sig_path).map_err(|err| {
+            let digest = digest.unwrap_or_else(|| blake3_hash(bytes));
+            self.record_ledger_event("wasm.rejected", name, digest, None);
+            map_sidecar_read_error(sig_path, err)
+        })?;
+        WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
+            let digest = digest.unwrap_or_else(|| blake3_hash(bytes));
+            self.record_ledger_event("wasm.rejected", name, digest, None);
+        })
+    }
+
+    async fn load_sidecar_envelope_async(
+        &self,
+        path: &Path,
+        name: &str,
+        bytes: Vec<u8>,
+        digest: Option<Blake3Hash>,
+    ) -> Result<(Vec<u8>, WasmSignatureEnvelope), WasmHostError> {
+        let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+        let sig_bytes = match tokio::fs::read(&sig_path).await {
+            Ok(sig_bytes) => sig_bytes,
+            Err(err) => {
+                let digest = match digest {
+                    Some(digest) => digest,
+                    None => hash_bytes_async(name, bytes).await?.1,
+                };
+                self.record_ledger_event("wasm.rejected", name, digest, None);
+                return Err(map_sidecar_read_error(sig_path, err));
+            }
+        };
+        match WasmSignatureEnvelope::from_postcard(&sig_bytes) {
+            Ok(envelope) => Ok((bytes, envelope)),
+            Err(err) => {
+                let digest = match digest {
+                    Some(digest) => digest,
+                    None => hash_bytes_async(name, bytes).await?.1,
+                };
+                self.record_ledger_event("wasm.rejected", name, digest, None);
+                Err(err)
+            }
+        }
+    }
+
+    fn verify_manifest_integrity_sync(
+        &self,
+        manifest: &WasmPluginManifest,
+        bytes: &[u8],
+    ) -> Result<Blake3Hash, WasmHostError> {
+        verify_manifest_integrity_with_digest(
+            manifest,
+            bytes,
+            self.signature_verifier.as_ref(),
+            self.trust_store.as_ref(),
+            self.trust_policy,
+            self.ledger.as_ref(),
+        )
+    }
+
+    async fn verify_manifest_integrity_async(
+        &self,
+        name: &str,
+        manifest: &WasmPluginManifest,
+        bytes: Vec<u8>,
+    ) -> Result<(Vec<u8>, Blake3Hash), WasmHostError> {
+        let manifest_owned = manifest.clone();
+        let signature_verifier = self.signature_verifier.clone();
+        let trust_store = Arc::clone(&self.trust_store);
+        let trust_policy = self.trust_policy;
+        let ledger = Arc::clone(&self.ledger);
+        let (bytes, verify_res) = tokio::task::spawn_blocking(move || {
+            let res = verify_manifest_integrity_with_digest(
+                &manifest_owned,
+                &bytes,
+                signature_verifier.as_ref(),
+                trust_store.as_ref(),
+                trust_policy,
+                ledger.as_ref(),
+            );
+            (bytes, res)
+        })
+        .await
+        .map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
+        })?;
+        let digest = verify_res?;
+        Ok((bytes, digest))
+    }
+
+    fn prepare_manifest_bytes(
+        &self,
+        manifest: &WasmPluginManifest,
+        name: &str,
+        digest: Blake3Hash,
+    ) -> Result<Option<Blake3Hash>, WasmHostError> {
+        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+            self.record_ledger_event("wasm.rejected", name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected {
+                plugin_name: name.to_owned(),
+            });
+        }
+        Ok(extract_manifest_signer_key_id(manifest))
+    }
+
     /// Reads, verifies (under [`WasmTrustPolicy::Strict`]), and compiles a `.wasm` plugin
     /// artifact from disk.
     ///
@@ -1444,54 +1634,18 @@ impl WasmPluginLoader {
         path: impl AsRef<Path>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let path = path.as_ref();
-        reject_native_addon_path(path)?;
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if ext.as_deref() != Some("wasm") {
-            return Err(WasmHostError::InvalidArtifact {
-                message: format!("expected a .wasm component file, got {}", path.display()),
-            });
-        }
+        validate_wasm_file_path(path)?;
 
         let bytes = std::fs::read(path).map_err(|source| WasmHostError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        if !bytes.starts_with(b"\0asm") {
-            return Err(WasmHostError::InvalidArtifact {
-                message: format!(
-                    "file {} does not start with WebAssembly magic header",
-                    path.display()
-                ),
-            });
-        }
+        validate_wasm_magic(path, &bytes)?;
 
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wasm-plugin")
-            .to_owned();
+        let name = default_plugin_name_from_path(path);
 
         if self.trust_policy == WasmTrustPolicy::Strict {
-            let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
-            let sig_bytes = std::fs::read(&sig_path).map_err(|err| {
-                let digest = blake3_hash(&bytes);
-                self.record_ledger_event("wasm.rejected", &name, digest, None);
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    WasmHostError::MissingSignature { path: sig_path }
-                } else {
-                    WasmHostError::Io {
-                        path: sig_path,
-                        source: err,
-                    }
-                }
-            })?;
-            let envelope = WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
-                self.record_ledger_event("wasm.rejected", &name, blake3_hash(&bytes), None);
-            })?;
+            let envelope = self.load_sidecar_envelope(path, &name, &bytes, None)?;
             return self.compile_signed_bytes(name, &bytes, &envelope);
         }
 
@@ -1506,17 +1660,7 @@ impl WasmPluginLoader {
         path: impl AsRef<Path>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let path = path.as_ref();
-        reject_native_addon_path(path)?;
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if ext.as_deref() != Some("wasm") {
-            return Err(WasmHostError::InvalidArtifact {
-                message: format!("expected a .wasm component file, got {}", path.display()),
-            });
-        }
+        validate_wasm_file_path(path)?;
 
         let bytes = tokio::fs::read(path)
             .await
@@ -1524,46 +1668,14 @@ impl WasmPluginLoader {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if !bytes.starts_with(b"\0asm") {
-            return Err(WasmHostError::InvalidArtifact {
-                message: format!(
-                    "file {} does not start with WebAssembly magic header",
-                    path.display()
-                ),
-            });
-        }
+        validate_wasm_magic(path, &bytes)?;
 
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wasm-plugin")
-            .to_owned();
+        let name = default_plugin_name_from_path(path);
 
         if self.trust_policy == WasmTrustPolicy::Strict {
-            let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
-            let sig_bytes = match tokio::fs::read(&sig_path).await {
-                Ok(sig_bytes) => sig_bytes,
-                Err(err) => {
-                    let (_, digest) = hash_bytes_async(&name, bytes).await?;
-                    self.record_ledger_event("wasm.rejected", &name, digest, None);
-                    return Err(if err.kind() == std::io::ErrorKind::NotFound {
-                        WasmHostError::MissingSignature { path: sig_path }
-                    } else {
-                        WasmHostError::Io {
-                            path: sig_path,
-                            source: err,
-                        }
-                    });
-                }
-            };
-            let envelope = match WasmSignatureEnvelope::from_postcard(&sig_bytes) {
-                Ok(envelope) => envelope,
-                Err(err) => {
-                    let (_, digest) = hash_bytes_async(&name, bytes).await?;
-                    self.record_ledger_event("wasm.rejected", &name, digest, None);
-                    return Err(err);
-                }
-            };
+            let (bytes, envelope) = self
+                .load_sidecar_envelope_async(path, &name, bytes, None)
+                .await?;
             return self.compile_signed_bytes_async(name, bytes, envelope).await;
         }
 
@@ -1580,28 +1692,9 @@ impl WasmPluginLoader {
         manifest: &WasmPluginManifest,
         bytes: &[u8],
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let digest = verify_manifest_integrity_with_digest(
-            manifest,
-            bytes,
-            self.signature_verifier.as_ref(),
-            self.trust_store.as_ref(),
-            self.trust_policy,
-            self.ledger.as_ref(),
-        )?;
-        let name = if manifest.name.trim().is_empty() {
-            "wasm-plugin".to_owned()
-        } else {
-            manifest.name.clone()
-        };
-        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
-            self.record_ledger_event("wasm.rejected", &name, digest, None);
-            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-        }
-        let signer_key_id = manifest
-            .signature
-            .as_ref()
-            .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
-            .map(|pk| pk.key_id());
+        let digest = self.verify_manifest_integrity_sync(manifest, bytes)?;
+        let name = resolve_manifest_plugin_name(manifest, None);
+        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, digest)?;
         self.compile_verified_bytes_inner(name, bytes, digest, signer_key_id)
     }
 
@@ -1613,42 +1706,11 @@ impl WasmPluginLoader {
         manifest: &WasmPluginManifest,
         bytes: Vec<u8>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let name = if manifest.name.trim().is_empty() {
-            "wasm-plugin".to_owned()
-        } else {
-            manifest.name.clone()
-        };
-        let manifest_owned = manifest.clone();
-        let signature_verifier = self.signature_verifier.clone();
-        let trust_store = Arc::clone(&self.trust_store);
-        let trust_policy = self.trust_policy;
-        let ledger = Arc::clone(&self.ledger);
-        let (bytes, verify_res) = tokio::task::spawn_blocking(move || {
-            let res = verify_manifest_integrity_with_digest(
-                &manifest_owned,
-                &bytes,
-                signature_verifier.as_ref(),
-                trust_store.as_ref(),
-                trust_policy,
-                ledger.as_ref(),
-            );
-            (bytes, res)
-        })
-        .await
-        .map_err(|err| {
-            WasmHostError::from(err)
-                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-        })?;
-        let digest = verify_res?;
-        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
-            self.record_ledger_event("wasm.rejected", &name, digest, None);
-            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-        }
-        let signer_key_id = manifest
-            .signature
-            .as_ref()
-            .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
-            .map(|pk| pk.key_id());
+        let name = resolve_manifest_plugin_name(manifest, None);
+        let (bytes, digest) = self
+            .verify_manifest_integrity_async(&name, manifest, bytes)
+            .await?;
+        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, digest)?;
         self.compile_verified_bytes_async_inner(name, bytes, digest, signer_key_id)
             .await
     }
@@ -1662,87 +1724,23 @@ impl WasmPluginLoader {
         manifest: &WasmPluginManifest,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let path = path.as_ref();
-        reject_native_addon_path(path)?;
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if ext.as_deref() != Some("wasm") {
-            return Err(WasmHostError::InvalidArtifact {
-                message: format!("expected a .wasm component file, got {}", path.display()),
-            });
-        }
+        validate_wasm_file_path(path)?;
 
         let bytes = std::fs::read(path).map_err(|source| WasmHostError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        if !bytes.starts_with(b"\0asm") {
-            return Err(WasmHostError::InvalidArtifact {
-                message: format!(
-                    "file {} does not start with WebAssembly magic header",
-                    path.display()
-                ),
-            });
-        }
+        validate_wasm_magic(path, &bytes)?;
 
-        let digest = verify_manifest_integrity_with_digest(
-            manifest,
-            &bytes,
-            self.signature_verifier.as_ref(),
-            self.trust_store.as_ref(),
-            self.trust_policy,
-            self.ledger.as_ref(),
-        )?;
-        let name = if manifest.name.trim().is_empty() {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("wasm-plugin")
-                .to_owned()
-        } else {
-            manifest.name.clone()
-        };
+        let digest = self.verify_manifest_integrity_sync(manifest, &bytes)?;
+        let name = resolve_manifest_plugin_name(manifest, Some(path));
 
         if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
-            let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
-            let sig_bytes = std::fs::read(&sig_path).map_err(|err| {
-                self.record_ledger_event("wasm.rejected", &name, digest, None);
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    WasmHostError::MissingSignature { path: sig_path }
-                } else {
-                    WasmHostError::Io {
-                        path: sig_path,
-                        source: err,
-                    }
-                }
-            })?;
-            let envelope = WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
-                self.record_ledger_event("wasm.rejected", &name, digest, None);
-            })?;
-            let verified = match self
-                .trust_store
-                .verify_envelope_with_digest(digest, &envelope)
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    self.record_ledger_event("wasm.rejected", &name, digest, Some(envelope.key_id));
-                    return Err(err);
-                }
-            };
-            return self.compile_verified_bytes_inner(
-                name,
-                &bytes,
-                verified.digest,
-                verified.signer_key_id,
-            );
+            let envelope = self.load_sidecar_envelope(path, &name, &bytes, Some(digest))?;
+            return self.compile_signed_bytes_with_digest(name, &bytes, digest, &envelope);
         }
 
-        let signer_key_id = manifest
-            .signature
-            .as_ref()
-            .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
-            .map(|pk| pk.key_id());
+        let signer_key_id = extract_manifest_signer_key_id(manifest);
         self.compile_verified_bytes_inner(name, &bytes, digest, signer_key_id)
     }
 
@@ -1755,17 +1753,7 @@ impl WasmPluginLoader {
         manifest: &WasmPluginManifest,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let path = path.as_ref();
-        reject_native_addon_path(path)?;
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if ext.as_deref() != Some("wasm") {
-            return Err(WasmHostError::InvalidArtifact {
-                message: format!("expected a .wasm component file, got {}", path.display()),
-            });
-        }
+        validate_wasm_file_path(path)?;
 
         let bytes = tokio::fs::read(path)
             .await
@@ -1773,73 +1761,23 @@ impl WasmPluginLoader {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if !bytes.starts_with(b"\0asm") {
-            return Err(WasmHostError::InvalidArtifact {
-                message: format!(
-                    "file {} does not start with WebAssembly magic header",
-                    path.display()
-                ),
-            });
-        }
+        validate_wasm_magic(path, &bytes)?;
 
-        let name = if manifest.name.trim().is_empty() {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("wasm-plugin")
-                .to_owned()
-        } else {
-            manifest.name.clone()
-        };
-
-        let manifest_owned = manifest.clone();
-        let signature_verifier = self.signature_verifier.clone();
-        let trust_store = Arc::clone(&self.trust_store);
-        let trust_policy = self.trust_policy;
-        let ledger = Arc::clone(&self.ledger);
-        let (bytes, verify_res) = tokio::task::spawn_blocking(move || {
-            let res = verify_manifest_integrity_with_digest(
-                &manifest_owned,
-                &bytes,
-                signature_verifier.as_ref(),
-                trust_store.as_ref(),
-                trust_policy,
-                ledger.as_ref(),
-            );
-            (bytes, res)
-        })
-        .await
-        .map_err(|err| {
-            WasmHostError::from(err)
-                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-        })?;
-        let digest = verify_res?;
+        let name = resolve_manifest_plugin_name(manifest, Some(path));
+        let (bytes, digest) = self
+            .verify_manifest_integrity_async(&name, manifest, bytes)
+            .await?;
 
         if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
-            let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
-            let sig_bytes = tokio::fs::read(&sig_path).await.map_err(|err| {
-                self.record_ledger_event("wasm.rejected", &name, digest, None);
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    WasmHostError::MissingSignature { path: sig_path }
-                } else {
-                    WasmHostError::Io {
-                        path: sig_path,
-                        source: err,
-                    }
-                }
-            })?;
-            let envelope = WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
-                self.record_ledger_event("wasm.rejected", &name, digest, None);
-            })?;
+            let (bytes, envelope) = self
+                .load_sidecar_envelope_async(path, &name, bytes, Some(digest))
+                .await?;
             return self
                 .compile_signed_bytes_with_digest_async(name, bytes, digest, envelope)
                 .await;
         }
 
-        let signer_key_id = manifest
-            .signature
-            .as_ref()
-            .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
-            .map(|pk| pk.key_id());
+        let signer_key_id = extract_manifest_signer_key_id(manifest);
         self.compile_verified_bytes_async_inner(name, bytes, digest, signer_key_id)
             .await
     }
