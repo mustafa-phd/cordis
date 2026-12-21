@@ -316,3 +316,119 @@ fn vm_security_limits_and_bytecode_cache_reuse() {
     assert_eq!(cache.hits(), 1);
     assert_eq!(cache.len(), 1);
 }
+
+#[test]
+fn borrowed_vm_indexed_loop_passes_default_limits_and_scales_linearly() {
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile("---\nconst items = props.items;\nconst indices = props.indices;\n---\n{#each indices as i}{items[i]},{/each}")
+        .expect("compile indexed loop");
+
+    for n in [100usize, 800usize] {
+        let items: Vec<TemplateValue> = (0..n)
+            .map(|i| TemplateValue::String(format!("item-{i:04}")))
+            .collect();
+        let indices: Vec<TemplateValue> = (0..n).map(|i| TemplateValue::Int(i as i64)).collect();
+        let mut props = HashMap::new();
+        props.insert("items".to_owned(), TemplateValue::List(items));
+        props.insert("indices".to_owned(), TemplateValue::List(indices));
+
+        let html = render_to_string(&tpl, &props, &RenderContext::new()).unwrap_or_else(|e| {
+            panic!("indexed loop failed at N={n} under default VmLimits: {e:?}")
+        });
+        let expected: String = (0..n).map(|i| format!("item-{i:04},")).collect();
+        assert_eq!(html, expected);
+    }
+}
+
+#[test]
+fn borrowed_vm_multihop_field_reads_ignore_sibling_keys() {
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile("<span>{props.root.nested.leaf}</span>")
+        .expect("compile multihop template");
+
+    let mut nested = HashMap::with_capacity(3_201);
+    for k in 0..3_200 {
+        nested.insert(
+            format!("sibling_{k:04}"),
+            TemplateValue::String("unused-sibling-payload".to_owned()),
+        );
+    }
+    nested.insert("leaf".to_owned(), TemplateValue::from("target-leaf"));
+
+    let mut root = HashMap::new();
+    root.insert("nested".to_owned(), TemplateValue::Map(nested));
+
+    let mut props = HashMap::new();
+    props.insert("root".to_owned(), TemplateValue::Map(root));
+
+    // Tight allocation budget is far smaller than the 3,200 sibling keys in `nested`.
+    let ctx = RenderContext::new().with_limits(VmLimits {
+        max_allocations: 128,
+        ..VmLimits::default()
+    });
+    let html = render_to_string(&tpl, &props, &ctx).expect("multihop read under tight budget");
+    assert_eq!(html, "<span>target-leaf</span>");
+}
+
+#[test]
+fn borrowed_vm_each_loop_avoids_cloning_large_list_and_supports_nested_and_map_loops() {
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile("{#if props.items}{#each props.items as item}{item.id},{/each}{/if}")
+        .expect("compile each loop");
+
+    // 1,600 maps x 16 fields each => deep alloc_weight > 200,000, well above default 65,536.
+    let items: Vec<TemplateValue> = (0..1_600)
+        .map(|i| {
+            let mut m = HashMap::with_capacity(16);
+            m.insert("id".to_owned(), TemplateValue::Int(i as i64));
+            for f in 1..16 {
+                m.insert(
+                    format!("field_{f:02}"),
+                    TemplateValue::String(format!("payload-{i}-{f}")),
+                );
+            }
+            TemplateValue::Map(m)
+        })
+        .collect();
+
+    let mut props = HashMap::new();
+    props.insert("items".to_owned(), TemplateValue::List(items));
+
+    // Must succeed under default VmLimits AND under a tight allocation cap (2,000 << 200,000).
+    let tight_ctx = RenderContext::new().with_limits(VmLimits {
+        max_allocations: 2_000,
+        ..VmLimits::default()
+    });
+    let html = render_to_string(&tpl, &props, &tight_ctx).expect("render 1600 16-field maps");
+    let expected: String = (0..1_600).map(|i| format!("{i},")).collect();
+    assert_eq!(html, expected);
+
+    // Nested borrowed field-path loops + map iteration without cloning map values
+    let nested_tpl = compiler
+        .compile("{#each props.groups as g, gi}{#each g.items as it, ii}{gi}:{ii}:{it.id};{/each}{/each}{#each props.meta as k}{k}={props.meta[k]};{/each}")
+        .expect("compile nested and map loop");
+    let mut g0 = HashMap::new();
+    g0.insert(
+        "items".to_owned(),
+        TemplateValue::List(vec![
+            TemplateValue::Map(HashMap::from([("id".to_owned(), TemplateValue::from("a"))])),
+            TemplateValue::Map(HashMap::from([("id".to_owned(), TemplateValue::from("b"))])),
+        ]),
+    );
+    let mut meta = HashMap::new();
+    meta.insert("z".to_owned(), TemplateValue::Int(2));
+    meta.insert("a".to_owned(), TemplateValue::Int(1));
+    let nested_props = HashMap::from([
+        (
+            "groups".to_owned(),
+            TemplateValue::List(vec![TemplateValue::Map(g0)]),
+        ),
+        ("meta".to_owned(), TemplateValue::Map(meta)),
+    ]);
+    let nested_html =
+        render_to_string(&nested_tpl, &nested_props, &RenderContext::new()).expect("render nested");
+    assert_eq!(nested_html, "0:0:a;0:1:b;a=1;z=2;");
+}
