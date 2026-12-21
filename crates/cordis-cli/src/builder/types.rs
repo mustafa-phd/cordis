@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use cordis_config_core::{interpolate_env, parse_yaml};
+use cordis_include::{interpolate_env, parse_yaml};
 
 use super::toolchain::{preset_build_command, resolve_plugin_toolchain};
 use super::watch::normalize_watch_extension;

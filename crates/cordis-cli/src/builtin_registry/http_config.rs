@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cordis_config_core::ConfigValue;
 use cordis_core::{Component, CoreError, EffectOutput};
 use cordis_http::{Http, HttpConfig, RedirectMode, RetryConfig, validate_http_config};
 use cordis_include::ComponentMap;
+use cordis_spec::ConfigValue;
 use cordis_wasm_host::SERVICE_HTTP;
 
 use super::config_parsers::{

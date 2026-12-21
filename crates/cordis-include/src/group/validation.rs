@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use cordis_config_core::ConfigValue;
 use cordis_core::CoreError;
+use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn decl_id(decl: &ConfigValue) -> Option<&str> {

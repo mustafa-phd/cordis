@@ -2,12 +2,12 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use cordis_config_core::{ConfigValue, GroupAction, diff_group};
 use cordis_core::lock::lock;
 use cordis_core::{
     AggregateError, Component, Context, CoreError, EffectOutput, Fiber, FiberError, FiberErrorCode,
     FiberSnapshot,
 };
+use cordis_spec::{ConfigValue, GroupAction, diff_group};
 use futures_util::future::{Either, join_all, select};
 
 use super::signal::CompletionSignal;
@@ -168,7 +168,7 @@ impl Group {
         lock(&self.state).dying.len()
     }
 
-    /// Diff `next` against the current declarations via [`cordis_config_core::diff_group`]
+    /// Diff `next` against the current declarations via [`cordis_spec::diff_group`]
     /// and apply the resulting lifecycle actions.
     pub fn reconcile(&self, next: Vec<ConfigValue>) -> Result<Vec<GroupAction>, CoreError> {
         ensure_valid_group_config(&next)?;
@@ -194,7 +194,7 @@ impl Group {
     }
 
     /// Apply a pre-computed slice of [`GroupAction`]s (e.g., emitted by
-    /// `cordis_config_core::ConfigEngine::load_and_reconcile`).
+    /// `crate::ConfigEngine::load_and_reconcile`).
     pub fn apply_actions(&self, actions: &[GroupAction]) -> Result<(), CoreError> {
         if lock(&self.state).disposed {
             return Err(CoreError::Fiber(FiberError::new(FiberErrorCode::Disposed)));

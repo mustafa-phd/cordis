@@ -1,6 +1,6 @@
 use std::fmt;
 
-use cordis_config_core::{ConfigValue, GROUP_NAME};
+use cordis_spec::{ConfigValue, GROUP_NAME};
 use cordis_wasm_host::{find_forbidden_native_extension, is_wasm_path};
 use serde::{Deserialize, Serialize};
 
@@ -278,7 +278,7 @@ impl From<PluginPolicyError> for PluginBuildConfigError {
 }
 
 /// Extracts and validates all declarative [`PluginBuildConfig`] entries from a parsed
-/// `cordis-config-core` [`ConfigValue`] tree.
+/// `cordis-spec` [`ConfigValue`] tree.
 ///
 /// Recognizes plugin objects with a `source` field inside:
 /// - Top-level entry arrays (`cordis.yml` spec lists)

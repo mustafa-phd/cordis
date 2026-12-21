@@ -5,8 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::patch::{OverrideMap, PatchOptions};
-use crate::value::ConfigValue;
 use crate::yaml::{Utf16Range, YamlError, parse_yaml_with_offsets};
+use cordis_spec::value::ConfigValue;
 
 /// Error returned when a configuration mode name is invalid or unsafe for path resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,7 +437,7 @@ mod tests {
             ("id".to_owned(), ConfigValue::String("grp".to_owned())),
             (
                 "name".to_owned(),
-                ConfigValue::String(crate::value::GROUP_NAME.to_owned()),
+                ConfigValue::String(cordis_spec::value::GROUP_NAME.to_owned()),
             ),
             (
                 "config".to_owned(),

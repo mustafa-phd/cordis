@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use cordis_config_core::{
-    ConfigValue, GROUP_NAME, InterpolationIssue, ParsedDocument, PathSegment, interpolate_env,
-    parse_yaml, unresolved_aliases,
+use cordis_include::{
+    InterpolationIssue, ParsedDocument, interpolate_env, parse_yaml, unresolved_aliases,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_config_core::{
+use cordis_include::{
     apply_patches, overlay_layers_to_patches, resolve_overlay_paths, validate_mode_name,
 };
+use cordis_spec::{ConfigValue, GROUP_NAME, PathSegment};
 use serde::Serialize;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -166,7 +166,7 @@ fn collect_yaml_doc_diagnostics(
     }
 }
 
-/// Validates YAML content in memory using `cordis-config-core` (`parse_yaml`,
+/// Validates YAML content in memory using `cordis-include` (`parse_yaml`,
 /// `unresolved_aliases`, secret-safe `interpolate_env`) and `WorkerConfig::validate_plugins` /
 /// `validate_wasm_plugin_path`.
 pub fn check_yaml_content(

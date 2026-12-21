@@ -1,8 +1,8 @@
-use cordis_config_core::{
-    ConfigEngine, ConfigValue, LineCounter, LoadReconcileError, MAX_EVAL_DEPTH, ParsedDocument,
-    PathSegment, Utf16Range, YamlNode, YamlScalarStyle, dump_yaml, parse_yaml, scan_scalar_utf16,
-    seek, seek_expr,
+use cordis_include::{
+    ConfigEngine, LineCounter, LoadReconcileError, MAX_EVAL_DEPTH, ParsedDocument, Utf16Range,
+    YamlNode, YamlScalarStyle, dump_yaml, parse_yaml, scan_scalar_utf16, seek, seek_expr,
 };
+use cordis_spec::{ConfigValue, PathSegment};
 
 use crate::common::{MockNativeHost, raw};
 

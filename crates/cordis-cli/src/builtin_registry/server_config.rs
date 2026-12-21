@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use cordis_config_core::ConfigValue;
 use cordis_core::CoreError;
 use cordis_server::{
     BodyLimit, CompressionConfig, CompressionEncoding, ErrorFormat, ForceCloseConnections,
     HealthProbeConfig, SecurityHeadersConfig, ServerConfig, ServerTlsConfig,
 };
+use cordis_spec::ConfigValue;
 
 use super::config_parsers::{
     parse_bool_strict, parse_string_list_strict, parse_string_strict, parse_u16_strict,

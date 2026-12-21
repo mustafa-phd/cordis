@@ -1,6 +1,8 @@
 use std::fmt;
 
-use cordis_config_core::{HostError, LoadReconcileError};
+use cordis_spec::HostError;
+
+use crate::engine::LoadReconcileError;
 use cordis_core::integrity::IntegrityError;
 use cordis_core::{AggregateError, CoreError};
 use cordis_fs::FsError;

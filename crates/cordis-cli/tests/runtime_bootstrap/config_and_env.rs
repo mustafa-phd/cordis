@@ -68,7 +68,7 @@ tls:
   alpn_protocols: ["h2", "http/1.1"]
   require_pq_kex: true
 "#;
-    let parsed_snake = cordis_config_core::parse_yaml(snake_yaml);
+    let parsed_snake = cordis_include::parse_yaml(snake_yaml);
     assert!(parsed_snake.errors.is_empty(), "{:?}", parsed_snake.errors);
     let cfg = cordis_cli::builtin_registry::parse_server_config_value(
         &parsed_snake.value,
@@ -190,7 +190,7 @@ tls:
   alpnProtocols: ["http/1.1"]
   requirePqKex: true
 "#;
-    let parsed_camel = cordis_config_core::parse_yaml(camel_yaml);
+    let parsed_camel = cordis_include::parse_yaml(camel_yaml);
     assert!(parsed_camel.errors.is_empty(), "{:?}", parsed_camel.errors);
     let cfg_camel =
         cordis_cli::builtin_registry::parse_server_config_value(&parsed_camel.value, None)
@@ -249,7 +249,7 @@ retry:
   methods: ["GET", "HEAD"]
   status_codes: [502, 503]
 "#;
-    let parsed = cordis_config_core::parse_yaml(yaml);
+    let parsed = cordis_include::parse_yaml(yaml);
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
     let cfg = cordis_cli::builtin_registry::parse_http_config_value(&parsed.value)
         .expect("valid http config should parse");
@@ -265,7 +265,7 @@ retry:
 
     // Invalid retry.backoff_factor (< 1.0) must fail validate_http_config.
     let bad_yaml = "retry:\n  backoffFactor: 0.5\n";
-    let bad_parsed = cordis_config_core::parse_yaml(bad_yaml);
+    let bad_parsed = cordis_include::parse_yaml(bad_yaml);
     let err = cordis_cli::builtin_registry::parse_http_config_value(&bad_parsed.value)
         .expect_err("backoffFactor < 1.0 must fail validate_http_config");
     assert!(
@@ -408,7 +408,7 @@ async fn native_runtime_mode_overlays_watch_create_edit_and_delete() {
         runtime.include().effective_tree()[0]
             .get("config")
             .and_then(|c| c.get("timeout")),
-        Some(&cordis_config_core::ConfigValue::Int(1000))
+        Some(&cordis_spec::ConfigValue::Int(1000))
     );
     runtime.verify_ledgers().unwrap();
 
@@ -424,7 +424,7 @@ async fn native_runtime_mode_overlays_watch_create_edit_and_delete() {
         runtime.include().effective_tree()[0]
             .get("config")
             .and_then(|c| c.get("timeout")),
-        Some(&cordis_config_core::ConfigValue::Int(2500))
+        Some(&cordis_spec::ConfigValue::Int(2500))
     );
     runtime.verify_ledgers().unwrap();
 
@@ -440,7 +440,7 @@ async fn native_runtime_mode_overlays_watch_create_edit_and_delete() {
         runtime.include().effective_tree()[0]
             .get("config")
             .and_then(|c| c.get("timeout")),
-        Some(&cordis_config_core::ConfigValue::Int(4000))
+        Some(&cordis_spec::ConfigValue::Int(4000))
     );
 
     // 3. Delete overlay file -> watcher reconciles back to base value.
@@ -455,7 +455,7 @@ async fn native_runtime_mode_overlays_watch_create_edit_and_delete() {
         runtime.include().effective_tree()[0]
             .get("config")
             .and_then(|c| c.get("timeout")),
-        Some(&cordis_config_core::ConfigValue::Int(1000))
+        Some(&cordis_spec::ConfigValue::Int(1000))
     );
     runtime.verify_ledgers().unwrap();
 

@@ -5,7 +5,7 @@ use std::fmt::{self, Write as _};
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
 use serde::{Deserialize, Serialize};
 
-use crate::value::{ConfigValue, PathSegment};
+use cordis_spec::value::{ConfigValue, PathSegment};
 
 /// Maximum number of evaluated YAML nodes (including alias expansions) allowed per document.
 pub const MAX_EVAL_NODES: usize = 65_536;
@@ -2434,7 +2434,7 @@ pub(crate) fn seek_expr_indexed(
 mod tests {
     use std::collections::HashMap;
 
-    use crate::value::{ConfigValue, PathSegment};
+    use cordis_spec::value::{ConfigValue, PathSegment};
 
     use super::*;
 

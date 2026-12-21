@@ -2,7 +2,8 @@ use cordis_cli::{
     CliAction, ConfigFormat, ConfigOptions, EnvLoadOptions, REDACTED_VALUE, WorkerConfig,
     extract_referenced_env_vars, lookup_config_key, parse_args, redact_config_value,
 };
-use cordis_config_core::{ConfigValue, PathSegment, parse_yaml};
+use cordis_include::parse_yaml;
+use cordis_spec::{ConfigValue, PathSegment};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_string()).collect()
@@ -196,7 +197,7 @@ mod native_config_tests {
         ConfigFormat, ConfigOptions, ConfigOriginReport, ConfigOutput, EnvLoadOptions,
         REDACTED_VALUE, run_config_with_process_env,
     };
-    use cordis_config_core::{ConfigValue, decode_wire};
+    use cordis_spec::{ConfigValue, decode_wire};
     use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
     fn temp_workspace(tag: &str) -> PathBuf {
@@ -318,7 +319,7 @@ mod native_config_tests {
         assert_eq!(parsed_json[0]["config"]["mode_tag"], "staging-overlay");
         assert_eq!(parsed_json[0]["config"]["api_key"], REDACTED_VALUE);
 
-        // 4. --format postcard outputs binary bytes decodable via cordis_config_core::decode_wire
+        // 4. --format postcard outputs binary bytes decodable via cordis_spec::decode_wire
         let postcard_opts = ConfigOptions {
             format: ConfigFormat::Postcard,
             ..yaml_opts.clone()

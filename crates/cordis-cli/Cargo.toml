@@ -10,11 +10,11 @@ repository.workspace = true
 [features]
 default = ["runtime", "full-services"]
 runtime = [
-  "dep:cordis-config-core",
   "dep:cordis-env",
   "dep:cordis-fs",
   "dep:cordis-include",
   "dep:cordis-logger",
+  "dep:cordis-spec",
   "dep:cordis-wasm-host",
   "dep:create-cordis",
   "dep:futures-util",
@@ -73,10 +73,11 @@ path = "tests/unit_tests/main.rs"
 required-features = ["runtime"]
 
 [dependencies]
-cordis-config-core = { path = "../cordis-config-core", optional = true }
 cordis-core = { path = "../cordis-core" }
 cordis-env = { path = "../cordis-env", optional = true }
+cordis-include = { path = "../cordis-include", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
+cordis-spec = { path = "../cordis-spec", optional = true }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false, optional = true }
 create-cordis = { path = "../create-cordis", optional = true }
 futures-util = { workspace = true, optional = true }
@@ -87,7 +88,6 @@ serde = { workspace = true }
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-hmr = { path = "../cordis-hmr", default-features = false, optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
-cordis-include = { path = "../cordis-include", optional = true }
 cordis-package-manager = { path = "../cordis-package-manager", optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }

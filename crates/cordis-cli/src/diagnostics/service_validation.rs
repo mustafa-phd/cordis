@@ -1,4 +1,4 @@
-use cordis_config_core::{ConfigValue, GROUP_NAME};
+use cordis_spec::{ConfigValue, GROUP_NAME};
 
 use super::check::{CheckDiagnostic, CheckDiagnosticKind};
 

@@ -1,8 +1,9 @@
-use cordis_config_core::{
-    ChangeValue, ConfigValue, Conflict, DiagnosticWarning, EmbeddedKey, EntryOwner, GROUP_NAME,
-    Journal, JournalRecord, ParentTarget, PatchOptions, RouteResult, apply_journal, apply_patches,
-    deep_equal, flatten, merge_journal, merge_records, reconcile, route_journal,
+use cordis_include::{
+    ChangeValue, Conflict, EmbeddedKey, EntryOwner, Journal, JournalRecord, ParentTarget,
+    PatchOptions, RouteResult, apply_journal, apply_patches, flatten, merge_journal, merge_records,
+    reconcile, route_journal,
 };
+use cordis_spec::{ConfigValue, DiagnosticWarning, GROUP_NAME, deep_equal};
 
 fn raw(val: ConfigValue) -> ConfigValue {
     ConfigValue::RawValue(Box::new(val))

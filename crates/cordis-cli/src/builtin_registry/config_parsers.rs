@@ -1,5 +1,5 @@
-use cordis_config_core::ConfigValue;
 use cordis_core::CoreError;
+use cordis_spec::ConfigValue;
 
 pub(super) fn unwrap_decl_config(decl: &ConfigValue) -> Option<&ConfigValue> {
     let raw = decl.get("config")?;

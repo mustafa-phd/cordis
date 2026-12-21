@@ -5,14 +5,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_config_core::{ChangeValue, ConfigValue, ParentTarget};
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{
     AccessMode, BoxFuture, Fs, FsProvider, FsResult, PathInput, ReadOptions, ReadResult, Stats,
     TransferOptions, WriteResult, bytes_stream,
 };
+use cordis_include::{ChangeValue, ParentTarget};
 use cordis_include::{ComponentMap, Include, IncludeConfig};
+use cordis_spec::ConfigValue;
 use url::Url;
 
 /// Mock [`FsProvider`] where `supports_versioned_stat` is true (inherited from [`MemoryFs`]),

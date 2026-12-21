@@ -13,7 +13,7 @@ use cordis_cli::{
     render_completions, resolve_plugin_builds, run_build, run_keygen, run_manifest_compile,
     run_manifest_inspect, run_manifest_validate, run_verify_wasm, run_wit,
 };
-use cordis_config_core::parse_yaml;
+use cordis_include::parse_yaml;
 use cordis_logger::LoggerService;
 use cordis_wasm_host::encode_postcard;
 

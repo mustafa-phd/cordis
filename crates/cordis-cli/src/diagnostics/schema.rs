@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use cordis_config_core::{ConfigValue, GROUP_NAME, SchemaType};
+use cordis_spec::{ConfigValue, GROUP_NAME, SchemaType};
 
 use crate::config::validate_wasm_plugin_path;
 

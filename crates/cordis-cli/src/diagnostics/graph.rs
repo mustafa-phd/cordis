@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_config_core::{ConfigValue, GROUP_NAME, parse_yaml};
 use cordis_core::{Component, Context, DependencyGraphSnapshot, EffectOutput};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_include::parse_yaml;
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_spec::{ConfigValue, GROUP_NAME};
 
 use super::check::push_unique_plugin;
 #[cfg(not(target_arch = "wasm32"))]

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::journal::{ChangeValue, Journal, JournalRecord, ParentTarget, TreeIndex, apply_changes};
-use crate::value::{ConfigValue, DiagnosticWarning, GROUP_NAME};
+use cordis_spec::value::{ConfigValue, DiagnosticWarning, GROUP_NAME};
 
 /// Order-preserving, O(1) tombstoned map for [`PatchOptions::overrides`].
 ///
@@ -2345,14 +2345,16 @@ mod tests {
             ],
         };
 
-        let bytes_tombstoned = crate::encode_wire(&tombstoned_patch).expect("encode tombstoned");
-        let bytes_compacted = crate::encode_wire(&compacted_patch).expect("encode compacted");
-        let bytes_legacy = crate::encode_wire(&legacy_patch).expect("encode legacy");
+        let bytes_tombstoned =
+            cordis_spec::encode_wire(&tombstoned_patch).expect("encode tombstoned");
+        let bytes_compacted = cordis_spec::encode_wire(&compacted_patch).expect("encode compacted");
+        let bytes_legacy = cordis_spec::encode_wire(&legacy_patch).expect("encode legacy");
 
         assert_eq!(bytes_tombstoned, bytes_compacted);
         assert_eq!(bytes_tombstoned, bytes_legacy);
 
-        let decoded: PatchOptions = crate::decode_wire(&bytes_legacy).expect("decode PatchOptions");
+        let decoded: PatchOptions =
+            cordis_spec::decode_wire(&bytes_legacy).expect("decode PatchOptions");
         assert_eq!(decoded, tombstoned_patch);
         assert_eq!(decoded, compacted_patch);
     }

@@ -1,8 +1,8 @@
-use cordis_config_core::{
-    ChangeValue, ConfigValue, DiagnosticWarning, EmbeddedKey, EntryOwner, GROUP_NAME, Journal,
-    JournalRecord, OverrideIndex, ParentTarget, PatchOptions, apply_patches, merge_journal,
-    route_journal,
+use cordis_include::{
+    ChangeValue, EmbeddedKey, EntryOwner, Journal, JournalRecord, OverrideIndex, ParentTarget,
+    PatchOptions, apply_patches, merge_journal, route_journal,
 };
+use cordis_spec::{ConfigValue, DiagnosticWarning, GROUP_NAME};
 
 use crate::common::{component, group, raw};
 

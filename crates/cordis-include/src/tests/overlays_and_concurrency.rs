@@ -257,9 +257,9 @@ async fn locate_expr_returns_accurate_location_after_direct_commit_flush() {
 
     // Verify locate_expr lazily parses the newly committed YAML and returns an accurate location.
     let path = vec![
-        cordis_config_core::PathSegment::Index(1),
-        cordis_config_core::PathSegment::Key("config".into()),
-        cordis_config_core::PathSegment::Key("expr".into()),
+        cordis_spec::PathSegment::Index(1),
+        cordis_spec::PathSegment::Key("config".into()),
+        cordis_spec::PathSegment::Key("expr".into()),
     ];
     let loc = {
         let inner = lock(&include.state.inner);
@@ -278,12 +278,12 @@ async fn locate_expr_returns_accurate_location_after_direct_commit_flush() {
         .unwrap();
     let mut reference_engine = ConfigEngine::new("memory:///cordis.yml");
     struct NoopHost;
-    impl cordis_config_core::SpecHostBoundary for NoopHost {
+    impl cordis_spec::SpecHostBoundary for NoopHost {
         fn evaluate_expr(
             &mut self,
             _expr: &str,
-            _path: &[cordis_config_core::PathSegment],
-            _location: Option<&cordis_config_core::SourceLocation>,
+            _path: &[cordis_spec::PathSegment],
+            _location: Option<&cordis_spec::SourceLocation>,
         ) -> Result<ConfigValue, HostError> {
             Ok(ConfigValue::Null)
         }
@@ -291,21 +291,21 @@ async fn locate_expr_returns_accurate_location_after_direct_commit_flush() {
             &mut self,
             specifier: &str,
             _base_url: Option<&str>,
-        ) -> Result<cordis_config_core::ModuleHandle, HostError> {
-            Ok(cordis_config_core::ModuleHandle {
+        ) -> Result<cordis_spec::ModuleHandle, HostError> {
+            Ok(cordis_spec::ModuleHandle {
                 id: specifier.to_owned(),
                 resolved_specifier: specifier.to_owned(),
             })
         }
         fn apply_group_actions(
             &mut self,
-            _actions: &[cordis_config_core::GroupAction],
+            _actions: &[cordis_spec::GroupAction],
         ) -> Result<(), HostError> {
             Ok(())
         }
         fn apply_isolate_plan(
             &mut self,
-            _plan: &cordis_config_core::IsolatePlan,
+            _plan: &cordis_spec::IsolatePlan,
         ) -> Result<(), HostError> {
             Ok(())
         }
@@ -959,9 +959,9 @@ async fn off_lock_single_parse_overlay_reload_preserves_locate_expr_and_digest_s
     );
 
     let path = vec![
-        cordis_config_core::PathSegment::Index(0),
-        cordis_config_core::PathSegment::Key("config".into()),
-        cordis_config_core::PathSegment::Key("expr".into()),
+        cordis_spec::PathSegment::Index(0),
+        cordis_spec::PathSegment::Key("config".into()),
+        cordis_spec::PathSegment::Key("expr".into()),
     ];
     let loc = lock(&include.state.inner)
         .engine

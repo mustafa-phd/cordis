@@ -1,7 +1,7 @@
 //! Post-quantum (FIPS 204 ML-DSA-65) digital signatures, pure-Rust BLAKE3 hashing,
 //! and a `postcard`-serializable verifiable hash-chain ledger.
 //!
-//! Designed to be shared across all Cordis crates (`cordis-config-core`,
+//! Designed to be shared across all Cordis crates (`cordis-spec`,
 //! `cordis-package-manager`, `cordis-wasm-host`, `cordis-include`, `cordis-hmr`,
 //! `cordis-cli`) with full `wasm32-unknown-unknown` compatibility and zero `unsafe` code.
 

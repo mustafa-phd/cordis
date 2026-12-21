@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use cordis_config_core::journal::{
+use cordis_include::journal::{
     ChangeValue, Journal, JournalRecord, ParentTarget, apply_journal, diff_options, merge_records,
 };
-use cordis_config_core::patch::{PatchOptions, RouteResult, route_journal};
-use cordis_config_core::schema::{Schema, SchemaType};
-use cordis_config_core::value::{ConfigObject, ConfigValue, GROUP_NAME, deep_equal};
-use cordis_config_core::{decode_wire, encode_wire};
+use cordis_include::patch::{PatchOptions, RouteResult, route_journal};
+use cordis_spec::schema::{Schema, SchemaType};
+use cordis_spec::value::{ConfigObject, ConfigValue, GROUP_NAME, deep_equal};
+use cordis_spec::{decode_wire, encode_wire};
 
 fn make_plugin(id: &str, name: &str, extra: Vec<(&str, ConfigValue)>) -> ConfigValue {
     let mut entries = vec![

@@ -2,10 +2,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_config_core::{
-    ChangeValue, ConfigEngine, ConfigValue, DiagnosticWarning, HostError, Journal, ParentTarget,
-    PatchOptions, apply_journal, apply_patches,
-};
 use cordis_core::integrity::blake3_hash;
 use cordis_core::lock::lock;
 use cordis_core::{Component, Context, EffectOutput, Inject};
@@ -14,6 +10,7 @@ use cordis_fs::{
     AccessMode, BoxFuture, Fs, FsError, FsErrorCode, FsProvider, FsResult, PathInput, StatOptions,
     WriteOptions,
 };
+use cordis_spec::{ConfigValue, DiagnosticWarning, HostError};
 use url::Url;
 
 use crate::*;

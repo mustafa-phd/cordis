@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::group::Group;
-use cordis_config_core::{
+use cordis_core::{Context, RealmId};
+use cordis_spec::{
     ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
     PathSegment, SourceLocation, SpecHostBoundary,
 };
-use cordis_core::{Context, RealmId};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_wasm_host::{WasmPluginLoader, WasmResourceLimits};
 
@@ -24,7 +24,7 @@ use super::wasm_path::resolve_confined_wasm_path;
 #[cfg(not(target_arch = "wasm32"))]
 use super::wasm_table::WasmPluginTable;
 
-/// Native Rust implementation of [`SpecHostBoundary`] bridging `cordis-config-core`
+/// Native Rust implementation of [`SpecHostBoundary`] bridging `cordis-spec`
 /// to `cordis-core` and `crate::group`.
 ///
 /// Enforces WASM-only plugin loading in [`SpecHostBoundary::import_module`] and returns
@@ -35,7 +35,7 @@ pub struct NativeSpecHost {
     base_ctx: Context,
     effective_ctx: Context,
     active_isolates: ActiveIsolateMap,
-    local_realms: HashMap<cordis_config_core::RealmId, RealmId>,
+    local_realms: HashMap<cordis_spec::RealmId, RealmId>,
     global_realms: HashMap<(String, String), RealmId>,
     components: ComponentMap,
     expr_evaluator: Option<WasmExprEvaluator>,

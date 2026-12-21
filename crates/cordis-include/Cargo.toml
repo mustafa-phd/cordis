@@ -1,6 +1,6 @@
 [package]
 name = "cordis-include"
-description = "Native Rust Include and Group components for Cordis backed by cordis-config-core and cordis-fs"
+description = "Native Rust Include, Group, and YAML/patch/journal configuration engine for Cordis backed by cordis-spec and cordis-fs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,13 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-cordis-config-core = { path = "../cordis-config-core" }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
+cordis-spec = { path = "../cordis-spec" }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
 futures-util = { workspace = true }
 postcard = { workspace = true }
-serde = { workspace = true }
+saphyr-parser = { workspace = true }
+serde = { workspace = true, features = ["std"] }
 url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

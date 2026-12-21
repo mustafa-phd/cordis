@@ -1,5 +1,5 @@
-use cordis_config_core::ConfigValue;
 use cordis_core::CoreError;
+use cordis_spec::ConfigValue;
 use cordis_wasm_host::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
     WasmManifestSignature, WasmPluginManifest, decode_hex_bytes,

@@ -167,11 +167,11 @@ pub struct CheckOptions {
 /// Output format for `cordis config --format <yaml|json|postcard>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigFormat {
-    /// YAML output formatted via `cordis_config_core::dump_yaml` (default).
+    /// YAML output formatted via `cordis_include::dump_yaml` (default).
     Yaml,
     /// JSON output serialized via `sonic-rs`.
     Json,
-    /// Binary `postcard` output encoded via `cordis_config_core::encode_wire`.
+    /// Binary `postcard` output encoded via `cordis_spec::encode_wire`.
     Postcard,
 }
 

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::{ConfigValue, PathSegment, SourceLocation};
+use cordis_spec::value::{ConfigValue, PathSegment, SourceLocation};
 
 /// Maximum recursion depth allowed while interpolating environment variables across
 /// nested `ConfigValue` trees and nested `${VAR:-default}` fallback expressions.

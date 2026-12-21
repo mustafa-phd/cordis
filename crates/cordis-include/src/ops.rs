@@ -2,22 +2,22 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use cordis_config_core::{
-    ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, Journal, JournalRecord,
-    ParentTarget, PatchOptions, SpecHostBoundary as _, merge_journal,
-};
 use cordis_core::integrity::{Blake3Hash, IntegrityLedger};
 use cordis_core::lock::lock;
 use cordis_core::{
     AggregateError, Context, FiberSnapshot, FiberState, PendingDiagnostic, format_pending_details,
 };
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions};
+use cordis_spec::{ConfigValue, DiagnosticWarning, SpecHostBoundary as _};
 use url::Url;
 
+use crate::engine::ConfigEngine;
 use crate::error::IncludeError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::host::WasmPluginTable;
 use crate::host::{self, ActiveIsolateMap, ComponentMap, NativeSpecHost, WasmExprEvaluator};
+use crate::journal::{ChangeValue, Conflict, Journal, JournalRecord, ParentTarget, merge_journal};
+use crate::patch::PatchOptions;
 use crate::state::{
     ConfigFormat, Include, IncludeConfig, IncludeInner, IncludeState, PendingSpecDiagnostic,
     config_watched_names, resolve_overlay_urls,
@@ -638,12 +638,12 @@ impl Include {
         Ok(engine.interpolate_value(value, &[], host)?)
     }
 
-    /// Verify a module specifier through [`cordis_config_core::SpecHostBoundary::import_module`].
+    /// Verify a module specifier through [`cordis_spec::SpecHostBoundary::import_module`].
     pub fn import_module(
         &self,
         specifier: &str,
         base_url: Option<&str>,
-    ) -> Result<cordis_config_core::ModuleHandle, IncludeError> {
+    ) -> Result<cordis_spec::ModuleHandle, IncludeError> {
         let mut inner = lock(&self.state.inner);
         Ok(inner.host.import_module(specifier, base_url)?)
     }

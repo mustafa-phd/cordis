@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "hmr", feature = "package-manager"))]
 use std::time::Duration;
 
-use cordis_config_core::ConfigValue;
 #[cfg(feature = "server")]
 use cordis_core::Inject;
 use cordis_core::{Component, CoreError, EffectOutput, Service};
@@ -26,6 +25,7 @@ use cordis_server::{
     proxy::ProxyConfig,
     static_files::StaticConfig,
 };
+use cordis_spec::ConfigValue;
 #[cfg(feature = "ssr")]
 use cordis_ssr::RenderHead;
 #[cfg(feature = "template")]

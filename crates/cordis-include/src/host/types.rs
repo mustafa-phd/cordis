@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use cordis_config_core::{ConfigValue, HostError, PathSegment, SourceLocation};
 use cordis_core::lock::lock;
 use cordis_core::{Component, Fiber, RealmId};
+use cordis_spec::{ConfigValue, HostError, PathSegment, SourceLocation};
 
 /// Shared map of active service isolation realms enforced by [`super::NativeSpecHost`] and [`crate::group::SpecSpawner`].
 pub type ActiveIsolateMap = Arc<Mutex<BTreeMap<String, RealmId>>>;

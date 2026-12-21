@@ -1,19 +1,20 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cordis_config_core::{
-    ConfigValue, Journal, LoadReconcileError, SpecHostBoundary as _, apply_journal_with_ledger,
-    apply_patches, dump_json_array, dump_yaml_array, merge_journal, overlay_layers_to_patches,
-    parse_overlay_yaml, parse_yaml_with_offsets,
-};
 use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use cordis_core::lock::lock;
 use cordis_fs::{AccessMode, FsErrorCode, PathInput, StatOptions, VersionedText, WriteOptions};
+use cordis_spec::{ConfigValue, SpecHostBoundary as _, dump_json_array};
 use futures_util::future::{join, join_all};
 
+use crate::engine::LoadReconcileError;
 use crate::error::IncludeError;
+use crate::journal::{Journal, apply_journal_with_ledger, merge_journal};
+use crate::overlay::{overlay_layers_to_patches, parse_overlay_yaml};
+use crate::patch::apply_patches;
 use crate::state::{ConfigFormat, Include, IncludeInner, compute_composite_digest};
 use crate::tree::IncrementalOutcome;
+use crate::yaml::{dump_yaml_array, parse_yaml_with_offsets};
 
 impl Include {
     pub(crate) async fn read_initial(
@@ -213,7 +214,7 @@ impl Include {
             apply_journal_with_ledger(&mut next_tree, inner.engine.journal_mut(), |_, _| true)?;
         inner.warnings.extend(journal_warnings);
         let prev_tree = inner.host.group().config();
-        let actions = cordis_config_core::diff_group(&prev_tree, &next_tree);
+        let actions = cordis_spec::diff_group(&prev_tree, &next_tree);
         if !actions.is_empty()
             && let Err(err) = inner.host.apply_group_actions(&actions)
         {

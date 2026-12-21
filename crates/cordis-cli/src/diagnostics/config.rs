@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
-use cordis_config_core::{ConfigValue, PathSegment, dump_yaml, encode_wire};
 use cordis_env::EnvValueSource;
+use cordis_include::dump_yaml;
+use cordis_spec::{ConfigValue, PathSegment, encode_wire};
 use serde::{Deserialize, Serialize};
 
 use super::check::{ConfigLayerSource, ResolvedConfig, format_config_path};
@@ -19,7 +20,7 @@ pub const REDACTED_VALUE: &str = "[REDACTED]";
 pub enum ConfigOutput {
     /// UTF-8 text output (`yaml` or `json`).
     Text(String),
-    /// Binary `postcard` output encoded via `cordis_config_core::encode_wire`.
+    /// Binary `postcard` output encoded via `cordis_spec::encode_wire`.
     Binary(Vec<u8>),
 }
 
@@ -591,9 +592,7 @@ pub fn format_resolved_config(
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    Ok(ConfigOutput::Text(cordis_config_core::dump_json(
-                        target_value,
-                    )))
+                    Ok(ConfigOutput::Text(cordis_spec::dump_json(target_value)))
                 }
             }
             ConfigFormat::Postcard => encode_wire(target_value)
