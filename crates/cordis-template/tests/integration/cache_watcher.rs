@@ -424,27 +424,29 @@ fn cache_hashes_prop_schema_canonically_and_evicts_unreferenced_artifacts() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn template_watcher_refreshes_and_removes_live_component_snapshots() {
-    use std::time::{SystemTime, UNIX_EPOCH};
+#[tokio::test]
+async fn template_watcher_refreshes_and_removes_live_component_snapshots() {
+    use std::time::Duration;
 
-    use cordis_fs::{Fs, MemoryFs, WatchEvent, WatchEventKind, WatchOptions, Watcher};
+    use cordis_fs::{Fs, MemoryFs, MkdirOptions, RemoveOptions, WatchEventKind, WriteOptions};
     use cordis_template::TemplateWatcher;
 
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let temp_dir = std::env::temp_dir().join(format!(
-        "cordis_tpl_watcher_hmr_{}_{}",
-        std::process::id(),
-        unique
-    ));
-    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
-    let card_path = temp_dir.join("Card.cordis");
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("mem:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+    fs.mkdir("mem:///components", MkdirOptions { recursive: true })
+        .await
+        .expect("mkdir components");
 
+    let card_url = "mem:///components/Card.cordis";
+    let card_path = "/components/Card.cordis";
     let v1_src = "<section class=\"v1\"><h1>{title}</h1><em>{badge}</em></section>";
-    std::fs::write(&card_path, v1_src).expect("write v1 component");
+    fs.file(card_url)
+        .expect("card file ref")
+        .write(v1_src, WriteOptions::default())
+        .await
+        .expect("write v1 component to MemoryFs");
 
     let service = TemplateService::new();
     let mut card_schema = PropSchema::new();
@@ -452,7 +454,7 @@ fn template_watcher_refreshes_and_removes_live_component_snapshots() {
     card_schema.define_with_default("badge", Some(TemplateValue::from("stable")));
 
     let reg = service
-        .register_component("Card", &card_path, v1_src, card_schema)
+        .register_component("Card", card_path, v1_src, card_schema)
         .expect("register Card component");
     let v1_hash = reg.hash();
 
@@ -462,6 +464,9 @@ fn template_watcher_refreshes_and_removes_live_component_snapshots() {
             "<main><Card title=\"Cordis\" /></main>",
         )
         .expect("register home page");
+    service
+        .register_template("pages/missing_title.cordis", "<main><Card /></main>")
+        .expect("register missing_title page");
 
     let res_v1 = service
         .render("pages/home.cordis", &HashMap::new())
@@ -470,35 +475,45 @@ fn template_watcher_refreshes_and_removes_live_component_snapshots() {
         res_v1.html,
         "<main><section class=\"v1\"><h1>Cordis</h1><em>stable</em></section></main>"
     );
+    let res_v1_defaults = service
+        .render("pages/missing_title.cordis", &HashMap::new())
+        .expect("render v1 defaults");
+    assert_eq!(
+        res_v1_defaults.html,
+        "<main><section class=\"v1\"><h1></h1><em>stable</em></section></main>"
+    );
 
     let ctx_before = service.render_context();
 
-    let fs = Fs::new();
-    let _mount = fs
-        .mount("mem:///", Arc::new(MemoryFs::new()))
-        .expect("mount memory fs");
-    let watcher: Arc<Watcher> = fs
-        .watch(
-            "mem:///watch",
-            WatchOptions {
-                filter: None,
-                debounce_ms: Some(10),
-            },
-        )
-        .expect("watch");
-    let _tw = TemplateWatcher::attach_service(Arc::clone(&watcher), &service, None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tw = TemplateWatcher::watch_service(
+        &fs,
+        "mem:///components",
+        &service,
+        Some(5),
+        Some(Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        })),
+    )
+    .expect("watch_service on MemoryFs");
 
-    // 1. Modify Card.cordis on disk and emit Modify event -> live <Card /> updates with preserved PropSchema
+    // 1. Modify Card.cordis in MemoryFs -> live <Card /> updates asynchronously with preserved PropSchema
     let v2_src = "<article class=\"v2\"><h2>{title}</h2><strong>{badge}</strong></article>";
-    std::fs::write(&card_path, v2_src).expect("write v2 component");
-    let card_url = watcher
-        .url()
-        .join(&format!("file://{}", card_path.display()))
-        .expect("file url");
-    watcher.emit_event(WatchEvent {
-        url: card_url.clone(),
-        kind: WatchEventKind::Modify,
-    });
+    fs.file(card_url)
+        .expect("card file ref")
+        .write(v2_src, WriteOptions::default())
+        .await
+        .expect("write v2 component to MemoryFs");
+
+    let mod_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for Modify invalidation")
+        .expect("channel open");
+    assert!(matches!(
+        mod_ev.kind,
+        WatchEventKind::Modify | WatchEventKind::Any
+    ));
+    assert_eq!(mod_ev.path, Path::new(card_path));
 
     let res_v2 = service
         .render("pages/home.cordis", &HashMap::new())
@@ -507,18 +522,35 @@ fn template_watcher_refreshes_and_removes_live_component_snapshots() {
         res_v2.html,
         "<main><article class=\"v2\"><h2>Cordis</h2><strong>stable</strong></article></main>"
     );
+    // Preserved PropSchema still supplies default `badge` and binds `title` slot after HMR reload
+    let res_v2_defaults = service
+        .render("pages/missing_title.cordis", &HashMap::new())
+        .expect("render v2 defaults");
+    assert_eq!(
+        res_v2_defaults.html,
+        "<main><article class=\"v2\"><h2></h2><strong>stable</strong></article></main>"
+    );
 
     // Earlier snapshot remains isolated while new render_context sees updated Arc
     let ctx_after = service.render_context();
     assert!(!Arc::ptr_eq(&ctx_before.components, &ctx_after.components));
     assert!(service.get_by_hash(&v1_hash).is_none());
 
-    // 2. Remove Card.cordis and emit Remove event -> component is evicted from ComponentLibrary
-    std::fs::remove_file(&card_path).expect("remove component file");
-    watcher.emit_event(WatchEvent {
-        url: card_url,
+    // 2. Remove Card.cordis from MemoryFs and emit Remove event -> component is evicted from ComponentLibrary and cache
+    fs.remove(card_url, RemoveOptions::default())
+        .await
+        .expect("remove Card.cordis from MemoryFs");
+    tw.watcher().emit_event(cordis_fs::WatchEvent {
+        url: url::Url::parse(card_url).expect("card url"),
         kind: WatchEventKind::Remove,
     });
+
+    let rem_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for Remove invalidation")
+        .expect("channel open");
+    assert_eq!(rem_ev.kind, WatchEventKind::Remove);
+    assert_eq!(rem_ev.path, Path::new(card_path));
 
     let err = service
         .render("pages/home.cordis", &HashMap::new())
@@ -527,8 +559,116 @@ fn template_watcher_refreshes_and_removes_live_component_snapshots() {
         matches!(err, TemplateError::Render(ref msg) if msg.contains("Card")),
         "expected unregistered component error after removal, got {err:?}"
     );
+    assert!(service.get_by_path(card_path).is_none());
+}
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn async_template_watcher_reads_via_cordis_fs_without_holding_cache_write_lock() {
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cordis_fs::{
+        BoxFuture, ByteStream, Fs, FsProvider, FsResult, MemoryFs, MkdirOptions, ReadOptions,
+        ReadResult, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind,
+        Watcher, WriteOptions, WriteResult,
+    };
+    use cordis_template::TemplateWatcher;
+
+    struct LockCheckingProvider {
+        inner: MemoryFs,
+        cache: Arc<RwLock<TemplateCache>>,
+        reads_without_write_lock: Arc<AtomicUsize>,
+    }
+
+    impl FsProvider for LockCheckingProvider {
+        fn supported_ops(&self) -> SupportedOps {
+            self.inner.supported_ops()
+        }
+
+        fn read(&self, url: url::Url, options: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+            // Proves `TemplateWatcher::handle_watch_event` does NOT hold `cache.write()`
+            // while awaiting `cordis_fs::Fs` I/O.
+            let guard = self
+                .cache
+                .try_read()
+                .expect("TemplateCache write lock must NOT be held during async cordis-fs read()");
+            drop(guard);
+            self.reads_without_write_lock.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(url, options)
+        }
+
+        fn write(
+            &self,
+            url: url::Url,
+            body: ByteStream,
+            options: TransferOptions,
+        ) -> BoxFuture<'_, FsResult<WriteResult>> {
+            self.inner.write(url, body, options)
+        }
+
+        fn mkdir(&self, url: url::Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+            self.inner.mkdir(url, recursive)
+        }
+
+        fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
+            self.inner.watch(watcher)
+        }
+    }
+
+    let cache = Arc::new(RwLock::new(TemplateCache::new()));
+    let reads_checked = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(LockCheckingProvider {
+        inner: MemoryFs::new(),
+        cache: Arc::clone(&cache),
+        reads_without_write_lock: Arc::clone(&reads_checked),
+    });
+
+    let fs = Fs::new();
+    let _mount = fs.mount("mem:///", provider).expect("mount provider");
+    fs.mkdir("mem:///pages", MkdirOptions { recursive: true })
+        .await
+        .expect("mkdir pages");
+
+    let page_url = "mem:///pages/index.cordis";
+    let page_path = "/pages/index.cordis";
+    let initial = cache
+        .write()
+        .unwrap()
+        .compile_and_insert(page_path, "<h1>v1</h1>")
+        .expect("compile initial");
+    let v1_hash = initial.hash();
+
+    fs.file(page_url)
+        .expect("file ref")
+        .write("<h1>v2-from-memory-fs</h1>", WriteOptions::default())
+        .await
+        .expect("write v2");
+
+    let event = WatchEvent {
+        url: url::Url::parse(page_url).expect("url"),
+        kind: WatchEventKind::Modify,
+    };
+    let inv = TemplateWatcher::handle_watch_event(event, Some(fs), Arc::clone(&cache), None)
+        .await
+        .expect("handle_watch_event should return invalidation");
+
+    assert_eq!(reads_checked.load(Ordering::SeqCst), 1);
+    assert_eq!(inv.path, Path::new(page_path));
+    assert_eq!(inv.kind, WatchEventKind::Modify);
+    assert_eq!(inv.invalidated, vec![initial.id()]);
+
+    let updated = cache
+        .read()
+        .unwrap()
+        .get_by_path(page_path)
+        .expect("reloaded template cached");
+    assert_ne!(updated.hash, v1_hash);
+    assert!(cache.read().unwrap().get_by_hash(&v1_hash).is_none());
+    assert_eq!(cache.read().unwrap().artifact_count(), 1);
+    let rendered = render_to_string(&updated, &HashMap::new(), &RenderContext::new())
+        .expect("render reloaded template");
+    assert_eq!(rendered, "<h1>v2-from-memory-fs</h1>");
 }
 
 #[test]

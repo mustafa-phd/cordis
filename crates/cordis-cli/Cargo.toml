@@ -22,11 +22,12 @@ runtime = [
   "dep:tokio",
   "dep:url",
 ]
-full-services = ["server", "http", "timer", "ssr", "hmr", "package-manager"]
+full-services = ["server", "http", "timer", "ssr", "template", "hmr", "package-manager"]
 server = ["dep:cordis-server", "cordis-wasm-host?/ntex"]
 http = ["dep:cordis-http", "cordis-wasm-host?/http-bridge"]
 timer = ["dep:cordis-timer"]
 ssr = ["dep:cordis-ssr", "cordis-wasm-host?/ssr-bridge"]
+template = ["dep:cordis-template"]
 hmr = ["dep:cordis-hmr"]
 package-manager = ["dep:cordis-package-manager", "cordis-wasm-host?/package-manager-bridge"]
 
@@ -89,6 +90,7 @@ cordis-include = { path = "../cordis-include", optional = true }
 cordis-package-manager = { path = "../cordis-package-manager", optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
+cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false, optional = true }
 sonic-rs = { version = "0.5", optional = true }
