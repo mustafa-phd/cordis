@@ -14,6 +14,8 @@ pub const DEFAULT_MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 /// Default maximum hostcall payload size in bytes (1 MiB).
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+/// Default maximum WASI stdout/stderr capture buffer size in bytes per stream per store (16 KiB).
+pub const DEFAULT_MAX_STDIO_BYTES: usize = 16 * 1024;
 /// Default maximum active event subscriptions per plugin store.
 pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
 /// Default maximum event propagation hop depth before rejecting re-emits.
@@ -68,6 +70,8 @@ pub struct WasmResourceLimits {
     /// Maximum byte length accepted by hostcall payloads (`service::call`, `events::emit`,
     /// `fs::read_file`, `fs::write_file`, `fs::read_dir`) (default: 1 MiB).
     pub max_payload_bytes: usize,
+    /// Maximum byte length captured per WASI stdout/stderr stream per store (default: 16 KiB).
+    pub max_stdio_bytes: usize,
     /// Maximum concurrent event subscriptions per plugin store (default: 256).
     pub max_subscriptions: usize,
     /// Maximum event hop depth before `events::emit` rejects re-entrant/bouncing emits (default: 8).
@@ -128,6 +132,7 @@ impl Default for WasmResourceLimits {
             max_wasm_module_bytes: DEFAULT_MAX_WASM_MODULE_BYTES,
             max_signature_bytes: DEFAULT_MAX_SIGNATURE_BYTES,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+            max_stdio_bytes: DEFAULT_MAX_STDIO_BYTES,
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
             max_event_hops: DEFAULT_MAX_EVENT_HOPS,
             max_routes_per_plugin: DEFAULT_MAX_ROUTES_PER_PLUGIN,
@@ -180,6 +185,7 @@ impl WasmResourceLimits {
             max_wasm_module_bytes: ceiling.max_wasm_module_bytes,
             max_signature_bytes: ceiling.max_signature_bytes,
             max_payload_bytes: self.max_payload_bytes.min(ceiling.max_payload_bytes),
+            max_stdio_bytes: self.max_stdio_bytes.min(ceiling.max_stdio_bytes),
             max_subscriptions: self.max_subscriptions.min(ceiling.max_subscriptions),
             max_event_hops: self.max_event_hops.min(ceiling.max_event_hops),
             max_routes_per_plugin: self

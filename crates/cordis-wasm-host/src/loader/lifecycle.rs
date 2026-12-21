@@ -55,6 +55,7 @@ impl WasmPluginLoader {
             None,
             schema_resources,
             None,
+            self.logger.clone(),
         );
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -67,6 +68,7 @@ impl WasmPluginLoader {
                     None,
                     &self.limits,
                     err,
+                    None,
                 )
             })?;
         store
@@ -78,6 +80,7 @@ impl WasmPluginLoader {
                     None,
                     &self.limits,
                     err,
+                    None,
                 )
             })?;
 
@@ -98,20 +101,25 @@ impl WasmPluginLoader {
             self.limits.epoch_deadline,
         );
 
-        let instance = compiled
+        let instance = match compiled
             .plugin_pre
             .instance_pre()
             .instantiate_async(&mut store)
             .await
-            .map_err(|err| {
-                contextualize_wasmtime_error(
+        {
+            Ok(instance) => instance,
+            Err(err) => {
+                let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                return Err(contextualize_wasmtime_error(
                     compiled.name(),
                     WasmLifecycleStage::Instantiate,
                     None,
                     &self.limits,
                     err,
-                )
-            })?;
+                    stderr_excerpt,
+                ));
+            }
+        };
 
         let schema_interface = match compiled.abi_version() {
             WasmPluginAbiVersion::V0_1_0 => "cordis:plugin/config-schema@0.1.0",
@@ -134,18 +142,27 @@ impl WasmPluginLoader {
                     Some("config-schema.schema"),
                     &self.limits,
                     err,
+                    None,
                 )
             })?;
 
-        let (guest_res,) = func.call_async(&mut store, ()).await.map_err(|err| {
-            contextualize_wasmtime_error(
-                compiled.name(),
-                WasmLifecycleStage::Init,
-                Some("config-schema.schema"),
-                &self.limits,
-                err,
-            )
-        })?;
+        let (guest_res,) = match func.call_async(&mut store, ()).await {
+            Ok(res) => {
+                store.data_mut().flush_stdio();
+                res
+            }
+            Err(err) => {
+                let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                return Err(contextualize_wasmtime_error(
+                    compiled.name(),
+                    WasmLifecycleStage::Init,
+                    Some("config-schema.schema"),
+                    &self.limits,
+                    err,
+                    stderr_excerpt,
+                ));
+            }
+        };
 
         let bytes = guest_res.map_err(|msg| {
             WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(
@@ -252,6 +269,7 @@ impl WasmPluginLoader {
         observer: Option<WasmPluginObserver>,
     ) -> Component {
         let engine = self.engine.clone();
+        let logger = self.logger.clone();
         let tick_epoch = Arc::clone(&self.tick_epoch);
         let ledger = Arc::clone(&self.ledger);
         let plugin_name: Arc<str> = Arc::from(compiled.name.as_str());
@@ -263,6 +281,7 @@ impl WasmPluginLoader {
 
         Component::from_executor(Arc::new(move |ctx, raw_config| {
             let engine = engine.clone();
+            let logger = logger.clone();
             let limits = limits.clone();
             let fs_scope = fs_scope.clone();
             let allowed_events = Arc::clone(&allowed_events);
@@ -314,6 +333,7 @@ impl WasmPluginLoader {
                     inject: inject_for_exec,
                     limits: limits.clone(),
                     fs_scope,
+                    logger,
                     allowed_events,
                     allowed_outbound_hosts,
                     allowed_env,
@@ -562,6 +582,7 @@ impl WasmPluginLoader {
                                             None,
                                             &live.limits,
                                             err,
+                                            None,
                                         ));
                                     }
                                 } else {
@@ -581,8 +602,11 @@ impl WasmPluginLoader {
                                         }
                                     };
                                     match dispose_result {
-                                        Ok(Ok(())) => {}
+                                        Ok(Ok(())) => {
+                                            live.store.data_mut().flush_stdio();
+                                        }
                                         Ok(Err(msg)) => {
+                                            live.store.data_mut().flush_stdio();
                                             if dispose_err.is_none() {
                                                 dispose_err = Some(
                                                     WasmHostError::GuestError(msg).with_context(
@@ -595,6 +619,10 @@ impl WasmPluginLoader {
                                             }
                                         }
                                         Err(err) => {
+                                            let stderr_excerpt = live
+                                                .store
+                                                .data_mut()
+                                                .flush_stdio_and_take_stderr_excerpt();
                                             if dispose_err.is_none() {
                                                 dispose_err = Some(contextualize_wasmtime_error(
                                                     &dispose_plugin_name,
@@ -602,6 +630,7 @@ impl WasmPluginLoader {
                                                     None,
                                                     &live.limits,
                                                     err,
+                                                    stderr_excerpt,
                                                 ));
                                             }
                                         }

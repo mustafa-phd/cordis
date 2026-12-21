@@ -94,7 +94,10 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     ctx.provide_named("package_manager", Arc::new(package_manager_rpc_service(pm)))
         .unwrap();
 
-    let wasm_path = compiled_e2e_guest_wasm();
+    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        return;
+    };
     let limits = WasmResourceLimits {
         max_payload_bytes: 1024,
         ..WasmResourceLimits::default()
@@ -268,7 +271,9 @@ async fn e2e_wasm32_wasip2_ssr_multi_plugin_head_collection_and_dedupe() {
     ctx.provide_named("ssr", Arc::new(ssr_rpc_service(ssr_bridge.clone())))
         .unwrap();
 
-    let wasm_path = compiled_e2e_guest_wasm();
+    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
+        return;
+    };
     let loader = shared_e2e_loader();
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
 

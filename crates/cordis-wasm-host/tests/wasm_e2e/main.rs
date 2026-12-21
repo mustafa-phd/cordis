@@ -11,4 +11,5 @@
 mod bridges_and_ssr;
 mod harness;
 mod server_and_fs;
+mod wat_fixture;
 mod wit_v2;

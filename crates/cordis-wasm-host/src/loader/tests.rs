@@ -300,7 +300,7 @@ async fn singleflight_cleans_up_in_flight_on_failure_and_cancellation() {
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     // 1. Failure cleanup: concurrent invalid compiles all error and leave `in_flight` empty.
-    let invalid_bytes = b"\0asm\x01\x00\x00\x00invalid-component".to_vec();
+    let invalid_bytes = b"\0asm\x0d\x00\x01\x00invalid-component".to_vec();
     let (r1, r2) = tokio::join!(
         loader.compile_bytes_async("bad-1", invalid_bytes.clone()),
         loader.compile_bytes_async("bad-2", invalid_bytes.clone()),

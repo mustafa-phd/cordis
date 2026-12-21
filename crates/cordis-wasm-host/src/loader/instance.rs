@@ -8,6 +8,7 @@ use crate::host::{
 };
 use crate::limits::WasmResourceLimits;
 use cordis_core::{Context, Inject};
+use cordis_logger::LoggerService;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -57,6 +58,7 @@ pub(super) struct InstanceFactory {
     pub(super) inject: Inject,
     pub(super) limits: WasmResourceLimits,
     pub(super) fs_scope: Option<WasmFsScope>,
+    pub(super) logger: Option<Arc<LoggerService>>,
     pub(super) allowed_events: Arc<HashSet<String>>,
     pub(super) allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
     pub(super) allowed_env: Option<Arc<HashSet<String>>>,
@@ -103,6 +105,7 @@ impl InstanceFactory {
             Some(self.handle_slot.clone()),
             Arc::clone(&self.resources),
             self.observer.as_ref().map(WasmPluginObserver::drop_tracker),
+            self.logger.clone(),
         );
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -116,6 +119,7 @@ impl InstanceFactory {
                     None,
                     &self.limits,
                     err,
+                    None,
                 )
             })?;
         store
@@ -127,6 +131,7 @@ impl InstanceFactory {
                     None,
                     &self.limits,
                     err,
+                    None,
                 )
             })?;
 
@@ -154,28 +159,34 @@ impl InstanceFactory {
         );
 
         let bindings = match self.plugin_pre.as_ref() {
-            VersionedPluginPre::V0_1_0(pre) => {
-                VersionedPlugin::V0_1_0(pre.instantiate_async(&mut store).await.map_err(|err| {
-                    contextualize_wasmtime_error(
+            VersionedPluginPre::V0_1_0(pre) => match pre.instantiate_async(&mut store).await {
+                Ok(plugin) => VersionedPlugin::V0_1_0(plugin),
+                Err(err) => {
+                    let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                    return Err(contextualize_wasmtime_error(
                         &self.plugin_name,
                         WasmLifecycleStage::Instantiate,
                         None,
                         &self.limits,
                         err,
-                    )
-                })?)
-            }
-            VersionedPluginPre::V0_2_0(pre) => {
-                VersionedPlugin::V0_2_0(pre.instantiate_async(&mut store).await.map_err(|err| {
-                    contextualize_wasmtime_error(
+                        stderr_excerpt,
+                    ));
+                }
+            },
+            VersionedPluginPre::V0_2_0(pre) => match pre.instantiate_async(&mut store).await {
+                Ok(plugin) => VersionedPlugin::V0_2_0(plugin),
+                Err(err) => {
+                    let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                    return Err(contextualize_wasmtime_error(
                         &self.plugin_name,
                         WasmLifecycleStage::Instantiate,
                         None,
                         &self.limits,
                         err,
-                    )
-                })?)
-            }
+                        stderr_excerpt,
+                    ));
+                }
+            },
         };
 
         let init_result = match &bindings {
@@ -194,22 +205,30 @@ impl InstanceFactory {
             }
         };
 
-        let init_output = init_result
-            .map_err(|err| {
-                contextualize_wasmtime_error(
-                    &self.plugin_name,
-                    WasmLifecycleStage::Init,
-                    None,
-                    &self.limits,
-                    err,
-                )
-            })?
-            .map_err(|msg| {
-                WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(
-                    self.plugin_name.as_ref(),
-                    WasmLifecycleStage::Init,
-                ))
-            })?;
+        let init_output =
+            match init_result {
+                Ok(Ok(output)) => {
+                    store.data_mut().flush_stdio();
+                    output
+                }
+                Ok(Err(msg)) => {
+                    store.data_mut().flush_stdio();
+                    return Err(WasmHostError::GuestError(msg).with_context(
+                        WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Init),
+                    ));
+                }
+                Err(err) => {
+                    let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                    return Err(contextualize_wasmtime_error(
+                        &self.plugin_name,
+                        WasmLifecycleStage::Init,
+                        None,
+                        &self.limits,
+                        err,
+                        stderr_excerpt,
+                    ));
+                }
+            };
 
         Ok((
             LivePluginInstance {

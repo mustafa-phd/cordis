@@ -44,7 +44,9 @@ async fn e2e_wasm32_wasip2_live_server_routes_acls_body_limit_and_disposal() {
     )
     .unwrap();
 
-    let wasm_path = compiled_e2e_guest_wasm();
+    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
+        return;
+    };
     let loader = shared_e2e_loader();
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
     let observer = WasmPluginObserver::new();
@@ -184,7 +186,9 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
     .await
     .unwrap();
 
-    let wasm_path = compiled_e2e_guest_wasm();
+    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
+        return;
+    };
     let scope = WasmFsScope::new(fs.clone(), Url::parse("memory:///sandbox/").unwrap()).unwrap();
     let loader = shared_e2e_loader().with_fs_scope(scope);
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();

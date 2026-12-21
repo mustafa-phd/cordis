@@ -37,9 +37,36 @@ pub(super) struct PmQueryResponse {
 }
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
+static HAS_WASM32_WASIP2: OnceLock<bool> = OnceLock::new();
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
 static E2E_V2_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SHARED_E2E_LOADER: OnceLock<WasmPluginLoader> = OnceLock::new();
+
+pub(super) fn has_wasm32_wasip2_target() -> bool {
+    *HAS_WASM32_WASIP2.get_or_init(|| {
+        if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
+            && output.status.success()
+        {
+            let sysroot = String::from_utf8_lossy(&output.stdout);
+            let target_dir = Path::new(sysroot.trim())
+                .join("lib")
+                .join("rustlib")
+                .join("wasm32-wasip2");
+            if target_dir.is_dir() {
+                return true;
+            }
+        }
+        if let Ok(output) = Command::new("rustup")
+            .args(["target", "list", "--installed"])
+            .output()
+            && output.status.success()
+        {
+            let installed = String::from_utf8_lossy(&output.stdout);
+            return installed.lines().any(|line| line.trim() == "wasm32-wasip2");
+        }
+        false
+    })
+}
 
 pub(super) fn shared_e2e_loader() -> WasmPluginLoader {
     SHARED_E2E_LOADER
@@ -52,13 +79,19 @@ pub(super) fn shared_e2e_loader() -> WasmPluginLoader {
         .clone()
 }
 
-pub(super) fn compiled_e2e_guest_wasm() -> PathBuf {
+pub(super) fn compiled_e2e_guest_wasm() -> Option<PathBuf> {
+    if !has_wasm32_wasip2_target() {
+        eprintln!(
+            "[wasm_e2e] skipping Rust wasm32-wasip2 guest test: target `wasm32-wasip2` is not installed"
+        );
+        return None;
+    }
     if let Some(path) = E2E_WASM_PATH.get() {
-        return path.clone();
+        return Some(path.clone());
     }
     let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(path) = E2E_WASM_PATH.get() {
-        return path.clone();
+        return Some(path.clone());
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -99,16 +132,22 @@ pub(super) fn compiled_e2e_guest_wasm() -> PathBuf {
     );
 
     let _ = E2E_WASM_PATH.set(wasm_path.clone());
-    wasm_path
+    Some(wasm_path)
 }
 
-pub(super) fn compiled_e2e_guest_v2_wasm() -> PathBuf {
+pub(super) fn compiled_e2e_guest_v2_wasm() -> Option<PathBuf> {
+    if !has_wasm32_wasip2_target() {
+        eprintln!(
+            "[wasm_e2e] skipping Rust wasm32-wasip2 v2 guest test: target `wasm32-wasip2` is not installed"
+        );
+        return None;
+    }
     if let Some(path) = E2E_V2_WASM_PATH.get() {
-        return path.clone();
+        return Some(path.clone());
     }
     let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(path) = E2E_V2_WASM_PATH.get() {
-        return path.clone();
+        return Some(path.clone());
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -151,7 +190,7 @@ pub(super) fn compiled_e2e_guest_v2_wasm() -> PathBuf {
     );
 
     let _ = E2E_V2_WASM_PATH.set(wasm_path.clone());
-    wasm_path
+    Some(wasm_path)
 }
 
 pub(super) fn e2e_allowed_events() -> [&'static str; 14] {

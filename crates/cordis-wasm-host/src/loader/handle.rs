@@ -130,6 +130,7 @@ impl WasmPluginHandle {
                 Some(event_name),
                 &self.pool.factory.limits,
                 err,
+                None,
             ));
         }
         live.arm_epoch_deadline();
@@ -138,6 +139,7 @@ impl WasmPluginHandle {
     }
 
     fn return_instance(&self, mut live: LivePluginInstance) {
+        live.store.data_mut().flush_stdio();
         live.store.data_mut().set_active_event_hops(0);
         if !self.pool.disposed.load(Ordering::Acquire)
             && !self.pool.factory.aborted.load(Ordering::Acquire)
@@ -184,6 +186,7 @@ impl WasmPluginHandle {
             }
             Err(err) => {
                 // Discard trapped or aborted slots instead of returning them to the idle pool.
+                let stderr_excerpt = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
                 let limits = live.limits.clone();
                 drop(live);
                 Err(contextualize_wasmtime_error(
@@ -192,6 +195,7 @@ impl WasmPluginHandle {
                     Some(event_name),
                     &limits,
                     err,
+                    stderr_excerpt,
                 ))
             }
         }
@@ -233,6 +237,7 @@ impl WasmPluginHandle {
                 })
             }
             Err(err) => {
+                let stderr_excerpt = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
                 let limits = live.limits.clone();
                 drop(live);
                 Err(contextualize_wasmtime_error(
@@ -241,6 +246,7 @@ impl WasmPluginHandle {
                     Some(event_name),
                     &limits,
                     err,
+                    stderr_excerpt,
                 ))
             }
         }
@@ -283,6 +289,7 @@ impl WasmPluginHandle {
                 })
             }
             Err(err) => {
+                let stderr_excerpt = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
                 let limits = live.limits.clone();
                 drop(live);
                 Err(contextualize_wasmtime_error(
@@ -291,6 +298,7 @@ impl WasmPluginHandle {
                     Some(event_name),
                     &limits,
                     err,
+                    stderr_excerpt,
                 ))
             }
         }

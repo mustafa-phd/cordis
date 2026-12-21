@@ -30,6 +30,8 @@ struct PluginResourceRegistryInner {
     service_listener: Option<Disposable>,
 }
 
+pub(super) const UNCACHED_SERVICE_EPOCH: u64 = u64::MAX;
+
 /// Fiber-scoped registry of event subscriptions and filesystem watches shared across
 /// all pooled [`WasmStoreState`] slots of a plugin fiber.
 ///
@@ -53,10 +55,22 @@ impl PluginResourceRegistry {
         let service_listener = ctx
             .services()
             .on_service(move |_change| {
-                epoch_for_listener.fetch_add(1, Ordering::Release);
+                let _ =
+                    epoch_for_listener.try_update(Ordering::Release, Ordering::Acquire, |cur| {
+                        if cur == UNCACHED_SERVICE_EPOCH {
+                            None
+                        } else if cur >= UNCACHED_SERVICE_EPOCH - 1 {
+                            Some(UNCACHED_SERVICE_EPOCH)
+                        } else {
+                            Some(cur + 1)
+                        }
+                    });
                 Ok(())
             })
             .ok();
+        if service_listener.is_none() {
+            service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
+        }
         Arc::new(Self {
             fiber_id: ctx.fiber().id(),
             max_subscriptions,
@@ -386,6 +400,11 @@ impl PluginResourceRegistry {
     }
 
     pub(crate) fn drain_all(&self) {
+        // Invalidate and bypass per-store RPC service caches before disposing the
+        // `on_service` listener so lookups during guest `lifecycle.dispose()` never
+        // observe stale cached services.
+        self.service_epoch
+            .store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
         let (subs, watches, service_listener): (
             Vec<FiberSubscriptionEntry>,
             Vec<FiberWatchEntry>,

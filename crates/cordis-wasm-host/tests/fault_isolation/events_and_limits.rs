@@ -326,7 +326,7 @@ async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
 
     // 1. Compilation error carries plugin name, Compile stage, and `Error::source() == Some`.
     let compile_err = loader
-        .compile_bytes("bad-compile", b"\0asm\x01\x00\x00\x00invalid")
+        .compile_bytes("bad-compile", b"\0asm\x0d\x00\x01\x00invalid")
         .err()
         .expect("expected compilation failure");
     assert_eq!(compile_err.plugin_name(), Some("bad-compile"));
