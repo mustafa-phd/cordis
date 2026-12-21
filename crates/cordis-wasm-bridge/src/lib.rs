@@ -1,9 +1,17 @@
+#![forbid(unsafe_code)]
+
 //! Shared WebAssembly host boundary error and serialization helpers for Cordis Rust crates.
 //!
 //! Converts `serde-wasm-bindgen`, binary `postcard`, and domain errors into proper JavaScript
-//! `Error` and `TypeError` instances with operation context and stack traces under `wasm32`.
+//! `Error` and `TypeError` instances with operation context and stack traces under `wasm32`,
+//! and defines the canonical `postcard` HTTP request/response envelopes shared between
+//! `cordis-server`, `cordis-wasm-host`, and `wasm32-unknown-unknown` plugins.
 
 use std::fmt::Display;
+
+pub mod http;
+
+pub use http::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 
 /// Format an error message with its WASM operation context.
 #[inline]

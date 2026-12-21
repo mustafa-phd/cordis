@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 bytes = "1"
 cordis-core = { path = "../cordis-core" }
+cordis-wasm-bridge = { workspace = true }
 futures-util = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }

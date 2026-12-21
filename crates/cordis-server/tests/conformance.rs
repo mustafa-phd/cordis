@@ -19,9 +19,10 @@ use cordis_core::{
     Component, Context, CoreError, EffectOutput, EventOptions, ValidationError, ValidationIssue,
 };
 use cordis_server::{
-    bind_port_range_with, encode_form_data, parse_form_data, wrap_wasm_handler, BodyLimit,
-    ErrorEnvelope, ForceCloseConnections, FormData, FormEntry, Headers, HttpError, HttpMiddleware,
-    HttpResponseData, Request, RouteDescriptor, RouteKind, RouteOptionValue, RouteOptions,
+    bind_port_range_with, encode_form_data, parse_form_data, wrap_async_wasm_handler,
+    wrap_wasm_handler, BodyLimit, ErrorEnvelope, ForceCloseConnections, FormData, FormEntry,
+    Headers, HttpError, HttpMiddleware, HttpRequestEnvelope, HttpResponseData,
+    HttpResponseEnvelope, Request, RouteDescriptor, RouteKind, RouteOptionValue, RouteOptions,
     RoutePath, RoutePatternDescriptor, Server, ServerConfig, ServerError, ServerErrorEvent,
     ServerIntercept, ServerLogger, ServerRouteCheckEvent, ServerRouteRequestEvent,
     ServerUpgradeEvent, ServerWebSocket, WasmRequestEnvelope, WasmResponseEnvelope,
@@ -3323,6 +3324,31 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
         Some("wasm-postcard")
     );
     assert_eq!(r.text(), "wasm:99:hello-wasm");
+
+    // Async WASM plugin route using canonical HttpRequestEnvelope / HttpResponseEnvelope
+    let async_wasm_handler = wrap_async_wasm_handler(|req: HttpRequestEnvelope| async move {
+        tokio::task::yield_now().await;
+        let id = req.params.get("id").cloned().unwrap_or_default();
+        let mut resp =
+            HttpResponseEnvelope::text(format!("async-wasm:{id}")).with_status_text("Async OK");
+        resp.headers
+            .push(("x-async-wasm".to_owned(), "true".to_owned()));
+        Ok(resp)
+    });
+    server
+        .register_wasm_route(
+            &ctx,
+            "get",
+            "/wasm-async/:id",
+            async_wasm_handler,
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let r2 = http_request(server.port(), "GET", "/wasm-async/77", &[], None).await;
+    assert_eq!(r2.status, 200);
+    assert_eq!(r2.header("x-async-wasm").as_deref(), Some("true"));
+    assert_eq!(r2.text(), "async-wasm:77");
 
     ctx.fiber().dispose().await.unwrap();
 }

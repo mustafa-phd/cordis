@@ -1088,7 +1088,7 @@ impl Server {
     }
 
     /// Registers a WASM-only plugin route communicating exclusively via `postcard`-encoded
-    /// [`crate::protocol::WasmRequestEnvelope`] and [`crate::protocol::WasmResponseEnvelope`].
+    /// [`crate::protocol::HttpRequestEnvelope`] and [`crate::protocol::HttpResponseEnvelope`].
     pub fn register_wasm_route(
         &self,
         ctx: &Context,
@@ -1101,7 +1101,7 @@ impl Server {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 let req_bytes = encode_request_envelope(&req).await?;
-                let res_bytes = handler(req_bytes)?;
+                let res_bytes = handler(req_bytes).await?;
                 let resp = decode_response_envelope(&res_bytes)?;
                 Ok(Some(resp))
             })
