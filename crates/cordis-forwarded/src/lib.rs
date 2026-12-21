@@ -17,7 +17,7 @@ pub use parse::{
     evaluate_raw, sanitize_host, sanitize_protocol, ForwardedEvalRequest, ForwardedEvalResult,
     ForwardedInput,
 };
-pub use policy::{CompiledTrustProxy, PolicyStore, TrustProxyConfig};
+pub use policy::{CidrTrie, CompiledTrustProxy, PolicyStore, TrustProxyConfig};
 
 /// Evaluate an arbitrary header iterator (such as `ntex::http::HeaderMap`) directly against a
 /// compiled [`CompiledTrustProxy`] with zero WASM overhead.

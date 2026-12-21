@@ -3242,9 +3242,34 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
         max_payload: 2_097_152,
         heartbeat_interval_ms: Some(15_000),
         heartbeat_timeout_ms: Some(5_000),
+        keep_alive_ms: 20_000,
+        client_request_timeout_ms: 8_000,
+        request_timeout_ms: 15_000,
+        max_connections: 2048,
+        max_header_bytes: 32_768,
+        security_headers: cordis_server::SecurityHeadersConfig {
+            enabled: true,
+            x_content_type_options: Some("nosniff".to_owned()),
+            x_frame_options: Some("SAMEORIGIN".to_owned()),
+            referrer_policy: None,
+            custom: vec![("x-custom-sec".to_owned(), "strict".to_owned())],
+        },
+        health: cordis_server::HealthProbeConfig {
+            enabled: true,
+            liveness_path: "/livez".to_owned(),
+            readiness_path: "/ready".to_owned(),
+            indicator_timeout_ms: 1_500,
+        },
     };
     let encoded_cfg = cfg.to_postcard().expect("encode config");
     assert_eq!(ServerConfig::from_postcard(&encoded_cfg).unwrap(), cfg);
+
+    // Default ServerConfig postcard round-trip
+    let default_cfg = ServerConfig::default();
+    assert_eq!(
+        ServerConfig::from_postcard(&default_cfg.to_postcard().unwrap()).unwrap(),
+        default_cfg
+    );
 
     // RouteDescriptor + RoutePatternDescriptor + RouteOptions round-trip
     let desc = RouteDescriptor {
@@ -5619,19 +5644,18 @@ async fn ssr_html_stream_out_of_order_suspense_and_strict_error_mapping() {
         "<!doctype html><html lang=\"en\"><head><title>Cordis SSR</title></head><body>"
     ));
     assert!(body.contains(
-        "<template id=\"cordis-s-0\"></template><span>loading slow...</span><!--/cordis-s-0-->"
+        "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\"><span>loading slow...</span></div>"
     ));
     assert!(body.contains(
-        "<template id=\"cordis-s-1\"></template><span>loading fast...</span><!--/cordis-s-1-->"
+        "<div id=\"cordis-s-1\" data-cordis-s=\"1\" aria-busy=\"true\" aria-live=\"polite\"><span>loading fast...</span></div>"
     ));
     assert!(body.contains("<script>window.$cordisRC="));
-    assert!(body.contains("document.getElementById"));
-    assert!(body.contains("s.replaceWith(t.content)"));
+    assert!(body.contains("document.getElementById('cordis-s-'+i)"));
     let fast_pos = body
-        .find("<template id=\"cordis-tpl-1\"><p>FAST_SECTION</p></template>")
+        .find("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><p>FAST_SECTION</p></template>")
         .expect("fast resolved template chunk");
     let slow_pos = body
-        .find("<template id=\"cordis-tpl-0\"><p>SLOW_SECTION</p></template>")
+        .find("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>SLOW_SECTION</p></template>")
         .expect("slow resolved template chunk");
     assert!(
         fast_pos < slow_pos,
@@ -5648,7 +5672,8 @@ async fn ssr_html_stream_out_of_order_suspense_and_strict_error_mapping() {
     let nonce_body = nonce_resp.text();
     assert!(nonce_body.contains("<script nonce=\"nonce-42\">window.$cordisRC="));
     assert!(nonce_body.contains("<script nonce=\"nonce-42\">$cordisRC(0)</script>"));
-    assert!(nonce_body.contains("<template id=\"cordis-tpl-0\"><em>NONCED</em></template>"));
+    assert!(nonce_body
+        .contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><em>NONCED</em></template>"));
     assert!(nonce_body.ends_with("</body></html>"));
 
     // 3. Strict mode maps SsrError cleanly into ServerError::Internal after emitting
@@ -5697,6 +5722,428 @@ async fn ssr_html_stream_out_of_order_suspense_and_strict_error_mapping() {
         }
         other => panic!("expected ServerError::Internal, got: {other:?}"),
     }
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// Server Hardening: Header Limits (431), Request Timeout (504), Security Headers
+// ============================================================================
+
+#[tokio::test]
+async fn server_rejects_oversized_headers_with_431() {
+    let (ctx, server) = setup(ServerConfig {
+        max_header_bytes: 256,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    server
+        .get(
+            &ctx,
+            "/ok",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // Small headers succeed.
+    let ok = http_request(server.port(), "GET", "/ok", &[("X-Small", "1")], None).await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.text(), "ok");
+
+    // Oversized header triggers HTTP 431 Request Header Fields Too Large.
+    let huge = "a".repeat(512);
+    let rejected = http_request(server.port(), "GET", "/ok", &[("X-Huge", &huge)], None).await;
+    assert_eq!(rejected.status, 431);
+    assert_eq!(
+        rejected.json()["code"].as_str(),
+        Some("REQUEST_HEADER_FIELDS_TOO_LARGE")
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_request_timeout_returns_504_and_releases_active_requests() {
+    let (ctx, server) = setup(ServerConfig {
+        request_timeout_ms: 80,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    server
+        .get(
+            &ctx,
+            "/slow",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    // Claim status early to verify timeout resets and overrides with 504.
+                    res.set_status(200);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(Some(HttpResponseData::text(200, "too-late")))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/fast",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async { Ok(Some(HttpResponseData::text(200, "fast"))) })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let fast = http_request(server.port(), "GET", "/fast", &[], None).await;
+    assert_eq!(fast.status, 200);
+    assert_eq!(fast.text(), "fast");
+
+    let timed_out = http_request(server.port(), "GET", "/slow", &[], None).await;
+    assert_eq!(timed_out.status, 504);
+    assert_eq!(timed_out.json()["code"].as_str(), Some("GATEWAY_TIMEOUT"));
+
+    // Active requests counter must drop back to 0 cleanly after timeout.
+    for _ in 0..20 {
+        if server.active_requests() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.active_requests(), 0);
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_default_security_headers_override_and_disable() {
+    // 1. Default security headers + per-route override preservation
+    let (ctx, server) = setup(ServerConfig::default()).await;
+    server
+        .get(
+            &ctx,
+            "/default",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async { Ok(Some(HttpResponseData::text(200, "default"))) })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    server
+        .get(
+            &ctx,
+            "/override",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.set_header("x-frame-options", "SAMEORIGIN");
+                    res.set_header("referrer-policy", "strict-origin");
+                    Ok(Some(HttpResponseData::text(200, "override")))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let def = http_request(server.port(), "GET", "/default", &[], None).await;
+    assert_eq!(def.status, 200);
+    assert_eq!(
+        def.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+    assert_eq!(def.header("x-frame-options").as_deref(), Some("DENY"));
+    assert_eq!(
+        def.header("referrer-policy").as_deref(),
+        Some("no-referrer")
+    );
+
+    let ov = http_request(server.port(), "GET", "/override", &[], None).await;
+    assert_eq!(ov.status, 200);
+    assert_eq!(
+        ov.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+    assert_eq!(ov.header("x-frame-options").as_deref(), Some("SAMEORIGIN"));
+    assert_eq!(
+        ov.header("referrer-policy").as_deref(),
+        Some("strict-origin")
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+
+    // 2. Disabled security headers omit all defaults
+    let (ctx2, server2) = setup(ServerConfig {
+        security_headers: cordis_server::SecurityHeadersConfig::disabled(),
+        ..ServerConfig::default()
+    })
+    .await;
+    server2
+        .get(
+            &ctx2,
+            "/plain",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async { Ok(Some(HttpResponseData::text(200, "plain"))) })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let plain = http_request(server2.port(), "GET", "/plain", &[], None).await;
+    assert_eq!(plain.status, 200);
+    assert_eq!(plain.header("x-content-type-options"), None);
+    assert_eq!(plain.header("x-frame-options"), None);
+    assert_eq!(plain.header("referrer-policy"), None);
+
+    ctx2.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// Built-in /healthz & Drain-Aware /readyz Probes
+// ============================================================================
+
+#[tokio::test]
+async fn server_healthz_and_readyz_probes_indicators_disposal_and_negotiation() {
+    let (ctx, server) = setup(ServerConfig {
+        health: cordis_server::HealthProbeConfig {
+            indicator_timeout_ms: 100,
+            ..cordis_server::HealthProbeConfig::default()
+        },
+        ..ServerConfig::default()
+    })
+    .await;
+
+    // Register a middleware that would record hits if probes went through `server/request`.
+    let mw_hits = Arc::new(AtomicUsize::new(0));
+    let mw_hits_clone = Arc::clone(&mw_hits);
+    server
+        .use_middleware(&ctx, move |_req, _res, next| {
+            let hits = Arc::clone(&mw_hits_clone);
+            Box::pin(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                next().await.map_err(ServerError::from)?
+            })
+        })
+        .unwrap();
+
+    // 1. GET /healthz returns 200 OK JSON and bypasses `server/request` middleware.
+    let healthz = http_request(server.port(), "GET", "/healthz", &[], None).await;
+    assert_eq!(healthz.status, 200);
+    assert_eq!(
+        healthz.header("content-type").as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(healthz.json()["status"].as_str(), Some("ok"));
+    assert_eq!(mw_hits.load(Ordering::SeqCst), 0);
+
+    // HEAD /healthz returns 200 with empty body.
+    let head_healthz = http_request(server.port(), "HEAD", "/healthz", &[], None).await;
+    assert_eq!(head_healthz.status, 200);
+    assert!(head_healthz.body.is_empty());
+
+    // POST /healthz returns 405 Method Not Allowed with Allow: GET, HEAD.
+    let post_healthz = http_request(server.port(), "POST", "/healthz", &[], None).await;
+    assert_eq!(post_healthz.status, 405);
+    assert_eq!(post_healthz.header("allow").as_deref(), Some("GET, HEAD"));
+
+    // 2. GET /readyz with no indicators returns 200 OK.
+    let readyz = http_request(server.port(), "GET", "/readyz", &[], None).await;
+    assert_eq!(readyz.status, 200);
+    assert_eq!(readyz.json()["status"].as_str(), Some("ok"));
+
+    // 3. Fiber-scoped healthy indicator + Accept: application/x-postcard content negotiation.
+    let db_healthy = Arc::new(AtomicBool::new(true));
+    let db_healthy_clone = Arc::clone(&db_healthy);
+    let srv_for_plugin = server.clone();
+    let plugin_fiber = ctx
+        .use_component(Component::new(move |sub_ctx| {
+            let db_flag = Arc::clone(&db_healthy_clone);
+            srv_for_plugin.register_health_indicator(&sub_ctx, "database", move || {
+                let ok = db_flag.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err("connection refused".to_owned())
+                    }
+                })
+            })?;
+            Ok(EffectOutput::None)
+        }))
+        .unwrap();
+    ctx.flush().await;
+    assert_eq!(server.health_indicator_count(), 1);
+
+    let ready_pc = http_request(
+        server.port(),
+        "GET",
+        "/readyz",
+        &[("Accept", cordis_server::POSTCARD_CONTENT_TYPE)],
+        None,
+    )
+    .await;
+    assert_eq!(ready_pc.status, 200);
+    assert_eq!(
+        ready_pc.header("content-type").as_deref(),
+        Some(cordis_server::POSTCARD_CONTENT_TYPE)
+    );
+    let report = cordis_server::HealthReport::from_postcard(&ready_pc.body)
+        .expect("decode postcard HealthReport");
+    assert_eq!(report.status, cordis_server::HealthStatus::Ok);
+    assert_eq!(report.indicators.len(), 1);
+    assert_eq!(report.indicators[0].name, "database");
+    assert!(report.indicators[0].healthy);
+
+    // 4. Unhealthy indicator flips /readyz to 503 Service Unavailable + Connection: close.
+    db_healthy.store(false, Ordering::SeqCst);
+    let ready_fail = http_request(server.port(), "GET", "/readyz", &[], None).await;
+    assert_eq!(ready_fail.status, 503);
+    assert_eq!(ready_fail.header("connection").as_deref(), Some("close"));
+    let fail_json = ready_fail.json();
+    assert_eq!(fail_json["status"].as_str(), Some("error"));
+    assert_eq!(
+        fail_json["indicators"][0]["name"].as_str(),
+        Some("database")
+    );
+    assert_eq!(fail_json["indicators"][0]["healthy"].as_bool(), Some(false));
+
+    // 5. Disposing the child fiber automatically unregisters the indicator.
+    plugin_fiber.dispose().await.unwrap();
+    assert_eq!(server.health_indicator_count(), 0);
+    let ready_after_dispose = http_request(server.port(), "GET", "/readyz", &[], None).await;
+    assert_eq!(ready_after_dispose.status, 200);
+    assert_eq!(
+        ready_after_dispose.json()["indicators"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 6. Indicator exceeding `indicator_timeout_ms` returns 503.
+    let slow_disp = server
+        .register_health_indicator(&ctx, "slow-dep", || {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let ready_timeout = http_request(server.port(), "GET", "/readyz", &[], None).await;
+    assert_eq!(ready_timeout.status, 503);
+    assert_eq!(ready_timeout.json()["status"].as_str(), Some("error"));
+    slow_disp.dispose_sync().unwrap();
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_readyz_returns_503_draining_with_connection_close_during_shutdown() {
+    let (ctx, server) = setup(ServerConfig {
+        close_timeout_ms: Some(2_000),
+        ..ServerConfig::default()
+    })
+    .await;
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let started_clone = Arc::clone(&started);
+    let release_clone = Arc::clone(&release);
+
+    server
+        .get(
+            &ctx,
+            "/hold",
+            Arc::new(move |_req, _res, _next| {
+                let s = Arc::clone(&started_clone);
+                let r = Arc::clone(&release_clone);
+                Box::pin(async move {
+                    s.notify_one();
+                    r.notified().await;
+                    Ok(Some(HttpResponseData::text(200, "done")))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let port = server.port();
+
+    // Open a persistent keep-alive connection for probing BEFORE initiating shutdown.
+    let mut probe_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect probe stream");
+    let warm_req = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    probe_stream.write_all(warm_req.as_bytes()).await.unwrap();
+    let mut warm_buf = vec![0u8; 2048];
+    let n = probe_stream.read(&mut warm_buf).await.unwrap();
+    let warm_resp = parse_http_response(&warm_buf[..n]);
+    assert_eq!(warm_resp.status, 200);
+
+    // Start an in-flight request that holds the server in draining state.
+    let inflight = tokio::spawn(async move { http_request(port, "GET", "/hold", &[], None).await });
+    started.notified().await;
+
+    // Begin graceful shutdown on a background task; server enters `closing = true` and drains.
+    let server_close = server.clone();
+    let close_task = tokio::spawn(async move {
+        server_close.close().await;
+    });
+
+    // Wait until `closing` flips to `true`.
+    for _ in 0..50 {
+        if server.closing() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(server.closing());
+
+    // Probe `/readyz` on the existing keep-alive connection while draining.
+    let ready_req = format!("GET /readyz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    probe_stream.write_all(ready_req.as_bytes()).await.unwrap();
+    let mut ready_buf = Vec::new();
+    let _ = probe_stream.read_to_end(&mut ready_buf).await;
+    let draining_resp = parse_http_response(&ready_buf);
+    assert_eq!(draining_resp.status, 503);
+    assert_eq!(draining_resp.header("connection").as_deref(), Some("close"));
+    assert_eq!(draining_resp.json()["status"].as_str(), Some("draining"));
+
+    // Release in-flight request and finish shutdown cleanly.
+    release.notify_one();
+    let inflight_resp = inflight.await.unwrap();
+    assert_eq!(inflight_resp.status, 200);
+    close_task.await.unwrap();
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_health_probes_disabled_allows_user_defined_healthz() {
+    let (ctx, server) = setup(ServerConfig {
+        health: cordis_server::HealthProbeConfig::disabled(),
+        ..ServerConfig::default()
+    })
+    .await;
+
+    server
+        .get(
+            &ctx,
+            "/healthz",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async { Ok(Some(HttpResponseData::text(200, "custom-healthz"))) })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let resp = http_request(server.port(), "GET", "/healthz", &[], None).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), "custom-healthz");
 
     ctx.fiber().dispose().await.unwrap();
 }

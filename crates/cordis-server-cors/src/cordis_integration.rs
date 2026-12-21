@@ -195,7 +195,14 @@ pub fn register(ctx: &Context, config: CorsConfig) -> Result<CorsHandle, ServerE
             });
 
             // Apply CORS headers even when downstream returned an Err so `server/error` preserves them!
-            if let Ok(Some(policy)) = policy_cache.resolve(matched_descriptor.as_deref()) {
+            let policy = match policy_cache.resolve(matched_descriptor.as_deref()) {
+                Ok(policy) => policy,
+                Err(err) => {
+                    res.reset();
+                    return Err(err);
+                }
+            };
+            if let Some(policy) = policy {
                 let decision = policy.evaluate(&CorsRequestInfo {
                     method: req.method(),
                     origin: origin.as_deref(),

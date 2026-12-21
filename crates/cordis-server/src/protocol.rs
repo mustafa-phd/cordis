@@ -21,6 +21,39 @@ pub const DEFAULT_REQUEST_ID_HEADER: &str = "x-request-id";
 /// Default maximum incoming WebSocket message payload size in bytes (1 MiB).
 pub const DEFAULT_WS_MAX_PAYLOAD: usize = 1_048_576;
 
+/// Default HTTP keep-alive idle timeout in milliseconds (15 seconds).
+pub const DEFAULT_KEEP_ALIVE_MS: u64 = 15_000;
+
+/// Default HTTP client request head timeout in milliseconds (10 seconds).
+pub const DEFAULT_CLIENT_REQUEST_TIMEOUT_MS: u64 = 10_000;
+
+/// Default HTTP request handler timeout in milliseconds (30 seconds; `0` disables).
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
+
+/// Default maximum concurrent connections per worker (`1024`).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+/// Default maximum total incoming HTTP request header bytes (`16 KiB`; `0` disables).
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 16_384;
+
+/// Default `X-Content-Type-Options` security header value.
+pub const DEFAULT_X_CONTENT_TYPE_OPTIONS: &str = "nosniff";
+
+/// Default `X-Frame-Options` security header value.
+pub const DEFAULT_X_FRAME_OPTIONS: &str = "DENY";
+
+/// Default `Referrer-Policy` security header value.
+pub const DEFAULT_REFERRER_POLICY: &str = "no-referrer";
+
+/// Default HTTP path for the built-in liveness probe endpoint.
+pub const DEFAULT_HEALTH_LIVENESS_PATH: &str = "/healthz";
+
+/// Default HTTP path for the built-in readiness probe endpoint.
+pub const DEFAULT_HEALTH_READINESS_PATH: &str = "/readyz";
+
+/// Default per-indicator timeout in milliseconds for readiness checks (2 seconds).
+pub const DEFAULT_HEALTH_INDICATOR_TIMEOUT_MS: u64 = 2_000;
+
 /// Supported HTTP `Content-Encoding` algorithms for dynamic response compression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompressionEncoding {
@@ -204,8 +237,153 @@ pub enum ForceCloseConnections {
     Wait,
 }
 
+/// Default HTTP browser security headers configuration, serializable via `postcard`.
+///
+/// Configured headers are applied during HTTP response finalization only when not already
+/// present on the response, so route handlers and middlewares can always override them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityHeadersConfig {
+    /// Whether default security headers are applied to HTTP responses. Defaults to `true`.
+    pub enabled: bool,
+    /// Value for `x-content-type-options` (default `Some("nosniff")`). Set to `None` to omit.
+    pub x_content_type_options: Option<String>,
+    /// Value for `x-frame-options` (default `Some("DENY")`). Set to `None` to omit.
+    pub x_frame_options: Option<String>,
+    /// Value for `referrer-policy` (default `Some("no-referrer")`). Set to `None` to omit.
+    pub referrer_policy: Option<String>,
+    /// Optional additional custom default security headers `(name, value)`.
+    pub custom: Vec<(String, String)>,
+}
+
+impl Default for SecurityHeadersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            x_content_type_options: Some(DEFAULT_X_CONTENT_TYPE_OPTIONS.to_owned()),
+            x_frame_options: Some(DEFAULT_X_FRAME_OPTIONS.to_owned()),
+            referrer_policy: Some(DEFAULT_REFERRER_POLICY.to_owned()),
+            custom: Vec::new(),
+        }
+    }
+}
+
+impl SecurityHeadersConfig {
+    /// Returns a [`SecurityHeadersConfig`] with all default security headers disabled.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Serializes this config to binary `postcard` format.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    /// Deserializes a [`SecurityHeadersConfig`] from binary `postcard` bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+/// Configuration for built-in `/healthz` liveness and drain-aware `/readyz` readiness probes,
+/// serializable via `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthProbeConfig {
+    /// Whether built-in liveness and readiness probe routes are enabled. Defaults to `true`.
+    pub enabled: bool,
+    /// Exact HTTP path for the liveness probe. Defaults to `"/healthz"`.
+    pub liveness_path: String,
+    /// Exact HTTP path for the readiness probe. Defaults to `"/readyz"`.
+    pub readiness_path: String,
+    /// Maximum time in milliseconds to wait for each registered readiness indicator (`0` disables).
+    /// Defaults to `2_000`.
+    pub indicator_timeout_ms: u64,
+}
+
+impl Default for HealthProbeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            liveness_path: DEFAULT_HEALTH_LIVENESS_PATH.to_owned(),
+            readiness_path: DEFAULT_HEALTH_READINESS_PATH.to_owned(),
+            indicator_timeout_ms: DEFAULT_HEALTH_INDICATOR_TIMEOUT_MS,
+        }
+    }
+}
+
+impl HealthProbeConfig {
+    /// Returns a [`HealthProbeConfig`] with built-in probe endpoints disabled.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Serializes this config to binary `postcard` format.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    /// Deserializes a [`HealthProbeConfig`] from binary `postcard` bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+/// Overall health status returned by built-in `/healthz` and `/readyz` endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthStatus {
+    /// Server and all evaluated indicators are healthy.
+    Ok,
+    /// Server is gracefully shutting down / draining active traffic.
+    Draining,
+    /// One or more readiness indicators failed or timed out.
+    Error,
+}
+
+/// Individual readiness indicator result included in a [`HealthReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndicatorReport {
+    /// Registered indicator name.
+    pub name: String,
+    /// Whether the indicator passed.
+    pub healthy: bool,
+    /// Optional status or failure reason (never include credentials or internal stack traces).
+    pub message: Option<String>,
+    /// Elapsed check execution duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Structured health probe payload serializable to both binary `postcard` and JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthReport {
+    /// Overall probe status (`"ok"`, `"draining"`, or `"error"`).
+    pub status: HealthStatus,
+    /// Evaluated readiness indicators (empty for `/healthz` or when draining).
+    pub indicators: Vec<IndicatorReport>,
+}
+
+impl HealthReport {
+    /// Serializes this report to binary `postcard` format.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    /// Deserializes a [`HealthReport`] from binary `postcard` bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
 /// Configuration for [`crate::Server`], serializable via `postcard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// IP address or hostname to bind to (default `"127.0.0.1"`).
     pub host: String,
@@ -241,6 +419,20 @@ pub struct ServerConfig {
     /// Optional maximum time in milliseconds to wait for a WebSocket pong before terminating the peer.
     /// When `None` and `heartbeat_interval_ms` is active, defaults to `heartbeat_interval_ms`.
     pub heartbeat_timeout_ms: Option<u64>,
+    /// HTTP keep-alive idle timeout in milliseconds (`0` disables keep-alive). Defaults to `15_000`.
+    pub keep_alive_ms: u64,
+    /// HTTP client request head timeout in milliseconds (`0` disables). Defaults to `10_000`.
+    pub client_request_timeout_ms: u64,
+    /// HTTP route handler execution timeout in milliseconds (`0` disables). Defaults to `30_000`.
+    pub request_timeout_ms: u64,
+    /// Maximum concurrent connections per worker (`0` leaves `ntex` default). Defaults to `1024`.
+    pub max_connections: usize,
+    /// Maximum total incoming HTTP request header bytes (`0` disables). Defaults to `16_384`.
+    pub max_header_bytes: usize,
+    /// Default browser security headers applied during HTTP response finalization.
+    pub security_headers: SecurityHeadersConfig,
+    /// Built-in liveness (`/healthz`) and drain-aware readiness (`/readyz`) probe configuration.
+    pub health: HealthProbeConfig,
 }
 
 impl Default for ServerConfig {
@@ -260,6 +452,13 @@ impl Default for ServerConfig {
             max_payload: DEFAULT_WS_MAX_PAYLOAD,
             heartbeat_interval_ms: None,
             heartbeat_timeout_ms: None,
+            keep_alive_ms: DEFAULT_KEEP_ALIVE_MS,
+            client_request_timeout_ms: DEFAULT_CLIENT_REQUEST_TIMEOUT_MS,
+            request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            security_headers: SecurityHeadersConfig::default(),
+            health: HealthProbeConfig::default(),
         }
     }
 }

@@ -1068,6 +1068,18 @@ impl Response {
         self.inner.lock().unwrap().claimed
     }
 
+    /// Resets status, body, headers, and claimed state so an error handler can cleanly
+    /// populate an error response (e.g. after a request timeout or post-handler middleware error).
+    pub fn reset(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.status = 200;
+        guard.status_text.clear();
+        guard.headers = Headers::new();
+        guard.body = ResponseBody::Empty;
+        guard.claimed = false;
+        guard.form_type = None;
+    }
+
     /// Returns a snapshot of the response headers.
     pub fn headers(&self) -> Headers {
         self.inner.lock().unwrap().headers.clone()
