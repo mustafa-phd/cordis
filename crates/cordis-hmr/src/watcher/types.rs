@@ -77,6 +77,9 @@ pub(super) struct SharedFileWatches {
     /// Maps each watched canonical local `.wasm` file path to its canonical parent directory
     /// key in `dirs` for O(1) `unregister` and exact `watched_file_count`.
     pub(super) file_parents: HashMap<PathBuf, PathBuf>,
+    /// Monotonically incremented by `WasmHmr::dispose` so in-flight slow-path `watch_file`
+    /// calls detect concurrent disposal before inserting a `DirWatchEntry`.
+    pub(super) dispose_epoch: u64,
 }
 
 pub(super) struct SharedDebounce {
