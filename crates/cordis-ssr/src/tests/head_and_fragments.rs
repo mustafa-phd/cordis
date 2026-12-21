@@ -1,0 +1,366 @@
+use std::borrow::Cow;
+
+use super::render_sync;
+use crate::*;
+
+#[test]
+fn render_head_hook_ordering_and_escaping() {
+    let mut head = RenderHead::new();
+    head.register_fn(|info| {
+        vec![
+            h("meta")
+                .attr("name", "x-path")
+                .attr("content", info.path.clone()),
+        ]
+    })
+    .register_fn(|_| vec![style("body{margin:0}</style>")])
+    .register_fn(|_| vec![h("link").attr("rel", "canonical").attr("href", "/home")]);
+
+    let info = PageInfo::new("/a?x=1&y=\"2\"", "Cordis <SSR> & More");
+    let doc = head.document("en", &info, h("body").child(h("main").text("ok")));
+    let rendered = render_sync(doc);
+
+    assert!(rendered.starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(rendered.contains("<title>Cordis &lt;SSR&gt; &amp; More</title>"));
+    let pos_meta = rendered
+        .find("<meta name=\"x-path\" content=\"/a?x=1&amp;y=&quot;2&quot;\">")
+        .expect("meta hook missing");
+    let pos_style = rendered
+        .find(r"<style>body{margin:0}<\/style></style>")
+        .expect("style hook missing");
+    let pos_link = rendered
+        .find("<link rel=\"canonical\" href=\"/home\">")
+        .expect("link hook missing");
+    assert!(pos_meta < pos_style && pos_style < pos_link);
+}
+
+#[test]
+fn postcard_fragment_envelope_round_trip() {
+    let req = FragmentRequest {
+        slot_id: 42,
+        plugin: "dashboard-plugin".to_owned(),
+        fragment: "stats-card".to_owned(),
+        path: "/dashboard".to_owned(),
+        props: vec![1, 2, 3, 4],
+    };
+    let req_bytes = encode_fragment_request(&req).expect("encode request");
+    assert!(!req_bytes.is_empty());
+    let decoded_req = decode_fragment_request(&req_bytes).expect("decode request");
+    assert_eq!(decoded_req, req);
+
+    let res = FragmentResponse {
+        slot_id: 42,
+        head: vec![
+            HeadElement::Meta {
+                name: "description".to_owned(),
+                content: "A & B".to_owned(),
+            },
+            HeadElement::Style("p{}</style>".to_owned()),
+        ],
+        body: FragmentBody::Text("<script>alert(1)</script>".to_owned()),
+    };
+    let res_bytes = encode_fragment_response(&res).expect("encode response");
+    let decoded_res = decode_fragment_response(&res_bytes).expect("decode response");
+    assert_eq!(decoded_res, res);
+
+    // `FragmentResponse::into_html` preserves `head` automatically without manual cloning.
+    let html = decoded_res.into_html().expect("text body into_html");
+    let rendered = render_sync(html);
+    assert_eq!(
+        rendered,
+        r#"<meta name="description" content="A &amp; B"><style>p{}<\/style></style>&lt;script&gt;alert(1)&lt;/script&gt;"#
+    );
+
+    let err_res = FragmentResponse {
+        slot_id: 7,
+        head: Vec::new(),
+        body: FragmentBody::Error("plugin trap".to_owned()),
+    };
+    assert_eq!(
+        err_res.into_html().err(),
+        Some(SsrError::Deferred("plugin trap".to_owned()))
+    );
+}
+
+#[test]
+fn fragment_response_head_injected_into_document_head() {
+    let frag = FragmentResponse {
+        slot_id: 9,
+        head: vec![
+            HeadElement::Meta {
+                name: "robots".to_owned(),
+                content: "noindex".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/plugin.css".to_owned(),
+            },
+        ],
+        body: FragmentBody::Markup("<p>plugin</p>".to_owned()),
+    };
+    let doc = document(
+        "en",
+        h("head").child(h("title").text("App")),
+        h("body").child(frag.into_html().expect("frag html")),
+    );
+    let rendered = render_sync(doc);
+    let pos_meta = rendered
+        .find("<meta name=\"robots\" content=\"noindex\">")
+        .expect("meta injected");
+    let pos_link = rendered
+        .find("<link rel=\"stylesheet\" href=\"/plugin.css\">")
+        .expect("link injected");
+    let pos_close_head = rendered.find("</head>").expect("</head> present");
+    let pos_body_content = rendered.find("<p>plugin</p>").expect("body present");
+    assert!(pos_meta < pos_close_head);
+    assert!(pos_link < pos_close_head);
+    assert!(pos_close_head < pos_body_content);
+}
+
+#[test]
+fn keyed_head_deduplication_across_hooks_shell_and_fragment_response() {
+    let mut head = RenderHead::new();
+    head.register_fn(|_| {
+        vec![
+            h("title").text("Hook 1 Title"),
+            h("meta")
+                .attr("name", "description")
+                .attr("content", "first"),
+            h("meta")
+                .attr("property", "og:title")
+                .attr("content", "OG 1"),
+            h("link").attr("rel", "canonical").attr("href", "/v1"),
+            h("link")
+                .attr("rel", "stylesheet")
+                .attr("href", "/base.css"),
+        ]
+    })
+    .register_fn(|_| {
+        vec![
+            h("title").text("Hook 2 Title"),
+            h("meta").attr("charset", "utf-8"),
+            h("meta")
+                .attr("name", "DESCRIPTION")
+                .attr("content", "second"),
+            h("meta")
+                .attr("property", "OG:TITLE")
+                .attr("content", "OG 2"),
+            h("link").attr("rel", "canonical").attr("href", "/v2"),
+            h("link")
+                .attr("rel", "stylesheet")
+                .attr("href", "/base.css"),
+            h("link")
+                .attr("rel", "stylesheet")
+                .attr("href", "/theme.css"),
+        ]
+    });
+
+    let frag = FragmentResponse {
+        slot_id: 1,
+        head: vec![
+            HeadElement::Meta {
+                name: "description".to_owned(),
+                content: "from-wasm".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/base.css".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/wasm.css".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/wasm.css".to_owned(),
+            },
+        ],
+        body: FragmentBody::Text("hello".to_owned()),
+    };
+
+    let info = PageInfo::new("/home", "Default Title");
+    let doc = head.document(
+        "en",
+        &info,
+        h("body").child(frag.into_html().expect("frag html")),
+    );
+    let rendered = render_sync(doc);
+
+    assert_eq!(rendered.matches("<title>").count(), 1);
+    assert!(rendered.contains("<title>Hook 2 Title</title>"));
+    assert_eq!(rendered.matches("charset=\"utf-8\"").count(), 1);
+    assert_eq!(
+        rendered.matches("description").count() + rendered.matches("DESCRIPTION").count(),
+        1
+    );
+    assert!(rendered.contains("<meta name=\"description\" content=\"from-wasm\">"));
+    assert_eq!(rendered.matches("OG:TITLE").count(), 1);
+    assert!(rendered.contains("<meta property=\"OG:TITLE\" content=\"OG 2\">"));
+    assert_eq!(rendered.matches("rel=\"canonical\"").count(), 1);
+    assert!(rendered.contains("<link rel=\"canonical\" href=\"/v2\">"));
+    assert_eq!(rendered.matches("/base.css").count(), 1);
+    assert_eq!(rendered.matches("/theme.css").count(), 1);
+    assert_eq!(rendered.matches("/wasm.css").count(), 1);
+}
+
+#[test]
+fn island_hydration_markers_and_binary_postcard_round_trip() {
+    #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct CounterProps {
+        initial: i32,
+        label: String,
+        flags: Vec<u8>,
+    }
+
+    let props = CounterProps {
+        initial: 7,
+        label: "Clicks & <count>".to_owned(),
+        flags: vec![0, 1, 255],
+    };
+    let encoded = encode_island_props(&props).expect("encode island props");
+    let decoded: CounterProps = decode_island_props(&encoded).expect("decode island props");
+    assert_eq!(decoded, props);
+
+    let node = island("counter\"<1>", &props, h("button").text("7")).expect("build island");
+    let rendered = render_sync(node);
+    assert_eq!(
+        rendered,
+        format!(
+            "<cordis-island data-cordis-island=\"counter&quot;&lt;1&gt;\" data-cordis-props=\"{encoded}\"><button>7</button></cordis-island>"
+        )
+    );
+    assert!(!rendered.contains("\"initial\""));
+
+    // Invalid base64 returns SsrError::Codec cleanly.
+    assert!(matches!(
+        decode_island_props::<CounterProps>("not-valid-b64!"),
+        Err(SsrError::Codec(_))
+    ));
+
+    // ClientDirective variants emit canonical hydration attributes with escaping.
+    let load_node = island_with_directive(
+        "Counter",
+        &props,
+        ClientDirective::Load,
+        h("span").text("7"),
+    )
+    .expect("load island");
+    assert_eq!(
+        render_sync(load_node),
+        format!(
+            "<cordis-island data-cordis-island=\"Counter\" data-cordis-client=\"load\" data-cordis-props=\"{encoded}\"><span>7</span></cordis-island>"
+        )
+    );
+
+    let media_node = island_with_directive(
+        "Sidebar",
+        &props,
+        ClientDirective::Media(Cow::Borrowed("(max-width: 50em) & \"print\"")),
+        Html::Empty,
+    )
+    .expect("media island");
+    assert_eq!(
+        render_sync(media_node),
+        format!(
+            "<cordis-island data-cordis-island=\"Sidebar\" data-cordis-client=\"media\" data-cordis-media=\"(max-width: 50em) &amp; &quot;print&quot;\" data-cordis-props=\"{encoded}\"></cordis-island>"
+        )
+    );
+
+    let only_hint = island_with_directive(
+        "Chart",
+        &props,
+        ClientDirective::Only(Some(Cow::Borrowed("wasm<1>"))),
+        Html::Empty,
+    )
+    .expect("only island with hint");
+    assert_eq!(
+        render_sync(only_hint),
+        format!(
+            "<cordis-island data-cordis-island=\"Chart\" data-cordis-client=\"only\" data-cordis-only=\"wasm&lt;1&gt;\" data-cordis-props=\"{encoded}\"></cordis-island>"
+        )
+    );
+
+    let only_bare =
+        island_with_directive("Chart", &props, ClientDirective::Only(None), Html::Empty)
+            .expect("bare only island");
+    assert_eq!(
+        render_sync(only_bare),
+        format!(
+            "<cordis-island data-cordis-island=\"Chart\" data-cordis-client=\"only\" data-cordis-props=\"{encoded}\"></cordis-island>"
+        )
+    );
+}
+
+#[test]
+fn public_dedupe_head_elements_and_dedupe_head_nodes_apply_canonical_rules() {
+    let deduped_elements = dedupe_head_elements([
+        HeadElement::Meta {
+            name: "description".to_owned(),
+            content: "first".to_owned(),
+        },
+        HeadElement::Link {
+            rel: "stylesheet".to_owned(),
+            href: "/app.css".to_owned(),
+        },
+        HeadElement::Link {
+            rel: "canonical".to_owned(),
+            href: "/v1".to_owned(),
+        },
+        HeadElement::Style("body{color:red}".to_owned()),
+        HeadElement::Meta {
+            name: "DESCRIPTION".to_owned(),
+            content: "second".to_owned(),
+        },
+        HeadElement::Link {
+            rel: "stylesheet".to_owned(),
+            href: "/app.css".to_owned(),
+        },
+        HeadElement::Link {
+            rel: "CANONICAL".to_owned(),
+            href: "/v2".to_owned(),
+        },
+        HeadElement::Style("a{color:blue}".to_owned()),
+        HeadElement::Link {
+            rel: "icon".to_owned(),
+            href: "/favicon.ico".to_owned(),
+        },
+    ]);
+
+    assert_eq!(
+        deduped_elements,
+        vec![
+            HeadElement::Meta {
+                name: "DESCRIPTION".to_owned(),
+                content: "second".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/app.css".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "CANONICAL".to_owned(),
+                href: "/v2".to_owned(),
+            },
+            HeadElement::Style("body{color:red}".to_owned()),
+            HeadElement::Style("a{color:blue}".to_owned()),
+            HeadElement::Link {
+                rel: "icon".to_owned(),
+                href: "/favicon.ico".to_owned(),
+            },
+        ]
+    );
+
+    let deduped_nodes = dedupe_head_nodes([
+        h("meta").attr("name", "robots").attr("content", "index"),
+        h("link").attr("rel", "stylesheet").attr("href", "/a.css"),
+        h("meta").attr("name", "ROBOTS").attr("content", "noindex"),
+        h("link").attr("rel", "stylesheet").attr("href", "/a.css"),
+        h("link").attr("rel", "canonical").attr("href", "/old"),
+        h("link").attr("rel", "canonical").attr("href", "/new"),
+    ]);
+    let rendered = render_sync(fragment(deduped_nodes));
+    assert_eq!(
+        rendered,
+        r#"<meta name="ROBOTS" content="noindex"><link rel="stylesheet" href="/a.css"><link rel="canonical" href="/new">"#
+    );
+}
