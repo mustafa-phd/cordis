@@ -6,7 +6,7 @@
 
 use cordis_core::lock::{lock, read, write};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cordis_core::{
@@ -355,10 +355,11 @@ impl Service for Http {
 
 impl Http {
     /// Registers the `std:http` service on `ctx` with default native `ntex` transport
+    /// (configuring outbound TLS when `config.tls` is `Some(...)` on native targets)
     /// and default `cordis-fs` (mounted with `LocalFs` on `file:` on native targets).
     pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
         let fs = default_fs(ctx);
-        let transport = default_transport();
+        let transport = transport_for_config(&config)?;
         Self::register_with(ctx, config, fs, transport)
     }
 
@@ -563,7 +564,27 @@ impl Http {
         raw_url: &str,
         req_cfg: RequestConfig,
     ) -> Result<HttpResponse, HttpError> {
-        let config = self.resolve_config(Some(&req_cfg.config));
+        let effective_req_override = if req_cfg.max_body_bytes.is_some()
+            || req_cfg.max_sse_event_bytes.is_some()
+            || req_cfg.cookie_store.is_some()
+        {
+            let mut merged = req_cfg.config.clone();
+            if req_cfg.max_body_bytes.is_some() {
+                merged.max_body_bytes = req_cfg.max_body_bytes;
+            }
+            if req_cfg.max_sse_event_bytes.is_some() {
+                merged.max_sse_event_bytes = req_cfg.max_sse_event_bytes;
+            }
+            if req_cfg.cookie_store.is_some() {
+                merged.cookie_store = req_cfg.cookie_store.clone();
+            }
+            Some(merged)
+        } else {
+            None
+        };
+        let config = self.resolve_config(Some(
+            effective_req_override.as_ref().unwrap_or(&req_cfg.config),
+        ));
         let url = resolve_url(raw_url, config.base_url.as_deref(), &req_cfg.params, false)?;
         let display_url = sanitize_parsed_url(&url);
         let method = normalize_method(req_cfg.method.as_deref().unwrap_or("GET"));
@@ -595,6 +616,13 @@ impl Http {
                 && !headers.contains("content-type")
             {
                 headers.set("content-type", default_ct);
+            }
+            let explicit_cookie = headers.contains("cookie");
+            if !explicit_cookie
+                && let Some(ref store) = config.cookie_store
+                && let Some(cookie_hdr) = store.cookie_header_for_url(&url)
+            {
+                headers.set("cookie", cookie_hdr);
             }
 
             // Combine caller signal with per-attempt timeout signal if timeout is configured.
@@ -635,6 +663,8 @@ impl Http {
             let resolved_proxy_for_inner = resolved_proxy.clone();
             let config_for_inner = config.clone();
             let payload_for_inner = Arc::clone(&payload);
+            let saved_final_cookies = Arc::new(AtomicBool::new(false));
+            let saved_final_cookies_inner = Arc::clone(&saved_final_cookies);
 
             let events = self.ctx.events();
             let cascade_fut =
@@ -651,15 +681,28 @@ impl Http {
                         };
 
                         if current_init.redirect != RedirectMode::Follow {
-                            return Ok(shared_for_inner
+                            let res = shared_for_inner
                                 .transport
                                 .fetch(payload_for_inner.url.clone(), current_init, initial_scope)
-                                .await);
+                                .await;
+                            if let Ok(ref resp) = res
+                                && let Some(ref store) = config_for_inner.cookie_store
+                            {
+                                let set_cookies = resp.headers.get_all("set-cookie");
+                                if !set_cookies.is_empty() {
+                                    store.store_response_cookies(
+                                        &payload_for_inner.url,
+                                        set_cookies,
+                                    );
+                                }
+                                saved_final_cookies_inner.store(true, Ordering::Release);
+                            }
+                            return Ok(res);
                         }
 
                         // Drive RedirectMode::Follow here so every redirect hop re-evaluates
-                        // `no_proxy` / `resolve_proxy(&next_url, &config)` unless an `http/fetch`
-                        // listener explicitly overrode `init.proxy`.
+                        // `no_proxy` / `resolve_proxy(&next_url, &config)` and cookie jar state
+                        // unless an `http/fetch` listener explicitly overrode `init.proxy`.
                         let max_redirects =
                             current_init.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS);
                         let listener_overrode_proxy = current_init.proxy
@@ -668,6 +711,7 @@ impl Http {
                         let mut cur_init = current_init;
                         cur_init.redirect = RedirectMode::Manual;
                         let mut cur_scope = initial_scope;
+                        let mut explicit_cookie_on_origin = explicit_cookie;
                         let mut hops = 0usize;
 
                         let result = loop {
@@ -680,6 +724,13 @@ impl Http {
                                 Err(err) => break Err(err),
                             };
 
+                            if let Some(ref store) = config_for_inner.cookie_store {
+                                let set_cookies = response.headers.get_all("set-cookie");
+                                if !set_cookies.is_empty() {
+                                    store.store_response_cookies(&cur_url, set_cookies);
+                                }
+                            }
+
                             let is_redirect =
                                 matches!(response.status, 301 | 302 | 303 | 307 | 308);
                             let location = if is_redirect {
@@ -689,6 +740,7 @@ impl Http {
                             };
 
                             let Some(loc) = location else {
+                                saved_final_cookies_inner.store(true, Ordering::Release);
                                 break Ok(response);
                             };
 
@@ -717,6 +769,15 @@ impl Http {
                                 cur_init.headers.remove("authorization");
                                 cur_init.headers.remove("cookie");
                                 cur_init.headers.remove("proxy-authorization");
+                                explicit_cookie_on_origin = false;
+                            }
+                            if !explicit_cookie_on_origin
+                                && let Some(ref store) = config_for_inner.cookie_store
+                            {
+                                cur_init.headers.remove("cookie");
+                                if let Some(cookie_hdr) = store.cookie_header_for_url(&next_url) {
+                                    cur_init.headers.set("cookie", cookie_hdr);
+                                }
                             }
                             if response.status == 303
                                 || ((response.status == 301 || response.status == 302)
@@ -771,6 +832,16 @@ impl Http {
                 }
             };
 
+            if !saved_final_cookies.load(Ordering::Acquire)
+                && let Some(ref store) = config.cookie_store
+            {
+                let set_cookies = response.headers.get_all("set-cookie");
+                if !set_cookies.is_empty() {
+                    let target_url = Url::parse(&response.url).unwrap_or_else(|_| url.clone());
+                    store.store_response_cookies(&target_url, set_cookies);
+                }
+            }
+
             if attempt < retry_policy.max_retries
                 && retry_policy.status_codes.contains(&response.status)
             {
@@ -785,6 +856,10 @@ impl Http {
                 continue;
             }
 
+            response.apply_consumer_limits(
+                config.effective_max_body_bytes(),
+                config.effective_max_sse_event_bytes(),
+            );
             response.meta = Some(HttpRequestMeta {
                 method,
                 url: display_url,
@@ -1264,6 +1339,22 @@ fn default_fs(ctx: &Context) -> Arc<Fs> {
         }
     }
     Arc::new(fs)
+}
+
+fn transport_for_config(config: &HttpConfig) -> Result<Arc<dyn HttpTransport>, CoreError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(ref tls) = config.tls {
+            let transport = crate::transport::NtexHttpTransport::with_tls_config(tls.clone())
+                .map_err(|err| CoreError::custom(err.to_string()))?;
+            return Ok(Arc::new(transport));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = config;
+    }
+    Ok(default_transport())
 }
 
 fn default_transport() -> Arc<dyn HttpTransport> {

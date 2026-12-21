@@ -524,7 +524,6 @@ dependencies = [
  "ntex",
  "percent-encoding",
  "postcard",
- "rcgen",
  "rustls",
  "rustls-pemfile",
  "serde",

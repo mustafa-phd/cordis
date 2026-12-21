@@ -10,8 +10,17 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::body::RequestBody;
+use crate::cookie::CookieStore;
 use crate::error::HttpError;
 use crate::events::AbortSignal;
+use crate::multipart::MultipartForm;
+use crate::tls::HttpTlsConfig;
+
+/// Default maximum buffered response body size in bytes (16 MiB) for `bytes`/`text`/`json`/`json_bytes`.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default maximum buffered SSE line/event size in bytes (1 MiB) for `event_stream`.
+pub const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 
 /// Serializes any internal Cordis HTTP type to compact binary `postcard` bytes.
 pub fn to_postcard_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, postcard::Error> {
@@ -354,7 +363,7 @@ impl CachedNoProxy {
 }
 
 /// Shared HTTP client configuration and `std:http` intercept metadata.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct HttpConfig {
     /// Base URL against which relative request URLs are resolved.
     pub base_url: Option<String>,
@@ -372,6 +381,10 @@ pub struct HttpConfig {
     pub redirect: Option<RedirectMode>,
     /// Maximum number of redirect hops when following redirects (defaults to `20`).
     pub max_redirects: Option<usize>,
+    /// Maximum buffered response body size in bytes (`None` defaults to 16 MiB, `Some(0)` disables).
+    pub max_body_bytes: Option<usize>,
+    /// Maximum buffered SSE line/event size in bytes (`None` defaults to 1 MiB, `Some(0)` disables).
+    pub max_sse_event_bytes: Option<usize>,
     /// Keep-alive hint for outgoing requests.
     pub keep_alive: Option<bool>,
     /// Proxy server URL whose scheme is resolved via `Http::proxy()`.
@@ -380,10 +393,39 @@ pub struct HttpConfig {
     pub no_proxy: Option<Vec<String>>,
     /// Opt-in retry policy for transient HTTP failures.
     pub retry: Option<RetryConfig>,
+    /// Optional outbound TLS configuration (`postcard`-serializable, used by `Http::register` on native targets).
+    pub tls: Option<HttpTlsConfig>,
+    /// Optional automatic RFC 6265 cookie store (excluded from `serde`/`postcard`).
+    #[serde(skip)]
+    pub cookie_store: Option<Arc<dyn CookieStore>>,
     /// Optional precompiled `no_proxy` matcher cache (excluded from `serde`/`postcard`).
     #[doc(hidden)]
     #[serde(skip)]
     pub compiled_no_proxy: Option<Arc<CachedNoProxy>>,
+}
+
+impl fmt::Debug for HttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpConfig")
+            .field("base_url", &self.base_url)
+            .field("headers", &self.headers)
+            .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("headers_timeout", &self.headers_timeout)
+            .field("body_timeout", &self.body_timeout)
+            .field("redirect", &self.redirect)
+            .field("max_redirects", &self.max_redirects)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_sse_event_bytes", &self.max_sse_event_bytes)
+            .field("keep_alive", &self.keep_alive)
+            .field("proxy_agent", &self.proxy_agent)
+            .field("no_proxy", &self.no_proxy)
+            .field("retry", &self.retry)
+            .field("tls", &self.tls)
+            .field("has_cookie_store", &self.cookie_store.is_some())
+            .field("compiled_no_proxy", &self.compiled_no_proxy)
+            .finish()
+    }
 }
 
 impl PartialEq for HttpConfig {
@@ -396,10 +438,13 @@ impl PartialEq for HttpConfig {
             && self.body_timeout == other.body_timeout
             && self.redirect == other.redirect
             && self.max_redirects == other.max_redirects
+            && self.max_body_bytes == other.max_body_bytes
+            && self.max_sse_event_bytes == other.max_sse_event_bytes
             && self.keep_alive == other.keep_alive
             && self.proxy_agent == other.proxy_agent
             && self.no_proxy == other.no_proxy
             && self.retry == other.retry
+            && self.tls == other.tls
     }
 }
 
@@ -457,6 +502,38 @@ impl HttpConfig {
         compile_no_proxy(entries).matches(url)
     }
 
+    /// Resolves the effective buffered response body limit (`None` defaults to
+    /// [`DEFAULT_MAX_BODY_BYTES`]; `Some(0)` disables the limit and returns `None`).
+    pub fn effective_max_body_bytes(&self) -> Option<usize> {
+        match self.max_body_bytes {
+            None => Some(DEFAULT_MAX_BODY_BYTES),
+            Some(0) => None,
+            Some(limit) => Some(limit),
+        }
+    }
+
+    /// Resolves the effective SSE event/line buffer limit (`None` defaults to
+    /// [`DEFAULT_MAX_SSE_EVENT_BYTES`]; `Some(0)` disables the limit and returns `None`).
+    pub fn effective_max_sse_event_bytes(&self) -> Option<usize> {
+        match self.max_sse_event_bytes {
+            None => Some(DEFAULT_MAX_SSE_EVENT_BYTES),
+            Some(0) => None,
+            Some(limit) => Some(limit),
+        }
+    }
+
+    /// Builder-style helper to attach an automatic [`CookieStore`] to this [`HttpConfig`].
+    pub fn with_cookie_store(mut self, store: Arc<dyn CookieStore>) -> Self {
+        self.cookie_store = Some(store);
+        self
+    }
+
+    /// Builder-style helper to attach outbound [`HttpTlsConfig`] to this [`HttpConfig`].
+    pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     /// Merges `configs` from lowest to highest precedence.
     pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a HttpConfig>) -> HttpConfig {
         let list: Vec<&'a HttpConfig> = configs.into_iter().collect();
@@ -487,6 +564,12 @@ impl HttpConfig {
             if cfg.max_redirects.is_some() {
                 merged.max_redirects = cfg.max_redirects;
             }
+            if cfg.max_body_bytes.is_some() {
+                merged.max_body_bytes = cfg.max_body_bytes;
+            }
+            if cfg.max_sse_event_bytes.is_some() {
+                merged.max_sse_event_bytes = cfg.max_sse_event_bytes;
+            }
             if cfg.keep_alive.is_some() {
                 merged.keep_alive = cfg.keep_alive;
             }
@@ -504,6 +587,12 @@ impl HttpConfig {
                     None => r.clone(),
                     Some(prev) => prev.merge(r),
                 });
+            }
+            if cfg.tls.is_some() {
+                merged.tls = cfg.tls.clone();
+            }
+            if cfg.cookie_store.is_some() {
+                merged.cookie_store = cfg.cookie_store.clone();
             }
         }
 
@@ -556,6 +645,31 @@ pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationE
                 });
             }
         }
+    }
+    if let Some(ref tls) = config.tls {
+        for pem in &tls.custom_ca_certs_pem {
+            if pem.is_empty() {
+                return Err(ConfigValidationError {
+                    field: "tls".to_owned(),
+                    message: "custom CA PEM entry must not be empty".to_owned(),
+                });
+            }
+        }
+        for der in &tls.custom_ca_certs_der {
+            if der.is_empty() {
+                return Err(ConfigValidationError {
+                    field: "tls".to_owned(),
+                    message: "custom CA DER entry must not be empty".to_owned(),
+                });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::tls::build_rustls_client_config(tls, vec![b"http/1.1".to_vec()]).map_err(|e| {
+            ConfigValidationError {
+                field: "tls".to_owned(),
+                message: e.to_string(),
+            }
+        })?;
     }
     Ok(())
 }
@@ -662,6 +776,24 @@ pub fn http_config_schema(allow_base_url: bool) -> SchemaType {
             },
             false,
         )
+        .field(
+            "maxBodyBytes",
+            SchemaType::Number {
+                min: Some(0.0),
+                max: Some(usize::MAX as f64),
+                integer: true,
+            },
+            false,
+        )
+        .field(
+            "maxSseEventBytes",
+            SchemaType::Number {
+                min: Some(0.0),
+                max: Some(usize::MAX as f64),
+                integer: true,
+            },
+            false,
+        )
         .field("keepAlive", SchemaType::Boolean, false)
         .field("proxyAgent", string_schema(), false)
         .field(
@@ -757,6 +889,24 @@ pub fn validate_raw_config_json(
             message: "maxRedirects exceeds supported range".to_owned(),
         })?;
         cfg.max_redirects = Some(max_redirects);
+    }
+
+    if let Some(v) = value.get("maxBodyBytes") {
+        let raw = parse_natural_u64(v, "maxBodyBytes")?;
+        let max_body_bytes = usize::try_from(raw).map_err(|_| ConfigValidationError {
+            field: "maxBodyBytes".to_owned(),
+            message: "maxBodyBytes exceeds supported range".to_owned(),
+        })?;
+        cfg.max_body_bytes = Some(max_body_bytes);
+    }
+
+    if let Some(v) = value.get("maxSseEventBytes") {
+        let raw = parse_natural_u64(v, "maxSseEventBytes")?;
+        let max_sse_event_bytes = usize::try_from(raw).map_err(|_| ConfigValidationError {
+            field: "maxSseEventBytes".to_owned(),
+            message: "maxSseEventBytes exceeds supported range".to_owned(),
+        })?;
+        cfg.max_sse_event_bytes = Some(max_sse_event_bytes);
     }
 
     if let Some(ConfigValue::Bool(b)) = value.get("keepAlive") {
@@ -876,6 +1026,12 @@ pub struct RequestConfig {
     pub body: RequestBody,
     /// Redirect handling mode.
     pub redirect: RedirectMode,
+    /// Optional per-request buffered response body size limit (`Some(0)` disables).
+    pub max_body_bytes: Option<usize>,
+    /// Optional per-request SSE line/event buffer size limit (`Some(0)` disables).
+    pub max_sse_event_bytes: Option<usize>,
+    /// Optional per-request automatic RFC 6265 cookie store override.
+    pub cookie_store: Option<Arc<dyn CookieStore>>,
     /// Caller abort signal for cancelling the outgoing request or retry backoff.
     pub signal: Option<AbortSignal>,
     /// Requested response decoder.
@@ -953,6 +1109,47 @@ impl RequestConfig {
 
     pub fn max_redirects(mut self, max_redirects: usize) -> Self {
         self.config.max_redirects = Some(max_redirects);
+        self
+    }
+
+    pub fn max_body_bytes(mut self, max_bytes: usize) -> Self {
+        self.config.max_body_bytes = Some(max_bytes);
+        self.max_body_bytes = Some(max_bytes);
+        self
+    }
+
+    pub fn max_sse_event_bytes(mut self, max_bytes: usize) -> Self {
+        self.config.max_sse_event_bytes = Some(max_bytes);
+        self.max_sse_event_bytes = Some(max_bytes);
+        self
+    }
+
+    pub fn cookie_store(mut self, store: Arc<dyn CookieStore>) -> Self {
+        self.config.cookie_store = Some(Arc::clone(&store));
+        self.cookie_store = Some(store);
+        self
+    }
+
+    /// Sets the request body to a streaming [`MultipartForm`].
+    pub fn multipart(mut self, form: MultipartForm) -> Self {
+        self.body = form.into();
+        self
+    }
+
+    /// Sets the request body to an `application/x-www-form-urlencoded` payload serialized from `value`.
+    pub fn form<T: Serialize + ?Sized>(mut self, value: &T) -> Result<Self, HttpError> {
+        self.body = RequestBody::form(value)?;
+        Ok(self)
+    }
+
+    /// Sets the request body to an `application/x-www-form-urlencoded` payload from `(key, value)` pairs.
+    pub fn form_pairs<I, K, V>(mut self, pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        self.body = RequestBody::form_pairs(pairs);
         self
     }
 

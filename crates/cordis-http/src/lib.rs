@@ -17,9 +17,11 @@
 
 pub mod body;
 pub mod config;
+pub mod cookie;
 pub mod error;
 pub mod event_stream;
 pub mod events;
+pub mod multipart;
 pub mod protocol;
 pub mod proxy_pool;
 pub mod retry;
@@ -33,21 +35,28 @@ pub use body::{
     BoxByteStream, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, ResponseBody,
 };
 pub use config::{
-    CompiledNoProxy, CompiledNoProxyRule, ConfigValidationError, HeaderPatch, HeaderPatchOp,
-    HttpConfig, HttpHeaders, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
-    RedirectMode, RequestConfig, ResponseType, RetryConfig, SocksDnsMode, SocksProxyDescriptor,
-    SocksVersion, StatusValidator, bypass_proxy, compile_no_proxy, default_port,
-    default_validate_status, from_postcard_bytes, http_config_schema, merge_headers,
-    normalize_method, resolve_url, sanitize_parsed_url, sanitize_url, to_postcard_bytes,
-    validate_http_config, validate_raw_config_json,
+    CompiledNoProxy, CompiledNoProxyRule, ConfigValidationError, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_SSE_EVENT_BYTES, HeaderPatch, HeaderPatchOp, HttpConfig, HttpHeaders,
+    HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RedirectMode, RequestConfig,
+    ResponseType, RetryConfig, SocksDnsMode, SocksProxyDescriptor, SocksVersion, StatusValidator,
+    bypass_proxy, compile_no_proxy, default_port, default_validate_status, from_postcard_bytes,
+    http_config_schema, merge_headers, normalize_method, resolve_url, sanitize_parsed_url,
+    sanitize_url, to_postcard_bytes, validate_http_config, validate_raw_config_json,
+};
+pub use cookie::{
+    CookieStore, DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_DOMAIN, MemoryCookieJar, SameSite,
+    StoredCookie, parse_set_cookie,
 };
 pub use error::{HttpError, HttpErrorCode, HttpErrorMeta};
-pub use event_stream::{EventStream, ServerSentEvent, parse_event_stream};
+pub use event_stream::{
+    EventStream, ServerSentEvent, parse_event_stream, parse_event_stream_with_limit,
+};
 pub use events::{
     AbortController, AbortFuture, AbortSignal, ClientWebSocket, FetchInit, HttpFetchEvent,
     HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload, WebSocketInit, WsHandleBackend,
     WsMessage, WsOpenInfo, WsReadyFuture,
 };
+pub use multipart::{MultipartForm, MultipartPart};
 pub use protocol::{handle_data_url, handle_file_url};
 pub use proxy_pool::{
     LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT, ProxyKey, ProxyScopeKey, proxy_cache_key,
