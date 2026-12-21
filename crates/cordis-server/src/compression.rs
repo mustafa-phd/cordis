@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::task::Poll;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream};
 
 use crate::body::{BoxByteStream, Headers};
@@ -18,6 +18,18 @@ pub const ASYNC_COMPRESSION_THRESHOLD: usize = 16 * 1024;
 
 /// Target batch size for coalescing immediately-available stream chunks before flushing.
 const STREAM_COALESCE_TARGET: usize = 16 * 1024;
+
+/// Brotli quality level used for dynamic HTTP compression.
+const BROTLI_QUALITY: u32 = 4;
+
+/// Brotli sliding-window exponent (`lgwin = 18`, 256 KiB window) to bound per-stream heap usage.
+const BROTLI_WINDOW_BITS: u32 = 18;
+
+/// Initial and refill slab capacity for streaming compressor output buffers (64 KiB).
+const OUTPUT_SLAB_CAPACITY: usize = 64 * 1024;
+
+/// Minimum remaining slab capacity before reserving a fresh 64 KiB output slab.
+const OUTPUT_SLAB_REFILL_THRESHOLD: usize = 4096;
 
 /// Negotiates the best encoding from `preferred` against an `Accept-Encoding` header value
 /// following RFC 9110 quality weights (`q=0..=1`), `*` wildcards, and server preference order
@@ -243,7 +255,8 @@ pub fn compress_bytes(encoding: CompressionEncoding, input: &[u8]) -> std::io::R
             enc.finish()
         }
         CompressionEncoding::Br => {
-            let mut enc = brotli::CompressorWriter::new(Vec::new(), 4096, 4, 22);
+            let mut enc =
+                brotli::CompressorWriter::new(Vec::new(), 4096, BROTLI_QUALITY, BROTLI_WINDOW_BITS);
             enc.write_all(input)?;
             enc.flush()?;
             Ok(enc.into_inner())
@@ -273,37 +286,71 @@ pub async fn compress_bytes_async(
     }
 }
 
+struct BytesMutWriter {
+    buf: BytesMut,
+}
+
+impl BytesMutWriter {
+    fn new() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(OUTPUT_SLAB_CAPACITY),
+        }
+    }
+
+    fn drain(&mut self) -> Bytes {
+        if self.buf.is_empty() {
+            return Bytes::new();
+        }
+        let out = self.buf.split().freeze();
+        if self.buf.capacity() < OUTPUT_SLAB_REFILL_THRESHOLD {
+            self.buf.reserve(OUTPUT_SLAB_CAPACITY);
+        }
+        out
+    }
+
+    fn into_bytes(self) -> Bytes {
+        if self.buf.is_empty() {
+            return Bytes::new();
+        }
+        self.buf.freeze()
+    }
+}
+
+impl Write for BytesMutWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 enum StreamingEncoder {
-    Gzip(flate2::write::GzEncoder<Vec<u8>>),
-    Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
-    Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
+    Gzip(flate2::write::GzEncoder<BytesMutWriter>),
+    Deflate(flate2::write::ZlibEncoder<BytesMutWriter>),
+    Brotli(Box<brotli::CompressorWriter<BytesMutWriter>>),
 }
 
 impl StreamingEncoder {
     fn new(encoding: CompressionEncoding) -> Self {
         match encoding {
             CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(
-                Vec::with_capacity(4096),
+                BytesMutWriter::new(),
                 flate2::Compression::default(),
             )),
             CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(
-                Vec::with_capacity(4096),
+                BytesMutWriter::new(),
                 flate2::Compression::default(),
             )),
             CompressionEncoding::Br => Self::Brotli(Box::new(brotli::CompressorWriter::new(
-                Vec::with_capacity(4096),
+                BytesMutWriter::new(),
                 4096,
-                4,
-                22,
+                BROTLI_QUALITY,
+                BROTLI_WINDOW_BITS,
             ))),
         }
-    }
-
-    fn drain_output_buffer(buf: &mut Vec<u8>) -> Bytes {
-        if buf.is_empty() {
-            return Bytes::new();
-        }
-        Bytes::from(std::mem::take(buf))
     }
 
     fn write_and_flush(&mut self, chunk: &[u8]) -> std::io::Result<Bytes> {
@@ -311,17 +358,17 @@ impl StreamingEncoder {
             Self::Gzip(enc) => {
                 enc.write_all(chunk)?;
                 enc.flush()?;
-                Ok(Self::drain_output_buffer(enc.get_mut()))
+                Ok(enc.get_mut().drain())
             }
             Self::Deflate(enc) => {
                 enc.write_all(chunk)?;
                 enc.flush()?;
-                Ok(Self::drain_output_buffer(enc.get_mut()))
+                Ok(enc.get_mut().drain())
             }
             Self::Brotli(enc) => {
                 enc.write_all(chunk)?;
                 enc.flush()?;
-                Ok(Self::drain_output_buffer(enc.get_mut()))
+                Ok(enc.get_mut().drain())
             }
         }
     }
@@ -346,7 +393,7 @@ impl StreamingEncoder {
                 enc.into_inner()
             }
         };
-        Ok(Bytes::from(out))
+        Ok(out.into_bytes())
     }
 }
 
@@ -620,22 +667,80 @@ mod tests {
 
     #[test]
     fn drain_output_buffer_transfers_vec_ownership_without_copying() {
-        let mut empty = Vec::new();
-        assert!(StreamingEncoder::drain_output_buffer(&mut empty).is_empty());
+        let mut writer = BytesMutWriter::new();
+        let initial_cap = writer.buf.capacity();
+        assert!(initial_cap >= OUTPUT_SLAB_CAPACITY);
+        assert!(writer.drain().is_empty());
+        assert_eq!(writer.buf.capacity(), initial_cap);
 
-        let mut buf = Vec::with_capacity(64);
-        buf.extend_from_slice(b"compressed-payload-bytes");
-        let original_ptr = buf.as_ptr();
+        writer.write_all(b"compressed-payload-bytes").unwrap();
+        let original_ptr = writer.buf.as_ptr();
 
-        let drained = StreamingEncoder::drain_output_buffer(&mut buf);
+        let drained = writer.drain();
         assert_eq!(drained.as_ref(), b"compressed-payload-bytes");
         assert_eq!(
             drained.as_ptr(),
             original_ptr,
-            "drain_output_buffer must transfer Vec<u8> ownership without copying"
+            "BytesMutWriter::drain must freeze the slab slice without copying"
         );
-        assert!(buf.is_empty());
-        assert_eq!(buf.capacity(), 0);
+        assert!(writer.buf.is_empty());
+        assert!(
+            writer.buf.capacity() > 0,
+            "BytesMutWriter::drain must retain remaining slab capacity"
+        );
+
+        // Drain enough bytes to drop remaining capacity below OUTPUT_SLAB_REFILL_THRESHOLD
+        // and verify the slab refills back to at least OUTPUT_SLAB_CAPACITY.
+        let fill_len = writer
+            .buf
+            .capacity()
+            .saturating_sub(OUTPUT_SLAB_REFILL_THRESHOLD - 1);
+        writer.write_all(&vec![b'x'; fill_len]).unwrap();
+        let drained_fill = writer.drain();
+        assert_eq!(drained_fill.len(), fill_len);
+        assert!(writer.buf.is_empty());
+        assert!(
+            writer.buf.capacity() >= OUTPUT_SLAB_CAPACITY,
+            "expected slab refill to >= {OUTPUT_SLAB_CAPACITY}, got {}",
+            writer.buf.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn compress_stream_brotli_lgwin_18_roundtrips_multi_chunk_above_256kib() {
+        use std::io::Read;
+
+        let chunk_size = 32 * 1024;
+        let num_chunks = 10; // 320 KiB > 256 KiB Brotli window
+        let mut expected = Vec::with_capacity(chunk_size * num_chunks);
+        let mut chunks = Vec::with_capacity(num_chunks);
+        for i in 0..num_chunks {
+            let mut chunk = Vec::with_capacity(chunk_size);
+            for j in 0..chunk_size {
+                chunk.push(((i * 31 + j * 17) & 0xff) as u8);
+            }
+            expected.extend_from_slice(&chunk);
+            chunks.push(Ok(Bytes::from(chunk)));
+        }
+
+        let input: BoxByteStream = Box::pin(stream::iter(chunks));
+        let mut compressed_stream = compress_stream(CompressionEncoding::Br, input);
+        let mut compressed = Vec::new();
+        let mut yielded_chunks = 0usize;
+        while let Some(chunk) = compressed_stream.next().await {
+            let bytes = chunk.expect("brotli stream chunk ok");
+            if !bytes.is_empty() {
+                yielded_chunks += 1;
+                compressed.extend_from_slice(&bytes);
+            }
+        }
+        assert!(yielded_chunks >= 2);
+
+        let mut decoded = Vec::new();
+        brotli::Decompressor::new(&compressed[..], 4096)
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, expected);
     }
 
     #[tokio::test]
