@@ -1,4 +1,5 @@
 use cordis_core::lock::lock;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -118,9 +119,9 @@ impl WsInner {
             return;
         };
         for cb in rest {
-            cb(msg.clone());
+            let _ = catch_unwind(AssertUnwindSafe(|| cb(msg.clone())));
         }
-        last(msg);
+        let _ = catch_unwind(AssertUnwindSafe(|| last(msg)));
     }
 
     pub(super) fn emit_close(&self, code: Option<u16>, reason: String) {
@@ -136,14 +137,14 @@ impl WsInner {
             std::mem::take(&mut state.listeners)
         };
         for cb in listeners {
-            cb(code, reason.clone());
+            let _ = catch_unwind(AssertUnwindSafe(|| cb(code, reason.clone())));
         }
     }
 
     pub(super) fn emit_error(&self, err: String) {
         let listeners = lock(&self.error_listeners).clone();
         for cb in listeners {
-            cb(err.clone());
+            let _ = catch_unwind(AssertUnwindSafe(|| cb(err.clone())));
         }
     }
 
@@ -289,7 +290,7 @@ impl ServerWebSocket {
             }
         };
         if let Some((code, reason)) = already_closed {
-            listener(code, reason);
+            let _ = catch_unwind(AssertUnwindSafe(|| listener(code, reason)));
         }
     }
 
