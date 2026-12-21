@@ -49,6 +49,38 @@ impl ActiveTree {
         self.index.contains(id)
     }
 
+    /// Compute field-level [`ChangeValue`] differences between the current entry for `id`
+    /// and `next` in O(1) lookup time (excluding `"id"`). Returns `None` if `id` is not
+    /// present or `next` is not an object.
+    pub(crate) fn diff_entry_changes(
+        &mut self,
+        id: &str,
+        next: &ConfigValue,
+    ) -> Option<Vec<(String, ChangeValue)>> {
+        let next_entries = next.as_object()?;
+        let prev = self.index.get_entry_mut(&mut self.entries, id)?;
+        let prev_entries = prev.as_object()?;
+
+        let mut changes = Vec::new();
+        for (key, next_val) in next_entries {
+            if key == "id" {
+                continue;
+            }
+            if prev.get(key) != Some(next_val) {
+                changes.push((key.clone(), ChangeValue::Set(next_val.clone())));
+            }
+        }
+        for (key, _) in prev_entries {
+            if key == "id" {
+                continue;
+            }
+            if next.get(key).is_none() {
+                changes.push((key.clone(), ChangeValue::Delete));
+            }
+        }
+        Some(changes)
+    }
+
     /// Look up the declared component `name` for a top-level entry by `id` in O(1) time
     /// (falling back to a linear scan only if `has_unindexed_groups` is set).
     pub(crate) fn root_decl_name(&self, id: &str) -> Option<&str> {

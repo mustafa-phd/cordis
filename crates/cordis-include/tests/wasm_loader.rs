@@ -799,3 +799,85 @@ async fn declarative_wasm_plugin_verifies_ml_dsa_65_signature_and_blake3_pin_and
             .any(|e| e.kind == "include.wasm.unload")
     );
 }
+
+#[tokio::test]
+async fn live_disabled_toggle_spawns_and_evicts_declarative_wasm_plugin() {
+    let temp = TempDir::new("wasm-live-disabled");
+    let wasm_path = temp.path.join("toggle.wasm");
+    std::fs::write(&wasm_path, build_config_echo_plugin_wasm()).unwrap();
+    let canonical_path = std::fs::canonicalize(&wasm_path).unwrap();
+
+    let yaml_disabled = format!(
+        "- id: wasm-toggle\n  name: {}\n  disabled: true\n",
+        wasm_path.display()
+    );
+    let yaml_enabled = format!(
+        "- id: wasm-toggle\n  name: {}\n  disabled: false\n",
+        wasm_path.display()
+    );
+
+    let mut tree = BTreeMap::new();
+    tree.insert(
+        "cordis.yml".to_owned(),
+        MemoryTree::text(yaml_disabled.clone()),
+    );
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &tree).unwrap();
+    let fs = Fs::new();
+    let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let include = Include::start_with_wasm_loader(
+        ctx,
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        ComponentMap::new(),
+        loader,
+        None,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    let table = include.wasm_plugins();
+    assert!(
+        table.is_empty(),
+        "initially disabled .wasm plugin must not be compiled or recorded"
+    );
+
+    // Enable: disabled true -> false
+    fs.file(cordis_fs::PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .write(yaml_enabled, cordis_fs::WriteOptions::default())
+        .await
+        .unwrap();
+    include.refresh().await.unwrap();
+    include.settle().await.unwrap();
+    assert!(
+        table.get(&canonical_path).is_some(),
+        "enabling disabled .wasm plugin must compile and record it"
+    );
+
+    // Disable again: disabled false -> true
+    fs.file(cordis_fs::PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .write(yaml_disabled, cordis_fs::WriteOptions::default())
+        .await
+        .unwrap();
+    include.refresh().await.unwrap();
+    include.settle().await.unwrap();
+    assert!(
+        table.is_empty(),
+        "disabling active .wasm plugin must dispose and evict it"
+    );
+
+    include.dispose().await.unwrap();
+}
