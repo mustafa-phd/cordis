@@ -6693,3 +6693,167 @@ async fn rate_limit_global_per_route_allowlist_and_forwarded_proxy() {
     handle.dispose();
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_schema_query_arrays_additional_properties_nested_body_and_invalid_json() {
+    use cordis_server::{RouteSchema, SchemaType};
+
+    let ctx = Context::new();
+    let server = Server::start(&ctx, ServerConfig::new(0))
+        .await
+        .expect("start server");
+
+    let schema = RouteSchema::new()
+        .with_query(
+            SchemaType::object()
+                .required_property("mode", SchemaType::string().with_enum(["fast", "full"]))
+                .property(
+                    "tag",
+                    SchemaType::array(SchemaType::string().with_min_length(2))
+                        .with_min_items(1)
+                        .with_max_items(3),
+                )
+                .with_additional_properties(false),
+        )
+        .with_body(
+            SchemaType::object()
+                .required_property(
+                    "items",
+                    SchemaType::array(
+                        SchemaType::object()
+                            .required_property("name", SchemaType::string().with_min_length(2))
+                            .property("qty", SchemaType::integer().with_min_int(1))
+                            .with_additional_properties(false),
+                    )
+                    .with_min_items(1),
+                )
+                .with_additional_properties(false),
+        );
+
+    #[derive(serde::Deserialize)]
+    struct BatchItem {
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct BatchBody {
+        items: Vec<BatchItem>,
+    }
+
+    server
+        .post(
+            &ctx,
+            "/batch",
+            Arc::new(|req, res, _next| {
+                Box::pin(async move {
+                    let parsed: BatchBody = req.json().await?;
+                    let tags: Vec<&str> = req
+                        .query()
+                        .iter()
+                        .filter(|(k, _)| k == "tag")
+                        .map(|(_, v)| v.as_str())
+                        .collect();
+                    res.json(&serde_json::json!({
+                        "count": parsed.items.len(),
+                        "first": parsed.items[0].name,
+                        "tags": tags,
+                    }))?;
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default().with_schema(schema),
+        )
+        .unwrap();
+
+    let p = server.port();
+
+    // 1. Valid request with repeated query array values and nested JSON body succeeds.
+    let ok = http_request(
+        p,
+        "POST",
+        "/batch?mode=fast&tag=alpha&tag=beta",
+        &[("content-type", "application/json")],
+        Some(br#"{"items":[{"name":"widget","qty":2}]}"#),
+    )
+    .await;
+    assert_eq!(ok.status, 200);
+    let ok_json = ok.json();
+    assert_eq!(ok_json["count"], 1);
+    assert_eq!(ok_json["first"], "widget");
+    assert_eq!(ok_json["tags"], serde_json::json!(["alpha", "beta"]));
+
+    // 2. Repeated query array item violation + additional_properties: false on query -> 422.
+    let bad_query = http_request(
+        p,
+        "POST",
+        "/batch?mode=fast&tag=ok&tag=x&unexpected=1",
+        &[("content-type", "application/json")],
+        Some(br#"{"items":[{"name":"widget"}]}"#),
+    )
+    .await;
+    assert_eq!(bad_query.status, 422);
+    let q_body = bad_query.json();
+    let q_issues = q_body["issues"].as_array().expect("validation issues");
+    assert!(
+        q_issues
+            .iter()
+            .any(|i| i["path"] == serde_json::json!(["query", "tag", "1"])),
+        "expected query.tag.1 issue, got {q_issues:?}"
+    );
+    assert!(
+        q_issues
+            .iter()
+            .any(|i| i["path"] == serde_json::json!(["query", "unexpected"])),
+        "expected query.unexpected issue, got {q_issues:?}"
+    );
+
+    // 3. Nested body validation errors (deep array/object path + additional_properties: false) -> 422.
+    let bad_body = http_request(
+        p,
+        "POST",
+        "/batch?mode=full&tag=go",
+        &[("content-type", "application/json")],
+        Some(br#"{"items":[{"name":"a","qty":0,"rogue":true}],"extra":1}"#),
+    )
+    .await;
+    assert_eq!(bad_body.status, 422);
+    let b_body = bad_body.json();
+    let b_issues = b_body["issues"].as_array().expect("validation issues");
+    assert!(
+        b_issues
+            .iter()
+            .any(|i| i["path"] == serde_json::json!(["body", "items", "0", "name"])),
+        "expected body.items.0.name issue, got {b_issues:?}"
+    );
+    assert!(
+        b_issues
+            .iter()
+            .any(|i| i["path"] == serde_json::json!(["body", "items", "0", "qty"])),
+        "expected body.items.0.qty issue, got {b_issues:?}"
+    );
+    assert!(
+        b_issues
+            .iter()
+            .any(|i| i["path"] == serde_json::json!(["body", "items", "0", "rogue"])),
+        "expected body.items.0.rogue issue, got {b_issues:?}"
+    );
+    assert!(
+        b_issues
+            .iter()
+            .any(|i| i["path"] == serde_json::json!(["body", "extra"])),
+        "expected body.extra issue, got {b_issues:?}"
+    );
+
+    // 4. Malformed JSON body -> 400 INVALID_JSON.
+    let invalid_json = http_request(
+        p,
+        "POST",
+        "/batch?mode=fast&tag=rs",
+        &[("content-type", "application/json")],
+        Some(br#"{"items":[{"name":"broken""#),
+    )
+    .await;
+    assert_eq!(invalid_json.status, 400);
+    assert_eq!(invalid_json.json()["code"], "INVALID_JSON");
+
+    ctx.fiber().dispose().await.unwrap();
+}

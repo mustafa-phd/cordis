@@ -3,6 +3,7 @@
 //! matching `packages/server/core/src/websocket.ts` and `packages/server/core/src/node.ts`.
 
 use cordis_core::lock::lock;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -139,17 +140,21 @@ struct WsInner {
     closed_notify: Notify,
     data_tx: mpsc::Sender<WsDataCommand>,
     ctrl_tx: mpsc::UnboundedSender<WsControlCommand>,
-    message_listeners: Mutex<Vec<MessageListener>>,
+    message_listeners: Mutex<Arc<[MessageListener]>>,
     close_state: Mutex<CloseState>,
     error_listeners: Mutex<Vec<ErrorListener>>,
 }
 
 impl WsInner {
     fn emit_message(&self, msg: WsMessage) {
-        let listeners = lock(&self.message_listeners).clone();
-        for cb in listeners {
+        let listeners = Arc::clone(&lock(&self.message_listeners));
+        let Some((last, rest)) = listeners.split_last() else {
+            return;
+        };
+        for cb in rest {
             cb(msg.clone());
         }
+        last(msg);
     }
 
     fn emit_close(&self, code: Option<u16>, reason: String) {
@@ -294,7 +299,11 @@ impl ServerWebSocket {
     where
         F: Fn(WsMessage) + Send + Sync + 'static,
     {
-        lock(&self.inner.message_listeners).push(Arc::new(listener));
+        let mut guard = lock(&self.inner.message_listeners);
+        let mut next = Vec::with_capacity(guard.len() + 1);
+        next.extend(guard.iter().cloned());
+        next.push(Arc::new(listener));
+        *guard = Arc::from(next);
     }
 
     /// Registers a listener invoked when the WebSocket connection closes.
@@ -350,7 +359,7 @@ impl ServerWebSocket {
             closed_notify: Notify::new(),
             data_tx,
             ctrl_tx,
-            message_listeners: Mutex::new(Vec::new()),
+            message_listeners: Mutex::new(Arc::from([])),
             close_state: Mutex::new(CloseState {
                 closed: None,
                 listeners: Vec::new(),
@@ -525,11 +534,38 @@ impl WsMessageAssembler {
             self.reset();
             return Err(WsAssembleError::PayloadTooLarge);
         }
-        Ok(WsMessage::Text(String::from_utf8_lossy(bytes).into_owned()))
+        let text = match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+        };
+        Ok(WsMessage::Text(text))
+    }
+
+    /// Validates and converts an owned `Frame::Text` buffer into [`WsMessage::Text`],
+    /// checking UTF-8 validity before falling back to lossy conversion.
+    pub fn push_text_bytes(&mut self, bytes: NtexBytes) -> Result<WsMessage, WsAssembleError> {
+        if self.exceeds_limit(bytes.len()) {
+            self.reset();
+            return Err(WsAssembleError::PayloadTooLarge);
+        }
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        Ok(WsMessage::Text(text))
     }
 
     /// Validates and converts a complete `Frame::Binary` payload into [`WsMessage::Binary`].
     pub fn push_binary(&mut self, bytes: &[u8]) -> Result<WsMessage, WsAssembleError> {
+        if self.exceeds_limit(bytes.len()) {
+            self.reset();
+            return Err(WsAssembleError::PayloadTooLarge);
+        }
+        Ok(WsMessage::Binary(bytes.to_vec()))
+    }
+
+    /// Validates and converts an owned `Frame::Binary` buffer into [`WsMessage::Binary`].
+    pub fn push_binary_bytes(&mut self, bytes: NtexBytes) -> Result<WsMessage, WsAssembleError> {
         if self.exceeds_limit(bytes.len()) {
             self.reset();
             return Err(WsAssembleError::PayloadTooLarge);
@@ -583,7 +619,11 @@ impl WsMessageAssembler {
                     }
                     cont.buf.extend_from_slice(&bytes);
                     let msg = if cont.is_text {
-                        WsMessage::Text(String::from_utf8_lossy(&cont.buf).into_owned())
+                        let text = match String::from_utf8(cont.buf) {
+                            Ok(s) => s,
+                            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+                        };
+                        WsMessage::Text(text)
                     } else {
                         WsMessage::Binary(cont.buf)
                     };
@@ -597,12 +637,12 @@ impl WsMessageAssembler {
 
 struct WsFrameService {
     inner: Arc<WsInner>,
-    assembler: Mutex<WsMessageAssembler>,
+    assembler: RefCell<WsMessageAssembler>,
 }
 
 impl WsFrameService {
     fn reject_oversized(&self, conn: &WsConnState) -> Option<Message> {
-        lock(&self.assembler).reset();
+        self.assembler.borrow_mut().reset();
         let reason = CloseReason {
             code: CloseCode::Size,
             description: Some("Message too big".to_owned()),
@@ -624,28 +664,37 @@ impl WsFrameService {
         conn: &WsConnState,
     ) -> Result<Option<Message>, std::io::Error> {
         match frame {
-            Frame::Text(bytes) => match lock(&self.assembler).push_text(&bytes) {
-                Ok(msg) => {
-                    self.inner.emit_message(msg);
-                    Ok(None)
+            Frame::Text(bytes) => {
+                let res = self.assembler.borrow_mut().push_text_bytes(bytes);
+                match res {
+                    Ok(msg) => {
+                        self.inner.emit_message(msg);
+                        Ok(None)
+                    }
+                    Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
                 }
-                Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
-            },
-            Frame::Binary(bytes) => match lock(&self.assembler).push_binary(&bytes) {
-                Ok(msg) => {
-                    self.inner.emit_message(msg);
-                    Ok(None)
+            }
+            Frame::Binary(bytes) => {
+                let res = self.assembler.borrow_mut().push_binary_bytes(bytes);
+                match res {
+                    Ok(msg) => {
+                        self.inner.emit_message(msg);
+                        Ok(None)
+                    }
+                    Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
                 }
-                Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
-            },
-            Frame::Continuation(item) => match lock(&self.assembler).push_continuation(item) {
-                Ok(Some(msg)) => {
-                    self.inner.emit_message(msg);
-                    Ok(None)
+            }
+            Frame::Continuation(item) => {
+                let res = self.assembler.borrow_mut().push_continuation(item);
+                match res {
+                    Ok(Some(msg)) => {
+                        self.inner.emit_message(msg);
+                        Ok(None)
+                    }
+                    Ok(None) => Ok(None),
+                    Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
                 }
-                Ok(None) => Ok(None),
-                Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
-            },
+            }
             Frame::Ping(bytes) => Ok(Some(Message::Pong(bytes))),
             Frame::Pong(_) => {
                 self.inner.record_pong();
@@ -978,7 +1027,7 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
         closed_notify: Notify::new(),
         data_tx,
         ctrl_tx,
-        message_listeners: Mutex::new(Vec::new()),
+        message_listeners: Mutex::new(Arc::from([])),
         close_state: Mutex::new(CloseState {
             closed: None,
             listeners: Vec::new(),
@@ -1011,7 +1060,7 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
 
     let service = WsFrameService {
         inner: Arc::clone(&inner),
-        assembler: Mutex::new(WsMessageAssembler::new(config.max_payload)),
+        assembler: RefCell::new(WsMessageAssembler::new(config.max_payload)),
     };
     let conn_state = WsConnState {
         io: io_ref,
@@ -1108,5 +1157,165 @@ mod tests {
         let cfg = WsConfig::default();
         assert_eq!(cfg.send_queue_capacity, DEFAULT_WS_SEND_QUEUE_CAPACITY);
         assert_eq!(cfg.send_queue_capacity, 256);
+    }
+
+    #[test]
+    fn ws_emit_message_zero_single_and_multi_listener_fanout() {
+        let ws = ServerWebSocket::new_for_test();
+
+        // Zero listeners: returns early without panicking.
+        ws.inner.emit_message(WsMessage::Text("dropped".to_owned()));
+
+        // Single listener: receives moved payload.
+        let received_a = Arc::new(Mutex::new(Vec::<WsMessage>::new()));
+        let a_cb = Arc::clone(&received_a);
+        ws.on_message(move |msg| {
+            lock(&a_cb).push(msg);
+        });
+        ws.inner.emit_message(WsMessage::Text("hello".to_owned()));
+        ws.inner.emit_message(WsMessage::Binary(vec![1, 2, 3]));
+        assert_eq!(
+            *lock(&received_a),
+            vec![
+                WsMessage::Text("hello".to_owned()),
+                WsMessage::Binary(vec![1, 2, 3]),
+            ]
+        );
+
+        // Multi-listener fan-out: all listeners receive the message in registration order.
+        let order = Arc::new(Mutex::new(Vec::<(&'static str, WsMessage)>::new()));
+        let ws_multi = ServerWebSocket::new_for_test();
+        for tag in ["first", "second", "third"] {
+            let order_cb = Arc::clone(&order);
+            ws_multi.on_message(move |msg| {
+                lock(&order_cb).push((tag, msg));
+            });
+        }
+        ws_multi
+            .inner
+            .emit_message(WsMessage::Text("broadcast".to_owned()));
+        assert_eq!(
+            *lock(&order),
+            vec![
+                ("first", WsMessage::Text("broadcast".to_owned())),
+                ("second", WsMessage::Text("broadcast".to_owned())),
+                ("third", WsMessage::Text("broadcast".to_owned())),
+            ]
+        );
+    }
+
+    #[test]
+    fn ws_reentrant_on_message_registration_applies_to_subsequent_frames() {
+        let ws = ServerWebSocket::new_for_test();
+        let ws_for_cb = ws.clone();
+        let registered = Arc::new(AtomicBool::new(false));
+        let registered_cb = Arc::clone(&registered);
+        let late_hits = Arc::new(Mutex::new(Vec::<WsMessage>::new()));
+        let late_hits_cb = Arc::clone(&late_hits);
+
+        ws.on_message(move |_msg| {
+            if !registered_cb.swap(true, Ordering::SeqCst) {
+                let late = Arc::clone(&late_hits_cb);
+                ws_for_cb.on_message(move |m| {
+                    lock(&late).push(m);
+                });
+            }
+        });
+
+        // First frame registers the second listener without deadlocking; the new listener
+        // does not run for the in-flight frame.
+        ws.inner.emit_message(WsMessage::Text("frame-1".to_owned()));
+        assert!(registered.load(Ordering::SeqCst));
+        assert!(lock(&late_hits).is_empty());
+
+        // Second frame invokes the newly registered listener.
+        ws.inner.emit_message(WsMessage::Text("frame-2".to_owned()));
+        assert_eq!(
+            *lock(&late_hits),
+            vec![WsMessage::Text("frame-2".to_owned())]
+        );
+    }
+
+    #[test]
+    fn ws_assembler_owned_bytes_continuation_invalid_utf8_and_payload_limit() {
+        let mut assembler = WsMessageAssembler::new(10);
+
+        // Owned single-frame text & binary helpers.
+        assert_eq!(
+            assembler.push_text_bytes(NtexBytes::from_static(b"hello")),
+            Ok(WsMessage::Text("hello".to_owned()))
+        );
+        assert_eq!(
+            assembler.push_binary_bytes(NtexBytes::from_static(b"\x01\x02\x03")),
+            Ok(WsMessage::Binary(vec![1, 2, 3]))
+        );
+
+        // Invalid UTF-8 fallback on slice and owned text helpers.
+        let invalid = [b'a', 0xff, b'b'];
+        assert_eq!(
+            assembler.push_text(&invalid),
+            Ok(WsMessage::Text("a\u{FFFD}b".to_owned()))
+        );
+        assert_eq!(
+            assembler.push_text_bytes(NtexBytes::copy_from_slice(&invalid)),
+            Ok(WsMessage::Text("a\u{FFFD}b".to_owned()))
+        );
+
+        // Fragmented text continuation frames (valid UTF-8).
+        assert_eq!(
+            assembler.push_continuation(Item::FirstText(NtexBytes::from_static(b"hel"))),
+            Ok(None)
+        );
+        assert_eq!(
+            assembler.push_continuation(Item::Continue(NtexBytes::from_static(b"lo "))),
+            Ok(None)
+        );
+        assert_eq!(
+            assembler.push_continuation(Item::Last(NtexBytes::from_static(b"ws!"))),
+            Ok(Some(WsMessage::Text("hello ws!".to_owned())))
+        );
+
+        // Fragmented text continuation frames with invalid UTF-8 fallback.
+        assert_eq!(
+            assembler.push_continuation(Item::FirstText(NtexBytes::from_static(b"ok"))),
+            Ok(None)
+        );
+        assert_eq!(
+            assembler.push_continuation(Item::Last(NtexBytes::copy_from_slice(&[0xfe, b'!']))),
+            Ok(Some(WsMessage::Text("ok\u{FFFD}!".to_owned())))
+        );
+
+        // Fragmented binary continuation frames.
+        assert_eq!(
+            assembler.push_continuation(Item::FirstBinary(NtexBytes::from_static(b"\x01\x02"))),
+            Ok(None)
+        );
+        assert_eq!(
+            assembler.push_continuation(Item::Last(NtexBytes::from_static(b"\x03\x04"))),
+            Ok(Some(WsMessage::Binary(vec![1, 2, 3, 4])))
+        );
+
+        // PayloadTooLarge rejection on single-frame text/binary and continuation frames.
+        assert_eq!(
+            assembler.push_text_bytes(NtexBytes::from_static(b"01234567890")),
+            Err(WsAssembleError::PayloadTooLarge)
+        );
+        assert_eq!(
+            assembler.push_binary_bytes(NtexBytes::from_static(b"01234567890")),
+            Err(WsAssembleError::PayloadTooLarge)
+        );
+        assert_eq!(
+            assembler.push_continuation(Item::FirstText(NtexBytes::from_static(b"123456"))),
+            Ok(None)
+        );
+        assert_eq!(
+            assembler.push_continuation(Item::Continue(NtexBytes::from_static(b"78901"))),
+            Err(WsAssembleError::PayloadTooLarge)
+        );
+        // Continuation buffer was reset after PayloadTooLarge.
+        assert_eq!(
+            assembler.push_continuation(Item::Last(NtexBytes::from_static(b"tail"))),
+            Ok(None)
+        );
     }
 }
