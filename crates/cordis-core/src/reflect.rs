@@ -192,13 +192,12 @@ impl AdmissionEntry {
 /// Per-fiber local admission overrides (no inherited ancestor entries).
 #[derive(Default)]
 pub(crate) struct LocalAdmission {
+    /// Whether `rebuild_local_admission` has populated this fiber's local admission at least once.
+    pub(crate) initialized: bool,
     /// Own provisions matching `base_scope.realm_of(root, name)`.
     pub(crate) own_provisions: HashMap<String, AdmissionEntry>,
     /// Own `committed` (when active) or `inject` (when inactive) entries.
     pub(crate) own_inject: HashMap<String, AdmissionEntry>,
-    /// Service names where this fiber introduced an isolation boundary relative to its parent,
-    /// mapping `service_name -> isolated RealmId`.
-    pub(crate) isolated_from_parent: HashMap<String, RealmId>,
 }
 
 /// Per-service epoch-validated cached named admission entry.
