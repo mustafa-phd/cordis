@@ -380,3 +380,157 @@ fn why_terminates_on_detached_cycle_without_root() {
         .collect();
     assert_eq!(names, vec!["x", "y"]);
 }
+
+#[test]
+fn diff_state_with_root_handles_empty_maps() {
+    let root = std::path::Path::new("/proj");
+    let empty = InstallState::new();
+    let diff = diff_state_with_root(root, &empty, &empty);
+    assert!(diff.added.is_empty());
+    assert!(diff.removed.is_empty());
+    assert!(diff.updated.is_empty());
+}
+
+#[test]
+fn diff_state_with_root_merges_directly_and_resolves_paths() {
+    let root = std::path::Path::new("/proj");
+    let mut before = InstallState::new();
+    before.insert(
+        "node_modules/unchanged".into(),
+        pkg("unchanged", "sha-1", "/proj/node_modules/unchanged", false),
+    );
+    before.insert(
+        "node_modules/removed-z".into(),
+        pkg("removed-z", "sha-r", "/proj/node_modules/removed-z", false),
+    );
+    before.insert(
+        "node_modules/@scope/removed-a".into(),
+        pkg(
+            "@scope/removed-a",
+            "sha-ra",
+            "/proj/node_modules/@scope/removed-a",
+            false,
+        ),
+    );
+    before.insert(
+        "node_modules/res-changed".into(),
+        pkg(
+            "res-changed",
+            "sha-old",
+            "/proj/node_modules/res-changed",
+            false,
+        ),
+    );
+    before.insert(
+        "node_modules/path-changed".into(),
+        pkg("path-changed", "sha-p", "/store/old", false),
+    );
+    before.insert(
+        "node_modules/local-pkg".into(),
+        pkg("local-pkg", "link:/local", "/local", true),
+    );
+
+    let mut after = InstallState::new();
+    after.insert(
+        "node_modules/unchanged".into(),
+        pkg("unchanged", "sha-1", "/proj/node_modules/unchanged", false),
+    );
+    after.insert(
+        "node_modules/@scope/added-a".into(),
+        pkg(
+            "@scope/added-a",
+            "sha-aa",
+            "/proj/node_modules/@scope/added-a",
+            false,
+        ),
+    );
+    after.insert(
+        "node_modules/parent/node_modules/added-nested".into(),
+        pkg(
+            "added-nested",
+            "sha-an",
+            "/proj/node_modules/parent/node_modules/added-nested",
+            false,
+        ),
+    );
+    after.insert(
+        "node_modules/res-changed".into(),
+        pkg(
+            "res-changed",
+            "sha-new",
+            "/proj/node_modules/res-changed",
+            false,
+        ),
+    );
+    after.insert(
+        "node_modules/path-changed".into(),
+        pkg("path-changed", "sha-p", "/store/new", false),
+    );
+    after.insert(
+        "node_modules/local-pkg".into(),
+        pkg("local-pkg", "link:/local", "/local", true),
+    );
+
+    let diff = diff_state_with_root(root, &before, &after);
+
+    let added: Vec<(&str, std::path::PathBuf)> = diff
+        .added
+        .iter()
+        .map(|c| (c.name.as_str(), c.path.clone()))
+        .collect();
+    assert_eq!(
+        added,
+        vec![
+            ("@scope/added-a", root.join("node_modules/@scope/added-a")),
+            (
+                "added-nested",
+                root.join("node_modules/parent/node_modules/added-nested")
+            ),
+        ]
+    );
+    assert!(
+        diff.added
+            .iter()
+            .all(|c| c.before.is_none() && c.after.is_some())
+    );
+
+    let removed: Vec<(&str, std::path::PathBuf)> = diff
+        .removed
+        .iter()
+        .map(|c| (c.name.as_str(), c.path.clone()))
+        .collect();
+    assert_eq!(
+        removed,
+        vec![
+            (
+                "@scope/removed-a",
+                root.join("node_modules/@scope/removed-a")
+            ),
+            ("removed-z", root.join("node_modules/removed-z")),
+        ]
+    );
+    assert!(
+        diff.removed
+            .iter()
+            .all(|c| c.before.is_some() && c.after.is_none())
+    );
+
+    let updated: Vec<(&str, std::path::PathBuf)> = diff
+        .updated
+        .iter()
+        .map(|c| (c.name.as_str(), c.path.clone()))
+        .collect();
+    assert_eq!(
+        updated,
+        vec![
+            ("local-pkg", root.join("node_modules/local-pkg")),
+            ("path-changed", root.join("node_modules/path-changed")),
+            ("res-changed", root.join("node_modules/res-changed")),
+        ]
+    );
+    assert!(
+        diff.updated
+            .iter()
+            .all(|c| c.before.is_some() && c.after.is_some())
+    );
+}

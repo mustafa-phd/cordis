@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use super::kill::has_process_group;
-use super::stream::{Utf8StreamDecoder, push_tail};
+use super::stream::{TailRingBuffer, Utf8StreamDecoder};
 use super::*;
 
 #[test]
@@ -49,11 +49,60 @@ fn sanitizes_npm_and_berry_environment_variables() {
 }
 
 #[test]
-fn push_tail_bounds_utf8_safely() {
-    let mut buf = String::new();
-    push_tail(&mut buf, "hello 🌍 world", 8);
-    assert!(buf.len() <= 8);
-    assert!(buf.ends_with("world"));
+fn tail_ring_buffer_bounds_utf8_safely() {
+    let mut buf = TailRingBuffer::new(8);
+    buf.push_str("hello 🌍 world");
+    let out = buf.into_string();
+    assert!(out.len() <= 8);
+    assert!(out.ends_with("world"));
+}
+
+#[test]
+fn tail_ring_buffer_handles_wraparound_zero_limit_large_chunks_and_multibyte_edges() {
+    // limit == 0 always yields empty string.
+    let mut zero = TailRingBuffer::new(0);
+    zero.push_str("anything");
+    assert_eq!(zero.to_string(), "");
+    assert_eq!(zero.into_string(), "");
+
+    // Multiple small chunks wrapping around the ring buffer several times.
+    let mut ring = TailRingBuffer::new(5);
+    ring.push_str("ab");
+    assert_eq!(ring.to_string(), "ab");
+    ring.push_str("cdef");
+    assert_eq!(ring.to_string(), "bcdef");
+    ring.push_str("gh");
+    assert_eq!(ring.to_string(), "defgh");
+    ring.push_str("ij");
+    assert_eq!(ring.to_string(), "fghij");
+    assert_eq!(ring.into_string(), "fghij");
+
+    // Single chunk larger than limit keeps only the trailing `limit` bytes.
+    let mut large = TailRingBuffer::new(4);
+    large.push_str("0123456789");
+    assert_eq!(large.to_string(), "6789");
+    assert_eq!(large.into_string(), "6789");
+
+    // Multi-byte UTF-8 character straddling the front cut boundary skips continuation bytes.
+    let mut split = TailRingBuffer::new(6);
+    split.push_str("abc");
+    split.push_str("🌍xy");
+    // Last 6 bytes of "abc🌍xy" (9 bytes) are [0xF0, 0x9F, 0x8C, 0x8D, b'x', b'y'] -> "🌍xy".
+    assert_eq!(split.to_string(), "🌍xy");
+    assert_eq!(split.into_string(), "🌍xy");
+
+    let mut cut_mid = TailRingBuffer::new(5);
+    cut_mid.push_str("abc");
+    cut_mid.push_str("🌍xy");
+    // Last 5 bytes are [0x9F, 0x8C, 0x8D, b'x', b'y'] -> skips 3 continuation bytes -> "xy".
+    assert_eq!(cut_mid.to_string(), "xy");
+    assert_eq!(cut_mid.into_string(), "xy");
+
+    // Limit smaller than trailing multi-byte character yields empty string.
+    let mut too_small = TailRingBuffer::new(3);
+    too_small.push_str("a🌍");
+    assert_eq!(too_small.to_string(), "");
+    assert_eq!(too_small.into_string(), "");
 }
 
 #[cfg(unix)]

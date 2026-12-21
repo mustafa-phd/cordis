@@ -1,12 +1,13 @@
 //! Yarn Classic install-state reader (`node_modules/.yarn-integrity`, `yarn.lock`,
 //! and bounded concurrent `node_modules` traversal).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Notify;
 
 use crate::files::{CONCURRENCY_LIMIT, Locator, is_missing, posix_join, read_text, resolve_path};
 use crate::readers::{ReaderError, read_root_dependency_names, resolve_hoisted_dep};
@@ -60,15 +61,6 @@ enum BundledDeps {
     List(Vec<String>),
 }
 
-impl BundledDeps {
-    fn includes(&self, name: &str) -> bool {
-        match self {
-            Self::Bool(b) => *b,
-            Self::List(items) => items.iter().any(|item| item == name),
-        }
-    }
-}
-
 #[derive(Clone)]
 enum BundlerRule {
     None,
@@ -109,10 +101,49 @@ struct WalkContext {
     locate: Locator,
     resolved: HashMap<String, HashMap<Option<String>, BTreeSet<String>>>,
     local_names: HashSet<String>,
-    state: Mutex<InstallState>,
-    raw_deps: Option<Mutex<RawDepsList>>,
-    sem: Semaphore,
+    collect_deps: bool,
 }
+
+enum WorkItem {
+    Folder {
+        folder: String,
+        bundler: BundlerRule,
+    },
+    Scope {
+        location: String,
+        bundler: BundlerRule,
+    },
+    Package {
+        location: String,
+        is_symlink: bool,
+        bundler: BundlerRule,
+    },
+}
+
+struct WorkQueue {
+    items: Mutex<VecDeque<WorkItem>>,
+    notify: Notify,
+    active: AtomicUsize,
+    cancelled: AtomicBool,
+}
+
+impl WorkQueue {
+    fn new(initial: VecDeque<WorkItem>) -> Self {
+        Self {
+            items: Mutex::new(initial),
+            notify: Notify::new(),
+            active: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+type WorkerOutput = (Vec<(String, PackageState)>, RawDepsList);
 
 async fn read_yarn_classic_core(
     root: &Path,
@@ -148,16 +179,6 @@ async fn read_yarn_classic_core(
             .insert(url);
     }
 
-    let ctx = Arc::new(WalkContext {
-        root: root.to_path_buf(),
-        locate,
-        resolved,
-        local_names,
-        state: Mutex::new(InstallState::new()),
-        raw_deps: collect_deps.then(|| Mutex::new(Vec::new())),
-        sem: Semaphore::new(CONCURRENCY_LIMIT),
-    });
-
     let folders: BTreeSet<String> = integrity
         .modules_folders
         .unwrap_or_else(|| vec!["node_modules".to_string()])
@@ -165,20 +186,64 @@ async fn read_yarn_classic_core(
         .map(|f| f.replace('\\', "/"))
         .collect();
 
-    let mut handles = Vec::new();
-    for folder in folders {
-        let ctx = Arc::clone(&ctx);
-        handles.push(tokio::spawn(async move {
-            walk_folder(ctx, folder, BundlerRule::None).await
-        }));
+    if folders.is_empty() {
+        return Ok(Some((InstallState::new(), Vec::new())));
     }
-    join_all_tasks(handles).await?;
 
-    let state = std::mem::take(&mut *ctx.state.lock().await);
-    let raw_deps = match ctx.raw_deps {
-        Some(ref deps) => std::mem::take(&mut *deps.lock().await),
-        None => Vec::new(),
-    };
+    let ctx = Arc::new(WalkContext {
+        root: root.to_path_buf(),
+        locate,
+        resolved,
+        local_names,
+        collect_deps,
+    });
+
+    let initial: VecDeque<WorkItem> = folders
+        .into_iter()
+        .map(|folder| WorkItem::Folder {
+            folder,
+            bundler: BundlerRule::None,
+        })
+        .collect();
+    let queue = Arc::new(WorkQueue::new(initial));
+
+    let worker_count = CONCURRENCY_LIMIT.max(1);
+    let mut handles = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let ctx = Arc::clone(&ctx);
+        let queue = Arc::clone(&queue);
+        handles.push(tokio::spawn(async move { run_worker(ctx, queue).await }));
+    }
+
+    let mut first_err: Option<ReaderError> = None;
+    let mut outputs = Vec::with_capacity(handles.len());
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(out)) => outputs.push(out),
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(join_err) => {
+                if first_err.is_none() {
+                    first_err = Some(ReaderError::Io(std::io::Error::other(join_err)));
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    let mut state = InstallState::new();
+    let mut raw_deps = RawDepsList::new();
+    for (local_state, local_deps) in outputs {
+        for (location, pkg) in local_state {
+            state.insert(location, pkg);
+        }
+        raw_deps.extend(local_deps);
+    }
 
     Ok(Some((state, raw_deps)))
 }
@@ -224,40 +289,71 @@ pub async fn read_yarn_classic_graph(root: &Path) -> Result<InstallGraph, Reader
     })
 }
 
-async fn join_all_tasks(
-    handles: Vec<tokio::task::JoinHandle<Result<(), ReaderError>>>,
-) -> Result<(), ReaderError> {
-    let mut first_err: Option<ReaderError> = None;
-    for h in handles {
-        match h.await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
+async fn run_worker(
+    ctx: Arc<WalkContext>,
+    queue: Arc<WorkQueue>,
+) -> Result<WorkerOutput, ReaderError> {
+    let mut local_state: Vec<(String, PackageState)> = Vec::new();
+    let mut local_deps: RawDepsList = Vec::new();
+
+    loop {
+        if queue.cancelled.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Register waiter before inspecting queue + active count to avoid missed wakeups.
+        let notified = queue.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let next_item = {
+            let mut guard = queue.items.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(item) = guard.pop_front() {
+                queue.active.fetch_add(1, Ordering::AcqRel);
+                Some(item)
+            } else if queue.active.load(Ordering::Acquire) == 0 {
+                break;
+            } else {
+                None
+            }
+        };
+
+        let Some(item) = next_item else {
+            notified.await;
+            continue;
+        };
+
+        let result = process_item(&ctx, item, &mut local_state, &mut local_deps).await;
+        match result {
+            Ok(children) => {
+                let pushed = children.len();
+                let should_wake_all = {
+                    let mut guard = queue.items.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.extend(children);
+                    let remaining_active = queue.active.fetch_sub(1, Ordering::AcqRel) - 1;
+                    guard.is_empty() && remaining_active == 0
+                };
+                if pushed == 1 {
+                    queue.notify.notify_one();
+                } else if pushed > 1 || should_wake_all {
+                    queue.notify.notify_waiters();
                 }
             }
-            Err(join_err) => {
-                if first_err.is_none() {
-                    first_err = Some(ReaderError::Io(std::io::Error::other(join_err)));
-                }
+            Err(err) => {
+                queue.active.fetch_sub(1, Ordering::AcqRel);
+                queue.cancel();
+                return Err(err);
             }
         }
     }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+
+    Ok((local_state, local_deps))
 }
 
-async fn read_dir_entries(
-    ctx: &WalkContext,
-    dir_path: &Path,
-) -> Result<Option<Vec<(String, bool)>>, ReaderError> {
-    let _permit = ctx
-        .sem
-        .acquire()
-        .await
-        .map_err(|err| ReaderError::Io(std::io::Error::other(err)))?;
+async fn read_dir_entries(dir_path: &Path) -> Result<Option<Vec<(String, bool)>>, ReaderError> {
     let mut rd = match tokio::fs::read_dir(dir_path).await {
         Ok(rd) => rd,
         Err(err) if is_missing(&err) => return Ok(None),
@@ -276,76 +372,77 @@ async fn read_dir_entries(
     Ok(Some(list))
 }
 
-fn walk_folder(
-    ctx: Arc<WalkContext>,
-    folder: String,
-    bundler: BundlerRule,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ReaderError>> + Send>> {
-    Box::pin(async move {
-        let dir_path = resolve_path(&ctx.root, &folder);
-        let Some(entries) = read_dir_entries(&ctx, &dir_path).await? else {
-            return Ok(());
-        };
-
-        let mut handles = Vec::new();
-        for (name, is_symlink) in entries {
-            if name.starts_with('.') {
-                continue;
+async fn process_item(
+    ctx: &WalkContext,
+    item: WorkItem,
+    local_state: &mut Vec<(String, PackageState)>,
+    local_deps: &mut RawDepsList,
+) -> Result<Vec<WorkItem>, ReaderError> {
+    match item {
+        WorkItem::Folder { folder, bundler } => {
+            let dir_path = resolve_path(&ctx.root, &folder);
+            let Some(entries) = read_dir_entries(&dir_path).await? else {
+                return Ok(Vec::new());
+            };
+            let mut children = Vec::with_capacity(entries.len());
+            for (name, is_symlink) in entries {
+                if name.starts_with('.') {
+                    continue;
+                }
+                let location = posix_join(&folder, &name);
+                if !name.starts_with('@') {
+                    children.push(WorkItem::Package {
+                        location,
+                        is_symlink,
+                        bundler: bundler.clone(),
+                    });
+                } else {
+                    children.push(WorkItem::Scope {
+                        location,
+                        bundler: bundler.clone(),
+                    });
+                }
             }
-            let location = posix_join(&folder, &name);
-            if !name.starts_with('@') {
-                let ctx = Arc::clone(&ctx);
-                let bundler = bundler.clone();
-                handles.push(tokio::spawn(async move {
-                    visit_package(ctx, location, is_symlink, bundler).await
-                }));
-            } else {
-                let ctx = Arc::clone(&ctx);
-                let bundler = bundler.clone();
-                handles.push(tokio::spawn(async move {
-                    let scope_dir = resolve_path(&ctx.root, &location);
-                    let Some(scoped) = read_dir_entries(&ctx, &scope_dir).await? else {
-                        return Ok(());
-                    };
-                    let mut sub = Vec::new();
-                    for (child, child_symlink) in scoped {
-                        let child_loc = posix_join(&location, &child);
-                        let ctx = Arc::clone(&ctx);
-                        let bundler = bundler.clone();
-                        sub.push(tokio::spawn(async move {
-                            visit_package(ctx, child_loc, child_symlink, bundler).await
-                        }));
-                    }
-                    join_all_tasks(sub).await
-                }));
-            }
+            Ok(children)
         }
-
-        join_all_tasks(handles).await
-    })
+        WorkItem::Scope { location, bundler } => {
+            let scope_dir = resolve_path(&ctx.root, &location);
+            let Some(scoped) = read_dir_entries(&scope_dir).await? else {
+                return Ok(Vec::new());
+            };
+            let mut children = Vec::with_capacity(scoped.len());
+            for (child, child_symlink) in scoped {
+                children.push(WorkItem::Package {
+                    location: posix_join(&location, &child),
+                    is_symlink: child_symlink,
+                    bundler: bundler.clone(),
+                });
+            }
+            Ok(children)
+        }
+        WorkItem::Package {
+            location,
+            is_symlink,
+            bundler,
+        } => visit_package(ctx, location, is_symlink, bundler, local_state, local_deps).await,
+    }
 }
 
 async fn visit_package(
-    ctx: Arc<WalkContext>,
+    ctx: &WalkContext,
     location: String,
     is_symlink: bool,
     bundler: BundlerRule,
-) -> Result<(), ReaderError> {
+    local_state: &mut Vec<(String, PackageState)>,
+    local_deps: &mut RawDepsList,
+) -> Result<Vec<WorkItem>, ReaderError> {
     let dir = resolve_path(&ctx.root, &location);
-    let manifest_text = {
-        let _permit = ctx
-            .sem
-            .acquire()
-            .await
-            .map_err(|err| ReaderError::Io(std::io::Error::other(err)))?;
-        match read_text(&dir.join("package.json")).await? {
-            Some(text) => text,
-            None => return Ok(()),
-        }
+    let Some(manifest_text) = read_text(&dir.join("package.json")).await? else {
+        return Ok(Vec::new());
     };
     let key = name_of(&location);
     let (manifest_name, manifest_version, bundle_dependencies, bundled_dependencies) =
-        if let Some(ref raw_deps) = ctx.raw_deps {
+        if ctx.collect_deps {
             let manifest: PackageManifest = crate::json::from_str(&manifest_text)?;
             let dep_names: Vec<String> = {
                 let mut set = BTreeSet::new();
@@ -355,7 +452,7 @@ async fn visit_package(
                 set.into_iter().collect()
             };
             if !dep_names.is_empty() {
-                raw_deps.lock().await.push((location.clone(), dep_names));
+                local_deps.push((location.clone(), dep_names));
             }
             (
                 manifest.name,
@@ -374,19 +471,12 @@ async fn visit_package(
         };
 
     if is_symlink {
-        let link_target = {
-            let _permit = ctx
-                .sem
-                .acquire()
-                .await
-                .map_err(|err| ReaderError::Io(std::io::Error::other(err)))?;
-            tokio::fs::read_link(&dir)
-                .await?
-                .to_string_lossy()
-                .into_owned()
-        };
+        let link_target = tokio::fs::read_link(&dir)
+            .await?
+            .to_string_lossy()
+            .into_owned();
         let realpath = ctx.locate.locate(&location, true).await;
-        ctx.state.lock().await.insert(
+        local_state.push((
             location,
             PackageState {
                 name: manifest_name.unwrap_or(key),
@@ -395,8 +485,8 @@ async fn visit_package(
                 local: true,
                 realpath,
             },
-        );
-        return Ok(());
+        ));
+        return Ok(Vec::new());
     }
 
     let outer = bundler.resolve(&key);
@@ -422,7 +512,7 @@ async fn visit_package(
     };
 
     let realpath = ctx.locate.locate(&location, local).await;
-    ctx.state.lock().await.insert(
+    local_state.push((
         location.clone(),
         PackageState {
             name: manifest_name.unwrap_or(key),
@@ -431,7 +521,7 @@ async fn visit_package(
             local,
             realpath,
         },
-    );
+    ));
 
     let next_bundler = if let Some((outer_res, outer_local)) = outer {
         BundlerRule::Always(outer_res, outer_local)
@@ -454,8 +544,10 @@ async fn visit_package(
         }
     };
 
-    let _ = BundledDeps::includes;
-    walk_folder(ctx, posix_join(&location, "node_modules"), next_bundler).await
+    Ok(vec![WorkItem::Folder {
+        folder: posix_join(&location, "node_modules"),
+        bundler: next_bundler,
+    }])
 }
 
 #[cfg(test)]
@@ -641,6 +733,175 @@ mod tests {
             read_yarn_classic_graph(&dir).await,
             Err(ReaderError::Json(_))
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reads_scoped_packages_and_nested_bundler_inheritance() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-scoped-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("node_modules/.hidden")).unwrap();
+        std::fs::create_dir_all(
+            dir.join("node_modules/@scope/outer/node_modules/bundled/node_modules/deep"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/@scope/outer/node_modules/unbundled"))
+            .unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/all-bundled/node_modules/@sub/pkg"))
+            .unwrap();
+
+        std::fs::write(
+            dir.join("node_modules/.hidden/package.json"),
+            r#"{"name":"hidden","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/.yarn-integrity"),
+            r#"{
+              "modulesFolders": ["node_modules"],
+              "lockfileEntries": {
+                "@scope/outer@^1.0.0": "https://registry.example/outer-1.0.0.tgz#sha1-o",
+                "unbundled@^3.0.0": "https://registry.example/unbundled-3.0.0.tgz#sha1-u",
+                "all-bundled@^2.0.0": "https://registry.example/all-2.0.0.tgz#sha1-a"
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("yarn.lock"),
+            "# yarn lockfile v1\n\n\"@scope/outer@^1.0.0\":\n  version \"1.0.0\"\n\nunbundled@^3.0.0:\n  version \"3.0.0\"\n\nall-bundled@^2.0.0:\n  version \"2.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/@scope/outer/package.json"),
+            r#"{"name":"@scope/outer","version":"1.0.0","bundleDependencies":["bundled"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/@scope/outer/node_modules/bundled/package.json"),
+            r#"{"name":"bundled","version":"0.2.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(
+                "node_modules/@scope/outer/node_modules/bundled/node_modules/deep/package.json",
+            ),
+            r#"{"name":"deep","version":"0.3.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/@scope/outer/node_modules/unbundled/package.json"),
+            r#"{"name":"unbundled","version":"3.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/all-bundled/package.json"),
+            r#"{"name":"all-bundled","version":"2.0.0","bundledDependencies":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/all-bundled/node_modules/@sub/pkg/package.json"),
+            r#"{"name":"@sub/pkg","version":"0.4.0"}"#,
+        )
+        .unwrap();
+
+        let state = read_yarn_classic_state(&dir).await.unwrap();
+        assert!(!state.contains_key("node_modules/.hidden"));
+        assert_eq!(
+            state["node_modules/@scope/outer"].resolution,
+            "1.0.0 https://registry.example/outer-1.0.0.tgz#sha1-o"
+        );
+        // Selected bundler rule applies to `bundled`...
+        assert_eq!(
+            state["node_modules/@scope/outer/node_modules/bundled"].resolution,
+            "bundled@0.2.0 1.0.0 https://registry.example/outer-1.0.0.tgz#sha1-o"
+        );
+        // ...and upgrades to Always for transitive children of `bundled`.
+        assert_eq!(
+            state["node_modules/@scope/outer/node_modules/bundled/node_modules/deep"].resolution,
+            "deep@0.3.0 1.0.0 https://registry.example/outer-1.0.0.tgz#sha1-o"
+        );
+        // Non-selected sibling uses normal lockfile resolution.
+        assert_eq!(
+            state["node_modules/@scope/outer/node_modules/unbundled"].resolution,
+            "3.0.0 https://registry.example/unbundled-3.0.0.tgz#sha1-u"
+        );
+        // `bundledDependencies: true` selects all nested packages including scoped ones.
+        assert_eq!(
+            state["node_modules/all-bundled/node_modules/@sub/pkg"].resolution,
+            "@sub/pkg@0.4.0 2.0.0 https://registry.example/all-2.0.0.tgz#sha1-a"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handles_symlinked_packages_without_recursing() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-symlink-{}-{seq}",
+            std::process::id()
+        ));
+        let linked_target = dir.join("packages/linked");
+        std::fs::create_dir_all(linked_target.join("node_modules/nested-inside-link")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(
+            dir.join("node_modules/.yarn-integrity"),
+            r#"{"modulesFolders":["node_modules"],"lockfileEntries":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            linked_target.join("package.json"),
+            r#"{"name":"linked","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            linked_target.join("node_modules/nested-inside-link/package.json"),
+            r#"{"name":"nested-inside-link","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&linked_target, dir.join("node_modules/linked")).unwrap();
+
+        let state = read_yarn_classic_state(&dir).await.unwrap();
+        let pkg = &state["node_modules/linked"];
+        assert_eq!(pkg.name, "linked");
+        assert_eq!(pkg.version, None);
+        assert!(pkg.local);
+        assert_eq!(pkg.resolution, format!("link:{}", linked_target.display()));
+        assert!(!state.contains_key("node_modules/linked/node_modules/nested-inside-link"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handles_empty_and_missing_modules_folders() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-empty-folders-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(
+            dir.join("node_modules/.yarn-integrity"),
+            r#"{"modulesFolders":[],"lockfileEntries":{}}"#,
+        )
+        .unwrap();
+
+        let empty_state = read_yarn_classic_state(&dir).await.unwrap();
+        assert!(empty_state.is_empty());
+
+        std::fs::write(
+            dir.join("node_modules/.yarn-integrity"),
+            r#"{"modulesFolders":["nonexistent_modules"],"lockfileEntries":{}}"#,
+        )
+        .unwrap();
+        let missing_state = read_yarn_classic_state(&dir).await.unwrap();
+        assert!(missing_state.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

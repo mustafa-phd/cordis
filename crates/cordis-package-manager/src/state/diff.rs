@@ -6,30 +6,83 @@ use super::types::{
     InstallState, PackageChange, PackageState, RawPackageChange, RawStateDiff, StateDiff,
 };
 
+fn is_updated(before: &PackageState, after: &PackageState) -> bool {
+    after.local || before.resolution != after.resolution || before.realpath != after.realpath
+}
+
 /// Compute the deterministic diff between two install states, resolving each location
 /// relative to `root`.
 pub fn diff_state_with_root(root: &Path, before: &InstallState, after: &InstallState) -> StateDiff {
-    let before_vec: Vec<(String, PackageState)> =
-        before.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let after_vec: Vec<(String, PackageState)> =
-        after.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let raw = diff_state(before_vec, after_vec);
-    let convert = |items: Vec<RawPackageChange>| -> Vec<PackageChange> {
-        items
-            .into_iter()
-            .map(|c| PackageChange {
-                name: c.name,
-                path: root.join(&c.location),
-                before: c.before,
-                after: c.after,
-            })
-            .collect()
+    let mut before_iter = before.iter().peekable();
+    let mut after_iter = after.iter().peekable();
+
+    let mut diff = StateDiff {
+        added: Vec::new(),
+        removed: Vec::new(),
+        updated: Vec::new(),
     };
-    StateDiff {
-        added: convert(raw.added),
-        removed: convert(raw.removed),
-        updated: convert(raw.updated),
+
+    loop {
+        match (before_iter.peek(), after_iter.peek()) {
+            (Some(&(bk, _)), Some(&(ak, _))) => match bk.cmp(ak) {
+                Ordering::Less => {
+                    let (location, before_pkg) = before_iter.next().unwrap();
+                    diff.removed.push(PackageChange {
+                        name: name_of(location),
+                        path: root.join(location),
+                        before: Some(before_pkg.clone()),
+                        after: None,
+                    });
+                }
+                Ordering::Greater => {
+                    let (location, after_pkg) = after_iter.next().unwrap();
+                    diff.added.push(PackageChange {
+                        name: name_of(location),
+                        path: root.join(location),
+                        before: None,
+                        after: Some(after_pkg.clone()),
+                    });
+                }
+                Ordering::Equal => {
+                    let (location, before_pkg) = before_iter.next().unwrap();
+                    let (_, after_pkg) = after_iter.next().unwrap();
+                    if is_updated(before_pkg, after_pkg) {
+                        diff.updated.push(PackageChange {
+                            name: name_of(location),
+                            path: root.join(location),
+                            before: Some(before_pkg.clone()),
+                            after: Some(after_pkg.clone()),
+                        });
+                    }
+                }
+            },
+            (Some(_), None) => {
+                for (location, before_pkg) in before_iter {
+                    diff.removed.push(PackageChange {
+                        name: name_of(location),
+                        path: root.join(location),
+                        before: Some(before_pkg.clone()),
+                        after: None,
+                    });
+                }
+                break;
+            }
+            (None, Some(_)) => {
+                for (location, after_pkg) in after_iter {
+                    diff.added.push(PackageChange {
+                        name: name_of(location),
+                        path: root.join(location),
+                        before: None,
+                        after: Some(after_pkg.clone()),
+                    });
+                }
+                break;
+            }
+            (None, None) => break,
+        }
     }
+
+    diff
 }
 
 /// Sort entries by location key and deduplicate equal keys keeping the last value
@@ -93,10 +146,7 @@ pub fn diff_state(
                 Ordering::Equal => {
                     let (location, before_pkg) = before_iter.next().unwrap();
                     let (_, after_pkg) = after_iter.next().unwrap();
-                    if after_pkg.local
-                        || before_pkg.resolution != after_pkg.resolution
-                        || before_pkg.realpath != after_pkg.realpath
-                    {
+                    if is_updated(&before_pkg, &after_pkg) {
                         let name = name_of(&location);
                         diff.updated.push(RawPackageChange {
                             location,

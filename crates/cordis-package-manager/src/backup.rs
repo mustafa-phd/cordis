@@ -2,6 +2,8 @@
 //! atomic temp-file renames, BLAKE3 digest verification, and a verifiable audit ledger.
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -16,7 +18,52 @@ use crate::files::{is_missing, realpath, resolve_path};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const MAX_TEMP_ATTEMPTS: usize = 64;
 const BACKUP_LEDGER_DOMAIN: &[u8] = b"cordis:package-manager:backup:v1\0";
+
+fn random_u48() -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
+    hasher.finish() & ((1u64 << 48) - 1)
+}
+
+async fn open_staging_file(
+    target: &Path,
+    #[cfg(unix)] mode: Option<u32>,
+) -> io::Result<(PathBuf, tokio::fs::File)> {
+    let mut last_err = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let id = random_u48();
+        let mut temp_name = target.as_os_str().to_os_string();
+        temp_name.push(format!(".{id:012x}.tmp"));
+        let temp = PathBuf::from(temp_name);
+
+        let mut open = tokio::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            open.custom_flags(libc::O_NOFOLLOW);
+            if let Some(mode) = mode {
+                open.mode(mode);
+            }
+        }
+
+        match open.open(&temp).await {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique staging file",
+        )
+    }))
+}
 
 #[derive(Debug, Clone)]
 struct Snapshot {
@@ -307,29 +354,32 @@ impl FileBackup {
                 tokio::fs::create_dir_all(parent).await?;
             }
 
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let mut temp_name = target.as_os_str().to_os_string();
-            temp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
-            let temp = PathBuf::from(temp_name);
+            let (temp, mut f) = open_staging_file(
+                &target,
+                #[cfg(unix)]
+                file.mode,
+            )
+            .await?;
 
-            let mut open = tokio::fs::OpenOptions::new();
-            open.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            if let Some(mode) = file.mode {
-                open.mode(mode);
+            let commit_res: io::Result<()> = async {
+                f.write_all(content).await?;
+                f.flush().await?;
+                #[cfg(unix)]
+                if let Some(mode) = file.mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    f.set_permissions(std::fs::Permissions::from_mode(mode))
+                        .await?;
+                }
+                drop(f);
+                tokio::fs::rename(&temp, &target).await?;
+                Ok(())
             }
-            let mut f = open.open(&temp).await?;
-            f.write_all(content).await?;
-            f.flush().await?;
-            drop(f);
+            .await;
 
-            #[cfg(unix)]
-            if let Some(mode) = file.mode {
-                use std::os::unix::fs::PermissionsExt;
-                tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode)).await?;
+            if let Err(err) = commit_res {
+                let _ = remove_if_exists(&temp).await;
+                return Err(err);
             }
-
-            tokio::fs::rename(&temp, &target).await?;
 
             // Verify on-disk restored content matches the recorded BLAKE3 digest.
             let restored_bytes = tokio::fs::read(&target).await?;
@@ -583,6 +633,108 @@ mod tests {
         ));
         let err = backup.restore().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_ignores_preplanted_predictable_temp_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("symlink-temp-attack");
+        let target = dir.join(".npmrc");
+        let canary = dir.join("canary.txt");
+
+        tokio::fs::write(&target, b"original-secret\n")
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+            .await
+            .unwrap();
+        tokio::fs::write(&canary, b"do-not-touch\n").await.unwrap();
+        tokio::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o640))
+            .await
+            .unwrap();
+
+        let backup = FileBackup::create([&target]).await.unwrap();
+        tokio::fs::write(&target, b"mutated\n").await.unwrap();
+
+        // Pre-plant symlinks at predictable sibling `<target>.<pid>.<seq>.tmp` paths.
+        let pid = std::process::id();
+        let seq_base = TEMP_SEQ.load(Ordering::Relaxed);
+        for seq in seq_base..seq_base + 16 {
+            let mut link_name = target.as_os_str().to_os_string();
+            link_name.push(format!(".{pid}.{seq}.tmp"));
+            tokio::fs::symlink(&canary, PathBuf::from(link_name))
+                .await
+                .unwrap();
+        }
+
+        backup.restore().await.unwrap();
+
+        assert_eq!(
+            tokio::fs::read_to_string(&target).await.unwrap(),
+            "original-secret\n"
+        );
+        assert_eq!(
+            tokio::fs::metadata(&target)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // Canary content and permissions must remain untouched.
+        assert_eq!(
+            tokio::fs::read_to_string(&canary).await.unwrap(),
+            "do-not-touch\n"
+        );
+        assert_eq!(
+            tokio::fs::metadata(&canary)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_removes_staging_file_when_rename_fails() {
+        let dir = temp_dir("rename-fail-cleanup");
+        let target = dir.join("package.json");
+        tokio::fs::write(&target, b"{\"name\":\"cordis\"}\n")
+            .await
+            .unwrap();
+
+        let backup = FileBackup::create([&target]).await.unwrap();
+
+        // Replace target with a non-empty directory so `rename(&temp, &target)` fails.
+        tokio::fs::remove_file(&target).await.unwrap();
+        tokio::fs::create_dir_all(target.join("nested"))
+            .await
+            .unwrap();
+
+        let err = backup.restore().await.unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut leftover_tmp = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") {
+                leftover_tmp.push(name);
+            }
+        }
+        assert!(
+            leftover_tmp.is_empty(),
+            "expected no leftover staging files, found: {leftover_tmp:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
