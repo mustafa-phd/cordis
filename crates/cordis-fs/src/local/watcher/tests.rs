@@ -1,0 +1,655 @@
+use cordis_core::lock::lock;
+use std::error::Error as _;
+use std::io;
+
+use crate::{WatchFilter, WatchOptions};
+use notify::event::{AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind};
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant as StdInstant};
+
+use crate::{FsError, FsErrorCode, WatchEvent, WatchEventKind, Watcher};
+use notify::{Config, Event, EventKind, RecursiveMode};
+use url::Url;
+
+use super::debounce::{DebounceQueue, run_event_loop};
+use super::error::{
+    classify_notify_error, compile_filter, notify_error_to_fs_error, passes_filter,
+};
+use super::processor::{EventProcessor, WatchMsg};
+use super::registry::{OsWatcher, WatchRegistry, register_dir_tree, unwatch_dir_tree};
+use super::session::watch_path;
+use super::{map_event_kind, merge_event_kind};
+
+#[test]
+fn classify_notify_error_maps_known_and_io_variants() {
+    assert_eq!(
+        classify_notify_error(&notify::ErrorKind::PathNotFound),
+        FsErrorCode::NotFound
+    );
+    assert_eq!(
+        classify_notify_error(&notify::ErrorKind::MaxFilesWatch),
+        FsErrorCode::Busy
+    );
+    assert_eq!(
+        classify_notify_error(&notify::ErrorKind::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ))),
+        FsErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        classify_notify_error(&notify::ErrorKind::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "not found",
+        ))),
+        FsErrorCode::NotFound
+    );
+    assert_eq!(
+        classify_notify_error(&notify::ErrorKind::Io(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "busy",
+        ))),
+        FsErrorCode::Busy
+    );
+    assert_eq!(
+        classify_notify_error(&notify::ErrorKind::WatchNotFound),
+        FsErrorCode::Unknown
+    );
+    assert_eq!(
+        classify_notify_error(&notify::ErrorKind::InvalidConfig(Config::default())),
+        FsErrorCode::Unknown
+    );
+    assert_eq!(
+        classify_notify_error(&notify::ErrorKind::Generic("unexpected".to_owned())),
+        FsErrorCode::Unknown
+    );
+}
+
+#[test]
+fn notify_error_to_fs_error_attaches_url_and_cause() {
+    let url = Url::parse("file:///workspace/watched").unwrap();
+    let notify_err = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+    let expected_msg = notify_err.to_string();
+
+    let fs_err = notify_error_to_fs_error(notify_err, &url);
+    assert_eq!(fs_err.code, FsErrorCode::Busy);
+    assert_eq!(fs_err.url(), Some(&url));
+    assert_eq!(fs_err.message, expected_msg);
+    assert!(fs_err.cause().is_some());
+    assert!(fs_err.source().is_some());
+    assert!(fs_err.to_string().contains(url.as_str()));
+}
+
+#[test]
+fn watch_path_missing_target_returns_not_found_with_url_and_cause() {
+    let missing = std::env::temp_dir()
+        .join(format!("cordis-missing-watch-{}", std::process::id()))
+        .join("nonexistent.txt");
+    let url = Url::from_file_path(&missing).unwrap();
+    let watcher = Arc::new(Watcher::new(url.clone(), WatchOptions::default()));
+
+    let err = match watch_path(watcher, missing) {
+        Ok(disposer) => {
+            disposer();
+            panic!("expected watching a nonexistent path to fail");
+        }
+        Err(err) => err,
+    };
+    assert_eq!(err.code, FsErrorCode::NotFound);
+    assert_eq!(err.url(), Some(&url));
+    assert!(err.cause().is_some());
+    assert!(err.to_string().contains(url.as_str()));
+}
+
+#[test]
+fn passes_filter_handles_trailing_negated_patterns_and_custom_predicates() {
+    let patterns = compile_filter(&WatchFilter::Patterns(vec![
+        "**".to_owned(),
+        "!node_modules".to_owned(),
+    ]))
+    .unwrap();
+    assert!(!passes_filter(&patterns, "node_modules", true));
+    assert!(!passes_filter(
+        &patterns,
+        "node_modules/pkg/index.js",
+        false
+    ));
+    assert!(passes_filter(&patterns, "src/index.ts", false));
+
+    let predicate = compile_filter(&WatchFilter::Predicate(Arc::new(|rel, is_dir| {
+        !(is_dir && rel == "ignored")
+    })))
+    .unwrap();
+    assert!(!passes_filter(&predicate, "ignored", true));
+    assert!(!passes_filter(&predicate, "ignored/nested/file.txt", false));
+    assert!(passes_filter(&predicate, "kept/nested/file.txt", false));
+}
+
+#[test]
+fn map_event_kind_maps_create_modify_remove_and_any() {
+    assert_eq!(
+        map_event_kind(&EventKind::Create(CreateKind::File)),
+        Some(WatchEventKind::Create)
+    );
+    assert_eq!(
+        map_event_kind(&EventKind::Modify(ModifyKind::Data(DataChange::Content))),
+        Some(WatchEventKind::Modify)
+    );
+    assert_eq!(
+        map_event_kind(&EventKind::Remove(RemoveKind::File)),
+        Some(WatchEventKind::Remove)
+    );
+    assert_eq!(map_event_kind(&EventKind::Any), Some(WatchEventKind::Any));
+    assert_eq!(map_event_kind(&EventKind::Access(AccessKind::Any)), None);
+    assert_eq!(map_event_kind(&EventKind::Other), None);
+}
+
+#[test]
+fn merge_event_kind_preserves_most_significant_transition() {
+    assert_eq!(
+        merge_event_kind(WatchEventKind::Create, WatchEventKind::Modify),
+        WatchEventKind::Create
+    );
+    assert_eq!(
+        merge_event_kind(WatchEventKind::Modify, WatchEventKind::Remove),
+        WatchEventKind::Remove
+    );
+    assert_eq!(
+        merge_event_kind(WatchEventKind::Create, WatchEventKind::Remove),
+        WatchEventKind::Remove
+    );
+    assert_eq!(
+        merge_event_kind(WatchEventKind::Remove, WatchEventKind::Create),
+        WatchEventKind::Create
+    );
+    assert_eq!(
+        merge_event_kind(WatchEventKind::Modify, WatchEventKind::Modify),
+        WatchEventKind::Modify
+    );
+    assert_eq!(
+        merge_event_kind(WatchEventKind::Any, WatchEventKind::Modify),
+        WatchEventKind::Modify
+    );
+    assert_eq!(
+        merge_event_kind(WatchEventKind::Modify, WatchEventKind::Any),
+        WatchEventKind::Modify
+    );
+    assert_eq!(
+        merge_event_kind(WatchEventKind::CreateDir, WatchEventKind::RemoveDir),
+        WatchEventKind::RemoveDir
+    );
+    assert_eq!(
+        merge_event_kind(WatchEventKind::RemoveDir, WatchEventKind::CreateDir),
+        WatchEventKind::CreateDir
+    );
+}
+
+type SharedPathLog = Arc<Mutex<Vec<PathBuf>>>;
+type SharedFailMap = Arc<Mutex<HashMap<PathBuf, notify::ErrorKind>>>;
+
+struct MockOsWatcher {
+    watched: SharedPathLog,
+    unwatched: SharedPathLog,
+    fail_watch: SharedFailMap,
+}
+
+impl MockOsWatcher {
+    fn new() -> (Self, SharedPathLog, SharedPathLog, SharedFailMap) {
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let unwatched = Arc::new(Mutex::new(Vec::new()));
+        let fail_watch = Arc::new(Mutex::new(HashMap::new()));
+        (
+            Self {
+                watched: Arc::clone(&watched),
+                unwatched: Arc::clone(&unwatched),
+                fail_watch: Arc::clone(&fail_watch),
+            },
+            watched,
+            unwatched,
+            fail_watch,
+        )
+    }
+}
+
+impl OsWatcher for MockOsWatcher {
+    fn watch(&mut self, path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+        if let Some(kind) = lock(&self.fail_watch).get(path) {
+            let err_kind = match kind {
+                notify::ErrorKind::MaxFilesWatch => notify::ErrorKind::MaxFilesWatch,
+                notify::ErrorKind::PathNotFound => notify::ErrorKind::PathNotFound,
+                _ => notify::ErrorKind::Generic("mock watch failure".to_owned()),
+            };
+            return Err(notify::Error::new(err_kind));
+        }
+        lock(&self.watched).push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        lock(&self.unwatched).push(path.to_path_buf());
+        Ok(())
+    }
+}
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-watcher-unit-{label}-{}-{id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(&dir).unwrap()
+}
+
+#[test]
+fn debounce_queue_handles_10000_event_burst_without_quadratic_scans() {
+    let mut queue = DebounceQueue::default();
+    let base = StdInstant::now();
+
+    // Push 10,000 events across 5,000 paths (2 coalesced updates per path)
+    for i in 0..5_000usize {
+        let path = PathBuf::from(format!("/workspace/file_{i}.txt"));
+        let url = Url::parse(&format!("file:///workspace/file_{i}.txt")).unwrap();
+        queue.push(
+            path.clone(),
+            WatchEvent {
+                url: url.clone(),
+                kind: WatchEventKind::Create,
+            },
+            base + Duration::from_millis(10 + (i % 50) as u64),
+        );
+        queue.push(
+            path,
+            WatchEvent {
+                url,
+                kind: WatchEventKind::Modify,
+            },
+            base + Duration::from_millis(60 + (i % 50) as u64),
+        );
+    }
+
+    assert_eq!(queue.len(), 5_000);
+    // Earliest valid deadline is base + 60ms (stale 10ms entries are skipped lazily)
+    assert_eq!(
+        queue.peek_deadline(),
+        Some(base + Duration::from_millis(60))
+    );
+
+    // Pop half at base + 84ms
+    let mut ready = Vec::new();
+    queue.pop_expired(base + Duration::from_millis(84), &mut ready);
+    assert_eq!(ready.len(), 2_500);
+    assert!(ready.iter().all(|ev| ev.kind == WatchEventKind::Create));
+
+    // Pop remainder at base + 120ms
+    queue.pop_expired(base + Duration::from_millis(120), &mut ready);
+    assert_eq!(ready.len(), 5_000);
+    assert_eq!(queue.len(), 0);
+    assert_eq!(queue.peek_deadline(), None);
+
+    // Every unique path was emitted exactly once
+    let unique_urls: HashSet<Url> = ready.into_iter().map(|ev| ev.url).collect();
+    assert_eq!(unique_urls.len(), 5_000);
+}
+
+#[test]
+fn unwatch_dir_tree_touches_only_removed_subtree_among_1000_siblings() {
+    let (mock, _watched, unwatched, _fail) = MockOsWatcher::new();
+    let mut registry = WatchRegistry::new(Box::new(mock));
+
+    let root = PathBuf::from("/workspace");
+    registry
+        .register_dir(root.clone(), root.clone(), None)
+        .unwrap();
+
+    for i in 0..1_000usize {
+        let sib = root.join(format!("sib_{i:04}"));
+        registry
+            .register_dir(sib.clone(), sib, Some(&root))
+            .unwrap();
+    }
+
+    let target = root.join("sib_0500");
+    for c in 0..5usize {
+        let child = target.join(format!("child_{c}"));
+        registry
+            .register_dir(child.clone(), child, Some(&target))
+            .unwrap();
+    }
+
+    assert_eq!(registry.watched_logical_dirs().len(), 1 + 1_000 + 5);
+
+    assert!(unwatch_dir_tree(&mut registry, &target));
+
+    let unwatched_list = lock(&unwatched).clone();
+    assert_eq!(
+        unwatched_list.len(),
+        6,
+        "expected only target + 5 children to be unwatched, got {}",
+        unwatched_list.len()
+    );
+    assert!(unwatched_list.contains(&target));
+    for c in 0..5usize {
+        assert!(unwatched_list.contains(&target.join(format!("child_{c}"))));
+    }
+    assert_eq!(registry.watched_logical_dirs().len(), 1 + 999);
+    assert!(!registry.watched_logical_dirs().contains(&target));
+    assert!(
+        registry
+            .watched_logical_dirs()
+            .contains(&root.join("sib_0499"))
+    );
+    assert!(
+        registry
+            .watched_logical_dirs()
+            .contains(&root.join("sib_0501"))
+    );
+}
+
+#[test]
+fn register_dir_tree_propagates_max_files_watch_error_for_subdir_and_fails_fast_on_root() {
+    let root = make_temp_dir("max-watch");
+    let ok_dir = root.join("ok");
+    let fail_dir = root.join("overflow");
+    std::fs::create_dir_all(&ok_dir).unwrap();
+    std::fs::create_dir_all(&fail_dir).unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url.clone(), WatchOptions::default()));
+    let errors = Arc::new(Mutex::new(Vec::<FsError>::new()));
+    let err_cb = Arc::clone(&errors);
+    let _unsub = watcher.on_error(move |err| lock(&err_cb).push(err));
+
+    let (mock, _watched, _unwatched, fail_watch) = MockOsWatcher::new();
+    lock(&fail_watch).insert(fail_dir.clone(), notify::ErrorKind::MaxFilesWatch);
+
+    let mut registry = WatchRegistry::new(Box::new(mock));
+    let stop_flag = AtomicBool::new(false);
+    register_dir_tree(
+        &mut registry,
+        &root,
+        &root,
+        None,
+        None,
+        &watcher,
+        true,
+        false,
+        &stop_flag,
+    )
+    .unwrap();
+
+    let captured = lock(&errors).clone();
+    assert_eq!(captured.len(), 1, "expected 1 subdir error: {captured:?}");
+    assert_eq!(captured[0].code, FsErrorCode::Busy);
+    assert_eq!(
+        captured[0].url(),
+        Some(&Url::from_directory_path(&fail_dir).unwrap())
+    );
+    assert!(registry.watched_logical_dirs().contains(&ok_dir));
+    assert!(!registry.watched_logical_dirs().contains(&fail_dir));
+
+    // Fail fast on root when strict_start is true
+    let (mock_root, _w, _u, fail_root) = MockOsWatcher::new();
+    lock(&fail_root).insert(root.clone(), notify::ErrorKind::MaxFilesWatch);
+    let mut reg_root = WatchRegistry::new(Box::new(mock_root));
+    let err = register_dir_tree(
+        &mut reg_root,
+        &root,
+        &root,
+        None,
+        None,
+        &watcher,
+        true,
+        false,
+        &stop_flag,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::Busy);
+    assert_eq!(err.url(), Some(&root_url));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn register_dir_tree_propagates_permission_denied_for_unreadable_subdir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Skip if running as root (UID 0 bypasses 0o000 permissions).
+    if crate::local::sys::is_root() {
+        return;
+    }
+
+    let root = make_temp_dir("unreadable");
+    let secret = root.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+    let errors = Arc::new(Mutex::new(Vec::<FsError>::new()));
+    let err_cb = Arc::clone(&errors);
+    let _unsub = watcher.on_error(move |err| lock(&err_cb).push(err));
+
+    let (mock, _w, _u, _f) = MockOsWatcher::new();
+    let mut registry = WatchRegistry::new(Box::new(mock));
+    let stop_flag = AtomicBool::new(false);
+    register_dir_tree(
+        &mut registry,
+        &root,
+        &root,
+        None,
+        None,
+        &watcher,
+        true,
+        false,
+        &stop_flag,
+    )
+    .unwrap();
+
+    // Restore permissions before assertions so cleanup always succeeds
+    let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let captured = lock(&errors).clone();
+    assert_eq!(
+        captured.len(),
+        1,
+        "expected PermissionDenied error for unreadable subdir: {captured:?}"
+    );
+    assert_eq!(captured[0].code, FsErrorCode::PermissionDenied);
+    assert_eq!(
+        captured[0].url(),
+        Some(&Url::from_directory_path(&secret).unwrap())
+    );
+}
+
+#[test]
+fn overflow_flag_emits_coalesced_busy_error_in_event_loop() {
+    let root = make_temp_dir("overflow-loop");
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url.clone(), WatchOptions::default()));
+    let errors = Arc::new(Mutex::new(Vec::<FsError>::new()));
+    let err_cb = Arc::clone(&errors);
+    let _unsub = watcher.on_error(move |err| lock(&err_cb).push(err));
+
+    let (mock, _w, _u, _f) = MockOsWatcher::new();
+    let registry = Arc::new(Mutex::new(WatchRegistry::new(Box::new(mock))));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let processor = EventProcessor {
+        watcher: Arc::clone(&watcher),
+        registry,
+        canonical_root: root.clone(),
+        target_file: root.clone(),
+        is_file: false,
+        keep: None,
+        stop_flag: Arc::clone(&stop_flag),
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<WatchMsg>(1);
+    let overflow = Arc::new(AtomicBool::new(true));
+    tx.try_send(WatchMsg::Dispose).unwrap();
+
+    run_event_loop(processor, rx, None, overflow, stop_flag);
+
+    let captured = lock(&errors).clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].code, FsErrorCode::Busy);
+    assert_eq!(captured[0].url(), Some(&root_url));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn event_processor_drops_directory_modify_events_in_dir_and_file_modes() {
+    let root = make_temp_dir("drop-dir-modify");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+    let (mock, _w, _u, _f) = MockOsWatcher::new();
+    let mut reg = WatchRegistry::new(Box::new(mock));
+    reg.register_dir(root.clone(), root.clone(), None).unwrap();
+    reg.register_dir(sub.clone(), sub.clone(), Some(&root))
+        .unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // Directory watch mode
+    let dir_processor = EventProcessor {
+        watcher: Arc::clone(&watcher),
+        registry: Arc::clone(&registry),
+        canonical_root: root.clone(),
+        target_file: root.clone(),
+        is_file: false,
+        keep: None,
+        stop_flag: Arc::clone(&stop_flag),
+    };
+    let modify_dir = Event::new(EventKind::Modify(ModifyKind::Metadata(
+        notify::event::MetadataKind::Any,
+    )))
+    .add_path(sub.clone());
+    assert!(dir_processor.process(modify_dir).is_empty());
+
+    let any_dir = Event::new(EventKind::Any).add_path(sub.clone());
+    assert!(dir_processor.process(any_dir).is_empty());
+
+    // Single-file watch mode targeting a path that is a directory
+    let file_processor = EventProcessor {
+        watcher,
+        registry,
+        canonical_root: root.clone(),
+        target_file: sub.clone(),
+        is_file: true,
+        keep: None,
+        stop_flag,
+    };
+    let modify_target_dir = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(sub);
+    assert!(file_processor.process(modify_target_dir).is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn watch_registry_refcounts_shared_canonical_symlink_targets() {
+    let (mock, watched, unwatched, _fail) = MockOsWatcher::new();
+    let mut registry = WatchRegistry::new(Box::new(mock));
+
+    let root = PathBuf::from("/workspace");
+    let target = PathBuf::from("/external/shared");
+    let alias1 = root.join("alias1");
+    let alias2 = root.join("alias2");
+
+    registry
+        .register_dir(root.clone(), root.clone(), None)
+        .unwrap();
+    registry
+        .register_dir(alias1.clone(), target.clone(), Some(&root))
+        .unwrap();
+    registry
+        .register_dir(alias2.clone(), target.clone(), Some(&root))
+        .unwrap();
+
+    // OS watch on `target` was registered only ONCE despite 2 logical aliases
+    assert_eq!(lock(&watched).iter().filter(|p| *p == &target).count(), 1);
+    assert_eq!(registry.watched_canonical_dirs().len(), 2);
+
+    // Events on `/external/shared/a.txt` fan out to BOTH logical aliases in O(1)
+    let mapped = registry.map_canonical_event_path(&target.join("a.txt"));
+    assert_eq!(mapped.len(), 2);
+    assert!(mapped.contains(&alias1.join("a.txt")));
+    assert!(mapped.contains(&alias2.join("a.txt")));
+
+    // Removing first alias decrements refcount to 1 without unwatching OS handle
+    assert!(unwatch_dir_tree(&mut registry, &alias1));
+    assert!(lock(&unwatched).is_empty());
+    assert!(registry.watched_canonical_dirs().contains(&target));
+
+    // Removing second alias drops refcount to 0 and unwatches OS handle
+    assert!(unwatch_dir_tree(&mut registry, &alias2));
+    assert_eq!(lock(&unwatched).as_slice(), &[target]);
+    assert!(
+        !registry
+            .watched_canonical_dirs()
+            .contains(&PathBuf::from("/external/shared"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn register_dir_tree_terminates_immediately_on_cyclic_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let root = make_temp_dir("cyclic-symlinks");
+    let dir_a = root.join("a");
+    let dir_b = root.join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    // Self-cycle, root-cycle, and mutual cycle
+    symlink(&root, dir_a.join("to_root")).unwrap();
+    symlink(&dir_a, dir_a.join("to_self")).unwrap();
+    symlink(&dir_b, dir_a.join("to_b")).unwrap();
+    symlink(&dir_a, dir_b.join("to_a")).unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+    let (mock, watched, _unwatched, _fail) = MockOsWatcher::new();
+    let mut registry = WatchRegistry::new(Box::new(mock));
+    let stop_flag = AtomicBool::new(false);
+
+    register_dir_tree(
+        &mut registry,
+        &root,
+        &root,
+        None,
+        None,
+        &watcher,
+        true,
+        false,
+        &stop_flag,
+    )
+    .unwrap();
+
+    // Each canonical directory (`root`, `dir_a`, `dir_b`) must be OS-watched exactly once
+    let watched_list = lock(&watched).clone();
+    let unique_watched: HashSet<PathBuf> = watched_list.iter().cloned().collect();
+    assert_eq!(
+        watched_list.len(),
+        unique_watched.len(),
+        "duplicate OS watches registered: {watched_list:?}"
+    );
+    assert!(unique_watched.contains(&root));
+    assert!(unique_watched.contains(&dir_a));
+    assert!(unique_watched.contains(&dir_b));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1,0 +1,287 @@
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use notify::{Event, EventKind};
+use url::Url;
+
+use crate::{FsErrorCode, WatchEvent, WatchEventKind, Watcher};
+
+use super::super::error::{Operation, classify_io_error, to_fs_error};
+use super::error::{
+    CompiledFilter, is_non_regular_special, is_temporary_path, passes_filter, path_to_dir_url,
+    relative_posix,
+};
+use super::map_event_kind;
+use super::registry::{WatchRegistry, register_dir_tree, unwatch_dir_tree};
+
+pub(super) enum WatchMsg {
+    Event(Event),
+    Error(notify::Error),
+    Dispose,
+}
+
+pub(super) struct EventProcessor {
+    pub(super) watcher: Arc<Watcher>,
+    pub(super) registry: Arc<Mutex<WatchRegistry>>,
+    pub(super) canonical_root: PathBuf,
+    pub(super) target_file: PathBuf,
+    pub(super) is_file: bool,
+    pub(super) keep: Option<CompiledFilter>,
+    pub(super) stop_flag: Arc<AtomicBool>,
+}
+
+impl EventProcessor {
+    pub(super) fn process(&self, event: Event) -> Vec<(PathBuf, WatchEvent)> {
+        let Some(kind) = map_event_kind(&event.kind) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+
+        for raw_path in event.paths {
+            if self.stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if self.is_file {
+                if raw_path != self.target_file {
+                    continue;
+                }
+                if is_non_regular_special(&raw_path) {
+                    continue;
+                }
+                // Drop directory change events even in single-file watch mode.
+                if let Ok(meta) = std::fs::metadata(&raw_path) {
+                    if meta.is_dir() {
+                        let dir_kind = match kind {
+                            WatchEventKind::Create => WatchEventKind::CreateDir,
+                            WatchEventKind::Remove => WatchEventKind::RemoveDir,
+                            WatchEventKind::Modify
+                            | WatchEventKind::Any
+                            | WatchEventKind::CreateDir
+                            | WatchEventKind::RemoveDir => continue,
+                        };
+                        if let Ok(url) = Url::from_file_path(&raw_path) {
+                            out.push((
+                                raw_path,
+                                WatchEvent {
+                                    url,
+                                    kind: dir_kind,
+                                },
+                            ));
+                        }
+                        continue;
+                    }
+                } else if kind == WatchEventKind::Remove
+                    && matches!(
+                        event.kind,
+                        EventKind::Remove(notify::event::RemoveKind::Folder)
+                    )
+                {
+                    if let Ok(url) = Url::from_file_path(&raw_path) {
+                        out.push((
+                            raw_path,
+                            WatchEvent {
+                                url,
+                                kind: WatchEventKind::RemoveDir,
+                            },
+                        ));
+                    }
+                    continue;
+                }
+                if let Ok(url) = Url::from_file_path(&raw_path) {
+                    out.push((raw_path, WatchEvent { url, kind }));
+                }
+                continue;
+            }
+
+            let logical_paths = {
+                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                let mapped = reg.map_canonical_event_path(&raw_path);
+                if mapped.is_empty() && raw_path.starts_with(&self.canonical_root) {
+                    vec![raw_path]
+                } else {
+                    mapped
+                }
+            };
+
+            for path in logical_paths {
+                if self.stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if is_non_regular_special(&path) || is_temporary_path(&path) {
+                    continue;
+                }
+
+                let Some(rel) = relative_posix(&self.canonical_root, &path) else {
+                    if kind == WatchEventKind::Remove && path == self.canonical_root {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        unwatch_dir_tree(&mut reg, &path);
+                    }
+                    continue;
+                };
+
+                let emitted_kind = match kind {
+                    WatchEventKind::Remove => {
+                        let was_watched_dir = {
+                            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                            unwatch_dir_tree(&mut reg, &path)
+                        };
+                        let is_dir = was_watched_dir
+                            || matches!(
+                                event.kind,
+                                EventKind::Remove(notify::event::RemoveKind::Folder)
+                            );
+                        if let Some(ref filter) = self.keep
+                            && !passes_filter(filter, &rel, is_dir)
+                        {
+                            continue;
+                        }
+                        if is_dir {
+                            WatchEventKind::RemoveDir
+                        } else {
+                            WatchEventKind::Remove
+                        }
+                    }
+                    WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => {
+                        match std::fs::metadata(&path) {
+                            Ok(meta) if meta.is_dir() => {
+                                let kept = self
+                                    .keep
+                                    .as_ref()
+                                    .is_none_or(|f| passes_filter(f, &rel, true));
+                                if !kept {
+                                    continue;
+                                }
+                                let discovered_files = {
+                                    let canon_now = std::fs::canonicalize(&path).ok();
+                                    let mut reg =
+                                        self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                                    let needs_register = match (
+                                        reg.logical_to_canonical.get(&path),
+                                        canon_now.as_ref(),
+                                    ) {
+                                        (Some(existing), Some(current)) if existing == current => {
+                                            false
+                                        }
+                                        (Some(_), _) => {
+                                            unwatch_dir_tree(&mut reg, &path);
+                                            true
+                                        }
+                                        (None, _) => true,
+                                    };
+                                    if needs_register {
+                                        register_dir_tree(
+                                            &mut reg,
+                                            &self.canonical_root,
+                                            &path,
+                                            path.parent(),
+                                            self.keep.as_ref(),
+                                            &self.watcher,
+                                            false,
+                                            true,
+                                            &self.stop_flag,
+                                        )
+                                        .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    }
+                                };
+                                for file_path in discovered_files {
+                                    if is_temporary_path(&file_path) {
+                                        continue;
+                                    }
+                                    if let Ok(file_url) = Url::from_file_path(&file_path) {
+                                        out.push((
+                                            file_path,
+                                            WatchEvent {
+                                                url: file_url,
+                                                kind: WatchEventKind::Create,
+                                            },
+                                        ));
+                                    }
+                                }
+                                // Drop directory Modify / Any notifications; only emit CreateDir on Create.
+                                if kind == WatchEventKind::Create {
+                                    WatchEventKind::CreateDir
+                                } else {
+                                    continue;
+                                }
+                            }
+                            Ok(_) => {
+                                // Regular file (or symlink to file). If it previously was a watched
+                                // directory (e.g. symlink-to-dir replaced by file), unwatch it first.
+                                {
+                                    let mut reg =
+                                        self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                                    if reg.logical_to_canonical.contains_key(&path) {
+                                        unwatch_dir_tree(&mut reg, &path);
+                                    }
+                                }
+                                if let Some(ref filter) = self.keep
+                                    && !passes_filter(filter, &rel, false)
+                                {
+                                    continue;
+                                }
+                                kind
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                let was_watched_dir = {
+                                    let mut reg =
+                                        self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                                    unwatch_dir_tree(&mut reg, &path)
+                                };
+                                let is_dir = was_watched_dir
+                                    || matches!(
+                                        event.kind,
+                                        EventKind::Create(notify::event::CreateKind::Folder)
+                                            | EventKind::Remove(notify::event::RemoveKind::Folder)
+                                    );
+                                if let Some(ref filter) = self.keep
+                                    && !passes_filter(filter, &rel, is_dir)
+                                {
+                                    continue;
+                                }
+                                if is_dir {
+                                    if kind == WatchEventKind::Create {
+                                        WatchEventKind::CreateDir
+                                    } else {
+                                        continue;
+                                    }
+                                } else {
+                                    kind
+                                }
+                            }
+                            Err(err) => {
+                                if classify_io_error(&err, Operation::Stat)
+                                    != FsErrorCode::InvalidPath
+                                {
+                                    let err_url = path_to_dir_url(&path, self.watcher.url());
+                                    self.watcher.emit_error(to_fs_error(
+                                        err,
+                                        &err_url,
+                                        Operation::Stat,
+                                    ));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    WatchEventKind::CreateDir | WatchEventKind::RemoveDir => kind,
+                };
+
+                if let Ok(url) = Url::from_file_path(&path) {
+                    out.push((
+                        path,
+                        WatchEvent {
+                            url,
+                            kind: emitted_kind,
+                        },
+                    ));
+                }
+            }
+        }
+
+        out
+    }
+}
