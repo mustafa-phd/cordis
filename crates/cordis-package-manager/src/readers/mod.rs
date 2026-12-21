@@ -5,7 +5,14 @@ pub mod pnpm;
 pub mod yarn_berry;
 pub mod yarn_classic;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::files::{posix_join, read_text, resolve_path};
+use crate::state::InstallState;
 
 /// Error returned while reading an install state from lockfiles or metadata.
 #[derive(Debug)]
@@ -65,9 +72,83 @@ impl From<crate::v8_decode::V8DecodeError> for ReaderError {
     }
 }
 
-pub use npm::read_npm_state;
-pub use pnpm::{PNPM_ISOLATED_VERSIONS, read_pnpm_hoisted_state, read_pnpm_isolated_state};
-pub use yarn_berry::{
-    YARN_PNPM_LINKER_VERSIONS, read_yarn_berry_hoisted_state, read_yarn_berry_isolated_state,
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct PackageDepsManifest {
+    #[serde(default)]
+    pub(crate) dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "devDependencies")]
+    pub(crate) dev_dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "optionalDependencies")]
+    pub(crate) optional_dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "peerDependencies")]
+    pub(crate) peer_dependencies: BTreeMap<String, String>,
+}
+
+impl PackageDepsManifest {
+    pub(crate) fn root_dependency_names(self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        names.extend(self.dependencies.into_keys());
+        names.extend(self.dev_dependencies.into_keys());
+        names.extend(self.optional_dependencies.into_keys());
+        names.extend(self.peer_dependencies.into_keys());
+        names
+    }
+
+    pub(crate) fn runtime_dependency_names(self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        names.extend(self.dependencies.into_keys());
+        names.extend(self.optional_dependencies.into_keys());
+        names.extend(self.peer_dependencies.into_keys());
+        names.into_iter().collect()
+    }
+}
+
+/// Read the direct dependency names declared in `<root>/package.json`.
+pub(crate) async fn read_root_dependency_names(
+    root: &Path,
+) -> Result<BTreeSet<String>, ReaderError> {
+    let Some(text) = read_text(&resolve_path(root, "package.json")).await? else {
+        return Ok(BTreeSet::new());
+    };
+    let manifest: PackageDepsManifest = crate::json::from_str(&text)?;
+    Ok(manifest.root_dependency_names())
+}
+
+/// Resolve a dependency `dep_name` from a hoisted `parent_loc` using Node.js ancestor
+/// `node_modules` lookup against `state`.
+pub(crate) fn resolve_hoisted_dep(
+    parent_loc: &str,
+    dep_name: &str,
+    state: &InstallState,
+) -> Option<String> {
+    let mut current = parent_loc;
+    loop {
+        let candidate = if current.is_empty() {
+            posix_join("node_modules", dep_name)
+        } else {
+            posix_join(&posix_join(current, "node_modules"), dep_name)
+        };
+        if state.contains_key(&candidate) {
+            return Some(candidate);
+        }
+        if current.is_empty() {
+            return None;
+        }
+        if let Some(idx) = current.rfind("/node_modules/") {
+            current = &current[..idx];
+        } else {
+            current = "";
+        }
+    }
+}
+
+pub use npm::{read_npm_graph, read_npm_state};
+pub use pnpm::{
+    PNPM_ISOLATED_VERSIONS, read_pnpm_hoisted_graph, read_pnpm_hoisted_state,
+    read_pnpm_isolated_graph, read_pnpm_isolated_state,
 };
-pub use yarn_classic::read_yarn_classic_state;
+pub use yarn_berry::{
+    YARN_PNPM_LINKER_VERSIONS, read_yarn_berry_hoisted_graph, read_yarn_berry_hoisted_state,
+    read_yarn_berry_isolated_graph, read_yarn_berry_isolated_state,
+};
+pub use yarn_classic::{read_yarn_classic_graph, read_yarn_classic_state};

@@ -1,18 +1,23 @@
 //! Yarn Berry hoisted (`node_modules/.yarn-state.yml`) and isolated (`.yarn/install-state.gz`)
 //! install-state readers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::files::{
-    CONCURRENCY_LIMIT, Locator, ManifestReader, is_missing, normalize_lexical, read_text, realpath,
-    resolve_path, run_bounded, run_bounded_map,
+    CONCURRENCY_LIMIT, Locator, ManifestReader, is_missing, normalize_lexical, posix_join,
+    read_text, realpath, resolve_path, run_bounded, run_bounded_map,
 };
-use crate::readers::ReaderError;
-use crate::state::{InstallState, PackageState, Target, insert_isolated_target, split_name};
+use crate::readers::{
+    PackageDepsManifest, ReaderError, read_root_dependency_names, resolve_hoisted_dep,
+};
+use crate::state::{
+    InstallGraph, InstallState, PackageState, Target, insert_isolated_target, relative_posix,
+    split_name,
+};
 use crate::v8_decode::{V8Document, decode_gzip_v8};
 use crate::yaml::{YamlValue, parse_yaml};
 
@@ -64,13 +69,19 @@ fn from_portable_path(path: &str) -> PathBuf {
 
 /// Read the install state of Yarn Berry's `node-modules` linker from `node_modules/.yarn-state.yml`.
 pub async fn read_yarn_berry_hoisted_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_yarn_berry_hoisted_graph(root).await?.state)
+}
+
+/// Read the install state and dependency graph of Yarn Berry's `node-modules` linker from
+/// `node_modules/.yarn-state.yml`, `yarn.lock`, and `package.json`.
+pub async fn read_yarn_berry_hoisted_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
     let mut state = InstallState::new();
     let Some(text) = read_text(&resolve_path(root, "node_modules/.yarn-state.yml")).await? else {
-        return Ok(state);
+        return Ok(InstallGraph::default());
     };
     let doc = parse_yaml(&text)?;
     let Some(entries) = doc.as_map() else {
-        return Ok(state);
+        return Ok(InstallGraph::default());
     };
 
     struct YarnHoistedItem {
@@ -84,6 +95,7 @@ pub async fn read_yarn_berry_hoisted_state(root: &Path) -> Result<InstallState, 
     let locate = Locator::new(root).await;
     let manifests = ManifestReader::new();
     let mut items = Vec::new();
+    let mut loc_to_locator: Vec<(String, String)> = Vec::new();
 
     for (locator, entry) in entries {
         if locator == "__metadata" {
@@ -106,6 +118,7 @@ pub async fn read_yarn_berry_hoisted_state(root: &Path) -> Result<InstallState, 
             if location.is_empty() {
                 continue;
             }
+            loc_to_locator.push((location.to_string(), locator.clone()));
             items.push(YarnHoistedItem {
                 location: location.to_string(),
                 locator: locator.clone(),
@@ -144,7 +157,72 @@ pub async fn read_yarn_berry_hoisted_state(root: &Path) -> Result<InstallState, 
         state.insert(location, pkg);
     }
 
-    Ok(state)
+    let mut lock_deps: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(lock_text) = read_text(&resolve_path(root, "yarn.lock")).await?
+        && let Ok(lock_doc) = parse_yaml(&lock_text)
+        && let Some(lock_entries) = lock_doc.as_map()
+    {
+        for (key, entry) in lock_entries {
+            if key == "__metadata" {
+                continue;
+            }
+            let Some(resolution) = entry.get("resolution").and_then(YamlValue::as_str) else {
+                continue;
+            };
+            let mut dep_names = BTreeSet::new();
+            for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
+                if let Some(deps) = entry.get(field).and_then(YamlValue::as_map) {
+                    for (dep_name, _) in deps {
+                        dep_names.insert(dep_name.clone());
+                    }
+                }
+            }
+            if !dep_names.is_empty() {
+                lock_deps.insert(resolution.to_string(), dep_names.into_iter().collect());
+            }
+        }
+    }
+
+    let root_dep_names = read_root_dependency_names(root).await?;
+    let mut root_dependencies = Vec::new();
+    for dep_name in root_dep_names {
+        let candidate = posix_join("node_modules", &dep_name);
+        if state.contains_key(&candidate) {
+            root_dependencies.push(candidate);
+        }
+    }
+
+    let mut edges = Vec::new();
+    for (parent_loc, locator) in loc_to_locator {
+        let (ident, raw) = split_name(&locator);
+        let devirt_locator = format!("{ident}@{}", devirtualize(&raw));
+        let dep_names = if let Some(deps) = lock_deps
+            .get(&locator)
+            .or_else(|| lock_deps.get(&devirt_locator))
+        {
+            deps.clone()
+        } else if let Some(pkg_json) =
+            read_text(&resolve_path(root, &parent_loc).join("package.json")).await?
+        {
+            crate::json::from_str::<PackageDepsManifest>(&pkg_json)
+                .map(PackageDepsManifest::runtime_dependency_names)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        for dep_name in dep_names {
+            if let Some(child_loc) = resolve_hoisted_dep(&parent_loc, &dep_name, &state) {
+                edges.push((parent_loc.clone(), child_loc));
+            }
+        }
+    }
+
+    Ok(InstallGraph {
+        state,
+        root_dependencies,
+        edges,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +483,17 @@ pub async fn read_yarn_berry_isolated_state(
     root: &Path,
     install_state_path: &Path,
 ) -> Result<InstallState, ReaderError> {
+    Ok(read_yarn_berry_isolated_graph(root, install_state_path)
+        .await?
+        .state)
+}
+
+/// Read the install state and dependency graph of Yarn Berry's `pnpm` linker from
+/// `.yarn/install-state.gz` and root `package.json`.
+pub async fn read_yarn_berry_isolated_graph(
+    root: &Path,
+    install_state_path: &Path,
+) -> Result<InstallGraph, ReaderError> {
     let real_root = realpath(root)
         .await
         .unwrap_or_else(|_| normalize_lexical(root));
@@ -412,7 +501,7 @@ pub async fn read_yarn_berry_isolated_state(
 
     let bytes = match tokio::fs::read(install_state_path).await {
         Ok(b) => b,
-        Err(err) if is_missing(&err) => return Ok(state),
+        Err(err) if is_missing(&err) => return Ok(InstallGraph::default()),
         Err(err) => return Err(ReaderError::Io(err)),
     };
 
@@ -472,6 +561,9 @@ pub async fn read_yarn_berry_isolated_state(
 
     let mut pending: Vec<(PathBuf, YarnPackage, PathBuf)> = Vec::new();
     let mut direct_hard: Vec<(YarnPackage, PathBuf)> = Vec::new();
+    let mut canonical_loc_by_hash: HashMap<String, String> = HashMap::new();
+    let mut raw_root_deps: Vec<(String, String)> = Vec::new();
+    let mut raw_edges: Vec<(String, String, String)> = Vec::new();
 
     for locator_hash in accessible {
         let Some(pkg) = packages.get(&locator_hash) else {
@@ -507,6 +599,7 @@ pub async fn read_yarn_berry_isolated_state(
         };
 
         let mut links_itself = false;
+        let is_workspace = pkg.is_workspace();
         for desc in &pkg.dependencies {
             let Some(dep_hash) = resolutions.get(&desc.descriptor_hash) else {
                 continue;
@@ -530,21 +623,42 @@ pub async fn read_yarn_berry_isolated_state(
             if desc.ident_hash == pkg.ident_hash {
                 links_itself = true;
             }
+            let link_loc = folder.join(desc.stringify_ident());
+            let link_rel = relative_posix(&real_root, &link_loc);
+            if is_workspace {
+                raw_root_deps.push((dep.locator_hash.clone(), link_rel));
+            } else if dep.locator_hash != pkg.locator_hash {
+                raw_edges.push((pkg.locator_hash.clone(), dep.locator_hash.clone(), link_rel));
+            }
             pending.push((
-                folder.join(desc.stringify_ident()),
+                link_loc,
                 dep.clone(),
                 from_portable_path(&dep_paths.package_location),
             ));
         }
 
-        if pkg.is_workspace() {
+        if is_workspace {
             continue;
         }
         if links_store_entries {
             if !links_itself {
-                pending.push((folder.join(pkg.stringify_ident()), pkg.clone(), pkg_loc));
+                let self_link = folder.join(pkg.stringify_ident());
+                canonical_loc_by_hash.insert(
+                    pkg.locator_hash.clone(),
+                    relative_posix(&real_root, &self_link),
+                );
+                pending.push((self_link, pkg.clone(), pkg_loc));
+            } else {
+                canonical_loc_by_hash.insert(
+                    pkg.locator_hash.clone(),
+                    relative_posix(&real_root, &folder.join(pkg.stringify_ident())),
+                );
             }
         } else if !pkg.soft {
+            canonical_loc_by_hash.insert(
+                pkg.locator_hash.clone(),
+                relative_posix(&real_root, &pkg_loc),
+            );
             direct_hard.push((pkg.clone(), pkg_loc));
         }
     }
@@ -571,7 +685,42 @@ pub async fn read_yarn_berry_isolated_state(
         insert_isolated_target(&mut state, &real_root, &path, target);
     }
 
-    Ok(state)
+    let resolve_loc = |hash: &str, fallback: &str| -> String {
+        if let Some(canon) = canonical_loc_by_hash.get(hash)
+            && state.contains_key(canon)
+        {
+            return canon.clone();
+        }
+        fallback.to_string()
+    };
+
+    let mut root_dependencies = Vec::new();
+    for (dep_hash, fallback) in raw_root_deps {
+        let loc = resolve_loc(&dep_hash, &fallback);
+        if state.contains_key(&loc) {
+            root_dependencies.push(loc);
+        }
+    }
+
+    let mut edges = Vec::new();
+    for (parent_hash, dep_hash, fallback) in raw_edges {
+        let Some(parent_loc) = canonical_loc_by_hash.get(&parent_hash) else {
+            continue;
+        };
+        if !state.contains_key(parent_loc) {
+            continue;
+        }
+        let child_loc = resolve_loc(&dep_hash, &fallback);
+        if state.contains_key(&child_loc) {
+            edges.push((parent_loc.clone(), child_loc));
+        }
+    }
+
+    Ok(InstallGraph {
+        state,
+        root_dependencies,
+        edges,
+    })
 }
 
 #[cfg(test)]
@@ -782,6 +931,224 @@ mod tests {
         );
         assert!(!state["node_modules/alpha"].local);
         assert!(state.contains_key("node_modules/.store/alpha-1.0.0/node_modules/alpha"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reads_yarn_berry_hoisted_dependency_graph() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-berry-hoisted-graph-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","dependencies":{"alpha":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("yarn.lock"),
+            "__metadata:\n  version: 8\n\"alpha@npm:^1.0.0\":\n  version: 1.2.3\n  resolution: \"alpha@npm:1.2.3\"\n  dependencies:\n    beta: \"npm:^2.0.0\"\n\"beta@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"beta@npm:2.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/.yarn-state.yml"),
+            "__metadata:\n  version: 2\n'alpha@npm:1.2.3':\n  locations:\n    - 'node_modules/alpha'\n'beta@npm:2.0.0':\n  locations:\n    - 'node_modules/beta'\n'root@workspace:.':\n  locations:\n    - ''\n",
+        )
+        .unwrap();
+
+        let graph = read_yarn_berry_hoisted_graph(&dir).await.unwrap();
+        let index = crate::state::PackageIndex::from_graph(graph);
+        let why = index.why("beta");
+        assert_eq!(why.paths.len(), 1);
+        assert!(why.paths[0].reaches_root);
+        let names: Vec<&str> = why.paths[0].nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["beta", "alpha"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reads_yarn_berry_isolated_dependency_graph() {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.push(b'"');
+            let mut n = s.len();
+            loop {
+                let mut byte = (n & 0x7F) as u8;
+                n >>= 7;
+                if n != 0 {
+                    byte |= 0x80;
+                }
+                buf.push(byte);
+                if n == 0 {
+                    break;
+                }
+            }
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-berry-iso-graph-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join(".yarn")).unwrap();
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+        let root_str = real_dir.to_string_lossy().replace('\\', "/");
+        let root_deps = format!("{root_str}/node_modules");
+        let alpha_pkg = format!("{root_str}/node_modules/.store/alpha-1.0.0/package");
+        let alpha_deps = format!("{root_str}/node_modules/.store/alpha-1.0.0/node_modules");
+        let beta_pkg = format!("{root_str}/node_modules/.store/beta-2.0.0/package");
+        let beta_deps = format!("{root_str}/node_modules/.store/beta-2.0.0/node_modules");
+
+        // Build V8 v15 Yarn 4 install-state payload: root -> alpha -> beta
+        let mut buf = vec![0xFF, 15, b'o'];
+
+        push_str(&mut buf, "linkersCustomData");
+        buf.push(b';');
+        push_str(&mut buf, PNPM_LINKER_KEY);
+        buf.push(b'o');
+        push_str(&mut buf, "pathsByLocator");
+        buf.push(b';');
+        for (loc, pkg_p, dep_p) in [
+            ("loc-root", root_str.as_str(), root_deps.as_str()),
+            ("loc-alpha", alpha_pkg.as_str(), alpha_deps.as_str()),
+            ("loc-beta", beta_pkg.as_str(), beta_deps.as_str()),
+        ] {
+            push_str(&mut buf, loc);
+            buf.push(b'o');
+            push_str(&mut buf, "packageLocation");
+            push_str(&mut buf, pkg_p);
+            push_str(&mut buf, "dependenciesLocation");
+            push_str(&mut buf, dep_p);
+            buf.extend_from_slice(&[b'{', 2]);
+        }
+        buf.extend_from_slice(&[b':', 6]);
+        buf.extend_from_slice(&[b'{', 1]);
+        buf.extend_from_slice(&[b':', 2]);
+
+        push_str(&mut buf, "accessibleLocators");
+        buf.push(b'\'');
+        push_str(&mut buf, "loc-root");
+        push_str(&mut buf, "loc-alpha");
+        push_str(&mut buf, "loc-beta");
+        buf.extend_from_slice(&[b',', 3]);
+
+        push_str(&mut buf, "storedResolutions");
+        buf.push(b';');
+        push_str(&mut buf, "desc-alpha");
+        push_str(&mut buf, "loc-alpha");
+        push_str(&mut buf, "desc-beta");
+        push_str(&mut buf, "loc-beta");
+        buf.extend_from_slice(&[b':', 4]);
+
+        push_str(&mut buf, "storedPackages");
+        buf.push(b';');
+        // loc-root -> alpha
+        push_str(&mut buf, "loc-root");
+        buf.push(b'o');
+        push_str(&mut buf, "identHash");
+        push_str(&mut buf, "id-root");
+        push_str(&mut buf, "scope");
+        buf.push(b'0');
+        push_str(&mut buf, "name");
+        push_str(&mut buf, "root");
+        push_str(&mut buf, "locatorHash");
+        push_str(&mut buf, "loc-root");
+        push_str(&mut buf, "reference");
+        push_str(&mut buf, "workspace:.");
+        push_str(&mut buf, "version");
+        push_str(&mut buf, "0.0.0");
+        push_str(&mut buf, "linkType");
+        push_str(&mut buf, "SOFT");
+        push_str(&mut buf, "dependencies");
+        buf.push(b';');
+        push_str(&mut buf, "id-alpha");
+        buf.push(b'o');
+        push_str(&mut buf, "identHash");
+        push_str(&mut buf, "id-alpha");
+        push_str(&mut buf, "scope");
+        buf.push(b'0');
+        push_str(&mut buf, "name");
+        push_str(&mut buf, "alpha");
+        push_str(&mut buf, "descriptorHash");
+        push_str(&mut buf, "desc-alpha");
+        buf.extend_from_slice(&[b'{', 4]);
+        buf.extend_from_slice(&[b':', 2]);
+        buf.extend_from_slice(&[b'{', 8]);
+
+        // loc-alpha -> beta
+        push_str(&mut buf, "loc-alpha");
+        buf.push(b'o');
+        push_str(&mut buf, "identHash");
+        push_str(&mut buf, "id-alpha");
+        push_str(&mut buf, "scope");
+        buf.push(b'0');
+        push_str(&mut buf, "name");
+        push_str(&mut buf, "alpha");
+        push_str(&mut buf, "locatorHash");
+        push_str(&mut buf, "loc-alpha");
+        push_str(&mut buf, "reference");
+        push_str(&mut buf, "npm:1.0.0");
+        push_str(&mut buf, "version");
+        push_str(&mut buf, "1.0.0");
+        push_str(&mut buf, "linkType");
+        push_str(&mut buf, "HARD");
+        push_str(&mut buf, "dependencies");
+        buf.push(b';');
+        push_str(&mut buf, "id-beta");
+        buf.push(b'o');
+        push_str(&mut buf, "identHash");
+        push_str(&mut buf, "id-beta");
+        push_str(&mut buf, "scope");
+        buf.push(b'0');
+        push_str(&mut buf, "name");
+        push_str(&mut buf, "beta");
+        push_str(&mut buf, "descriptorHash");
+        push_str(&mut buf, "desc-beta");
+        buf.extend_from_slice(&[b'{', 4]);
+        buf.extend_from_slice(&[b':', 2]);
+        buf.extend_from_slice(&[b'{', 8]);
+
+        // loc-beta -> {}
+        push_str(&mut buf, "loc-beta");
+        buf.push(b'o');
+        push_str(&mut buf, "identHash");
+        push_str(&mut buf, "id-beta");
+        push_str(&mut buf, "scope");
+        buf.push(b'0');
+        push_str(&mut buf, "name");
+        push_str(&mut buf, "beta");
+        push_str(&mut buf, "locatorHash");
+        push_str(&mut buf, "loc-beta");
+        push_str(&mut buf, "reference");
+        push_str(&mut buf, "npm:2.0.0");
+        push_str(&mut buf, "version");
+        push_str(&mut buf, "2.0.0");
+        push_str(&mut buf, "linkType");
+        push_str(&mut buf, "HARD");
+        push_str(&mut buf, "dependencies");
+        buf.extend_from_slice(&[b';', b':', 0]);
+        buf.extend_from_slice(&[b'{', 8]);
+
+        buf.extend_from_slice(&[b':', 6]);
+        buf.extend_from_slice(&[b'{', 4]);
+
+        let state_path = dir.join(".yarn/install-state.gz");
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&buf).unwrap();
+        std::fs::write(&state_path, gz.finish().unwrap()).unwrap();
+
+        let graph = read_yarn_berry_isolated_graph(&dir, &state_path)
+            .await
+            .unwrap();
+        let index = crate::state::PackageIndex::from_graph(graph);
+        let why = index.why("beta");
+        assert_eq!(why.paths.len(), 1);
+        assert!(why.paths[0].reaches_root);
+        let names: Vec<&str> = why.paths[0].nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["beta", "alpha"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

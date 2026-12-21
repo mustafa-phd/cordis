@@ -121,6 +121,16 @@ pub struct RunResult {
     pub output: String,
 }
 
+/// Exit-code-aware subprocess execution result with separate bounded `stdout` and `stderr` tails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutput {
+    pub stdout: String,
+    pub stderr: String,
+    /// Tail of stdout and stderr in arrival order.
+    pub output: String,
+    pub code: Option<i32>,
+}
+
 /// Error returned when a subprocess fails to spawn, exits non-zero, times out, or is cancelled.
 #[derive(Debug, Clone)]
 pub struct RunError {
@@ -573,6 +583,67 @@ pub async fn run<S: AsRef<str>>(
     args: &[S],
     options: &RunOptions,
 ) -> Result<RunResult, RunError> {
+    let arg_list: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let (out, status) = run_inner(file, &arg_list, options).await?;
+
+    if status.success() {
+        return Ok(RunResult {
+            stdout: out.stdout,
+            output: out.output,
+        });
+    }
+
+    let status_desc = match status.code() {
+        Some(code) => format!("code {code}"),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                match status.signal() {
+                    Some(sig) => format!("signal {sig}"),
+                    None => "unknown status".to_string(),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                "unknown status".to_string()
+            }
+        }
+    };
+
+    Err(RunError {
+        message: format!(
+            "{} {} exited with {status_desc}\n{}",
+            file.display(),
+            arg_list.join(" "),
+            out.output
+        ),
+        output: out.output,
+        code: out.code,
+        cancelled: false,
+        timed_out: false,
+    })
+}
+
+/// Execute `file` with `args` under `options`, returning [`RunOutput`] regardless of exit code
+/// while capturing `stdout` and `stderr` separately (each bounded by `options.limit`).
+///
+/// Spawn failures, wait failures, inactivity timeouts, and cancellation still return `Err(RunError)`.
+pub async fn run_with_status<S: AsRef<str>>(
+    file: &Path,
+    args: &[S],
+    options: &RunOptions,
+) -> Result<RunOutput, RunError> {
+    let arg_list: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let (out, _status) = run_inner(file, &arg_list, options).await?;
+    Ok(out)
+}
+
+async fn run_inner(
+    file: &Path,
+    arg_list: &[&str],
+    options: &RunOptions,
+) -> Result<(RunOutput, std::process::ExitStatus), RunError> {
     if let Some(ref cancel) = options.cancel
         && let Some(reason) = cancel.reason()
     {
@@ -585,15 +656,14 @@ pub async fn run<S: AsRef<str>>(
         });
     }
 
-    let arg_list: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     let mut cmd = if is_windows_batch(file) {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(file);
-        c.args(&arg_list);
+        c.args(arg_list);
         c
     } else {
         let mut c = Command::new(file);
-        c.args(&arg_list);
+        c.args(arg_list);
         c
     };
 
@@ -633,6 +703,7 @@ pub async fn run<S: AsRef<str>>(
     let mut child_stderr = child.stderr.take();
 
     let mut stdout_buf = String::new();
+    let mut stderr_buf = String::new();
     let mut output_buf = String::new();
     let mut out_chunk = [0u8; 4096];
     let mut err_chunk = [0u8; 4096];
@@ -721,6 +792,7 @@ pub async fn run<S: AsRef<str>>(
                         decoded.clear();
                         stderr_decoder.finish(&mut decoded);
                         if !decoded.is_empty() {
+                            push_tail(&mut stderr_buf, &decoded, options.limit);
                             push_tail(&mut output_buf, &decoded, options.limit);
                             if let Some(ref cb) = options.on_output {
                                 cb(&decoded);
@@ -731,6 +803,7 @@ pub async fn run<S: AsRef<str>>(
                         decoded.clear();
                         stderr_decoder.decode(&err_chunk[..n], &mut decoded);
                         if !decoded.is_empty() {
+                            push_tail(&mut stderr_buf, &decoded, options.limit);
                             push_tail(&mut output_buf, &decoded, options.limit);
                             if let Some(ref cb) = options.on_output {
                                 cb(&decoded);
@@ -799,42 +872,15 @@ pub async fn run<S: AsRef<str>>(
     let status = exit_status.expect("select loop only exits once child status is collected");
     pg_guard.disarm();
 
-    if status.success() {
-        return Ok(RunResult {
+    Ok((
+        RunOutput {
             stdout: stdout_buf,
+            stderr: stderr_buf,
             output: output_buf,
-        });
-    }
-
-    let status_desc = match status.code() {
-        Some(code) => format!("code {code}"),
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                match status.signal() {
-                    Some(sig) => format!("signal {sig}"),
-                    None => "unknown status".to_string(),
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                "unknown status".to_string()
-            }
-        }
-    };
-
-    Err(RunError {
-        message: format!(
-            "{} {} exited with {status_desc}\n{output_buf}",
-            file.display(),
-            arg_list.join(" ")
-        ),
-        output: output_buf,
-        code: status.code(),
-        cancelled: false,
-        timed_out: false,
-    })
+            code: status.code(),
+        },
+        status,
+    ))
 }
 
 #[cfg(test)]
@@ -1154,5 +1200,30 @@ mod tests {
         assert!(!streamed.contains('\u{FFFD}'));
         assert!(streamed.contains(&stdout_expected));
         assert!(streamed.contains(&stderr_expected));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_with_status_captures_stdout_stderr_separately_and_preserves_exit_code() {
+        let env = create_env(None);
+        let mut opts = RunOptions::new(std::env::temp_dir(), env);
+        opts.limit = 64;
+
+        let out = run_with_status(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "printf '{\"a\":1}' && printf 'warning on stderr' >&2 && exit 1",
+            ],
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.code, Some(1));
+        assert_eq!(out.stdout, "{\"a\":1}");
+        assert_eq!(out.stderr, "warning on stderr");
+        assert!(out.output.contains("{\"a\":1}"));
+        assert!(out.output.contains("warning on stderr"));
     }
 }

@@ -1,10 +1,12 @@
 //! Install state helpers and deterministic state diffing.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::wire::{WhyNode, WhyPath, WhyReport};
 
 /// The packages of a project by location (relative to the project root with `/` separators).
 pub type InstallState = BTreeMap<String, PackageState>;
@@ -127,42 +129,252 @@ pub struct PackageState {
     pub realpath: String,
 }
 
-/// Immutable, pre-sorted index of installed packages supporting O(1) lookup by package name.
+/// Install state together with workspace root dependency locations and parent-child edges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallGraph {
+    pub state: InstallState,
+    /// Relative locations (keys in `state`) directly depended on by the workspace root.
+    pub root_dependencies: Vec<String>,
+    /// Directed `(parent_location, child_location)` dependency edges between keys in `state`.
+    pub edges: Vec<(String, String)>,
+}
+
+/// Immutable, pre-sorted index of installed packages supporting O(1) lookup by package name
+/// and O(V + E) reverse dependency queries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageIndex {
     packages: Vec<PackageState>,
-    by_name: HashMap<String, usize>,
+    by_name: HashMap<String, Vec<usize>>,
+    dependencies: Vec<Vec<usize>>,
+    dependents: Vec<Vec<usize>>,
+    root_dependencies: Vec<usize>,
+    is_root: Vec<bool>,
 }
 
 impl PackageIndex {
-    /// Build a deterministic [`PackageIndex`] from an [`InstallState`].
+    /// Build a deterministic [`PackageIndex`] from an [`InstallState`] with no dependency edges.
     ///
     /// Entries are sorted once by `(name, realpath)`. When multiple installed packages share the
     /// same `name`, [`Self::get_by_name`] resolves to the entry with the lowest `realpath`.
     pub fn from_state(state: InstallState) -> Self {
-        let mut packages: Vec<PackageState> = state.into_values().collect();
-        packages.sort_by(|a, b| {
+        Self::from_graph(InstallGraph {
+            state,
+            root_dependencies: Vec::new(),
+            edges: Vec::new(),
+        })
+    }
+
+    /// Build a deterministic [`PackageIndex`] with forward and reverse dependency edges
+    /// from an [`InstallGraph`].
+    pub fn from_graph(graph: InstallGraph) -> Self {
+        let mut entries: Vec<(String, PackageState)> = graph.state.into_iter().collect();
+        entries.sort_by(|(loc_a, a), (loc_b, b)| {
             a.name
                 .cmp(&b.name)
                 .then_with(|| a.realpath.cmp(&b.realpath))
+                .then_with(|| loc_a.cmp(loc_b))
         });
 
-        let mut by_name = HashMap::with_capacity(packages.len());
-        for (idx, pkg) in packages.iter().enumerate() {
-            by_name.entry(pkg.name.clone()).or_insert(idx);
+        let count = entries.len();
+        let mut packages = Vec::with_capacity(count);
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(count);
+        let mut loc_to_id: HashMap<String, usize> = HashMap::with_capacity(count);
+
+        for (idx, (loc, pkg)) in entries.into_iter().enumerate() {
+            by_name.entry(pkg.name.clone()).or_default().push(idx);
+            loc_to_id.insert(loc, idx);
+            packages.push(pkg);
         }
 
-        Self { packages, by_name }
+        let mut dependencies = vec![Vec::new(); count];
+        let mut dependents = vec![Vec::new(); count];
+        let mut is_root = vec![false; count];
+
+        for root_loc in graph.root_dependencies {
+            if let Some(&id) = loc_to_id.get(&root_loc) {
+                is_root[id] = true;
+            }
+        }
+
+        for (parent_loc, child_loc) in graph.edges {
+            if let (Some(&parent_id), Some(&child_id)) =
+                (loc_to_id.get(&parent_loc), loc_to_id.get(&child_loc))
+                && parent_id != child_id
+            {
+                dependencies[parent_id].push(child_id);
+                dependents[child_id].push(parent_id);
+            }
+        }
+
+        for adj in &mut dependencies {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+        for adj in &mut dependents {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+
+        let root_dependencies: Vec<usize> = is_root
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &flag)| flag.then_some(idx))
+            .collect();
+
+        Self {
+            packages,
+            by_name,
+            dependencies,
+            dependents,
+            root_dependencies,
+            is_root,
+        }
     }
 
     /// Look up an installed package by `name` in O(1) time.
     pub fn get_by_name(&self, name: &str) -> Option<&PackageState> {
-        self.by_name.get(name).map(|&idx| &self.packages[idx])
+        self.by_name
+            .get(name)
+            .and_then(|ids| ids.first())
+            .map(|&idx| &self.packages[idx])
+    }
+
+    /// Return all package indices matching `name` in deterministic `(name, realpath)` order.
+    pub fn indices_by_name(&self, name: &str) -> &[usize] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// Return all indexed packages pre-sorted by `(name, realpath)`.
     pub fn packages(&self) -> &[PackageState] {
         &self.packages
+    }
+
+    /// Return the sorted package IDs that package `id` directly depends on.
+    pub fn dependencies_of(&self, id: usize) -> &[usize] {
+        self.dependencies.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Return the sorted package IDs that directly depend on package `id`.
+    pub fn dependents_of(&self, id: usize) -> &[usize] {
+        self.dependents.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Return the sorted package IDs directly depended on by the workspace root.
+    pub fn root_dependencies(&self) -> &[usize] {
+        &self.root_dependencies
+    }
+
+    /// Trace why `name` is installed using reverse breadth-first traversal in O(V + E) time
+    /// per matching package instance, terminating cleanly on dependency cycles.
+    pub fn why(&self, name: &str) -> WhyReport {
+        let Some(all_targets) = self.by_name.get(name) else {
+            return WhyReport {
+                target: name.to_string(),
+                paths: Vec::new(),
+            };
+        };
+
+        // In isolated layouts, multiple symlink locations can point to the same `realpath`.
+        // Prefer connected/root instances for each `realpath` so symlink aliases do not produce
+        // duplicate or spurious orphan chains.
+        let mut connected_realpaths: HashSet<&str> = HashSet::new();
+        for &id in all_targets {
+            if self.is_root[id] || !self.dependents[id].is_empty() {
+                connected_realpaths.insert(self.packages[id].realpath.as_str());
+            }
+        }
+
+        let mut seen_orphan_realpaths: HashSet<&str> = HashSet::new();
+        let mut target_ids: Vec<usize> = Vec::with_capacity(all_targets.len());
+        for &id in all_targets {
+            let rp = self.packages[id].realpath.as_str();
+            if self.is_root[id]
+                || !self.dependents[id].is_empty()
+                || (!connected_realpaths.contains(rp) && seen_orphan_realpaths.insert(rp))
+            {
+                target_ids.push(id);
+            }
+        }
+
+        let node_count = self.packages.len();
+        let mut visited = vec![false; node_count];
+        let mut next_toward_target: Vec<Option<usize>> = vec![None; node_count];
+        let mut touched: Vec<usize> = Vec::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        let mut paths: Vec<WhyPath> = Vec::new();
+
+        for target_id in target_ids {
+            for &id in &touched {
+                visited[id] = false;
+                next_toward_target[id] = None;
+            }
+            touched.clear();
+            queue.clear();
+
+            visited[target_id] = true;
+            touched.push(target_id);
+            queue.push_back(target_id);
+
+            let mut terminals: Vec<(usize, bool)> = Vec::new();
+            let mut last_visited = target_id;
+
+            while let Some(curr) = queue.pop_front() {
+                last_visited = curr;
+                if self.is_root[curr] {
+                    terminals.push((curr, true));
+                } else if self.dependents[curr].is_empty() {
+                    terminals.push((curr, false));
+                }
+
+                for &parent in &self.dependents[curr] {
+                    if !visited[parent] {
+                        visited[parent] = true;
+                        next_toward_target[parent] = Some(curr);
+                        touched.push(parent);
+                        queue.push_back(parent);
+                    }
+                }
+            }
+
+            // Pure disconnected cycle where every reachable node has an incoming edge and none
+            // is a root dependency: emit the cycle-free chain up to the farthest reached node.
+            if terminals.is_empty() {
+                terminals.push((last_visited, false));
+            }
+
+            for (terminal, reaches_root) in terminals {
+                let mut chain_ids = Vec::new();
+                let mut cursor = Some(terminal);
+                while let Some(id) = cursor {
+                    chain_ids.push(id);
+                    cursor = next_toward_target[id];
+                }
+                chain_ids.reverse();
+                let nodes = chain_ids
+                    .into_iter()
+                    .map(|id| {
+                        let pkg = &self.packages[id];
+                        WhyNode {
+                            name: pkg.name.clone(),
+                            version: pkg.version.clone(),
+                            realpath: pkg.realpath.clone(),
+                        }
+                    })
+                    .collect();
+                let path = WhyPath {
+                    nodes,
+                    reaches_root,
+                };
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+
+        WhyReport {
+            target: name.to_string(),
+            paths,
+        }
     }
 }
 
@@ -536,5 +748,174 @@ mod tests {
         assert_eq!(alpha.realpath, "/proj/node_modules/@scope/alpha");
 
         assert!(index.get_by_name("nonexistent").is_none());
+    }
+
+    fn pkg_ver(name: &str, version: &str, realpath: &str) -> PackageState {
+        PackageState {
+            name: name.into(),
+            version: Some(version.into()),
+            resolution: format!("{name}@{version}"),
+            local: false,
+            realpath: realpath.into(),
+        }
+    }
+
+    #[test]
+    fn why_handles_direct_transitive_diamond_multi_version_cyclic_and_unknown() {
+        let mut state = InstallState::new();
+        state.insert(
+            "node_modules/app-a".into(),
+            pkg_ver("app-a", "1.0.0", "/proj/node_modules/app-a"),
+        );
+        state.insert(
+            "node_modules/app-b".into(),
+            pkg_ver("app-b", "1.0.0", "/proj/node_modules/app-b"),
+        );
+        state.insert(
+            "node_modules/mid".into(),
+            pkg_ver("mid", "2.0.0", "/proj/node_modules/mid"),
+        );
+        state.insert(
+            "node_modules/leaf".into(),
+            pkg_ver("leaf", "1.0.0", "/proj/node_modules/leaf"),
+        );
+        state.insert(
+            "node_modules/app-b/node_modules/leaf".into(),
+            pkg_ver(
+                "leaf",
+                "2.0.0",
+                "/proj/node_modules/app-b/node_modules/leaf",
+            ),
+        );
+        state.insert(
+            "node_modules/cyc-a".into(),
+            pkg_ver("cyc-a", "1.0.0", "/proj/node_modules/cyc-a"),
+        );
+        state.insert(
+            "node_modules/cyc-b".into(),
+            pkg_ver("cyc-b", "1.0.0", "/proj/node_modules/cyc-b"),
+        );
+
+        let graph = InstallGraph {
+            state,
+            root_dependencies: vec![
+                "node_modules/app-a".into(),
+                "node_modules/app-b".into(),
+                "node_modules/cyc-a".into(),
+            ],
+            edges: vec![
+                ("node_modules/app-a".into(), "node_modules/mid".into()),
+                ("node_modules/app-b".into(), "node_modules/mid".into()),
+                ("node_modules/mid".into(), "node_modules/leaf".into()),
+                (
+                    "node_modules/app-b".into(),
+                    "node_modules/app-b/node_modules/leaf".into(),
+                ),
+                ("node_modules/cyc-a".into(), "node_modules/cyc-b".into()),
+                ("node_modules/cyc-b".into(), "node_modules/cyc-a".into()),
+            ],
+        };
+
+        let index = PackageIndex::from_graph(graph);
+
+        // Unknown package returns empty report
+        let unknown = index.why("missing");
+        assert_eq!(unknown.target, "missing");
+        assert!(unknown.paths.is_empty());
+
+        // Direct dependency
+        let direct = index.why("app-a");
+        assert_eq!(direct.paths.len(), 1);
+        assert!(direct.paths[0].reaches_root);
+        let names: Vec<&str> = direct.paths[0]
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["app-a"]);
+
+        // Transitive + multi-version + diamond
+        let leaf = index.why("leaf");
+        let chains: Vec<_> = leaf
+            .paths
+            .iter()
+            .map(|p| {
+                (
+                    p.nodes
+                        .iter()
+                        .map(|n| (n.name.as_str(), n.version.as_deref()))
+                        .collect::<Vec<_>>(),
+                    p.reaches_root,
+                )
+            })
+            .collect();
+        assert_eq!(
+            chains,
+            vec![
+                (
+                    vec![("leaf", Some("2.0.0")), ("app-b", Some("1.0.0"))],
+                    true
+                ),
+                (
+                    vec![
+                        ("leaf", Some("1.0.0")),
+                        ("mid", Some("2.0.0")),
+                        ("app-a", Some("1.0.0")),
+                    ],
+                    true
+                ),
+                (
+                    vec![
+                        ("leaf", Some("1.0.0")),
+                        ("mid", Some("2.0.0")),
+                        ("app-b", Some("1.0.0")),
+                    ],
+                    true
+                ),
+            ]
+        );
+
+        // Cyclic dependency terminates cleanly and reaches root
+        let cyc = index.why("cyc-b");
+        assert_eq!(cyc.paths.len(), 1);
+        assert!(cyc.paths[0].reaches_root);
+        let cyc_names: Vec<&str> = cyc.paths[0].nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(cyc_names, vec!["cyc-b", "cyc-a"]);
+
+        // O(1) get_by_name still resolves lowest realpath for multi-version package
+        let first_leaf = index.get_by_name("leaf").unwrap();
+        assert_eq!(first_leaf.version.as_deref(), Some("2.0.0"));
+        assert_eq!(index.indices_by_name("leaf").len(), 2);
+    }
+
+    #[test]
+    fn why_terminates_on_detached_cycle_without_root() {
+        let mut state = InstallState::new();
+        state.insert(
+            "node_modules/x".into(),
+            pkg_ver("x", "1.0.0", "/proj/node_modules/x"),
+        );
+        state.insert(
+            "node_modules/y".into(),
+            pkg_ver("y", "1.0.0", "/proj/node_modules/y"),
+        );
+        let index = PackageIndex::from_graph(InstallGraph {
+            state,
+            root_dependencies: Vec::new(),
+            edges: vec![
+                ("node_modules/x".into(), "node_modules/y".into()),
+                ("node_modules/y".into(), "node_modules/x".into()),
+            ],
+        });
+
+        let report = index.why("x");
+        assert_eq!(report.paths.len(), 1);
+        assert!(!report.paths[0].reaches_root);
+        let names: Vec<&str> = report.paths[0]
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["x", "y"]);
     }
 }

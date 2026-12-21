@@ -135,6 +135,43 @@ pub struct WirePackageState {
     pub realpath: String,
 }
 
+/// A single package node along a reverse dependency chain, compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhyNode {
+    pub name: String,
+    pub version: Option<String>,
+    pub realpath: String,
+}
+
+/// A cycle-free reverse dependency chain from a target package back to a root dependency
+/// (or a terminal ancestor with no recorded dependents), compatible with binary `postcard`.
+///
+/// `nodes` is ordered from the matched target package (`nodes[0]`) back to the outermost
+/// dependent (`nodes[nodes.len() - 1]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhyPath {
+    pub nodes: Vec<WhyNode>,
+    pub reaches_root: bool,
+}
+
+/// Result of a reverse dependency (`why`) query, compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WhyReport {
+    pub target: String,
+    pub paths: Vec<WhyPath>,
+}
+
+/// Normalized outdated package record returned by `PackageManager::outdated`,
+/// compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OutdatedEntry {
+    pub name: String,
+    pub current: Option<String>,
+    pub wanted: Option<String>,
+    pub latest: Option<String>,
+    pub dependency_type: Option<String>,
+}
+
 impl From<PackageState> for WirePackageState {
     fn from(value: PackageState) -> Self {
         Self {
@@ -673,5 +710,68 @@ mod tests {
                 network_mode: NetworkMode::Online,
             }
         );
+    }
+
+    #[test]
+    fn postcard_roundtrips_why_report_and_outdated_entry() {
+        let report = WhyReport {
+            target: "leaf".to_owned(),
+            paths: vec![
+                WhyPath {
+                    nodes: vec![
+                        WhyNode {
+                            name: "leaf".to_owned(),
+                            version: Some("1.0.0".to_owned()),
+                            realpath: "/proj/node_modules/leaf".to_owned(),
+                        },
+                        WhyNode {
+                            name: "mid".to_owned(),
+                            version: Some("2.1.0".to_owned()),
+                            realpath: "/proj/node_modules/mid".to_owned(),
+                        },
+                    ],
+                    reaches_root: true,
+                },
+                WhyPath {
+                    nodes: vec![WhyNode {
+                        name: "leaf".to_owned(),
+                        version: None,
+                        realpath: "/proj/node_modules/other/node_modules/leaf".to_owned(),
+                    }],
+                    reaches_root: false,
+                },
+            ],
+        };
+        let encoded_report = postcard::to_allocvec(&report).unwrap();
+        let decoded_report: WhyReport = decode_exact(&encoded_report).unwrap();
+        assert_eq!(decoded_report, report);
+
+        let mut trailing_report = encoded_report;
+        trailing_report.push(0x00);
+        assert!(decode_exact::<WhyReport>(&trailing_report).is_err());
+
+        let outdated = vec![
+            OutdatedEntry {
+                name: "@scope/pkg".to_owned(),
+                current: Some("1.0.0".to_owned()),
+                wanted: Some("1.2.0".to_owned()),
+                latest: Some("2.0.0".to_owned()),
+                dependency_type: Some("dependencies".to_owned()),
+            },
+            OutdatedEntry {
+                name: "uninstalled".to_owned(),
+                current: None,
+                wanted: Some("3.0.0".to_owned()),
+                latest: Some("3.1.0".to_owned()),
+                dependency_type: None,
+            },
+        ];
+        let encoded_outdated = postcard::to_allocvec(&outdated).unwrap();
+        let decoded_outdated: Vec<OutdatedEntry> = decode_exact(&encoded_outdated).unwrap();
+        assert_eq!(decoded_outdated, outdated);
+
+        let mut trailing_outdated = encoded_outdated;
+        trailing_outdated.push(0xFF);
+        assert!(decode_exact::<Vec<OutdatedEntry>>(&trailing_outdated).is_err());
     }
 }

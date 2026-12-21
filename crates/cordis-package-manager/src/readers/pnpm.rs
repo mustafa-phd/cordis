@@ -15,8 +15,11 @@ use crate::files::{
 use crate::pnpm_path::{
     dep_path_to_filename, may_be_file_directory, parse_dep_path, ref_to_relative,
 };
-use crate::readers::ReaderError;
-use crate::state::{InstallState, PackageState, Target, insert_isolated_target, split_name};
+use crate::readers::{ReaderError, read_root_dependency_names, resolve_hoisted_dep};
+use crate::state::{
+    InstallGraph, InstallState, PackageState, Target, insert_isolated_target, relative_posix,
+    split_name,
+};
 use crate::version::{compare_versions, is_in_range};
 use crate::yaml::{YamlValue, parse_yaml};
 
@@ -152,10 +155,16 @@ async fn read_records(root: &Path) -> Result<(Option<YamlValue>, Option<YamlValu
 
 /// Read the install state of a pnpm hoisted layout from `node_modules/.modules.yaml`.
 pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_pnpm_hoisted_graph(root).await?.state)
+}
+
+/// Read the install state and dependency graph of a pnpm hoisted layout from
+/// `node_modules/.modules.yaml`, `node_modules/.pnpm/lock.yaml`, and root `package.json`.
+pub async fn read_pnpm_hoisted_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
     let mut state = InstallState::new();
     let (modules, lock) = read_records(root).await?;
     let Some(modules) = modules else {
-        return Ok(state);
+        return Ok(InstallGraph::default());
     };
     let lock = lock.unwrap_or(YamlValue::Null);
     let locate = Locator::new(root).await;
@@ -178,6 +187,7 @@ pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, Reader
     }
 
     let mut items = Vec::new();
+    let mut hoisted_dep_paths: Vec<(String, String)> = Vec::new();
 
     if let Some(hoisted_locations) = modules.get("hoistedLocations").and_then(YamlValue::as_map) {
         let packages = lock.get("packages");
@@ -208,6 +218,7 @@ pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, Reader
                     let Some(location) = loc_val.as_str() else {
                         continue;
                     };
+                    hoisted_dep_paths.push((dep_path.clone(), location.to_string()));
                     items.push(PnpmHoistedItem::Hoisted {
                         location: location.to_string(),
                         name: name.clone(),
@@ -297,7 +308,59 @@ pub async fn read_pnpm_hoisted_state(root: &Path) -> Result<InstallState, Reader
         state.insert(location, pkg);
     }
 
-    Ok(state)
+    let mut root_dep_names = read_root_dependency_names(root).await?;
+    if let Some(importers) = lock.get("importers").and_then(YamlValue::as_map)
+        && let Some((_, root_importer)) = importers.iter().find(|(id, _)| id == ".")
+    {
+        for field in DEPENDENCY_FIELDS {
+            if let Some(deps) = root_importer.get(field).and_then(YamlValue::as_map) {
+                for (dep_name, _) in deps {
+                    root_dep_names.insert(dep_name.clone());
+                }
+            }
+        }
+    }
+
+    let mut root_dependencies = Vec::new();
+    for dep_name in root_dep_names {
+        let candidate = posix_join("node_modules", &dep_name);
+        if state.contains_key(&candidate) {
+            root_dependencies.push(candidate);
+        }
+    }
+
+    let snapshots = lock.get("snapshots");
+    let packages = lock.get("packages");
+    let mut edges = Vec::new();
+    for (dep_path, parent_loc) in hoisted_dep_paths {
+        if !state.contains_key(&parent_loc) {
+            continue;
+        }
+        let base_key = dep_path.split('(').next().unwrap_or(dep_path.as_str());
+        let record = snapshots
+            .and_then(|s| s.get(&dep_path))
+            .or_else(|| packages.and_then(|p| p.get(&dep_path)))
+            .or_else(|| packages.and_then(|p| p.get(base_key)));
+        let Some(record) = record else {
+            continue;
+        };
+        for field in SNAPSHOT_FIELDS {
+            let Some(deps) = record.get(field).and_then(YamlValue::as_map) else {
+                continue;
+            };
+            for (alias, _) in deps {
+                if let Some(child_loc) = resolve_hoisted_dep(&parent_loc, alias, &state) {
+                    edges.push((parent_loc.clone(), child_loc));
+                }
+            }
+        }
+    }
+
+    Ok(InstallGraph {
+        state,
+        root_dependencies,
+        edges,
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -469,6 +532,13 @@ enum LinkSpec {
 /// Read the install state of a pnpm isolated layout from `node_modules/.modules.yaml`,
 /// `node_modules/.pnpm/lock.yaml`, and `node_modules/.pnpm-workspace-state-v1.json`.
 pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, ReaderError> {
+    Ok(read_pnpm_isolated_graph(root).await?.state)
+}
+
+/// Read the install state and dependency graph of a pnpm isolated layout from
+/// `node_modules/.modules.yaml`, `node_modules/.pnpm/lock.yaml`,
+/// `node_modules/.pnpm-workspace-state-v1.json`, and root `package.json`.
+pub async fn read_pnpm_isolated_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
     let real_root = realpath(root)
         .await
         .unwrap_or_else(|_| normalize_lexical(root));
@@ -483,7 +553,7 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
         },)?;
 
     let Some(lock) = lock else {
-        return Ok(state);
+        return Ok(InstallGraph::default());
     };
 
     let version: Option<String> = if let Some(ref m) = modules {
@@ -556,17 +626,19 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
 
     let filtered = workspace_state.filtered_install;
     let mut pending: Vec<(PathBuf, LinkSpec)> = Vec::new();
+    let mut root_dependencies: Vec<String> = Vec::new();
+    let mut edges: Vec<(String, String)> = Vec::new();
 
     let enqueue_from_records = |pending: &mut Vec<(PathBuf, LinkSpec)>,
                                 location: PathBuf,
                                 dir: &Path,
                                 alias: &str,
                                 reference: Option<&str>,
-                                store: &mut VirtualStore| {
-        let Some(reference) = reference else {
-            return;
-        };
+                                store: &mut VirtualStore|
+     -> Option<String> {
+        let reference = reference?;
         if let Some(rel) = reference.strip_prefix("link:") {
+            let loc_rel = relative_posix(&real_root, &location);
             pending.push((
                 location,
                 LinkSpec::Linked {
@@ -574,15 +646,20 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
                     alias: alias.to_string(),
                 },
             ));
+            Some(loc_rel)
         } else {
             let dep_path = ref_to_relative(reference, alias);
             if let Some(entry) = store.get_entry(&dep_path) {
+                let target_rel = relative_posix(&real_root, Path::new(&entry.target.realpath));
                 pending.push((
                     location,
                     LinkSpec::StoreTarget {
                         target: entry.target,
                     },
                 ));
+                Some(target_rel)
+            } else {
+                None
             }
         }
     };
@@ -594,6 +671,7 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
 
     for (id, importer) in importers {
         let dir = resolve_path(&real_root, id);
+        let is_root_importer = id == ".";
         for &field in &importer_fields {
             let Some(deps) = importer.get(field).and_then(YamlValue::as_map) else {
                 continue;
@@ -601,21 +679,25 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
             for (alias, dep_val) in deps {
                 let location = dir.join("node_modules").join(alias);
                 if filtered {
+                    if is_root_importer {
+                        root_dependencies.push(relative_posix(&real_root, &location));
+                    }
                     pending.push((
                         location,
                         LinkSpec::FromLink {
                             alias: alias.clone(),
                         },
                     ));
-                } else {
-                    enqueue_from_records(
-                        &mut pending,
-                        location,
-                        &dir,
-                        alias,
-                        reference_of(dep_val),
-                        &mut store,
-                    );
+                } else if let Some(target_loc) = enqueue_from_records(
+                    &mut pending,
+                    location,
+                    &dir,
+                    alias,
+                    reference_of(dep_val),
+                    &mut store,
+                ) && is_root_importer
+                {
+                    root_dependencies.push(target_loc);
                 }
             }
         }
@@ -627,6 +709,7 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
                 continue;
             };
             let self_path = PathBuf::from(&entry.target.realpath);
+            let parent_loc = relative_posix(&real_root, &self_path);
             pending.push((self_path, LinkSpec::Direct(entry.target.clone())));
             for &field in &snapshot_fields {
                 let Some(deps) = snapshot.get(field).and_then(YamlValue::as_map) else {
@@ -637,14 +720,16 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
                         continue;
                     }
                     let location = entry.dependencies_location.join(alias);
-                    enqueue_from_records(
+                    if let Some(child_loc) = enqueue_from_records(
                         &mut pending,
                         location,
                         &real_root,
                         alias,
                         ref_val.as_str(),
                         &mut store,
-                    );
+                    ) {
+                        edges.push((parent_loc.clone(), child_loc));
+                    }
                 }
             }
         }
@@ -827,7 +912,26 @@ pub async fn read_pnpm_isolated_state(root: &Path) -> Result<InstallState, Reade
         insert_isolated_target(&mut state, &real_root, &location, target);
     }
 
-    Ok(state)
+    // Merge root package.json direct dependencies as fallback when importers lacks entries.
+    if root_dependencies.is_empty() {
+        for dep_name in read_root_dependency_names(&real_root).await? {
+            let candidate = posix_join("node_modules", &dep_name);
+            if let Some(pkg) = state.get(&candidate) {
+                let canonical = relative_posix(&real_root, Path::new(&pkg.realpath));
+                if state.contains_key(&canonical) {
+                    root_dependencies.push(canonical);
+                } else {
+                    root_dependencies.push(candidate);
+                }
+            }
+        }
+    }
+
+    Ok(InstallGraph {
+        state,
+        root_dependencies,
+        edges,
+    })
 }
 
 #[cfg(windows)]
@@ -996,6 +1100,81 @@ mod tests {
         );
         assert!(!isolated["node_modules/alpha"].local);
         assert!(isolated.contains_key("node_modules/.pnpm/alpha@1.0.0/node_modules/alpha"));
+        let _ = std::fs::remove_dir_all(&isolated_dir);
+    }
+
+    #[tokio::test]
+    async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+
+        // 1. Hoisted graph
+        let hoisted_dir = std::env::temp_dir().join(format!(
+            "cordis-pm-pnpm-hoisted-graph-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(hoisted_dir.join("node_modules/.pnpm")).unwrap();
+        std::fs::write(
+            hoisted_dir.join("package.json"),
+            r#"{"name":"demo","dependencies":{"alpha":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            hoisted_dir.join("node_modules/.modules.yaml"),
+            "hoistedLocations:\n  alpha@1.0.0:\n    - node_modules/alpha\n  beta@2.0.0:\n    - node_modules/beta\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hoisted_dir.join("node_modules/.pnpm/lock.yaml"),
+            "importers:\n  '.':\n    dependencies:\n      alpha:\n        version: 1.0.0\npackages:\n  alpha@1.0.0:\n    resolution:\n      integrity: sha512-a\n  beta@2.0.0:\n    resolution:\n      integrity: sha512-b\nsnapshots:\n  alpha@1.0.0:\n    dependencies:\n      beta: 2.0.0\n  beta@2.0.0: {}\n",
+        )
+        .unwrap();
+
+        let hoisted_graph = read_pnpm_hoisted_graph(&hoisted_dir).await.unwrap();
+        let hoisted_idx = crate::state::PackageIndex::from_graph(hoisted_graph);
+        let hoisted_why = hoisted_idx.why("beta");
+        assert_eq!(hoisted_why.paths.len(), 1);
+        assert!(hoisted_why.paths[0].reaches_root);
+        let hoisted_names: Vec<&str> = hoisted_why.paths[0]
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(hoisted_names, vec!["beta", "alpha"]);
+        let _ = std::fs::remove_dir_all(&hoisted_dir);
+
+        // 2. Isolated graph
+        let isolated_dir = std::env::temp_dir().join(format!(
+            "cordis-pm-pnpm-isolated-graph-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(isolated_dir.join("node_modules/.pnpm")).unwrap();
+        std::fs::write(
+            isolated_dir.join("package.json"),
+            r#"{"name":"demo","dependencies":{"alpha":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            isolated_dir.join("node_modules/.modules.yaml"),
+            "packageManager: pnpm@10.33.0\nvirtualStoreDirMaxLength: 120\n",
+        )
+        .unwrap();
+        std::fs::write(
+            isolated_dir.join("node_modules/.pnpm/lock.yaml"),
+            "importers:\n  '.':\n    dependencies:\n      alpha:\n        version: 1.0.0\nsnapshots:\n  alpha@1.0.0:\n    dependencies:\n      beta: 2.0.0\n  beta@2.0.0: {}\n",
+        )
+        .unwrap();
+
+        let isolated_graph = read_pnpm_isolated_graph(&isolated_dir).await.unwrap();
+        let isolated_idx = crate::state::PackageIndex::from_graph(isolated_graph);
+        let isolated_why = isolated_idx.why("beta");
+        assert_eq!(isolated_why.paths.len(), 1);
+        assert!(isolated_why.paths[0].reaches_root);
+        let isolated_names: Vec<&str> = isolated_why.paths[0]
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(isolated_names, vec!["beta", "alpha"]);
         let _ = std::fs::remove_dir_all(&isolated_dir);
     }
 }
