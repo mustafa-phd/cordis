@@ -1,11 +1,13 @@
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::group::{GroupAction, diff_group};
 use crate::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
-use crate::journal::{Conflict, Journal, apply_journal, flatten, reconcile};
+use crate::journal::{
+    Conflict, Journal, apply_journal, flatten_ref, reconcile_ref, reconcile_same_base_ref,
+};
 use crate::patch::{PatchIndex, PatchOptions, RouteResult, apply_patches, route_journal};
 use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
 use crate::yaml::{
@@ -130,10 +132,33 @@ pub trait SpecHostBoundary {
     fn report_warning(&mut self, warning: &DiagnosticWarning);
 }
 
+mod arc_vec_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S, T>(value: &Arc<Vec<T>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        value.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Arc<Vec<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        Vec::<T>::deserialize(deserializer).map(Arc::new)
+    }
+}
+
 /// Result of loading and reconciling a config document through [`ConfigEngine`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplySnapshotResult {
-    pub effective_tree: Vec<ConfigValue>,
+    #[serde(with = "arc_vec_serde")]
+    pub effective_tree: Arc<Vec<ConfigValue>>,
     pub group_actions: Vec<GroupAction>,
     pub conflicts: Vec<Conflict>,
     pub warnings: Vec<DiagnosticWarning>,
@@ -158,7 +183,7 @@ pub struct ConfigEngine {
     anchor_index: Option<AnchorIndex>,
     lazy_parse: OnceLock<ParsedLocationCache>,
     base_data: Vec<ConfigValue>,
-    effective_tree: Vec<ConfigValue>,
+    effective_tree: Arc<Vec<ConfigValue>>,
     patches: Vec<PatchOptions>,
     patch_index: PatchIndex,
     journal: Journal,
@@ -257,9 +282,9 @@ impl ConfigEngine {
 
         let mut next_journal = self.journal.clone();
         let conflicts = if self.content.is_some() && !next_journal.is_empty() {
-            let base_flat = flatten(&self.base_data);
-            let next_flat = flatten(&next_data);
-            reconcile(&mut next_journal, &base_flat, &next_flat, |id, key| {
+            let base_flat = flatten_ref(&self.base_data);
+            let next_flat = flatten_ref(&next_data);
+            reconcile_ref(&mut next_journal, &base_flat, &next_flat, |id, key| {
                 index.file_owned(id, key)
             })
         } else {
@@ -278,6 +303,7 @@ impl ConfigEngine {
             host.apply_group_actions(&group_actions)?;
         }
 
+        let effective_tree = Arc::new(next_tree);
         let anchor_index = AnchorIndex::from_doc(&doc);
         self.content = Some(content.to_string());
         self.document = Some(doc);
@@ -285,12 +311,12 @@ impl ConfigEngine {
         self.anchor_index = Some(anchor_index);
         self.lazy_parse = OnceLock::new();
         self.base_data = next_data;
-        self.effective_tree = next_tree.clone();
+        self.effective_tree = Arc::clone(&effective_tree);
         self.patch_index = index;
         self.journal = next_journal;
 
         Ok(ApplySnapshotResult {
-            effective_tree: next_tree,
+            effective_tree,
             group_actions,
             conflicts,
             warnings,
@@ -310,8 +336,8 @@ impl ConfigEngine {
 
         let mut next_journal = self.journal.clone();
         let conflicts = if self.content.is_some() && !next_journal.is_empty() {
-            let base_flat = flatten(&self.base_data);
-            reconcile(&mut next_journal, &base_flat, &base_flat, |id, key| {
+            let base_flat = flatten_ref(&self.base_data);
+            reconcile_same_base_ref(&mut next_journal, &base_flat, |id, key| {
                 index.file_owned(id, key)
             })
         } else {
@@ -330,12 +356,13 @@ impl ConfigEngine {
             host.apply_group_actions(&group_actions)?;
         }
 
-        self.effective_tree = next_tree.clone();
+        let effective_tree = Arc::new(next_tree);
+        self.effective_tree = Arc::clone(&effective_tree);
         self.patch_index = index;
         self.journal = next_journal;
 
         Ok(ApplySnapshotResult {
-            effective_tree: next_tree,
+            effective_tree,
             group_actions,
             conflicts,
             warnings,
@@ -373,6 +400,7 @@ impl ConfigEngine {
             host.apply_group_actions(&group_actions)?;
         }
 
+        let effective_tree = Arc::new(next_tree);
         if let Some(next_patches) = patches {
             self.patches = next_patches;
         }
@@ -382,11 +410,11 @@ impl ConfigEngine {
         self.anchor_index = None;
         self.lazy_parse = OnceLock::new();
         self.base_data = base_data;
-        self.effective_tree = next_tree.clone();
+        self.effective_tree = Arc::clone(&effective_tree);
         self.patch_index = index;
 
         Ok(ApplySnapshotResult {
-            effective_tree: next_tree,
+            effective_tree,
             group_actions,
             conflicts: Vec::new(),
             warnings,
@@ -700,7 +728,7 @@ mod tests {
         let res = engine
             .commit_direct(next_data.clone(), None, next_yaml, &mut host)
             .expect("commit_direct should succeed");
-        assert_eq!(res.effective_tree, next_data);
+        assert_eq!(res.effective_tree.as_slice(), next_data.as_slice());
         assert!(engine.document.is_none());
         assert!(engine.offset_index.is_none());
         assert!(engine.anchor_index.is_none());
@@ -958,5 +986,91 @@ mod tests {
         assert_eq!(res2.effective_tree, ref_res.effective_tree);
         assert_eq!(res2.conflicts, ref_res.conflicts);
         assert_eq!(res2.warnings, ref_res.warnings);
+    }
+
+    #[test]
+    fn effective_tree_arc_is_shared_across_all_engine_transitions() {
+        let yaml = "- id: a\n  name: ./svc\n  config:\n    value: 1\n";
+        let mut engine = ConfigEngine::new("cordis.yml");
+        let mut host = RecordingHost::new(None);
+
+        let (doc, offsets) = parse_yaml_with_offsets(yaml);
+        let load_res = engine
+            .load_parsed_and_reconcile(yaml, doc, offsets, &mut host)
+            .expect("load_parsed_and_reconcile should succeed");
+        assert!(
+            Arc::ptr_eq(&engine.effective_tree, &load_res.effective_tree),
+            "load_parsed_and_reconcile must share Arc effective_tree"
+        );
+
+        let patch = PatchOptions {
+            id: Some("a".to_owned()),
+            insert: None,
+            name: None,
+            overrides: vec![(
+                "config".to_owned(),
+                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(2))]),
+            )],
+        };
+        engine.set_patches(vec![patch]);
+        let reapply_res = engine
+            .reapply_patches_and_reconcile(&mut host)
+            .expect("reapply_patches_and_reconcile should succeed");
+        assert!(
+            Arc::ptr_eq(&engine.effective_tree, &reapply_res.effective_tree),
+            "reapply_patches_and_reconcile must share Arc effective_tree"
+        );
+
+        let base_data = engine.base_data().to_vec();
+        let commit_res = engine
+            .commit_direct(base_data, None, yaml.to_owned(), &mut host)
+            .expect("commit_direct should succeed");
+        assert!(
+            Arc::ptr_eq(&engine.effective_tree, &commit_res.effective_tree),
+            "commit_direct must share Arc effective_tree"
+        );
+    }
+
+    #[test]
+    fn apply_snapshot_result_postcard_round_trip_and_wire_compatibility() {
+        #[derive(Serialize, Deserialize)]
+        struct LegacyApplySnapshotResult {
+            effective_tree: Vec<ConfigValue>,
+            group_actions: Vec<GroupAction>,
+            conflicts: Vec<Conflict>,
+            warnings: Vec<DiagnosticWarning>,
+        }
+
+        let yaml = "- id: a\n  name: ./svc\n  config:\n    value: 42\n";
+        let mut engine = ConfigEngine::new("cordis.yml");
+        let mut host = RecordingHost::new(None);
+        let mut res = engine
+            .load_and_reconcile(yaml, &mut host)
+            .expect("load should succeed");
+        res.conflicts.push(Conflict {
+            id: "a".to_owned(),
+            reason: "modified in file, removed at runtime".to_owned(),
+        });
+        res.warnings.push(DiagnosticWarning::new(
+            "sample warning %C",
+            vec!["a".to_owned()],
+        ));
+
+        let encoded = crate::encode_wire(&res).expect("encode_wire should succeed");
+        let decoded: ApplySnapshotResult =
+            crate::decode_wire(&encoded).expect("decode_wire should succeed");
+        assert_eq!(decoded, res);
+
+        let legacy = LegacyApplySnapshotResult {
+            effective_tree: (*res.effective_tree).clone(),
+            group_actions: res.group_actions.clone(),
+            conflicts: res.conflicts.clone(),
+            warnings: res.warnings.clone(),
+        };
+        let legacy_encoded = crate::encode_wire(&legacy).expect("legacy encode should succeed");
+        assert_eq!(
+            encoded, legacy_encoded,
+            "ApplySnapshotResult postcard wire bytes must remain identical to Vec<ConfigValue>"
+        );
     }
 }

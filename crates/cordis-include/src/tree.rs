@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use cordis_config_core::{
     ChangeValue, ConfigValue, DiagnosticWarning, GroupAction, ParentTarget, TreeIndex,
     apply_changes,
@@ -25,7 +27,7 @@ pub(crate) enum IncrementalOutcome {
 /// entire tree or running `diff_group`.
 #[derive(Debug, Default)]
 pub(crate) struct ActiveTree {
-    entries: Vec<ConfigValue>,
+    entries: Arc<Vec<ConfigValue>>,
     index: TreeIndex,
 }
 
@@ -35,7 +37,7 @@ impl ActiveTree {
     }
 
     /// Replace the active tree with `data` and rebuild the index in a single O(N) pass.
-    pub(crate) fn rebuild(&mut self, data: Vec<ConfigValue>) {
+    pub(crate) fn rebuild(&mut self, data: Arc<Vec<ConfigValue>>) {
         self.entries = data;
         self.index.clear();
         self.index.index_list(&self.entries, None);
@@ -53,12 +55,12 @@ impl ActiveTree {
     /// and `next` in O(1) lookup time (excluding `"id"`). Returns `None` if `id` is not
     /// present or `next` is not an object.
     pub(crate) fn diff_entry_changes(
-        &mut self,
+        &self,
         id: &str,
         next: &ConfigValue,
     ) -> Option<Vec<(String, ChangeValue)>> {
         let next_entries = next.as_object()?;
-        let prev = self.index.get_entry_mut(&mut self.entries, id)?;
+        let prev = self.index.get_entry(&self.entries, id)?;
         let prev_entries = prev.as_object()?;
 
         let mut changes = Vec::new();
@@ -130,8 +132,8 @@ impl ActiveTree {
             };
         };
 
-        let Some((_removed, old_parent, _old_pos)) = self.index.detach(&mut self.entries, id)
-        else {
+        let entries = Arc::make_mut(&mut self.entries);
+        let Some((_removed, old_parent, _old_pos)) = self.index.detach(entries, id) else {
             return IncrementalOutcome::Fallback;
         };
 
@@ -169,8 +171,9 @@ impl ActiveTree {
         };
         let may_change_members = changes.iter().any(|(k, _)| k == "config" || k == "name");
 
+        let entries = Arc::make_mut(&mut self.entries);
         let fields_changed = {
-            let Some(entry) = self.index.get_entry_mut(&mut self.entries, id) else {
+            let Some(entry) = self.index.get_entry_mut(entries, id) else {
                 return IncrementalOutcome::Fallback;
             };
             if may_change_members && let Some(old_children) = entry.group_members() {
@@ -194,14 +197,10 @@ impl ActiveTree {
         let mut reordered_inside_group = false;
 
         if parent_changed || position_changed {
-            let Some((detached, old_parent, old_pos)) = self.index.detach(&mut self.entries, id)
-            else {
+            let Some((detached, old_parent, old_pos)) = self.index.detach(entries, id) else {
                 return IncrementalOutcome::Fallback;
             };
-            match self
-                .index
-                .place(&mut self.entries, detached, target_parent, position)
-            {
+            match self.index.place(entries, detached, target_parent, position) {
                 Ok(new_pos) => {
                     if parent_changed {
                         transferred = true;
@@ -216,12 +215,7 @@ impl ActiveTree {
                     ));
                     if self
                         .index
-                        .place(
-                            &mut self.entries,
-                            detached,
-                            old_parent.as_deref(),
-                            Some(old_pos),
-                        )
+                        .place(entries, detached, old_parent.as_deref(), Some(old_pos))
                         .is_err()
                     {
                         return IncrementalOutcome::Fallback;
@@ -313,10 +307,8 @@ impl ActiveTree {
         let mut warnings = Vec::new();
         let mut actions = Vec::new();
 
-        match self
-            .index
-            .place(&mut self.entries, options, target_parent, position)
-        {
+        let entries = Arc::make_mut(&mut self.entries);
+        match self.index.place(entries, options, target_parent, position) {
             Ok(pos) => {
                 if target_parent.is_none() {
                     actions.push(GroupAction::Create {
@@ -364,4 +356,81 @@ fn apply_changes_checked(options: &mut ConfigValue, changes: &[(String, ChangeVa
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(id: &str, value: i64) -> ConfigValue {
+        ConfigValue::object(vec![
+            ("id".to_owned(), ConfigValue::String(id.to_owned())),
+            ("name".to_owned(), ConfigValue::String("./svc".to_owned())),
+            (
+                "config".to_owned(),
+                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(value))]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn active_tree_shares_arc_snapshot_and_isolates_on_incremental_mutation() {
+        let shared = Arc::new(vec![sample_entry("a", 1), sample_entry("b", 2)]);
+        let mut tree = ActiveTree::new();
+        tree.rebuild(Arc::clone(&shared));
+
+        assert!(
+            Arc::ptr_eq(&tree.entries, &shared),
+            "ActiveTree::rebuild must share the Arc snapshot without cloning"
+        );
+
+        // Read-only diff_entry_changes must not trigger copy-on-write.
+        let diff = tree
+            .diff_entry_changes("a", &sample_entry("a", 1))
+            .expect("entry a should exist");
+        assert!(diff.is_empty());
+        assert!(
+            Arc::ptr_eq(&tree.entries, &shared),
+            "read-only diff_entry_changes must preserve Arc sharing"
+        );
+
+        // Incremental mutation triggers CoW, leaving the original shared snapshot untouched.
+        let outcome = tree.apply_upsert(
+            "a",
+            &[(
+                "config".to_owned(),
+                ChangeValue::Set(ConfigValue::object(vec![(
+                    "value".to_owned(),
+                    ConfigValue::Int(99),
+                )])),
+            )],
+            &ParentTarget::Unchanged,
+            None,
+        );
+        assert!(matches!(outcome, IncrementalOutcome::Applied { .. }));
+        assert!(
+            !Arc::ptr_eq(&tree.entries, &shared),
+            "incremental mutation must copy-on-write away from shared snapshot"
+        );
+        assert_eq!(
+            shared[0].get("config").and_then(|c| c.get("value")),
+            Some(&ConfigValue::Int(1)),
+            "original shared snapshot must remain unchanged after ActiveTree mutation"
+        );
+        assert_eq!(
+            tree.entries()[0].get("config").and_then(|c| c.get("value")),
+            Some(&ConfigValue::Int(99))
+        );
+
+        // Rebuild with a new shared snapshot and verify apply_remove also isolates via CoW.
+        let shared2 = Arc::new(vec![sample_entry("a", 1), sample_entry("b", 2)]);
+        tree.rebuild(Arc::clone(&shared2));
+        assert!(Arc::ptr_eq(&tree.entries, &shared2));
+
+        let remove_outcome = tree.apply_remove("b");
+        assert!(matches!(remove_outcome, IncrementalOutcome::Applied { .. }));
+        assert!(!Arc::ptr_eq(&tree.entries, &shared2));
+        assert_eq!(shared2.len(), 2);
+        assert_eq!(tree.entries().len(), 1);
+    }
 }

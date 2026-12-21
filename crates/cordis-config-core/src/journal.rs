@@ -944,6 +944,46 @@ impl Journal {
     }
 }
 
+/// Borrowed flattened view of an entry in a tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlatEntryRef<'a> {
+    /// The id of the parent group, or `None` for the root list.
+    pub parent: Option<&'a str>,
+    pub position: usize,
+    pub options: &'a ConfigValue,
+}
+
+/// Index every entry, group members included, by borrowed id without cloning nodes.
+pub fn flatten_ref<'a>(data: &'a [ConfigValue]) -> HashMap<&'a str, FlatEntryRef<'a>> {
+    let mut result = HashMap::with_capacity(data.len());
+    flatten_ref_into(data, None, &mut result);
+    result
+}
+
+/// Recursively index every entry in `data` by borrowed id into `result` without cloning nodes.
+pub fn flatten_ref_into<'a>(
+    data: &'a [ConfigValue],
+    parent: Option<&'a str>,
+    result: &mut HashMap<&'a str, FlatEntryRef<'a>>,
+) {
+    for (position, options) in data.iter().enumerate() {
+        let id = options.spec_id();
+        if let Some(entry_id) = id {
+            result.insert(
+                entry_id,
+                FlatEntryRef {
+                    parent,
+                    position,
+                    options,
+                },
+            );
+        }
+        if let Some(children) = options.group_members() {
+            flatten_ref_into(children, id, result);
+        }
+    }
+}
+
 /// Flattened snapshot of an entry in a tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlatEntry {
@@ -1796,6 +1836,28 @@ where
     Ok(warnings)
 }
 
+trait FlatMap {
+    fn get_ref(&self, id: &str) -> Option<FlatEntryRef<'_>>;
+}
+
+impl FlatMap for HashMap<String, FlatEntry> {
+    #[inline]
+    fn get_ref(&self, id: &str) -> Option<FlatEntryRef<'_>> {
+        self.get(id).map(|entry| FlatEntryRef {
+            parent: entry.parent.as_deref(),
+            position: entry.position,
+            options: &entry.options,
+        })
+    }
+}
+
+impl<'a> FlatMap for HashMap<&'a str, FlatEntryRef<'a>> {
+    #[inline]
+    fn get_ref(&self, id: &str) -> Option<FlatEntryRef<'_>> {
+        self.get(id).copied()
+    }
+}
+
 /// Three-way reconciliation of a journal against a new file state. The file
 /// wins every conflict: conflicting keys are dropped from the journal so that
 /// the tree follows the file, and each drop is reported.
@@ -1803,9 +1865,64 @@ pub fn reconcile<F>(
     journal: &mut Journal,
     base: &HashMap<String, FlatEntry>,
     theirs: &HashMap<String, FlatEntry>,
+    file_owned: F,
+) -> Vec<Conflict>
+where
+    F: FnMut(&str, Option<&str>) -> bool,
+{
+    reconcile_impl(
+        journal,
+        base,
+        theirs,
+        std::ptr::eq(base, theirs),
+        file_owned,
+    )
+}
+
+/// Borrowed three-way reconciliation of a journal against a new file state
+/// without cloning flattened tree entries. Semantics are identical to [`reconcile`].
+pub fn reconcile_ref<'a, F>(
+    journal: &mut Journal,
+    base: &HashMap<&'a str, FlatEntryRef<'a>>,
+    theirs: &HashMap<&'a str, FlatEntryRef<'a>>,
+    file_owned: F,
+) -> Vec<Conflict>
+where
+    F: FnMut(&str, Option<&str>) -> bool,
+{
+    reconcile_impl(
+        journal,
+        base,
+        theirs,
+        std::ptr::eq(base, theirs),
+        file_owned,
+    )
+}
+
+/// Reconcile a journal against a single unchanged base tree indexed by reference.
+///
+/// Equivalent to `reconcile_ref(journal, base, base, file_owned)` while avoiding
+/// duplicate map lookups and redundant equal-tree `deep_equal` comparisons.
+pub(crate) fn reconcile_same_base_ref<'a, F>(
+    journal: &mut Journal,
+    base: &HashMap<&'a str, FlatEntryRef<'a>>,
+    file_owned: F,
+) -> Vec<Conflict>
+where
+    F: FnMut(&str, Option<&str>) -> bool,
+{
+    reconcile_impl(journal, base, base, true, file_owned)
+}
+
+fn reconcile_impl<M, F>(
+    journal: &mut Journal,
+    base: &M,
+    theirs: &M,
+    same_base: bool,
     mut file_owned: F,
 ) -> Vec<Conflict>
 where
+    M: FlatMap,
     F: FnMut(&str, Option<&str>) -> bool,
 {
     let mut conflicts = Vec::new();
@@ -1817,8 +1934,12 @@ where
             next_entries.push((id, record));
             continue;
         }
-        let b = base.get(&id);
-        let t = theirs.get(&id);
+        let (b, t) = if same_base {
+            let entry = base.get_ref(&id);
+            (entry, entry)
+        } else {
+            (base.get_ref(&id), theirs.get_ref(&id))
+        };
 
         match record {
             JournalRecord::Remove => match t {
@@ -1826,7 +1947,9 @@ where
                     // Already removed in file; drop from journal without conflict.
                 }
                 Some(t_entry) => {
-                    if b.is_none_or(|b_entry| !deep_equal(&t_entry.options, &b_entry.options)) {
+                    if !same_base
+                        && b.is_none_or(|b_entry| !deep_equal(t_entry.options, b_entry.options))
+                    {
                         conflicts.push(Conflict {
                             id: id.clone(),
                             reason: if b.is_some() {
@@ -1871,51 +1994,54 @@ where
                     created = false;
                 }
 
-                changes.retain(|(key, change_val)| {
-                    if !file_owned(&id, Some(key)) {
-                        return true;
-                    }
-                    let bv = b.and_then(|entry| entry.options.get(key));
-                    let tv = t_entry.options.get(key);
-                    let bv_eq_tv = match (bv, tv) {
-                        (None, None) => true,
-                        (Some(x), Some(y)) => deep_equal(x, y),
-                        _ => false,
-                    };
-                    let tv_eq_ours = match (tv, change_val) {
-                        (None, ChangeValue::Delete) => true,
-                        (Some(x), ChangeValue::Set(y)) => deep_equal(x, y),
-                        _ => false,
-                    };
-                    if bv_eq_tv || tv_eq_ours {
-                        return true;
-                    }
-                    conflicts.push(Conflict {
-                        id: id.clone(),
-                        reason: format!("key \"{key}\" modified both in file and at runtime"),
+                if !same_base {
+                    changes.retain(|(key, change_val)| {
+                        if !file_owned(&id, Some(key)) {
+                            return true;
+                        }
+                        let bv = b.and_then(|entry| entry.options.get(key));
+                        let tv = t_entry.options.get(key);
+                        let bv_eq_tv = match (bv, tv) {
+                            (None, None) => true,
+                            (Some(x), Some(y)) => deep_equal(x, y),
+                            _ => false,
+                        };
+                        let tv_eq_ours = match (tv, change_val) {
+                            (None, ChangeValue::Delete) => true,
+                            (Some(x), ChangeValue::Set(y)) => deep_equal(x, y),
+                            _ => false,
+                        };
+                        if bv_eq_tv || tv_eq_ours {
+                            return true;
+                        }
+                        conflicts.push(Conflict {
+                            id: id.clone(),
+                            reason: format!("key \"{key}\" modified both in file and at runtime"),
+                        });
+                        false
                     });
-                    false
-                });
 
-                if let Some(target_parent) = parent.as_option()
-                    && let Some(b_entry) = b
-                    && t_entry.parent != b_entry.parent
-                    && t_entry.parent.as_deref() != target_parent
-                {
-                    conflicts.push(Conflict {
-                        id: id.clone(),
-                        reason: "transferred both in file and at runtime".to_string(),
-                    });
-                    parent = ParentTarget::Unchanged;
-                    position = None;
+                    if let Some(target_parent) = parent.as_option()
+                        && let Some(b_entry) = b
+                        && t_entry.parent != b_entry.parent
+                        && t_entry.parent != target_parent
+                    {
+                        conflicts.push(Conflict {
+                            id: id.clone(),
+                            reason: "transferred both in file and at runtime".to_string(),
+                        });
+                        parent = ParentTarget::Unchanged;
+                        position = None;
+                    }
                 }
 
                 let transferred = match parent.as_option() {
-                    Some(target_parent) => target_parent != t_entry.parent.as_deref(),
+                    Some(target_parent) => target_parent != t_entry.parent,
                     None => false,
                 };
 
-                if !transferred
+                if !same_base
+                    && !transferred
                     && let Some(target_pos) = position
                     && let Some(b_entry) = b
                     && (t_entry.parent != b_entry.parent || t_entry.position != b_entry.position)
@@ -2881,5 +3007,180 @@ mod tests {
         let last = tampered_bytes.len() - 1;
         tampered_bytes[last] ^= 0xFF;
         assert!(Journal::from_postcard(&tampered_bytes).is_err());
+    }
+
+    #[test]
+    fn reconcile_ref_and_same_base_match_reconcile_exactly() {
+        let group = |id: &str, members: Vec<ConfigValue>| {
+            ConfigValue::object(vec![
+                ("id".to_string(), ConfigValue::String(id.to_string())),
+                (
+                    "name".to_string(),
+                    ConfigValue::String(crate::value::GROUP_NAME.to_string()),
+                ),
+                ("config".to_string(), ConfigValue::Array(members)),
+            ])
+        };
+        let entry_with_nan = |id: &str, port: i64| {
+            ConfigValue::object(vec![
+                ("id".to_string(), ConfigValue::String(id.to_string())),
+                ("name".to_string(), ConfigValue::String(format!("./{id}"))),
+                ("score".to_string(), ConfigValue::Float(f64::NAN)),
+                (
+                    "config".to_string(),
+                    ConfigValue::object(vec![("port".to_string(), ConfigValue::Int(port))]),
+                ),
+            ])
+        };
+
+        let base_tree = vec![
+            entry_with_nan("keep_nan", 1000),
+            sample_entry("key_conflict", 2000),
+            sample_entry("rm_modified", 3000),
+            sample_entry("rm_gone", 4000),
+            sample_entry("mod_removed", 5000),
+            sample_entry("noop_created", 6000),
+            group(
+                "g1",
+                vec![sample_entry("mover", 7000), sample_entry("reord", 8000)],
+            ),
+            group("g2", vec![]),
+        ];
+
+        let theirs_tree = vec![
+            entry_with_nan("keep_nan", 1000),
+            sample_entry("key_conflict", 2001),
+            sample_entry("rm_modified", 3001),
+            sample_entry("rm_added", 9000),
+            sample_entry("noop_created", 6000),
+            group("g1", vec![sample_entry("reord", 8000)]),
+            group("g2", vec![sample_entry("mover", 7000)]),
+        ];
+
+        let build_journal = || {
+            let mut j = Journal::new();
+            j.set("keep_nan", JournalRecord::Remove);
+            j.set(
+                "key_conflict",
+                JournalRecord::Upsert {
+                    created: false,
+                    parent: ParentTarget::Unchanged,
+                    position: None,
+                    changes: vec![
+                        (
+                            "config".to_string(),
+                            ChangeValue::Set(ConfigValue::object(vec![(
+                                "port".to_string(),
+                                ConfigValue::Int(2999),
+                            )])),
+                        ),
+                        (
+                            "disabled".to_string(),
+                            ChangeValue::Set(ConfigValue::Bool(true)),
+                        ),
+                    ],
+                },
+            );
+            j.set("rm_modified", JournalRecord::Remove);
+            j.set("rm_gone", JournalRecord::Remove);
+            j.set("rm_added", JournalRecord::Remove);
+            j.set(
+                "mod_removed",
+                JournalRecord::Upsert {
+                    created: false,
+                    parent: ParentTarget::Unchanged,
+                    position: None,
+                    changes: vec![(
+                        "disabled".to_string(),
+                        ChangeValue::Set(ConfigValue::Bool(true)),
+                    )],
+                },
+            );
+            j.set(
+                "noop_created",
+                JournalRecord::Upsert {
+                    created: true,
+                    parent: ParentTarget::Unchanged,
+                    position: None,
+                    changes: vec![],
+                },
+            );
+            j.set(
+                "runtime_only",
+                JournalRecord::Upsert {
+                    created: true,
+                    parent: ParentTarget::Root,
+                    position: None,
+                    changes: vec![(
+                        "name".to_string(),
+                        ChangeValue::Set(ConfigValue::String("./rt".into())),
+                    )],
+                },
+            );
+            j.set(
+                "mover",
+                JournalRecord::Upsert {
+                    created: false,
+                    parent: ParentTarget::Root,
+                    position: Some(0),
+                    changes: vec![],
+                },
+            );
+            j.set(
+                "reord",
+                JournalRecord::Upsert {
+                    created: false,
+                    parent: ParentTarget::Unchanged,
+                    position: Some(3),
+                    changes: vec![],
+                },
+            );
+            j
+        };
+
+        // 1. Diverging trees: reconcile vs reconcile_ref
+        let mut j_owned = build_journal();
+        let mut j_ref = build_journal();
+
+        let base_owned = flatten(&base_tree);
+        let theirs_owned = flatten(&theirs_tree);
+        let c_owned = reconcile(&mut j_owned, &base_owned, &theirs_owned, |id, key| {
+            !(id == "key_conflict" && key == Some("disabled"))
+        });
+
+        let base_ref = flatten_ref(&base_tree);
+        let theirs_ref = flatten_ref(&theirs_tree);
+        let c_ref = reconcile_ref(&mut j_ref, &base_ref, &theirs_ref, |id, key| {
+            !(id == "key_conflict" && key == Some("disabled"))
+        });
+
+        assert_eq!(c_ref, c_owned);
+        assert!(!c_ref.is_empty());
+        assert_eq!(j_ref, j_owned);
+        assert_eq!(j_ref.ledger_head(), j_owned.ledger_head());
+        assert_eq!(j_ref.ledger(), j_owned.ledger());
+        j_ref.verify_ledger().unwrap();
+
+        // 2. Identical trees: reconcile(&base, &base_clone) vs reconcile_ref vs reconcile_same_base_ref
+        let mut j_same_owned = build_journal();
+        let mut j_same_ref = build_journal();
+        let mut j_same_fast = build_journal();
+
+        let base_owned_copy = flatten(&base_tree);
+        let c_same_owned = reconcile(&mut j_same_owned, &base_owned, &base_owned_copy, |_, _| {
+            true
+        });
+        let c_same_ref = reconcile_ref(&mut j_same_ref, &base_ref, &base_ref, |_, _| true);
+        let c_same_fast = reconcile_same_base_ref(&mut j_same_fast, &base_ref, |_, _| true);
+
+        assert!(c_same_owned.is_empty());
+        assert_eq!(c_same_ref, c_same_owned);
+        assert_eq!(c_same_fast, c_same_owned);
+        assert_eq!(j_same_ref, j_same_owned);
+        assert_eq!(j_same_fast, j_same_owned);
+        assert_eq!(j_same_ref.ledger_head(), j_same_owned.ledger_head());
+        assert_eq!(j_same_fast.ledger_head(), j_same_owned.ledger_head());
+        assert_eq!(j_same_fast.ledger(), j_same_owned.ledger());
+        j_same_fast.verify_ledger().unwrap();
     }
 }
