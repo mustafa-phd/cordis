@@ -500,6 +500,21 @@ impl LoggerService {
         );
     }
 
+    #[inline]
+    pub(crate) fn now_ms(&self) -> u64 {
+        (self.state.clock)()
+    }
+
+    #[inline]
+    pub(crate) fn is_level_enabled(&self, level: u8, logger_level: Option<u8>) -> bool {
+        let max_active = self.state.max_active_level.load(Ordering::Acquire);
+        if max_active == DYNAMIC_MAX_LEVEL {
+            return true;
+        }
+        let effective_max = logger_level.map_or(max_active, |ll| max_active.max(ll));
+        level <= effective_max
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_shared_with_trace(
         &self,
@@ -511,6 +526,32 @@ impl LoggerService {
         fiber: Option<&str>,
         bindings: &Arc<BTreeMap<String, LogValue>>,
         explicit_trace: Option<TraceContext>,
+    ) {
+        self.log_shared_with_trace_and_ts(
+            kind,
+            level,
+            args,
+            name,
+            logger_level,
+            fiber,
+            bindings,
+            explicit_trace,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_shared_with_trace_and_ts(
+        &self,
+        kind: LoggerType,
+        level: u8,
+        args: Vec<LogValue>,
+        name: &Arc<str>,
+        logger_level: Option<u8>,
+        fiber: Option<&str>,
+        bindings: &Arc<BTreeMap<String, LogValue>>,
+        explicit_trace: Option<TraceContext>,
+        ts_override: Option<u64>,
     ) {
         if args.len() == 1
             && let LogValue::Error(err) = &args[0]
@@ -542,6 +583,7 @@ impl LoggerService {
                     fiber,
                     bindings,
                     explicit_trace,
+                    ts_override,
                 );
             }
             return;
@@ -556,6 +598,7 @@ impl LoggerService {
             fiber,
             bindings,
             explicit_trace,
+            ts_override,
         );
     }
 
@@ -570,6 +613,7 @@ impl LoggerService {
                 None,
                 None,
                 &self.state.empty_bindings,
+                None,
                 None,
             );
         }

@@ -52,7 +52,7 @@ pub use exporter::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use file::{DEFAULT_FILE_CHANNEL_CAPACITY, FileExporter, FileExporterConfig, RotationPolicy};
-pub use format::{C16, C256, DEFAULT_MAX_LENGTH, Logger, expand_error, hyphenate};
+pub use format::{C16, C256, DEFAULT_MAX_LENGTH, Logger, SpanGuard, expand_error, hyphenate};
 pub use level::{
     LogLevelFilter, LoggerLevel, parse_log_level, parse_log_level_filter, resolve_env_log_filter,
     resolve_env_log_filter_from, resolve_env_log_level, resolve_env_log_level_from,

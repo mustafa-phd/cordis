@@ -12,7 +12,7 @@ use crate::format::{
 };
 use crate::level::LoggerLevel;
 
-pub(crate) use trace::write_hex_lower;
+pub(crate) use trace::{SyncTraceContextGuard, enter_sync_trace_context, write_hex_lower};
 pub use trace::{TraceContext, current_trace_context, with_sync_trace_context};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trace::{scope_trace_context, spawn_with_trace_context};
