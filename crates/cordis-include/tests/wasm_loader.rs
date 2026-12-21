@@ -169,3 +169,220 @@ async fn include_compiles_declarative_wasm_plugin_passes_postcard_config_and_rea
         "Wasmtime store should drop cleanly on Include::dispose"
     );
 }
+
+#[tokio::test]
+async fn disabling_or_removing_declarative_wasm_plugin_evicts_table_entry_with_refcount() {
+    let temp = TempDir::new("wasm-evict");
+    let wasm_path = temp.path.join("evictable.wasm");
+    std::fs::write(&wasm_path, build_config_echo_plugin_wasm()).unwrap();
+    let canonical_path = std::fs::canonicalize(&wasm_path).unwrap();
+
+    // Two declarations sharing the same `.wasm` binary verify reference-counted O(1) removal.
+    let yaml_both = format!(
+        "- id: wasm-a\n  name: {p}\n- id: wasm-b\n  name: {p}\n",
+        p = wasm_path.display()
+    );
+    let yaml_a_disabled = format!(
+        "- id: wasm-a\n  name: {p}\n  disabled: true\n- id: wasm-b\n  name: {p}\n",
+        p = wasm_path.display()
+    );
+    let yaml_empty = "[]\n";
+
+    let mut tree = BTreeMap::new();
+    tree.insert("cordis.yml".to_owned(), MemoryTree::text(yaml_both));
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &tree).unwrap();
+    let fs = Fs::new();
+    let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let include = Include::start_with_wasm_loader(
+        ctx,
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        ComponentMap::new(),
+        loader,
+        None,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    let table = include.wasm_plugins();
+    assert_eq!(table.len(), 1);
+    assert!(table.get(&canonical_path).is_some());
+
+    // Disable wasm-a: wasm-b still references the path, so the table entry stays present.
+    fs.file(cordis_fs::PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .write(yaml_a_disabled, cordis_fs::WriteOptions::default())
+        .await
+        .unwrap();
+    include.refresh().await.unwrap();
+    include.settle().await.unwrap();
+    assert_eq!(
+        table.len(),
+        1,
+        "shared .wasm path must stay recorded while another fiber still references it"
+    );
+
+    // Remove both declarations: refcount reaches 0 and entry is evicted automatically in O(1).
+    fs.file(cordis_fs::PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .write(yaml_empty, cordis_fs::WriteOptions::default())
+        .await
+        .unwrap();
+    include.refresh().await.unwrap();
+    include.settle().await.unwrap();
+    assert!(
+        table.is_empty(),
+        "WasmPluginTable must evict entry once all referencing fibers are disposed"
+    );
+    assert!(table.get(&canonical_path).is_none());
+
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn declarative_wasm_plugin_receives_declared_inject_capabilities() {
+    let temp = TempDir::new("wasm-inject");
+    let wasm_path = temp.path.join("injected.wasm");
+    std::fs::write(&wasm_path, build_config_echo_plugin_wasm()).unwrap();
+    let canonical_path = std::fs::canonicalize(&wasm_path).unwrap();
+
+    let yaml = format!(
+        "- id: wasm-needs-db\n  name: {}\n  inject:\n    - database\n",
+        wasm_path.display()
+    );
+
+    let mut tree = BTreeMap::new();
+    tree.insert("cordis.yml".to_owned(), MemoryTree::text(yaml));
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &tree).unwrap();
+    let fs = Fs::new();
+    let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let include = Include::start_with_wasm_loader(
+        ctx.clone(),
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        ComponentMap::new(),
+        loader,
+        None,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    // Without `database` provided, the declarative .wasm plugin must remain Pending.
+    let pending = include.pending_specs();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, "wasm-needs-db");
+    assert_eq!(pending[0].missing, vec!["database".to_owned()]);
+    assert!(include.wasm_plugins().is_empty());
+
+    // Provide `database` and settle: plugin activates with `database` in its Inject set.
+    ctx.provide_named("database", Arc::new(42u32)).unwrap();
+    include.settle().await.unwrap();
+
+    assert!(include.pending_specs().is_empty());
+    let children = include.children();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].1.state(), FiberState::Active);
+
+    let active = include
+        .wasm_plugins()
+        .get(&canonical_path)
+        .expect("plugin recorded once active");
+    assert!(
+        active.component.inject_deps().contains("database"),
+        "declared inject capability must reach the compiled WASM component"
+    );
+
+    include.dispose().await.unwrap();
+    assert!(include.wasm_plugins().is_empty());
+}
+
+#[tokio::test]
+async fn apply_isolate_plan_enforces_context_isolation_realms() {
+    use cordis_config_core::{GroupAction, IsolatePlan, NewLocalRealm, SpecHostBoundary as _};
+    use cordis_core::{Component, EffectOutput, Inject};
+    use cordis_include::{ActiveIsolateMap, NativeSpecHost};
+    use std::sync::Mutex;
+
+    let root_ctx = Context::new();
+    root_ctx.provide_named("db", Arc::new(1u32)).unwrap();
+
+    let components = ComponentMap::new();
+    components.register(
+        "db-consumer",
+        Component::new(|_ctx| Ok(EffectOutput::None))
+            .with_name("db-consumer")
+            .with_inject(Inject::from_names(["db"])),
+    );
+
+    let isolates: ActiveIsolateMap = Arc::new(Mutex::new(BTreeMap::new()));
+    let spawner = cordis_include::build_spec_spawner(components.clone());
+    // Use NativeSpecHost with a group whose spawner shares `isolates` via Include's wiring,
+    // and also verify direct NativeSpecHost::apply_isolate_plan realm enforcement.
+    let group = cordis_group::Group::new(root_ctx.clone(), spawner);
+    let mut host = NativeSpecHost::new(group, components.clone()).with_active_isolates(isolates);
+
+    let mut own_entries = BTreeMap::new();
+    own_entries.insert("db".to_owned(), 100);
+    let plan = IsolatePlan {
+        new_local_realms: vec![NewLocalRealm {
+            name: "db".to_owned(),
+            realm_id: 100,
+        }],
+        new_global_realms: Vec::new(),
+        new_own_entries: own_entries,
+        transfers: Vec::new(),
+        notifications: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    host.apply_isolate_plan(&plan).unwrap();
+
+    let isolated_realm = host
+        .isolated_realm("db")
+        .expect("isolated realm must be recorded for `db`");
+    assert_eq!(host.effective_ctx().realm_of("db"), Some(isolated_realm));
+    assert_ne!(
+        host.effective_ctx().realm_of("db"),
+        root_ctx.realm_of("db"),
+        "isolated context must have a distinct RealmId from root_ctx"
+    );
+
+    // A fiber spawned in `host.effective_ctx()` cannot see root_ctx's `db` until provided in the isolated realm.
+    let fiber = host
+        .effective_ctx()
+        .use_component(components.get("db-consumer").unwrap())
+        .unwrap();
+    assert_eq!(fiber.state(), FiberState::Pending);
+
+    host.effective_ctx()
+        .provide_named("db", Arc::new(2u32))
+        .unwrap();
+    assert_eq!(fiber.settle().await, cordis_core::FiberSnapshot::Active);
+
+    // Verify GroupAction still works through NativeSpecHost.
+    host.apply_group_actions(&[GroupAction::Remove {
+        id: "nonexistent".to_owned(),
+    }])
+    .unwrap();
+    assert_eq!(host.applied_isolates().len(), 1);
+}

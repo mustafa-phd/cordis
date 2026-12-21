@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,14 +7,17 @@ use cordis_config_core::{
     ConfigValue, DiagnosticWarning, GroupAction, HostError, IsolatePlan, ModuleHandle, PathSegment,
     SourceLocation, SpecHostBoundary, GROUP_NAME,
 };
+use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, RealmId};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_core::Inject;
-use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions};
+use cordis_core::{FiberSnapshot, Inject};
 use cordis_group::{CommitHook, Group, SpecSpawner};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_wasm_host::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver};
 #[cfg(not(target_arch = "wasm32"))]
 use url::Url;
+
+/// Shared map of active service isolation realms enforced by [`NativeSpecHost`] and [`SpecSpawner`].
+pub type ActiveIsolateMap = Arc<Mutex<BTreeMap<String, RealmId>>>;
 
 /// Native dynamic library extensions rejected by the WASM-only plugin policy.
 const DISALLOWED_NATIVE_EXTENSIONS: &[&str] = &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
@@ -40,11 +43,25 @@ pub struct ActiveWasmPlugin {
     pub observer: WasmPluginObserver,
 }
 
-/// Thread-safe table mapping canonical `.wasm` file paths to active declarative plugins.
+#[cfg(not(target_arch = "wasm32"))]
+struct WasmPluginSlot {
+    plugin: ActiveWasmPlugin,
+    ref_count: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct WasmPluginTableInner {
+    by_path: HashMap<PathBuf, WasmPluginSlot>,
+    by_fiber: HashMap<u64, PathBuf>,
+}
+
+/// Thread-safe table mapping canonical `.wasm` file paths to active declarative plugins
+/// with O(1) fiber-keyed and reference-counted removal.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct WasmPluginTable {
-    entries: Arc<Mutex<HashMap<PathBuf, ActiveWasmPlugin>>>,
+    inner: Arc<Mutex<WasmPluginTableInner>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,25 +73,104 @@ impl WasmPluginTable {
 
     /// Records or updates an active `.wasm` plugin keyed by its canonical path.
     pub fn record(&self, plugin: ActiveWasmPlugin) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(plugin.path.clone(), plugin);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let path = plugin.path.clone();
+        match inner.by_path.get_mut(&path) {
+            Some(slot) => {
+                slot.plugin = plugin;
+                slot.ref_count = slot.ref_count.max(1);
+            }
+            None => {
+                inner.by_path.insert(
+                    path,
+                    WasmPluginSlot {
+                        plugin,
+                        ref_count: 1,
+                    },
+                );
+            }
+        }
     }
 
-    /// Looks up an active `.wasm` plugin by canonical or raw path.
+    /// Records an active `.wasm` plugin associated with `fiber_id` in O(1) time,
+    /// incrementing the reference count for its canonical path.
+    pub fn record_for_fiber(&self, fiber_id: u64, plugin: ActiveWasmPlugin) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let path = plugin.path.clone();
+
+        if let Some(prev_path) = inner.by_fiber.insert(fiber_id, path.clone()) {
+            if prev_path == path {
+                if let Some(slot) = inner.by_path.get_mut(&path) {
+                    slot.plugin = plugin;
+                    return;
+                }
+            } else {
+                decrement_path_slot(&mut inner.by_path, &prev_path);
+            }
+        }
+
+        match inner.by_path.get_mut(&path) {
+            Some(slot) => {
+                slot.plugin = plugin;
+                slot.ref_count += 1;
+            }
+            None => {
+                inner.by_path.insert(
+                    path,
+                    WasmPluginSlot {
+                        plugin,
+                        ref_count: 1,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Removes the association for `fiber_id` in O(1) time, decrementing its path's
+    /// reference count and evicting the [`ActiveWasmPlugin`] entry when the count reaches zero.
+    pub fn remove_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let path = inner.by_fiber.remove(&fiber_id)?;
+        decrement_path_slot(&mut inner.by_path, &path)
+    }
+
+    /// Decrements the reference count for `path` in O(1) time and evicts the entry
+    /// when its reference count reaches zero.
+    pub fn remove(&self, path: &Path) -> Option<ActiveWasmPlugin> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.by_path.contains_key(&canonical) {
+            decrement_path_slot(&mut inner.by_path, &canonical)
+        } else {
+            decrement_path_slot(&mut inner.by_path, path)
+        }
+    }
+
+    /// Looks up an active `.wasm` plugin by canonical or raw path in O(1) time.
     pub fn get(&self, path: &Path) -> Option<ActiveWasmPlugin> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(&canonical).or_else(|| guard.get(path)).cloned()
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .by_path
+            .get(&canonical)
+            .or_else(|| inner.by_path.get(path))
+            .map(|slot| slot.plugin.clone())
+    }
+
+    /// Looks up an active `.wasm` plugin by its owning `fiber_id` in O(1) time.
+    pub fn get_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let path = inner.by_fiber.get(&fiber_id)?;
+        inner.by_path.get(path).map(|slot| slot.plugin.clone())
     }
 
     /// Returns all recorded canonical `.wasm` paths in sorted order.
     pub fn paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .by_path
             .keys()
             .cloned()
             .collect();
@@ -84,23 +180,42 @@ impl WasmPluginTable {
 
     /// Returns a snapshot of all recorded [`ActiveWasmPlugin`] entries.
     pub fn all(&self) -> Vec<ActiveWasmPlugin> {
-        self.entries
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .by_path
             .values()
-            .cloned()
+            .map(|slot| slot.plugin.clone())
             .collect()
     }
 
     /// Returns the number of recorded active `.wasm` plugins.
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_path
+            .len()
     }
 
     /// Returns `true` if no `.wasm` plugins are currently recorded.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decrement_path_slot(
+    by_path: &mut HashMap<PathBuf, WasmPluginSlot>,
+    path: &Path,
+) -> Option<ActiveWasmPlugin> {
+    if let Some(slot) = by_path.get_mut(path) {
+        if slot.ref_count > 1 {
+            slot.ref_count -= 1;
+            return None;
+        }
+    }
+    by_path.remove(path).map(|slot| slot.plugin)
 }
 
 /// Registry mapping component specifiers (e.g. `"./my-component"` or `"plugin.wasm"`)
@@ -161,6 +276,11 @@ pub fn is_wasm_specifier(specifier: &str) -> bool {
 /// expression is encountered without a configured WASM evaluator.
 pub struct NativeSpecHost {
     group: Group,
+    base_ctx: Context,
+    effective_ctx: Context,
+    active_isolates: ActiveIsolateMap,
+    local_realms: HashMap<cordis_config_core::RealmId, RealmId>,
+    global_realms: HashMap<(String, String), RealmId>,
     components: ComponentMap,
     expr_evaluator: Option<WasmExprEvaluator>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -176,8 +296,15 @@ pub struct NativeSpecHost {
 impl NativeSpecHost {
     /// Creates a new [`NativeSpecHost`] managing child fibers through `group`.
     pub fn new(group: Group, components: ComponentMap) -> Self {
+        let base_ctx = group.ctx().clone();
+        let effective_ctx = base_ctx.clone();
         Self {
             group,
+            base_ctx,
+            effective_ctx,
+            active_isolates: Arc::new(Mutex::new(BTreeMap::new())),
+            local_realms: HashMap::new(),
+            global_realms: HashMap::new(),
             components,
             expr_evaluator: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -189,6 +316,26 @@ impl NativeSpecHost {
             warnings: Vec::new(),
             applied_isolates: Vec::new(),
         }
+    }
+
+    /// Attach a shared [`ActiveIsolateMap`] synchronized with the group's [`SpecSpawner`].
+    pub fn with_active_isolates(mut self, isolates: ActiveIsolateMap) -> Self {
+        self.active_isolates = isolates;
+        self
+    }
+
+    /// Returns the effective [`Context`] with all applied [`IsolatePlan`] realms enforced.
+    pub fn effective_ctx(&self) -> &Context {
+        &self.effective_ctx
+    }
+
+    /// Returns the enforced [`RealmId`] for `service`, if isolated by an applied [`IsolatePlan`].
+    pub fn isolated_realm(&self, service: &str) -> Option<RealmId> {
+        self.active_isolates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(service)
+            .copied()
     }
 
     /// Attach an optional WASM-backed evaluator for `!!js` expressions.
@@ -336,6 +483,30 @@ impl SpecHostBoundary for NativeSpecHost {
     }
 
     fn apply_isolate_plan(&mut self, plan: &IsolatePlan) -> Result<(), HostError> {
+        for local in &plan.new_local_realms {
+            self.local_realms.entry(local.realm_id).or_default();
+        }
+        for global in &plan.new_global_realms {
+            let core_realm = *self
+                .global_realms
+                .entry((global.name.clone(), global.label.clone()))
+                .or_default();
+            self.local_realms.insert(global.realm_id, core_realm);
+        }
+
+        let mut next_isolates = BTreeMap::new();
+        let mut next_ctx = self.base_ctx.clone();
+        for (service, plan_realm_id) in &plan.new_own_entries {
+            let core_realm = *self.local_realms.entry(*plan_realm_id).or_default();
+            next_ctx = next_ctx.isolate_named(service.clone(), Some(core_realm));
+            next_isolates.insert(service.clone(), core_realm);
+        }
+
+        self.effective_ctx = next_ctx;
+        *self
+            .active_isolates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_isolates;
         self.applied_isolates.push(plan.clone());
         Ok(())
     }
@@ -394,15 +565,28 @@ impl WasmSpawnerState {
 /// supports nested `@cordisjs/group` declarations, enforces WASM-only specifiers,
 /// and respects `disabled: true`.
 pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
+    build_spec_spawner_with_isolates(components, Arc::new(Mutex::new(BTreeMap::new())))
+}
+
+pub(crate) fn build_spec_spawner_with_isolates(
+    components: ComponentMap,
+    active_isolates: ActiveIsolateMap,
+) -> SpecSpawner {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        build_spec_spawner_with_wasm(components, None, WasmPluginTable::new(), None)
+        build_spec_spawner_with_wasm_and_isolates(
+            components,
+            None,
+            WasmPluginTable::new(),
+            None,
+            active_isolates,
+        )
     }
     #[cfg(target_arch = "wasm32")]
     {
         Arc::new(
             move |parent_ctx: &Context, decl: ConfigValue, _commit: CommitHook| {
-                spawn_decl_fiber(parent_ctx, decl, &components)
+                spawn_decl_fiber(parent_ctx, decl, &components, &active_isolates)
             },
         )
     }
@@ -417,29 +601,112 @@ pub fn build_spec_spawner_with_wasm(
     wasm_plugins: WasmPluginTable,
     base_dir: Option<PathBuf>,
 ) -> SpecSpawner {
+    build_spec_spawner_with_wasm_and_isolates(
+        components,
+        wasm_loader,
+        wasm_plugins,
+        base_dir,
+        Arc::new(Mutex::new(BTreeMap::new())),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
+    components: ComponentMap,
+    wasm_loader: Option<WasmPluginLoader>,
+    wasm_plugins: WasmPluginTable,
+    base_dir: Option<PathBuf>,
+    active_isolates: ActiveIsolateMap,
+) -> SpecSpawner {
     let wasm = WasmSpawnerState {
         loader: Arc::new(Mutex::new(wasm_loader)),
         plugins: wasm_plugins,
         base_dir,
     };
-    build_spec_spawner_internal(components, wasm)
+    build_spec_spawner_internal(components, wasm, active_isolates)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_spec_spawner_internal(components: ComponentMap, wasm: WasmSpawnerState) -> SpecSpawner {
+fn build_spec_spawner_internal(
+    components: ComponentMap,
+    wasm: WasmSpawnerState,
+    active_isolates: ActiveIsolateMap,
+) -> SpecSpawner {
     Arc::new(
         move |parent_ctx: &Context, decl: ConfigValue, _commit: CommitHook| {
-            spawn_decl_fiber(parent_ctx, decl, &components, &wasm)
+            spawn_decl_fiber(parent_ctx, decl, &components, &active_isolates, &wasm)
         },
     )
+}
+
+fn apply_active_isolates(parent_ctx: &Context, active_isolates: &ActiveIsolateMap) -> Context {
+    let guard = active_isolates.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = parent_ctx.clone();
+    for (service, realm) in guard.iter() {
+        ctx = ctx.isolate_named(service.clone(), Some(*realm));
+    }
+    ctx
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_decl_inject(decl: &ConfigValue) -> Inject {
+    let Some(raw) = decl.get("inject") else {
+        return Inject::empty();
+    };
+    let value = match raw {
+        ConfigValue::RawValue(inner) => inner.as_ref(),
+        other => other,
+    };
+    let mut inject = Inject::empty();
+    match value {
+        ConfigValue::String(name) if !name.is_empty() => {
+            inject = inject.with_name(name.clone());
+        }
+        ConfigValue::Array(items) => {
+            for item in items {
+                if let Some(name) = item.as_str() {
+                    if !name.is_empty() {
+                        inject = inject.with_name(name.to_owned());
+                    }
+                }
+            }
+        }
+        ConfigValue::Object(entries) => {
+            for (service, spec) in entries {
+                if service.is_empty() {
+                    continue;
+                }
+                match spec {
+                    ConfigValue::Bool(false) | ConfigValue::Null => {}
+                    ConfigValue::Bool(true) => {
+                        inject = inject.with_name(service.clone());
+                    }
+                    ConfigValue::Object(_) => {
+                        if matches!(spec.get("required"), Some(ConfigValue::Bool(false))) {
+                            continue;
+                        }
+                        inject = inject.with_named_meta(service.clone(), spec.clone());
+                    }
+                    other => {
+                        inject = inject.with_named_meta(service.clone(), other.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    inject
 }
 
 fn spawn_decl_fiber(
     parent_ctx: &Context,
     decl: ConfigValue,
     components: &ComponentMap,
+    active_isolates: &ActiveIsolateMap,
     #[cfg(not(target_arch = "wasm32"))] wasm: &WasmSpawnerState,
 ) -> Result<Fiber, CoreError> {
+    let effective_parent = apply_active_isolates(parent_ctx, active_isolates);
+
     let name = decl
         .get("name")
         .and_then(ConfigValue::as_str)
@@ -457,7 +724,7 @@ fn spawn_decl_fiber(
     if disabled {
         let noop = Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
             .with_name(name);
-        return parent_ctx.use_component_with(noop, Arc::new(decl), FiberOptions::default());
+        return effective_parent.use_component_with(noop, Arc::new(decl), FiberOptions::default());
     }
 
     if name == GROUP_NAME {
@@ -470,11 +737,16 @@ fn spawn_decl_fiber(
             _ => Vec::new(),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let spawner = build_spec_spawner_internal(components.clone(), wasm.clone());
+        let spawner = build_spec_spawner_internal(
+            components.clone(),
+            wasm.clone(),
+            Arc::clone(active_isolates),
+        );
         #[cfg(target_arch = "wasm32")]
-        let spawner = build_spec_spawner(components.clone());
+        let spawner =
+            build_spec_spawner_with_isolates(components.clone(), Arc::clone(active_isolates));
         let group_comp = Group::component(spawner);
-        return parent_ctx.use_component_with(
+        return effective_parent.use_component_with(
             group_comp,
             Arc::new(nested_items),
             FiberOptions::default(),
@@ -482,43 +754,119 @@ fn spawn_decl_fiber(
     }
 
     if let Some(component) = components.get(&name) {
-        return parent_ctx.use_component_with(component, Arc::new(decl), FiberOptions::default());
+        return effective_parent.use_component_with(
+            component,
+            Arc::new(decl),
+            FiberOptions::default(),
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     if is_wasm_specifier(&name) {
         let resolved_path = wasm.resolve_wasm_path(&name)?;
         let loader = wasm.get_or_init_loader()?;
-        let compiled = loader
-            .compile_file(&resolved_path)
-            .map_err(|err| CoreError::custom(format!("WASM_COMPILE_FAILED: {err}")))?;
+        let inject = parse_decl_inject(&decl);
+        let plugins_table = wasm.plugins.clone();
+        let specifier = name.clone();
+        let inject_for_exec = inject.clone();
 
-        let wasm_config = match decl.get("config") {
-            Some(cfg_val) => {
-                let bytes = postcard::to_allocvec(cfg_val).map_err(|err| {
-                    CoreError::custom(format!("WASM_CONFIG_ENCODE_FAILED: {err}"))
-                })?;
-                WasmPluginConfig::from_raw(bytes)
-            }
-            None => WasmPluginConfig::empty(),
-        };
+        let wrapper = Component::from_executor(Arc::new(move |ctx, raw_config| {
+            let resolved_path = resolved_path.clone();
+            let loader = loader.clone();
+            let plugins_table = plugins_table.clone();
+            let specifier = specifier.clone();
+            let inject_for_exec = inject_for_exec.clone();
 
-        let observer = WasmPluginObserver::new();
-        let component =
-            loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
-        let canonical_path =
-            std::fs::canonicalize(&resolved_path).unwrap_or_else(|_| resolved_path.clone());
+            Box::pin(async move {
+                let current_decl = raw_config
+                    .downcast::<ConfigValue>()
+                    .map_err(|_| CoreError::custom("wasm declaration config type mismatch"))?;
 
-        wasm.plugins.record(ActiveWasmPlugin {
-            path: canonical_path,
-            specifier: name,
-            component: component.clone(),
-            observer,
-        });
+                if matches!(current_decl.get("disabled"), Some(ConfigValue::Bool(true))) {
+                    return Ok(EffectOutput::None);
+                }
 
-        return parent_ctx.use_component_with(
-            component,
-            Arc::new(wasm_config),
+                let current_inject = if current_decl.get("inject").is_some() {
+                    parse_decl_inject(&current_decl)
+                } else {
+                    inject_for_exec
+                };
+
+                // Compile asynchronously via `tokio::fs` + `spawn_blocking` so we never block
+                // the async executor thread.
+                let compiled = loader
+                    .compile_file_async(&resolved_path)
+                    .await
+                    .map_err(|err| CoreError::custom(format!("WASM_COMPILE_FAILED: {err}")))?;
+
+                let wasm_config = match current_decl.get("config") {
+                    Some(cfg_val) => {
+                        let bytes = postcard::to_allocvec(cfg_val).map_err(|err| {
+                            CoreError::custom(format!("WASM_CONFIG_ENCODE_FAILED: {err}"))
+                        })?;
+                        WasmPluginConfig::from_raw(bytes)
+                    }
+                    None => WasmPluginConfig::empty(),
+                };
+
+                let observer = WasmPluginObserver::new();
+                let inner_component = loader.into_component_with_observer(
+                    compiled,
+                    current_inject,
+                    Some(observer.clone()),
+                );
+                let canonical_path = tokio::fs::canonicalize(&resolved_path)
+                    .await
+                    .unwrap_or_else(|_| resolved_path.clone());
+
+                let outer_fiber_id = ctx.fiber().id();
+                let child_fiber = ctx.use_component_with(
+                    inner_component.clone(),
+                    Arc::new(wasm_config),
+                    FiberOptions::default(),
+                )?;
+
+                match child_fiber.settle().await {
+                    FiberSnapshot::Active => {
+                        plugins_table.record_for_fiber(
+                            outer_fiber_id,
+                            ActiveWasmPlugin {
+                                path: canonical_path,
+                                specifier,
+                                component: inner_component,
+                                observer,
+                            },
+                        );
+                    }
+                    FiberSnapshot::Failed { reason } => {
+                        let _ = child_fiber.dispose().await;
+                        return Err(CoreError::custom(reason));
+                    }
+                    other => {
+                        let _ = child_fiber.dispose().await;
+                        return Err(CoreError::custom(format!(
+                            "wasm plugin `{specifier}` failed to activate: {other:?}"
+                        )));
+                    }
+                }
+
+                Ok(EffectOutput::async_disposer(move || {
+                    let plugins_table = plugins_table.clone();
+                    let child_fiber = child_fiber.clone();
+                    Box::pin(async move {
+                        plugins_table.remove_by_fiber(outer_fiber_id);
+                        let _ = child_fiber.dispose().await;
+                        Ok(())
+                    })
+                }))
+            })
+        }))
+        .with_name(name)
+        .with_inject(inject);
+
+        return effective_parent.use_component_with(
+            wrapper,
+            Arc::new(decl),
             FiberOptions::default(),
         );
     }
