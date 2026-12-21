@@ -4,37 +4,7 @@
 //! zero `regex` dependencies, `#![forbid(unsafe_code)]`, and full `wasm32`
 //! compatibility.
 
-/// Returns `true` if `b` is an RFC 9110 `tchar` byte:
-/// `!#$%&'*+-.^_`|~` or ASCII alphanumeric.
-#[inline]
-const fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// Returns `true` if `b` is an allowed RFC 9110 HTTP field-value byte:
-/// HTAB (`0x09`), SP/VCHAR (`0x20..=0x7E`), or obs-text (`0x80..=0xFF`).
-/// Rejects `\r`, `\n`, `\0`, `0x00..=0x08`, `0x0A..=0x1F`, and `0x7F`.
-#[inline]
-const fn is_field_value_byte(b: u8) -> bool {
-    b == b'\t' || (b >= 0x20 && b != 0x7f)
-}
+pub use cordis_core::{is_valid_http_token, HOP_BY_HOP_HEADERS};
 
 /// Returns `true` if `b` is allowed in an HTTP `Host` header or `CONNECT`
 /// destination host: ASCII graphic (`0x21..=0x7E`) excluding `/`, `?`, `#`,
@@ -44,14 +14,6 @@ const fn is_host_byte(b: u8) -> bool {
     b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')
 }
 
-/// Validates an RFC 9110 HTTP token (such as an HTTP method or header name).
-///
-/// Must be non-empty and contain only `tchar` bytes.
-#[inline]
-pub fn is_valid_http_token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(is_tchar)
-}
-
 /// Validates an RFC 9110 HTTP header field value (such as header values or
 /// `Proxy-Authorization`).
 ///
@@ -59,7 +21,7 @@ pub fn is_valid_http_token(value: &str) -> bool {
 /// (`0x00..=0x08`, `0x0A..=0x1F`, `0x7F`).
 #[inline]
 pub fn is_valid_http_field_value(value: &str) -> bool {
-    value.bytes().all(is_field_value_byte)
+    cordis_core::is_valid_header_value(value)
 }
 
 /// Validates a `CONNECT` destination host or forward-proxy `Host` header value.

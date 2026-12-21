@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
+use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsProvider, PathInput};
-use cordis_fs_local::LocalFs;
 use cordis_hmr::{
     decode_postcard, encode_postcard, HmrConfig, HmrError, HmrReloadRequest, HmrReloadResponse,
     HmrStatusResponse, ReloadEvent, WasmHmr, POSTCARD_CONTENT_TYPE,

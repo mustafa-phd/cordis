@@ -77,7 +77,7 @@ pub fn evaluate_with_store(
 mod wasm {
     use std::cell::RefCell;
 
-    use cordis_wasm_bridge::{js_type_error, postcard_error};
+    use cordis_core::wasm_bridge::{js_type_error, postcard_error};
     use wasm_bindgen::prelude::*;
 
     use super::{evaluate_with_store, ForwardedEvalRequest, PolicyStore, TrustProxyConfig};

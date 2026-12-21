@@ -1,8 +1,8 @@
 mod common;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
+use cordis_fs::memory::MemoryFs;
 use cordis_fs::{Fs, WriteOptions, WriteSource};
-use cordis_fs_memory::MemoryFs;
 use cordis_wasm_host::{
     decode_postcard, encode_postcard, WasmFsScope, WasmHostError, WasmPluginConfig,
     WasmPluginLoader, WasmPluginObserver, WasmRpcService,
@@ -220,8 +220,8 @@ async fn mediates_virtual_fs_through_cordis_fs_and_blocks_escapes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_sandbox_paths() {
+    use cordis_fs::local::LocalFs;
     use cordis_fs::{DirEntry, Stats};
-    use cordis_fs_local::LocalFs;
     use std::os::unix::fs::symlink;
 
     let base_dir = std::env::temp_dir().join(format!(

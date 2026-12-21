@@ -1,21 +1,33 @@
 [package]
 name = "cordis-fs"
-description = "Trait-based virtual filesystem core, path normalization, range slicing, atomic writes, conditional versioning, and watcher routing for Cordis"
+description = "Virtual filesystem core, local/memory providers, conformance suite, path normalization, range slicing, atomic writes, conditional versioning, and watcher routing for Cordis"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["local", "memory", "conformance"]
+local = ["dep:notify", "dep:libc"]
+memory = []
+conformance = []
+
 [dependencies]
+cordis-core = { path = "../cordis-core" }
+cordis-guest = { path = "../cordis-guest" }
 futures-util = { workspace = true }
 serde = { workspace = true }
 url = { version = "2", features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["time"] }
+notify = { version = "8", optional = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }

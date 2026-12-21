@@ -329,15 +329,24 @@ impl Future for DisposeEffectFuture {
 
 struct AbortInner {
     aborted: AtomicBool,
+    reason: Mutex<Option<String>>,
     listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     wakers: Mutex<Vec<Waker>>,
 }
 
-/// Abort signal for a single execution of a [`Fiber`], aborted as soon as the
-/// fiber leaves its running state.
+/// Abort signal for a single execution of a [`Fiber`] or standalone [`AbortController`],
+/// aborted as soon as the fiber leaves its running state or the controller is triggered.
 #[derive(Clone)]
 pub struct AbortSignal {
     inner: Arc<AbortInner>,
+}
+
+impl std::fmt::Debug for AbortSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortSignal")
+            .field("aborted", &self.is_aborted())
+            .finish()
+    }
 }
 
 impl AbortSignal {
@@ -345,6 +354,7 @@ impl AbortSignal {
         Self {
             inner: Arc::new(AbortInner {
                 aborted: AtomicBool::new(false),
+                reason: Mutex::new(None),
                 listeners: Mutex::new(Vec::new()),
                 wakers: Mutex::new(Vec::new()),
             }),
@@ -355,6 +365,7 @@ impl AbortSignal {
         Self {
             inner: Arc::new(AbortInner {
                 aborted: AtomicBool::new(true),
+                reason: Mutex::new(None),
                 listeners: Mutex::new(Vec::new()),
                 wakers: Mutex::new(Vec::new()),
             }),
@@ -364,6 +375,11 @@ impl AbortSignal {
     /// Returns whether this signal has been aborted.
     pub fn is_aborted(&self) -> bool {
         self.inner.aborted.load(Ordering::SeqCst)
+    }
+
+    /// Returns the optional abort reason string recorded when this signal was aborted.
+    pub fn reason(&self) -> Option<String> {
+        self.inner.reason.lock().unwrap().clone()
     }
 
     /// Checks whether two signals refer to the exact same execution controller.
@@ -392,6 +408,24 @@ impl AbortSignal {
         }
     }
 
+    /// Registers a one-shot listener receiving the abort reason (defaulting to `"aborted"`),
+    /// invoked immediately if already aborted or when aborted.
+    pub fn on_abort_with_reason<F>(&self, listener: F)
+    where
+        F: FnOnce(&str) + Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        self.on_abort(move || {
+            let reason = inner
+                .reason
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "aborted".to_owned());
+            listener(&reason);
+        });
+    }
+
     /// Returns a future that resolves once this signal is aborted.
     pub fn aborted(&self) -> AbortedFuture {
         AbortedFuture {
@@ -399,9 +433,24 @@ impl AbortSignal {
         }
     }
 
+    /// Returns a future that resolves with the abort reason (defaulting to `"aborted"`)
+    /// once this signal is aborted.
+    pub fn aborted_with_reason(&self) -> AbortedReasonFuture {
+        AbortedReasonFuture {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     fn trigger(&self) {
+        self.trigger_with_reason(None);
+    }
+
+    fn trigger_with_reason(&self, reason: Option<String>) {
         if self.inner.aborted.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(reason_str) = reason {
+            *self.inner.reason.lock().unwrap() = Some(reason_str);
         }
         let listeners = std::mem::take(&mut *self.inner.listeners.lock().unwrap());
         let wakers = std::mem::take(&mut *self.inner.wakers.lock().unwrap());
@@ -418,7 +467,7 @@ impl AbortSignal {
 ///
 /// Useful for request-scoped timeouts or manual cancellation alongside
 /// fiber-scoped signals returned by [`Fiber::signal`].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AbortController {
     signal: AbortSignal,
 }
@@ -447,6 +496,11 @@ impl AbortController {
     pub fn abort(&self) {
         self.signal.trigger();
     }
+
+    /// Aborts the associated [`AbortSignal`] with an explicit human-readable reason.
+    pub fn abort_with_reason(&self, reason: impl Into<String>) {
+        self.signal.trigger_with_reason(Some(reason.into()));
+    }
 }
 
 impl Default for AbortController {
@@ -470,6 +524,41 @@ impl Future for AbortedFuture {
         push_waker_dedup(&mut self.inner.wakers.lock().unwrap(), cx.waker());
         if self.inner.aborted.load(Ordering::SeqCst) {
             Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Future returned by [`AbortSignal::aborted_with_reason`].
+pub struct AbortedReasonFuture {
+    inner: Arc<AbortInner>,
+}
+
+impl Future for AbortedReasonFuture {
+    type Output = String;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<String> {
+        if self.inner.aborted.load(Ordering::SeqCst) {
+            let reason = self
+                .inner
+                .reason
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "aborted".to_owned());
+            return Poll::Ready(reason);
+        }
+        push_waker_dedup(&mut self.inner.wakers.lock().unwrap(), cx.waker());
+        if self.inner.aborted.load(Ordering::SeqCst) {
+            let reason = self
+                .inner
+                .reason
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "aborted".to_owned());
+            Poll::Ready(reason)
         } else {
             Poll::Pending
         }

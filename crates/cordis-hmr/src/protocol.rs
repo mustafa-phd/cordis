@@ -13,7 +13,7 @@ pub use cordis_wasm_host::POSTCARD_CONTENT_TYPE;
 pub use cordis_wasm_host::{decode_postcard, encode_postcard};
 
 /// Forbidden native dynamic library extensions rejected by the WASM-only policy.
-pub const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] = &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
+pub use cordis_core::FORBIDDEN_NATIVE_EXTENSIONS;
 
 /// Default debounce window coalescing rapid or partial `.wasm` filesystem writes.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
@@ -23,21 +23,10 @@ pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// Returns `true` if `path` ends with a forbidden native addon extension
 /// (`.node`, `.so`, `.dylib`, `.dll`, `.pyd`, `.sl`) using plain suffix checks (zero regex).
-pub fn is_forbidden_native_extension(path: &str) -> bool {
-    let without_frag = path.split('#').next().unwrap_or(path);
-    let clean = without_frag.split('?').next().unwrap_or(without_frag);
-    let lower = clean.to_ascii_lowercase();
-    FORBIDDEN_NATIVE_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-}
+pub use cordis_core::is_forbidden_native_extension;
 
 /// Returns `true` if `path` ends with `.wasm` (case-insensitive, zero regex).
-pub fn is_wasm_path(path: &str) -> bool {
-    let without_frag = path.split('#').next().unwrap_or(path);
-    let clean = without_frag.split('?').next().unwrap_or(without_frag);
-    clean.to_ascii_lowercase().ends_with(".wasm")
-}
+pub use cordis_core::is_wasm_path;
 
 /// Validates that `path` is a `.wasm` file and not a forbidden native dynamic library.
 pub fn validate_wasm_path(path: &Path) -> Result<(), HmrError> {

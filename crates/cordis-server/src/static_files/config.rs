@@ -17,12 +17,12 @@ pub enum Disposition {
 impl Disposition {
     /// Serializes this disposition to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`Disposition`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -42,12 +42,12 @@ pub enum DotfilesPolicy {
 impl DotfilesPolicy {
     /// Serializes this dotfiles policy to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`DotfilesPolicy`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -140,11 +140,11 @@ impl StaticConfig {
 
     /// Serializes this configuration to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`StaticConfig`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }

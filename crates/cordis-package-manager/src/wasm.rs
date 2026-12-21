@@ -1,6 +1,6 @@
 //! WebAssembly (`wasm-bindgen` + binary `postcard`) host boundary for `@cordisjs/package-manager`.
 
-use cordis_wasm_bridge::{js_error, js_type_error, postcard_error};
+use cordis_core::wasm_bridge::{js_error, js_type_error, postcard_error};
 use wasm_bindgen::prelude::*;
 
 use crate::pnpm_path::{dep_path_to_filename, may_be_file_directory, ref_to_relative};

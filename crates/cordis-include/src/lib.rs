@@ -152,16 +152,7 @@ impl From<AggregateError> for IncludeError {
     }
 }
 
-async fn sleep_ms(ms: u64) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = ms;
-    }
-}
+use cordis_core::sleep_ms;
 
 struct IncludeInner {
     engine: ConfigEngine,
@@ -992,8 +983,8 @@ impl Include {
 mod tests {
     use super::*;
     use cordis_core::{Component, EffectOutput, Inject};
+    use cordis_fs::memory::{MemoryFs, MemoryTree};
     use cordis_fs::{BoxFuture, FsProvider, FsResult};
-    use cordis_fs_memory::{MemoryFs, MemoryTree};
     use std::sync::atomic::AtomicUsize;
 
     fn setup_memory_fs(initial_files: Vec<(&str, &str)>) -> (Fs, Arc<MemoryFs>) {

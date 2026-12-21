@@ -15,14 +15,14 @@ use crate::events::AbortSignal;
 
 /// Serializes any internal Cordis HTTP type to compact binary `postcard` bytes.
 pub fn to_postcard_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, postcard::Error> {
-    postcard::to_allocvec(value)
+    cordis_core::encode_postcard(value)
 }
 
 /// Deserializes any internal Cordis HTTP type from binary `postcard` bytes.
 pub fn from_postcard_bytes<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],
 ) -> Result<T, postcard::Error> {
-    postcard::from_bytes(bytes)
+    cordis_core::decode_postcard_lenient(bytes)
 }
 
 /// Single operation in a [`HeaderPatch`].

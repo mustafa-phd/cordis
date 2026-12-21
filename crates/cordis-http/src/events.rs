@@ -6,80 +6,58 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll, Waker};
 
-use cordis_core::{AsyncCascadeMode, CascadeMode, EventKey};
+use cordis_core::{
+    AbortController as CoreAbortController, AbortSignal as CoreAbortSignal, AbortedReasonFuture,
+    AsyncCascadeMode, CascadeMode, EventKey,
+};
 use url::Url;
 
 use crate::body::{HttpResponse, RequestBody};
 use crate::config::{HttpConfig, HttpHeaders, ProxyDescriptor, RedirectMode};
 use crate::error::HttpError;
 
-type AbortListener = Box<dyn FnOnce(&str) + Send + 'static>;
 type CloseListener = Box<dyn FnOnce() + Send + 'static>;
 pub type WsRecvFuture = Pin<Box<dyn Future<Output = Option<Result<WsMessage, HttpError>>> + Send>>;
 
-struct AbortState {
-    aborted: AtomicBool,
-    reason: Mutex<Option<String>>,
-    wakers: Mutex<Vec<Waker>>,
-    listeners: Mutex<Vec<AbortListener>>,
-}
-
-/// Controller that can cancel an associated [`AbortSignal`].
-#[derive(Clone)]
+/// Controller that can cancel an associated [`AbortSignal`], backed by `cordis-core`.
+#[derive(Clone, Default, Debug)]
 pub struct AbortController {
-    state: Arc<AbortState>,
-}
-
-impl Default for AbortController {
-    fn default() -> Self {
-        Self::new()
-    }
+    inner: CoreAbortController,
 }
 
 impl AbortController {
     /// Creates a new [`AbortController`].
     pub fn new() -> Self {
         Self {
-            state: Arc::new(AbortState {
-                aborted: AtomicBool::new(false),
-                reason: Mutex::new(None),
-                wakers: Mutex::new(Vec::new()),
-                listeners: Mutex::new(Vec::new()),
-            }),
+            inner: CoreAbortController::new(),
         }
     }
 
     /// Returns an [`AbortSignal`] linked to this controller.
     pub fn signal(&self) -> AbortSignal {
         AbortSignal {
-            state: Arc::clone(&self.state),
+            inner: self.inner.signal(),
         }
     }
 
     /// Aborts the signal with `reason` and wakes all awaiting futures and listeners.
     pub fn abort(&self, reason: impl Into<String>) {
-        if self.state.aborted.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let reason_str = reason.into();
-        *self.state.reason.lock().unwrap() = Some(reason_str.clone());
-        let wakers = std::mem::take(&mut *self.state.wakers.lock().unwrap());
-        for w in wakers {
-            w.wake();
-        }
-        let listeners = std::mem::take(&mut *self.state.listeners.lock().unwrap());
-        for cb in listeners {
-            cb(&reason_str);
-        }
+        self.inner.abort_with_reason(reason);
     }
 }
 
-/// Read-only cancellation signal passed in [`FetchInit`] and [`crate::RequestConfig`].
+/// Read-only cancellation signal passed in [`FetchInit`] and [`crate::RequestConfig`],
+/// backed by [`cordis_core::AbortSignal`].
 #[derive(Clone)]
 pub struct AbortSignal {
-    state: Arc<AbortState>,
+    inner: CoreAbortSignal,
+}
+
+impl From<CoreAbortSignal> for AbortSignal {
+    fn from(inner: CoreAbortSignal) -> Self {
+        Self { inner }
+    }
 }
 
 impl fmt::Debug for AbortSignal {
@@ -93,12 +71,12 @@ impl fmt::Debug for AbortSignal {
 impl AbortSignal {
     /// Returns `true` if the signal has been aborted.
     pub fn is_aborted(&self) -> bool {
-        self.state.aborted.load(Ordering::SeqCst)
+        self.inner.is_aborted()
     }
 
     /// Returns the abort reason string, if aborted.
     pub fn reason(&self) -> Option<String> {
-        self.state.reason.lock().unwrap().clone()
+        self.inner.reason()
     }
 
     /// Registers a one-shot callback invoked immediately if already aborted, or when aborted.
@@ -106,63 +84,17 @@ impl AbortSignal {
     where
         F: FnOnce(&str) + Send + 'static,
     {
-        if self.is_aborted() {
-            let r = self.reason().unwrap_or_else(|| "aborted".to_owned());
-            cb(&r);
-            return;
-        }
-        let mut listeners = self.state.listeners.lock().unwrap();
-        if self.is_aborted() {
-            drop(listeners);
-            let r = self.reason().unwrap_or_else(|| "aborted".to_owned());
-            cb(&r);
-        } else {
-            listeners.push(Box::new(cb));
-        }
+        self.inner.on_abort_with_reason(cb);
     }
 
     /// Returns a future that resolves with the abort reason when this signal is aborted.
     pub fn cancelled(&self) -> AbortFuture {
-        AbortFuture {
-            state: Arc::clone(&self.state),
-        }
+        self.inner.aborted_with_reason()
     }
 }
 
 /// Future resolving when an [`AbortSignal`] fires.
-pub struct AbortFuture {
-    state: Arc<AbortState>,
-}
-
-impl Future for AbortFuture {
-    type Output = String;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        if self.state.aborted.load(Ordering::SeqCst) {
-            let reason = self
-                .state
-                .reason
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| "aborted".to_owned());
-            return Poll::Ready(reason);
-        }
-        self.state.wakers.lock().unwrap().push(cx.waker().clone());
-        if self.state.aborted.load(Ordering::SeqCst) {
-            let reason = self
-                .state
-                .reason
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| "aborted".to_owned());
-            Poll::Ready(reason)
-        } else {
-            Poll::Pending
-        }
-    }
-}
+pub type AbortFuture = AbortedReasonFuture;
 
 /// Outgoing HTTP request parameters passed through `http/fetch` cascade listeners and transports.
 #[derive(Clone)]

@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cordis_core::Context;
+use cordis_fs::local::LocalFs;
+use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{
     BoxFuture, ByteStream, Capabilities, Fs, FsError, FsErrorCode, FsProvider, FsResult,
     ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps,
 };
-use cordis_fs_local::LocalFs;
-use cordis_fs_memory::{MemoryFs, MemoryTree};
 use cordis_http::{Http, HttpConfig, RedirectMode, RequestConfig};
 use cordis_server::static_files::{register, Disposition, DotfilesPolicy, StaticConfig};
 use cordis_server::{

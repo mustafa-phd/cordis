@@ -147,12 +147,12 @@ impl Policy {
 
     /// Serializes this policy to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`Policy`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 

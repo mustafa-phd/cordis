@@ -279,12 +279,12 @@ impl SecurityHeadersConfig {
 
     /// Serializes this config to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`SecurityHeadersConfig`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -326,12 +326,12 @@ impl HealthProbeConfig {
 
     /// Serializes this config to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`HealthProbeConfig`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -372,12 +372,12 @@ pub struct HealthReport {
 impl HealthReport {
     /// Serializes this report to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`HealthReport`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -493,12 +493,12 @@ impl WsAcceptOptions {
 
     /// Serializes these WebSocket accept options to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes [`WsAcceptOptions`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -513,12 +513,12 @@ impl ServerConfig {
 
     /// Serializes this config to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`ServerConfig`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -703,12 +703,12 @@ impl RouteOptions {
 
     /// Serializes these route options to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes [`RouteOptions`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -738,12 +738,12 @@ impl ServerIntercept {
 
     /// Serializes this intercept config to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`ServerIntercept`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -775,12 +775,12 @@ impl RoutePatternDescriptor {
 
     /// Serializes this pattern descriptor to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`RoutePatternDescriptor`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -805,12 +805,12 @@ pub struct RouteDescriptor {
 impl RouteDescriptor {
     /// Serializes this route descriptor to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes a [`RouteDescriptor`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 }
 
@@ -828,12 +828,12 @@ pub struct ErrorEnvelope {
 impl ErrorEnvelope {
     /// Serializes this error envelope to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        cordis_core::encode_postcard(self)
     }
 
     /// Deserializes an [`ErrorEnvelope`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        cordis_core::decode_postcard(bytes)
     }
 
     /// Serializes this envelope directly to external HTTP JSON bytes without intermediate
@@ -865,7 +865,7 @@ impl ErrorEnvelope {
     }
 }
 
-pub use cordis_wasm_bridge::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
+pub use cordis_guest::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 
 /// Backwards-compatible alias for the canonical [`HttpRequestEnvelope`].
 pub type WasmRequestEnvelope = HttpRequestEnvelope;

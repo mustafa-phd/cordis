@@ -101,55 +101,13 @@ pub fn encode_name(name: &str) -> String {
 
 /// Strictly percent-decode a URL path segment as UTF-8.
 pub fn percent_decode_segment(segment: &str, url: &Url) -> FsResult<String> {
-    let bytes = segment.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(FsError::new(
-                    FsErrorCode::InvalidPath,
-                    Some(url.clone()),
-                    format!("invalid percent-encoding in {}", url.as_str()),
-                ));
-            }
-            let hi = from_hex(bytes[i + 1]);
-            let lo = from_hex(bytes[i + 2]);
-            match (hi, lo) {
-                (Some(h), Some(l)) => {
-                    decoded.push((h << 4) | l);
-                    i += 3;
-                }
-                _ => {
-                    return Err(FsError::new(
-                        FsErrorCode::InvalidPath,
-                        Some(url.clone()),
-                        format!("invalid percent-encoding in {}", url.as_str()),
-                    ));
-                }
-            }
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(decoded).map_err(|err| {
+    cordis_core::decode_percent_strict(segment).ok_or_else(|| {
         FsError::new(
             FsErrorCode::InvalidPath,
             Some(url.clone()),
             format!("invalid percent-encoding in {}", url.as_str()),
         )
-        .with_cause(err)
     })
-}
-
-fn from_hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn invalid(path: &PathInput, message: &str) -> FsError {
