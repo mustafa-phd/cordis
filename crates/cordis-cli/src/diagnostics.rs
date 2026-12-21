@@ -4,18 +4,21 @@
 //! All filesystem probes are gated behind `#[cfg(not(target_arch = "wasm32"))]`
 //! so `cordis-cli-cordis` stays cleanly buildable on `wasm32-unknown-unknown`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::sync::OnceLock;
 
 use cordis_config_core::{
-    ConfigValue, GROUP_NAME, PathSegment, interpolate_env, parse_yaml, unresolved_aliases,
+    ConfigValue, GROUP_NAME, PathSegment, SchemaType, interpolate_env, parse_yaml,
+    unresolved_aliases,
 };
 use cordis_logger::{LogLevelFilter, LoggerLevel};
+use serde::Serialize;
 
 use crate::cli::{
     CORDIS_VERSION, CheckOptions, DoctorOptions, InfoOptions, resolve_env_log_filter_spec,
 };
-use crate::config::{WorkerConfig, validate_wasm_plugin_path};
+use crate::config::{DEFAULT_WASM_BUILD_TARGET, WorkerConfig, validate_wasm_plugin_path};
 
 /// Expected 4-byte WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC_HEADER: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
@@ -28,7 +31,7 @@ pub const WASM_POLICY_STATUS: &str = "wasm-only (.wasm required; native addons r
 // ---------------------------------------------------------------------------
 
 /// Structured runtime and environment summary produced by `cordis info`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InfoReport {
     pub version: String,
     pub os: String,
@@ -82,10 +85,25 @@ pub fn format_log_level(level: Option<&str>) -> String {
 /// Collects environment and configuration summary for `cordis info` without printing
 /// any raw environment variable values.
 pub fn collect_info(options: &InfoOptions) -> InfoReport {
-    let resolved_level = options
-        .log_level
-        .clone()
-        .or_else(resolve_env_log_filter_spec);
+    let resolved_level = options.log_level.clone().or_else(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(env_res) =
+                crate::env_loader::load_cli_env_for_config(&options.config_path, &options.env)
+            {
+                let map = env_res.loaded.env.as_map();
+                for key in ["CORDIS_LOG_LEVEL", "LOG_LEVEL"] {
+                    if let Some(raw) = map.get(key) {
+                        let trimmed = raw.trim();
+                        if LogLevelFilter::parse(trimmed).is_some() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        resolve_env_log_filter_spec()
+    });
 
     #[cfg(not(target_arch = "wasm32"))]
     let (working_dir, config_path) = {
@@ -145,12 +163,19 @@ pub fn format_info(report: &InfoReport) -> String {
     )
 }
 
+/// Serializes an [`InfoReport`] as compact JSON via `sonic-rs`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn format_info_json(report: &InfoReport) -> Result<String, sonic_rs::Error> {
+    sonic_rs::to_string(report)
+}
+
 // ---------------------------------------------------------------------------
 // `cordis check`
 // ---------------------------------------------------------------------------
 
 /// Category of a configuration validation diagnostic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CheckDiagnosticKind {
     Io,
     YamlSyntax,
@@ -158,6 +183,7 @@ pub enum CheckDiagnosticKind {
     EnvInterpolation,
     PluginPolicy,
     ServiceConfig,
+    Schema,
 }
 
 impl CheckDiagnosticKind {
@@ -169,12 +195,13 @@ impl CheckDiagnosticKind {
             Self::EnvInterpolation => "env",
             Self::PluginPolicy => "plugin",
             Self::ServiceConfig => "service-config",
+            Self::Schema => "schema",
         }
     }
 }
 
 /// Single diagnostic reported by `cordis check`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckDiagnostic {
     pub kind: CheckDiagnosticKind,
     pub message: String,
@@ -210,17 +237,24 @@ impl fmt::Display for CheckDiagnostic {
 }
 
 /// Result of validating a Cordis configuration file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckReport {
     pub config_path: String,
     pub diagnostics: Vec<CheckDiagnostic>,
     pub wasm_plugins: Vec<String>,
+    pub files_verified: bool,
 }
 
 impl CheckReport {
     pub fn is_ok(&self) -> bool {
         self.diagnostics.is_empty()
     }
+}
+
+/// Serializes a [`CheckReport`] as compact JSON via `sonic-rs`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn format_check_report_json(report: &CheckReport) -> Result<String, sonic_rs::Error> {
+    sonic_rs::to_string(report)
 }
 
 /// Validates YAML content in memory using `cordis-config-core` (`parse_yaml`,
@@ -277,6 +311,7 @@ pub fn check_yaml_content(
             config_path: config_path.to_string(),
             diagnostics,
             wasm_plugins: Vec::new(),
+            files_verified: false,
         };
     }
 
@@ -290,6 +325,28 @@ pub fn check_yaml_content(
             line: issue.location.as_ref().map(|l| l.line),
             column: issue.location.as_ref().map(|l| l.column),
         });
+    }
+
+    // Validate top-level array structure, root entry schemas, built-in plugin schemas,
+    // and inline declarative `.wasm` `config_schema` blocks.
+    let unwrapped_root = unwrap_raw_config_value(&interpolated.value);
+    match unwrapped_root {
+        ConfigValue::Array(items) => {
+            validate_root_entries(items, "$", &mut diagnostics);
+        }
+        _ => {
+            let (line, col) = doc
+                .root
+                .as_ref()
+                .map(|n| doc.lines.line_pos(n.range().start))
+                .unwrap_or((1, 1));
+            diagnostics.push(CheckDiagnostic {
+                kind: CheckDiagnosticKind::Schema,
+                message: "config file must be a top-level array".to_string(),
+                line: Some(line),
+                column: Some(col),
+            });
+        }
     }
 
     // Extract plugin paths from the interpolated config and any extra configured plugins.
@@ -345,6 +402,7 @@ pub fn check_yaml_content(
         config_path: config_path.to_string(),
         diagnostics,
         wasm_plugins: valid_wasm_plugins,
+        files_verified: false,
     }
 }
 
@@ -354,11 +412,29 @@ pub fn run_check(options: &CheckOptions) -> CheckReport {
     #[cfg(not(target_arch = "wasm32"))]
     {
         match crate::env_loader::load_cli_env_for_config(&options.path, &options.env) {
-            Ok(env_res) => run_check_file(
-                std::path::Path::new(&options.path),
-                env_res.loaded.env.as_map(),
-                &options.extra_plugins,
-            ),
+            Ok(env_res) => {
+                let mut report = run_check_file(
+                    std::path::Path::new(&options.path),
+                    env_res.loaded.env.as_map(),
+                    &options.extra_plugins,
+                );
+                for diag in &env_res.loaded.diagnostics {
+                    let message = match &diag.file {
+                        Some(file) => format!(
+                            ".env parse error in {file} ({}): {}",
+                            diag.kind, diag.message
+                        ),
+                        None => format!(".env parse error ({}): {}", diag.kind, diag.message),
+                    };
+                    report.diagnostics.push(CheckDiagnostic {
+                        kind: CheckDiagnosticKind::EnvInterpolation,
+                        message,
+                        line: Some(diag.line),
+                        column: None,
+                    });
+                }
+                report
+            }
             Err(err) => CheckReport {
                 config_path: options.path.clone(),
                 diagnostics: vec![CheckDiagnostic {
@@ -368,6 +444,7 @@ pub fn run_check(options: &CheckOptions) -> CheckReport {
                     column: None,
                 }],
                 wasm_plugins: Vec::new(),
+                files_verified: false,
             },
         }
     }
@@ -383,20 +460,133 @@ pub fn run_check(options: &CheckOptions) -> CheckReport {
                 column: None,
             }],
             wasm_plugins: Vec::new(),
+            files_verified: false,
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_plugin_disk_path(
+    plugin: &str,
+    base_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let plugin_path = std::path::Path::new(plugin);
+    if plugin_path.is_absolute() {
+        return plugin_path.to_path_buf();
+    }
+    if let Some(dir) = base_dir {
+        let joined = dir.join(plugin_path);
+        if joined.exists() || !plugin_path.exists() {
+            return joined;
+        }
+    }
+    plugin_path.to_path_buf()
+}
+
+/// Validates an 8-byte WebAssembly binary header (`\0asm` + core v1 or Component Model version/layer).
+#[cfg(not(target_arch = "wasm32"))]
+fn is_valid_wasm_8byte_header(header: &[u8; 8]) -> bool {
+    if header[..4] != WASM_MAGIC_HEADER {
+        return false;
+    }
+    // Core WebAssembly module v1: version=1, layer=0 (`01 00 00 00`).
+    if header[4..8] == [0x01, 0x00, 0x00, 0x00] {
+        return true;
+    }
+    // WebAssembly Component Model: non-zero 16-bit version (e.g. 0x000d) + layer=1 (`01 00`).
+    header[6..8] == [0x01, 0x00] && (header[4] != 0 || header[5] != 0)
+}
+
 /// Reads and validates `path` with an explicit environment map (useful for deterministic tests).
+///
+/// In addition to in-memory YAML, schema, env, and plugin-policy checks, verifies in O(1) per
+/// plugin that every referenced `.wasm` artifact exists on disk and begins with a valid 8-byte
+/// WebAssembly header.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_check_file(
     path: &std::path::Path,
     env: &BTreeMap<String, String>,
     extra_plugins: &[String],
 ) -> CheckReport {
+    use std::io::Read;
+
     let display_path = path.display().to_string();
     match std::fs::read_to_string(path) {
-        Ok(content) => check_yaml_content(&display_path, &content, env, extra_plugins),
+        Ok(content) => {
+            let mut report = check_yaml_content(&display_path, &content, env, extra_plugins);
+            let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let mut verified_plugins = Vec::with_capacity(report.wasm_plugins.len());
+
+            for plugin in &report.wasm_plugins {
+                let resolved = resolve_plugin_disk_path(plugin, base_dir);
+                match std::fs::File::open(&resolved) {
+                    Ok(mut file) => {
+                        let mut header = [0u8; 8];
+                        let mut read_total = 0usize;
+                        let mut read_err = None;
+                        while read_total < header.len() {
+                            match file.read(&mut header[read_total..]) {
+                                Ok(0) => break,
+                                Ok(n) => read_total += n,
+                                Err(err) => {
+                                    read_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = read_err {
+                            report.diagnostics.push(CheckDiagnostic {
+                                kind: CheckDiagnosticKind::PluginPolicy,
+                                message: format!(
+                                    "failed to read WASM plugin `{plugin}` at {}: {err}",
+                                    resolved.display()
+                                ),
+                                line: None,
+                                column: None,
+                            });
+                        } else if read_total < 8 {
+                            report.diagnostics.push(CheckDiagnostic {
+                                kind: CheckDiagnosticKind::PluginPolicy,
+                                message: format!(
+                                    "WASM plugin `{plugin}` at {} is too short ({read_total} bytes; expected at least 8-byte WebAssembly header)",
+                                    resolved.display()
+                                ),
+                                line: None,
+                                column: None,
+                            });
+                        } else if !is_valid_wasm_8byte_header(&header) {
+                            report.diagnostics.push(CheckDiagnostic {
+                                kind: CheckDiagnosticKind::PluginPolicy,
+                                message: format!(
+                                    "WASM plugin `{plugin}` at {} has invalid 8-byte WebAssembly header ({:02x?})",
+                                    resolved.display(),
+                                    header
+                                ),
+                                line: None,
+                                column: None,
+                            });
+                        } else {
+                            verified_plugins.push(plugin.clone());
+                        }
+                    }
+                    Err(err) => {
+                        report.diagnostics.push(CheckDiagnostic {
+                            kind: CheckDiagnosticKind::PluginPolicy,
+                            message: format!(
+                                "WASM plugin `{plugin}` not found or unreadable at {}: {err}",
+                                resolved.display()
+                            ),
+                            line: None,
+                            column: None,
+                        });
+                    }
+                }
+            }
+
+            report.wasm_plugins = verified_plugins;
+            report.files_verified = true;
+            report
+        }
         Err(err) => CheckReport {
             config_path: display_path,
             diagnostics: vec![CheckDiagnostic {
@@ -406,6 +596,7 @@ pub fn run_check_file(
                 column: None,
             }],
             wasm_plugins: Vec::new(),
+            files_verified: false,
         },
     }
 }
@@ -413,11 +604,19 @@ pub fn run_check_file(
 /// Formats a [`CheckReport`] for human consumption.
 pub fn format_check_report(report: &CheckReport) -> String {
     if report.is_ok() {
-        format!(
-            "OK: {} is valid ({} WASM plugin(s) verified)",
-            report.config_path,
-            report.wasm_plugins.len()
-        )
+        if report.files_verified {
+            format!(
+                "OK: {} is valid ({} WASM plugin(s) verified on disk)",
+                report.config_path,
+                report.wasm_plugins.len()
+            )
+        } else {
+            format!(
+                "OK: {} syntax is valid ({} WASM plugin path(s) referenced; on-disk files not checked)",
+                report.config_path,
+                report.wasm_plugins.len()
+            )
+        }
     } else {
         let mut lines = Vec::with_capacity(report.diagnostics.len() + 1);
         lines.push(format!(
@@ -834,11 +1033,635 @@ fn validate_builtin_service_configs(
 }
 
 // ---------------------------------------------------------------------------
+// Static O(1) Schema Registry & Root Entry Validation
+// ---------------------------------------------------------------------------
+
+fn unwrap_raw_config_value(value: &ConfigValue) -> &ConfigValue {
+    match value {
+        ConfigValue::RawValue(inner) => inner.as_ref(),
+        other => other,
+    }
+}
+
+fn schema_string() -> SchemaType {
+    SchemaType::String {
+        min_len: None,
+        max_len: None,
+        one_of: None,
+    }
+}
+
+fn schema_non_empty_string() -> SchemaType {
+    SchemaType::String {
+        min_len: Some(1),
+        max_len: None,
+        one_of: None,
+    }
+}
+
+fn schema_non_neg_int() -> SchemaType {
+    SchemaType::Number {
+        min: Some(0.0),
+        max: None,
+        integer: true,
+    }
+}
+
+fn schema_optional(inner: SchemaType) -> SchemaType {
+    SchemaType::Optional {
+        inner: Box::new(inner),
+    }
+}
+
+fn schema_string_or_list() -> SchemaType {
+    SchemaType::Union {
+        variants: vec![
+            schema_string(),
+            SchemaType::Array {
+                items: Box::new(schema_string()),
+                max_items: None,
+            },
+        ],
+    }
+}
+
+fn root_entry_schema() -> &'static SchemaType {
+    static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        SchemaType::object()
+            .field("id", schema_optional(schema_string()), false)
+            .field("name", schema_non_empty_string(), true)
+            .field("disabled", schema_optional(SchemaType::Boolean), false)
+            .field("config", SchemaType::Any, false)
+            .field(
+                "config_schema",
+                schema_optional(SchemaType::object().lenient().build()),
+                false,
+            )
+            .field("when", SchemaType::Any, false)
+            // Declarative WASM manifest fields accepted by cordis-include
+            .field("inject", schema_optional(schema_string_or_list()), false)
+            .field(
+                "limits",
+                schema_optional(SchemaType::object().lenient().build()),
+                false,
+            )
+            .field("fs_allow", schema_optional(schema_string_or_list()), false)
+            .field("fs_deny", schema_optional(schema_string_or_list()), false)
+            .field("sha256", schema_optional(schema_string()), false)
+            .field("blake3", schema_optional(schema_string()), false)
+            .field(
+                "signature",
+                schema_optional(SchemaType::object().lenient().build()),
+                false,
+            )
+            // Declarative build fields accepted by `cordis build` / `cordis dev`
+            .field("source", schema_optional(schema_string()), false)
+            .field("output", schema_optional(schema_string()), false)
+            .field("artifact", schema_optional(schema_string()), false)
+            .field("watch", schema_optional(schema_string_or_list()), false)
+            .field("build", schema_optional(schema_string_or_list()), false)
+            .build()
+    })
+}
+
+fn builtin_schema_registry() -> &'static HashMap<&'static str, SchemaType> {
+    static REGISTRY: OnceLock<HashMap<&'static str, SchemaType>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut map = HashMap::with_capacity(9);
+
+        // `@cordisjs/server`
+        let server_schema = SchemaType::object()
+            .field("host", schema_optional(schema_string()), false)
+            .field("port", schema_optional(schema_non_neg_int()), false)
+            .field("max_port", schema_optional(schema_non_neg_int()), false)
+            .field("maxPort", schema_optional(schema_non_neg_int()), false)
+            .field("public_url", schema_optional(schema_string()), false)
+            .field("publicUrl", schema_optional(schema_string()), false)
+            .field("selfUrl", schema_optional(schema_string()), false)
+            .field("body_limit", SchemaType::Any, false)
+            .field("bodyLimit", SchemaType::Any, false)
+            .field("force_close_connections", SchemaType::Any, false)
+            .field("forceCloseConnections", SchemaType::Any, false)
+            .field(
+                "return_503_on_closing",
+                schema_optional(SchemaType::Boolean),
+                false,
+            )
+            .field(
+                "return503OnClosing",
+                schema_optional(SchemaType::Boolean),
+                false,
+            )
+            .field(
+                "close_timeout_ms",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "closeTimeoutMs",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field("workers", schema_optional(schema_non_neg_int()), false)
+            .field("compression", SchemaType::Any, false)
+            .field("request_id_header", schema_optional(schema_string()), false)
+            .field("requestIdHeader", schema_optional(schema_string()), false)
+            .field("max_payload", schema_optional(schema_non_neg_int()), false)
+            .field("maxPayload", schema_optional(schema_non_neg_int()), false)
+            .field(
+                "heartbeat_interval_ms",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "heartbeatIntervalMs",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "heartbeat_timeout_ms",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "heartbeatTimeoutMs",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "keep_alive_ms",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field("keepAliveMs", schema_optional(schema_non_neg_int()), false)
+            .field(
+                "client_request_timeout_ms",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "clientRequestTimeoutMs",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "request_timeout_ms",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "requestTimeoutMs",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "max_connections",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "maxConnections",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "max_header_bytes",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "maxHeaderBytes",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field("security_headers", SchemaType::Any, false)
+            .field("securityHeaders", SchemaType::Any, false)
+            .field("health", SchemaType::Any, false)
+            .field("error_format", schema_optional(schema_string()), false)
+            .field("errorFormat", schema_optional(schema_string()), false)
+            .field("tls", SchemaType::Any, false)
+            .build();
+        map.insert("@cordisjs/server", server_schema);
+
+        // `@cordisjs/http`
+        let http_schema = SchemaType::object()
+            .field("base_url", schema_optional(schema_string()), false)
+            .field("baseUrl", schema_optional(schema_string()), false)
+            .field(
+                "headers",
+                schema_optional(SchemaType::object().lenient().build()),
+                false,
+            )
+            .field("timeout", schema_optional(schema_non_neg_int()), false)
+            .field(
+                "connect_timeout",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "connectTimeout",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "headers_timeout",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field(
+                "headersTimeout",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field("body_timeout", schema_optional(schema_non_neg_int()), false)
+            .field("bodyTimeout", schema_optional(schema_non_neg_int()), false)
+            .field(
+                "redirect",
+                schema_optional(SchemaType::String {
+                    min_len: None,
+                    max_len: None,
+                    one_of: Some(vec![
+                        "follow".to_string(),
+                        "manual".to_string(),
+                        "error".to_string(),
+                    ]),
+                }),
+                false,
+            )
+            .field(
+                "max_redirects",
+                schema_optional(schema_non_neg_int()),
+                false,
+            )
+            .field("maxRedirects", schema_optional(schema_non_neg_int()), false)
+            .field("keep_alive", schema_optional(SchemaType::Boolean), false)
+            .field("keepAlive", schema_optional(SchemaType::Boolean), false)
+            .field("proxy_agent", schema_optional(schema_string()), false)
+            .field("proxyAgent", schema_optional(schema_string()), false)
+            .field("no_proxy", schema_optional(schema_string_or_list()), false)
+            .field("noProxy", schema_optional(schema_string_or_list()), false)
+            .field("retry", SchemaType::Any, false)
+            .build();
+        map.insert("@cordisjs/http", http_schema);
+
+        // `@cordisjs/env`
+        let env_schema = SchemaType::object()
+            .field("populate", schema_optional(SchemaType::Boolean), false)
+            .field("mode", schema_optional(schema_string()), false)
+            .field("env_dir", schema_optional(schema_string()), false)
+            .field("envDir", schema_optional(schema_string()), false)
+            .field(
+                "env_file_path",
+                schema_optional(schema_string_or_list()),
+                false,
+            )
+            .field(
+                "envFilePath",
+                schema_optional(schema_string_or_list()),
+                false,
+            )
+            .field(
+                "env_prefix",
+                schema_optional(schema_string_or_list()),
+                false,
+            )
+            .field("envPrefix", schema_optional(schema_string_or_list()), false)
+            .build();
+        map.insert("@cordisjs/env", env_schema);
+
+        // `@cordisjs/logger`
+        let logger_schema = SchemaType::object()
+            .field("name", schema_optional(schema_string()), false)
+            .field("namespace", schema_optional(schema_string()), false)
+            .field(
+                "level",
+                schema_optional(SchemaType::Union {
+                    variants: vec![
+                        schema_string(),
+                        SchemaType::Number {
+                            min: Some(0.0),
+                            max: Some(3.0),
+                            integer: true,
+                        },
+                    ],
+                }),
+                false,
+            )
+            .build();
+        map.insert("@cordisjs/logger", logger_schema);
+
+        // `@cordisjs/timer`
+        let timer_schema = SchemaType::object().build();
+        map.insert("@cordisjs/timer", timer_schema);
+
+        // `@cordisjs/fs`
+        let fs_schema = SchemaType::object()
+            .field("root", schema_optional(schema_string()), false)
+            .field("base_url", schema_optional(schema_string()), false)
+            .field("baseUrl", schema_optional(schema_string()), false)
+            .field("readonly", schema_optional(SchemaType::Boolean), false)
+            .build();
+        map.insert("@cordisjs/fs", fs_schema);
+
+        // `@cordisjs/ssr`
+        let ssr_schema = SchemaType::object().build();
+        map.insert("@cordisjs/ssr", ssr_schema);
+
+        // `@cordisjs/hmr`
+        let hmr_schema = SchemaType::object()
+            .field("debounce_ms", schema_optional(schema_non_neg_int()), false)
+            .field("debounceMs", schema_optional(schema_non_neg_int()), false)
+            .field("debounce", schema_optional(schema_non_neg_int()), false)
+            .build();
+        map.insert("@cordisjs/hmr", hmr_schema);
+
+        // `@cordisjs/package-manager`
+        let pm_schema = SchemaType::object()
+            .field("timeout_ms", schema_optional(schema_non_neg_int()), false)
+            .field("timeoutMs", schema_optional(schema_non_neg_int()), false)
+            .field("timeout", schema_optional(schema_non_neg_int()), false)
+            .field("root", schema_optional(schema_string()), false)
+            .field("cwd", schema_optional(schema_string()), false)
+            .build();
+        map.insert("@cordisjs/package-manager", pm_schema);
+
+        map
+    })
+}
+
+/// Looks up the static [`SchemaType`] for a built-in `@cordisjs/*` plugin in O(1).
+pub fn builtin_plugin_schema(name: &str) -> Option<&'static SchemaType> {
+    builtin_schema_registry().get(name)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn validate_inline_wasm_config_schema_wasm32(
+    entry_path: &str,
+    specifier: &str,
+    entry: &ConfigValue,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let Some(schema_val) = entry.get("config_schema").map(unwrap_raw_config_value) else {
+        return;
+    };
+    if matches!(schema_val, ConfigValue::Null) {
+        return;
+    }
+    let Some(entries) = schema_val.as_object() else {
+        diagnostics.push(CheckDiagnostic {
+            kind: CheckDiagnosticKind::Schema,
+            message: format!(
+                "{entry_path}.config_schema: wasm plugin `{specifier}` `config_schema` must be an object"
+            ),
+            line: None,
+            column: None,
+        });
+        return;
+    };
+
+    let mut strict = true;
+    let mut fields_source = entries;
+    let has_fields_key = entries.iter().any(|(k, _)| k == "fields");
+    for (k, v) in entries {
+        if k == "strict" {
+            match unwrap_raw_config_value(v) {
+                ConfigValue::Bool(b) => strict = *b,
+                ConfigValue::Null => {}
+                other => {
+                    diagnostics.push(CheckDiagnostic {
+                        kind: CheckDiagnosticKind::Schema,
+                        message: format!(
+                            "{entry_path}.config_schema.strict: expected boolean, got {}",
+                            other.kind()
+                        ),
+                        line: None,
+                        column: None,
+                    });
+                    return;
+                }
+            }
+        } else if has_fields_key && k == "fields" {
+            match unwrap_raw_config_value(v).as_object() {
+                Some(inner) => fields_source = inner,
+                None => {
+                    diagnostics.push(CheckDiagnostic {
+                        kind: CheckDiagnosticKind::Schema,
+                        message: format!("{entry_path}.config_schema.fields: expected an object"),
+                        line: None,
+                        column: None,
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut builder = if strict {
+        SchemaType::object()
+    } else {
+        SchemaType::object().lenient()
+    };
+    for (field_name, field_spec) in fields_source {
+        if !has_fields_key && field_name == "strict" {
+            continue;
+        }
+        let (ty_str, required) = match unwrap_raw_config_value(field_spec) {
+            ConfigValue::String(s) => (s.as_str(), false),
+            ConfigValue::Object(_) => {
+                let Some(t) = field_spec
+                    .get("type")
+                    .and_then(|v| unwrap_raw_config_value(v).as_str())
+                else {
+                    diagnostics.push(CheckDiagnostic {
+                        kind: CheckDiagnosticKind::Schema,
+                        message: format!(
+                            "{entry_path}.config_schema.{field_name}: requires a `type` string"
+                        ),
+                        line: None,
+                        column: None,
+                    });
+                    return;
+                };
+                let req = field_spec
+                    .get("required")
+                    .and_then(|v| match unwrap_raw_config_value(v) {
+                        ConfigValue::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                (t, req)
+            }
+            other => {
+                diagnostics.push(CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Schema,
+                    message: format!(
+                        "{entry_path}.config_schema.{field_name}: expected type string or object, got {}",
+                        other.kind()
+                    ),
+                    line: None,
+                    column: None,
+                });
+                return;
+            }
+        };
+        let field_schema = match ty_str {
+            "string" => schema_string(),
+            "boolean" | "bool" => SchemaType::Boolean,
+            "integer" | "int" => SchemaType::Number {
+                min: None,
+                max: None,
+                integer: true,
+            },
+            "number" | "float" => SchemaType::Number {
+                min: None,
+                max: None,
+                integer: false,
+            },
+            "array" => SchemaType::Array {
+                items: Box::new(SchemaType::Any),
+                max_items: None,
+            },
+            "object" => SchemaType::object().lenient().build(),
+            "any" => SchemaType::Any,
+            unknown => {
+                diagnostics.push(CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Schema,
+                    message: format!(
+                        "{entry_path}.config_schema.{field_name}: unknown type \"{unknown}\""
+                    ),
+                    line: None,
+                    column: None,
+                });
+                return;
+            }
+        };
+        let final_schema = if required {
+            field_schema
+        } else {
+            schema_optional(field_schema)
+        };
+        builder = builder.field(field_name, final_schema, required);
+    }
+
+    let obj_schema = builder.build();
+    let cfg_val = entry
+        .get("config")
+        .map(unwrap_raw_config_value)
+        .filter(|v| !matches!(v, ConfigValue::Null));
+    let empty_obj = ConfigValue::Object(Default::default());
+    let target = cfg_val.unwrap_or(&empty_obj);
+    if let Err(errors) = obj_schema.validate_all_at(target, &format!("{entry_path}.config")) {
+        for err in errors {
+            diagnostics.push(CheckDiagnostic {
+                kind: CheckDiagnosticKind::Schema,
+                message: err.to_string(),
+                line: None,
+                column: None,
+            });
+        }
+    }
+}
+
+fn validate_root_entries(
+    items: &[ConfigValue],
+    prefix: &str,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let entry_schema = root_entry_schema();
+    for (idx, item) in items.iter().enumerate() {
+        let entry_path = format!("{prefix}[{idx}]");
+        let raw_item = unwrap_raw_config_value(item);
+
+        // Validate root entry object shape (`id`, `name`, `disabled`, `config`, `config_schema`, etc.).
+        if let Err(errors) = entry_schema.validate_all_at(raw_item, &entry_path) {
+            for err in errors {
+                diagnostics.push(CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Schema,
+                    message: err.to_string(),
+                    line: None,
+                    column: None,
+                });
+            }
+        }
+
+        let Some(name) = raw_item.spec_name() else {
+            continue;
+        };
+
+        if name == GROUP_NAME {
+            if let Some(cfg) = raw_item.get("config").map(unwrap_raw_config_value)
+                && let ConfigValue::Array(nested) = cfg
+            {
+                validate_root_entries(nested, &format!("{entry_path}.config"), diagnostics);
+            }
+            continue;
+        }
+
+        // Coordinate cleanly with existing `ServiceConfig` validation for `@cordisjs/server`
+        // and `@cordisjs/http` so there are no duplicate or conflicting errors.
+        if !matches!(name, "@cordisjs/server" | "@cordisjs/http")
+            && let Some(plugin_schema) = builtin_plugin_schema(name)
+            && let Some(cfg) = raw_item.get("config").map(unwrap_raw_config_value)
+            && !matches!(cfg, ConfigValue::Null)
+            && let Err(errors) = plugin_schema.validate_all_at(cfg, &format!("{entry_path}.config"))
+        {
+            for err in errors {
+                diagnostics.push(CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Schema,
+                    message: format!("{name}: {err}"),
+                    line: None,
+                    column: None,
+                });
+            }
+        }
+
+        // Validate declarative `.wasm` plugin entries with inline `config_schema`.
+        if validate_wasm_plugin_path(name).is_ok() && raw_item.get("config_schema").is_some() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                match cordis_include::parse_decl_wasm_manifest(raw_item) {
+                    Ok(manifest) => {
+                        if let Some(ref wasm_schema) = manifest.config_schema
+                            && let Err(err) = cordis_include::validate_decl_wasm_config(
+                                name,
+                                raw_item.get("config"),
+                                wasm_schema,
+                            )
+                        {
+                            diagnostics.push(CheckDiagnostic {
+                                kind: CheckDiagnosticKind::Schema,
+                                message: format!("{entry_path}.config: {err}"),
+                                line: None,
+                                column: None,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        diagnostics.push(CheckDiagnostic {
+                            kind: CheckDiagnosticKind::Schema,
+                            message: format!("{entry_path}.config_schema: {err}"),
+                            line: None,
+                            column: None,
+                        });
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                validate_inline_wasm_config_schema_wasm32(&entry_path, name, raw_item, diagnostics);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // `cordis doctor`
 // ---------------------------------------------------------------------------
 
 /// Status of an individual `cordis doctor` diagnostic check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CheckStatus {
     Pass,
     Warn,
@@ -856,7 +1679,7 @@ impl CheckStatus {
 }
 
 /// Single check item emitted by `cordis doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorCheck {
     pub name: String,
     pub status: CheckStatus,
@@ -865,9 +1688,15 @@ pub struct DoctorCheck {
 }
 
 /// Aggregated report produced by `cordis doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
+}
+
+/// Serializes a [`DoctorReport`] as compact JSON via `sonic-rs`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn format_doctor_report_json(report: &DoctorReport) -> Result<String, sonic_rs::Error> {
+    sonic_rs::to_string(report)
 }
 
 impl DoctorReport {
@@ -897,6 +1726,14 @@ pub fn build_env_doctor_check(
 ) -> DoctorCheck {
     let name = "Environment (.env)".to_string();
     match result {
+        Err(cordis_env::EnvError::NotFound(path)) => DoctorCheck {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!("explicit .env file not found: {path}"),
+            fix: Some(format!(
+                "Create {path} or pass a valid path via `--env-file <path>`."
+            )),
+        },
         Err(err) => DoctorCheck {
             name,
             status: CheckStatus::Fail,
@@ -1140,7 +1977,7 @@ pub fn run_doctor_with_options(
         }
     };
 
-    // 3. Configured `.wasm` plugin files: `\0asm` header, BLAKE3 digest, and ML-DSA-65 signature.
+    // 3. Configured `.wasm` plugin files: Wasmtime component validation, BLAKE3 digest, and ML-DSA-65 signature.
     if valid_wasm_plugins.is_empty() {
         checks.push(DoctorCheck {
             name: "WASM plugins".to_string(),
@@ -1152,20 +1989,18 @@ pub fn run_doctor_with_options(
             ),
         });
     } else {
+        #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+        let wasm_loader = cordis_wasm_host::WasmPluginLoader::with_defaults()
+            .map(|l| l.with_trust_policy(cordis_wasm_host::WasmTrustPolicy::AllowUnsigned));
         for plugin in &valid_wasm_plugins {
-            let plugin_path = std::path::Path::new(plugin);
-            let resolved = if plugin_path.is_absolute() {
-                plugin_path.to_path_buf()
-            } else if let Some(dir) = base_dir {
-                dir.join(plugin_path)
-            } else {
-                plugin_path.to_path_buf()
-            };
+            let resolved = resolve_plugin_disk_path(plugin, base_dir);
             checks.push(verify_wasm_plugin_file(
                 plugin,
                 &resolved,
                 allow_unsigned_wasm,
                 &trust_store,
+                #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+                wasm_loader.as_ref().ok(),
             ));
         }
     }
@@ -1206,6 +2041,9 @@ fn verify_wasm_plugin_file(
     resolved: &std::path::Path,
     allow_unsigned_wasm: bool,
     trust_store: &cordis_wasm_host::WasmTrustStore,
+    #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))] wasm_loader: Option<
+        &cordis_wasm_host::WasmPluginLoader,
+    >,
 ) -> DoctorCheck {
     let label = format!("WASM plugin ({configured})");
     let bytes = match std::fs::read(resolved) {
@@ -1216,24 +2054,24 @@ fn verify_wasm_plugin_file(
                 status: CheckStatus::Fail,
                 detail: format!("cannot open {}: {err}", resolved.display()),
                 fix: Some(format!(
-                    "Verify the plugin path and build the module for `wasm32-unknown-unknown` at {}.",
+                    "Verify the plugin path and build the component for `{DEFAULT_WASM_BUILD_TARGET}` (`cargo build --target {DEFAULT_WASM_BUILD_TARGET}`) at {}.",
                     resolved.display()
                 )),
             };
         }
     };
 
-    if bytes.len() < 4 {
+    if bytes.len() < 8 {
         return DoctorCheck {
             name: label,
             status: CheckStatus::Fail,
             detail: format!(
-                "failed to read 4-byte WASM header from {} (file too short: {} bytes)",
+                "failed to read 8-byte WASM header from {} (file too short: {} bytes)",
                 resolved.display(),
                 bytes.len()
             ),
             fix: Some(format!(
-                "Ensure {} is a non-empty, valid WebAssembly module.",
+                "Rebuild {} as a valid WebAssembly component (`cargo build --target {DEFAULT_WASM_BUILD_TARGET}`).",
                 resolved.display()
             )),
         };
@@ -1249,10 +2087,32 @@ fn verify_wasm_plugin_file(
                 &bytes[..4]
             ),
             fix: Some(format!(
-                "Rebuild {} as a valid WebAssembly binary (`cargo build --target wasm32-unknown-unknown`).",
+                "Rebuild {} as a valid WebAssembly component (`cargo build --target {DEFAULT_WASM_BUILD_TARGET}`).",
                 resolved.display()
             )),
         };
+    }
+
+    #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+    if let Some(loader) = wasm_loader {
+        let plugin_name = resolved
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(configured);
+        if let Err(err) = loader.compile_bytes(plugin_name, &bytes) {
+            return DoctorCheck {
+                name: label,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "Wasmtime component validation failed for {}: {err}",
+                    resolved.display()
+                ),
+                fix: Some(format!(
+                    "Rebuild {} as a valid WebAssembly Component (`cargo build --target {DEFAULT_WASM_BUILD_TARGET}`).",
+                    resolved.display()
+                )),
+            };
+        }
     }
 
     let digest = cordis_core::integrity::blake3_hash(&bytes);

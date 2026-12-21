@@ -76,16 +76,20 @@ pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
     CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, DoctorCheck, DoctorReport,
-    InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS, build_env_doctor_check, check_yaml_content,
-    collect_info, format_check_report, format_doctor_report, format_info, format_log_level,
-    run_check, run_doctor,
+    InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS, build_env_doctor_check,
+    builtin_plugin_schema, check_yaml_content, collect_info, format_check_report,
+    format_doctor_report, format_info, format_log_level, run_check, run_doctor,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use diagnostics::{run_check_file, run_doctor_with_env, run_doctor_with_options};
+pub use diagnostics::{
+    format_check_report_json, format_doctor_report_json, format_info_json, run_check_file,
+    run_doctor_with_env, run_doctor_with_options,
+};
 #[cfg(feature = "runtime")]
 pub use env_loader::{
-    CliEnvResult, build_env_config, extra_env_pairs, load_cli_env_with_reader,
-    resolve_effective_mode,
+    CliEnvResult, build_env_config, extra_env_pairs, format_env_parse_warning,
+    format_env_parse_warnings, load_cli_env_with_reader, report_env_parse_warnings,
+    report_env_parse_warnings_to, resolve_effective_mode,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use env_loader::{
@@ -115,8 +119,8 @@ pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunc
 pub use types::{CliSyntaxError, ParamType, TypeParser, Value, builtin_types, parse_js_number};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use worker::{
-    NativeRuntime, PreloadedWasmPlugin, format_startup_error, run_in_process,
-    run_supervised_worker, run_supervised_worker_default,
+    NativeRuntime, PreloadedWasmPlugin, StartupError, StartupErrorKind, format_startup_error,
+    run_in_process, run_supervised_worker, run_supervised_worker_default,
 };
 
 /// Configuration for [`Cli`].

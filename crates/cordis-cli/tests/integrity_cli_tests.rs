@@ -130,6 +130,7 @@ fn cli_parses_keygen_sign_verify_and_trust_flags() {
             allow_unsigned_wasm: true,
             trust_keys: vec!["./keys/dev.pk".to_string()],
             ledgers: vec!["./cordis.ledger.postcard".to_string()],
+            json: false,
         })
     );
 }

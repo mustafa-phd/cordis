@@ -35,6 +35,8 @@ fn cli_parses_info_check_doctor_and_completions() {
         CliAction::Info(InfoOptions {
             config_path: "./cordis.yml".to_string(),
             log_level: None,
+            env: EnvLoadOptions::default(),
+            json: false,
         })
     );
 
@@ -44,6 +46,7 @@ fn cli_parses_info_check_doctor_and_completions() {
             path: "./cordis.yml".to_string(),
             extra_plugins: Vec::new(),
             env: EnvLoadOptions::default(),
+            json: false,
         })
     );
 
@@ -58,6 +61,7 @@ fn cli_parses_info_check_doctor_and_completions() {
             path: "./custom.yml".to_string(),
             extra_plugins: Vec::new(),
             env: EnvLoadOptions::default(),
+            json: false,
         })
     );
 
@@ -75,6 +79,7 @@ fn cli_parses_info_check_doctor_and_completions() {
             allow_unsigned_wasm: false,
             trust_keys: Vec::new(),
             ledgers: Vec::new(),
+            json: false,
         })
     );
 
@@ -121,6 +126,8 @@ fn info_report_contains_required_fields() {
     let report = collect_info(&InfoOptions {
         config_path: "./cordis.yml".to_string(),
         log_level: Some("debug".to_string()),
+        env: EnvLoadOptions::default(),
+        json: false,
     });
     assert_eq!(report.version, CORDIS_VERSION);
     assert_eq!(report.os, std::env::consts::OS);
@@ -140,6 +147,8 @@ fn info_report_contains_required_fields() {
     let filtered = collect_info(&InfoOptions {
         config_path: "./cordis.yml".to_string(),
         log_level: Some("info,http=debug,http:client=warn".to_string()),
+        env: EnvLoadOptions::default(),
+        json: false,
     });
     assert_eq!(filtered.log_level, "info,http=debug,http:client=warn");
 }
@@ -319,12 +328,71 @@ mod native_tests {
         dir
     }
 
+    fn minimal_valid_component_wasm() -> Vec<u8> {
+        let wat = r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $heap (mut i32) (i32.const 1024))
+
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $heap))
+      (global.set $heap (i32.add (global.get $heap) (local.get $new_size)))
+      (local.get $ptr)
+    )
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (local.get $payload_ptr))
+      (i32.store (i32.const 264) (local.get $payload_len))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+        wat::parse_str(wat).expect("valid minimal component WAT")
+    }
+
     #[test]
     fn doctor_passes_for_valid_config_and_valid_wasm_header() {
         let dir = create_temp_workspace("doctor-pass");
         let plugin_path = dir.join("echo.wasm");
-        let mut wasm_bytes = WASM_MAGIC_HEADER.to_vec();
-        wasm_bytes.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // version 1
+        let wasm_bytes = minimal_valid_component_wasm();
+        assert_eq!(&wasm_bytes[..4], &WASM_MAGIC_HEADER);
         std::fs::write(&plugin_path, &wasm_bytes).unwrap();
 
         let cfg_path = dir.join("cordis.yml");
@@ -385,7 +453,7 @@ mod native_tests {
         let cfg_path = dir.join("cordis.yml");
         std::fs::write(
             &cfg_path,
-            "wasm_plugins:\n  - ./corrupt.wasm\n  - ./missing.wasm\n",
+            "- id: corrupt\n  name: ./corrupt.wasm\n- id: missing\n  name: ./missing.wasm\n",
         )
         .unwrap();
 
@@ -449,7 +517,7 @@ mod native_tests {
 
         // 3. `cordis check` on valid config with .wasm plugin
         let wasm_file = dir.join("mod.wasm");
-        std::fs::write(&wasm_file, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).unwrap();
+        std::fs::write(&wasm_file, minimal_valid_component_wasm()).unwrap();
         let valid_cfg = dir.join("cordis.yml");
         std::fs::write(&valid_cfg, "- id: mod\n  name: ./mod.wasm\n").unwrap();
 
@@ -562,17 +630,24 @@ mod native_tests {
         )
         .unwrap();
 
-        // 1. `cordis check --mode staging` succeeds using the `.env` cascade without shell exports.
+        // 1. `cordis check --mode staging` reports the malformed line in `.env.staging` and exits non-zero.
         let check_out = Command::new(bin)
             .args(["check", cfg.to_str().unwrap(), "--mode", "staging"])
             .env("SHELL_OVERRIDE", "from-shell")
             .output()
             .unwrap();
-        assert!(
-            check_out.status.success(),
-            "check failed: {}",
-            String::from_utf8_lossy(&check_out.stderr)
+        assert_eq!(
+            check_out.status.code(),
+            Some(1),
+            "expected check to fail on malformed .env line, got stdout: {}",
+            String::from_utf8_lossy(&check_out.stdout)
         );
+        let check_stderr = String::from_utf8_lossy(&check_out.stderr);
+        assert!(
+            check_stderr.contains(".env.staging") && check_stderr.contains("line 2"),
+            "expected malformed .env diagnostic in stderr, got: {check_stderr}"
+        );
+        assert!(!check_stderr.contains("super-secret-api-key"));
 
         // 2. `cordis check --no-env` fails because required env vars from `.env` are not loaded.
         let check_no_env = Command::new(bin)
@@ -736,4 +811,416 @@ fn check_yaml_flags_unknown_keys_invalid_types_and_partial_tls_without_leaking_s
         !rendered.contains(secret_key_marker),
         "private key material must never be exposed in diagnostics: {rendered}"
     );
+}
+
+#[test]
+fn cli_parses_wasm_on_check_and_doctor_info_flags_and_json_flag() {
+    assert_eq!(
+        parse_args(
+            &args(&[
+                "info",
+                "./custom.yml",
+                "--log-level",
+                "debug",
+                "--mode",
+                "staging",
+                "--env-file",
+                ".env.custom",
+                "--no-env",
+                "--json",
+            ]),
+            WorkerConfig::default(),
+            false
+        )
+        .unwrap(),
+        CliAction::Info(InfoOptions {
+            config_path: "./custom.yml".to_string(),
+            log_level: Some("debug".to_string()),
+            env: EnvLoadOptions {
+                mode: Some("staging".to_string()),
+                env_files: vec![".env.custom".to_string()],
+                no_env: true,
+            },
+            json: true,
+        })
+    );
+
+    assert_eq!(
+        parse_args(
+            &args(&[
+                "check",
+                "./app.yml",
+                "--wasm",
+                "./a.wasm",
+                "--wasm",
+                "./b.wasm",
+                "--json",
+            ]),
+            WorkerConfig::default(),
+            false
+        )
+        .unwrap(),
+        CliAction::Check(CheckOptions {
+            path: "./app.yml".to_string(),
+            extra_plugins: vec!["./a.wasm".to_string(), "./b.wasm".to_string()],
+            env: EnvLoadOptions::default(),
+            json: true,
+        })
+    );
+
+    assert_eq!(
+        parse_args(
+            &args(&[
+                "doctor",
+                "./app.yml",
+                "--wasm",
+                "./a.wasm",
+                "--wasm",
+                "./b.wasm",
+                "--json",
+            ]),
+            WorkerConfig::default(),
+            false
+        )
+        .unwrap(),
+        CliAction::Doctor(DoctorOptions {
+            path: "./app.yml".to_string(),
+            extra_plugins: vec!["./a.wasm".to_string(), "./b.wasm".to_string()],
+            env: EnvLoadOptions::default(),
+            allow_unsigned_wasm: false,
+            trust_keys: Vec::new(),
+            ledgers: Vec::new(),
+            json: true,
+        })
+    );
+}
+
+#[test]
+fn check_yaml_rejects_non_array_root_and_validates_builtin_and_inline_wasm_schemas() {
+    // 1. Mapping root rejected with Schema diagnostic
+    let map_report =
+        check_yaml_content("map.yml", "server:\n  port: 8080\n", &BTreeMap::new(), &[]);
+    assert!(!map_report.is_ok());
+    assert!(map_report.diagnostics.iter().any(|d| {
+        d.kind == CheckDiagnosticKind::Schema
+            && d.message.contains("top-level array")
+            && d.line.is_some()
+    }));
+
+    // 2. Scalar root rejected with Schema diagnostic
+    let scalar_report =
+        check_yaml_content("scalar.yml", "\"just a string\"\n", &BTreeMap::new(), &[]);
+    assert!(!scalar_report.is_ok());
+    assert!(scalar_report.diagnostics.iter().any(|d| {
+        d.kind == CheckDiagnosticKind::Schema && d.message.contains("top-level array")
+    }));
+
+    // 3. All 9 built-in plugins registered in O(1) schema registry
+    for name in [
+        "@cordisjs/server",
+        "@cordisjs/http",
+        "@cordisjs/env",
+        "@cordisjs/logger",
+        "@cordisjs/timer",
+        "@cordisjs/fs",
+        "@cordisjs/ssr",
+        "@cordisjs/hmr",
+        "@cordisjs/package-manager",
+    ] {
+        assert!(
+            cordis_cli::builtin_plugin_schema(name).is_some(),
+            "expected static schema for built-in plugin `{name}`"
+        );
+    }
+
+    // 4. Built-in plugin schema validation with JSON path + Levenshtein typo hint
+    let typo_yaml = r#"
+- id: env
+  name: '@cordisjs/env'
+  config:
+    populat: true
+    mode: 123
+- id: hmr
+  name: '@cordisjs/hmr'
+  config:
+    debounc: 50
+"#;
+    let typo_report = check_yaml_content("typo.yml", typo_yaml, &BTreeMap::new(), &[]);
+    assert!(!typo_report.is_ok());
+    let rendered = format_check_report(&typo_report);
+    assert!(
+        rendered.contains("[schema]"),
+        "expected [schema] diagnostics, got:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("did you mean \"populate\""),
+        "expected Levenshtein suggestion for `populat`, got:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("$[0].config.mode"),
+        "expected JSON path for wrong type, got:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("did you mean \"debounce\""),
+        "expected Levenshtein suggestion for `debounc`, got:\n{rendered}"
+    );
+
+    // 5. Inline `config_schema` validation on `.wasm` entry (without compiling binary)
+    let wasm_schema_yaml = r#"
+- id: auth
+  name: ./plugins/auth.wasm
+  config_schema:
+    fields:
+      issuer:
+        type: string
+        required: true
+      timeout_ms: integer
+  config:
+    timeout_ms: not-an-int
+"#;
+    let wasm_schema_report =
+        check_yaml_content("wasm-schema.yml", wasm_schema_yaml, &BTreeMap::new(), &[]);
+    assert!(!wasm_schema_report.is_ok());
+    assert!(
+        wasm_schema_report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == CheckDiagnosticKind::Schema && d.message.contains("issuer")),
+        "expected missing required field `issuer` schema error, got: {:?}",
+        wasm_schema_report.diagnostics
+    );
+
+    // 6. Syntax-only in-memory check report does NOT claim files are verified on disk
+    let valid_in_mem = check_yaml_content(
+        "mem.yml",
+        "- id: echo\n  name: ./plugins/echo.wasm\n",
+        &BTreeMap::new(),
+        &[],
+    );
+    assert!(valid_in_mem.is_ok());
+    assert!(!valid_in_mem.files_verified);
+    let mem_formatted = format_check_report(&valid_in_mem);
+    assert!(
+        mem_formatted.contains("on-disk files not checked"),
+        "expected syntax-only wording, got: {mem_formatted}"
+    );
+}
+
+#[test]
+fn env_parse_warning_helper_formats_without_leaking_secrets() {
+    let diag = cordis_env::EnvParseDiagnostic {
+        file: Some(".env.staging".to_string()),
+        line: 4,
+        kind: cordis_env::EnvParseDiagnosticKind::UnclosedQuote,
+        message: "unclosed double quote for key API_SECRET".to_string(),
+    };
+    let formatted = cordis_cli::format_env_parse_warning(&diag);
+    assert!(formatted.contains(".env.staging:4"));
+    assert!(formatted.contains("unclosed quote"));
+    assert!(formatted.contains("API_SECRET"));
+
+    let mut buf = Vec::new();
+    cordis_cli::report_env_parse_warnings_to(&[diag], &mut buf);
+    let output = String::from_utf8(buf).unwrap();
+    assert!(output.contains(".env.staging:4"));
+
+    // Missing explicit --env-file produces CheckStatus::Fail in build_env_doctor_check
+    let missing_err = cordis_env::EnvError::NotFound(".env.missing".to_string());
+    let doctor_check = cordis_cli::build_env_doctor_check(Err(&missing_err));
+    assert_eq!(doctor_check.status, CheckStatus::Fail);
+    assert!(doctor_check.detail.contains(".env.missing"));
+    assert!(
+        doctor_check
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("--env-file"))
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod phase2_native_tests {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static P2_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_workspace(prefix: &str) -> PathBuf {
+        let seq = P2_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-cli-p2-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn check_file_verifies_on_disk_wasm_8byte_header_and_extra_wasm_flag() {
+        let dir = temp_workspace("check-wasm-disk");
+        let cfg = dir.join("cordis.yml");
+        std::fs::write(&cfg, "[]\n").unwrap();
+
+        // Missing --wasm plugin fails on-disk check
+        let missing =
+            cordis_cli::run_check_file(&cfg, &BTreeMap::new(), &["./missing.wasm".to_string()]);
+        assert!(!missing.is_ok());
+        assert!(missing.files_verified);
+        assert!(missing.wasm_plugins.is_empty());
+        assert!(missing.diagnostics.iter().any(|d| {
+            d.kind == CheckDiagnosticKind::PluginPolicy && d.message.contains("missing.wasm")
+        }));
+
+        // Short (<8 bytes) .wasm file fails
+        let short_wasm = dir.join("short.wasm");
+        std::fs::write(&short_wasm, [0x00, 0x61, 0x73, 0x6d]).unwrap();
+        let short_res =
+            cordis_cli::run_check_file(&cfg, &BTreeMap::new(), &["./short.wasm".to_string()]);
+        assert!(!short_res.is_ok());
+        assert!(
+            short_res
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("too short"))
+        );
+
+        // Valid 8-byte header .wasm file passes on-disk check
+        let ok_wasm = dir.join("ok.wasm");
+        std::fs::write(&ok_wasm, [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]).unwrap();
+        let ok_res = cordis_cli::run_check_file(&cfg, &BTreeMap::new(), &["./ok.wasm".to_string()]);
+        assert!(
+            ok_res.is_ok(),
+            "unexpected errors: {:?}",
+            ok_res.diagnostics
+        );
+        assert!(ok_res.files_verified);
+        assert_eq!(ok_res.wasm_plugins, vec!["./ok.wasm".to_string()]);
+        let formatted = format_check_report(&ok_res);
+        assert!(formatted.contains("verified on disk"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_rejects_core_wasm_non_component_and_suggests_wasm32_wasip2() {
+        let dir = temp_workspace("doctor-non-component");
+        let cfg = dir.join("cordis.yml");
+        std::fs::write(&cfg, "[]\n").unwrap();
+
+        // A bare 8-byte core Wasm v1 module is NOT a valid Wasmtime Component
+        let core_wasm = dir.join("core.wasm");
+        std::fs::write(&core_wasm, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).unwrap();
+
+        let report = cordis_cli::run_doctor_with_env(
+            &cfg,
+            &BTreeMap::new(),
+            &["./core.wasm".to_string()],
+            &dir,
+        );
+        assert!(report.has_failures());
+        let formatted = format_doctor_report(&report);
+        assert!(
+            formatted.contains("wasm32-wasip2"),
+            "expected wasm32-wasip2 fix hint, got:\n{formatted}"
+        );
+        assert!(
+            !formatted.contains("wasm32-unknown-unknown"),
+            "doctor must never suggest wasm32-unknown-unknown, got:\n{formatted}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_json_output_and_missing_explicit_env_file_across_info_check_doctor() {
+        let bin = env!("CARGO_BIN_EXE_cordis");
+        let dir = temp_workspace("json-e2e");
+        let cfg = dir.join("cordis.yml");
+        std::fs::write(&cfg, "[]\n").unwrap();
+        std::fs::write(dir.join(".env.staging"), "CORDIS_LOG_LEVEL=debug\n").unwrap();
+
+        // 1. `cordis info <path> --mode staging --json` applies path & .env and emits valid JSON
+        let info_out = Command::new(bin)
+            .args(["info", cfg.to_str().unwrap(), "--mode", "staging", "--json"])
+            .env_remove("CORDIS_LOG_LEVEL")
+            .env_remove("LOG_LEVEL")
+            .output()
+            .unwrap();
+        assert!(info_out.status.success());
+        let info_stdout = String::from_utf8(info_out.stdout).unwrap();
+        assert!(!info_stdout.contains('\x1b'));
+        let info_json: serde_json::Value =
+            serde_json::from_str(info_stdout.trim()).expect("valid info JSON");
+        assert_eq!(info_json["version"], CORDIS_VERSION);
+        assert_eq!(info_json["log_level"], "debug");
+        assert!(
+            info_json["config_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("cordis.yml")
+        );
+
+        // 2. `cordis check <path> --json` passing
+        let check_ok = Command::new(bin)
+            .args(["check", cfg.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(check_ok.status.success());
+        let check_ok_stdout = String::from_utf8(check_ok.stdout).unwrap();
+        assert!(!check_ok_stdout.contains('\x1b'));
+        let check_ok_json: serde_json::Value =
+            serde_json::from_str(check_ok_stdout.trim()).expect("valid check JSON");
+        assert_eq!(check_ok_json["files_verified"], true);
+        assert_eq!(check_ok_json["diagnostics"].as_array().unwrap().len(), 0);
+
+        // 3. `cordis check <path> --env-file missing.env --json` exits 1 with clean JSON on stdout
+        let check_missing_env = Command::new(bin)
+            .args([
+                "check",
+                cfg.to_str().unwrap(),
+                "--env-file",
+                "missing.env",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(check_missing_env.status.code(), Some(1));
+        let check_fail_stdout = String::from_utf8(check_missing_env.stdout).unwrap();
+        assert!(!check_fail_stdout.contains('\x1b'));
+        let check_fail_json: serde_json::Value =
+            serde_json::from_str(check_fail_stdout.trim()).expect("valid failing check JSON");
+        assert!(
+            !check_fail_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 4. `cordis doctor <path> --env-file missing.env --json` exits 1 with clean JSON on stdout
+        let doctor_missing_env = Command::new(bin)
+            .args([
+                "doctor",
+                cfg.to_str().unwrap(),
+                "--env-file",
+                "missing.env",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(doctor_missing_env.status.code(), Some(1));
+        let doctor_stdout = String::from_utf8(doctor_missing_env.stdout).unwrap();
+        assert!(!doctor_stdout.contains('\x1b'));
+        let doctor_json: serde_json::Value =
+            serde_json::from_str(doctor_stdout.trim()).expect("valid doctor JSON");
+        let checks = doctor_json["checks"].as_array().unwrap();
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "Environment (.env)" && c["status"] == "fail")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

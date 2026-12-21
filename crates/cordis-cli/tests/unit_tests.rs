@@ -553,6 +553,45 @@ fn startup_error_formatting_includes_actionable_recovery_hints() {
     let perm_msg = format_startup_error("cordis supervisor error", &perm_err, None);
     assert!(perm_msg.contains("permissions"));
     assert!(perm_msg.contains("cordis doctor"));
+
+    // 5. Typed MissingWasmPlugin never blames cordis.yml and suggests wasm32-wasip2
+    let missing_wasm = cordis_cli::StartupError {
+        kind: cordis_cli::StartupErrorKind::MissingWasmPlugin {
+            path: "./plugins/auth.wasm".to_string(),
+        },
+        message: "failed to compile --wasm plugin \"./plugins/auth.wasm\": No such file"
+            .to_string(),
+    }
+    .into_ipc_error(std::io::ErrorKind::NotFound);
+    let wasm_msg = format_startup_error("cordis error", &missing_wasm, Some("./cordis.yml"));
+    assert!(wasm_msg.contains("./plugins/auth.wasm"));
+    assert!(wasm_msg.contains("wasm32-wasip2"));
+    assert!(!wasm_msg.contains("configuration file \"./cordis.yml\" was not found"));
+    assert!(!wasm_msg.contains("wasm32-unknown-unknown"));
+
+    // 6. Typed MissingManifest and IpcSocket
+    let missing_manifest = cordis_cli::StartupError {
+        kind: cordis_cli::StartupErrorKind::MissingManifest {
+            path: "./plugins/auth.manifest.postcard".to_string(),
+        },
+        message: "manifest not found".to_string(),
+    }
+    .into_ipc_error(std::io::ErrorKind::NotFound);
+    let manifest_msg =
+        format_startup_error("cordis error", &missing_manifest, Some("./cordis.yml"));
+    assert!(manifest_msg.contains("--wasm-manifest"));
+    assert!(!manifest_msg.contains("configuration file \"./cordis.yml\" was not found"));
+
+    let ipc_err = cordis_cli::StartupError {
+        kind: cordis_cli::StartupErrorKind::IpcSocket {
+            detail: "connect failed".to_string(),
+        },
+        message: "failed to connect to supervisor IPC socket".to_string(),
+    }
+    .into_ipc_error(std::io::ErrorKind::NotFound);
+    let ipc_msg = format_startup_error("cordis worker error", &ipc_err, Some("./cordis.yml"));
+    assert!(ipc_msg.contains("IPC socket"));
+    assert!(!ipc_msg.contains("configuration file \"./cordis.yml\" was not found"));
 }
 
 #[test]
