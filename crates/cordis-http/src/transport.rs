@@ -100,7 +100,7 @@ mod native {
     use tokio::sync::{Notify, mpsc, oneshot};
     use url::Url;
 
-    use crate::body::{HttpResponse, parse_content_length_header};
+    use crate::body::{BodyChunk, HttpResponse, parse_content_length_header};
     use crate::config::{
         HttpHeaders, HttpProxyScope, ProxyDescriptor, sanitize_parsed_url, sanitize_url,
     };
@@ -259,17 +259,6 @@ mod native {
     enum WsOutCmd {
         Send(WsMessage),
         Close(u16, String),
-    }
-
-    /// Zero-copy owner adapter transferring `ntex::util::Bytes` into `bytes::Bytes`
-    /// without per-chunk `Bytes::copy_from_slice` copies.
-    struct NtexBytesOwner(ntex::util::Bytes);
-
-    impl AsRef<[u8]> for NtexBytesOwner {
-        #[inline]
-        fn as_ref(&self) -> &[u8] {
-            self.0.as_ref()
-        }
     }
 
     /// Maximum number of idle keep-alive sockets pooled per HTTP forward proxy.
@@ -949,12 +938,10 @@ mod native {
         let body_timeout_ms = init.body_timeout.filter(|&ms| ms > 0);
         let send_fut = async {
             if init.body.is_stream() {
-                let body_stream = init
+                let mapped = init
                     .body
-                    .take_stream()
+                    .take_ntex_stream()
                     .unwrap_or_else(|| Box::pin(stream::empty()));
-                let mapped = body_stream
-                    .map(|item| item.map(|chunk| ntex::util::Bytes::copy_from_slice(&chunk)));
                 req.send_stream(mapped).await.map_err(|e| {
                     map_ntex_client_error(
                         e,
@@ -965,7 +952,7 @@ mod native {
                     )
                 })
             } else {
-                let (_, bytes) = init.body.encode_buffered()?;
+                let (_, bytes) = init.body.encode_buffered_ntex()?;
                 if bytes.is_empty() {
                     req.send().await.map_err(|e| {
                         map_ntex_client_error(
@@ -977,17 +964,15 @@ mod native {
                         )
                     })
                 } else {
-                    req.send_body(ntex::util::Bytes::copy_from_slice(&bytes))
-                        .await
-                        .map_err(|e| {
-                            map_ntex_client_error(
-                                e,
-                                &init.method,
-                                url.as_str(),
-                                effective_connect_timeout_ms,
-                                effective_headers_timeout_ms,
-                            )
-                        })
+                    req.send_body(bytes).await.map_err(|e| {
+                        map_ntex_client_error(
+                            e,
+                            &init.method,
+                            url.as_str(),
+                            effective_connect_timeout_ms,
+                            effective_headers_timeout_ms,
+                        )
+                    })
                 }
             }
         };
@@ -1054,7 +1039,7 @@ mod native {
             && cl <= INLINE_BUFFER_MAX_BYTES as u64
         {
             let expected_len = cl as usize;
-            let mut single_chunk: Option<Bytes> = None;
+            let mut single_chunk: Option<ntex::util::Bytes> = None;
             let mut multi_buf: Option<Vec<u8>> = None;
             let mut total_read = 0usize;
 
@@ -1081,7 +1066,7 @@ mod native {
                             buf.extend_from_slice(&bytes);
                             multi_buf = Some(buf);
                         } else {
-                            single_chunk = Some(Bytes::from_owner(NtexBytesOwner(bytes)));
+                            single_chunk = Some(bytes);
                         }
                     }
                     Err(err) => {
@@ -1096,19 +1081,24 @@ mod native {
                 }
             }
 
-            let body_bytes = match multi_buf {
-                Some(buf) => Bytes::from(buf),
-                None => single_chunk.unwrap_or_default(),
-            };
-            return Ok(HttpResponse::new(status_u16, status_text, body_bytes)
+            return match multi_buf {
+                Some(buf) => Ok(HttpResponse::new(status_u16, status_text, Bytes::from(buf))
+                    .with_headers(headers)
+                    .with_url(url_for_body)),
+                None => Ok(HttpResponse::from_ntex_bytes(
+                    status_u16,
+                    status_text,
+                    single_chunk.unwrap_or_default(),
+                )
                 .with_headers(headers)
-                .with_url(url_for_body));
+                .with_url(url_for_body)),
+            };
         }
 
         // Stream response chunks over a bounded channel so SSE / large / chunked responses deliver
         // chunks incrementally and dropping the consumer, firing AbortSignal, or exceeding
         // body_timeout closes the connection immediately.
-        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, HttpError>>(16);
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<BodyChunk, HttpError>>(16);
         let method_for_body = init.method.clone();
         let signal_for_body = init.signal.clone();
         let response_url = url_for_body.clone();
@@ -1125,11 +1115,7 @@ mod native {
             {
                 match next_chunk {
                     Ok(bytes) => {
-                        if chunk_tx
-                            .send(Ok(Bytes::from_owner(NtexBytesOwner(bytes))))
-                            .await
-                            .is_err()
-                        {
+                        if chunk_tx.send(Ok(BodyChunk::Ntex(bytes))).await.is_err() {
                             // Consumer dropped/cancelled the stream -> drop `resp` to close connection.
                             break;
                         }
@@ -1147,7 +1133,7 @@ mod native {
         });
 
         Ok(
-            HttpResponse::streaming(status_u16, status_text, headers, body_stream)
+            HttpResponse::streaming_ntex(status_u16, status_text, headers, body_stream)
                 .with_url(response_url),
         )
     }
@@ -2599,6 +2585,10 @@ mod native {
                     }
                 }
                 Ok(Frame::Ping(b)) => {
+                    // `WsConnection::receiver()` delegates to `WsConnection::start()`, which
+                    // automatically replies with a single matching `Message::Pong` via
+                    // `Codec::auto_reply()`. Forward `WsMessage::Ping` to callers without
+                    // sending a duplicate Pong.
                     if in_tx.send(Ok(WsMessage::Ping(b.to_vec()))).await.is_err()
                         && !state.is_closed()
                     {
@@ -2613,6 +2603,9 @@ mod native {
                     }
                 }
                 Ok(Frame::Close(reason)) => {
+                    // `WsConnection::receiver()` already echoes a single `Message::Close`
+                    // (matching the peer's close code) when the peer initiates closing, and
+                    // suppresses the echo once this client has already sent a Close frame.
                     let (code, desc) = match reason {
                         Some(r) => (u16::from(r.code), r.description.unwrap_or_default()),
                         None => (1000, String::new()),

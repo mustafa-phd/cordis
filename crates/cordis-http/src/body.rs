@@ -18,6 +18,104 @@ use crate::multipart::MultipartForm;
 /// Boxed `Send` byte stream for streaming request/response bodies.
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
 
+/// Dual-buffer byte chunk on native targets carrying either a native `ntex::util::Bytes`
+/// buffer (zero-copy handoff) or a foreign `bytes::Bytes` buffer (single-copy fallback
+/// when converting to `ntex::util::Bytes`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyChunk {
+    /// Native `ntex` buffer — zero-copy `clone()` / move when handed back to `ntex`.
+    Ntex(ntex::util::Bytes),
+    /// Standard `bytes::Bytes` buffer — single-copy `copy_from_slice` fallback into `ntex`.
+    Bytes(Bytes),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BodyChunk {
+    /// Returns the underlying byte slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Ntex(b) => b.as_ref(),
+            Self::Bytes(b) => b.as_ref(),
+        }
+    }
+
+    /// Returns the number of bytes in this chunk.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// Returns `true` if this chunk contains no bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    /// Converts this chunk into `ntex::util::Bytes` with zero copy for [`Self::Ntex`]
+    /// and a single slice copy for foreign [`Self::Bytes`].
+    #[inline]
+    pub fn into_ntex(self) -> ntex::util::Bytes {
+        match self {
+            Self::Ntex(b) => b,
+            Self::Bytes(b) => ntex::util::Bytes::copy_from_slice(&b),
+        }
+    }
+
+    /// Converts this chunk into `ntex::util::Bytes` by O(1) refcount clone for [`Self::Ntex`]
+    /// and a single slice copy for foreign [`Self::Bytes`].
+    #[inline]
+    pub fn to_ntex(&self) -> ntex::util::Bytes {
+        match self {
+            Self::Ntex(b) => b.clone(),
+            Self::Bytes(b) => ntex::util::Bytes::copy_from_slice(b),
+        }
+    }
+
+    /// Converts this chunk into `bytes::Bytes` without copying payload bytes.
+    #[inline]
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Ntex(b) => Bytes::from_owner(b),
+            Self::Bytes(b) => b,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AsRef<[u8]> for BodyChunk {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<ntex::util::Bytes> for BodyChunk {
+    #[inline]
+    fn from(bytes: ntex::util::Bytes) -> Self {
+        Self::Ntex(bytes)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<Bytes> for BodyChunk {
+    #[inline]
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+/// Boxed `Send` dual-buffer chunk stream preserving native `ntex::util::Bytes` ownership.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxChunkStream = Pin<Box<dyn Stream<Item = Result<BodyChunk, HttpError>> + Send>>;
+
+/// Boxed `Send` stream yielding native `ntex::util::Bytes` chunks.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxNtexByteStream =
+    Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send>>;
+
 /// Serializes `value` directly to JSON bytes without intermediate DOM allocations
 /// (`sonic-rs` on native targets, `serde_json` fallback on `wasm32`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -77,6 +175,18 @@ pub enum RequestBody {
         stream: Arc<Mutex<Option<BoxByteStream>>>,
         content_type: Option<String>,
     },
+    /// Native `ntex::util::Bytes` buffered body avoiding `copy_from_slice` on outgoing requests.
+    #[cfg(not(target_arch = "wasm32"))]
+    NtexBytes {
+        data: ntex::util::Bytes,
+        content_type: Option<String>,
+    },
+    /// Single-use streaming body carrying [`BodyChunk`] items for zero-copy native `ntex` handoff.
+    #[cfg(not(target_arch = "wasm32"))]
+    NtexStream {
+        stream: Arc<Mutex<Option<BoxChunkStream>>>,
+        content_type: Option<String>,
+    },
 }
 
 impl Clone for RequestBody {
@@ -93,6 +203,19 @@ impl Clone for RequestBody {
                 stream,
                 content_type,
             } => Self::Stream {
+                stream: Arc::clone(stream),
+                content_type: content_type.clone(),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexBytes { data, content_type } => Self::NtexBytes {
+                data: data.clone(),
+                content_type: content_type.clone(),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexStream {
+                stream,
+                content_type,
+            } => Self::NtexStream {
                 stream: Arc::clone(stream),
                 content_type: content_type.clone(),
             },
@@ -113,6 +236,17 @@ impl fmt::Debug for RequestBody {
             Self::Json(_) => f.write_str("RequestBody::Json(..)"),
             Self::Stream { content_type, .. } => f
                 .debug_struct("RequestBody::Stream")
+                .field("content_type", content_type)
+                .finish(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexBytes { data, content_type } => f
+                .debug_struct("RequestBody::NtexBytes")
+                .field("len", &data.len())
+                .field("content_type", content_type)
+                .finish(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexStream { content_type, .. } => f
+                .debug_struct("RequestBody::NtexStream")
                 .field("content_type", content_type)
                 .finish(),
         }
@@ -193,9 +327,49 @@ impl RequestBody {
         }
     }
 
+    /// Creates a raw native `ntex::util::Bytes` body without copying when sent over `ntex`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ntex_bytes(data: ntex::util::Bytes) -> Self {
+        Self::NtexBytes {
+            data,
+            content_type: None,
+        }
+    }
+
+    /// Creates a single-use streaming body carrying [`BodyChunk`] items for zero-copy `ntex` handoff.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ntex_stream<S>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<BodyChunk, HttpError>> + Send + 'static,
+    {
+        Self::NtexStream {
+            stream: Arc::new(Mutex::new(Some(Box::pin(stream)))),
+            content_type: None,
+        }
+    }
+
+    /// Creates a single-use [`BodyChunk`] streaming body with an associated default `Content-Type`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ntex_stream_with_content_type<S>(stream: S, content_type: impl Into<String>) -> Self
+    where
+        S: Stream<Item = Result<BodyChunk, HttpError>> + Send + 'static,
+    {
+        Self::NtexStream {
+            stream: Arc::new(Mutex::new(Some(Box::pin(stream)))),
+            content_type: Some(content_type.into()),
+        }
+    }
+
     /// Returns true if this body is a single-use stream.
     pub fn is_stream(&self) -> bool {
-        matches!(self, Self::Stream { .. })
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, Self::Stream { .. } | Self::NtexStream { .. })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            matches!(self, Self::Stream { .. })
+        }
     }
 
     /// Returns true if this body is empty.
@@ -211,7 +385,35 @@ impl RequestBody {
             Self::Bytes { data, .. } => Ok((None, data.clone())),
             Self::Text(s) => Ok((None, Bytes::copy_from_slice(s.as_bytes()))),
             Self::Json(bytes) => Ok((Some("application/json"), bytes.clone())),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexBytes { data, .. } => Ok((None, Bytes::from_owner(data.clone()))),
             Self::Stream { .. } => Err(HttpError::config_error(
+                "cannot buffer a streaming RequestBody; consume via take_stream()",
+            )),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexStream { .. } => Err(HttpError::config_error(
+                "cannot buffer a streaming RequestBody; consume via take_stream()",
+            )),
+        }
+    }
+
+    /// Encodes a non-streaming body directly into native `ntex::util::Bytes`, using O(1)
+    /// `ntex::util::Bytes::clone()` for [`Self::NtexBytes`] and falling back to single-copy
+    /// `copy_from_slice` only for foreign `bytes::Bytes` / text / JSON payloads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn encode_buffered_ntex(
+        &self,
+    ) -> Result<(Option<&'static str>, ntex::util::Bytes), HttpError> {
+        match self {
+            Self::Empty => Ok((None, ntex::util::Bytes::new())),
+            Self::NtexBytes { data, .. } => Ok((None, data.clone())),
+            Self::Bytes { data, .. } => Ok((None, ntex::util::Bytes::copy_from_slice(data))),
+            Self::Text(s) => Ok((None, ntex::util::Bytes::copy_from_slice(s.as_bytes()))),
+            Self::Json(bytes) => Ok((
+                Some("application/json"),
+                ntex::util::Bytes::copy_from_slice(bytes),
+            )),
+            Self::Stream { .. } | Self::NtexStream { .. } => Err(HttpError::config_error(
                 "cannot buffer a streaming RequestBody; consume via take_stream()",
             )),
         }
@@ -223,6 +425,10 @@ impl RequestBody {
             Self::Bytes { content_type, .. } => content_type.as_deref(),
             Self::Json(_) => Some("application/json"),
             Self::Stream { content_type, .. } => content_type.as_deref(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexBytes { content_type, .. } => content_type.as_deref(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexStream { content_type, .. } => content_type.as_deref(),
             _ => None,
         }
     }
@@ -231,6 +437,27 @@ impl RequestBody {
     pub fn take_stream(&self) -> Option<BoxByteStream> {
         match self {
             Self::Stream { stream: cell, .. } => lock(cell).take(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NtexStream { stream: cell, .. } => lock(cell)
+                .take()
+                .map(|s| Box::pin(s.map(|item| item.map(BodyChunk::into_bytes))) as BoxByteStream),
+            _ => None,
+        }
+    }
+
+    /// Takes the inner stream yielding native `ntex::util::Bytes` chunks, using zero-copy
+    /// passthrough for [`BodyChunk::Ntex`] and single-copy `copy_from_slice` fallback for
+    /// foreign `bytes::Bytes`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_ntex_stream(&self) -> Option<BoxNtexByteStream> {
+        match self {
+            Self::NtexStream { stream: cell, .. } => lock(cell).take().map(|s| {
+                Box::pin(s.map(|item| item.map(BodyChunk::into_ntex))) as BoxNtexByteStream
+            }),
+            Self::Stream { stream: cell, .. } => lock(cell).take().map(|s| {
+                Box::pin(s.map(|item| item.map(|chunk| ntex::util::Bytes::copy_from_slice(&chunk))))
+                    as BoxNtexByteStream
+            }),
             _ => None,
         }
     }
@@ -278,6 +505,10 @@ pub struct HttpRequestMeta {
 enum ResponseBodyInner {
     Buffered(Option<Bytes>),
     Stream(Option<BoxByteStream>),
+    #[cfg(not(target_arch = "wasm32"))]
+    NtexBuffered(Option<ntex::util::Bytes>),
+    #[cfg(not(target_arch = "wasm32"))]
+    NtexStream(Option<BoxChunkStream>),
 }
 
 /// HTTP response body supporting both buffered bytes and live streaming chunks.
@@ -331,6 +562,30 @@ impl ResponseBody {
         }
     }
 
+    /// Creates a buffered response body owning native `ntex::util::Bytes` without copying.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_ntex_bytes(bytes: ntex::util::Bytes) -> Self {
+        let len = bytes.len() as u64;
+        Self {
+            inner: Mutex::new(ResponseBodyInner::NtexBuffered(Some(bytes))),
+            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
+            declared_content_length: Some(len),
+        }
+    }
+
+    /// Creates a streaming response body carrying [`BodyChunk`] items without copying.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_ntex_stream<S>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<BodyChunk, HttpError>> + Send + 'static,
+    {
+        Self {
+            inner: Mutex::new(ResponseBodyInner::NtexStream(Some(Box::pin(stream)))),
+            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
+            declared_content_length: None,
+        }
+    }
+
     /// Configures the maximum byte limit enforced by [`Self::read_all`]
     /// (`None` or `Some(0)` disables the limit).
     pub fn with_max_body_bytes(mut self, max_body_bytes: Option<usize>) -> Self {
@@ -364,6 +619,14 @@ impl ResponseBody {
             ResponseBodyInner::Stream(s) => {
                 s.take();
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexBuffered(b) => {
+                b.take();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexStream(s) => {
+                s.take();
+            }
         }
     }
 
@@ -378,6 +641,46 @@ impl ResponseBody {
                 _ => Box::pin(stream::empty()),
             },
             ResponseBodyInner::Stream(s) => s.take().unwrap_or_else(|| Box::pin(stream::empty())),
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexBuffered(b) => match b.take() {
+                Some(bytes) if !bytes.is_empty() => {
+                    Box::pin(stream::once(async move { Ok(Bytes::from_owner(bytes)) }))
+                }
+                _ => Box::pin(stream::empty()),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexStream(s) => match s.take() {
+                Some(stream) => Box::pin(stream.map(|item| item.map(BodyChunk::into_bytes))),
+                None => Box::pin(stream::empty()),
+            },
+        }
+    }
+
+    /// Takes the body as a [`BoxChunkStream`], preserving native `ntex::util::Bytes` ownership
+    /// without copying.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn into_chunk_stream(&self) -> BoxChunkStream {
+        let mut guard = lock(&self.inner);
+        match &mut *guard {
+            ResponseBodyInner::NtexBuffered(b) => match b.take() {
+                Some(bytes) if !bytes.is_empty() => {
+                    Box::pin(stream::once(async move { Ok(BodyChunk::Ntex(bytes)) }))
+                }
+                _ => Box::pin(stream::empty()),
+            },
+            ResponseBodyInner::NtexStream(s) => {
+                s.take().unwrap_or_else(|| Box::pin(stream::empty()))
+            }
+            ResponseBodyInner::Buffered(b) => match b.take() {
+                Some(bytes) if !bytes.is_empty() => {
+                    Box::pin(stream::once(async move { Ok(BodyChunk::Bytes(bytes)) }))
+                }
+                _ => Box::pin(stream::empty()),
+            },
+            ResponseBodyInner::Stream(s) => match s.take() {
+                Some(stream) => Box::pin(stream.map(|item| item.map(BodyChunk::Bytes))),
+                None => Box::pin(stream::empty()),
+            },
         }
     }
 
@@ -407,7 +710,23 @@ impl ResponseBody {
                     }
                     return Ok(bytes);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                ResponseBodyInner::NtexBuffered(b) => {
+                    let bytes = b.take().map(Bytes::from_owner).unwrap_or_default();
+                    if let Some(limit) = self.max_body_bytes
+                        && bytes.len() > limit
+                    {
+                        return Err(HttpError::decode_error(format!(
+                            "response body exceeds maximum size of {limit} bytes"
+                        )));
+                    }
+                    return Ok(bytes);
+                }
                 ResponseBodyInner::Stream(s) => s.take(),
+                #[cfg(not(target_arch = "wasm32"))]
+                ResponseBodyInner::NtexStream(s) => s.take().map(|stream| {
+                    Box::pin(stream.map(|item| item.map(BodyChunk::into_bytes))) as BoxByteStream
+                }),
             }
         };
         let Some(mut stream) = taken else {
@@ -505,6 +824,49 @@ impl HttpResponse {
         }
     }
 
+    /// Creates a new [`HttpResponse`] backed by a native `ntex::util::Bytes` buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_ntex_bytes(
+        status: u16,
+        status_text: impl Into<String>,
+        bytes: ntex::util::Bytes,
+    ) -> Self {
+        Self {
+            url: String::new(),
+            status,
+            status_text: status_text.into(),
+            headers: HttpHeaders::new(),
+            body: ResponseBody::from_ntex_bytes(bytes),
+            meta: None,
+            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
+        }
+    }
+
+    /// Creates a new [`HttpResponse`] backed by a live [`BodyChunk`] stream.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn streaming_ntex<S>(
+        status: u16,
+        status_text: impl Into<String>,
+        headers: HttpHeaders,
+        stream: S,
+    ) -> Self
+    where
+        S: Stream<Item = Result<BodyChunk, HttpError>> + Send + 'static,
+    {
+        let content_length = parse_content_length_header(&headers);
+        let mut body = ResponseBody::from_ntex_stream(stream);
+        body.set_declared_content_length(content_length);
+        Self {
+            url: String::new(),
+            status,
+            status_text: status_text.into(),
+            headers,
+            body,
+            meta: None,
+            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
+        }
+    }
+
     /// Sets the response URL.
     pub fn with_url(mut self, url: impl Into<String>) -> Self {
         self.url = url.into();
@@ -582,6 +944,13 @@ impl HttpResponse {
     /// Consumes the response body as a raw byte stream.
     pub fn stream(&self) -> BoxByteStream {
         self.body.into_stream()
+    }
+
+    /// Consumes the response body as a [`BoxChunkStream`], preserving native `ntex::util::Bytes`
+    /// chunks without copying.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn chunk_stream(&self) -> BoxChunkStream {
+        self.body.into_chunk_stream()
     }
 
     /// Consumes the response body as a parsed WHATWG Server-Sent Events stream.
@@ -1524,5 +1893,63 @@ mod tests {
             HttpResponse::new(200, "OK", Bytes::from_static(&[0x80, 0x81]));
         let err = invalid_utf8_bytes_resp.json_bytes().await.unwrap_err();
         assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn body_chunk_and_request_body_preserve_native_ntex_ownership_and_fallback_foreign_bytes()
+    {
+        // Native ntex::util::Bytes passthrough preserves exact heap backing pointer (zero-copy).
+        // Use a payload larger than ntex-bytes inline small-buffer storage so it is heap-backed.
+        let native_payload = vec![b'z'; 256];
+        let native_buf = ntex::util::Bytes::copy_from_slice(&native_payload);
+        let native_ptr = native_buf.as_ptr();
+
+        let chunk = BodyChunk::Ntex(native_buf.clone());
+        let via_to_ntex = chunk.to_ntex();
+        assert_eq!(via_to_ntex.as_ptr(), native_ptr);
+        let via_into_ntex = chunk.into_ntex();
+        assert_eq!(via_into_ntex.as_ptr(), native_ptr);
+
+        // Buffered RequestBody::ntex_bytes avoids copy_from_slice.
+        let req_native = RequestBody::ntex_bytes(native_buf.clone());
+        let (_, encoded_ntex) = req_native.encode_buffered_ntex().unwrap();
+        assert_eq!(encoded_ntex.as_ptr(), native_ptr);
+        assert_eq!(encoded_ntex.as_ref(), native_payload.as_slice());
+
+        // Foreign bytes::Bytes falls back to single-copy copy_from_slice.
+        let foreign = Bytes::from(vec![b'f', b'o', b'r', b'e', b'i', b'g', b'n']);
+        let foreign_ptr = foreign.as_ptr();
+        let foreign_chunk = BodyChunk::Bytes(foreign.clone());
+        let converted = foreign_chunk.into_ntex();
+        assert_eq!(converted.as_ref(), b"foreign");
+        assert_ne!(converted.as_ptr(), foreign_ptr);
+
+        let req_foreign = RequestBody::bytes(foreign.clone());
+        let (_, encoded_foreign) = req_foreign.encode_buffered_ntex().unwrap();
+        assert_eq!(encoded_foreign.as_ref(), b"foreign");
+        assert_ne!(encoded_foreign.as_ptr(), foreign_ptr);
+
+        // Streaming RequestBody::ntex_stream preserves native pointer and falls back for foreign chunks.
+        let ntex_stream = RequestBody::ntex_stream(stream::iter(vec![
+            Ok(BodyChunk::Ntex(native_buf.clone())),
+            Ok(BodyChunk::Bytes(foreign.clone())),
+        ]));
+        assert!(ntex_stream.is_stream());
+        let mut taken = ntex_stream.take_ntex_stream().unwrap();
+        let c1 = taken.next().await.unwrap().unwrap();
+        assert_eq!(c1.as_ptr(), native_ptr);
+        let c2 = taken.next().await.unwrap().unwrap();
+        assert_eq!(c2.as_ref(), b"foreign");
+        assert_ne!(c2.as_ptr(), foreign_ptr);
+        assert!(taken.next().await.is_none());
+
+        // ResponseBody::from_ntex_bytes preserves native pointer via into_chunk_stream.
+        let resp = HttpResponse::from_ntex_bytes(200, "OK", native_buf.clone());
+        let mut resp_chunks = resp.chunk_stream();
+        match resp_chunks.next().await.unwrap().unwrap() {
+            BodyChunk::Ntex(b) => assert_eq!(b.as_ptr(), native_ptr),
+            other => panic!("expected BodyChunk::Ntex, got {other:?}"),
+        }
     }
 }

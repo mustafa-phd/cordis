@@ -27,8 +27,8 @@ use cordis_core::{
 };
 
 use crate::body::{
-    BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response, ResponseBody,
-    generate_request_id,
+    BodyChunk, BoxByteStream, BoxChunkStream, FinalizedBody, Headers, HttpResponseData,
+    NativeFinalizedBody, Request, Response, ResponseBody, generate_request_id,
 };
 use crate::compression::{
     apply_compression_headers, compress_bytes_async, compress_stream, select_compression,
@@ -2637,11 +2637,11 @@ fn ntex_headers_to_headers(req: &HttpRequest) -> Headers {
     headers
 }
 
-fn spawn_payload_pump(mut payload: Payload, tx: mpsc::Sender<Result<Bytes, ServerError>>) {
+fn spawn_payload_pump(mut payload: Payload, tx: mpsc::Sender<Result<BodyChunk, ServerError>>) {
     ntex::rt::spawn(async move {
         while let Some(chunk_res) = payload.next().await {
             let item = match chunk_res {
-                Ok(bytes) => Ok(Bytes::from_owner(bytes)),
+                Ok(bytes) => Ok(BodyChunk::Ntex(bytes)),
                 Err(err) => Err(ServerError::internal(format!("payload read error: {err}"))),
             };
             if tx.send(item).await.is_err() {
@@ -2654,7 +2654,7 @@ fn spawn_payload_pump(mut payload: Payload, tx: mpsc::Sender<Result<Bytes, Serve
 
 async fn drive_with_lazy_payload<F, T>(
     payload: Payload,
-    demand_rx: oneshot::Receiver<mpsc::Sender<Result<Bytes, ServerError>>>,
+    demand_rx: oneshot::Receiver<mpsc::Sender<Result<BodyChunk, ServerError>>>,
     fut: F,
 ) -> T
 where
@@ -3385,13 +3385,14 @@ async fn handle_ntex_request(
             dispatch_http_request(&state, &req, &res).await;
         }
     } else {
-        let (demand_tx, demand_rx) = oneshot::channel::<mpsc::Sender<Result<Bytes, ServerError>>>();
-        let mut req = Request::from_lazy_stream(
+        let (demand_tx, demand_rx) =
+            oneshot::channel::<mpsc::Sender<Result<BodyChunk, ServerError>>>();
+        let mut req = Request::from_lazy_chunk_stream(
             method.clone(),
             url,
             headers,
             move || {
-                let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(4);
+                let (tx, mut rx) = mpsc::channel::<Result<BodyChunk, ServerError>>(4);
                 let _ = demand_tx.send(tx);
                 Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))
             },
@@ -3459,10 +3460,10 @@ async fn handle_ntex_request(
 }
 
 fn box_stream_to_ntex(
-    stream: BoxByteStream,
+    stream: BoxChunkStream,
 ) -> impl futures_util::Stream<Item = Result<ntex::util::Bytes, std::io::Error>> {
     stream.map(|item| match item {
-        Ok(chunk) => Ok(ntex::util::Bytes::from(Vec::from(chunk))),
+        Ok(chunk) => Ok(chunk.into_ntex()),
         Err(err) => Err(std::io::Error::other(err.to_string())),
     })
 }
@@ -3523,16 +3524,16 @@ async fn build_ntex_response(
     }
 
     let body = match raw_body {
-        ResponseBody::Empty => FinalizedBody::Empty,
-        ResponseBody::Bytes(b) if b.is_empty() => FinalizedBody::Empty,
-        ResponseBody::Bytes(b) => FinalizedBody::Bytes(b),
-        ResponseBody::Stream(tee) => tee.into_body().await,
+        ResponseBody::Empty => NativeFinalizedBody::Empty,
+        ResponseBody::Bytes(b) if b.is_empty() => NativeFinalizedBody::Empty,
+        ResponseBody::Bytes(b) => NativeFinalizedBody::Bytes(b),
+        ResponseBody::Stream(tee) => tee.into_native_body().await,
     };
 
     let known_len = match &body {
-        FinalizedBody::Empty => Some(0),
-        FinalizedBody::Bytes(b) => Some(b.len() as u64),
-        FinalizedBody::Stream(_) => headers
+        NativeFinalizedBody::Empty => Some(0),
+        NativeFinalizedBody::Bytes(b) => Some(b.len() as u64),
+        NativeFinalizedBody::Stream(_) => headers
             .get("content-length")
             .and_then(|v| v.trim().parse::<u64>().ok()),
     };
@@ -3541,7 +3542,7 @@ async fn build_ntex_response(
         .config
         .compression
         .resolve(compression_override.as_ref());
-    let chosen_encoding = if matches!(body, FinalizedBody::Empty) {
+    let chosen_encoding = if matches!(body, NativeFinalizedBody::Empty) {
         None
     } else {
         select_compression(
@@ -3555,22 +3556,24 @@ async fn build_ntex_response(
     };
 
     let (final_body, is_compressed) = match (body, chosen_encoding) {
-        (FinalizedBody::Bytes(raw), Some(encoding)) => {
+        (NativeFinalizedBody::Bytes(raw), Some(encoding)) => {
             let raw_bytes = Bytes::from(raw);
             match compress_bytes_async(encoding, raw_bytes.clone()).await {
                 Ok(compressed) => {
                     apply_compression_headers(&mut headers, encoding);
-                    (FinalizedBody::Bytes(compressed), true)
+                    (NativeFinalizedBody::Bytes(compressed), true)
                 }
-                Err(_) => (FinalizedBody::Bytes(raw_bytes.to_vec()), false),
+                Err(_) => (NativeFinalizedBody::Bytes(raw_bytes.to_vec()), false),
             }
         }
-        (FinalizedBody::Stream(stream), Some(encoding)) => {
+        (NativeFinalizedBody::Stream(stream), Some(encoding)) => {
             apply_compression_headers(&mut headers, encoding);
-            (
-                FinalizedBody::Stream(compress_stream(encoding, stream)),
-                true,
-            )
+            let byte_stream: BoxByteStream =
+                Box::pin(stream.map(|item| item.map(BodyChunk::into_bytes)));
+            let compressed: BoxChunkStream = Box::pin(
+                compress_stream(encoding, byte_stream).map(|item| item.map(BodyChunk::Bytes)),
+            );
+            (NativeFinalizedBody::Stream(compressed), true)
         }
         (other, _) => (other, false),
     };
@@ -3580,9 +3583,9 @@ async fn build_ntex_response(
     apply_headers_to_builder(&headers, &mut builder, &mut wants_close);
 
     let mut resp = match final_body {
-        FinalizedBody::Empty => builder.build(),
-        FinalizedBody::Bytes(bytes) => builder.body(ntex::util::Bytes::from(bytes)),
-        FinalizedBody::Stream(mut stream) => {
+        NativeFinalizedBody::Empty => builder.build(),
+        NativeFinalizedBody::Bytes(bytes) => builder.body(ntex::util::Bytes::from(bytes)),
+        NativeFinalizedBody::Stream(mut stream) => {
             if !is_compressed
                 && let Some(len) = headers
                     .get("content-length")

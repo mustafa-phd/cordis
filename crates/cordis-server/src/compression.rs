@@ -303,9 +303,7 @@ impl StreamingEncoder {
         if buf.is_empty() {
             return Bytes::new();
         }
-        let out = Bytes::copy_from_slice(buf);
-        buf.clear();
-        out
+        Bytes::from(std::mem::take(buf))
     }
 
     fn write_and_flush(&mut self, chunk: &[u8]) -> std::io::Result<Bytes> {
@@ -413,6 +411,38 @@ async fn run_stream_write_and_flush(
     }
 }
 
+async fn run_stream_write_and_flush_bytes(
+    mut encoder: StreamingEncoder,
+    chunk: Bytes,
+) -> Result<(StreamingEncoder, Bytes), ServerError> {
+    if chunk.len() < ASYNC_COMPRESSION_THRESHOLD {
+        let out = encoder
+            .write_and_flush(&chunk)
+            .map_err(|err| ServerError::internal(format!("compression error: {err}")))?;
+        return Ok((encoder, out));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (encoder, res) = tokio::task::spawn_blocking(move || {
+            let res = encoder.write_and_flush(&chunk);
+            (encoder, res)
+        })
+        .await
+        .map_err(|err| ServerError::internal(format!("compression task failed: {err}")))?;
+        let out = res.map_err(|err| ServerError::internal(format!("compression error: {err}")))?;
+        Ok((encoder, out))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let out = encoder
+            .write_and_flush(&chunk)
+            .map_err(|err| ServerError::internal(format!("compression error: {err}")))?;
+        Ok((encoder, out))
+    }
+}
+
 async fn run_stream_finish(
     encoder: StreamingEncoder,
     batch: Vec<u8>,
@@ -463,14 +493,26 @@ pub fn compress_stream(encoding: CompressionEncoding, input: BoxByteStream) -> B
                     if chunk.is_empty() {
                         continue;
                     }
+                    if chunk.len() >= STREAM_COALESCE_TARGET {
+                        let enc = state.encoder.take()?;
+                        match run_stream_write_and_flush_bytes(enc, chunk).await {
+                            Ok((enc, out)) => {
+                                state.encoder = Some(enc);
+                                if !out.is_empty() {
+                                    return Some((Ok(out), state));
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                return Some((Err(err), state));
+                            }
+                        }
+                    }
+
                     state.pending.clear();
                     state.pending.extend_from_slice(&chunk);
 
-                    let outcome = if state.pending.len() >= STREAM_COALESCE_TARGET {
-                        DrainOutcome::Full
-                    } else {
-                        drain_ready_chunks(&mut state.input, &mut state.pending).await
-                    };
+                    let outcome = drain_ready_chunks(&mut state.input, &mut state.pending).await;
 
                     match outcome {
                         DrainOutcome::Error(err) => {
@@ -574,5 +616,84 @@ mod tests {
             Some("text/event-stream"),
             Some(&custom)
         ));
+    }
+
+    #[test]
+    fn drain_output_buffer_transfers_vec_ownership_without_copying() {
+        let mut empty = Vec::new();
+        assert!(StreamingEncoder::drain_output_buffer(&mut empty).is_empty());
+
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(b"compressed-payload-bytes");
+        let original_ptr = buf.as_ptr();
+
+        let drained = StreamingEncoder::drain_output_buffer(&mut buf);
+        assert_eq!(drained.as_ref(), b"compressed-payload-bytes");
+        assert_eq!(
+            drained.as_ptr(),
+            original_ptr,
+            "drain_output_buffer must transfer Vec<u8> ownership without copying"
+        );
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn compress_stream_bypasses_coalescing_for_large_chunks_and_roundtrips_all_encodings() {
+        use std::io::Read;
+
+        let large_a = Bytes::from(vec![b'A'; STREAM_COALESCE_TARGET]);
+        let small = Bytes::from_static(b"-middle-small-chunk-");
+        let large_b = Bytes::from(vec![b'B'; STREAM_COALESCE_TARGET + 4096]);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&large_a);
+        expected.extend_from_slice(&small);
+        expected.extend_from_slice(&large_b);
+
+        for encoding in [
+            CompressionEncoding::Gzip,
+            CompressionEncoding::Deflate,
+            CompressionEncoding::Br,
+        ] {
+            let input: BoxByteStream = Box::pin(stream::iter(vec![
+                Ok(large_a.clone()),
+                Ok(small.clone()),
+                Ok(large_b.clone()),
+            ]));
+            let mut compressed_stream = compress_stream(encoding, input);
+            let mut compressed = Vec::new();
+            let mut yielded_chunks = 0usize;
+            while let Some(chunk) = compressed_stream.next().await {
+                let bytes = chunk.expect("compression stream chunk ok");
+                if !bytes.is_empty() {
+                    yielded_chunks += 1;
+                    compressed.extend_from_slice(&bytes);
+                }
+            }
+            assert!(
+                yielded_chunks >= 2,
+                "expected >= 16 KiB chunks to flush incrementally without waiting for full stream"
+            );
+
+            let mut decoded = Vec::new();
+            match encoding {
+                CompressionEncoding::Gzip => {
+                    flate2::read::GzDecoder::new(&compressed[..])
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+                CompressionEncoding::Deflate => {
+                    flate2::read::ZlibDecoder::new(&compressed[..])
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+                CompressionEncoding::Br => {
+                    brotli::Decompressor::new(&compressed[..], 4096)
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+            }
+            assert_eq!(decoded, expected, "round-trip mismatch for {encoding:?}");
+        }
     }
 }

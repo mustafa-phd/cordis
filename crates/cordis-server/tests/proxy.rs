@@ -2512,3 +2512,178 @@ async fn proxy_36_ws_executes_http_websocket_interceptor_and_honors_proxy_agent_
     bypass_ctx.fiber().dispose().await.unwrap();
     upstream_ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn proxy_37_ws_auto_pong_keeps_heartbeat_server_alive_and_proxy_sends_single_pong() {
+    // Part A: A `ClientWebSocket` connected directly to a heartbeat-enabled `cordis-server`
+    // stays alive across multiple heartbeat timeout windows without manual caller Pong replies.
+    let hb_ctx = Context::new();
+    let hb_srv = Server::start(
+        &hb_ctx,
+        ServerConfig {
+            port: 0,
+            heartbeat_interval_ms: Some(50),
+            heartbeat_timeout_ms: Some(60),
+            ..ServerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let hb_handler: WsHandler = Arc::new(|_req, accept| {
+        Box::pin(async move {
+            let ws = accept().await?;
+            let ws_echo = ws.clone();
+            ws.on_message(move |msg| ws_echo.send(msg));
+            Ok(None)
+        })
+    });
+    hb_srv
+        .ws(&hb_ctx, "/hb", Some(hb_handler), RouteOptions::new())
+        .unwrap();
+
+    let client_ctx = Context::new();
+    let client = Http::register(&client_ctx, HttpConfig::default()).unwrap();
+    let hb_ws = client
+        .ws(&format!("ws://127.0.0.1:{}/hb", hb_srv.port()), None)
+        .unwrap();
+    hb_ws.ready().await.unwrap();
+
+    // Wait across >4 heartbeat interval + timeout windows without sending any manual Pong.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert!(
+        !hb_ws.is_closed(),
+        "heartbeat-enabled server must not drop ClientWebSocket when transport auto-replies Pong"
+    );
+    hb_ws
+        .send(WsMessage::Text("still-alive".to_owned()))
+        .unwrap();
+
+    // Drain any forwarded Ping frames until we receive the echoed Text message.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_echo = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), hb_ws.recv())
+            .await
+            .unwrap()
+        {
+            Some(Ok(WsMessage::Ping(_))) => continue,
+            Some(Ok(WsMessage::Text(t))) => {
+                assert_eq!(t, "still-alive");
+                saw_echo = true;
+                break;
+            }
+            other => panic!("unexpected message on heartbeat WS: {other:?}"),
+        }
+    }
+    assert!(saw_echo, "expected text echo after surviving heartbeats");
+    hb_ws.close(1000, "done");
+
+    // Part B: WebSocket proxy relay sends exactly ONE Pong per upstream Ping (no duplicate Pong).
+    let upstream_pongs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+
+    struct UpstreamPingProbeFactory {
+        pongs: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl ntex::service::Service<ntex::web::ws::WsSink, ntex::ws::Frame> for UpstreamPingProbeFactory {
+        type Res = Option<ntex::ws::Message>;
+        type Error = std::io::Error;
+
+        async fn call(
+            &self,
+            frame: ntex::ws::Frame,
+            ctx: ntex::service::Ctx<'_, Self, ntex::web::ws::WsSink>,
+        ) -> Result<Self::Res, Self::Error> {
+            match frame {
+                ntex::ws::Frame::Text(b) if b.as_ref() == b"ping-me" => {
+                    ctx.st()
+                        .send(ntex::ws::Message::Ping(ntex::util::Bytes::from_static(
+                            b"upstream-ping-1",
+                        )))
+                        .await
+                        .unwrap();
+                    Ok(None)
+                }
+                ntex::ws::Frame::Pong(b) => {
+                    self.pongs.lock().unwrap().push(b.to_vec());
+                    Ok(None)
+                }
+                ntex::ws::Frame::Close(r) => Ok(Some(ntex::ws::Message::Close(r))),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    let (up_port_tx, up_port_rx) = tokio::sync::oneshot::channel::<u16>();
+    let up_pongs_srv = Arc::clone(&upstream_pongs);
+    std::thread::spawn(move || {
+        let sys = ntex::rt::System::new("test-proxy-ws-ping-up", ntex::rt::DefaultRuntime);
+        sys.block_on(async move {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _ = up_port_tx.send(port);
+
+            let server = ntex::web::HttpServer::new(async move |_| {
+                let p = Arc::clone(&up_pongs_srv);
+                ntex::web::App::new().route(
+                    "/ws",
+                    ntex::web::get().to(move |req: ntex::web::HttpRequest| {
+                        let p = Arc::clone(&p);
+                        async move {
+                            ntex::web::ws::start(&req, None, UpstreamPingProbeFactory { pongs: p })
+                                .await
+                                .map_err(ntex::web::error::ErrorBadRequest)
+                        }
+                    }),
+                )
+            })
+            .listen(listener, ntex::SharedCfg::default())
+            .unwrap()
+            .workers(1)
+            .run();
+            let _ = server.await;
+        });
+    });
+
+    let up_port = up_port_rx.await.unwrap();
+    let proxy_ctx = Context::new();
+    let proxy_srv = Server::start(&proxy_ctx, ServerConfig::new(0))
+        .await
+        .unwrap();
+    let _proxy_http = Http::register(&proxy_ctx, HttpConfig::default()).unwrap();
+    let _proxy_handle = register(
+        &proxy_ctx,
+        ProxyConfig::new(format!("http://127.0.0.1:{up_port}/")),
+    )
+    .unwrap();
+
+    let ds_ws = client
+        .ws(&format!("ws://127.0.0.1:{}/ws", proxy_srv.port()), None)
+        .unwrap();
+    ds_ws.ready().await.unwrap();
+    ds_ws.send(WsMessage::Text("ping-me".to_owned())).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !upstream_pongs.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for upstream Pong through proxy"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Wait briefly to confirm no second duplicate Pong arrives.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        *upstream_pongs.lock().unwrap(),
+        vec![b"upstream-ping-1".to_vec()],
+        "proxy must deliver exactly one Pong per upstream Ping"
+    );
+
+    ds_ws.close(1000, "done");
+    client_ctx.fiber().dispose().await.unwrap();
+    proxy_ctx.fiber().dispose().await.unwrap();
+    hb_ctx.fiber().dispose().await.unwrap();
+}
