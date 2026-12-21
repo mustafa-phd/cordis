@@ -2,8 +2,6 @@ use std::io;
 use std::net::Ipv6Addr;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -44,7 +42,7 @@ pub(crate) fn parse_http_proxy_url(proxy_url: &str) -> Result<ParsedHttpProxy, i
             .password()
             .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
             .unwrap_or_default();
-        let token = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+        let token = crate::protocol::encode_base64(format!("{user}:{pass}").as_bytes());
         Some(format!("Basic {token}"))
     } else {
         None

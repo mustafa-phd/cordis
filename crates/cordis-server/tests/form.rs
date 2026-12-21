@@ -37,7 +37,7 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
             Arc::new(|req, _res, _next| {
                 Box::pin(async move {
                     let payload: TokenRequest = req.form().await?;
-                    let body = serde_json::to_vec(&payload).expect("json serialize");
+                    let body = sonic_rs::to_vec(&payload).expect("json serialize");
                     let mut resp = HttpResponseData::new(200, body);
                     resp.headers.set("content-type", "application/json");
                     Ok(Some(resp))
@@ -54,7 +54,7 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
             Arc::new(|req, _res, _next| {
                 Box::pin(async move {
                     let pairs = req.form_pairs().await?;
-                    let body = serde_json::to_vec(&pairs).expect("json serialize");
+                    let body = sonic_rs::to_vec(&pairs).expect("json serialize");
                     let mut resp = HttpResponseData::new(200, body);
                     resp.headers.set("content-type", "application/json");
                     Ok(Some(resp))
@@ -71,7 +71,7 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
             Arc::new(|req, _res, _next| {
                 Box::pin(async move {
                     let map = req.form_map().await?;
-                    let body = serde_json::to_vec(&map).expect("json serialize");
+                    let body = sonic_rs::to_vec(&map).expect("json serialize");
                     let mut resp = HttpResponseData::new(200, body);
                     resp.headers.set("content-type", "application/json");
                     Ok(Some(resp))
@@ -122,7 +122,7 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
         .await;
     assert_eq!(token_res.status(), 200);
     let actual: TokenRequest =
-        serde_json::from_slice(token_res.body()).expect("valid token json response");
+        sonic_rs::from_slice(token_res.body()).expect("valid token json response");
     assert_eq!(actual, expected);
 
     // 2. Round-trip with cordis-http RequestBody::form_pairs -> form_pairs & form_map.
@@ -144,7 +144,7 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
         .await;
     assert_eq!(pairs_res.status(), 200);
     let decoded_pairs: Vec<(String, String)> =
-        serde_json::from_slice(pairs_res.body()).expect("valid pairs json");
+        sonic_rs::from_slice(pairs_res.body()).expect("valid pairs json");
     assert_eq!(
         decoded_pairs,
         vec![
@@ -162,8 +162,8 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
         )
         .await;
     assert_eq!(map_res.status(), 200);
-    let decoded_map: serde_json::Value =
-        serde_json::from_slice(map_res.body()).expect("valid map json");
+    let decoded_map: sonic_rs::Value =
+        sonic_rs::from_slice(map_res.body()).expect("valid map json");
     assert_eq!(decoded_map["tag"], "beta gamma");
     assert_eq!(decoded_map["env"], "prod");
 
@@ -176,8 +176,8 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
         )
         .await;
     assert_eq!(wrong_ct.status(), 415);
-    let wrong_ct_json: serde_json::Value =
-        serde_json::from_slice(wrong_ct.body()).expect("valid error json");
+    let wrong_ct_json: sonic_rs::Value =
+        sonic_rs::from_slice(wrong_ct.body()).expect("valid error json");
     assert_eq!(wrong_ct_json["code"], "UNSUPPORTED_MEDIA_TYPE");
 
     // 4. Invalid form field type -> 400 INVALID_FORM.
@@ -191,8 +191,8 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
         )
         .await;
     assert_eq!(bad_form.status(), 400);
-    let bad_form_json: serde_json::Value =
-        serde_json::from_slice(bad_form.body()).expect("valid error json");
+    let bad_form_json: sonic_rs::Value =
+        sonic_rs::from_slice(bad_form.body()).expect("valid error json");
     assert_eq!(bad_form_json["code"], "INVALID_FORM");
 
     // 5. Oversized payload -> 413 PAYLOAD_TOO_LARGE.
@@ -204,7 +204,7 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
         )
         .await;
     assert_eq!(oversized.status(), 413);
-    let oversized_json: serde_json::Value =
-        serde_json::from_slice(oversized.body()).expect("valid error json");
+    let oversized_json: sonic_rs::Value =
+        sonic_rs::from_slice(oversized.body()).expect("valid error json");
     assert_eq!(oversized_json["code"], "PAYLOAD_TOO_LARGE");
 }

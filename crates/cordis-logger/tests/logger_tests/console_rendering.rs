@@ -114,7 +114,7 @@ fn console_exporter_formats_pretty_json_and_postcard_with_custom_writer() {
     service.flush();
     let json_line = json_writer.take_string();
     assert!(json_line.ends_with('\n'));
-    let parsed: serde_json::Value = serde_json::from_str(json_line.trim_end()).unwrap();
+    let parsed: sonic_rs::Value = sonic_rs::from_str(json_line.trim_end()).unwrap();
     assert_eq!(parsed["ts"], 1_700_000_000_555u64);
     assert_eq!(parsed["level"], 2);
     assert_eq!(parsed["type"], "info");
@@ -193,7 +193,7 @@ fn console_exporter_redacts_secrets_and_renders_child_bindings() {
     let json_out = json_writer.take_string();
     assert!(!json_out.contains("Bearer secret-jwt"));
     assert!(!json_out.contains("sk-live-123"));
-    let parsed: serde_json::Value = serde_json::from_str(json_out.trim_end()).unwrap();
+    let parsed: sonic_rs::Value = sonic_rs::from_str(json_out.trim_end()).unwrap();
     assert_eq!(parsed["bindings"]["reqId"], "req-7");
     assert_eq!(parsed["bindings"]["auth"]["api_key"], "[Redacted]");
     assert_eq!(parsed["bindings"]["auth"]["tenant"], "acme");

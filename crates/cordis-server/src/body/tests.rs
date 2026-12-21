@@ -208,9 +208,10 @@ async fn request_json_decodes_valid_and_rejects_invalid_utf8_bytes() {
     );
     let value = req_val.json_value().await.expect("valid json value");
     let encoded = crate::http_util::to_json_vec(&value).expect("re-encode json value");
-    let parsed: serde_json::Value = serde_json::from_slice(&encoded).expect("valid json");
-    assert_eq!(parsed["ok"], serde_json::json!(true));
-    assert_eq!(parsed["items"][2], serde_json::json!(3));
+    let parsed: crate::http_util::JsonValue =
+        crate::http_util::from_json_slice(&encoded).expect("valid json");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["items"][2], 3);
 
     // Invalid UTF-8 bytes must fail strictly with 400 INVALID_JSON.
     let bad_utf8 = Request::new(

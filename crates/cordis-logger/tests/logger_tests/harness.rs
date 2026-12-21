@@ -31,26 +31,28 @@ impl Exporter for CaptureExporter {
     }
 }
 
-pub(crate) fn json_to_log_value(v: &serde_json::Value) -> LogValue {
-    match v {
-        serde_json::Value::Null => LogValue::Null,
-        serde_json::Value::Bool(b) => LogValue::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                LogValue::Int(i)
-            } else {
-                LogValue::Float(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        serde_json::Value::String(s) => LogValue::String(s.clone()),
-        serde_json::Value::Array(arr) => {
-            LogValue::Array(arr.iter().map(json_to_log_value).collect())
-        }
-        serde_json::Value::Object(map) => LogValue::Object(
+pub(crate) fn json_to_log_value(v: &sonic_rs::Value) -> LogValue {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    if v.is_null() {
+        LogValue::Null
+    } else if let Some(b) = v.as_bool() {
+        LogValue::Bool(b)
+    } else if let Some(i) = v.as_i64() {
+        LogValue::Int(i)
+    } else if let Some(f) = v.as_f64() {
+        LogValue::Float(f)
+    } else if let Some(s) = v.as_str() {
+        LogValue::String(s.to_owned())
+    } else if let Some(arr) = v.as_array() {
+        LogValue::Array(arr.iter().map(json_to_log_value).collect())
+    } else if let Some(map) = v.as_object() {
+        LogValue::Object(
             map.iter()
-                .map(|(k, val)| (k.clone(), json_to_log_value(val)))
+                .map(|(k, val)| (k.to_owned(), json_to_log_value(val)))
                 .collect(),
-        ),
+        )
+    } else {
+        LogValue::Null
     }
 }
 

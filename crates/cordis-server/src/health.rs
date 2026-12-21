@@ -218,7 +218,7 @@ mod tests {
 
         let (ct_json, json_bytes) = encode_health_report(&report, None);
         assert_eq!(ct_json, "application/json");
-        let decoded_json: HealthReport = serde_json::from_slice(&json_bytes).unwrap();
+        let decoded_json: HealthReport = crate::http_util::from_json_slice(&json_bytes).unwrap();
         assert_eq!(decoded_json, report);
 
         let (ct_pc, pc_bytes) = encode_health_report(&report, Some("application/x-postcard"));

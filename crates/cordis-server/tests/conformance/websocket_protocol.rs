@@ -372,7 +372,7 @@ async fn ws_upgrade_http_error_parity_and_logging() {
         r403.header("x-auth-reason").as_deref(),
         Some("missing-token")
     );
-    let body403: serde_json::Value = serde_json::from_slice(&r403.body).unwrap();
+    let body403: sonic_rs::Value = sonic_rs::from_slice(&r403.body).unwrap();
     assert_eq!(body403["status"], 403);
     assert_eq!(body403["message"], "WS Forbidden");
     assert_eq!(body403["code"], "WS_DENIED");
@@ -400,7 +400,7 @@ async fn ws_upgrade_http_error_parity_and_logging() {
     let r503 = WsClient::connect(p, "/ws-unavailable").await.err().unwrap();
     assert_eq!(r503.status, 503);
     assert_eq!(r503.header("retry-after").as_deref(), Some("30"));
-    let body503: serde_json::Value = serde_json::from_slice(&r503.body).unwrap();
+    let body503: sonic_rs::Value = sonic_rs::from_slice(&r503.body).unwrap();
     assert_eq!(body503["status"], 503);
     assert_eq!(body503["message"], "Overloaded");
     assert_eq!(logged_errors.lock().unwrap().len(), 1);

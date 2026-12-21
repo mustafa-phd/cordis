@@ -308,7 +308,7 @@ async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation(
         .with_allowed_env(vec![key_a.to_owned()]);
     std::fs::write(
         ws.path().join("plugin_a.manifest.json"),
-        serde_json::to_string(&manifest_a).unwrap(),
+        sonic_rs::to_string(&manifest_a).unwrap(),
     )
     .unwrap();
 
@@ -317,7 +317,7 @@ async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation(
         .with_allowed_env(vec![key_b.to_owned()]);
     std::fs::write(
         ws.path().join("plugin_b.manifest.json"),
-        serde_json::to_string(&manifest_b).unwrap(),
+        sonic_rs::to_string(&manifest_b).unwrap(),
     )
     .unwrap();
 

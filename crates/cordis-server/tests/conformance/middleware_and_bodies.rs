@@ -84,7 +84,7 @@ async fn middleware_order_short_circuit_and_next_propagation() {
                 Box::pin(async move {
                     Ok(Some(HttpResponseData::json(
                         200,
-                        &serde_json::json!({ "ok": true }),
+                        &sonic_rs::json!({ "ok": true }),
                     )?))
                 })
             }),
@@ -99,7 +99,7 @@ async fn middleware_order_short_circuit_and_next_propagation() {
             .unwrap_or_default()
             .contains("application/json")
     );
-    assert_eq!(r.json(), serde_json::json!({ "ok": true }));
+    assert_eq!(r.json(), sonic_rs::json!({ "ok": true }));
 
     ctx.fiber().dispose().await.unwrap();
 }
@@ -207,7 +207,7 @@ async fn request_body_parsing_and_validation() {
         Some(br#"{"foo":"bar"}"#),
     )
     .await;
-    assert_eq!(r.json(), serde_json::json!({ "foo": "bar" }));
+    assert_eq!(r.json(), sonic_rs::json!({ "foo": "bar" }));
 
     let r = http_request(p, "POST", "/text", &[], Some(b"hello")).await;
     assert_eq!(r.text(), "HELLO");
@@ -446,7 +446,7 @@ async fn response_headers_and_multiple_set_cookie() {
             "/j",
             Arc::new(|_req, res, _next| {
                 Box::pin(async move {
-                    res.json(&serde_json::json!({ "a": 1 }))?;
+                    res.json(&sonic_rs::json!({ "a": 1 }))?;
                     Ok(None)
                 })
             }),
@@ -550,7 +550,7 @@ async fn response_headers_and_multiple_set_cookie() {
             .unwrap()
             .starts_with("application/json")
     );
-    assert_eq!(r.json(), serde_json::json!({ "a": 1 }));
+    assert_eq!(r.json(), sonic_rs::json!({ "a": 1 }));
 
     let r = http_request(p, "GET", "/ct-before", &[], None).await;
     assert_eq!(r.header("content-type").as_deref(), Some("text/html"));

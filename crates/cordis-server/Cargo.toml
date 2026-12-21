@@ -22,7 +22,7 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs", optional = true }
-cordis-guest = { path = "../cordis-guest", default-features = false }
+cordis-guest = { workspace = true }
 cordis-http = { path = "../cordis-http", optional = true }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
@@ -37,7 +37,7 @@ url = { workspace = true, features = ["serde"], optional = true }
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-brotli = { version = "9", default-features = false, features = ["std"] }
+brotli = { workspace = true }
 flate2 = { workspace = true }
 ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
@@ -45,10 +45,7 @@ sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
-getrandom = "0.4"
-
-[dev-dependencies]
-serde_json = { workspace = true }
+getrandom = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-fs = { path = "../cordis-fs" }

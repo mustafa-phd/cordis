@@ -9,6 +9,7 @@ use cordis_http::{
 };
 use futures_util::stream;
 use serde::Serialize;
+use sonic_rs::JsonValueTrait;
 
 use crate::harness::spawn_http_server;
 
@@ -75,7 +76,7 @@ async fn multipart_file_streaming_form_headers_and_non_retryable() {
                 return (503, vec![], b"unavailable".to_vec());
             }
             let ct = headers.get("content-type").cloned().unwrap_or_default();
-            let resp = serde_json::json!({
+            let resp = sonic_rs::json!({
                 "content_type": ct,
                 "body_len": body.len(),
                 "body_text": String::from_utf8_lossy(&body),
@@ -83,7 +84,7 @@ async fn multipart_file_streaming_form_headers_and_non_retryable() {
             (
                 200,
                 vec![("Content-Type".into(), "application/json".into())],
-                serde_json::to_vec(&resp).unwrap(),
+                sonic_rs::to_vec(&resp).unwrap(),
             )
         }
     })
@@ -134,7 +135,7 @@ async fn multipart_file_streaming_form_headers_and_non_retryable() {
         Some(format!("multipart/form-data; boundary={boundary}").as_str())
     );
 
-    let resp: serde_json::Value = http
+    let resp: sonic_rs::Value = http
         .request("/upload", RequestConfig::new().method("POST").body(body))
         .await
         .unwrap()
@@ -158,7 +159,7 @@ async fn multipart_file_streaming_form_headers_and_non_retryable() {
     assert!(!body_text.contains("X-Injected"));
 
     // 2. Explicit Content-Type header is NOT overridden by RequestBody::form
-    let resp: serde_json::Value = http
+    let resp: sonic_rs::Value = http
         .request(
             "/form",
             RequestConfig::new()

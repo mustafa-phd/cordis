@@ -126,7 +126,7 @@ async fn http_error_json_parse_errors_logging_and_server_error_cascade() {
     assert_eq!(r.status, 400);
     assert_eq!(
         r.json(),
-        serde_json::json!({
+        sonic_rs::json!({
             "status": 400,
             "message": "Invalid JSON body",
             "code": "INVALID_JSON",
@@ -151,7 +151,7 @@ async fn http_error_json_parse_errors_logging_and_server_error_cascade() {
     assert_eq!(r404.header("x-error-id").as_deref(), Some("err-42"));
     assert_eq!(
         r404.json(),
-        serde_json::json!({
+        sonic_rs::json!({
             "status": 404,
             "message": "User not found",
             "code": "USER_NOT_FOUND",
@@ -164,7 +164,7 @@ async fn http_error_json_parse_errors_logging_and_server_error_cascade() {
     assert_eq!(r429.header("retry-after").as_deref(), Some("60"));
     assert_eq!(
         r429.json(),
-        serde_json::json!({
+        sonic_rs::json!({
             "status": 429,
             "message": "Too Many Requests",
         })
@@ -182,7 +182,7 @@ async fn http_error_json_parse_errors_logging_and_server_error_cascade() {
     assert!(!r500.text().contains("secret database password"));
     assert_eq!(
         r500.json(),
-        serde_json::json!({
+        sonic_rs::json!({
             "status": 500,
             "message": "Internal Server Error",
         })
@@ -227,7 +227,7 @@ async fn http_error_json_parse_errors_logging_and_server_error_cascade() {
                             .res
                             .set_status(status)
                             .set_header("x-custom-error-handler", "true")
-                            .json(&serde_json::json!({
+                            .json(&sonic_rs::json!({
                                 "handledBy": "plugin",
                                 "path": payload.req.path(),
                                 "code": code,

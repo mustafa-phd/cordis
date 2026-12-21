@@ -171,7 +171,7 @@ async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_an
         .await
         .unwrap();
     assert_eq!(rjson.status, 200);
-    let val: serde_json::Value = rjson.json().await.unwrap();
+    let val: sonic_rs::Value = rjson.json().await.unwrap();
     assert_eq!(val["ok"], true);
     assert_eq!(val["n"], 42);
 

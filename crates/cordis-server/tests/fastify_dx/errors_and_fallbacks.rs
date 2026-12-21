@@ -1,3 +1,5 @@
+use sonic_rs::JsonValueTrait;
+
 use super::harness::*;
 
 #[test]
@@ -16,7 +18,7 @@ fn problem_details_postcard_and_json_round_trip() {
     assert_eq!(ProblemDetails::from_postcard(&pc).unwrap(), problem);
 
     let json_bytes = problem.to_json_bytes().expect("json encode");
-    let val: serde_json::Value = serde_json::from_slice(&json_bytes).expect("valid json");
+    let val: sonic_rs::Value = sonic_rs::from_slice(&json_bytes).expect("valid json");
     assert_eq!(val["type"], "https://example.com/probs/validation");
     assert_eq!(val["title"], "Unprocessable Entity");
     assert_eq!(val["status"], 422);
@@ -36,7 +38,7 @@ fn problem_details_postcard_and_json_round_trip() {
         resp.headers.get("content-type").as_deref(),
         Some("application/problem+json")
     );
-    let min_val: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid json");
+    let min_val: sonic_rs::Value = sonic_rs::from_slice(&resp.body).expect("valid json");
     assert_eq!(min_val["type"], "about:blank");
     assert!(min_val.get("detail").is_none());
     assert!(min_val.get("instance").is_none());

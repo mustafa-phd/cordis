@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 postcard = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 flate2 = { workspace = true }

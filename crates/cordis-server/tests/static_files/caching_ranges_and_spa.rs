@@ -734,7 +734,7 @@ async fn static_56_spa_fallback_preserves_404_exclude_and_fallthrough() {
                 Box::pin(async {
                     Ok(Some(HttpResponseData::json(
                         200,
-                        &serde_json::json!({ "ok": true }),
+                        &sonic_rs::json!({ "ok": true }),
                     )?))
                 })
             }),

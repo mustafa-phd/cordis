@@ -5,6 +5,8 @@ use cordis_core::{Context, EffectOutput};
 use cordis_http::{Http, HttpConfig, HttpErrorCode, WsMessage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::harness::encode_base64;
+
 #[tokio::test]
 async fn live_websocket_and_fiber_disposal_closes_with_1000() {
     struct WsEchoService {
@@ -359,10 +361,7 @@ async fn websocket_reassembles_continuation_frames_and_tears_down_cleanly_on_sil
             })
             .expect("missing Sec-WebSocket-Key");
         let accept_src = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        let accept = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            sha1_digest(accept_src.as_bytes()),
-        );
+        let accept = encode_base64(&sha1_digest(accept_src.as_bytes()));
         let resp = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         );

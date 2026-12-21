@@ -408,7 +408,6 @@ dependencies = [
  "futures-util",
  "postcard",
  "serde",
- "serde_json",
  "sonic-rs",
  "tokio",
  "url",
@@ -444,6 +443,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "sonic-rs",
 ]
 
 [[package]]
@@ -503,7 +503,6 @@ dependencies = [
 name = "cordis-http"
 version = "0.1.0"
 dependencies = [
- "base64",
  "brotli",
  "bytes",
  "cordis-config-core",
@@ -550,7 +549,7 @@ dependencies = [
  "cordis-env",
  "postcard",
  "serde",
- "serde_json",
+ "sonic-rs",
  "tokio",
 ]
 
@@ -866,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "create-cordis"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",

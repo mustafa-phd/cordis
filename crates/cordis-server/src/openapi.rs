@@ -522,9 +522,13 @@ fn build_parameter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_util::{JsonValue, from_json_slice};
     use crate::protocol::RouteOptions;
     use crate::schema::ResponseSchema;
-    use serde_json::Value;
+    #[cfg(target_arch = "wasm32")]
+    use serde_json::json;
+    #[cfg(not(target_arch = "wasm32"))]
+    use sonic_rs::{JsonValueTrait, json};
 
     #[test]
     fn translates_route_patterns_without_regex() {
@@ -590,7 +594,7 @@ mod tests {
 
         let info = OpenApiInfo::new("Cordis API", "1.0.0").with_description("Test API");
         let bytes = build_openapi_document_bytes(&info, &[visible, hidden]).expect("json encode");
-        let doc: Value = serde_json::from_slice(&bytes).expect("valid json");
+        let doc: JsonValue = from_json_slice(&bytes).expect("valid json");
 
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(doc["info"]["title"], "Cordis API");
@@ -601,7 +605,7 @@ mod tests {
         assert_eq!(post_op["operationId"], "updateUser");
         assert_eq!(
             post_op["requestBody"]["content"]["application/json"]["schema"]["properties"]["bio"]["type"],
-            serde_json::json!(["string", "null"])
+            json!(["string", "null"])
         );
     }
 }

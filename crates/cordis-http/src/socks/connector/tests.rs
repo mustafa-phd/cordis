@@ -1,7 +1,5 @@
 use std::io;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -62,7 +60,7 @@ fn parse_http_proxy_url_percent_decoded_credentials() {
         parsed.auth,
         Some(format!(
             "Basic {}",
-            BASE64_STANDARD.encode("alice@example.com:p:ss word")
+            crate::protocol::encode_base64(b"alice@example.com:p:ss word")
         ))
     );
 }
@@ -72,19 +70,28 @@ fn parse_http_proxy_url_username_only_and_password_only_auth() {
     let user_only = parse_http_proxy_url("http://alice@127.0.0.1:8080").unwrap();
     assert_eq!(
         user_only.auth,
-        Some(format!("Basic {}", BASE64_STANDARD.encode("alice:")))
+        Some(format!(
+            "Basic {}",
+            crate::protocol::encode_base64(b"alice:")
+        ))
     );
 
     let pass_only = parse_http_proxy_url("http://:secret@127.0.0.1:8080").unwrap();
     assert_eq!(
         pass_only.auth,
-        Some(format!("Basic {}", BASE64_STANDARD.encode(":secret")))
+        Some(format!(
+            "Basic {}",
+            crate::protocol::encode_base64(b":secret")
+        ))
     );
 
     let empty_pass = parse_http_proxy_url("http://alice:@127.0.0.1:8080").unwrap();
     assert_eq!(
         empty_pass.auth,
-        Some(format!("Basic {}", BASE64_STANDARD.encode("alice:")))
+        Some(format!(
+            "Basic {}",
+            crate::protocol::encode_base64(b"alice:")
+        ))
     );
 }
 

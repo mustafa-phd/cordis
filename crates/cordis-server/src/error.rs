@@ -237,8 +237,14 @@ mod tests {
         let err = HttpError::new(422, Some("invalid payload"))
             .with_details(RouteOptionValue::Map(nested));
 
+        #[cfg(target_arch = "wasm32")]
+        use serde_json::json;
+        #[cfg(not(target_arch = "wasm32"))]
+        use sonic_rs::{JsonValueTrait, json};
+
         let bytes = err.to_json_bytes().expect("serialization succeeds");
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON bytes");
+        let parsed: crate::http_util::JsonValue =
+            crate::http_util::from_json_slice(&bytes).expect("valid JSON bytes");
         assert_eq!(parsed["status"], 422);
         assert_eq!(parsed["message"], "invalid payload");
         assert!(parsed.get("code").is_none());
@@ -246,18 +252,21 @@ mod tests {
         assert_eq!(parsed["details"]["count"], 42);
         assert_eq!(parsed["details"]["ratio"], 1.5);
         assert!(parsed["details"]["empty"].is_null());
-        assert_eq!(parsed["details"]["items"], serde_json::json!(["a", 2]));
+        assert_eq!(parsed["details"]["items"], json!(["a", 2]));
     }
 
     #[test]
     fn http_error_to_json_bytes_omits_empty_details() {
+        #[cfg(not(target_arch = "wasm32"))]
+        use sonic_rs::JsonValueTrait;
+
         let err = HttpError::new(404, Some("missing"));
         let bytes = err.to_json_bytes().expect("serialization succeeds");
-        let serde_val: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("valid JSON bytes");
-        assert_eq!(serde_val["status"], 404);
-        assert_eq!(serde_val["message"], "missing");
-        assert!(serde_val.get("code").is_none());
-        assert!(serde_val.get("details").is_none());
+        let parsed: crate::http_util::JsonValue =
+            crate::http_util::from_json_slice(&bytes).expect("valid JSON bytes");
+        assert_eq!(parsed["status"], 404);
+        assert_eq!(parsed["message"], "missing");
+        assert!(parsed.get("code").is_none());
+        assert!(parsed.get("details").is_none());
     }
 }

@@ -94,7 +94,7 @@ async fn sse_event_round_trips_through_whatwg_sse_parser() {
     assert_eq!(parsed[2].event, "token");
     assert_eq!(parsed[2].id, "evt-10");
     assert_eq!(parsed[2].retry, None);
-    let decoded: TokenChunk = serde_json::from_str(&parsed[2].data).expect("valid json payload");
+    let decoded: TokenChunk = sonic_rs::from_str(&parsed[2].data).expect("valid json payload");
     assert_eq!(decoded, payload);
 
     assert_eq!(
