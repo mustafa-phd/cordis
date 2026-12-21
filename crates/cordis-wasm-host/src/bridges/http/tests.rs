@@ -233,14 +233,16 @@ async fn dns_cache_hit_expiry_eviction_cap_and_forbidden_ip_not_cached() {
     cache.insert("one.example".to_owned(), 443, &[a1], base, ttl, max_entries);
     assert_eq!(cache.len(), 1);
     assert_eq!(
-        cache.get(
-            "one.example",
-            443,
-            base + Duration::from_millis(10),
-            ttl,
-            max_entries
-        ),
-        Some(vec![a1])
+        cache
+            .get(
+                "one.example",
+                443,
+                base + Duration::from_millis(10),
+                ttl,
+                max_entries
+            )
+            .as_deref(),
+        Some([a1].as_slice())
     );
 
     // Eviction cap: inserting 2 more distinct keys evicts oldest ("one.example").
@@ -272,24 +274,28 @@ async fn dns_cache_hit_expiry_eviction_cap_and_forbidden_ip_not_cached() {
         None
     );
     assert_eq!(
-        cache.get(
-            "two.example",
-            443,
-            base + Duration::from_millis(25),
-            ttl,
-            max_entries
-        ),
-        Some(vec![a2])
+        cache
+            .get(
+                "two.example",
+                443,
+                base + Duration::from_millis(25),
+                ttl,
+                max_entries
+            )
+            .as_deref(),
+        Some([a2].as_slice())
     );
     assert_eq!(
-        cache.get(
-            "three.example",
-            443,
-            base + Duration::from_millis(25),
-            ttl,
-            max_entries
-        ),
-        Some(vec![a3])
+        cache
+            .get(
+                "three.example",
+                443,
+                base + Duration::from_millis(25),
+                ttl,
+                max_entries
+            )
+            .as_deref(),
+        Some([a3].as_slice())
     );
 
     // Expiry removes stale entries and clears slab storage when empty.

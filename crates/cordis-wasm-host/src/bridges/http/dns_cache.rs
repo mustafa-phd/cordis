@@ -1,7 +1,9 @@
-use cordis_core::lock::lock;
+use cordis_core::lock::{read, write};
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 /// Default TTL for cached validated DNS lookups in [`WasmHttpPolicy`] (30 seconds).
@@ -10,7 +12,64 @@ pub const DEFAULT_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Default maximum number of `(host, port)` entries stored in [`WasmHttpPolicy`]'s DNS cache.
 pub const DEFAULT_DNS_CACHE_MAX_ENTRIES: usize = 256;
 
-type CacheKey = (String, u16);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheKey {
+    host: String,
+    port: u16,
+}
+
+impl Hash for CacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.host.as_str().hash(state);
+        self.port.hash(state);
+    }
+}
+
+trait CacheKeyRef {
+    fn host(&self) -> &str;
+    fn port(&self) -> u16;
+}
+
+impl CacheKeyRef for CacheKey {
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl CacheKeyRef for (&str, u16) {
+    fn host(&self) -> &str {
+        self.0
+    }
+
+    fn port(&self) -> u16 {
+        self.1
+    }
+}
+
+impl<'a> Borrow<dyn CacheKeyRef + 'a> for CacheKey {
+    fn borrow(&self) -> &(dyn CacheKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn CacheKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.port() == other.port() && self.host() == other.host()
+    }
+}
+
+impl Eq for dyn CacheKeyRef + '_ {}
+
+impl Hash for dyn CacheKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.host().hash(state);
+        self.port().hash(state);
+    }
+}
 
 #[derive(Debug)]
 struct DnsCacheNode {
@@ -100,7 +159,7 @@ impl DnsCacheInner {
 
 #[derive(Debug, Default)]
 pub(super) struct DnsCache {
-    inner: Mutex<DnsCacheInner>,
+    inner: RwLock<DnsCacheInner>,
 }
 
 impl DnsCache {
@@ -115,33 +174,64 @@ impl DnsCache {
         now: Instant,
         ttl: Duration,
         max_entries: usize,
-    ) -> Option<Vec<SocketAddr>> {
+    ) -> Option<Arc<[SocketAddr]>> {
         if max_entries == 0 || ttl.is_zero() {
-            let mut inner = lock(&self.inner);
-            if !inner.index.is_empty() || !inner.nodes.is_empty() {
-                inner.clear();
+            let needs_clear = {
+                let inner = read(&self.inner);
+                !inner.index.is_empty() || !inner.nodes.is_empty()
+            };
+            if needs_clear {
+                let mut inner = write(&self.inner);
+                if !inner.index.is_empty() || !inner.nodes.is_empty() {
+                    inner.clear();
+                }
             }
             return None;
         }
 
-        let mut inner = lock(&self.inner);
-        inner.evict_to_cap(max_entries);
+        let lookup: (&str, u16) = (host, port);
+        let lookup_ref: &dyn CacheKeyRef = &lookup;
 
-        let key = (host.to_owned(), port);
-        let &idx = inner.index.get(&key)?;
-        let expired = {
-            let node = inner.nodes[idx].as_ref().expect("valid LRU node");
-            now.saturating_duration_since(node.inserted_at) >= ttl
+        enum ReadOutcome {
+            Hit(Arc<[SocketAddr]>),
+            Miss,
+            NeedsWrite,
+        }
+
+        let outcome = {
+            let inner = read(&self.inner);
+            if inner.index.len() > max_entries {
+                ReadOutcome::NeedsWrite
+            } else if let Some(&idx) = inner.index.get(lookup_ref) {
+                let node = inner.nodes[idx].as_ref().expect("valid LRU node");
+                if now.saturating_duration_since(node.inserted_at) >= ttl {
+                    ReadOutcome::NeedsWrite
+                } else {
+                    ReadOutcome::Hit(Arc::clone(&node.addrs))
+                }
+            } else {
+                ReadOutcome::Miss
+            }
         };
-        if expired {
-            inner.remove_idx(idx);
-            return None;
+
+        match outcome {
+            ReadOutcome::Hit(addrs) => Some(addrs),
+            ReadOutcome::Miss => None,
+            ReadOutcome::NeedsWrite => {
+                let mut inner = write(&self.inner);
+                inner.evict_to_cap(max_entries);
+                let &idx = inner.index.get(lookup_ref)?;
+                let expired = {
+                    let node = inner.nodes[idx].as_ref().expect("valid LRU node");
+                    now.saturating_duration_since(node.inserted_at) >= ttl
+                };
+                if expired {
+                    inner.remove_idx(idx);
+                    return None;
+                }
+                inner.nodes[idx].as_ref().map(|n| Arc::clone(&n.addrs))
+            }
         }
-        if inner.head != Some(idx) {
-            inner.detach(idx);
-            inner.push_front(idx);
-        }
-        inner.nodes[idx].as_ref().map(|n| n.addrs.to_vec())
     }
 
     pub(super) fn insert(
@@ -154,9 +244,15 @@ impl DnsCache {
         max_entries: usize,
     ) {
         if max_entries == 0 || ttl.is_zero() {
-            let mut inner = lock(&self.inner);
-            if !inner.index.is_empty() || !inner.nodes.is_empty() {
-                inner.clear();
+            let needs_clear = {
+                let inner = read(&self.inner);
+                !inner.index.is_empty() || !inner.nodes.is_empty()
+            };
+            if needs_clear {
+                let mut inner = write(&self.inner);
+                if !inner.index.is_empty() || !inner.nodes.is_empty() {
+                    inner.clear();
+                }
             }
             return;
         }
@@ -164,8 +260,8 @@ impl DnsCache {
             return;
         }
 
-        let mut inner = lock(&self.inner);
-        let key = (host, port);
+        let mut inner = write(&self.inner);
+        let key = CacheKey { host, port };
         if let Some(&idx) = inner.index.get(&key) {
             if let Some(node) = inner.nodes[idx].as_mut() {
                 node.addrs = Arc::from(addrs);
@@ -202,17 +298,17 @@ impl DnsCache {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        lock(&self.inner).index.len()
+        read(&self.inner).index.len()
     }
 
     #[cfg(test)]
     pub(super) fn node_slots_len(&self) -> usize {
-        lock(&self.inner).nodes.len()
+        read(&self.inner).nodes.len()
     }
 
     #[cfg(test)]
     pub(super) fn free_slots_len(&self) -> usize {
-        lock(&self.inner).free.len()
+        read(&self.inner).free.len()
     }
 }
 
@@ -267,14 +363,16 @@ mod tests {
         assert_eq!(cache.node_slots_len(), 2);
         assert_eq!(cache.free_slots_len(), 0);
         assert_eq!(
-            cache.get(
-                "hot.example",
-                443,
-                base + Duration::from_secs(1),
-                ttl,
-                max_entries
-            ),
-            Some(vec![latest_hot_addr])
+            cache
+                .get(
+                    "hot.example",
+                    443,
+                    base + Duration::from_secs(1),
+                    ttl,
+                    max_entries
+                )
+                .as_deref(),
+            Some([latest_hot_addr].as_slice())
         );
 
         // Overwriting hot.example moved it to head, so front.example is LRU and evicted first.
@@ -301,24 +399,28 @@ mod tests {
             None
         );
         assert_eq!(
-            cache.get(
-                "hot.example",
-                443,
-                base + Duration::from_secs(2),
-                ttl,
-                max_entries
-            ),
-            Some(vec![latest_hot_addr])
+            cache
+                .get(
+                    "hot.example",
+                    443,
+                    base + Duration::from_secs(2),
+                    ttl,
+                    max_entries
+                )
+                .as_deref(),
+            Some([latest_hot_addr].as_slice())
         );
         assert_eq!(
-            cache.get(
-                "third.example",
-                443,
-                base + Duration::from_secs(2),
-                ttl,
-                max_entries
-            ),
-            Some(vec![third_addr])
+            cache
+                .get(
+                    "third.example",
+                    443,
+                    base + Duration::from_secs(2),
+                    ttl,
+                    max_entries
+                )
+                .as_deref(),
+            Some([third_addr].as_slice())
         );
     }
 
@@ -342,14 +444,17 @@ mod tests {
             policy.dns_cache_max_entries,
         );
         assert_eq!(
-            policy.dns_cache.get(
-                "ttl.example",
-                443,
-                base + Duration::from_secs(5),
-                policy.dns_cache_ttl,
-                policy.dns_cache_max_entries,
-            ),
-            Some(vec![addr])
+            policy
+                .dns_cache
+                .get(
+                    "ttl.example",
+                    443,
+                    base + Duration::from_secs(5),
+                    policy.dns_cache_ttl,
+                    policy.dns_cache_max_entries,
+                )
+                .as_deref(),
+            Some([addr].as_slice())
         );
 
         policy.dns_cache_ttl = Duration::from_secs(2);
@@ -448,24 +553,30 @@ mod tests {
             None
         );
         assert_eq!(
-            policy.dns_cache.get(
-                "three.example",
-                443,
-                base + Duration::from_secs(1),
-                policy.dns_cache_ttl,
-                policy.dns_cache_max_entries,
-            ),
-            Some(vec![a3])
+            policy
+                .dns_cache
+                .get(
+                    "three.example",
+                    443,
+                    base + Duration::from_secs(1),
+                    policy.dns_cache_ttl,
+                    policy.dns_cache_max_entries,
+                )
+                .as_deref(),
+            Some([a3].as_slice())
         );
         assert_eq!(
-            policy.dns_cache.get(
-                "four.example",
-                443,
-                base + Duration::from_secs(1),
-                policy.dns_cache_ttl,
-                policy.dns_cache_max_entries,
-            ),
-            Some(vec![a4])
+            policy
+                .dns_cache
+                .get(
+                    "four.example",
+                    443,
+                    base + Duration::from_secs(1),
+                    policy.dns_cache_ttl,
+                    policy.dns_cache_max_entries,
+                )
+                .as_deref(),
+            Some([a4].as_slice())
         );
 
         // Shrinking max_entries to 0 clears the table and bypasses caching on validate_and_resolve_url.
@@ -493,5 +604,67 @@ mod tests {
         assert_eq!(cloned_ttl.dns_cache.len(), 0);
         assert_eq!(cloned_cap.dns_cache.len(), 0);
         assert_eq!(base_policy.dns_cache.len(), 1);
+    }
+
+    #[test]
+    fn dns_cache_concurrent_reads_share_arc_slice() {
+        use std::sync::{Arc, Barrier};
+
+        let cache = Arc::new(DnsCache::new());
+        let ttl = Duration::from_secs(30);
+        let max_entries = 16;
+        let base = Instant::now();
+        let addrs: [SocketAddr; 2] = [
+            "93.184.216.34:443".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+        ];
+        cache.insert(
+            "shared.example".to_owned(),
+            443,
+            &addrs,
+            base,
+            ttl,
+            max_entries,
+        );
+
+        let initial = cache
+            .get(
+                "shared.example",
+                443,
+                base + Duration::from_secs(1),
+                ttl,
+                max_entries,
+            )
+            .expect("cached entry");
+        assert_eq!(&*initial, &addrs);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            let expected = Arc::clone(&initial);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..200 {
+                    let got = cache
+                        .get(
+                            "shared.example",
+                            443,
+                            base + Duration::from_secs(2),
+                            ttl,
+                            max_entries,
+                        )
+                        .expect("cache hit");
+                    assert!(
+                        Arc::ptr_eq(&got, &expected),
+                        "concurrent cache hits must share the same Arc<[SocketAddr]>"
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 }

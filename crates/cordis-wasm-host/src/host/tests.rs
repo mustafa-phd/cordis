@@ -198,7 +198,7 @@ fn outbound_host_matcher_exact_wildcard_port_and_scheme_rules() {
 #[tokio::test]
 async fn plugin_resource_registry_deduplicates_across_slots_and_drains() {
     let ctx = Context::new();
-    let registry = PluginResourceRegistry::new(ctx.fiber().id(), 2);
+    let registry = PluginResourceRegistry::new(&ctx, 2);
     let slot1 = registry.alloc_slot_id();
     let slot2 = registry.alloc_slot_id();
     let (tx, _rx) = mpsc::channel(4);
@@ -275,7 +275,7 @@ async fn cached_caller_context_updates_active_event_hops_in_place() {
     let ctx = Context::new();
     let limits = WasmResourceLimits::default();
     let (event_tx, _event_rx) = mpsc::channel(16);
-    let resources = PluginResourceRegistry::new(ctx.fiber().id(), limits.max_subscriptions);
+    let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions);
 
     let mut state = WasmStoreState::new(
         Arc::from("hop-plugin"),
@@ -360,7 +360,7 @@ async fn read_dir_enforces_max_payload_bytes() {
             ..WasmResourceLimits::default()
         };
         let (event_tx, _event_rx) = mpsc::channel(8);
-        let resources = PluginResourceRegistry::new(ctx.fiber().id(), limits.max_subscriptions);
+        let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions);
         WasmStoreState::new(
             Arc::from("fs-plugin"),
             ctx,
@@ -416,4 +416,174 @@ async fn read_dir_enforces_max_payload_bytes() {
     let mut exact = make_state(encoded.len());
     let ok = exact.read_dir("dir".to_owned()).await.unwrap();
     assert_eq!(ok.len(), encoded.len());
+}
+
+#[tokio::test]
+async fn wasm_store_state_caches_rpc_services_and_invalidates_on_registry_changes() {
+    use crate::host::cordis::plugin::service::Host as _;
+
+    let ctx = Context::new();
+    let limits = WasmResourceLimits::default();
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions);
+
+    let mut state = WasmStoreState::new(
+        Arc::from("rpc-cache-plugin"),
+        ctx.clone(),
+        Inject::from(["demo"]),
+        &limits,
+        None,
+        Arc::new(HashSet::new()),
+        None,
+        None,
+        None,
+        None,
+        event_tx,
+        None,
+        None,
+        Arc::clone(&resources),
+        None,
+    );
+
+    // Missing service must NOT be cached as a negative miss.
+    assert!(!state.has_service("demo".to_owned()).await);
+    assert!(
+        state
+            .call("demo".to_owned(), "ping".to_owned(), Vec::new())
+            .await
+            .is_err()
+    );
+
+    // Late registration becomes visible immediately.
+    let svc_v1 = Arc::new(WasmRpcService::new_sync("demo", |_method, _payload| {
+        Ok(b"v1".to_vec())
+    }));
+    let disp_v1 = ctx.provide_named("demo", Arc::clone(&svc_v1)).unwrap();
+    assert!(state.has_service("demo".to_owned()).await);
+    let resp1 = state
+        .call("demo".to_owned(), "ping".to_owned(), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(resp1, b"v1");
+
+    // Second call reuses the cached Arc<WasmRpcService> without epoch change.
+    let epoch_before = resources.service_epoch();
+    let resp2 = state
+        .call("demo".to_owned(), "ping".to_owned(), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(resp2, b"v1");
+    assert_eq!(resources.service_epoch(), epoch_before);
+
+    // Replacing the service bumps the epoch and invalidates the cache.
+    disp_v1.dispose().await.unwrap();
+    let svc_v2 = Arc::new(WasmRpcService::new_sync("demo", |_method, _payload| {
+        Ok(b"v2".to_vec())
+    }));
+    let disp_v2 = ctx.provide_named("demo", Arc::clone(&svc_v2)).unwrap();
+    assert!(resources.service_epoch() > epoch_before);
+    let resp3 = state
+        .call("demo".to_owned(), "ping".to_owned(), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(resp3, b"v2");
+
+    // Removing the service invalidates the cache so subsequent calls fail.
+    disp_v2.dispose().await.unwrap();
+    assert!(!state.has_service("demo".to_owned()).await);
+    assert!(
+        state
+            .call("demo".to_owned(), "ping".to_owned(), Vec::new())
+            .await
+            .is_err()
+    );
+
+    // Draining resources disposes the on_service listener cleanly.
+    let listeners_before = ctx
+        .services()
+        .events()
+        .listener_count(<cordis_core::ServiceEvent as EventKey>::NAME);
+    assert!(listeners_before >= 1);
+    resources.drain_all();
+    let listeners_after = ctx
+        .services()
+        .events()
+        .listener_count(<cordis_core::ServiceEvent as EventKey>::NAME);
+    assert_eq!(listeners_after, listeners_before - 1);
+}
+
+#[tokio::test]
+async fn wasm_event_router_early_returns_without_subscribers_and_watch_propagates_hops() {
+    let ctx = Context::new();
+    let router = WasmEventRouter::for_context(&ctx).unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+
+    // Subscribe to "topic:active" so the shared WasmEvent listener is active.
+    router
+        .subscribe(&ctx, 1, "topic:active", tx.clone(), None)
+        .unwrap();
+
+    // Emitting an unsubscribed topic must not deliver anything or error.
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:nobody".to_owned(),
+            payload: vec![9u8; 256],
+            hops: 1,
+        })
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+
+    // Watch callback skips emitting when listener_count == 0 and propagates hops == 1 when subscribed.
+    let registry = PluginResourceRegistry::new(&ctx, 4);
+    let slot = registry.alloc_slot_id();
+    let fs = Fs::new();
+    let mem = Arc::new(cordis_fs::MemoryFs::new());
+    let _mount = fs.mount("memory:///", mem).unwrap();
+    let scope = WasmFsScope::new(fs.clone(), Url::parse("memory:///").unwrap()).unwrap();
+
+    let (watch_tx, mut watch_rx) = mpsc::channel(8);
+    let _watch_id = registry
+        .watch(
+            slot,
+            &ctx,
+            &scope,
+            "watched.txt",
+            "fs:watch-event".to_owned(),
+            4096,
+        )
+        .await
+        .unwrap();
+
+    // Write while nobody is listening -> no event emitted.
+    let file = fs
+        .file(Url::parse("memory:///watched.txt").unwrap())
+        .unwrap();
+    file.write(
+        cordis_fs::WriteSource::Bytes(b"first".to_vec()),
+        cordis_fs::WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(watch_rx.try_recv().is_err());
+
+    // Subscribe and write again -> event delivered with hops == 1.
+    let _sub_id = registry
+        .subscribe(slot, &ctx, "fs:watch-event".to_owned(), watch_tx, None)
+        .unwrap();
+    file.write(
+        cordis_fs::WriteSource::Bytes(b"second".to_vec()),
+        cordis_fs::WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), watch_rx.recv())
+        .await
+        .expect("watch event delivered")
+        .expect("watch channel open");
+    assert_eq!(ev.event_name.as_ref(), "fs:watch-event");
+    assert_eq!(ev.hops, 1);
+
+    registry.drain_all();
+    router.unsubscribe(1, "topic:active");
 }

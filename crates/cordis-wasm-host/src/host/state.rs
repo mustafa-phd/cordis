@@ -10,7 +10,7 @@ use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver};
 use cordis_core::{Context, Inject};
 use cordis_fs::{DirEntry, MkdirOptions, RemoveOptions, StatOptions, WriteOptions, WriteSource};
 use futures_util::StreamExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use tokio::sync::mpsc;
@@ -40,6 +40,8 @@ pub struct WasmStoreState {
     observer: Option<WasmPluginObserver>,
     slot_id: u64,
     resources: Arc<PluginResourceRegistry>,
+    service_cache: HashMap<String, Arc<WasmRpcService>>,
+    service_cache_epoch: u64,
     _drop_guard: Option<StoreDropGuard>,
 }
 
@@ -106,6 +108,8 @@ impl WasmStoreState {
             event_tx,
             observer,
             slot_id,
+            service_cache_epoch: resources.service_epoch(),
+            service_cache: HashMap::new(),
             resources,
             _drop_guard: drop_tracker.map(StoreDropTracker::guard),
         }
@@ -148,6 +152,14 @@ impl WasmStoreState {
         })
     }
 
+    fn sync_service_cache_epoch(&mut self) {
+        let current = self.resources.service_epoch();
+        if self.service_cache_epoch != current {
+            self.service_cache.clear();
+            self.service_cache_epoch = current;
+        }
+    }
+
     /// Returns the plugin's `cordis-core` [`Context`].
     pub fn ctx(&self) -> &Context {
         &self.ctx
@@ -176,12 +188,23 @@ impl cordis::plugin::service::Host for WasmStoreState {
         }
         self.check_payload_size(payload.len())?;
 
-        let scoped = self
-            .ctx
-            .service_named::<WasmRpcService>(&service_name)
-            .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
+        self.sync_service_cache_epoch();
+        let service = if let Some(cached) = self.service_cache.get(&service_name) {
+            Arc::clone(cached)
+        } else {
+            let epoch = self.service_cache_epoch;
+            let scoped = self
+                .ctx
+                .service_named::<WasmRpcService>(&service_name)
+                .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
+            let svc = scoped.into_inner();
+            if self.resources.service_epoch() == epoch {
+                self.service_cache.insert(service_name, Arc::clone(&svc));
+            }
+            svc
+        };
 
-        let response = scoped
+        let response = service
             .call_with_arc_context(&self.caller_context, &method, payload)
             .await?;
         self.check_payload_size(response.len())?;
@@ -191,6 +214,17 @@ impl cordis::plugin::service::Host for WasmStoreState {
     async fn has_service(&mut self, service_name: String) -> bool {
         if !self.inject.contains(&service_name) {
             return false;
+        }
+        self.sync_service_cache_epoch();
+        if self.service_cache.contains_key(&service_name) {
+            return true;
+        }
+        let epoch = self.service_cache_epoch;
+        if let Ok(scoped) = self.ctx.service_named::<WasmRpcService>(&service_name) {
+            if self.resources.service_epoch() == epoch {
+                self.service_cache.insert(service_name, scoped.into_inner());
+            }
+            return true;
         }
         self.ctx
             .get_named::<WasmRpcService>(&service_name)

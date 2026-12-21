@@ -77,7 +77,7 @@ struct TopicBucket {
 /// per plugin store, shares one `Arc<str>` + `Arc<[u8]>` event envelope across all matching
 /// subscribers, and prunes empty topic buckets and listeners on unsubscribe or fiber disposal.
 pub(crate) struct WasmEventRouter {
-    topics: RwLock<HashMap<String, TopicBucket>>,
+    topics: RwLock<HashMap<Arc<str>, TopicBucket>>,
     shared_listener: Mutex<Option<Disposable>>,
 }
 
@@ -131,9 +131,40 @@ impl WasmEventRouter {
     }
 
     fn dispatch(&self, env: &WasmEventEnvelope) {
-        let topic: Arc<str> = Arc::from(env.event_name.as_str());
-        let payload: Arc<[u8]> = Arc::from(env.payload.as_slice());
-        self.dispatch_raw(&topic, payload, env.hops);
+        let mut dropped_observers: Vec<WasmPluginObserver> = Vec::new();
+        let topic_for_observers: Arc<str>;
+        {
+            let topics = self
+                .topics
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some((topic_key, bucket)) = topics.get_key_value(env.event_name.as_str()) else {
+                return;
+            };
+            if bucket.subscribers.is_empty() {
+                return;
+            }
+            let shared = SharedWasmEvent {
+                event_name: Arc::clone(topic_key),
+                payload: Arc::from(env.payload.as_slice()),
+                hops: env.hops,
+            };
+            topic_for_observers = Arc::clone(topic_key);
+            for sub in bucket.subscribers.values() {
+                match sub.event_tx.try_send(shared.clone()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
+                        if let Some(observer) = &sub.observer {
+                            dropped_observers.push(observer.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Invoke observer drop callbacks outside the router lock to prevent deadlocks.
+        for observer in dropped_observers {
+            observer.record_dropped_event(&topic_for_observers);
+        }
     }
 
     fn dispatch_raw(&self, topic: &Arc<str>, payload: Arc<[u8]>, hops: u8) {
@@ -180,12 +211,20 @@ impl WasmEventRouter {
         observer: Option<WasmPluginObserver>,
     ) -> Result<(), String> {
         self.ensure_listener(root)?;
-        let needs_raw_listener = {
+        let (needs_raw_listener, topic_arc) = {
             let mut topics = self
                 .topics
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let bucket = topics.entry(topic.to_owned()).or_default();
+            let (topic_arc, bucket) = if let Some((key, bucket)) = topics.get_key_value(topic) {
+                let key = Arc::clone(key);
+                let _ = bucket;
+                (key, topics.get_mut(topic).expect("topic just found"))
+            } else {
+                let key: Arc<str> = Arc::from(topic);
+                topics.insert(Arc::clone(&key), TopicBucket::default());
+                (key, topics.get_mut(topic).expect("topic just inserted"))
+            };
             match bucket.subscribers.get_mut(&fiber_id) {
                 Some(existing) => {
                     existing.ref_count += 1;
@@ -201,12 +240,11 @@ impl WasmEventRouter {
                     );
                 }
             }
-            bucket.raw_listener.is_none()
+            (bucket.raw_listener.is_none(), topic_arc)
         };
 
         if needs_raw_listener {
             let router_weak = Arc::downgrade(self);
-            let topic_arc: Arc<str> = Arc::from(topic);
             let disposable = root
                 .events()
                 .on_raw(

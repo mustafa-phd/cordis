@@ -260,15 +260,13 @@ pub fn timer_rpc_service_with_global_limit(
 
                 let delay = Duration::from_millis(req.delay_ms);
                 let handle = if req.repeat {
-                    let event_name = req.event_name;
-                    let event_payload = req.payload;
+                    let envelope = WasmEventEnvelope {
+                        event_name: req.event_name,
+                        payload: req.payload,
+                        hops: next_hops,
+                    };
                     let ctx = ctx.clone();
                     timer.interval_cb(delay, move || {
-                        let envelope = WasmEventEnvelope {
-                            event_name: event_name.clone(),
-                            payload: event_payload.clone(),
-                            hops: next_hops,
-                        };
                         let _ = ctx.events().emit::<WasmEvent>(&envelope);
                     })
                 } else {
