@@ -24,6 +24,7 @@ pub mod v8_decode;
 pub mod yaml;
 
 pub use state::PackageIndex;
+pub use wire::{LockfileMode, NetworkMode, WireInstallOptions};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use agent::{

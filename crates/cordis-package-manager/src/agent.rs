@@ -18,6 +18,7 @@ use crate::readers::{
 };
 use crate::state::InstallState;
 use crate::version::is_in_range;
+use crate::wire::{LockfileMode, NetworkMode};
 
 /// Package manager CLI binary name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,6 +79,11 @@ pub struct AgentInfo {
     pub layout: AgentLayout,
 }
 
+const LOCKFILE_MODE_COUNT: usize = 2;
+const NETWORK_MODE_COUNT: usize = 3;
+
+const YARN_BERRY_OFFLINE_ENV: &[(&str, &str)] = &[("YARN_ENABLE_NETWORK", "false")];
+
 /// Capabilities and CLI arguments for a package manager kind.
 #[derive(Debug, Clone, Copy)]
 pub struct Adapter {
@@ -86,6 +92,46 @@ pub struct Adapter {
     pub recover_args: &'static [&'static str],
     pub lockfiles: &'static [&'static str],
     pub restored_files: &'static [&'static str],
+    install_table: [[&'static [&'static str]; NETWORK_MODE_COUNT]; LOCKFILE_MODE_COUNT],
+    recover_table: [&'static [&'static str]; NETWORK_MODE_COUNT],
+    offline_env: &'static [(&'static str, &'static str)],
+}
+
+impl Adapter {
+    /// Resolve static CLI arguments and environment overrides for an install invocation
+    /// in O(1) time with zero heap allocation.
+    pub const fn resolve_install_args(
+        &self,
+        lockfile_mode: LockfileMode,
+        network_mode: NetworkMode,
+    ) -> (
+        &'static [&'static str],
+        &'static [(&'static str, &'static str)],
+    ) {
+        let args = self.install_table[lockfile_mode.index()][network_mode.index()];
+        let env = match network_mode {
+            NetworkMode::Offline => self.offline_env,
+            NetworkMode::Online | NetworkMode::PreferOffline => &[],
+        };
+        (args, env)
+    }
+
+    /// Resolve static CLI arguments and environment overrides for rollback recovery
+    /// in O(1) time with zero heap allocation.
+    pub const fn resolve_recover_args(
+        &self,
+        network_mode: NetworkMode,
+    ) -> (
+        &'static [&'static str],
+        &'static [(&'static str, &'static str)],
+    ) {
+        let args = self.recover_table[network_mode.index()];
+        let env = match network_mode {
+            NetworkMode::Offline => self.offline_env,
+            NetworkMode::Online | NetworkMode::PreferOffline => &[],
+        };
+        (args, env)
+    }
 }
 
 pub const NPM_ADAPTER: Adapter = Adapter {
@@ -94,6 +140,24 @@ pub const NPM_ADAPTER: Adapter = Adapter {
     recover_args: &["install", "--no-audit", "--no-fund", "--prefer-offline"],
     lockfiles: &["package-lock.json", "npm-shrinkwrap.json"],
     restored_files: &[".npmrc"],
+    install_table: [
+        [
+            &["install", "--no-audit", "--no-fund"],
+            &["install", "--no-audit", "--no-fund", "--prefer-offline"],
+            &["install", "--no-audit", "--no-fund", "--offline"],
+        ],
+        [
+            &["ci", "--no-audit", "--no-fund"],
+            &["ci", "--no-audit", "--no-fund", "--prefer-offline"],
+            &["ci", "--no-audit", "--no-fund", "--offline"],
+        ],
+    ],
+    recover_table: [
+        &["install", "--no-audit", "--no-fund", "--prefer-offline"],
+        &["install", "--no-audit", "--no-fund", "--prefer-offline"],
+        &["install", "--no-audit", "--no-fund", "--offline"],
+    ],
+    offline_env: &[],
 };
 
 pub const PNPM_ADAPTER: Adapter = Adapter {
@@ -112,6 +176,70 @@ pub const PNPM_ADAPTER: Adapter = Adapter {
     ],
     lockfiles: &["pnpm-lock.yaml"],
     restored_files: &["pnpm-workspace.yaml", ".npmrc"],
+    install_table: [
+        [
+            &[
+                "install",
+                "--no-frozen-lockfile",
+                "--config.confirmModulesPurge=false",
+            ],
+            &[
+                "install",
+                "--no-frozen-lockfile",
+                "--config.confirmModulesPurge=false",
+                "--prefer-offline",
+            ],
+            &[
+                "install",
+                "--no-frozen-lockfile",
+                "--config.confirmModulesPurge=false",
+                "--offline",
+            ],
+        ],
+        [
+            &[
+                "install",
+                "--frozen-lockfile",
+                "--config.confirmModulesPurge=false",
+            ],
+            &[
+                "install",
+                "--frozen-lockfile",
+                "--config.confirmModulesPurge=false",
+                "--prefer-offline",
+            ],
+            &[
+                "install",
+                "--frozen-lockfile",
+                "--config.confirmModulesPurge=false",
+                "--offline",
+            ],
+        ],
+    ],
+    recover_table: [
+        &[
+            "install",
+            "--frozen-lockfile",
+            "--prefer-offline",
+            "--config.confirmModulesPurge=false",
+            "--config.optimisticRepeatInstall=false",
+        ],
+        &[
+            "install",
+            "--frozen-lockfile",
+            "--prefer-offline",
+            "--config.confirmModulesPurge=false",
+            "--config.optimisticRepeatInstall=false",
+        ],
+        &[
+            "install",
+            "--frozen-lockfile",
+            "--offline",
+            "--config.confirmModulesPurge=false",
+            "--config.optimisticRepeatInstall=false",
+        ],
+    ],
+    offline_env: &[],
 };
 
 pub const YARN_CLASSIC_ADAPTER: Adapter = Adapter {
@@ -125,6 +253,49 @@ pub const YARN_CLASSIC_ADAPTER: Adapter = Adapter {
     ],
     lockfiles: &["yarn.lock"],
     restored_files: &[".yarnrc", ".npmrc"],
+    install_table: [
+        [
+            &["install", "--non-interactive"],
+            &["install", "--non-interactive", "--prefer-offline"],
+            &["install", "--non-interactive", "--offline"],
+        ],
+        [
+            &["install", "--non-interactive", "--frozen-lockfile"],
+            &[
+                "install",
+                "--non-interactive",
+                "--frozen-lockfile",
+                "--prefer-offline",
+            ],
+            &[
+                "install",
+                "--non-interactive",
+                "--frozen-lockfile",
+                "--offline",
+            ],
+        ],
+    ],
+    recover_table: [
+        &[
+            "install",
+            "--non-interactive",
+            "--frozen-lockfile",
+            "--prefer-offline",
+        ],
+        &[
+            "install",
+            "--non-interactive",
+            "--frozen-lockfile",
+            "--prefer-offline",
+        ],
+        &[
+            "install",
+            "--non-interactive",
+            "--frozen-lockfile",
+            "--offline",
+        ],
+    ],
+    offline_env: &[],
 };
 
 pub const YARN_BERRY_ADAPTER: Adapter = Adapter {
@@ -133,6 +304,24 @@ pub const YARN_BERRY_ADAPTER: Adapter = Adapter {
     recover_args: &["install", "--immutable"],
     lockfiles: &["yarn.lock"],
     restored_files: &[".yarnrc.yml", ".yarn/install-state.gz"],
+    install_table: [
+        [
+            &["install", "--no-immutable"],
+            &["install", "--no-immutable"],
+            &["install", "--no-immutable"],
+        ],
+        [
+            &["install", "--immutable"],
+            &["install", "--immutable"],
+            &["install", "--immutable"],
+        ],
+    ],
+    recover_table: [
+        &["install", "--immutable"],
+        &["install", "--immutable"],
+        &["install", "--immutable"],
+    ],
+    offline_env: YARN_BERRY_OFFLINE_ENV,
 };
 
 /// Return the static [`Adapter`] for a given [`AgentKind`].
@@ -633,6 +822,311 @@ mod tests {
         assert_eq!(parse_package_manager_spec("npm@^10.0.0"), None);
         assert_eq!(parse_package_manager_spec("npm@10.0"), None);
         assert_eq!(parse_package_manager_spec("npm@10.0.0foo"), None);
+    }
+
+    #[test]
+    fn resolves_static_install_and_recover_args_for_all_adapters_and_modes() {
+        // npm
+        assert_eq!(
+            NPM_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::Online),
+            (&["install", "--no-audit", "--no-fund"][..], &[][..])
+        );
+        assert_eq!(
+            NPM_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::PreferOffline),
+            (
+                &["install", "--no-audit", "--no-fund", "--prefer-offline"][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            NPM_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::Offline),
+            (
+                &["install", "--no-audit", "--no-fund", "--offline"][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            NPM_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::Online),
+            (&["ci", "--no-audit", "--no-fund"][..], &[][..])
+        );
+        assert_eq!(
+            NPM_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::PreferOffline),
+            (
+                &["ci", "--no-audit", "--no-fund", "--prefer-offline"][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            NPM_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::Offline),
+            (&["ci", "--no-audit", "--no-fund", "--offline"][..], &[][..])
+        );
+        assert_eq!(
+            NPM_ADAPTER.resolve_recover_args(NetworkMode::Online),
+            (
+                &["install", "--no-audit", "--no-fund", "--prefer-offline"][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            NPM_ADAPTER.resolve_recover_args(NetworkMode::PreferOffline),
+            (
+                &["install", "--no-audit", "--no-fund", "--prefer-offline"][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            NPM_ADAPTER.resolve_recover_args(NetworkMode::Offline),
+            (
+                &["install", "--no-audit", "--no-fund", "--offline"][..],
+                &[][..]
+            )
+        );
+
+        // pnpm
+        assert_eq!(
+            PNPM_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::Online),
+            (
+                &[
+                    "install",
+                    "--no-frozen-lockfile",
+                    "--config.confirmModulesPurge=false"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            PNPM_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::PreferOffline),
+            (
+                &[
+                    "install",
+                    "--no-frozen-lockfile",
+                    "--config.confirmModulesPurge=false",
+                    "--prefer-offline"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            PNPM_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::Offline),
+            (
+                &[
+                    "install",
+                    "--no-frozen-lockfile",
+                    "--config.confirmModulesPurge=false",
+                    "--offline"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            PNPM_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::Online),
+            (
+                &[
+                    "install",
+                    "--frozen-lockfile",
+                    "--config.confirmModulesPurge=false"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            PNPM_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::PreferOffline),
+            (
+                &[
+                    "install",
+                    "--frozen-lockfile",
+                    "--config.confirmModulesPurge=false",
+                    "--prefer-offline"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            PNPM_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::Offline),
+            (
+                &[
+                    "install",
+                    "--frozen-lockfile",
+                    "--config.confirmModulesPurge=false",
+                    "--offline"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            PNPM_ADAPTER.resolve_recover_args(NetworkMode::Online),
+            (
+                &[
+                    "install",
+                    "--frozen-lockfile",
+                    "--prefer-offline",
+                    "--config.confirmModulesPurge=false",
+                    "--config.optimisticRepeatInstall=false"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            PNPM_ADAPTER.resolve_recover_args(NetworkMode::PreferOffline),
+            (
+                &[
+                    "install",
+                    "--frozen-lockfile",
+                    "--prefer-offline",
+                    "--config.confirmModulesPurge=false",
+                    "--config.optimisticRepeatInstall=false"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            PNPM_ADAPTER.resolve_recover_args(NetworkMode::Offline),
+            (
+                &[
+                    "install",
+                    "--frozen-lockfile",
+                    "--offline",
+                    "--config.confirmModulesPurge=false",
+                    "--config.optimisticRepeatInstall=false"
+                ][..],
+                &[][..]
+            )
+        );
+
+        // yarn-classic
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::Online),
+            (&["install", "--non-interactive"][..], &[][..])
+        );
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER
+                .resolve_install_args(LockfileMode::Mutable, NetworkMode::PreferOffline),
+            (
+                &["install", "--non-interactive", "--prefer-offline"][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::Offline),
+            (&["install", "--non-interactive", "--offline"][..], &[][..])
+        );
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::Online),
+            (
+                &["install", "--non-interactive", "--frozen-lockfile"][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER
+                .resolve_install_args(LockfileMode::Frozen, NetworkMode::PreferOffline),
+            (
+                &[
+                    "install",
+                    "--non-interactive",
+                    "--frozen-lockfile",
+                    "--prefer-offline"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::Offline),
+            (
+                &[
+                    "install",
+                    "--non-interactive",
+                    "--frozen-lockfile",
+                    "--offline"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER.resolve_recover_args(NetworkMode::Online),
+            (
+                &[
+                    "install",
+                    "--non-interactive",
+                    "--frozen-lockfile",
+                    "--prefer-offline"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER.resolve_recover_args(NetworkMode::PreferOffline),
+            (
+                &[
+                    "install",
+                    "--non-interactive",
+                    "--frozen-lockfile",
+                    "--prefer-offline"
+                ][..],
+                &[][..]
+            )
+        );
+        assert_eq!(
+            YARN_CLASSIC_ADAPTER.resolve_recover_args(NetworkMode::Offline),
+            (
+                &[
+                    "install",
+                    "--non-interactive",
+                    "--frozen-lockfile",
+                    "--offline"
+                ][..],
+                &[][..]
+            )
+        );
+
+        // yarn-berry
+        assert_eq!(
+            YARN_BERRY_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::Online),
+            (&["install", "--no-immutable"][..], &[][..])
+        );
+        assert_eq!(
+            YARN_BERRY_ADAPTER
+                .resolve_install_args(LockfileMode::Mutable, NetworkMode::PreferOffline),
+            (&["install", "--no-immutable"][..], &[][..])
+        );
+        assert_eq!(
+            YARN_BERRY_ADAPTER.resolve_install_args(LockfileMode::Mutable, NetworkMode::Offline),
+            (
+                &["install", "--no-immutable"][..],
+                &[("YARN_ENABLE_NETWORK", "false")][..]
+            )
+        );
+        assert_eq!(
+            YARN_BERRY_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::Online),
+            (&["install", "--immutable"][..], &[][..])
+        );
+        assert_eq!(
+            YARN_BERRY_ADAPTER
+                .resolve_install_args(LockfileMode::Frozen, NetworkMode::PreferOffline),
+            (&["install", "--immutable"][..], &[][..])
+        );
+        assert_eq!(
+            YARN_BERRY_ADAPTER.resolve_install_args(LockfileMode::Frozen, NetworkMode::Offline),
+            (
+                &["install", "--immutable"][..],
+                &[("YARN_ENABLE_NETWORK", "false")][..]
+            )
+        );
+        assert_eq!(
+            YARN_BERRY_ADAPTER.resolve_recover_args(NetworkMode::Online),
+            (&["install", "--immutable"][..], &[][..])
+        );
+        assert_eq!(
+            YARN_BERRY_ADAPTER.resolve_recover_args(NetworkMode::PreferOffline),
+            (&["install", "--immutable"][..], &[][..])
+        );
+        assert_eq!(
+            YARN_BERRY_ADAPTER.resolve_recover_args(NetworkMode::Offline),
+            (
+                &["install", "--immutable"][..],
+                &[("YARN_ENABLE_NETWORK", "false")][..]
+            )
+        );
     }
 
     #[cfg(unix)]
