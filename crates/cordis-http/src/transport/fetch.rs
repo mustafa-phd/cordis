@@ -1,0 +1,499 @@
+use std::cell::RefCell;
+use std::io;
+use std::rc::Rc;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use ntex::Error as NtexError;
+use ntex::client::Client;
+use ntex::client::error::{ClientError, ConnectError as NtexClientConnectError};
+use ntex::http::Method;
+use ntex::http::header::{HeaderName, HeaderValue};
+use ntex::time::Millis;
+use rustls::ClientConfig as RustlsClientConfig;
+use tokio::sync::mpsc;
+use url::Url;
+
+use crate::body::{BodyChunk, HttpResponse, parse_content_length_header};
+use crate::config::{
+    HttpHeaders, HttpProxyScope, ProxyDescriptor, sanitize_parsed_url, sanitize_url,
+};
+use crate::error::HttpError;
+use crate::events::{AbortSignal, FetchInit};
+use crate::proxy_pool::LruProxyPool;
+use crate::socks::ConnectTimeoutRegistry;
+
+use super::connector::{
+    CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS,
+    INLINE_BUFFER_MAX_BYTES, build_cached_proxy_client, is_event_stream_headers, millis_from_u64,
+    validate_request_headers,
+};
+use super::forward_proxy::execute_http_forward_proxy;
+
+const DEFAULT_MAX_REDIRECTS: usize = 20;
+
+pub(super) async fn execute_fetch(
+    default_client: &Client,
+    pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+    connect_timeouts: &ConnectTimeoutRegistry,
+    http_tls: &Arc<RustlsClientConfig>,
+    mut url: Url,
+    mut init: FetchInit,
+    scope: Option<HttpProxyScope>,
+) -> Result<HttpResponse, HttpError> {
+    let max_redirects = init.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS);
+    let mut hops = 0usize;
+
+    loop {
+        let response = execute_fetch_once(
+            default_client,
+            pool,
+            connect_timeouts,
+            http_tls,
+            &url,
+            &init,
+            scope.as_ref(),
+        )
+        .await?;
+
+        let is_redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
+        let location = if is_redirect {
+            response.headers.get("location").map(ToOwned::to_owned)
+        } else {
+            None
+        };
+
+        let Some(loc) = location else {
+            return Ok(response);
+        };
+
+        match init.redirect {
+            crate::config::RedirectMode::Manual => return Ok(response),
+            crate::config::RedirectMode::Error => {
+                response.cancel();
+                return Err(HttpError::redirect_error(
+                    &init.method,
+                    url.as_str(),
+                    format!(
+                        "unexpected redirect ({}) to {}",
+                        response.status,
+                        sanitize_url(&loc)
+                    ),
+                ));
+            }
+            crate::config::RedirectMode::Follow => {
+                response.cancel();
+                if hops >= max_redirects {
+                    return Err(HttpError::redirect_error(
+                        &init.method,
+                        url.as_str(),
+                        "too many redirects",
+                    ));
+                }
+                let next_url = url.join(&loc).map_err(|e| {
+                    HttpError::redirect_error(
+                        &init.method,
+                        url.as_str(),
+                        format!("invalid redirect location {}: {e}", sanitize_url(&loc)),
+                    )
+                })?;
+                let cross_origin = next_url.origin() != url.origin();
+                if cross_origin {
+                    init.headers.remove("authorization");
+                    init.headers.remove("cookie");
+                    init.headers.remove("proxy-authorization");
+                }
+                if response.status == 303
+                    || ((response.status == 301 || response.status == 302) && init.method == "POST")
+                {
+                    init.method = "GET".to_owned();
+                    init.body = crate::body::RequestBody::Empty;
+                    init.headers.remove("content-length");
+                    init.headers.remove("content-type");
+                }
+                url = next_url;
+                hops += 1;
+            }
+        }
+    }
+}
+
+fn map_ntex_client_error(
+    err: NtexError<ClientError>,
+    method: &str,
+    url: &str,
+    connect_timeout_ms: u64,
+    headers_timeout_ms: u64,
+) -> HttpError {
+    match &*err {
+        ClientError::Timeout => HttpError::timeout(method, url, headers_timeout_ms),
+        ClientError::Connect(NtexClientConnectError::Disconnected(Some(io_err)))
+            if io_err.kind() == io::ErrorKind::TimedOut =>
+        {
+            HttpError::timeout(method, url, connect_timeout_ms)
+        }
+        _ => HttpError::network(
+            method,
+            url,
+            Some(Arc::new(io::Error::other(err.to_string()))),
+        ),
+    }
+}
+
+async fn read_ntex_next_chunk<S, E>(
+    resp: &mut S,
+    signal: Option<&AbortSignal>,
+    body_timeout_ms: Option<u64>,
+    method: &str,
+    url: &str,
+) -> Option<Result<ntex::util::Bytes, HttpError>>
+where
+    S: futures_util::Stream<Item = Result<ntex::util::Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    let next_chunk = match (signal, body_timeout_ms) {
+        (Some(sig), Some(ms)) => {
+            tokio::select! {
+                item = resp.next() => item,
+                _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                    return Some(Err(HttpError::timeout(method, url, ms)));
+                }
+                reason = sig.cancelled() => {
+                    return Some(Err(HttpError::aborted(reason)));
+                }
+            }
+        }
+        (Some(sig), None) => {
+            tokio::select! {
+                item = resp.next() => item,
+                reason = sig.cancelled() => {
+                    return Some(Err(HttpError::aborted(reason)));
+                }
+            }
+        }
+        (None, Some(ms)) => {
+            tokio::select! {
+                item = resp.next() => item,
+                _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                    return Some(Err(HttpError::timeout(method, url, ms)));
+                }
+            }
+        }
+        (None, None) => resp.next().await,
+    };
+
+    next_chunk.map(|res| {
+        res.map_err(|err| {
+            HttpError::network(
+                method,
+                url,
+                Some(Arc::new(io::Error::other(err.to_string()))),
+            )
+        })
+    })
+}
+
+async fn execute_fetch_once(
+    default_client: &Client,
+    pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
+    connect_timeouts: &ConnectTimeoutRegistry,
+    http_tls: &Arc<RustlsClientConfig>,
+    url: &Url,
+    init: &FetchInit,
+    scope: Option<&HttpProxyScope>,
+) -> Result<HttpResponse, HttpError> {
+    if let Some(ref sig) = init.signal
+        && sig.is_aborted()
+    {
+        return Err(HttpError::aborted(
+            sig.reason().unwrap_or_else(|| "aborted".to_owned()),
+        ));
+    }
+
+    // Plain HTTP through an HTTP forward proxy sends absolute-form request-target
+    // with keep-alive connection reuse on the pooled proxy connection.
+    if let Some(ProxyDescriptor::Http { .. }) = init.proxy.as_ref()
+        && url.scheme() == "http"
+    {
+        let fwd = {
+            let mut p = pool.borrow_mut();
+            let entry = p.get_or_insert_with(
+                init.proxy.as_ref().unwrap(),
+                scope,
+                || {
+                    build_cached_proxy_client(
+                        init.proxy.as_ref().unwrap(),
+                        connect_timeouts,
+                        http_tls,
+                    )
+                },
+                |evicted| evicted.close(),
+            )?;
+            entry.http_forward.clone().unwrap()
+        };
+        return execute_http_forward_proxy(&fwd, url, init).await;
+    }
+
+    let client = if let Some(ref proxy) = init.proxy {
+        let mut p = pool.borrow_mut();
+        let entry = p.get_or_insert_with(
+            proxy,
+            scope,
+            || build_cached_proxy_client(proxy, connect_timeouts, http_tls),
+            |evicted| evicted.close(),
+        )?;
+        entry.client.clone()
+    } else {
+        default_client.clone()
+    };
+
+    let method = Method::from_str(&init.method).map_err(|e| {
+        HttpError::config_error(format!("invalid HTTP method {}: {e}", init.method))
+    })?;
+    let validated_headers = validate_request_headers(&init.headers)?;
+
+    let mut req = client.request(method, url.as_str());
+    for (name, val) in validated_headers {
+        req = req.header(name, val);
+    }
+    if init.keep_alive == Some(false) && !init.headers.contains("connection") {
+        req = req.header(
+            HeaderName::from_static("connection"),
+            HeaderValue::from_static("close"),
+        );
+    }
+
+    let effective_headers_timeout_ms = init.headers_timeout.unwrap_or(DEFAULT_HEADERS_TIMEOUT_MS);
+    if let Some(headers_ms) = init.headers_timeout {
+        if headers_ms == 0 {
+            req = req.timeout(Millis::ZERO);
+        } else {
+            req = req.timeout(millis_from_u64(headers_ms));
+        }
+    }
+
+    let default_connect_ms = match init.proxy.as_ref() {
+        Some(ProxyDescriptor::Socks(desc)) => desc.timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS),
+        _ => DEFAULT_CONNECT_TIMEOUT_MS,
+    };
+    let effective_connect_timeout_ms = init.connect_timeout.unwrap_or(default_connect_ms);
+    let _connect_timeout_guard = init.connect_timeout.and_then(|ms| {
+        let host = url.host_str()?;
+        let port = url.port_or_known_default()?;
+        Some(connect_timeouts.register(host, port, ms))
+    });
+
+    let url_for_body = sanitize_parsed_url(url);
+    let body_timeout_ms = init.body_timeout.filter(|&ms| ms > 0);
+    let send_fut = async {
+        if init.body.is_stream() {
+            let mapped = init
+                .body
+                .take_ntex_stream()
+                .unwrap_or_else(|| Box::pin(stream::empty()));
+            req.send_stream(mapped).await.map_err(|e| {
+                map_ntex_client_error(
+                    e,
+                    &init.method,
+                    url.as_str(),
+                    effective_connect_timeout_ms,
+                    effective_headers_timeout_ms,
+                )
+            })
+        } else {
+            let (_, bytes) = init.body.encode_buffered_ntex()?;
+            if bytes.is_empty() {
+                req.send().await.map_err(|e| {
+                    map_ntex_client_error(
+                        e,
+                        &init.method,
+                        url.as_str(),
+                        effective_connect_timeout_ms,
+                        effective_headers_timeout_ms,
+                    )
+                })
+            } else {
+                req.send_body(bytes).await.map_err(|e| {
+                    map_ntex_client_error(
+                        e,
+                        &init.method,
+                        url.as_str(),
+                        effective_connect_timeout_ms,
+                        effective_headers_timeout_ms,
+                    )
+                })
+            }
+        }
+    };
+
+    let mut resp = if let Some(ref signal) = init.signal {
+        tokio::select! {
+            res = send_fut => res?,
+            reason = signal.cancelled() => {
+                return Err(HttpError::aborted(reason));
+            }
+        }
+    } else {
+        send_fut.await?
+    };
+
+    let status = resp.status();
+    let status_u16 = status.as_u16();
+    let status_text = status.canonical_reason().unwrap_or("").to_owned();
+    let mut headers = HttpHeaders::new();
+    for (name, value) in resp.headers() {
+        if let Ok(v) = value.to_str() {
+            headers.append(name.as_str(), v);
+        }
+    }
+
+    let has_transfer_encoding = headers.contains("transfer-encoding");
+    let has_content_encoding = headers.contains("content-encoding");
+    let declared_content_length = parse_content_length_header(&headers);
+    let is_empty_body = init.method.eq_ignore_ascii_case("HEAD")
+        || status_u16 == 204
+        || status_u16 == 304
+        || (!has_transfer_encoding && declared_content_length == Some(0));
+
+    // Fast path 1: empty responses finalize inline without spawning a task or allocating a channel.
+    if is_empty_body {
+        if let Some(Err(err)) = read_ntex_next_chunk(
+            &mut resp,
+            init.signal.as_ref(),
+            body_timeout_ms,
+            &init.method,
+            &url_for_body,
+        )
+        .await
+        {
+            return Ok(HttpResponse::streaming(
+                status_u16,
+                status_text,
+                headers,
+                stream::once(async move { Err(err) }),
+            )
+            .with_url(url_for_body));
+        }
+        return Ok(HttpResponse::empty(status_u16, status_text)
+            .with_headers(headers)
+            .with_url(url_for_body));
+    }
+
+    // Fast path 2: small bounded non-SSE responses read inline on the calling task
+    // without creating mpsc::channel(16) or spawning an ntex::rt::spawn pump task.
+    if !has_transfer_encoding
+        && !has_content_encoding
+        && !is_event_stream_headers(&headers)
+        && let Some(cl) = declared_content_length
+        && cl <= INLINE_BUFFER_MAX_BYTES as u64
+    {
+        let expected_len = cl as usize;
+        let mut single_chunk: Option<ntex::util::Bytes> = None;
+        let mut multi_buf: Option<Vec<u8>> = None;
+        let mut total_read = 0usize;
+
+        while let Some(chunk) = read_ntex_next_chunk(
+            &mut resp,
+            init.signal.as_ref(),
+            body_timeout_ms,
+            &init.method,
+            &url_for_body,
+        )
+        .await
+        {
+            match chunk {
+                Ok(bytes) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    total_read = total_read.saturating_add(bytes.len());
+                    if let Some(ref mut buf) = multi_buf {
+                        buf.extend_from_slice(&bytes);
+                    } else if let Some(first) = single_chunk.take() {
+                        let mut buf = Vec::with_capacity(expected_len.max(total_read));
+                        buf.extend_from_slice(&first);
+                        buf.extend_from_slice(&bytes);
+                        multi_buf = Some(buf);
+                    } else {
+                        single_chunk = Some(bytes);
+                    }
+                }
+                Err(err) => {
+                    return Ok(HttpResponse::streaming(
+                        status_u16,
+                        status_text,
+                        headers,
+                        stream::once(async move { Err(err) }),
+                    )
+                    .with_url(url_for_body));
+                }
+            }
+        }
+
+        return match multi_buf {
+            Some(buf) => Ok(HttpResponse::new(status_u16, status_text, Bytes::from(buf))
+                .with_headers(headers)
+                .with_url(url_for_body)),
+            None => Ok(HttpResponse::from_ntex_bytes(
+                status_u16,
+                status_text,
+                single_chunk.unwrap_or_default(),
+            )
+            .with_headers(headers)
+            .with_url(url_for_body)),
+        };
+    }
+
+    // Stream response chunks over a bounded channel so SSE / large / chunked responses deliver
+    // chunks incrementally and dropping the consumer, firing AbortSignal, or exceeding
+    // body_timeout closes the connection immediately.
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<BodyChunk, HttpError>>(16);
+    let method_for_body = init.method.clone();
+    let signal_for_body = init.signal.clone();
+    let response_url = url_for_body.clone();
+
+    ntex::rt::spawn(async move {
+        loop {
+            let next_chunk = tokio::select! {
+                _ = chunk_tx.closed() => {
+                    // Consumer dropped/cancelled the stream -> drop `resp` to close connection immediately.
+                    break;
+                }
+                chunk = read_ntex_next_chunk(
+                    &mut resp,
+                    signal_for_body.as_ref(),
+                    body_timeout_ms,
+                    &method_for_body,
+                    &url_for_body,
+                ) => chunk,
+            };
+            let Some(next_chunk) = next_chunk else {
+                break;
+            };
+            match next_chunk {
+                Ok(bytes) => {
+                    if chunk_tx.send(Ok(BodyChunk::Ntex(bytes))).await.is_err() {
+                        // Consumer dropped/cancelled the stream -> drop `resp` to close connection.
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = chunk_tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let body_stream = stream::unfold(chunk_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+
+    Ok(
+        HttpResponse::streaming_ntex(status_u16, status_text, headers, body_stream)
+            .with_url(response_url),
+    )
+}
