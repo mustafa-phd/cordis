@@ -1,0 +1,388 @@
+/// Canonical MIME content type for the browser HMR client JavaScript runtime.
+pub const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
+
+/// Self-contained browser HMR client and isolated Shadow DOM error overlay runtime
+/// served at `GET /hmr/client.js`.
+///
+/// Security and performance invariants:
+/// - Zero regular expressions (`RegExp` or regex literals).
+/// - Zero `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write`; all dynamic
+///   fields are inserted exclusively via `textContent` and text nodes.
+/// - Styles are encapsulated inside a Shadow DOM custom element (`cordis-error-overlay`)
+///   so host page styles are never mutated.
+/// - Connects to `/hmr/events` via native `EventSource` with automatic `Last-Event-ID`
+///   recovery and `SameSite=Strict` `HttpOnly` session cookie authentication.
+pub(super) const HMR_CLIENT_JS: &str = r#"(function () {
+  "use strict";
+
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return;
+  }
+  if (window.__CORDIS_HMR_CLIENT__) {
+    return;
+  }
+  window.__CORDIS_HMR_CLIENT__ = true;
+
+  var OVERLAY_TAG = "cordis-error-overlay";
+  var EVENTS_URL = "/hmr/events";
+
+  var OVERLAY_CSS = [
+    ":host {",
+    "  all: initial;",
+    "  position: fixed;",
+    "  inset: 0;",
+    "  z-index: 2147483647;",
+    "  display: flex;",
+    "  align-items: flex-start;",
+    "  justify-content: center;",
+    "  padding: 40px 20px;",
+    "  box-sizing: border-box;",
+    "  background: rgba(10, 12, 16, 0.78);",
+    "  backdrop-filter: blur(4px);",
+    "  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;",
+    "  color: #f3f4f6;",
+    "  overflow: auto;",
+    "}",
+    ".panel {",
+    "  width: 100%;",
+    "  max-width: 820px;",
+    "  background: #14171f;",
+    "  border: 1px solid #303646;",
+    "  border-top: 4px solid #ef4444;",
+    "  border-radius: 10px;",
+    "  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);",
+    "  overflow: hidden;",
+    "}",
+    ".header {",
+    "  display: flex;",
+    "  align-items: center;",
+    "  justify-content: space-between;",
+    "  gap: 12px;",
+    "  padding: 14px 18px;",
+    "  background: #1b1f2a;",
+    "  border-bottom: 1px solid #2a3040;",
+    "}",
+    ".title-group {",
+    "  display: flex;",
+    "  align-items: center;",
+    "  flex-wrap: wrap;",
+    "  gap: 10px;",
+    "  min-width: 0;",
+    "}",
+    ".badge {",
+    "  display: inline-block;",
+    "  padding: 3px 8px;",
+    "  border-radius: 4px;",
+    "  background: rgba(239, 68, 68, 0.18);",
+    "  border: 1px solid rgba(239, 68, 68, 0.45);",
+    "  color: #fca5a5;",
+    "  font-size: 11px;",
+    "  font-weight: 700;",
+    "  text-transform: uppercase;",
+    "  letter-spacing: 0.04em;",
+    "}",
+    ".title {",
+    "  margin: 0;",
+    "  font-size: 14px;",
+    "  font-weight: 700;",
+    "  color: #ffffff;",
+    "}",
+    ".dismiss {",
+    "  appearance: none;",
+    "  border: 1px solid #3a4256;",
+    "  background: #232836;",
+    "  color: #e5e7eb;",
+    "  border-radius: 6px;",
+    "  padding: 6px 12px;",
+    "  font: inherit;",
+    "  font-size: 12px;",
+    "  cursor: pointer;",
+    "  flex-shrink: 0;",
+    "}",
+    ".dismiss:hover {",
+    "  background: #2d3446;",
+    "  border-color: #525d78;",
+    "}",
+    ".body {",
+    "  padding: 18px;",
+    "  display: flex;",
+    "  flex-direction: column;",
+    "  gap: 14px;",
+    "}",
+    ".meta {",
+    "  display: grid;",
+    "  grid-template-columns: auto 1fr;",
+    "  gap: 6px 14px;",
+    "  font-size: 12px;",
+    "  margin: 0;",
+    "}",
+    ".meta-label {",
+    "  color: #9ca3af;",
+    "  font-weight: 600;",
+    "}",
+    ".meta-value {",
+    "  color: #e5e7eb;",
+    "  word-break: break-all;",
+    "}",
+    ".message {",
+    "  margin: 0;",
+    "  padding: 14px;",
+    "  border-radius: 6px;",
+    "  background: #0d1017;",
+    "  border: 1px solid #262c3a;",
+    "  color: #fecaca;",
+    "  font-size: 13px;",
+    "  line-height: 1.55;",
+    "  white-space: pre-wrap;",
+    "  word-break: break-word;",
+    "  overflow-x: auto;",
+    "}",
+    ".footer {",
+    "  padding: 10px 18px;",
+    "  background: #10131a;",
+    "  border-top: 1px solid #232938;",
+    "  font-size: 11px;",
+    "  color: #9ca3af;",
+    "}"
+  ].join("\n");
+
+  function addMetaRow(container, label, value) {
+    if (!value) {
+      return;
+    }
+    var labelEl = document.createElement("span");
+    labelEl.className = "meta-label";
+    labelEl.textContent = label;
+    var valueEl = document.createElement("span");
+    valueEl.className = "meta-value";
+    valueEl.textContent = value;
+    container.appendChild(labelEl);
+    container.appendChild(valueEl);
+  }
+
+  function formatFiberIds(fiberIds) {
+    if (!Array.isArray(fiberIds) || fiberIds.length === 0) {
+      return "";
+    }
+    var parts = [];
+    for (var i = 0; i < fiberIds.length; i += 1) {
+      parts.push(String(fiberIds[i]));
+    }
+    return parts.join(", ");
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  if (typeof customElements !== "undefined" && !customElements.get(OVERLAY_TAG)) {
+    class CordisErrorOverlay extends HTMLElement {
+      constructor() {
+        super();
+        this._shadow = this.attachShadow({ mode: "open" });
+        this._onKeyDown = this._handleKeyDown.bind(this);
+      }
+
+      connectedCallback() {
+        window.addEventListener("keydown", this._onKeyDown);
+      }
+
+      disconnectedCallback() {
+        window.removeEventListener("keydown", this._onKeyDown);
+      }
+
+      _handleKeyDown(ev) {
+        if (ev && ev.key === "Escape") {
+          this.remove();
+        }
+      }
+
+      setError(err) {
+        var root = this._shadow;
+        clearNode(root);
+
+        var style = document.createElement("style");
+        style.textContent = OVERLAY_CSS;
+        root.appendChild(style);
+
+        var panel = document.createElement("div");
+        panel.className = "panel";
+        panel.setAttribute("role", "alertdialog");
+        panel.setAttribute("aria-modal", "true");
+        panel.setAttribute("aria-label", "Cordis HMR Error");
+
+        var header = document.createElement("div");
+        header.className = "header";
+
+        var titleGroup = document.createElement("div");
+        titleGroup.className = "title-group";
+
+        var phase = err && typeof err.phase === "string" && err.phase ? err.phase : "error";
+        var badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = phase;
+        titleGroup.appendChild(badge);
+
+        var pluginName =
+          err && typeof err.plugin_name === "string" && err.plugin_name
+            ? err.plugin_name
+            : "unknown plugin";
+        var title = document.createElement("h2");
+        title.className = "title";
+        title.textContent = "HMR Reload Failed: " + pluginName;
+        titleGroup.appendChild(title);
+
+        var dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.className = "dismiss";
+        dismissBtn.textContent = "Dismiss (Esc)";
+        var self = this;
+        dismissBtn.addEventListener("click", function () {
+          self.remove();
+        });
+
+        header.appendChild(titleGroup);
+        header.appendChild(dismissBtn);
+        panel.appendChild(header);
+
+        var body = document.createElement("div");
+        body.className = "body";
+
+        var meta = document.createElement("div");
+        meta.className = "meta";
+        addMetaRow(meta, "Phase", phase);
+        addMetaRow(meta, "Plugin", pluginName);
+        if (err && typeof err.path === "string" && err.path) {
+          addMetaRow(meta, "Path", err.path);
+        }
+        var fiberText = err ? formatFiberIds(err.fiber_ids) : "";
+        if (fiberText) {
+          addMetaRow(meta, "Fibers", fiberText);
+        }
+        body.appendChild(meta);
+
+        var msg = document.createElement("pre");
+        msg.className = "message";
+        msg.textContent =
+          err && typeof err.message === "string" && err.message
+            ? err.message
+            : "Hot reload failed.";
+        body.appendChild(msg);
+
+        panel.appendChild(body);
+
+        var footer = document.createElement("div");
+        footer.className = "footer";
+        footer.textContent =
+          "Save a fix to clear this overlay automatically, or press Esc to dismiss.";
+        panel.appendChild(footer);
+
+        root.appendChild(panel);
+      }
+    }
+
+    customElements.define(OVERLAY_TAG, CordisErrorOverlay);
+  }
+
+  function showOverlay(err) {
+    var existing = document.querySelector(OVERLAY_TAG);
+    var overlay = existing || document.createElement(OVERLAY_TAG);
+    if (typeof overlay.setError === "function") {
+      overlay.setError(err);
+    }
+    if (!existing) {
+      var mountTarget = document.body || document.documentElement;
+      if (mountTarget) {
+        mountTarget.appendChild(overlay);
+      }
+    }
+  }
+
+  function clearOverlay() {
+    var existing = document.querySelector(OVERLAY_TAG);
+    if (existing) {
+      existing.remove();
+    }
+  }
+
+  function parsePayload(raw) {
+    try {
+      return JSON.parse(raw);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  if (typeof EventSource === "undefined") {
+    return;
+  }
+
+  var source = new EventSource(EVENTS_URL);
+
+  source.addEventListener("failed", function (ev) {
+    var payload = parsePayload(ev.data);
+    if (!payload || !payload.event) {
+      return;
+    }
+    var err = payload.event.error || payload.event;
+    if (err && !err.path && typeof payload.event.path === "string") {
+      err = {
+        phase: err.phase,
+        plugin_name: err.plugin_name,
+        path: payload.event.path,
+        message: err.message,
+        fiber_ids: err.fiber_ids
+      };
+    }
+    showOverlay(err);
+  });
+
+  source.addEventListener("reloaded", function () {
+    clearOverlay();
+  });
+
+  source.addEventListener("full-reload", function () {
+    window.location.reload();
+  });
+})();
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_js_uses_shadow_dom_eventsource_and_zero_unsafe_dom_or_regex() {
+        assert!(HMR_CLIENT_JS.contains("cordis-error-overlay"));
+        assert!(HMR_CLIENT_JS.contains("attachShadow"));
+        assert!(HMR_CLIENT_JS.contains("EventSource"));
+        assert!(HMR_CLIENT_JS.contains("/hmr/events"));
+        assert!(HMR_CLIENT_JS.contains("window.location.reload()"));
+        assert!(HMR_CLIENT_JS.contains("Escape"));
+        assert!(HMR_CLIENT_JS.contains("textContent"));
+
+        // Verify all structured ReloadError fields are handled.
+        for field in ["phase", "plugin_name", "path", "message", "fiber_ids"] {
+            assert!(
+                HMR_CLIENT_JS.contains(field),
+                "expected HMR client JS to render ReloadError field: {field}"
+            );
+        }
+
+        // Security guardrails: zero innerHTML/XSS sinks and zero regular expressions.
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "RegExp",
+        ] {
+            assert!(
+                !HMR_CLIENT_JS.contains(forbidden),
+                "HMR client JS must not contain forbidden API: {forbidden}"
+            );
+        }
+    }
+}
