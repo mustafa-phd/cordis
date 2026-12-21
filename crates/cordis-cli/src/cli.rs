@@ -7,7 +7,7 @@ pub(crate) use options::resolve_env_log_filter_spec;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use options::resolve_env_log_format;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(unused_imports)]
 pub(crate) use options::resolve_env_log_format_from;
 pub use types::{

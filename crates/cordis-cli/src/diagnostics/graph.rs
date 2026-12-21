@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_config_core::{ConfigValue, GROUP_NAME, parse_yaml};
 use cordis_core::{Component, Context, DependencyGraphSnapshot, EffectOutput};
 
-use super::check::looks_like_plugin_file_path;
+use super::check::push_unique_plugin;
 #[cfg(not(target_arch = "wasm32"))]
-use super::check::{collect_plugin_paths, push_unique_plugin, resolve_plugin_disk_path};
+use super::check::{collect_plugin_paths, looks_like_plugin_file_path, resolve_plugin_disk_path};
 use super::service_validation::strip_plugin_instance_suffix;
 use crate::cli::GraphFormat;
 use crate::config::EnvLoadOptions;
