@@ -29,7 +29,9 @@ use cordis_wasm_host::{
 #[cfg(feature = "http")]
 use cordis_http::{Http, HttpConfig, RedirectMode, RetryConfig, validate_http_config};
 #[cfg(feature = "http")]
-use cordis_wasm_host::{SERVICE_HTTP, http_client_rpc_service};
+use cordis_wasm_host::{
+    SERVICE_HTTP, WasmHttpPolicy, http_client_rpc_service, http_client_rpc_service_with_policy,
+};
 
 #[cfg(feature = "timer")]
 use cordis_timer::{CancellationScope, TimerService};
@@ -114,6 +116,7 @@ pub fn register_wasm_rpc_bridges(
     env_allow: &[String],
     env_map: Option<Arc<BTreeMap<String, String>>>,
     preload_inject: &[String],
+    allow_loopback_http: bool,
     server_route_registry: ServerRouteRegistry,
 ) -> Result<WasmRpcBridges, CoreError> {
     // 1. Logger RPC bridge.
@@ -167,9 +170,18 @@ pub fn register_wasm_rpc_bridges(
                 Arc::new(Http::register(&isolated, HttpConfig::default())?)
             }
         };
-        let http_svc = Arc::new(http_client_rpc_service(http));
+        let http_svc = if allow_loopback_http {
+            Arc::new(http_client_rpc_service_with_policy(
+                http,
+                WasmHttpPolicy::default().with_allow_loopback(true),
+            ))
+        } else {
+            Arc::new(http_client_rpc_service(http))
+        };
         ctx.provide_named(SERVICE_HTTP, http_svc)?;
     }
+    #[cfg(not(feature = "http"))]
+    let _ = allow_loopback_http;
 
     // 5. Server RPC bridge: coupled to @cordisjs/server's lifecycle; also provided on root ctx
     //    if explicitly requested via `--wasm-inject server` before declarative config loads.

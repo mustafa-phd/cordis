@@ -18,7 +18,9 @@ use serde::Serialize;
 use crate::cli::{
     CORDIS_VERSION, CheckOptions, DoctorOptions, InfoOptions, resolve_env_log_filter_spec,
 };
-use crate::config::{DEFAULT_WASM_BUILD_TARGET, WorkerConfig, validate_wasm_plugin_path};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::config::DEFAULT_WASM_BUILD_TARGET;
+use crate::config::{WorkerConfig, validate_wasm_plugin_path};
 
 /// Expected 4-byte WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC_HEADER: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];

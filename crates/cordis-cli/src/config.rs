@@ -456,6 +456,10 @@ pub struct WorkerConfig {
     /// Defaults to `false` (strict ML-DSA-65 signature verification).
     #[serde(default)]
     pub allow_unsigned_wasm: bool,
+    /// Opt-in flag allowing preloaded `--wasm-inject http` bridges to reach loopback
+    /// addresses (e.g. `127.0.0.1`). Defaults to `false` (strict SSRF loopback blocking).
+    #[serde(default)]
+    pub allow_loopback_http: bool,
     /// File paths to trusted ML-DSA-65 public keys or `postcard` trust bundles.
     #[serde(default)]
     pub trust_keys: Vec<String>,
@@ -475,6 +479,7 @@ impl Default for WorkerConfig {
             env_allow: Vec::new(),
             plugin_builds: Vec::new(),
             allow_unsigned_wasm: false,
+            allow_loopback_http: false,
             trust_keys: Vec::new(),
         }
     }

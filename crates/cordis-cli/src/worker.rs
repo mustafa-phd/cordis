@@ -203,6 +203,7 @@ impl NativeRuntime {
             &config.env_allow,
             shared_env_map.clone(),
             &config.wasm_inject,
+            config.allow_loopback_http,
             server_route_registry.clone(),
         )
         .map_err(|err| {

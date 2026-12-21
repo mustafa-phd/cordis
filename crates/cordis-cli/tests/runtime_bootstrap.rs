@@ -1981,10 +1981,19 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
             "/big",
             std::sync::Arc::new(|_req, _res, _next| {
                 Box::pin(async move {
-                    Ok(Some(cordis_server::HttpResponseData::text(
-                        200,
-                        "A".repeat(4096),
-                    )))
+                    // Deterministic low-compressibility 4096-byte ASCII payload so gzip
+                    // compression stays well under the 100x expansion-ratio guard and
+                    // `http_client_rpc_service` exercises its `max_payload_bytes` check.
+                    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+                    let body: String = (0..4096)
+                        .map(|_| {
+                            state = state
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
+                            (b'!' + ((state >> 33) % 94) as u8) as char
+                        })
+                        .collect();
+                    Ok(Some(cordis_server::HttpResponseData::text(200, body)))
                 })
             }),
             cordis_server::RouteOptions::default(),
@@ -2118,46 +2127,23 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
         "expected loopback SSRF denial, got: {dup_ssrf_err}"
     );
 
-    // 3c. With an explicit loopback-allowing WasmHttpPolicy and manifest `allowed_outbound_hosts`,
-    //     verify duplicate headers are preserved AND `max_payload_bytes` is enforced while streaming.
-    let loopback_ctx = cordis_core::Context::new();
-    let loopback_http = std::sync::Arc::new(
-        cordis_http::Http::register(&loopback_ctx, cordis_http::HttpConfig::default()).unwrap(),
-    );
-    let loopback_policy = cordis_wasm_host::WasmHttpPolicy::default().with_allow_loopback(true);
-    let loopback_rpc = std::sync::Arc::new(cordis_wasm_host::http_client_rpc_service_with_policy(
-        loopback_http,
-        loopback_policy,
-    ));
-    loopback_ctx
-        .provide_named(cordis_wasm_host::SERVICE_HTTP, loopback_rpc)
-        .unwrap();
-
-    let loopback_loader =
-        cordis_wasm_host::WasmPluginLoader::new(cordis_wasm_host::WasmResourceLimits::default())
-            .unwrap()
-            .with_trust_policy(cordis_wasm_host::WasmTrustPolicy::AllowUnsigned);
-    let dup_bytes = std::fs::read(&http_dup_wasm).unwrap();
-    let dup_compiled = loopback_loader
-        .compile_bytes("http-dup", &dup_bytes)
-        .unwrap();
-    let dup_observer = cordis_wasm_host::WasmPluginObserver::new();
-    let dup_component = loopback_loader
-        .into_component_with_manifest(dup_compiled, &dup_manifest, Some(dup_observer.clone()))
-        .unwrap();
-    let dup_fiber = loopback_ctx
-        .use_component_with(
-            dup_component,
-            std::sync::Arc::new(cordis_wasm_host::WasmPluginConfig::empty()),
-            cordis_core::FiberOptions::default(),
-        )
-        .unwrap();
-    if let cordis_core::FiberSnapshot::Failed { reason } = dup_fiber.settle().await {
-        panic!(
-            "http_dup should succeed when loopback policy and manifest host allowlist match: {reason}"
-        );
-    }
-    let dup_resp: cordis_wasm_host::HttpRpcResponse = dup_observer
+    // 3c. With opt-in `allow_loopback_http: true` and explicit manifest `allowed_outbound_hosts`,
+    //     verify duplicate headers are preserved AND `max_payload_bytes` is enforced via NativeRuntime.
+    let dup_ws_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./empty.yml".to_owned(),
+        wasm_plugins: vec!["./http_dup.wasm".to_owned()],
+        wasm_manifests: vec!["./http_dup.manifest.json".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        allow_loopback_http: true,
+        ..WorkerConfig::default()
+    };
+    let dup_rt = NativeRuntime::boot(&dup_ws_cfg, &logger)
+        .await
+        .expect("http_dup should succeed with allow_loopback_http and allowed_outbound_hosts");
+    let dup_resp: cordis_wasm_host::HttpRpcResponse = dup_rt.preloaded_plugins()[0]
+        .observer
         .latest_handle()
         .unwrap()
         .decode_init_output()
@@ -2168,6 +2154,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
         echoed.contains("first") && echoed.contains("second"),
         "http_client_rpc_service must preserve duplicate request headers, got: {echoed:?}"
     );
+    dup_rt.shutdown(None).await;
 
     // Run http_big with a tiny max_payload_bytes manifest (256 bytes) against 4096-byte response -> must fail!
     let tiny_manifest = cordis_wasm_host::WasmPluginManifest::new("http-big")
@@ -2177,34 +2164,33 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
             max_payload_bytes: Some(256),
             ..Default::default()
         });
-    let big_bytes = std::fs::read(&http_big_wasm).unwrap();
-    let big_compiled = loopback_loader
-        .compile_bytes("http-big", &big_bytes)
-        .unwrap();
-    let big_observer = cordis_wasm_host::WasmPluginObserver::new();
-    let big_component = loopback_loader
-        .into_component_with_manifest(big_compiled, &tiny_manifest, Some(big_observer))
-        .unwrap();
-    let big_fiber = loopback_ctx
-        .use_component_with(
-            big_component,
-            std::sync::Arc::new(cordis_wasm_host::WasmPluginConfig::empty()),
-            cordis_core::FiberOptions::default(),
-        )
-        .unwrap();
-    let big_err = match big_fiber.settle().await {
-        cordis_core::FiberSnapshot::Failed { reason } => reason,
-        other => {
-            panic!(
-                "oversized upstream HTTP body must be rejected by http_client_rpc_service, got: {other:?}"
-            );
+    let tiny_manifest_path = ws.path().join("http_big.manifest.json");
+    std::fs::write(
+        &tiny_manifest_path,
+        serde_json::to_string(&tiny_manifest).unwrap(),
+    )
+    .unwrap();
+    let big_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./empty.yml".to_owned(),
+        wasm_plugins: vec!["./http_big.wasm".to_owned()],
+        wasm_manifests: vec!["./http_big.manifest.json".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        allow_loopback_http: true,
+        ..WorkerConfig::default()
+    };
+    let big_err = match NativeRuntime::boot(&big_cfg, &logger).await {
+        Ok(rt) => {
+            rt.shutdown(None).await;
+            panic!("oversized upstream HTTP body must be rejected by http_client_rpc_service");
         }
+        Err(err) => err.to_string(),
     };
     assert!(
         big_err.contains("max_payload_bytes"),
         "expected max_payload_bytes error, got: {big_err}"
     );
-    let _ = loopback_ctx.fiber().dispose().await;
 
     runtime.shutdown(None).await;
 }
