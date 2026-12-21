@@ -33,7 +33,7 @@ ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 sonic-rs = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 webpki-roots = { workspace = true }
 
 [target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]

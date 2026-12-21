@@ -95,11 +95,13 @@ impl Http {
         ctx.fiber().effect(
             move || {
                 let s = Arc::clone(&shared_dispose);
-                Ok(EffectOutput::sync(move || {
-                    s.builtin_fetch_hook_active.store(false, Ordering::Release);
-                    write(&s.proxy_cache).clear();
-                    s.transport.close();
-                    Ok(())
+                Ok(EffectOutput::async_disposer(move || {
+                    Box::pin(async move {
+                        s.builtin_fetch_hook_active.store(false, Ordering::Release);
+                        write(&s.proxy_cache).clear();
+                        s.transport.close_async().await;
+                        Ok(())
+                    })
                 }))
             },
             Some("ctx.std.http.transport"),
