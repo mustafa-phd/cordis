@@ -76,6 +76,16 @@ impl HttpError {
         Self::new(400, Some("Invalid JSON body")).with_code("INVALID_JSON")
     }
 
+    /// Creates a `400 Invalid form body` error with code `INVALID_FORM`.
+    pub fn invalid_form() -> Self {
+        Self::new(400, Some("Invalid form body")).with_code("INVALID_FORM")
+    }
+
+    /// Creates a `415 Unsupported Media Type` error with code `UNSUPPORTED_MEDIA_TYPE`.
+    pub fn unsupported_media_type() -> Self {
+        Self::new(415, Some("Unsupported Media Type")).with_code("UNSUPPORTED_MEDIA_TYPE")
+    }
+
     /// Attaches a machine-readable error code.
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
         self.code = Some(code.into());
