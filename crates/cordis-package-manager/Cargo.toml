@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cordis-core = { path = "../cordis-core" }
 postcard = { workspace = true }
 serde = { workspace = true }
 sha2 = "0.10"

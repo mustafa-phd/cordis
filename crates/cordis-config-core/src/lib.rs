@@ -24,8 +24,8 @@ pub use isolate::{
 };
 pub use journal::{
     ChangeValue, Conflict, FlatEntry, Journal, JournalRecord, ParentTarget, apply_changes,
-    apply_journal, detach, diff_options, find_entry, flatten, merge_journal, merge_records, place,
-    reconcile,
+    apply_journal, apply_journal_with_ledger, detach, diff_options, find_entry, flatten,
+    merge_journal, merge_records, place, reconcile,
 };
 pub use json::dump_json;
 pub use patch::{

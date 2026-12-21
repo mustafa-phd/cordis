@@ -16,6 +16,7 @@ pub mod events;
 pub mod fiber;
 pub mod http_envelope;
 pub mod http_util;
+pub mod integrity;
 pub mod lock;
 pub mod reflect;
 pub mod scheduler;
@@ -53,6 +54,13 @@ pub use http_util::{
     HOP_BY_HOP_HEADERS, collect_blocked_headers, collect_connection_tokens, decode_percent_lenient,
     decode_percent_strict, decode_query_component, hex_nibble, is_scheme_only,
     is_valid_header_value, is_valid_http_token,
+};
+pub use integrity::{
+    BLAKE3_HASH_LEN, Blake3Hash, Blake3Hasher, HashChain, IntegrityError, IntegrityLedger,
+    LedgerEntry, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN,
+    ML_DSA_65_SEED_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65PublicKey,
+    MlDsa65SecretKey, MlDsa65Signature, blake3_derive_key, blake3_hash, blake3_hash_postcard,
+    blake3_hash_slices, blake3_keyed_hash,
 };
 pub use reflect::{
     CheckFn, Located, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate,

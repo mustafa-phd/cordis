@@ -22,6 +22,8 @@ overflow-checks = true
 panic = "unwind"
 
 [workspace.dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"] }
 tokio = "1.54.2"
 serde = { version = "1.0.230", features = ["derive"] }
 futures-util = "0.3.34"

@@ -8,11 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+blake3 = { workspace = true }
+fips204 = { workspace = true }
 futures-util = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fips204 = { workspace = true, features = ["default-rng"] }
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

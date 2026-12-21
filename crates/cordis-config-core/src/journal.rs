@@ -1,8 +1,24 @@
 use std::collections::HashMap;
 
+use cordis_core::integrity::{
+    Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, blake3_hash_postcard,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, deep_equal};
+
+const JOURNAL_PAYLOAD_DOMAIN: &[u8] = b"cordis:config:journal:v1\0";
+
+fn hash_journal_payload<T: Serialize>(kind: &str, payload: &T) -> Blake3Hash {
+    let mut hasher = Blake3Hasher::new();
+    hasher
+        .update(JOURNAL_PAYLOAD_DOMAIN)
+        .update_len_prefixed(kind.as_bytes());
+    if let Ok(digest) = blake3_hash_postcard(payload) {
+        hasher.update(digest.as_bytes());
+    }
+    hasher.finalize()
+}
 
 /// Target parent group for an upsert journal record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,11 +72,13 @@ pub enum JournalRecord {
     },
 }
 
-/// Insertion-ordered journal mapping entry id -> `JournalRecord`.
+/// Insertion-ordered journal mapping entry id -> `JournalRecord`, backed by a
+/// BLAKE3 hash-chained [`IntegrityLedger`] of transitions.
 #[derive(Debug, Clone, Default)]
 pub struct Journal {
     pub entries: Vec<(String, JournalRecord)>,
     index: HashMap<String, usize>,
+    ledger: IntegrityLedger,
 }
 
 impl PartialEq for Journal {
@@ -75,8 +93,9 @@ impl Serialize for Journal {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("Journal", 1)?;
+        let mut state = serializer.serialize_struct("Journal", 2)?;
         state.serialize_field("entries", &self.entries)?;
+        state.serialize_field("ledger", &self.ledger)?;
         state.end()
     }
 }
@@ -90,11 +109,23 @@ impl<'de> Deserialize<'de> for Journal {
         #[serde(rename = "Journal")]
         struct JournalWire {
             entries: Vec<(String, JournalRecord)>,
+            ledger: IntegrityLedger,
         }
         let wire = JournalWire::deserialize(deserializer)?;
+        wire.ledger.verify().map_err(|err| {
+            serde::de::Error::custom(format!(
+                "journal integrity ledger verification failed: {err}"
+            ))
+        })?;
+        if !wire.entries.is_empty() && wire.ledger.is_empty() {
+            return Err(serde::de::Error::custom(
+                "journal integrity ledger verification failed: non-empty journal has empty ledger",
+            ));
+        }
         let mut journal = Self {
             entries: wire.entries,
             index: HashMap::new(),
+            ledger: wire.ledger,
         };
         journal.rebuild_index();
         Ok(journal)
@@ -106,7 +137,50 @@ impl Journal {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            ledger: IntegrityLedger::new(),
         }
+    }
+
+    /// Borrow the verifiable BLAKE3 hash-chain ledger recording journal transitions.
+    #[inline]
+    pub fn ledger(&self) -> &IntegrityLedger {
+        &self.ledger
+    }
+
+    /// Return the current BLAKE3 head digest of the journal's integrity ledger in O(1) time.
+    #[inline]
+    pub fn ledger_head(&self) -> Blake3Hash {
+        self.ledger.head()
+    }
+
+    /// Verify the journal's BLAKE3 hash-chain ledger in O(n) time.
+    pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
+        self.ledger.verify()?;
+        if !self.entries.is_empty() && self.ledger.is_empty() {
+            return Err(IntegrityError::Serialization(
+                "non-empty journal has empty integrity ledger".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Serialize this journal (including its BLAKE3 hash-chain ledger) to binary `postcard`.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+        postcard::to_allocvec(self).map_err(|err| IntegrityError::Serialization(err.to_string()))
+    }
+
+    /// Deserialize a journal from binary `postcard` bytes, rejecting trailing bytes or
+    /// any tampered/broken BLAKE3 hash chain.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
+        let (journal, trailing): (Self, &[u8]) = postcard::take_from_bytes(bytes)
+            .map_err(|err| IntegrityError::Serialization(err.to_string()))?;
+        if !trailing.is_empty() {
+            return Err(IntegrityError::Serialization(
+                "unexpected trailing bytes after journal".to_string(),
+            ));
+        }
+        journal.verify_ledger()?;
+        Ok(journal)
     }
 
     fn rebuild_index(&mut self) {
@@ -129,6 +203,7 @@ impl Journal {
 
     pub fn set(&mut self, id: impl Into<String>, record: JournalRecord) {
         let id = id.into();
+        let payload_hash = hash_journal_payload("journal.set", &(&id, &record));
         if let Some(&pos) = self.index.get(&id) {
             self.entries[pos].1 = record;
         } else {
@@ -136,6 +211,7 @@ impl Journal {
             self.index.insert(id.clone(), pos);
             self.entries.push((id, record));
         }
+        self.ledger.append("journal.set", payload_hash);
     }
 
     pub fn delete(&mut self, id: &str) -> bool {
@@ -148,6 +224,8 @@ impl Journal {
                 *slot = idx;
             }
         }
+        let payload_hash = hash_journal_payload("journal.delete", &id);
+        self.ledger.append("journal.delete", payload_hash);
         true
     }
 
@@ -802,6 +880,23 @@ where
     warnings
 }
 
+/// Overlay `journal` onto `data` in place, verifying the journal's integrity ledger first
+/// and appending a BLAKE3 hash-chained `"journal.apply"` transition to the ledger in O(1).
+pub fn apply_journal_with_ledger<F>(
+    data: &mut Vec<ConfigValue>,
+    journal: &mut Journal,
+    filter: F,
+) -> Result<Vec<DiagnosticWarning>, IntegrityError>
+where
+    F: FnMut(&str, Option<&str>) -> bool,
+{
+    journal.verify_ledger()?;
+    let warnings = apply_journal(data, journal, filter);
+    let payload_hash = hash_journal_payload("journal.apply", &(&*data, &warnings));
+    journal.ledger.append("journal.apply", payload_hash);
+    Ok(warnings)
+}
+
 /// Three-way reconciliation of a journal against a new file state. The file
 /// wins every conflict: conflicting keys are dropped from the journal so that
 /// the tree follows the file, and each drop is reported.
@@ -951,5 +1046,146 @@ where
 
     journal.entries = next_entries;
     journal.rebuild_index();
+    let payload_hash = hash_journal_payload("journal.reconcile", &(&journal.entries, &conflicts));
+    journal.ledger.append("journal.reconcile", payload_hash);
     conflicts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cordis_core::integrity::LedgerEntry;
+
+    fn sample_entry(id: &str, port: i64) -> ConfigValue {
+        ConfigValue::object(vec![
+            ("id".to_string(), ConfigValue::String(id.to_string())),
+            ("name".to_string(), ConfigValue::String(format!("./{id}"))),
+            (
+                "config".to_string(),
+                ConfigValue::object(vec![("port".to_string(), ConfigValue::Int(port))]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn journal_records_hash_chained_transitions_and_round_trips() {
+        let mut journal = Journal::new();
+        assert!(journal.ledger().is_empty());
+        assert_eq!(journal.ledger_head(), Blake3Hash::ZERO);
+
+        journal.set(
+            "a",
+            JournalRecord::Upsert {
+                created: false,
+                parent: ParentTarget::Unchanged,
+                position: None,
+                changes: vec![("disabled".into(), ChangeValue::Set(ConfigValue::Bool(true)))],
+            },
+        );
+        let h0 = journal.ledger_head();
+        assert_ne!(h0, Blake3Hash::ZERO);
+        assert_eq!(journal.ledger().len(), 1);
+        assert_eq!(journal.ledger().get(0).unwrap().kind, "journal.set");
+
+        journal.set("b", JournalRecord::Remove);
+        let h1 = journal.ledger_head();
+        assert_ne!(h1, h0);
+        assert_eq!(journal.ledger().len(), 2);
+        assert_eq!(journal.ledger().get(1).unwrap().prev_hash, h0);
+
+        assert!(journal.delete("b"));
+        let h2 = journal.ledger_head();
+        assert_eq!(journal.ledger().len(), 3);
+        assert_eq!(journal.ledger().get(2).unwrap().kind, "journal.delete");
+        assert_eq!(journal.ledger().get(2).unwrap().prev_hash, h1);
+
+        // Deleting a non-existent entry does not append a ledger entry.
+        assert!(!journal.delete("missing"));
+        assert_eq!(journal.ledger().len(), 3);
+        assert_eq!(journal.ledger_head(), h2);
+
+        // apply_journal_with_ledger appends a hash-chained apply transition.
+        let mut data = vec![sample_entry("a", 80)];
+        let warnings = apply_journal_with_ledger(&mut data, &mut journal, |_, _| true).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(journal.ledger().len(), 4);
+        assert_eq!(journal.ledger().get(3).unwrap().kind, "journal.apply");
+        assert_eq!(journal.ledger().get(3).unwrap().prev_hash, h2);
+        let h3 = journal.ledger_head();
+
+        // reconcile appends a hash-chained reconcile transition.
+        let base_flat = flatten(&[sample_entry("a", 80)]);
+        let theirs_flat = flatten(&[sample_entry("a", 80)]);
+        let conflicts = reconcile(&mut journal, &base_flat, &theirs_flat, |_, _| true);
+        assert!(conflicts.is_empty());
+        assert_eq!(journal.ledger().len(), 5);
+        assert_eq!(journal.ledger().get(4).unwrap().kind, "journal.reconcile");
+        assert_eq!(journal.ledger().get(4).unwrap().prev_hash, h3);
+
+        assert!(journal.verify_ledger().is_ok());
+
+        // Postcard round-trip preserves entries and verified ledger.
+        let bytes = journal.to_postcard().unwrap();
+        let restored = Journal::from_postcard(&bytes).unwrap();
+        assert_eq!(restored, journal);
+        assert_eq!(restored.ledger(), journal.ledger());
+        assert_eq!(restored.ledger_head(), journal.ledger_head());
+
+        // Standard postcard::from_bytes also verifies the chain.
+        let restored_std: Journal = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(restored_std.ledger_head(), journal.ledger_head());
+    }
+
+    #[test]
+    fn journal_deserialization_rejects_tampered_or_broken_chains() {
+        #[derive(Serialize)]
+        struct RawJournalWire {
+            entries: Vec<(String, JournalRecord)>,
+            ledger: IntegrityLedger,
+        }
+
+        let mut journal = Journal::new();
+        journal.set("a", JournalRecord::Remove);
+        journal.set("b", JournalRecord::Remove);
+
+        // 1. Tampered entry_hash
+        let mut bad_entries = journal.ledger().entries().to_vec();
+        bad_entries[0].entry_hash = Blake3Hash::from_bytes([0xFF; 32]);
+        let wire = RawJournalWire {
+            entries: journal.entries.clone(),
+            ledger: IntegrityLedger::from_entries_unverified(bad_entries),
+        };
+        let raw = postcard::to_allocvec(&wire).unwrap();
+        assert!(postcard::from_bytes::<Journal>(&raw).is_err());
+        assert!(Journal::from_postcard(&raw).is_err());
+
+        // 2. Tampered payload_hash with recomputed entry_hash (breaks link at entry 1)
+        let mut broken_link = journal.ledger().entries().to_vec();
+        broken_link[0].payload_hash = Blake3Hash::from_bytes([0xAA; 32]);
+        broken_link[0].entry_hash = LedgerEntry::compute_entry_hash(
+            broken_link[0].seq,
+            &broken_link[0].prev_hash,
+            &broken_link[0].payload_hash,
+            &broken_link[0].kind,
+        );
+        let wire = RawJournalWire {
+            entries: journal.entries.clone(),
+            ledger: IntegrityLedger::from_entries_unverified(broken_link),
+        };
+        let raw = postcard::to_allocvec(&wire).unwrap();
+        assert!(postcard::from_bytes::<Journal>(&raw).is_err());
+
+        // 3. Stripped ledger on non-empty journal
+        let wire = RawJournalWire {
+            entries: journal.entries.clone(),
+            ledger: IntegrityLedger::new(),
+        };
+        let raw = postcard::to_allocvec(&wire).unwrap();
+        assert!(postcard::from_bytes::<Journal>(&raw).is_err());
+
+        // 4. Trailing bytes rejected by from_postcard
+        let mut valid_bytes = journal.to_postcard().unwrap();
+        valid_bytes.push(0x42);
+        assert!(Journal::from_postcard(&valid_bytes).is_err());
+    }
 }
