@@ -70,6 +70,7 @@ impl TimerService {
         let initial_next_run = schedule.next_utc_millis_after(start_utc_ms);
         let kind = NamedTimerKind::Cron {
             expression: schedule.expression().to_owned(),
+            utc_offset_secs: schedule.utc_offset_secs(),
         };
         let (generation, next_run_atom) =
             self.reserve_named_slot(name.clone(), kind, initial_next_run, policy)?;
@@ -96,6 +97,23 @@ impl TimerService {
         F: Fn() + Send + Sync + 'static,
     {
         let schedule = CronSchedule::parse(expr)?;
+        self.named_cron_cb(name, schedule, policy, callback)
+    }
+
+    /// Parse `expr` with a validated fixed `utc_offset_secs` as a [`CronSchedule`] and register
+    /// a named recurring cron job.
+    pub fn named_cron_expr_with_offset_cb<F>(
+        &self,
+        name: impl Into<String>,
+        expr: &str,
+        utc_offset_secs: i32,
+        policy: ConflictPolicy,
+        callback: F,
+    ) -> Result<TimerHandle, NamedTimerError>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let schedule = CronSchedule::parse_with_offset(expr, utc_offset_secs)?;
         self.named_cron_cb(name, schedule, policy, callback)
     }
 

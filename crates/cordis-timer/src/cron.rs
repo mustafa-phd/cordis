@@ -21,6 +21,11 @@ use serde::{Deserialize, Serialize};
 const SECS_PER_DAY: i64 = 86_400;
 const MILLIS_PER_SEC: i64 = 1_000;
 
+/// Minimum supported fixed UTC offset in seconds (`-12:00`).
+pub const MIN_UTC_OFFSET_SECS: i32 = -43_200;
+/// Maximum supported fixed UTC offset in seconds (`+14:00`).
+pub const MAX_UTC_OFFSET_SECS: i32 = 50_400;
+
 /// A field position within a cron expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CronField {
@@ -76,6 +81,14 @@ pub enum CronError {
     /// The month and day-of-month combination can never occur on the Gregorian calendar
     /// (for example, February 30 or April 31).
     ImpossibleDate,
+    /// The UTC offset (in seconds) was outside the allowed range (`-43200..=50400`).
+    UtcOffsetOutOfRange {
+        offset_secs: i32,
+        min: i32,
+        max: i32,
+    },
+    /// A UTC offset string could not be parsed (expected `Z`, `UTC`, `±HH:MM`, `±HHMM`, or `±HH`).
+    InvalidUtcOffset(String),
 }
 
 impl CronError {
@@ -116,6 +129,15 @@ impl fmt::Display for CronError {
             Self::ImpossibleDate => {
                 f.write_str("cron month and day-of-month combination can never occur")
             }
+            Self::UtcOffsetOutOfRange {
+                offset_secs,
+                min,
+                max,
+            } => write!(
+                f,
+                "UTC offset {offset_secs}s out of range (expected {min}..={max})"
+            ),
+            Self::InvalidUtcOffset(raw) => write!(f, "invalid UTC offset '{raw}'"),
         }
     }
 }
@@ -142,6 +164,8 @@ pub struct CronSchedule {
     dom_wildcard: bool,
     /// Whether the raw day-of-week field was an unrestricted wildcard (`*`).
     dow_wildcard: bool,
+    /// Validated fixed UTC offset in seconds (`-43200..=50400`, default `0`).
+    utc_offset_secs: i32,
 }
 
 impl CronSchedule {
@@ -164,6 +188,48 @@ impl CronSchedule {
         Ok(schedule)
     }
 
+    /// Parses a 5-field, 6-field, or `@` preset cron expression with a validated fixed UTC offset (in seconds).
+    pub fn parse_with_offset(expr: &str, utc_offset_secs: i32) -> Result<Self, CronError> {
+        Self::parse(expr)?.with_utc_offset(utc_offset_secs)
+    }
+
+    /// Parses a cron expression with an ASCII UTC offset string (`Z`, `UTC`, `±HH:MM`, `±HHMM`, or `±HH`).
+    pub fn parse_with_offset_str(expr: &str, utc_offset: &str) -> Result<Self, CronError> {
+        Self::parse(expr)?.with_utc_offset_str(utc_offset)
+    }
+
+    /// Returns a copy of this schedule configured with a validated fixed UTC offset in seconds.
+    pub fn with_utc_offset(mut self, utc_offset_secs: i32) -> Result<Self, CronError> {
+        validate_utc_offset_secs(utc_offset_secs)?;
+        self.utc_offset_secs = utc_offset_secs;
+        Ok(self)
+    }
+
+    /// Returns a copy of this schedule configured with a validated fixed UTC offset in minutes.
+    pub fn with_utc_offset_minutes(self, utc_offset_minutes: i32) -> Result<Self, CronError> {
+        let fallback = if utc_offset_minutes < 0 {
+            i32::MIN
+        } else {
+            i32::MAX
+        };
+        self.with_utc_offset(utc_offset_minutes.checked_mul(60).unwrap_or(fallback))
+    }
+
+    /// Returns a copy of this schedule configured with a parsed ASCII UTC offset string.
+    pub fn with_utc_offset_str(self, utc_offset: &str) -> Result<Self, CronError> {
+        self.with_utc_offset(parse_utc_offset(utc_offset)?)
+    }
+
+    /// Parses an ASCII UTC offset string (`Z`, `UTC`, `±HH:MM`, `±HHMM`, or `±HH`) into seconds.
+    pub fn parse_utc_offset(raw: &str) -> Result<i32, CronError> {
+        parse_utc_offset(raw)
+    }
+
+    /// Returns the configured fixed UTC offset in seconds (`-43200..=50400`).
+    pub const fn utc_offset_secs(&self) -> i32 {
+        self.utc_offset_secs
+    }
+
     /// Returns the original trimmed cron expression string.
     pub fn expression(&self) -> &str {
         &self.expression
@@ -181,8 +247,11 @@ impl CronSchedule {
 
     /// Returns `true` if the given UTC Unix epoch timestamp (in seconds) matches this schedule.
     pub fn matches_utc_secs(&self, unix_secs: i64) -> bool {
-        let days = unix_secs.div_euclid(SECS_PER_DAY);
-        let sod = unix_secs.rem_euclid(SECS_PER_DAY) as u32;
+        let Some(local_secs) = unix_secs.checked_add(i64::from(self.utc_offset_secs)) else {
+            return false;
+        };
+        let days = local_secs.div_euclid(SECS_PER_DAY);
+        let sod = local_secs.rem_euclid(SECS_PER_DAY) as u32;
         let hour = (sod / 3600) as u8;
         let minute = ((sod % 3600) / 60) as u8;
         let second = (sod % 60) as u8;
@@ -207,7 +276,8 @@ impl CronSchedule {
     ///
     /// Runs in O(1) time using integer bitmasks and constant-time civil-date arithmetic.
     pub fn next_utc_secs_after(&self, after_unix_secs: i64) -> Option<i64> {
-        let start_secs = after_unix_secs.checked_add(1)?;
+        let offset = i64::from(self.utc_offset_secs);
+        let start_secs = after_unix_secs.checked_add(1)?.checked_add(offset)?;
         let first_sec = self.first_second()?;
         let first_min = self.first_minute()?;
         let first_hour = self.first_hour()?;
@@ -225,7 +295,7 @@ impl CronSchedule {
             if let Some((h, m, s)) =
                 self.next_time_on_same_day(hour, minute, second, first_min, first_sec)
             {
-                return compose_utc_secs(days, h, m, s);
+                return compose_utc_secs(days, h, m, s)?.checked_sub(offset);
             }
             days.checked_add(1)?
         } else {
@@ -247,7 +317,8 @@ impl CronSchedule {
                 let day_mask = self.effective_day_mask(y, m);
                 if let Some(d) = next_set_bit_u32(day_mask, d_cursor) {
                     let target_days = days_from_civil(y, m, d);
-                    return compose_utc_secs(target_days, first_hour, first_min, first_sec);
+                    return compose_utc_secs(target_days, first_hour, first_min, first_sec)?
+                        .checked_sub(offset);
                 }
                 m_cursor = m + 1;
             }
@@ -417,7 +488,54 @@ fn parse_fields(expr: &str) -> Result<CronSchedule, CronError> {
         day_of_week,
         dom_wildcard,
         dow_wildcard,
+        utc_offset_secs: 0,
     })
+}
+
+#[inline]
+fn validate_utc_offset_secs(offset_secs: i32) -> Result<(), CronError> {
+    if (MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&offset_secs) {
+        Ok(())
+    } else {
+        Err(CronError::UtcOffsetOutOfRange {
+            offset_secs,
+            min: MIN_UTC_OFFSET_SECS,
+            max: MAX_UTC_OFFSET_SECS,
+        })
+    }
+}
+
+#[inline]
+fn parse_two_ascii_digits(hi: u8, lo: u8) -> Option<u8> {
+    (hi.is_ascii_digit() && lo.is_ascii_digit()).then(|| (hi - b'0') * 10 + (lo - b'0'))
+}
+
+/// Parses an ASCII UTC offset string (`Z`, `UTC`, `±HH:MM`, `±HHMM`, or `±HH`) in O(1) time.
+pub fn parse_utc_offset(raw: &str) -> Result<i32, CronError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("Z") || trimmed.eq_ignore_ascii_case("UTC") {
+        return Ok(0);
+    }
+    let invalid = || CronError::InvalidUtcOffset(raw.to_owned());
+    let (&first, rest) = trimmed.as_bytes().split_first().ok_or_else(invalid)?;
+    let sign: i32 = match first {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return Err(invalid()),
+    };
+    let (h, m) = match rest {
+        [h1, h2] => (parse_two_ascii_digits(*h1, *h2).ok_or_else(invalid)?, 0),
+        [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => (
+            parse_two_ascii_digits(*h1, *h2).ok_or_else(invalid)?,
+            parse_two_ascii_digits(*m1, *m2).ok_or_else(invalid)?,
+        ),
+        _ => return Err(invalid()),
+    };
+    if m >= 60 {
+        return Err(invalid());
+    }
+    let offset_secs = sign * (i32::from(h) * 3600 + i32::from(m) * 60);
+    validate_utc_offset_secs(offset_secs).map(|()| offset_secs)
 }
 
 fn parse_field_mask(raw: &str, field: CronField, min: u32, max: u32) -> Result<u64, CronError> {

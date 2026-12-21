@@ -59,8 +59,11 @@ pub enum NamedTimerKind {
     Timeout { delay_ms: u64 },
     /// Recurring interval firing every `delay_ms` milliseconds.
     Interval { delay_ms: u64 },
-    /// Recurring UTC calendar cron job defined by `expression`.
-    Cron { expression: String },
+    /// Recurring calendar cron job defined by `expression` and fixed `utc_offset_secs`.
+    Cron {
+        expression: String,
+        utc_offset_secs: i32,
+    },
 }
 
 /// Serializable metadata snapshot for an active named timer in [`TimerService`](crate::TimerService).

@@ -353,6 +353,7 @@ fn postcard_roundtrip_for_cron_and_registry_types() {
         name: "daily-digest".into(),
         kind: NamedTimerKind::Cron {
             expression: "0 9 * * *".into(),
+            utc_offset_secs: 0,
         },
         next_run_utc_ms: Some(1_781_514_000_000),
     };
@@ -417,6 +418,7 @@ mod native_registry_tests {
             info.kind,
             NamedTimerKind::Cron {
                 expression: "* * * * * *".into(),
+                utc_offset_secs: 0,
             }
         );
         let first_next = info.next_run_utc_ms.expect("next_run_utc_ms should be set");
@@ -589,6 +591,7 @@ mod native_registry_tests {
             listed["c1"],
             NamedTimerKind::Cron {
                 expression: "0 9 * * *".into(),
+                utc_offset_secs: 0,
             }
         );
 
@@ -646,4 +649,329 @@ mod native_registry_tests {
         advance(3000).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn named_cron_expr_with_offset_cb_propagates_offset_and_validates_bounds() {
+        let scope = CancellationScope::new();
+        let timer = TimerService::new(scope);
+
+        // Out-of-range offset is rejected without registering a timer.
+        assert_eq!(
+            timer
+                .named_cron_expr_with_offset_cb(
+                    "bad-offset",
+                    "0 9 * * MON-FRI",
+                    54_000,
+                    ConflictPolicy::Reject,
+                    || {},
+                )
+                .err(),
+            Some(NamedTimerError::InvalidCron(
+                CronError::UtcOffsetOutOfRange {
+                    offset_secs: 54_000,
+                    min: -43_200,
+                    max: 50_400,
+                }
+            ))
+        );
+        assert_eq!(timer.named_timer_count(), 0);
+
+        // Register a named cron job with UTC+03:00 (10_800s).
+        let _handle = timer
+            .named_cron_expr_with_offset_cb(
+                "riyadh-digest",
+                "0 9 * * MON-FRI",
+                10_800,
+                ConflictPolicy::Reject,
+                || {},
+            )
+            .unwrap();
+
+        let info = timer.get_named_timer("riyadh-digest").unwrap();
+        assert_eq!(info.name, "riyadh-digest");
+        assert_eq!(
+            info.kind,
+            NamedTimerKind::Cron {
+                expression: "0 9 * * MON-FRI".into(),
+                utc_offset_secs: 10_800,
+            }
+        );
+
+        // Verify next_run_utc_ms matches the offset-adjusted schedule (06:00 UTC on a weekday).
+        let next_ms = info.next_run_utc_ms.expect("next_run_utc_ms should be set");
+        let expected_sched = CronSchedule::parse_with_offset("0 9 * * MON-FRI", 10_800).unwrap();
+        assert_eq!(next_ms % 1_000, 0);
+        assert!(expected_sched.matches_utc_secs(next_ms / 1_000));
+        // 06:00:00 UTC -> second-of-day is 21_600.
+        assert_eq!((next_ms / 1_000).rem_euclid(86_400), 6 * 3600);
+
+        // Also verify named_cron_cb with a pre-built negative-offset CronSchedule fires and reports offset.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let neg_sched = CronSchedule::parse("* * * * * *")
+            .unwrap()
+            .with_utc_offset(-18_000)
+            .unwrap();
+        let neg_handle = timer
+            .named_cron_cb(
+                "ny-heartbeat",
+                neg_sched,
+                ConflictPolicy::Reject,
+                move || {
+                    h.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            timer.get_named_timer("ny-heartbeat").unwrap().kind,
+            NamedTimerKind::Cron {
+                expression: "* * * * * *".into(),
+                utc_offset_secs: -18_000,
+            }
+        );
+        advance(1000).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        neg_handle.dispose();
+    }
+}
+
+#[test]
+fn cron_schedule_fixed_utc_offset_positive_negative_and_boundaries() {
+    // Default parse has offset 0.
+    let utc_sched = CronSchedule::parse("0 9 * * MON-FRI").unwrap();
+    assert_eq!(utc_sched.utc_offset_secs(), 0);
+
+    // Scenario 1: UTC+03:00 (10_800s) for 09:00 MON-FRI -> fires at 06:00 UTC MON-FRI.
+    // 2026-06-15 is Monday.
+    let plus3 = CronSchedule::parse_with_offset("0 9 * * MON-FRI", 10_800).unwrap();
+    assert_eq!(plus3.utc_offset_secs(), 10_800);
+    assert!(plus3.matches_utc_secs(utc_secs(2026, 6, 15, 6, 0, 0)));
+    assert!(!plus3.matches_utc_secs(utc_secs(2026, 6, 15, 9, 0, 0)));
+    assert_eq!(
+        plus3.next_utc_secs_after(utc_secs(2026, 6, 15, 5, 59, 59)),
+        Some(utc_secs(2026, 6, 15, 6, 0, 0))
+    );
+    assert_eq!(
+        plus3.next_utc_secs_after(utc_secs(2026, 6, 15, 6, 0, 0)),
+        Some(utc_secs(2026, 6, 16, 6, 0, 0))
+    );
+    assert_eq!(
+        plus3.next_utc_millis_after(utc_secs(2026, 6, 15, 6, 0, 0) * 1_000),
+        Some(utc_secs(2026, 6, 16, 6, 0, 0) * 1_000)
+    );
+
+    // Scenario 2: UTC-05:00 (-18_000s) for @daily (00:00 local) -> fires at 05:00 UTC.
+    let minus5 = CronSchedule::parse_with_offset("@daily", -18_000).unwrap();
+    assert_eq!(minus5.utc_offset_secs(), -18_000);
+    assert!(minus5.matches_utc_secs(utc_secs(2026, 6, 15, 5, 0, 0)));
+    assert!(!minus5.matches_utc_secs(utc_secs(2026, 6, 15, 0, 0, 0)));
+    assert_eq!(
+        minus5.next_utc_secs_after(utc_secs(2026, 6, 15, 4, 59, 59)),
+        Some(utc_secs(2026, 6, 15, 5, 0, 0))
+    );
+    assert_eq!(
+        minus5.next_utc_secs_after(utc_secs(2026, 6, 15, 5, 0, 0)),
+        Some(utc_secs(2026, 6, 16, 5, 0, 0))
+    );
+
+    // Negative offset crossing UTC midnight & weekday boundary:
+    // Sunday 22:00 at UTC-05:00 is Monday 03:00 UTC.
+    // 2026-06-14 is Sunday, 2026-06-15 is Monday.
+    let sun_night_est = CronSchedule::parse("0 22 * * SUN")
+        .unwrap()
+        .with_utc_offset_minutes(-300)
+        .unwrap();
+    assert_eq!(sun_night_est.utc_offset_secs(), -18_000);
+    assert!(sun_night_est.matches_utc_secs(utc_secs(2026, 6, 15, 3, 0, 0)));
+    assert_eq!(
+        sun_night_est.next_utc_secs_after(utc_secs(2026, 6, 15, 2, 0, 0)),
+        Some(utc_secs(2026, 6, 15, 3, 0, 0))
+    );
+
+    // Positive offset crossing UTC midnight & weekday boundary:
+    // Monday 01:00 at UTC+09:00 (32_400s) is Sunday 16:00 UTC.
+    let mon_early_jst = CronSchedule::parse_with_offset_str("0 1 * * MON", "+09:00").unwrap();
+    assert_eq!(mon_early_jst.utc_offset_secs(), 32_400);
+    assert!(mon_early_jst.matches_utc_secs(utc_secs(2026, 6, 14, 16, 0, 0)));
+    assert_eq!(
+        mon_early_jst.next_utc_secs_after(utc_secs(2026, 6, 14, 15, 59, 59)),
+        Some(utc_secs(2026, 6, 14, 16, 0, 0))
+    );
+
+    // Fractional-hour offset (+05:30 = 19_800s) crossing year boundary:
+    // 2027-01-01 00:00:00 +05:30 is 2026-12-31 18:30:00 UTC.
+    let new_year_ist = CronSchedule::parse("@yearly")
+        .unwrap()
+        .with_utc_offset_str("+0530")
+        .unwrap();
+    assert_eq!(new_year_ist.utc_offset_secs(), 19_800);
+    assert!(new_year_ist.matches_utc_secs(utc_secs(2026, 12, 31, 18, 30, 0)));
+    assert_eq!(
+        new_year_ist.next_utc_secs_after(utc_secs(2026, 12, 31, 18, 29, 59)),
+        Some(utc_secs(2026, 12, 31, 18, 30, 0))
+    );
+
+    // Extreme valid offsets: -12:00 (-43_200s) and +14:00 (50_400s).
+    let min_off = CronSchedule::parse_with_offset("@daily", -43_200).unwrap();
+    assert_eq!(
+        min_off.next_utc_secs_after(utc_secs(2026, 6, 15, 11, 59, 59)),
+        Some(utc_secs(2026, 6, 15, 12, 0, 0))
+    );
+    let max_off = CronSchedule::parse_with_offset("@daily", 50_400).unwrap();
+    assert_eq!(
+        max_off.next_utc_secs_after(utc_secs(2026, 6, 14, 9, 59, 59)),
+        Some(utc_secs(2026, 6, 14, 10, 0, 0))
+    );
+}
+
+#[test]
+fn parses_and_validates_ascii_utc_offsets_and_rejects_invalid_values() {
+    assert_eq!(CronSchedule::parse_utc_offset("Z"), Ok(0));
+    assert_eq!(CronSchedule::parse_utc_offset("z"), Ok(0));
+    assert_eq!(CronSchedule::parse_utc_offset("UTC"), Ok(0));
+    assert_eq!(CronSchedule::parse_utc_offset(" utc "), Ok(0));
+    assert_eq!(CronSchedule::parse_utc_offset("+00:00"), Ok(0));
+    assert_eq!(CronSchedule::parse_utc_offset("-00:00"), Ok(0));
+    assert_eq!(CronSchedule::parse_utc_offset("+03:00"), Ok(10_800));
+    assert_eq!(CronSchedule::parse_utc_offset("-05:00"), Ok(-18_000));
+    assert_eq!(CronSchedule::parse_utc_offset("+0530"), Ok(19_800));
+    assert_eq!(CronSchedule::parse_utc_offset("-0330"), Ok(-12_600));
+    assert_eq!(CronSchedule::parse_utc_offset("+09"), Ok(32_400));
+    assert_eq!(CronSchedule::parse_utc_offset("-12"), Ok(-43_200));
+    assert_eq!(CronSchedule::parse_utc_offset("+14:00"), Ok(50_400));
+    assert_eq!(CronSchedule::parse_utc_offset("+05:45"), Ok(20_700));
+
+    // Out-of-range numeric and string offsets
+    assert_eq!(
+        CronSchedule::parse_with_offset("@daily", -43_201),
+        Err(CronError::UtcOffsetOutOfRange {
+            offset_secs: -43_201,
+            min: -43_200,
+            max: 50_400,
+        })
+    );
+    assert_eq!(
+        CronSchedule::parse_with_offset("@daily", 50_401),
+        Err(CronError::UtcOffsetOutOfRange {
+            offset_secs: 50_401,
+            min: -43_200,
+            max: 50_400,
+        })
+    );
+    assert_eq!(
+        CronSchedule::parse_utc_offset("+15:00"),
+        Err(CronError::UtcOffsetOutOfRange {
+            offset_secs: 54_000,
+            min: -43_200,
+            max: 50_400,
+        })
+    );
+    assert_eq!(
+        CronSchedule::parse_utc_offset("+14:01"),
+        Err(CronError::UtcOffsetOutOfRange {
+            offset_secs: 50_460,
+            min: -43_200,
+            max: 50_400,
+        })
+    );
+    assert_eq!(
+        CronSchedule::parse_utc_offset("-12:01"),
+        Err(CronError::UtcOffsetOutOfRange {
+            offset_secs: -43_260,
+            min: -43_200,
+            max: 50_400,
+        })
+    );
+
+    // Overflowing minutes conversion returns UtcOffsetOutOfRange without panicking.
+    assert!(matches!(
+        CronSchedule::parse("@daily")
+            .unwrap()
+            .with_utc_offset_minutes(i32::MAX),
+        Err(CronError::UtcOffsetOutOfRange { .. })
+    ));
+    assert!(matches!(
+        CronSchedule::parse("@daily")
+            .unwrap()
+            .with_utc_offset_minutes(i32::MIN),
+        Err(CronError::UtcOffsetOutOfRange { .. })
+    ));
+
+    // Malformed strings
+    for bad in [
+        "",
+        "   ",
+        "bad",
+        "GMT",
+        "05:00",
+        "+5:00",
+        "+05:60",
+        "+05:99",
+        "+05:00:00",
+        "+05_00",
+        "+0a:00",
+    ] {
+        assert_eq!(
+            CronSchedule::parse_utc_offset(bad),
+            Err(CronError::InvalidUtcOffset(bad.to_owned())),
+            "expected InvalidUtcOffset for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn utc_offset_checked_arithmetic_handles_i64_overflow_boundaries() {
+    let pos = CronSchedule::parse_with_offset("* * * * * *", 10_800).unwrap();
+    let neg = CronSchedule::parse_with_offset("* * * * * *", -18_000).unwrap();
+
+    // Positive offset near i64::MAX overflows checked_add -> false / None.
+    assert!(!pos.matches_utc_secs(i64::MAX));
+    assert!(!pos.matches_utc_secs(i64::MAX - 100));
+    assert_eq!(pos.next_utc_secs_after(i64::MAX), None);
+    assert_eq!(pos.next_utc_secs_after(i64::MAX - 100), None);
+
+    // Negative offset near i64::MIN overflows checked_add -> false / None.
+    assert!(!neg.matches_utc_secs(i64::MIN));
+    assert!(!neg.matches_utc_secs(i64::MIN + 100));
+    assert_eq!(neg.next_utc_secs_after(i64::MIN), None);
+    assert_eq!(neg.next_utc_secs_after(i64::MIN + 100), None);
+    assert_eq!(neg.next_utc_secs_after(i64::MAX), None);
+}
+
+#[test]
+fn postcard_roundtrip_preserves_utc_offset_and_new_error_variants() {
+    let schedule = CronSchedule::parse_with_offset("0 9 * * MON-FRI", 10_800).unwrap();
+    let encoded = schedule.to_postcard().unwrap();
+    let decoded = CronSchedule::from_postcard(&encoded).unwrap();
+    assert_eq!(decoded, schedule);
+    assert_eq!(decoded.utc_offset_secs(), 10_800);
+
+    let out_of_range = CronError::UtcOffsetOutOfRange {
+        offset_secs: 54_000,
+        min: -43_200,
+        max: 50_400,
+    };
+    assert_eq!(
+        CronError::from_postcard(&out_of_range.to_postcard().unwrap()).unwrap(),
+        out_of_range
+    );
+
+    let invalid_offset = CronError::InvalidUtcOffset("bad".into());
+    assert_eq!(
+        CronError::from_postcard(&invalid_offset.to_postcard().unwrap()).unwrap(),
+        invalid_offset
+    );
+
+    let info = NamedTimerInfo {
+        name: "offset-digest".into(),
+        kind: NamedTimerKind::Cron {
+            expression: "0 9 * * MON-FRI".into(),
+            utc_offset_secs: -18_000,
+        },
+        next_run_utc_ms: Some(1_781_514_000_000),
+    };
+    assert_eq!(
+        NamedTimerInfo::from_postcard(&info.to_postcard().unwrap()).unwrap(),
+        info
+    );
 }

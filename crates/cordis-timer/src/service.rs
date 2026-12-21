@@ -315,8 +315,8 @@ impl TimerService {
         Scheduled::new_debounce(self.scope.clone(), delay, Arc::new(callback))
     }
 
-    /// Invoke `callback` repeatedly according to a UTC [`CronSchedule`], returning a
-    /// [`TimerHandle`] that cancels it.
+    /// Invoke `callback` repeatedly according to a [`CronSchedule`] (honoring its configured
+    /// UTC offset), returning a [`TimerHandle`] that cancels it.
     pub fn cron_cb<F>(&self, schedule: &CronSchedule, callback: F) -> TimerHandle
     where
         F: Fn() + Send + Sync + 'static,
