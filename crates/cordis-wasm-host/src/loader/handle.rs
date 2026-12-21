@@ -1,0 +1,353 @@
+use super::helpers::{WasmEventDropHook, WasmPluginErrorHook, contextualize_wasmtime_error};
+use super::instance::InstancePool;
+use crate::abi::{decode_postcard, encode_postcard};
+use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
+use crate::limits::StoreDropTracker;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Handle to a running WASM plugin instance pool inside a `cordis-core` [`Fiber`].
+///
+/// Cloning a handle is an O(1) reference-count increment regardless of `init_output` size.
+/// Allows host code (such as the `ntex` HTTP bridge or tests) to inspect the
+/// `postcard`-encoded initialization output and invoke `lifecycle.on-event`
+/// with binary `postcard` payloads.
+#[derive(Clone)]
+pub struct WasmPluginHandle {
+    pub(super) plugin_name: Arc<str>,
+    pub(super) init_output: Arc<[u8]>,
+    pub(super) pool: Arc<InstancePool>,
+}
+
+impl WasmPluginHandle {
+    /// Returns the plugin name.
+    pub fn name(&self) -> &str {
+        &self.plugin_name
+    }
+
+    /// Returns the raw `postcard`-encoded bytes returned by `lifecycle.init`.
+    pub fn init_output_bytes(&self) -> &[u8] {
+        &self.init_output
+    }
+
+    /// Decodes the `postcard`-encoded output returned by `lifecycle.init`.
+    pub fn decode_init_output<T: DeserializeOwned>(&self) -> Result<T, WasmHostError> {
+        decode_postcard(&self.init_output).map_err(|err| {
+            err.with_context(WasmErrorContext::new(
+                self.plugin_name.as_ref(),
+                WasmLifecycleStage::Decode,
+            ))
+        })
+    }
+
+    /// Invokes guest `lifecycle.on-event` with raw `postcard` payload bytes.
+    pub async fn call_event(
+        &self,
+        event_name: &str,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, WasmHostError> {
+        self.call_event_bytes(event_name, &payload).await
+    }
+
+    /// Invokes guest `lifecycle.on-event` with borrowed `postcard` payload bytes,
+    /// avoiding per-call `Vec<u8>` clones when dispatching the same payload to multiple hooks.
+    pub async fn call_event_bytes(
+        &self,
+        event_name: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, WasmHostError> {
+        self.call_event_with_hops(event_name, payload, 0).await
+    }
+
+    pub(super) async fn call_event_with_hops(
+        &self,
+        event_name: &str,
+        payload: &[u8],
+        hops: u8,
+    ) -> Result<Vec<u8>, WasmHostError> {
+        let disposed_err = || {
+            WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name))
+                .with_context(
+                    WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
+                        .with_event(event_name),
+                )
+        };
+        if self.pool.disposed.load(Ordering::Acquire) {
+            return Err(disposed_err());
+        }
+
+        let _permit = self
+            .pool
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| disposed_err())?;
+
+        if self.pool.disposed.load(Ordering::Acquire) {
+            return Err(disposed_err());
+        }
+        if self.pool.factory.aborted.load(Ordering::Acquire) {
+            return Err(WasmHostError::GuestError(format!(
+                "plugin \"{}\" has been aborted",
+                self.plugin_name
+            ))
+            .with_context(
+                WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
+                    .with_event(event_name),
+            ));
+        }
+
+        let maybe_idle = { self.pool.lock_idle().pop_front() };
+        let mut live = match maybe_idle {
+            Some(live) => live,
+            None => {
+                let (live, _) = self.pool.factory.instantiate_and_init().await?;
+                live
+            }
+        };
+
+        if let Err(err) = live
+            .store
+            .set_fuel(live.limits.initial_fuel.unwrap_or(u64::MAX))
+        {
+            drop(live);
+            return Err(contextualize_wasmtime_error(
+                &self.plugin_name,
+                WasmLifecycleStage::Event,
+                Some(event_name),
+                &self.pool.factory.limits,
+                err,
+            ));
+        }
+        live.arm_epoch_deadline();
+        live.store.data_mut().set_active_event_hops(hops);
+
+        // Execute guest `on-event` without holding any mutex so pooled instances run in parallel.
+        let result = live
+            .bindings
+            .cordis_plugin_lifecycle()
+            .call_on_event(&mut live.store, event_name, payload)
+            .await;
+
+        match result {
+            Ok(guest_result) => {
+                live.store.data_mut().set_active_event_hops(0);
+                if !self.pool.disposed.load(Ordering::Acquire)
+                    && !self.pool.factory.aborted.load(Ordering::Acquire)
+                {
+                    self.pool.lock_idle().push_back(live);
+                } else {
+                    drop(live);
+                }
+                guest_result.map_err(|msg| {
+                    WasmHostError::GuestError(msg).with_context(
+                        WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
+                            .with_event(event_name),
+                    )
+                })
+            }
+            Err(err) => {
+                // Discard trapped or aborted slots instead of returning them to the idle pool.
+                let limits = live.limits.clone();
+                drop(live);
+                Err(contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Event,
+                    Some(event_name),
+                    &limits,
+                    err,
+                ))
+            }
+        }
+    }
+
+    /// Invokes guest `lifecycle.on-event` with a typed `Serialize` payload and
+    /// decodes the `postcard` response into `Res`.
+    pub async fn call_event_typed<Req, Res>(
+        &self,
+        event_name: &str,
+        request: &Req,
+    ) -> Result<Res, WasmHostError>
+    where
+        Req: Serialize + ?Sized,
+        Res: DeserializeOwned,
+    {
+        let encoded = encode_postcard(request)?;
+        let response_bytes = self.call_event(event_name, encoded).await?;
+        decode_postcard(&response_bytes).map_err(|err| {
+            err.with_context(
+                WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Decode)
+                    .with_event(event_name),
+            )
+        })
+    }
+
+    /// Returns `true` if the underlying plugin instance pool is still live.
+    pub async fn is_alive(&self) -> bool {
+        !self.pool.disposed.load(Ordering::Acquire)
+    }
+}
+
+/// Thread-safe fiber-scoped slot holding a plugin's [`WasmPluginHandle`] once initialized.
+///
+/// Populated immediately after `lifecycle.init` completes and cleared deterministically on
+/// fiber disposal so host RPC bridges (such as live `cordis-server` route registration or
+/// SSR head hooks) can bind to the plugin during `lifecycle.init` without forming reference cycles.
+#[derive(Clone, Default)]
+pub struct WasmPluginHandleSlot {
+    inner: Arc<RwLock<Option<WasmPluginHandle>>>,
+}
+
+impl WasmPluginHandleSlot {
+    /// Creates an empty [`WasmPluginHandleSlot`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a pre-populated [`WasmPluginHandleSlot`].
+    pub fn with_handle(handle: WasmPluginHandle) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Some(handle))),
+        }
+    }
+
+    /// Stores the live [`WasmPluginHandle`] in this slot.
+    pub fn set(&self, handle: WasmPluginHandle) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    /// Returns a cloned [`WasmPluginHandle`] if the plugin is initialized and not yet disposed.
+    pub fn get(&self) -> Option<WasmPluginHandle> {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Clears the stored handle (called on fiber disposal to break reference cycles).
+    pub fn clear(&self) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+/// Observer attached to a [`WasmPluginLoader`] component to capture live handles,
+/// observe Wasmtime `Store` drops across hot reloads and disposal, and receive
+/// event queue drop and async delivery error telemetry.
+#[derive(Clone, Default)]
+pub struct WasmPluginObserver {
+    drop_tracker: Arc<StoreDropTracker>,
+    latest_handle: Arc<Mutex<Option<WasmPluginHandle>>>,
+    dropped_events: Arc<AtomicU64>,
+    error_count: Arc<AtomicU64>,
+    on_event_dropped: Arc<Mutex<Option<WasmEventDropHook>>>,
+    on_error: Arc<Mutex<Option<WasmPluginErrorHook>>>,
+}
+
+impl WasmPluginObserver {
+    /// Creates a new [`WasmPluginObserver`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the [`StoreDropTracker`] observing all stores created for this observer.
+    pub fn drop_tracker(&self) -> &Arc<StoreDropTracker> {
+        &self.drop_tracker
+    }
+
+    /// Returns the most recently initialized [`WasmPluginHandle`], if any.
+    pub fn latest_handle(&self) -> Option<WasmPluginHandle> {
+        self.latest_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns the total number of subscribed event frames dropped due to queue overflow or closure.
+    pub fn dropped_event_count(&self) -> u64 {
+        self.dropped_events.load(Ordering::Acquire)
+    }
+
+    /// Returns the total number of async event delivery errors observed for this plugin.
+    pub fn error_count(&self) -> u64 {
+        self.error_count.load(Ordering::Acquire)
+    }
+
+    /// Attaches a callback invoked whenever an event frame is dropped for this plugin.
+    pub fn with_on_event_dropped<F>(self, hook: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.set_on_event_dropped(hook);
+        self
+    }
+
+    /// Sets or replaces the callback invoked whenever an event frame is dropped for this plugin.
+    pub fn set_on_event_dropped<F>(&self, hook: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        *self
+            .on_event_dropped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(hook));
+    }
+
+    /// Attaches a callback invoked whenever async event delivery fails with a [`WasmHostError`].
+    pub fn with_on_error<F>(self, hook: F) -> Self
+    where
+        F: Fn(&WasmHostError) + Send + Sync + 'static,
+    {
+        self.set_on_error(hook);
+        self
+    }
+
+    /// Sets or replaces the callback invoked whenever async event delivery fails.
+    pub fn set_on_error<F>(&self, hook: F)
+    where
+        F: Fn(&WasmHostError) + Send + Sync + 'static,
+    {
+        *self
+            .on_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(hook));
+    }
+
+    pub(super) fn record_handle(&self, handle: WasmPluginHandle) {
+        *self
+            .latest_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    pub(crate) fn record_dropped_event(&self, topic: &str) {
+        self.dropped_events.fetch_add(1, Ordering::Release);
+        let hook = self
+            .on_event_dropped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(topic);
+        }
+    }
+
+    pub(crate) fn record_error(&self, err: &WasmHostError) {
+        self.error_count.fetch_add(1, Ordering::Release);
+        let hook = self
+            .on_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(err);
+        }
+    }
+}

@@ -36,8 +36,8 @@ pub struct TemplateWatcher {
 
 impl TemplateWatcher {
     /// Starts watching `root` on `fs` with debounced `WatchOptions`, triggering
-    /// targeted invalidation on `cache` whenever a `.cordis` or `.astro` file
-    /// emits `Create`, `Modify`, `Remove`, or `Any`.
+    /// targeted invalidation and asynchronous reload via `fs` on `cache` whenever
+    /// a `.cordis` or `.astro` file emits `Create`, `Modify`, `Remove`, or `Any`.
     pub fn watch(
         fs: &Fs,
         root: impl Into<PathInput>,
@@ -50,22 +50,37 @@ impl TemplateWatcher {
             debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)),
         };
         let watcher = fs.watch(root, options)?;
-        Ok(Self::attach(watcher, cache, on_invalidation))
+        Ok(Self::attach_inner(
+            watcher,
+            Some(fs.clone()),
+            cache,
+            on_invalidation,
+        ))
     }
 
     /// Attaches targeted invalidation handling to an existing [`cordis_fs::Watcher`].
+    ///
+    /// Without an [`Fs`] handle, modify/create events perform targeted invalidation
+    /// without reading file contents. Use [`Self::attach_with_fs`] or [`Self::watch`]
+    /// to reload updated sources asynchronously through [`cordis_fs::Fs`].
     pub fn attach(
         watcher: Arc<Watcher>,
         cache: Arc<RwLock<TemplateCache>>,
         on_invalidation: Option<InvalidationListener>,
     ) -> Self {
-        let unsub = watcher.on_event(move |event: WatchEvent| {
-            handle_watch_event(&event, &cache, on_invalidation.as_ref());
-        });
-        Self {
-            watcher,
-            unsub: Mutex::new(Some(unsub)),
-        }
+        Self::attach_inner(watcher, None, cache, on_invalidation)
+    }
+
+    /// Attaches asynchronous reload and targeted invalidation handling to an existing
+    /// [`cordis_fs::Watcher`], reading updated file contents through `fs` before
+    /// acquiring the [`TemplateCache`] write lock.
+    pub fn attach_with_fs(
+        watcher: Arc<Watcher>,
+        fs: Fs,
+        cache: Arc<RwLock<TemplateCache>>,
+        on_invalidation: Option<InvalidationListener>,
+    ) -> Self {
+        Self::attach_inner(watcher, Some(fs), cache, on_invalidation)
     }
 
     /// Starts watching `root` on `fs` for a [`TemplateService`], updating both its
@@ -90,6 +105,114 @@ impl TemplateWatcher {
         Self::attach(watcher, service.cache(), on_invalidation)
     }
 
+    /// Attaches asynchronous reload and live component snapshot refresh handling
+    /// to an existing [`cordis_fs::Watcher`] for `service`, reading updated sources
+    /// through `fs` without holding locks across `.await`.
+    pub fn attach_service_with_fs(
+        watcher: Arc<Watcher>,
+        fs: Fs,
+        service: &TemplateService,
+        on_invalidation: Option<InvalidationListener>,
+    ) -> Self {
+        Self::attach_with_fs(watcher, fs, service.cache(), on_invalidation)
+    }
+
+    /// Processes a single [`WatchEvent`] asynchronously, reading updated template
+    /// sources through `fs` BEFORE acquiring the [`TemplateCache`] write lock.
+    ///
+    /// Never holds any `RwLock` guard across an `.await` point or blocking I/O call.
+    pub async fn handle_watch_event(
+        event: WatchEvent,
+        fs: Option<Fs>,
+        cache: Arc<RwLock<TemplateCache>>,
+        on_invalidation: Option<InvalidationListener>,
+    ) -> Option<TemplateWatchInvalidation> {
+        let path = extract_template_event_path(&event)?;
+
+        // Perform all asynchronous filesystem I/O BEFORE acquiring the cache write lock.
+        let source = match event.kind {
+            WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => {
+                if let Some(ref fs) = fs {
+                    match fs.file(event.url.clone()) {
+                        Ok(file) => file.text(None).await.ok(),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            WatchEventKind::Remove | WatchEventKind::CreateDir | WatchEventKind::RemoveDir => None,
+        };
+
+        let invalidation = apply_watch_event_to_cache(&event, path, source.as_deref(), &cache);
+        if let Some(ref listener) = on_invalidation {
+            listener(invalidation.clone());
+        }
+        Some(invalidation)
+    }
+
+    fn attach_inner(
+        watcher: Arc<Watcher>,
+        fs: Option<Fs>,
+        cache: Arc<RwLock<TemplateCache>>,
+        on_invalidation: Option<InvalidationListener>,
+    ) -> Self {
+        let unsub = if let Some(fs) = fs {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+                let fs_for_task = Some(fs);
+                let cache_for_task = Arc::clone(&cache);
+                let listener_for_task = on_invalidation.clone();
+                handle.spawn(async move {
+                    while let Some(event) = rx.recv().await {
+                        Self::handle_watch_event(
+                            event,
+                            fs_for_task.clone(),
+                            Arc::clone(&cache_for_task),
+                            listener_for_task.clone(),
+                        )
+                        .await;
+                    }
+                });
+                watcher.on_event(move |event: WatchEvent| {
+                    let _ = tx.send(event);
+                })
+            } else {
+                watcher.on_event(move |event: WatchEvent| {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(Self::handle_watch_event(
+                            event,
+                            Some(fs.clone()),
+                            Arc::clone(&cache),
+                            on_invalidation.clone(),
+                        ));
+                    } else if let Some(path) = extract_template_event_path(&event) {
+                        let invalidation = apply_watch_event_to_cache(&event, path, None, &cache);
+                        if let Some(ref listener) = on_invalidation {
+                            listener(invalidation);
+                        }
+                    }
+                })
+            }
+        } else {
+            watcher.on_event(move |event: WatchEvent| {
+                if let Some(path) = extract_template_event_path(&event) {
+                    let invalidation = apply_watch_event_to_cache(&event, path, None, &cache);
+                    if let Some(ref listener) = on_invalidation {
+                        listener(invalidation);
+                    }
+                }
+            })
+        };
+        Self {
+            watcher,
+            unsub: Mutex::new(Some(unsub)),
+        }
+    }
+
     /// Borrows the underlying [`cordis_fs::Watcher`].
     #[inline]
     pub fn watcher(&self) -> &Arc<Watcher> {
@@ -111,11 +234,7 @@ impl Drop for TemplateWatcher {
     }
 }
 
-fn handle_watch_event(
-    event: &WatchEvent,
-    cache: &Arc<RwLock<TemplateCache>>,
-    on_invalidation: Option<&InvalidationListener>,
-) {
+fn extract_template_event_path(event: &WatchEvent) -> Option<PathBuf> {
     if !matches!(
         event.kind,
         WatchEventKind::Create
@@ -123,7 +242,7 @@ fn handle_watch_event(
             | WatchEventKind::Remove
             | WatchEventKind::Any
     ) {
-        return;
+        return None;
     }
 
     let path = event
@@ -132,18 +251,25 @@ fn handle_watch_event(
         .unwrap_or_else(|()| PathBuf::from(event.url.path()));
 
     if !is_template_path(&path) {
-        return;
+        return None;
     }
 
+    Some(path)
+}
+
+fn apply_watch_event_to_cache(
+    event: &WatchEvent,
+    path: PathBuf,
+    source: Option<&str>,
+    cache: &Arc<RwLock<TemplateCache>>,
+) -> TemplateWatchInvalidation {
     let invalidated = {
         let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
         match event.kind {
             WatchEventKind::Remove => guard.remove_path(&path),
             WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => {
-                // Attempt to read updated source from disk when file:// exists so unchanged
-                // Blake3Hash saves skip invalidation; otherwise perform targeted invalidation.
-                if let Ok(source) = std::fs::read_to_string(&path) {
-                    match guard.reload_source(&path, &source) {
+                if let Some(src) = source {
+                    match guard.reload_source(&path, src) {
                         Ok((_, evicted)) => evicted,
                         Err(_) => guard.invalidate_path(&path),
                     }
@@ -155,12 +281,10 @@ fn handle_watch_event(
         }
     };
 
-    if let Some(listener) = on_invalidation {
-        listener(TemplateWatchInvalidation {
-            path,
-            kind: event.kind,
-            invalidated,
-        });
+    TemplateWatchInvalidation {
+        path,
+        kind: event.kind,
+        invalidated,
     }
 }
 

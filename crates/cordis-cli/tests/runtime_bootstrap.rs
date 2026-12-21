@@ -2731,3 +2731,74 @@ async fn native_runtime_mode_overlays_watch_create_edit_and_delete() {
 
     runtime.shutdown(None).await;
 }
+
+#[cfg(feature = "template")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builtin_template_service_mounts_std_template_and_renders() {
+    let ws = TempWorkspace::new("builtin-template-enabled");
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, "- id: tpl\n  name: '@cordisjs/template'\n").unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("builtin-template");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("@cordisjs/template should boot cleanly when template feature is enabled");
+
+    let by_type = runtime
+        .ctx()
+        .get_service::<cordis_template::TemplateService>()
+        .expect("@cordisjs/template should provide TemplateService");
+    let by_name = runtime
+        .ctx()
+        .get_named::<cordis_template::TemplateService>(cordis_template::TEMPLATE_SERVICE_NAME)
+        .expect("@cordisjs/template should provide std:template");
+    assert!(std::ptr::eq(&*by_type, &*by_name));
+
+    by_type
+        .register_template("pages/hello.cordis", "<p>Hello {props.name}</p>")
+        .expect("register template");
+    let mut props = std::collections::HashMap::new();
+    props.insert(
+        "name".to_owned(),
+        cordis_template::TemplateValue::from("Cordis"),
+    );
+    let rendered = by_type
+        .render("pages/hello.cordis", &props)
+        .expect("render template");
+    assert_eq!(rendered.html, "<p>Hello Cordis</p>");
+
+    runtime.shutdown(None).await;
+}
+
+#[cfg(not(feature = "template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builtin_template_service_reports_feature_disabled_when_template_feature_is_off() {
+    let ws = TempWorkspace::new("builtin-template-disabled");
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, "- id: tpl\n  name: '@cordisjs/template'\n").unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("builtin-template-disabled");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        ..WorkerConfig::default()
+    };
+
+    let err = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .err()
+        .expect("@cordisjs/template should fail when template feature is disabled");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("FEATURE_DISABLED") && msg.contains("@cordisjs/template"),
+        "expected FEATURE_DISABLED diagnostic for @cordisjs/template, got: {msg}"
+    );
+}

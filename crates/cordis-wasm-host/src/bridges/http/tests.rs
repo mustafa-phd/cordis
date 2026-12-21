@@ -1,0 +1,496 @@
+#[cfg(feature = "http-bridge")]
+use super::client::{http_client_rpc_service_with_policy, response_initial_capacity};
+#[allow(unused_imports)]
+use super::dns_cache::*;
+#[allow(unused_imports)]
+use super::policy::*;
+#[cfg(feature = "http-bridge")]
+use crate::abi::{HttpRpcRequest, HttpRpcResponse, decode_postcard, encode_postcard};
+use crate::host::{OutboundHostMatcher, WasmRpcCallerContext};
+use crate::limits::WasmResourceLimits;
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+#[cfg(feature = "http-bridge")]
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+#[cfg(feature = "http-bridge")]
+use url::Url;
+
+#[tokio::test]
+async fn wasm_http_policy_blocks_ssrf_ips_schemes_and_enforces_manifest_allowlist() {
+    let policy = WasmHttpPolicy::default();
+    let host_caller = WasmRpcCallerContext::host();
+
+    // Blocked schemes
+    for bad in [
+        "file:///etc/passwd",
+        "ftp://example.com/file",
+        "gopher://127.0.0.1:70/",
+        "javascript:alert(1)",
+    ] {
+        let err = policy.validate_url(bad, &host_caller).await.unwrap_err();
+        assert!(err.contains("forbidden scheme"), "{bad} -> {err}");
+    }
+
+    // Blocked IP literals (loopback, private, link-local metadata, CGNAT, multicast, unspecified, IPv4-mapped IPv6)
+    for bad_ip in [
+        "http://127.0.0.1/admin",
+        "http://[::1]/admin",
+        "http://localhost/admin",
+        "http://sub.localhost/admin",
+        "http://10.0.0.1/internal",
+        "http://172.16.0.1/internal",
+        "http://192.168.1.1/router",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/cgnat",
+        "http://224.0.0.1/mcast",
+        "http://0.0.0.0/",
+        "http://[::ffff:127.0.0.1]/mapped-loopback",
+        "http://[::ffff:169.254.169.254]/mapped-meta",
+        "http://[fc00::1]/ula",
+        "http://[fe80::1]/link-local",
+    ] {
+        let err = policy.validate_url(bad_ip, &host_caller).await.unwrap_err();
+        assert!(err.contains("ssrf protection denied"), "{bad_ip} -> {err}");
+    }
+
+    // Public IP literal allowed for host caller
+    assert!(
+        policy
+            .validate_url("https://93.184.216.34/hello", &host_caller)
+            .await
+            .is_ok()
+    );
+
+    // Plugin manifest `allowed_outbound_hosts` enforcement
+    let matcher = Arc::new(OutboundHostMatcher::compile(["93.184.216.34"]).unwrap());
+    let plugin_caller = WasmRpcCallerContext::for_plugin(
+        7,
+        Arc::new(HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_name("fetcher-plugin")
+    .with_allowed_outbound_hosts(matcher);
+
+    assert!(
+        policy
+            .validate_url("https://93.184.216.34/ok", &plugin_caller)
+            .await
+            .is_ok()
+    );
+    let denied = policy
+        .validate_url("https://1.1.1.1/denied", &plugin_caller)
+        .await
+        .unwrap_err();
+    assert!(denied.contains("capability denied"), "{denied}");
+    assert!(denied.contains("fetcher-plugin"), "{denied}");
+    assert!(denied.contains("allowed_outbound_hosts"), "{denied}");
+}
+
+#[cfg(feature = "http-bridge")]
+#[tokio::test]
+async fn http_client_rpc_service_revalidates_redirects_and_enforces_max_redirects() {
+    use cordis_core::Context;
+    use cordis_http::{
+        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpProxyScope, HttpResponse,
+        HttpTransport, WebSocketInit,
+    };
+    use futures_util::future::BoxFuture;
+
+    struct RedirectTestTransport;
+
+    impl HttpTransport for RedirectTestTransport {
+        fn fetch(
+            &self,
+            url: Url,
+            _init: FetchInit,
+            _proxy_scope: Option<HttpProxyScope>,
+        ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
+            Box::pin(async move {
+                let mut resp = HttpResponse::empty(302, "Found");
+                resp.url = url.to_string();
+                if url.path().ends_with("/to-meta") {
+                    resp.headers
+                        .set("location", "http://169.254.169.254/latest/meta-data/");
+                } else if url.path().ends_with("/loop") {
+                    resp.headers.set("location", "http://93.184.216.34/loop");
+                } else {
+                    resp = HttpResponse::new(200, "OK", "ok");
+                    resp.url = url.to_string();
+                }
+                Ok(resp)
+            })
+        }
+
+        fn websocket(
+            &self,
+            _url: Url,
+            _init: WebSocketInit,
+            _proxy_scope: Option<HttpProxyScope>,
+        ) -> Result<ClientWebSocket, HttpError> {
+            Err(HttpError::config_error("websocket unused in test"))
+        }
+    }
+
+    let ctx = Context::new();
+    let fs = Arc::new(cordis_fs::Fs::new());
+    let http = Http::register_with(
+        &ctx,
+        HttpConfig::default(),
+        fs,
+        Arc::new(RedirectTestTransport),
+    )
+    .unwrap();
+
+    let svc = http_client_rpc_service_with_policy(
+        Arc::new(http),
+        WasmHttpPolicy::default().with_max_redirects(2),
+    );
+
+    // Redirect to private/link-local IP must be blocked on hop 1.
+    let meta_req = encode_postcard(&HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: "http://93.184.216.34/to-meta".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: None,
+    })
+    .unwrap();
+    let err = svc.call("request", meta_req).await.unwrap_err();
+    assert!(err.contains("ssrf protection denied"), "{err}");
+
+    // Infinite redirect loop must terminate at max_redirects (2).
+    let loop_req = encode_postcard(&HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: "http://93.184.216.34/loop".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: None,
+    })
+    .unwrap();
+    let err = svc.call("request", loop_req).await.unwrap_err();
+    assert!(err.contains("redirect limit exceeded"), "{err}");
+}
+
+#[tokio::test]
+async fn wasm_http_policy_blocks_ipv6_transition_and_special_ranges() {
+    let default_policy = WasmHttpPolicy::default();
+    let host_caller = WasmRpcCallerContext::host();
+
+    for bad_v6 in [
+        "http://[64:ff9b::127.0.0.1]/",
+        "http://[64:ff9b::93.184.216.34]/",
+        "http://[64:ff9b:1::1]/",
+        "http://[2002:7f00:0001::]/",
+        "http://[2002:5db8:d822::]/",
+        "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+        "http://[fec0::1]/",
+        "http://[100::1]/",
+    ] {
+        let err = default_policy
+            .validate_url(bad_v6, &host_caller)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("ssrf protection denied"),
+            "{bad_v6} should be denied, got: {err}"
+        );
+    }
+
+    // Embedded loopback in NAT64 / 6to4 must remain blocked even when private IPs are allowed.
+    let allow_private = WasmHttpPolicy::default().with_allow_private_ips(true);
+    for embedded_loopback in ["http://[64:ff9b::127.0.0.1]/", "http://[2002:7f00:0001::]/"] {
+        let err = allow_private
+            .validate_url(embedded_loopback, &host_caller)
+            .await
+            .unwrap_err();
+        assert!(err.contains("loopback"), "{embedded_loopback} -> {err}");
+    }
+
+    // Discard-only 100::/64 is always blocked even when private & loopback are allowed.
+    let permissive = WasmHttpPolicy::default()
+        .with_allow_private_ips(true)
+        .with_allow_loopback(true);
+    let err = permissive
+        .validate_url("http://[100::1]/", &host_caller)
+        .await
+        .unwrap_err();
+    assert!(err.contains("discard"), "100::1 -> {err}");
+}
+
+#[tokio::test]
+async fn dns_cache_hit_expiry_eviction_cap_and_forbidden_ip_not_cached() {
+    let cache = DnsCache::new(Duration::from_millis(50), 2);
+    let base = Instant::now();
+    let a1: SocketAddr = "93.184.216.34:443".parse().unwrap();
+    let a2: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let a3: SocketAddr = "8.8.8.8:443".parse().unwrap();
+
+    // Insert & hit before expiry.
+    cache.insert("one.example".to_owned(), 443, &[a1], base);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(
+        cache.get("one.example", 443, base + Duration::from_millis(10)),
+        Some(vec![a1])
+    );
+
+    // Eviction cap: inserting 2 more distinct keys evicts oldest ("one.example").
+    cache.insert(
+        "two.example".to_owned(),
+        443,
+        &[a2],
+        base + Duration::from_millis(15),
+    );
+    cache.insert(
+        "three.example".to_owned(),
+        443,
+        &[a3],
+        base + Duration::from_millis(20),
+    );
+    assert_eq!(cache.len(), 2);
+    assert_eq!(
+        cache.get("one.example", 443, base + Duration::from_millis(25)),
+        None
+    );
+    assert_eq!(
+        cache.get("two.example", 443, base + Duration::from_millis(25)),
+        Some(vec![a2])
+    );
+    assert_eq!(
+        cache.get("three.example", 443, base + Duration::from_millis(25)),
+        Some(vec![a3])
+    );
+
+    // Expiry removes stale entries.
+    assert_eq!(
+        cache.get("two.example", 443, base + Duration::from_millis(100)),
+        None
+    );
+    assert_eq!(
+        cache.get("three.example", 443, base + Duration::from_millis(100)),
+        None
+    );
+    assert_eq!(cache.len(), 0);
+
+    // Disabled cache (zero TTL or zero cap) stores nothing.
+    let zero_ttl = DnsCache::new(Duration::ZERO, 16);
+    zero_ttl.insert("disabled.example".to_owned(), 80, &[a1], base);
+    assert_eq!(zero_ttl.len(), 0);
+
+    let zero_cap = DnsCache::new(Duration::from_secs(30), 0);
+    zero_cap.insert("disabled.example".to_owned(), 80, &[a1], base);
+    assert_eq!(zero_cap.len(), 0);
+
+    // Forbidden loopback domain must be rejected and never cached.
+    let strict_policy = WasmHttpPolicy::default();
+    let host_caller = WasmRpcCallerContext::host();
+    assert!(
+        strict_policy
+            .validate_and_resolve_url("http://localhost:80/", &host_caller)
+            .await
+            .is_err()
+    );
+    assert_eq!(strict_policy.dns_cache.len(), 0);
+
+    // Allowed loopback domain resolves, returns pinned SocketAddrs, and populates cache.
+    let loopback_policy = WasmHttpPolicy::default()
+        .with_allow_loopback(true)
+        .with_dns_cache_ttl(Duration::from_secs(10))
+        .with_dns_cache_max_entries(8);
+    let (url, addrs) = loopback_policy
+        .validate_and_resolve_url("http://localhost:8080/ping", &host_caller)
+        .await
+        .expect("localhost should resolve when allow_loopback is true");
+    assert_eq!(url.as_str(), "http://localhost:8080/ping");
+    assert!(!addrs.is_empty());
+    assert!(addrs.iter().all(|a| a.port() == 8080));
+    assert_eq!(loopback_policy.dns_cache.len(), 1);
+}
+
+#[cfg(feature = "http-bridge")]
+#[tokio::test]
+async fn http_client_rpc_service_strips_proxy_authorization_pins_hops_and_shares_body() {
+    use cordis_core::Context;
+    use cordis_http::{
+        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpHeaders, HttpProxyScope,
+        HttpResponse, HttpTransport, WebSocketInit,
+    };
+    use futures_util::future::BoxFuture;
+
+    #[derive(Debug, Clone)]
+    struct RecordedHop {
+        url: String,
+        method: String,
+        headers: Vec<(String, String)>,
+        pinned_addrs: Option<Vec<SocketAddr>>,
+        body_len: usize,
+    }
+
+    struct RecordingTransport {
+        hops: Arc<Mutex<Vec<RecordedHop>>>,
+    }
+
+    impl HttpTransport for RecordingTransport {
+        fn fetch(
+            &self,
+            url: Url,
+            init: FetchInit,
+            _proxy_scope: Option<HttpProxyScope>,
+        ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
+            let hops = Arc::clone(&self.hops);
+            Box::pin(async move {
+                let body_len = match &init.body {
+                    cordis_http::RequestBody::Bytes { data, .. } => data.len(),
+                    cordis_http::RequestBody::Empty => 0,
+                    _ => 0,
+                };
+                let headers: Vec<(String, String)> = init
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned()))
+                    .collect();
+                hops.lock().unwrap().push(RecordedHop {
+                    url: url.to_string(),
+                    method: init.method.clone(),
+                    headers,
+                    pinned_addrs: init.pinned_addrs.clone(),
+                    body_len,
+                });
+
+                if url.path() == "/cross-origin-307" {
+                    let mut resp = HttpResponse::empty(307, "Temporary Redirect");
+                    resp.headers
+                        .set("location", "http://1.1.1.1:8080/final-target");
+                    return Ok(resp);
+                }
+                if url.path() == "/same-origin-302" {
+                    let mut resp = HttpResponse::empty(302, "Found");
+                    resp.headers.set("location", "/same-origin-final");
+                    return Ok(resp);
+                }
+
+                let mut resp = HttpResponse::new(200, "OK", "done");
+                resp.headers.set("content-length", "4");
+                Ok(resp)
+            })
+        }
+
+        fn websocket(
+            &self,
+            _url: Url,
+            _init: WebSocketInit,
+            _proxy_scope: Option<HttpProxyScope>,
+        ) -> Result<ClientWebSocket, HttpError> {
+            Err(HttpError::config_error("websocket unused in test"))
+        }
+    }
+
+    let hops = Arc::new(Mutex::new(Vec::new()));
+    let ctx = Context::new();
+    let fs = Arc::new(cordis_fs::Fs::new());
+    let http = Http::register_with(
+        &ctx,
+        HttpConfig::default(),
+        fs,
+        Arc::new(RecordingTransport {
+            hops: Arc::clone(&hops),
+        }),
+    )
+    .unwrap();
+
+    let svc = http_client_rpc_service_with_policy(
+        Arc::new(http),
+        WasmHttpPolicy::default().with_max_redirects(3),
+    );
+
+    // 1) Cross-origin 307 redirect: must pin both hops, preserve body via Bytes, and strip
+    //    authorization, cookie, AND proxy-authorization on hop 1.
+    let payload = vec![b'A'; 1024];
+    let cross_req = encode_postcard(&HttpRpcRequest {
+        method: "POST".to_owned(),
+        url: "http://93.184.216.34/cross-origin-307".to_owned(),
+        headers: vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("Cookie".to_owned(), "sid=abc".to_owned()),
+            (
+                "Proxy-Authorization".to_owned(),
+                "Basic cHJveHk6c2VjcmV0".to_owned(),
+            ),
+            ("X-Custom".to_owned(), "keep-me".to_owned()),
+        ],
+        body: payload,
+        timeout_ms: None,
+    })
+    .unwrap();
+    let resp_bytes = svc.call("request", cross_req).await.unwrap();
+    let resp: HttpRpcResponse = decode_postcard(&resp_bytes).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"done");
+
+    let recorded = hops.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].url, "http://93.184.216.34/cross-origin-307");
+    assert_eq!(recorded[1].url, "http://1.1.1.1:8080/final-target");
+    assert_eq!(
+        recorded[0].pinned_addrs,
+        Some(vec!["93.184.216.34:80".parse().unwrap()])
+    );
+    assert_eq!(
+        recorded[1].pinned_addrs,
+        Some(vec!["1.1.1.1:8080".parse().unwrap()])
+    );
+    assert_eq!(recorded[0].body_len, 1024);
+    assert_eq!(recorded[1].body_len, 1024);
+    assert_eq!(recorded[1].method, "POST");
+    assert!(
+        !recorded[1]
+            .headers
+            .iter()
+            .any(|(k, _)| k == "authorization" || k == "cookie" || k == "proxy-authorization"),
+        "cross-origin redirect must strip authorization, cookie, and proxy-authorization: {:?}",
+        recorded[1].headers
+    );
+    assert!(
+        recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-custom" && v == "keep-me")
+    );
+
+    // 2) Same-origin 302 POST->GET redirect: preserves credentials and clears body.
+    hops.lock().unwrap().clear();
+    let same_req = encode_postcard(&HttpRpcRequest {
+        method: "POST".to_owned(),
+        url: "http://93.184.216.34/same-origin-302".to_owned(),
+        headers: vec![
+            ("Authorization".to_owned(), "Bearer same".to_owned()),
+            ("Proxy-Authorization".to_owned(), "Basic same".to_owned()),
+        ],
+        body: b"post-body".to_vec(),
+        timeout_ms: None,
+    })
+    .unwrap();
+    svc.call("request", same_req).await.unwrap();
+    let same_hops = hops.lock().unwrap().clone();
+    assert_eq!(same_hops.len(), 2);
+    assert_eq!(same_hops[1].method, "GET");
+    assert_eq!(same_hops[1].body_len, 0);
+    assert!(
+        same_hops[1]
+            .headers
+            .iter()
+            .any(|(k, _)| k == "authorization")
+    );
+
+    // 3) Response capacity preallocation helper checks.
+    let mut h = HttpHeaders::new();
+    assert_eq!(response_initial_capacity(&h, 65_536), 0);
+    h.set("content-length", "4096");
+    assert_eq!(response_initial_capacity(&h, 65_536), 4096);
+    h.set("content-length", "999999999");
+    assert_eq!(response_initial_capacity(&h, 65_536), 65_536);
+    h.set("content-length", "4096");
+    h.set("content-encoding", "gzip");
+    assert_eq!(response_initial_capacity(&h, 65_536), 0);
+}

@@ -1,0 +1,377 @@
+use super::cordis;
+use super::events::{HopsGuard, SharedWasmEvent};
+use super::fs_scope::WasmFsScope;
+use super::matcher::{OutboundHostMatcher, format_capability_denial};
+use super::resources::PluginResourceRegistry;
+use super::rpc::{WasmRpcCallerContext, WasmRpcService};
+use crate::abi::encode_postcard;
+use crate::limits::{StoreDropGuard, StoreDropTracker, WasmResourceLimits};
+use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver};
+use cordis_core::{Context, Inject};
+use cordis_fs::{DirEntry, MkdirOptions, RemoveOptions, StatOptions, WriteOptions, WriteSource};
+use futures_util::StreamExt;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
+use tokio::sync::mpsc;
+use wasmtime::StoreLimits;
+
+/// Per-store state held inside each `wasmtime::Store<WasmStoreState>`.
+///
+/// Enforces:
+/// - `StoreLimits` memory/table/instance caps
+/// - Capability-scoped service access (`Inject` + `cordis-core::Context::service_named`)
+/// - Virtual filesystem mediation (`WasmFsScope`)
+/// - Fiber-scoped event subscriptions
+/// - Deterministic drop tracking via [`StoreDropGuard`]
+pub struct WasmStoreState {
+    pub(crate) limits: StoreLimits,
+    wasi_ctx: wasmtime_wasi::WasiCtx,
+    wasi_table: wasmtime_wasi::ResourceTable,
+    plugin_name: Arc<str>,
+    ctx: Context,
+    inject: Inject,
+    fs_scope: Option<WasmFsScope>,
+    allowed_events: Arc<HashSet<String>>,
+    max_payload_bytes: usize,
+    max_event_hops: u8,
+    pub(super) caller_context: Arc<WasmRpcCallerContext>,
+    event_tx: mpsc::Sender<SharedWasmEvent>,
+    observer: Option<WasmPluginObserver>,
+    slot_id: u64,
+    resources: Arc<PluginResourceRegistry>,
+    _drop_guard: Option<StoreDropGuard>,
+}
+
+impl wasmtime_wasi::WasiView for WasmStoreState {
+    fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
+        wasmtime_wasi::WasiCtxView {
+            ctx: &mut self.wasi_ctx,
+            table: &mut self.wasi_table,
+        }
+    }
+}
+
+impl WasmStoreState {
+    /// Creates a new [`WasmStoreState`] bound to a plugin's `Context` and `Inject`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        plugin_name: Arc<str>,
+        ctx: Context,
+        inject: Inject,
+        limits: &WasmResourceLimits,
+        fs_scope: Option<WasmFsScope>,
+        allowed_events: Arc<HashSet<String>>,
+        allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
+        allowed_env: Option<Arc<HashSet<String>>>,
+        allowed_kv_stores: Option<Arc<HashSet<String>>>,
+        allowed_variables: Option<Arc<HashSet<String>>>,
+        event_tx: mpsc::Sender<SharedWasmEvent>,
+        observer: Option<WasmPluginObserver>,
+        handle_slot: Option<WasmPluginHandleSlot>,
+        resources: Arc<PluginResourceRegistry>,
+        drop_tracker: Option<&Arc<StoreDropTracker>>,
+    ) -> Self {
+        let slot_id = resources.alloc_slot_id();
+        let caller_context = Arc::new(WasmRpcCallerContext {
+            owner_id: Some(ctx.fiber().id()),
+            plugin_name: Some(Arc::clone(&plugin_name)),
+            ctx: Some(ctx.clone()),
+            plugin_handle: handle_slot,
+            allowed_events: Some(Arc::clone(&allowed_events)),
+            allowed_outbound_hosts,
+            allowed_env,
+            allowed_kv_stores,
+            allowed_variables,
+            max_payload_bytes: limits.max_payload_bytes,
+            active_event_hops: Arc::new(AtomicU8::new(0)),
+            max_event_hops: limits.max_event_hops,
+            max_routes_per_plugin: limits.max_routes_per_plugin,
+            max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
+            max_active_timers: limits.max_active_timers,
+            min_timer_interval_ms: limits.min_timer_interval_ms,
+        });
+        Self {
+            limits: limits.build_store_limits(),
+            wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
+            wasi_table: wasmtime_wasi::ResourceTable::new(),
+            plugin_name,
+            ctx,
+            inject,
+            fs_scope,
+            allowed_events,
+            max_payload_bytes: limits.max_payload_bytes,
+            max_event_hops: limits.max_event_hops,
+            caller_context,
+            event_tx,
+            observer,
+            slot_id,
+            resources,
+            _drop_guard: drop_tracker.map(StoreDropTracker::guard),
+        }
+    }
+
+    pub(crate) fn set_active_event_hops(&mut self, hops: u8) {
+        self.caller_context.set_active_event_hops(hops);
+    }
+
+    fn check_payload_size(&self, len: usize) -> Result<(), String> {
+        if len > self.max_payload_bytes {
+            return Err(format!(
+                "payload size {len} exceeds maximum allowed {} bytes",
+                self.max_payload_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_event_capability(&self, event_name: &str) -> Result<(), String> {
+        if !self.allowed_events.contains(event_name) {
+            return Err(format_capability_denial(
+                Some(self.plugin_name.as_ref()),
+                "event",
+                event_name,
+                "allowed_events",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_fs_scope(&self, target_path: &str) -> Result<&WasmFsScope, String> {
+        self.fs_scope.as_ref().ok_or_else(|| {
+            format_capability_denial(
+                Some(self.plugin_name.as_ref()),
+                "filesystem path",
+                target_path,
+                "fs_root",
+            )
+        })
+    }
+
+    /// Returns the plugin's `cordis-core` [`Context`].
+    pub fn ctx(&self) -> &Context {
+        &self.ctx
+    }
+
+    /// Returns the plugin's declared [`Inject`] capability set.
+    pub fn inject(&self) -> &Inject {
+        &self.inject
+    }
+}
+
+impl cordis::plugin::service::Host for WasmStoreState {
+    async fn call(
+        &mut self,
+        service_name: String,
+        method: String,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        if !self.inject.contains(&service_name) {
+            return Err(format_capability_denial(
+                Some(self.plugin_name.as_ref()),
+                "service",
+                &service_name,
+                "inject",
+            ));
+        }
+        self.check_payload_size(payload.len())?;
+
+        let scoped = self
+            .ctx
+            .service_named::<WasmRpcService>(&service_name)
+            .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
+
+        let response = scoped
+            .call_with_arc_context(&self.caller_context, &method, payload)
+            .await?;
+        self.check_payload_size(response.len())?;
+        Ok(response)
+    }
+
+    async fn has_service(&mut self, service_name: String) -> bool {
+        if !self.inject.contains(&service_name) {
+            return false;
+        }
+        self.ctx
+            .get_named::<WasmRpcService>(&service_name)
+            .is_some()
+    }
+}
+
+impl cordis::plugin::events::Host for WasmStoreState {
+    async fn emit(&mut self, event_name: String, payload: Vec<u8>) -> Result<(), String> {
+        self.check_event_capability(&event_name)?;
+        self.check_payload_size(payload.len())?;
+        let next_hops = self
+            .caller_context
+            .active_event_hops()
+            .checked_add(1)
+            .filter(|&hops| hops <= self.max_event_hops)
+            .ok_or_else(|| {
+                format!(
+                    "event hop limit exceeded: max {} hops allowed for \"{event_name}\"",
+                    self.max_event_hops
+                )
+            })?;
+        let _hops_guard = HopsGuard::enter(next_hops);
+        self.ctx
+            .events()
+            .emit_raw(&event_name, Arc::from(payload))
+            .map_err(|err| err.to_string())
+    }
+
+    async fn subscribe(&mut self, event_name: String) -> Result<u64, String> {
+        self.check_event_capability(&event_name)?;
+        let root = self.ctx.root();
+        self.resources.subscribe(
+            self.slot_id,
+            &root,
+            event_name,
+            self.event_tx.clone(),
+            self.observer.clone(),
+        )
+    }
+
+    async fn unsubscribe(&mut self, subscription_id: u64) -> Result<(), String> {
+        self.resources.unsubscribe(subscription_id)
+    }
+}
+
+impl cordis::plugin::fs::Host for WasmStoreState {
+    async fn read_file(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+        let scope = self.require_fs_scope(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        let stats = scope
+            .fs()
+            .stat(url.clone(), StatOptions::default())
+            .await
+            .map_err(|err| err.to_string())?;
+        let size_hint = usize::try_from(stats.size).map_err(|_| {
+            format!(
+                "payload size {} exceeds maximum allowed {} bytes",
+                stats.size, self.max_payload_bytes
+            )
+        })?;
+        self.check_payload_size(size_hint)?;
+
+        let file = scope.fs().file(url).map_err(|err| err.to_string())?;
+        let mut stream = file.stream(None).map_err(|err| err.to_string())?;
+        let mut buf = Vec::with_capacity(size_hint.min(self.max_payload_bytes));
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| err.to_string())?;
+            let next_len = buf.len().checked_add(chunk.len()).ok_or_else(|| {
+                format!(
+                    "payload size exceeds maximum allowed {} bytes",
+                    self.max_payload_bytes
+                )
+            })?;
+            self.check_payload_size(next_len)?;
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    }
+
+    async fn write_file(&mut self, virtual_path: String, data: Vec<u8>) -> Result<(), String> {
+        let scope = self.require_fs_scope(&virtual_path)?;
+        self.check_payload_size(data.len())?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        let file = scope.fs().file(url).map_err(|err| err.to_string())?;
+        file.write(WriteSource::Bytes(data), WriteOptions::default())
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn stat(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+        let scope = self.require_fs_scope(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        let stats = scope
+            .fs()
+            .stat(url, StatOptions::default())
+            .await
+            .map_err(|err| err.to_string())?;
+        encode_postcard(&stats).map_err(|err| err.to_string())
+    }
+
+    async fn read_dir(&mut self, virtual_path: String) -> Result<Vec<u8>, String> {
+        let scope = self.require_fs_scope(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        let entries = scope
+            .fs()
+            .readdir(url)
+            .await
+            .map_err(|err| err.to_string())?;
+        let raw_entries: Vec<DirEntry> = entries
+            .into_iter()
+            .map(|entry| DirEntry {
+                name: entry.name(),
+                entry_type: entry.entry_type(),
+            })
+            .collect();
+        encode_postcard(&raw_entries).map_err(|err| err.to_string())
+    }
+
+    async fn mkdir(&mut self, virtual_path: String, recursive: bool) -> Result<(), String> {
+        let scope = self.require_fs_scope(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        scope
+            .fs()
+            .mkdir(url, MkdirOptions { recursive })
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn remove(
+        &mut self,
+        virtual_path: String,
+        recursive: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        let scope = self.require_fs_scope(&virtual_path)?;
+        let url = scope.resolve_canonical(&virtual_path).await?;
+        if scope.is_canonical_root(&url).await? {
+            return Err("access denied: cannot remove sandbox root".to_owned());
+        }
+        scope
+            .fs()
+            .remove(url, RemoveOptions { recursive, force })
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn rename(&mut self, from_path: String, to_path: String) -> Result<(), String> {
+        let scope = self.require_fs_scope(&from_path)?;
+        let from_url = scope.resolve_canonical(&from_path).await?;
+        if scope.is_canonical_root(&from_url).await? {
+            return Err("access denied: cannot rename sandbox root".to_owned());
+        }
+        let to_url = scope.resolve_canonical(&to_path).await?;
+        if scope.is_canonical_root(&to_url).await? {
+            return Err("access denied: cannot overwrite sandbox root".to_owned());
+        }
+        scope
+            .fs()
+            .rename(from_url, to_url)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn watch(&mut self, virtual_path: String, event_name: String) -> Result<u64, String> {
+        let scope = self.require_fs_scope(&virtual_path)?.clone();
+        self.check_event_capability(&event_name)?;
+        self.resources
+            .watch(
+                self.slot_id,
+                &self.ctx,
+                &scope,
+                &virtual_path,
+                event_name,
+                self.max_payload_bytes,
+            )
+            .await
+    }
+
+    async fn unwatch(&mut self, watch_id: u64) -> Result<(), String> {
+        self.resources.unwatch(watch_id)
+    }
+}
