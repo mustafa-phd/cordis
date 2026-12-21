@@ -357,32 +357,37 @@ mod tests {
             }
 
             assert_eq!(chunks.len(), 4);
-            // Chunk 0: shell with context-safe placeholders (no <div> wrappers) and deferred </body></html>.
-            assert!(chunks[0].contains("<template id=\"cordis-s-0\"></template>"));
-            assert!(chunks[0].contains("loading slow..."));
-            assert!(chunks[0].contains("<!--/cordis-s-0-->"));
-            assert!(chunks[0].contains("<template id=\"cordis-s-1\"></template>"));
-            assert!(chunks[0].contains("loading fast..."));
-            assert!(chunks[0].contains("<!--/cordis-s-1-->"));
+            // Chunk 0: shell with accessible live-region placeholders and deferred </body></html>.
+            assert!(chunks[0].contains(
+                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\"><span>loading slow...</span></div>"
+            ));
+            assert!(chunks[0].contains(
+                "<div id=\"cordis-s-1\" data-cordis-s=\"1\" aria-busy=\"true\" aria-live=\"polite\"><span>loading fast...</span></div>"
+            ));
             assert!(!chunks[0].ends_with("</body></html>"));
-            // Chunk 1: O(1) inline swap runtime using getElementById, replaceWith(t.content), self-removing script.
+            // Chunk 1: O(1) inline swap runtime using getElementById, replaceChildren, aria-busy="false", focus preservation, and self-removing script.
             assert!(chunks[1].starts_with("<script>window.$cordisRC="));
             assert!(chunks[1].ends_with("</script>"));
-            assert!(chunks[1].contains("document.getElementById"));
-            assert!(chunks[1].contains("s.replaceWith(t.content)"));
+            assert!(chunks[1].contains("document.getElementById('cordis-c-'+i)"));
+            assert!(chunks[1].contains("document.getElementById('cordis-s-'+i)"));
+            assert!(!chunks[1].contains("document.querySelector"));
+            assert!(chunks[1].contains("s.contains(document.activeElement)"));
+            assert!(chunks[1].contains("s.replaceChildren(t.content.cloneNode(true))"));
+            assert!(chunks[1].contains("t.remove()"));
+            assert!(chunks[1].contains("s.setAttribute('aria-busy','false')"));
+            assert!(chunks[1].contains("preventScroll:true"));
+            assert!(chunks[1].contains("s.setAttribute('tabindex','-1')"));
             assert!(chunks[1].contains("document.currentScript.remove()"));
-            assert!(!chunks[1].contains("querySelector"));
-            assert!(!chunks[1].contains("cloneNode"));
             assert!(!chunks[1].contains("<@/script>"));
             // Chunk 2: fast boundary (id=1) flushes BEFORE slow boundary (id=0).
-            assert!(
-                chunks[2].contains("<template id=\"cordis-tpl-1\"><p>FAST_CONTENT</p></template>")
-            );
+            assert!(chunks[2].contains(
+                "<template id=\"cordis-c-1\" data-cordis-c=\"1\"><p>FAST_CONTENT</p></template>"
+            ));
             assert!(chunks[2].contains("<script>$cordisRC(1)</script>"));
             // Chunk 3: slow boundary (id=0) + closing document tail.
-            assert!(
-                chunks[3].contains("<template id=\"cordis-tpl-0\"><p>SLOW_CONTENT</p></template>")
-            );
+            assert!(chunks[3].contains(
+                "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>SLOW_CONTENT</p></template>"
+            ));
             assert!(chunks[3].contains("<script>$cordisRC(0)</script>"));
             assert!(chunks[3].ends_with("</body></html>"));
         }
@@ -408,21 +413,26 @@ mod tests {
             }
             assert_eq!(chunks.len(), 4);
             assert!(chunks[0].contains(
-                "<template id=\"cordis-s-0\"></template>outer-fallback<!--/cordis-s-0-->"
+                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\">outer-fallback</div>"
             ));
-            assert!(chunks[2].contains("id=\"cordis-tpl-0\""));
+            assert!(chunks[2].contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\">"));
             assert!(chunks[2].contains("outer-ready:"));
             assert!(chunks[2].contains(
-                "<template id=\"cordis-s-1\"></template>inner-fallback<!--/cordis-s-1-->"
+                "<div id=\"cordis-s-1\" data-cordis-s=\"1\" aria-busy=\"true\" aria-live=\"polite\">inner-fallback</div>"
             ));
-            assert!(chunks[3].contains("id=\"cordis-tpl-1\"><b>inner-ready</b></template>"));
+            assert!(chunks[3].contains(
+                "<template id=\"cordis-c-1\" data-cordis-c=\"1\"><b>inner-ready</b></template>"
+            ));
 
-            // Buffered render_to_string mode
+            // Buffered render_to_string mode remains unchanged without streaming wrappers.
             let full = render_to_string(make_tree()).await;
             assert_eq!(
                 full,
                 "<main><section>outer-ready:<b>inner-ready</b></section></main>"
             );
+            assert!(!full.contains("cordis-s-"));
+            assert!(!full.contains("aria-busy"));
+            assert!(!full.contains("aria-live"));
         }
 
         #[tokio::test]
@@ -529,8 +539,8 @@ mod tests {
             assert!(!shell.ends_with("</body></html>"));
             let _rt = strict_stream.next().await.unwrap().unwrap();
             let terminal = strict_stream.next().await.unwrap().unwrap();
-            assert!(terminal.contains("id=\"cordis-tpl-0\""));
-            assert!(terminal.contains("id=\"cordis-tpl-1\""));
+            assert!(terminal.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\">"));
+            assert!(terminal.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\">"));
             assert!(terminal.contains(FALLBACK));
             assert!(terminal.ends_with("</body></html>"));
             let err = strict_stream.next().await.unwrap().unwrap_err();
@@ -638,7 +648,7 @@ mod tests {
             ));
             // Body template contains neutralized </TEMPLATE so it cannot break out.
             assert!(deferred.contains(
-                "<template id=\"cordis-tpl-0\"><p>safe</p>&lt;/TEMPLATE><script>alert(1)</script></template>"
+                "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>safe</p>&lt;/TEMPLATE><script>alert(1)</script></template>"
             ));
             // Raw </template breakout inside deferred Html::Raw is also escaped.
             let raw_page = h("div").child(suspense("wait", async {
@@ -650,32 +660,62 @@ mod tests {
                 raw_chunks.push(item.expect("raw chunk"));
             }
             assert!(raw_chunks[2].contains(
-                "<template id=\"cordis-tpl-0\">x&lt;/template><script>xss()</script></template>"
+                "<template id=\"cordis-c-0\" data-cordis-c=\"0\">x&lt;/template><script>xss()</script></template>"
             ));
         }
 
         #[tokio::test]
-        async fn inline_and_table_suspense_placeholders_avoid_div_foster_parenting() {
+        async fn accessible_live_region_and_focus_preservation_runtime_contract() {
             let page = fragment([
-                h("p").child(suspense(h("span").text("p-loading"), async {
-                    h("strong").text("p-done")
+                h("section").child(suspense(h("button").text("Cancel loading"), async {
+                    h("a").attr("href", "/details").text("View details")
                 })),
-                h("span").child(suspense("span-loading", async { text("span-done") })),
-                h("table").child(h("tbody").child(suspense(
-                    h("tr").child(h("td").text("row-loading")),
-                    async { h("tr").child(h("td").text("row-done")) },
-                ))),
+                h("section").child(try_suspense(h("p").text("Fetching report..."), async {
+                    Err::<Html, _>("upstream unavailable")
+                })),
             ]);
 
+            let mut chunks = Vec::new();
             let mut stream = render_stream(page);
-            let shell = stream.next().await.unwrap().unwrap();
-            assert!(
-                !shell.contains("<div"),
-                "shell must not inject <div> wrappers: {shell}"
-            );
-            assert!(shell.contains("<p><template id=\"cordis-s-0\"></template><span>p-loading</span><!--/cordis-s-0--></p>"));
-            assert!(shell.contains("<span><template id=\"cordis-s-1\"></template>span-loading<!--/cordis-s-1--></span>"));
-            assert!(shell.contains("<tbody><template id=\"cordis-s-2\"></template><tr><td>row-loading</td></tr><!--/cordis-s-2--></tbody>"));
+            while let Some(item) = stream.next().await {
+                chunks.push(item.expect("accessible chunk"));
+            }
+            assert_eq!(chunks.len(), 4);
+
+            // Shell emits deterministic IDs, compatibility data attributes, aria-busy, and aria-live.
+            assert!(chunks[0].contains(
+                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\"><button>Cancel loading</button></div>"
+            ));
+            assert!(chunks[0].contains(
+                "<div id=\"cordis-s-1\" data-cordis-s=\"1\" aria-busy=\"true\" aria-live=\"polite\"><p>Fetching report...</p></div>"
+            ));
+
+            // Runtime uses O(1) getElementById, in-place replaceChildren, aria-busy="false",
+            // and focus restoration for focusable descendants or tabindex="-1" container fallback.
+            let rt = &chunks[1];
+            assert!(rt.contains("document.getElementById('cordis-c-'+i)"));
+            assert!(rt.contains("document.getElementById('cordis-s-'+i)"));
+            assert!(!rt.contains("document.querySelector"));
+            assert!(rt.contains("var f=s.contains(document.activeElement)"));
+            assert!(rt.contains("s.replaceChildren(t.content.cloneNode(true))"));
+            assert!(rt.contains("t.remove()"));
+            assert!(rt.contains("s.setAttribute('aria-busy','false')"));
+            assert!(rt.contains(
+                "a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])"
+            ));
+            assert!(rt.contains("e.focus({preventScroll:true})"));
+            assert!(rt.contains("s.setAttribute('tabindex','-1')"));
+            assert!(rt.contains("s.focus({preventScroll:true})"));
+
+            // Both resolved content and FALLBACK error alert use deterministic cordis-c-{id} templates.
+            let joined = chunks[2..].concat();
+            assert!(joined.contains(
+                "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><a href=\"/details\">View details</a></template>"
+            ));
+            assert!(joined.contains(&format!(
+                "<template id=\"cordis-c-1\" data-cordis-c=\"1\">{FALLBACK}</template>"
+            )));
+            assert!(joined.contains("<section role=\"alert\">"));
         }
 
         #[tokio::test]
@@ -705,9 +745,9 @@ mod tests {
             let raw_html =
                 String::from_utf8(raw_bytes.iter().flat_map(|b| b.iter().copied()).collect())
                     .expect("valid utf8");
-            assert!(
-                raw_html.contains("<template id=\"cordis-s-0\"></template>wait<!--/cordis-s-0-->")
-            );
+            assert!(raw_html.contains(
+                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\">wait</div>"
+            ));
             assert!(raw_html.contains("<em>hi</em>"));
 
             let page2 = h("div").child(suspense("wait", async { h("em").text("hi") }));
@@ -719,7 +759,9 @@ mod tests {
                 all_bytes.extend_from_slice(&bytes);
             }
             let html = String::from_utf8(all_bytes).expect("valid utf8");
-            assert!(html.contains("<template id=\"cordis-s-0\"></template>wait<!--/cordis-s-0-->"));
+            assert!(html.contains(
+                "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\">wait</div>"
+            ));
             assert!(html.contains("<em>hi</em>"));
         }
 
