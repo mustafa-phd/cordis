@@ -571,7 +571,7 @@ mod native {
             .verify_ledgers()
             .expect("ledgers verified after signed v2 reload");
 
-        runtime.shutdown().await;
+        runtime.shutdown(None).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

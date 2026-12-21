@@ -265,7 +265,7 @@ async fn native_runtime_boots_declarative_and_preloaded_wasm_and_drops_stores_on
     let decl_tracker = decl_active.observer.drop_tracker().clone();
     let preload_tracker = preloaded.observer.drop_tracker().clone();
 
-    runtime.shutdown().await;
+    runtime.shutdown(None).await;
     assert!(
         decl_tracker.all_dropped(),
         "declarative Wasmtime Store should drop cleanly on shutdown"
@@ -512,7 +512,7 @@ async fn watch_mode_reloads_wasm_modules_and_config_edits_with_clean_store_drop(
         .clone();
     let v2_tracker = v2_observer.drop_tracker().clone();
 
-    runtime.shutdown().await;
+    runtime.shutdown(None).await;
     assert!(
         v2_tracker.all_dropped(),
         "v2 Wasmtime Store must drop on shutdown"
@@ -858,7 +858,7 @@ async fn native_runtime_resolves_builtin_server_and_rejects_unknown_specifier() 
         "expected @cordisjs/server to provide cordis_server::Server on Context"
     );
 
-    runtime.shutdown().await;
+    runtime.shutdown(None).await;
 
     // Unknown non-`.wasm` specifier must still fail with MODULE_NOT_FOUND.
     let bad_ws = TempWorkspace::new("unknown-spec");
@@ -874,7 +874,7 @@ async fn native_runtime_resolves_builtin_server_and_rejects_unknown_specifier() 
     };
     let err = match NativeRuntime::boot(&bad_config, &logger).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("unknown non-.wasm specifier must fail boot");
         }
         Err(err) => err,
@@ -924,7 +924,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     };
     let denied_err = match NativeRuntime::boot(&denied_cfg, &logger).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("calling ungranted logger RPC service must fail");
         }
         Err(err) => err,
@@ -960,7 +960,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     };
     let blocked_err = match NativeRuntime::boot(&blocked_env_cfg, &logger).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("unallowlisted host env key must be denied by env RPC bridge");
         }
         Err(err) => err,
@@ -984,7 +984,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     };
     let host_only_err = match NativeRuntime::boot(&host_only_env_cfg, &logger).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("plugin without manifest allowed_env must still be denied");
         }
         Err(err) => err,
@@ -1028,7 +1028,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
         allowed_resp.value.is_some(),
         "allowlisted host env key PATH should be readable via env RPC bridge"
     );
-    rt_allowed.shutdown().await;
+    rt_allowed.shutdown(None).await;
 
     // 3. With `--watch` and `--wasm-inject logger`, hot-reloading must preserve `Inject`.
     let watch_logger_svc = LoggerService::new();
@@ -1087,7 +1087,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
         "expected hot-reloaded WASM plugin to retain logger capability"
     );
 
-    rt_watch.shutdown().await;
+    rt_watch.shutdown(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1156,7 +1156,7 @@ async fn failing_wasm_hot_reload_rolls_back_keeps_reload_count_and_logs_warning(
         .unwrap();
     assert_eq!(restored, v1_meta);
 
-    runtime.shutdown().await;
+    runtime.shutdown(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1238,7 +1238,7 @@ async fn removing_declarative_wasm_plugin_disposes_watcher_and_single_debounced_
         "saving cordis.yml once must trigger exactly one debounced config reload"
     );
 
-    runtime.shutdown().await;
+    runtime.shutdown(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1296,7 +1296,7 @@ async fn multi_plugin_parallel_boot_preserves_order_and_disposes_on_failure() {
             }
         );
     }
-    runtime.shutdown().await;
+    runtime.shutdown(None).await;
 
     // Now overwrite mod_1.wasm with a trapping binary; parallel boot must fail cleanly
     // and dispose already-spawned fibers.
@@ -1424,7 +1424,7 @@ async fn cli_loads_postcard_sidecar_and_json_manifests_and_preserves_manifest_ac
         .watched_wasm_manifest(&sidecar_wasm_path)
         .expect("manifest preserved after reload");
     assert_eq!(*stored_after, *stored);
-    rt_sidecar.shutdown().await;
+    rt_sidecar.shutdown(None).await;
 
     // Now boot with explicit --wasm-manifest JSON file (with sha256 pin).
     let config_json = WorkerConfig {
@@ -1474,7 +1474,7 @@ async fn cli_loads_postcard_sidecar_and_json_manifests_and_preserves_manifest_ac
     assert_eq!(still_v1.tag, "explicit-json");
     assert_eq!(still_v1.rev, 1);
 
-    rt_json.shutdown().await;
+    rt_json.shutdown(None).await;
 }
 
 #[test]
@@ -2072,7 +2072,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     };
     let dup_denied_err = match NativeRuntime::boot(&dup_denied_cfg, &logger).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("http_dup without allowed_outbound_hosts must be denied by default");
         }
         Err(err) => err,
@@ -2107,7 +2107,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     };
     let dup_ssrf_err = match NativeRuntime::boot(&dup_ssrf_cfg, &logger).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("loopback target must be blocked by default SSRF policy");
         }
         Err(err) => err,
@@ -2206,7 +2206,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     );
     let _ = loopback_ctx.fiber().dispose().await;
 
-    runtime.shutdown().await;
+    runtime.shutdown(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2329,7 +2329,7 @@ async fn shared_dir_watcher_refcounting_and_parallel_wasm_reloads() {
         "shared directory watcher must be disposed once the last plugin in that directory is removed"
     );
 
-    runtime.shutdown().await;
+    runtime.shutdown(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2411,7 +2411,7 @@ async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation(
         std::env::var(key_a).is_err(),
         "NativeRuntime::boot_with_options must never mutate global process env"
     );
-    rt_a.shutdown().await;
+    rt_a.shutdown(None).await;
 
     // Sibling plugin B (only allowed key_b) requesting key_a must be denied despite host env_allow.
     let cfg_b = WorkerConfig {
@@ -2426,7 +2426,7 @@ async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation(
     };
     let err_b = match NativeRuntime::boot_with_options(&cfg_b, &logger, Some(&env_map), &[]).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("plugin B must not be permitted to read key_a");
         }
         Err(err) => err,
@@ -2475,7 +2475,7 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
     };
     let file_err = match NativeRuntime::boot(&file_cfg, &logger).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("file:// scheme must be blocked by SSRF policy");
         }
         Err(err) => err,
@@ -2522,7 +2522,7 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
     };
     let meta_err = match NativeRuntime::boot(&meta_cfg, &logger).await {
         Ok(rt) => {
-            rt.shutdown().await;
+            rt.shutdown(None).await;
             panic!("169.254.169.254 metadata endpoint must be blocked by SSRF policy");
         }
         Err(err) => err,
@@ -2531,5 +2531,134 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
         meta_err.to_string().contains("ssrf protection denied")
             && meta_err.to_string().contains("link-local"),
         "expected link-local SSRF denial for 169.254.169.254, got: {meta_err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_shutdown_delivers_sigterm_and_orders_two_phase_hooks() {
+    let ws = TempWorkspace::new("shutdown-hooks");
+    let echo_path = ws.path().join("echo.wasm");
+    let preload_path = ws.path().join("preload.wasm");
+    let config_path = ws.path().join("cordis.yml");
+
+    let preload_meta = BuildMeta {
+        tag: "preloaded".to_owned(),
+        rev: 2,
+    };
+    std::fs::write(&echo_path, build_config_echo_wasm()).unwrap();
+    std::fs::write(
+        &preload_path,
+        build_static_wasm(&encode_postcard(&preload_meta).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        &config_path,
+        "- id: echo\n  name: ./echo.wasm\n  config:\n    greeting: shutdown-test\n",
+    )
+    .unwrap();
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test");
+
+    let config = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: false,
+        wasm_plugins: vec!["./preload.wasm".to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let runtime = NativeRuntime::boot(&config, &logger)
+        .await
+        .expect("runtime should boot cleanly");
+
+    let canonical_echo = std::fs::canonicalize(&echo_path).unwrap();
+    let decl_tracker = runtime
+        .include()
+        .wasm_plugins()
+        .get(&canonical_echo)
+        .expect("declarative wasm plugin recorded")
+        .observer
+        .drop_tracker()
+        .clone();
+    let preloaded = &runtime.preloaded_plugins()[0];
+    let preload_tracker = preloaded.observer.drop_tracker().clone();
+    let preloaded_fiber = preloaded.fiber.clone();
+
+    let trace: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let trace_before = std::sync::Arc::clone(&trace);
+    let decl_before = decl_tracker.clone();
+    let preload_before = preload_tracker.clone();
+    let fiber_before = preloaded_fiber.clone();
+    runtime
+        .ctx()
+        .before_shutdown(move |sig| {
+            let sig_owned = sig.map(str::to_owned);
+            async move {
+                assert_eq!(sig_owned.as_deref(), Some("SIGTERM"));
+                assert_eq!(
+                    fiber_before.state(),
+                    FiberState::Active,
+                    "preloaded fiber must still be Active during before_shutdown"
+                );
+                assert!(
+                    !preload_before.all_dropped(),
+                    "preloaded Wasmtime Store must still be alive during before_shutdown"
+                );
+                assert!(
+                    !decl_before.all_dropped(),
+                    "declarative Wasmtime Store must still be alive during before_shutdown"
+                );
+                trace_before
+                    .lock()
+                    .unwrap()
+                    .push(format!("before:{}", sig_owned.unwrap_or_default()));
+                Ok(())
+            }
+        })
+        .expect("register before_shutdown");
+
+    let trace_on = std::sync::Arc::clone(&trace);
+    let decl_on = decl_tracker.clone();
+    let preload_on = preload_tracker.clone();
+    let fiber_on = preloaded_fiber.clone();
+    runtime
+        .ctx()
+        .on_shutdown(move |sig| {
+            let sig_owned = sig.map(str::to_owned);
+            async move {
+                assert_eq!(sig_owned.as_deref(), Some("SIGTERM"));
+                assert_eq!(
+                    fiber_on.state(),
+                    FiberState::Disposed,
+                    "preloaded fiber must be Disposed before on_shutdown runs"
+                );
+                assert!(
+                    preload_on.all_dropped(),
+                    "preloaded Wasmtime Store must be dropped before on_shutdown runs"
+                );
+                assert!(
+                    decl_on.all_dropped(),
+                    "declarative Wasmtime Store must be dropped before on_shutdown runs"
+                );
+                trace_on
+                    .lock()
+                    .unwrap()
+                    .push(format!("on:{}", sig_owned.unwrap_or_default()));
+                Ok(())
+            }
+        })
+        .expect("register on_shutdown");
+
+    runtime
+        .shutdown(Some(cordis_cli::SignalKind::SigTerm))
+        .await;
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["before:SIGTERM".to_owned(), "on:SIGTERM".to_owned()]
     );
 }
