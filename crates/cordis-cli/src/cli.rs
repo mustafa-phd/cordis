@@ -71,6 +71,8 @@ pub struct DevOptions {
     pub debounce_ms: u64,
     pub jobs: Option<usize>,
     pub sign_key: Option<String>,
+    pub watch_ignore: Vec<String>,
+    pub watch_extensions: Vec<String>,
     pub env: EnvLoadOptions,
 }
 
@@ -316,6 +318,32 @@ fn extract_env_options(argv: &Argv) -> Result<EnvLoadOptions, String> {
     })
 }
 
+fn split_comma_list_respecting_braces(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut escaped = false;
+
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ',' if brace_depth == 0 => {
+                parts.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
 fn extract_string_list(opt: &Value, flag: &str, out: &mut Vec<String>) -> Result<(), String> {
     match opt {
         Value::List(items) => {
@@ -323,7 +351,7 @@ fn extract_string_list(opt: &Value, flag: &str, out: &mut Vec<String>) -> Result
                 let Some(raw) = item.as_str() else {
                     return Err(format!("{flag} requires a string value"));
                 };
-                for part in raw.split(',') {
+                for part in split_comma_list_respecting_braces(raw) {
                     let trimmed = part.trim();
                     if !trimmed.is_empty() {
                         out.push(trimmed.to_string());
@@ -333,7 +361,7 @@ fn extract_string_list(opt: &Value, flag: &str, out: &mut Vec<String>) -> Result
             Ok(())
         }
         Value::String(raw) => {
-            for part in raw.split(',') {
+            for part in split_comma_list_respecting_braces(raw) {
                 let trimmed = part.trim();
                 if !trimmed.is_empty() {
                     out.push(trimmed.to_string());
@@ -1124,6 +1152,20 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--sign-key option should register");
+    dev_cmd
+        .option(
+            "--watch-ignore [...pattern:string]",
+            "Exclude matching relative paths or glob patterns from source watching (repeatable)",
+            OptionConfig::default(),
+        )
+        .expect("--watch-ignore option should register");
+    dev_cmd
+        .option(
+            "--watch-ext [...ext:string]",
+            "Additional file extensions that trigger plugin rebuilds (repeatable, e.g. wit,toml)",
+            OptionConfig::default(),
+        )
+        .expect("--watch-ext option should register");
     register_env_options(&dev_cmd);
 
     let dev_slot = Arc::clone(&pending_action);
@@ -1196,6 +1238,16 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             extract_string_list(trust_key_opt, "--trust-key", &mut worker_config.trust_keys)?;
         }
 
+        let mut watch_ignore = Vec::new();
+        if let Some(ignore_opt) = argv.options.get("watchIgnore") {
+            extract_string_list(ignore_opt, "--watch-ignore", &mut watch_ignore)?;
+        }
+
+        let mut watch_extensions = Vec::new();
+        if let Some(ext_opt) = argv.options.get("watchExt") {
+            extract_string_list(ext_opt, "--watch-ext", &mut watch_extensions)?;
+        }
+
         if let Some(path) = argv.args.first().and_then(Value::as_str)
             && !path.is_empty()
         {
@@ -1213,6 +1265,8 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             debounce_ms,
             jobs,
             sign_key,
+            watch_ignore,
+            watch_extensions,
             env,
         })));
         Ok(None)
