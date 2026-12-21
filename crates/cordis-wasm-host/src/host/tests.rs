@@ -1,0 +1,321 @@
+use super::events::WasmEventRouter;
+use super::*;
+use crate::abi::WasmEventEnvelope;
+use crate::limits::WasmResourceLimits;
+use cordis_core::{Context, EventKey, Inject};
+use cordis_fs::Fs;
+use cordis_fs::{FsError, FsErrorCode, FsProvider, FsResult, RealpathResult, SupportedOps};
+use futures_util::future::BoxFuture;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use tokio::sync::mpsc;
+use url::Url;
+
+struct CountingRealpathFs {
+    realpath_calls: Arc<AtomicUsize>,
+    fail_root: Arc<AtomicBool>,
+}
+
+impl FsProvider for CountingRealpathFs {
+    fn supported_ops(&self) -> SupportedOps {
+        SupportedOps {
+            realpath: true,
+            ..SupportedOps::default()
+        }
+    }
+
+    fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+        let calls = Arc::clone(&self.realpath_calls);
+        let fail_root = Arc::clone(&self.fail_root);
+        Box::pin(async move {
+            if url.as_str() == "counting:///sandbox/" {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if fail_root.load(Ordering::SeqCst) {
+                    return Err(FsError::new(
+                        FsErrorCode::NotFound,
+                        Some(url),
+                        "transient mount error",
+                    ));
+                }
+            }
+            Ok(RealpathResult { url })
+        })
+    }
+}
+
+#[tokio::test]
+async fn wasm_fs_scope_caches_canonical_root_only_after_success() {
+    let root_realpath_calls = Arc::new(AtomicUsize::new(0));
+    let fail_root = Arc::new(AtomicBool::new(true));
+    let fs = Fs::new();
+    let _guard = fs
+        .mount(
+            "counting:",
+            Arc::new(CountingRealpathFs {
+                realpath_calls: Arc::clone(&root_realpath_calls),
+                fail_root: Arc::clone(&fail_root),
+            }),
+        )
+        .unwrap();
+
+    let scope = WasmFsScope::new(fs, Url::parse("counting:///sandbox/").unwrap()).unwrap();
+
+    // Transient failure must not poison the cache.
+    assert!(scope.resolve_canonical("a.txt").await.is_err());
+    assert_eq!(root_realpath_calls.load(Ordering::SeqCst), 1);
+
+    // Once the mount succeeds, subsequent calls reuse the cached canonical root.
+    fail_root.store(false, Ordering::SeqCst);
+    assert!(scope.resolve_canonical("a.txt").await.is_ok());
+    assert!(scope.resolve_canonical("b.txt").await.is_ok());
+    assert!(scope.resolve_canonical("nested/c.txt").await.is_ok());
+    assert_eq!(
+        root_realpath_calls.load(Ordering::SeqCst),
+        2,
+        "root realpath should be called once on transient error and once on first success"
+    );
+}
+
+#[test]
+fn wasm_event_router_indexes_by_topic_dedups_shares_arc_and_prunes_buckets() {
+    let ctx = Context::new();
+    let router = WasmEventRouter::for_context(&ctx).unwrap();
+    assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 0);
+
+    let (tx1, mut rx1) = mpsc::channel(8);
+    let (tx2, mut rx2) = mpsc::channel(8);
+    let (tx_other, mut rx_other) = mpsc::channel(8);
+
+    // Store 1 subscribes twice to "topic:a" (must deduplicate to 1 delivery per emit).
+    router
+        .subscribe(&ctx, 1, "topic:a", tx1.clone(), None)
+        .unwrap();
+    router.subscribe(&ctx, 1, "topic:a", tx1, None).unwrap();
+    // Store 2 subscribes once to "topic:a".
+    router.subscribe(&ctx, 2, "topic:a", tx2, None).unwrap();
+    // Store 3 subscribes to "topic:b".
+    router
+        .subscribe(&ctx, 3, "topic:b", tx_other, None)
+        .unwrap();
+    assert_eq!(router.topic_count(), 2);
+    assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 1);
+
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:a".to_owned(),
+            payload: vec![7u8; 4096],
+            hops: 1,
+        })
+        .unwrap();
+
+    let ev1 = rx1.try_recv().expect("store 1 receives topic:a");
+    assert!(
+        rx1.try_recv().is_err(),
+        "duplicate subscription on same store must deliver only once per emission"
+    );
+    let ev2 = rx2.try_recv().expect("store 2 receives topic:a");
+    assert!(
+        rx_other.try_recv().is_err(),
+        "unrelated topic:b subscriber must not receive topic:a"
+    );
+    assert!(
+        Arc::ptr_eq(&ev1.payload, &ev2.payload),
+        "matching subscribers must share the same Arc<[u8]> payload buffer"
+    );
+    assert!(
+        Arc::ptr_eq(&ev1.event_name, &ev2.event_name),
+        "matching subscribers must share the same Arc<str> event name"
+    );
+
+    // First unsubscribe on store 1 leaves ref_count == 1.
+    router.unsubscribe(1, "topic:a");
+    assert_eq!(router.topic_count(), 2);
+    // Second unsubscribe on store 1 + store 2 prunes "topic:a" bucket.
+    router.unsubscribe(1, "topic:a");
+    router.unsubscribe(2, "topic:a");
+    assert_eq!(router.topic_count(), 1);
+    router.unsubscribe(3, "topic:b");
+    assert_eq!(router.topic_count(), 0);
+
+    drop(router);
+    assert_eq!(
+        ctx.events().listener_count(WasmEvent::NAME),
+        0,
+        "dropping router must dispose the shared wasm:event listener"
+    );
+}
+
+#[test]
+fn outbound_host_matcher_exact_wildcard_port_and_scheme_rules() {
+    let matcher = OutboundHostMatcher::compile([
+        "api.example.com",
+        "https://secure.example.org:8443",
+        "*.cdn.example.net",
+        "192.0.2.10:8080",
+    ])
+    .expect("valid patterns compile");
+
+    assert!(matcher.is_allowed(&Url::parse("https://api.example.com/v1").unwrap()));
+    assert!(matcher.is_allowed(&Url::parse("http://API.EXAMPLE.COM/v1").unwrap()));
+    assert!(!matcher.is_allowed(&Url::parse("https://other.example.com/v1").unwrap()));
+
+    // Scheme + explicit port rule
+    assert!(matcher.is_allowed(&Url::parse("https://secure.example.org:8443/data").unwrap()));
+    assert!(!matcher.is_allowed(&Url::parse("http://secure.example.org:8443/data").unwrap()));
+    assert!(!matcher.is_allowed(&Url::parse("https://secure.example.org:9000/data").unwrap()));
+
+    // Reverse-label suffix trie wildcard
+    assert!(matcher.is_allowed(&Url::parse("https://img.cdn.example.net/a.png").unwrap()));
+    assert!(matcher.is_allowed(&Url::parse("https://a.b.cdn.example.net/a.png").unwrap()));
+    assert!(!matcher.is_allowed(&Url::parse("https://cdn.example.net/a.png").unwrap()));
+    assert!(!matcher.is_allowed(&Url::parse("https://evil-cdn.example.net/a.png").unwrap()));
+
+    // Exact IP:port
+    assert!(matcher.is_allowed(&Url::parse("http://192.0.2.10:8080/ping").unwrap()));
+    assert!(!matcher.is_allowed(&Url::parse("http://192.0.2.10:8081/ping").unwrap()));
+
+    // Empty matcher denies everything
+    let empty = OutboundHostMatcher::empty();
+    assert!(empty.is_empty());
+    assert!(!empty.is_allowed(&Url::parse("https://api.example.com").unwrap()));
+
+    // Invalid patterns rejected
+    assert!(OutboundHostMatcher::compile(["*"]).is_err());
+    assert!(OutboundHostMatcher::compile(["*."]).is_err());
+    assert!(OutboundHostMatcher::compile(["   "]).is_err());
+
+    // Trailing dots, mixed-case wildcard hosts, and single-label hosts
+    assert!(matcher.is_allowed(&Url::parse("https://api.example.com./v1").unwrap()));
+    assert!(matcher.is_allowed(&Url::parse("https://API.EXAMPLE.COM./v1").unwrap()));
+    assert!(matcher.is_allowed(&Url::parse("https://IMG.CDN.EXAMPLE.NET./a.png").unwrap()));
+    assert!(!matcher.is_allowed(&Url::parse("https://localhost/").unwrap()));
+    assert!(!matcher.is_allowed(&Url::parse("https://localhost./").unwrap()));
+}
+
+#[tokio::test]
+async fn plugin_resource_registry_deduplicates_across_slots_and_drains() {
+    let ctx = Context::new();
+    let registry = PluginResourceRegistry::new(ctx.fiber().id(), 2);
+    let slot1 = registry.alloc_slot_id();
+    let slot2 = registry.alloc_slot_id();
+    let (tx, _rx) = mpsc::channel(4);
+
+    // Slot 1 subscribes to "topic:x".
+    let id1 = registry
+        .subscribe(slot1, &ctx, "topic:x".to_owned(), tx.clone(), None)
+        .unwrap();
+    assert_eq!(registry.subscription_count(), 1);
+
+    // Slot 2 subscribing to the same topic deduplicates in O(1) without inflating cap.
+    let id2 = registry
+        .subscribe(slot2, &ctx, "topic:x".to_owned(), tx.clone(), None)
+        .unwrap();
+    assert_eq!(id1, id2);
+    assert_eq!(registry.subscription_count(), 1);
+
+    // Cross-slot unsubscribe removes it cleanly in O(1).
+    registry.unsubscribe(id2).unwrap();
+    assert_eq!(registry.subscription_count(), 0);
+
+    // Watch dedup + drain_all
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
+        .unwrap();
+    let scope = WasmFsScope::new(fs, Url::parse("memory:///").unwrap()).unwrap();
+    let w1 = registry
+        .watch(
+            slot1,
+            &ctx,
+            &scope,
+            "watched",
+            "fs:changed".to_owned(),
+            1024,
+        )
+        .await
+        .unwrap();
+    let w2 = registry
+        .watch(
+            slot2,
+            &ctx,
+            &scope,
+            "watched",
+            "fs:changed".to_owned(),
+            1024,
+        )
+        .await
+        .unwrap();
+    assert_eq!(w1, w2);
+    assert_eq!(registry.watch_count(), 1);
+
+    registry.drain_all();
+    assert_eq!(registry.subscription_count(), 0);
+    assert_eq!(registry.watch_count(), 0);
+}
+
+#[test]
+fn format_capability_denial_includes_plugin_target_and_manifest_field() {
+    let msg = format_capability_denial(
+        Some("demo-plugin"),
+        "outbound host",
+        "evil.example.com",
+        "allowed_outbound_hosts",
+    );
+    assert!(msg.contains("capability denied"));
+    assert!(msg.contains("demo-plugin"));
+    assert!(msg.contains("evil.example.com"));
+    assert!(msg.contains("allowed_outbound_hosts"));
+}
+
+#[tokio::test]
+async fn cached_caller_context_updates_active_event_hops_in_place() {
+    let ctx = Context::new();
+    let limits = WasmResourceLimits::default();
+    let (event_tx, _event_rx) = mpsc::channel(16);
+    let resources = PluginResourceRegistry::new(ctx.fiber().id(), limits.max_subscriptions);
+
+    let mut state = WasmStoreState::new(
+        Arc::from("hop-plugin"),
+        ctx,
+        Inject::empty(),
+        &limits,
+        None,
+        Arc::new(HashSet::new()),
+        None,
+        None,
+        None,
+        None,
+        event_tx,
+        None,
+        None,
+        resources,
+        None,
+    );
+
+    let initial_ptr = Arc::as_ptr(&state.caller_context);
+    assert_eq!(state.caller_context.active_event_hops(), 0);
+
+    let svc = WasmRpcService::new_sync_with_context("hops", |caller, _method, _payload| {
+        Ok(vec![caller.active_event_hops()])
+    });
+
+    state.set_active_event_hops(5);
+    assert_eq!(Arc::as_ptr(&state.caller_context), initial_ptr);
+    assert_eq!(state.caller_context.active_event_hops(), 5);
+    let res = svc
+        .call_with_arc_context(&state.caller_context, "read", Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(res, vec![5]);
+
+    // Builder `with_active_event_hops` on a clone does not mutate the original.
+    let cloned = (*state.caller_context).clone().with_active_event_hops(2);
+    assert_eq!(cloned.active_event_hops(), 2);
+    assert_eq!(state.caller_context.active_event_hops(), 5);
+
+    state.set_active_event_hops(0);
+    assert_eq!(state.caller_context.active_event_hops(), 0);
+}

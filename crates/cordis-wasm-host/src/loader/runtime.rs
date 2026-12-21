@@ -1,0 +1,313 @@
+use super::cache::{ComponentLruCache, InFlightCompileMap, InFlightCompileSender};
+use super::helpers::{
+    WasmSignatureVerifier, record_wasm_ledger_event, spawn_epoch_ticker,
+    verify_manifest_integrity_with_digest,
+};
+use crate::error::WasmHostError;
+use crate::host::{Plugin, WasmFsScope, WasmStoreState};
+use crate::limits::WasmResourceLimits;
+use crate::manifest::WasmPluginManifest;
+use crate::signature::{WasmTrustPolicy, WasmTrustStore};
+use cordis_core::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use wasmtime::component::Linker;
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+
+/// Compiles and loads sandboxed WebAssembly Component Model plugins into
+/// `cordis-core::Component` values compatible with `ComponentRegistry::use_component_with`
+/// and `ComponentRegistry::replace`.
+#[derive(Clone)]
+pub struct WasmPluginLoader {
+    pub(super) engine: Engine,
+    pub(super) linker: Arc<Linker<WasmStoreState>>,
+    pub(super) limits: WasmResourceLimits,
+    pub(super) fs_scope: Option<WasmFsScope>,
+    pub(super) allowed_events: Arc<HashSet<String>>,
+    pub(super) signature_verifier: Option<WasmSignatureVerifier>,
+    pub(super) trust_policy: WasmTrustPolicy,
+    pub(super) trust_store: Arc<WasmTrustStore>,
+    pub(super) ledger: Arc<Mutex<IntegrityLedger>>,
+    pub(super) component_cache: Arc<Mutex<ComponentLruCache>>,
+    pub(super) in_flight: InFlightCompileMap,
+    pub(super) tick_epoch: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(super) compile_count: Arc<AtomicU64>,
+}
+
+impl WasmPluginLoader {
+    /// Creates a new [`WasmPluginLoader`] with the given [`WasmResourceLimits`].
+    pub fn new(limits: WasmResourceLimits) -> Result<Self, WasmHostError> {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        config.consume_fuel(true);
+        config.epoch_interruption(true);
+        config.max_wasm_stack(limits.max_wasm_stack_bytes);
+
+        if limits.enable_pooling_allocator {
+            let mut pool = PoolingAllocationConfig::default();
+            let total_components = limits.pool_total_component_instances.max(1);
+            let max_instances_per_component =
+                u32::try_from(limits.max_instances.max(1)).unwrap_or(u32::MAX);
+            let total_core_instances = total_components
+                .saturating_mul(max_instances_per_component)
+                .max(total_components);
+            let max_memories = u32::try_from(limits.max_memories.max(1)).unwrap_or(u32::MAX);
+            let max_tables = u32::try_from(limits.max_tables.max(1)).unwrap_or(u32::MAX);
+
+            pool.total_component_instances(total_components);
+            pool.total_core_instances(total_core_instances);
+            pool.total_memories(limits.pool_total_memories.max(1));
+            pool.total_tables(limits.pool_total_tables.max(1));
+            pool.max_memories_per_component(max_memories);
+            pool.max_memories_per_module(max_memories);
+            pool.max_tables_per_component(max_tables);
+            pool.max_tables_per_module(max_tables);
+            pool.max_core_instances_per_component(max_instances_per_component);
+            pool.max_memory_size(limits.max_memory_bytes);
+            pool.table_elements(limits.max_table_elements as usize);
+            config.memory_reservation(limits.max_memory_bytes.max(64 * 1024) as u64);
+            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        }
+
+        let engine = Engine::new(&config)?;
+        let mut linker = Linker::<WasmStoreState>::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| state)?;
+
+        let tick_epoch = Arc::new(AtomicU64::new(0));
+        if let Some(interval) = limits.epoch_tick_interval {
+            spawn_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
+        }
+
+        let cache_capacity = limits.max_cached_components;
+        Ok(Self {
+            engine,
+            linker: Arc::new(linker),
+            limits,
+            fs_scope: None,
+            allowed_events: Arc::new(HashSet::new()),
+            signature_verifier: None,
+            trust_policy: WasmTrustPolicy::Strict,
+            trust_store: Arc::new(WasmTrustStore::new()),
+            ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
+            component_cache: Arc::new(Mutex::new(ComponentLruCache::new(cache_capacity))),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            tick_epoch,
+            #[cfg(test)]
+            compile_count: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Creates a new [`WasmPluginLoader`] with default resource limits and
+    /// [`WasmTrustPolicy::Strict`] post-quantum signature enforcement.
+    pub fn with_defaults() -> Result<Self, WasmHostError> {
+        Self::new(WasmResourceLimits::default())
+    }
+
+    /// Sets the [`WasmTrustPolicy`] governing whether unsigned `.wasm` plugins are permitted.
+    pub fn with_trust_policy(mut self, policy: WasmTrustPolicy) -> Self {
+        self.trust_policy = policy;
+        self
+    }
+
+    /// Replaces the O(1) [`WasmTrustStore`] containing trusted ML-DSA-65 verifying keys.
+    pub fn with_trust_store(mut self, store: WasmTrustStore) -> Self {
+        self.trust_store = Arc::new(store);
+        self
+    }
+
+    /// Inserts a trusted ML-DSA-65 public key into this loader's O(1) [`WasmTrustStore`].
+    pub fn with_trusted_key(mut self, public_key: MlDsa65PublicKey) -> Self {
+        let mut store = (*self.trust_store).clone();
+        store.insert(public_key);
+        self.trust_store = Arc::new(store);
+        self
+    }
+
+    /// Returns the active [`WasmTrustPolicy`].
+    pub fn trust_policy(&self) -> WasmTrustPolicy {
+        self.trust_policy
+    }
+
+    /// Returns a reference to the configured O(1) [`WasmTrustStore`].
+    pub fn trust_store(&self) -> &WasmTrustStore {
+        &self.trust_store
+    }
+
+    /// Returns a cloned snapshot of the verifiable BLAKE3 [`IntegrityLedger`] recording
+    /// plugin load, reload, unload, and rejection events.
+    pub fn ledger_snapshot(&self) -> IntegrityLedger {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns the current BLAKE3 head digest of the plugin integrity ledger in O(1) time.
+    pub fn ledger_head(&self) -> Blake3Hash {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .head()
+    }
+
+    /// Returns the number of entries in the plugin integrity ledger in O(1) time.
+    pub fn ledger_len(&self) -> usize {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Verifies the entire plugin integrity ledger hash chain in O(n) time.
+    pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .verify()
+    }
+
+    pub(super) fn record_ledger_event(
+        &self,
+        kind: &str,
+        plugin_name: &str,
+        digest: Blake3Hash,
+        signer_key_id: Option<Blake3Hash>,
+    ) {
+        record_wasm_ledger_event(&self.ledger, kind, plugin_name, digest, signer_key_id);
+    }
+
+    /// Attaches a capability-scoped [`WasmFsScope`] mediated by `cordis-fs`.
+    pub fn with_fs_scope(mut self, fs_scope: WasmFsScope) -> Self {
+        self.fs_scope = Some(fs_scope);
+        self
+    }
+
+    /// Grants event capability for the given allowed event topics.
+    ///
+    /// Event `emit` and `subscribe` are deny-by-default unless topics are explicitly
+    /// permitted via this builder method.
+    pub fn with_allowed_events<I, S>(mut self, topics: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut allowed = (*self.allowed_events).clone();
+        allowed.extend(topics.into_iter().map(Into::into));
+        self.allowed_events = Arc::new(allowed);
+        self
+    }
+
+    /// Attaches a post-quantum signature verifier used to validate [`WasmManifestSignature`]
+    /// pins before compiling or reloading `.wasm` artifacts.
+    pub fn with_signature_verifier(mut self, verifier: WasmSignatureVerifier) -> Self {
+        self.signature_verifier = Some(verifier);
+        self
+    }
+
+    /// Returns the configured workspace-level [`WasmFsScope`], if any.
+    pub fn fs_scope(&self) -> Option<&WasmFsScope> {
+        self.fs_scope.as_ref()
+    }
+
+    /// Resolves and clamps per-plugin [`WasmResourceLimits`] from `manifest` against this
+    /// loader's host-level ceilings.
+    pub fn resolve_manifest_limits(
+        &self,
+        manifest: &WasmPluginManifest,
+    ) -> Result<WasmResourceLimits, WasmHostError> {
+        match &manifest.limits {
+            Some(overrides) => self.limits.apply_manifest_limits(overrides),
+            None => Ok(self.limits.clone()),
+        }
+    }
+
+    /// Resolves a per-plugin [`WasmFsScope`] confined strictly inside this loader's workspace
+    /// [`WasmFsScope`].
+    pub fn resolve_manifest_fs_scope(
+        &self,
+        manifest: &WasmPluginManifest,
+    ) -> Result<Option<WasmFsScope>, WasmHostError> {
+        match &manifest.fs_root {
+            Some(sub_root) => {
+                let base = self.fs_scope.as_ref().ok_or_else(|| {
+                    WasmHostError::CapabilityDenied(format!(
+                        "manifest for plugin {:?} requests fs_root {sub_root:?} but loader has no workspace WasmFsScope",
+                        manifest.name
+                    ))
+                })?;
+                Ok(Some(base.sub_scope(sub_root)?))
+            }
+            None => Ok(self.fs_scope.clone()),
+        }
+    }
+
+    /// Verifies optional BLAKE3 / SHA-256 content hashes and optional post-quantum signature
+    /// declared in `manifest` against raw `.wasm` bytes before compiling or reloading.
+    pub fn verify_manifest_integrity(
+        &self,
+        manifest: &WasmPluginManifest,
+        wasm_bytes: &[u8],
+    ) -> Result<(), WasmHostError> {
+        verify_manifest_integrity_with_digest(
+            manifest,
+            wasm_bytes,
+            self.signature_verifier.as_ref(),
+            self.trust_store.as_ref(),
+            self.trust_policy,
+            self.ledger.as_ref(),
+        )
+        .map(|_| ())
+    }
+
+    /// Returns the number of compiled components currently stored in the content-addressed cache.
+    pub fn cached_component_count(&self) -> usize {
+        self.lock_cache().len()
+    }
+
+    /// Explicitly evicts a compiled component matching `bytes` from the content-addressed LRU cache.
+    ///
+    /// Returns `true` if a matching entry was present and removed.
+    pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
+        let key = blake3_hash(bytes);
+        self.lock_cache().remove(&key)
+    }
+
+    /// Clears all entries from the content-addressed compiled component LRU cache.
+    pub fn clear_component_cache(&self) {
+        self.lock_cache().clear();
+    }
+
+    pub(super) fn lock_cache(&self) -> MutexGuard<'_, ComponentLruCache> {
+        self.component_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn lock_in_flight(
+        &self,
+    ) -> MutexGuard<'_, HashMap<Blake3Hash, InFlightCompileSender>> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns the shared Wasmtime [`Engine`].
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// Returns the configured [`WasmResourceLimits`].
+    pub fn limits(&self) -> &WasmResourceLimits {
+        &self.limits
+    }
+
+    /// Advances the Wasmtime engine epoch by 1 tick, interrupting any stores
+    /// whose epoch deadline has been reached.
+    pub fn increment_epoch(&self) {
+        self.tick_epoch.fetch_add(1, Ordering::Release);
+        self.engine.increment_epoch();
+    }
+}

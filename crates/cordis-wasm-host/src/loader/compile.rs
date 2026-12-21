@@ -1,0 +1,607 @@
+use super::cache::{
+    CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileReceiver, InFlightCompileSender,
+};
+use super::helpers::{
+    default_plugin_name_from_path, extract_manifest_signer_key_id, hash_bytes_async,
+    map_sidecar_read_error, resolve_manifest_plugin_name, validate_wasm_file_path,
+    validate_wasm_magic, verify_manifest_integrity_with_digest,
+};
+use super::runtime::WasmPluginLoader;
+use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
+use crate::host::PluginPre;
+use crate::manifest::WasmPluginManifest;
+use crate::signature::{WasmSignatureEnvelope, WasmTrustPolicy};
+use cordis_core::{Blake3Hash, blake3_hash};
+use std::path::Path;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+use tokio::sync::watch;
+use wasmtime::component::Component as WasmComponent;
+
+impl WasmPluginLoader {
+    /// Compiles and pre-links a `.wasm` binary (or `.wat` component text in tests) into a
+    /// [`CompiledWasmPlugin`], reusing any previously compiled `PluginPre` matching the same
+    /// BLAKE3 content hash in O(1).
+    ///
+    /// Rejects unsigned bytes under [`WasmTrustPolicy::Strict`] (use
+    /// [`WasmPluginLoader::compile_signed_bytes`] or opt into [`WasmTrustPolicy::AllowUnsigned`]).
+    pub fn compile_bytes(
+        &self,
+        name: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let name = name.into();
+        let digest = blake3_hash(bytes);
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            self.record_ledger_event("wasm.rejected", &name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+        }
+        self.compile_verified_bytes_inner(name, bytes, digest, None)
+    }
+
+    /// Verifies a detached [`WasmSignatureEnvelope`] against this loader's O(1) [`WasmTrustStore`]
+    /// and compiles `bytes` into a [`CompiledWasmPlugin`].
+    pub fn compile_signed_bytes(
+        &self,
+        name: impl Into<String>,
+        bytes: &[u8],
+        envelope: &WasmSignatureEnvelope,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let name = name.into();
+        let digest = blake3_hash(bytes);
+        self.compile_signed_bytes_with_digest(name, bytes, digest, envelope)
+    }
+
+    fn compile_signed_bytes_with_digest(
+        &self,
+        name: String,
+        bytes: &[u8],
+        digest: Blake3Hash,
+        envelope: &WasmSignatureEnvelope,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let verified = match self
+            .trust_store
+            .verify_envelope_with_digest(digest, envelope)
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.record_ledger_event("wasm.rejected", &name, digest, Some(envelope.key_id));
+                return Err(err);
+            }
+        };
+        self.compile_verified_bytes_inner(name, bytes, verified.digest, verified.signer_key_id)
+    }
+
+    /// Async version of [`WasmPluginLoader::compile_signed_bytes`] that offloads both
+    /// BLAKE3 hashing / ML-DSA-65 verification and Cranelift JIT compilation onto Tokio's
+    /// blocking pool so async executor threads never stall.
+    pub async fn compile_signed_bytes_async(
+        &self,
+        name: impl Into<String>,
+        bytes: Vec<u8>,
+        envelope: WasmSignatureEnvelope,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let name = name.into();
+        let trust_store = Arc::clone(&self.trust_store);
+        let key_id = envelope.key_id;
+        let (bytes, digest, verified_res) = tokio::task::spawn_blocking(move || {
+            let digest = blake3_hash(&bytes);
+            let res = trust_store.verify_envelope_with_digest(digest, &envelope);
+            (bytes, digest, res)
+        })
+        .await
+        .map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
+        let verified = match verified_res {
+            Ok(v) => v,
+            Err(err) => {
+                self.record_ledger_event("wasm.rejected", &name, digest, Some(key_id));
+                return Err(err);
+            }
+        };
+        self.compile_verified_bytes_async_inner(
+            name,
+            bytes,
+            verified.digest,
+            verified.signer_key_id,
+        )
+        .await
+    }
+
+    fn compile_verified_bytes_inner(
+        &self,
+        name: String,
+        bytes: &[u8],
+        digest: Blake3Hash,
+        signer_key_id: Option<Blake3Hash>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        if let Some(plugin_pre) = self.lock_cache().get(&digest) {
+            return Ok(CompiledWasmPlugin {
+                name,
+                digest,
+                signer_key_id,
+                plugin_pre,
+            });
+        }
+        let component = WasmComponent::new(&self.engine, bytes).map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
+        let instance_pre = self.linker.instantiate_pre(&component).map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
+        let plugin_pre = PluginPre::new(instance_pre).map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
+        let plugin_pre = self.lock_cache().insert(digest, Arc::new(plugin_pre));
+        Ok(CompiledWasmPlugin {
+            name,
+            digest,
+            signer_key_id,
+            plugin_pre,
+        })
+    }
+
+    /// Async version of [`WasmPluginLoader::compile_bytes`] that offloads BLAKE3 hashing,
+    /// checks the content-addressed component cache, deduplicates concurrent cold compiles,
+    /// and offloads Cranelift JIT compilation and WIT pre-linking onto Tokio's blocking pool.
+    ///
+    /// Rejects unsigned bytes under [`WasmTrustPolicy::Strict`].
+    pub async fn compile_bytes_async(
+        &self,
+        name: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let name = name.into();
+        let (bytes, digest) = hash_bytes_async(&name, bytes).await?;
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            self.record_ledger_event("wasm.rejected", &name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+        }
+        self.compile_verified_bytes_async_inner(name, bytes, digest, None)
+            .await
+    }
+
+    async fn compile_signed_bytes_with_digest_async(
+        &self,
+        name: String,
+        bytes: Vec<u8>,
+        digest: Blake3Hash,
+        envelope: WasmSignatureEnvelope,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let trust_store = Arc::clone(&self.trust_store);
+        let key_id = envelope.key_id;
+        let verified_res = tokio::task::spawn_blocking(move || {
+            trust_store.verify_envelope_with_digest(digest, &envelope)
+        })
+        .await
+        .map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
+        let verified = match verified_res {
+            Ok(v) => v,
+            Err(err) => {
+                self.record_ledger_event("wasm.rejected", &name, digest, Some(key_id));
+                return Err(err);
+            }
+        };
+        self.compile_verified_bytes_async_inner(
+            name,
+            bytes,
+            verified.digest,
+            verified.signer_key_id,
+        )
+        .await
+    }
+
+    async fn compile_verified_bytes_async_inner(
+        &self,
+        name: String,
+        bytes: Vec<u8>,
+        digest: Blake3Hash,
+        signer_key_id: Option<Blake3Hash>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        if let Some(plugin_pre) = self.lock_cache().get(&digest) {
+            return Ok(CompiledWasmPlugin {
+                name,
+                digest,
+                signer_key_id,
+                plugin_pre,
+            });
+        }
+
+        loop {
+            let mut waiter_rx: Option<InFlightCompileReceiver> = None;
+            let mut leader_tx: Option<InFlightCompileSender> = None;
+
+            {
+                let mut in_flight = self.lock_in_flight();
+                if let Some(existing_tx) = in_flight.get(&digest) {
+                    waiter_rx = Some(existing_tx.subscribe());
+                } else if let Some(plugin_pre) = self.lock_cache().get(&digest) {
+                    return Ok(CompiledWasmPlugin {
+                        name,
+                        digest,
+                        signer_key_id,
+                        plugin_pre,
+                    });
+                } else {
+                    let (tx, _rx) = watch::channel(None);
+                    in_flight.insert(digest, tx.clone());
+                    leader_tx = Some(tx);
+                }
+            }
+
+            if let Some(mut rx) = waiter_rx {
+                match rx.wait_for(|v| v.is_some()).await {
+                    Ok(guard) => match guard.as_ref().expect("watch value present") {
+                        Ok(plugin_pre) => {
+                            return Ok(CompiledWasmPlugin {
+                                name,
+                                digest,
+                                signer_key_id,
+                                plugin_pre: Arc::clone(plugin_pre),
+                            });
+                        }
+                        Err(message) => {
+                            return Err(WasmHostError::InvalidArtifact {
+                                message: message.clone(),
+                            }
+                            .with_context(WasmErrorContext::new(
+                                &name,
+                                WasmLifecycleStage::Compile,
+                            )));
+                        }
+                    },
+                    // Leading caller was cancelled before completing; retry cleanly.
+                    Err(_) => continue,
+                }
+            }
+
+            let tx = leader_tx.expect("either waiter or leader");
+            let mut guard = InFlightCompileGuard {
+                map: Arc::clone(&self.in_flight),
+                digest,
+                tx: tx.clone(),
+                active: true,
+            };
+
+            #[cfg(test)]
+            self.compile_count.fetch_add(1, Ordering::Release);
+
+            let engine = self.engine.clone();
+            let linker = Arc::clone(&self.linker);
+            let compile_result = tokio::task::spawn_blocking(move || {
+                let component = WasmComponent::new(&engine, &bytes)?;
+                let instance_pre = linker.instantiate_pre(&component)?;
+                PluginPre::new(instance_pre)
+            })
+            .await
+            .map_err(|err| {
+                WasmHostError::from(err)
+                    .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+            })
+            .and_then(|res| {
+                res.map_err(|err| {
+                    WasmHostError::from(err)
+                        .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+                })
+            });
+
+            match compile_result {
+                Ok(plugin_pre) => {
+                    let plugin_pre = self.lock_cache().insert(digest, Arc::new(plugin_pre));
+                    {
+                        let mut in_flight = self.lock_in_flight();
+                        if in_flight
+                            .get(&digest)
+                            .is_some_and(|existing| existing.same_channel(&tx))
+                        {
+                            in_flight.remove(&digest);
+                        }
+                    }
+                    guard.disarm();
+                    let _ = tx.send(Some(Ok(Arc::clone(&plugin_pre))));
+                    return Ok(CompiledWasmPlugin {
+                        name,
+                        digest,
+                        signer_key_id,
+                        plugin_pre,
+                    });
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    {
+                        let mut in_flight = self.lock_in_flight();
+                        if in_flight
+                            .get(&digest)
+                            .is_some_and(|existing| existing.same_channel(&tx))
+                        {
+                            in_flight.remove(&digest);
+                        }
+                    }
+                    guard.disarm();
+                    let _ = tx.send(Some(Err(err_msg)));
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn load_sidecar_envelope(
+        &self,
+        path: &Path,
+        name: &str,
+        bytes: &[u8],
+        digest: Option<Blake3Hash>,
+    ) -> Result<WasmSignatureEnvelope, WasmHostError> {
+        let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+        let sig_bytes = std::fs::read(&sig_path).map_err(|err| {
+            let digest = digest.unwrap_or_else(|| blake3_hash(bytes));
+            self.record_ledger_event("wasm.rejected", name, digest, None);
+            map_sidecar_read_error(sig_path, err)
+        })?;
+        WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
+            let digest = digest.unwrap_or_else(|| blake3_hash(bytes));
+            self.record_ledger_event("wasm.rejected", name, digest, None);
+        })
+    }
+
+    async fn load_sidecar_envelope_async(
+        &self,
+        path: &Path,
+        name: &str,
+        bytes: Vec<u8>,
+        digest: Option<Blake3Hash>,
+    ) -> Result<(Vec<u8>, WasmSignatureEnvelope), WasmHostError> {
+        let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+        let sig_bytes = match tokio::fs::read(&sig_path).await {
+            Ok(sig_bytes) => sig_bytes,
+            Err(err) => {
+                let digest = match digest {
+                    Some(digest) => digest,
+                    None => hash_bytes_async(name, bytes).await?.1,
+                };
+                self.record_ledger_event("wasm.rejected", name, digest, None);
+                return Err(map_sidecar_read_error(sig_path, err));
+            }
+        };
+        match WasmSignatureEnvelope::from_postcard(&sig_bytes) {
+            Ok(envelope) => Ok((bytes, envelope)),
+            Err(err) => {
+                let digest = match digest {
+                    Some(digest) => digest,
+                    None => hash_bytes_async(name, bytes).await?.1,
+                };
+                self.record_ledger_event("wasm.rejected", name, digest, None);
+                Err(err)
+            }
+        }
+    }
+
+    fn verify_manifest_integrity_sync(
+        &self,
+        manifest: &WasmPluginManifest,
+        bytes: &[u8],
+    ) -> Result<Blake3Hash, WasmHostError> {
+        verify_manifest_integrity_with_digest(
+            manifest,
+            bytes,
+            self.signature_verifier.as_ref(),
+            self.trust_store.as_ref(),
+            self.trust_policy,
+            self.ledger.as_ref(),
+        )
+    }
+
+    async fn verify_manifest_integrity_async(
+        &self,
+        name: &str,
+        manifest: &WasmPluginManifest,
+        bytes: Vec<u8>,
+    ) -> Result<(Vec<u8>, Blake3Hash), WasmHostError> {
+        let manifest_owned = manifest.clone();
+        let signature_verifier = self.signature_verifier.clone();
+        let trust_store = Arc::clone(&self.trust_store);
+        let trust_policy = self.trust_policy;
+        let ledger = Arc::clone(&self.ledger);
+        let (bytes, verify_res) = tokio::task::spawn_blocking(move || {
+            let res = verify_manifest_integrity_with_digest(
+                &manifest_owned,
+                &bytes,
+                signature_verifier.as_ref(),
+                trust_store.as_ref(),
+                trust_policy,
+                ledger.as_ref(),
+            );
+            (bytes, res)
+        })
+        .await
+        .map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
+        })?;
+        let digest = verify_res?;
+        Ok((bytes, digest))
+    }
+
+    fn prepare_manifest_bytes(
+        &self,
+        manifest: &WasmPluginManifest,
+        name: &str,
+        digest: Blake3Hash,
+    ) -> Result<Option<Blake3Hash>, WasmHostError> {
+        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+            self.record_ledger_event("wasm.rejected", name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected {
+                plugin_name: name.to_owned(),
+            });
+        }
+        Ok(extract_manifest_signer_key_id(manifest))
+    }
+
+    /// Reads, verifies (under [`WasmTrustPolicy::Strict`]), and compiles a `.wasm` plugin
+    /// artifact from disk.
+    ///
+    /// Rejects native addons (`.node`, `.so`, `.dylib`, `.dll`), non-`.wasm` files, and
+    /// missing/invalid/untrusted `.wasm.sig` detached ML-DSA-65 signatures before Wasmtime
+    /// touches the bytes.
+    pub fn compile_file(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let path = path.as_ref();
+        validate_wasm_file_path(path)?;
+
+        let bytes = std::fs::read(path).map_err(|source| WasmHostError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        validate_wasm_magic(path, &bytes)?;
+
+        let name = default_plugin_name_from_path(path);
+
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            let envelope = self.load_sidecar_envelope(path, &name, &bytes, None)?;
+            return self.compile_signed_bytes(name, &bytes, &envelope);
+        }
+
+        let digest = blake3_hash(&bytes);
+        self.compile_verified_bytes_inner(name, &bytes, digest, None)
+    }
+
+    /// Async version of [`WasmPluginLoader::compile_file`] using `tokio::fs` and offloading
+    /// ML-DSA-65 signature verification onto Tokio's blocking pool.
+    pub async fn compile_file_async(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let path = path.as_ref();
+        validate_wasm_file_path(path)?;
+
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|source| WasmHostError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        validate_wasm_magic(path, &bytes)?;
+
+        let name = default_plugin_name_from_path(path);
+
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            let (bytes, envelope) = self
+                .load_sidecar_envelope_async(path, &name, bytes, None)
+                .await?;
+            return self.compile_signed_bytes_async(name, bytes, envelope).await;
+        }
+
+        let (bytes, digest) = hash_bytes_async(&name, bytes).await?;
+        self.compile_verified_bytes_async_inner(name, bytes, digest, None)
+            .await
+    }
+
+    /// Verifies `manifest` integrity pins (BLAKE3, SHA-256, and optional post-quantum signature)
+    /// and enforces [`WasmTrustPolicy`] before compiling raw `.wasm` bytes into a
+    /// [`CompiledWasmPlugin`].
+    pub fn compile_bytes_with_manifest(
+        &self,
+        manifest: &WasmPluginManifest,
+        bytes: &[u8],
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let digest = self.verify_manifest_integrity_sync(manifest, bytes)?;
+        let name = resolve_manifest_plugin_name(manifest, None);
+        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, digest)?;
+        self.compile_verified_bytes_inner(name, bytes, digest, signer_key_id)
+    }
+
+    /// Async version of [`WasmPluginLoader::compile_bytes_with_manifest`] that offloads
+    /// single-pass BLAKE3 hashing, optional SHA-256 / signature verification, and Cranelift
+    /// compilation onto Tokio's blocking pool.
+    pub async fn compile_bytes_with_manifest_async(
+        &self,
+        manifest: &WasmPluginManifest,
+        bytes: Vec<u8>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let name = resolve_manifest_plugin_name(manifest, None);
+        let (bytes, digest) = self
+            .verify_manifest_integrity_async(&name, manifest, bytes)
+            .await?;
+        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, digest)?;
+        self.compile_verified_bytes_async_inner(name, bytes, digest, signer_key_id)
+            .await
+    }
+
+    /// Reads a `.wasm` file from disk, verifies `manifest` integrity pins and detached
+    /// `.wasm.sig` (under [`WasmTrustPolicy::Strict`]) BEFORE compiling, and compiles it into a
+    /// [`CompiledWasmPlugin`].
+    pub fn compile_file_with_manifest(
+        &self,
+        path: impl AsRef<Path>,
+        manifest: &WasmPluginManifest,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let path = path.as_ref();
+        validate_wasm_file_path(path)?;
+
+        let bytes = std::fs::read(path).map_err(|source| WasmHostError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        validate_wasm_magic(path, &bytes)?;
+
+        let digest = self.verify_manifest_integrity_sync(manifest, &bytes)?;
+        let name = resolve_manifest_plugin_name(manifest, Some(path));
+
+        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+            let envelope = self.load_sidecar_envelope(path, &name, &bytes, Some(digest))?;
+            return self.compile_signed_bytes_with_digest(name, &bytes, digest, &envelope);
+        }
+
+        let signer_key_id = extract_manifest_signer_key_id(manifest);
+        self.compile_verified_bytes_inner(name, &bytes, digest, signer_key_id)
+    }
+
+    /// Async version of [`WasmPluginLoader::compile_file_with_manifest`] using `tokio::fs` and
+    /// offloading single-pass BLAKE3 hashing and ML-DSA-65 signature verification onto Tokio's
+    /// blocking pool.
+    pub async fn compile_file_with_manifest_async(
+        &self,
+        path: impl AsRef<Path>,
+        manifest: &WasmPluginManifest,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let path = path.as_ref();
+        validate_wasm_file_path(path)?;
+
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|source| WasmHostError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        validate_wasm_magic(path, &bytes)?;
+
+        let name = resolve_manifest_plugin_name(manifest, Some(path));
+        let (bytes, digest) = self
+            .verify_manifest_integrity_async(&name, manifest, bytes)
+            .await?;
+
+        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+            let (bytes, envelope) = self
+                .load_sidecar_envelope_async(path, &name, bytes, Some(digest))
+                .await?;
+            return self
+                .compile_signed_bytes_with_digest_async(name, bytes, digest, envelope)
+                .await;
+        }
+
+        let signer_key_id = extract_manifest_signer_key_id(manifest);
+        self.compile_verified_bytes_async_inner(name, bytes, digest, signer_key_id)
+            .await
+    }
+}
