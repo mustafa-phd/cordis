@@ -17,6 +17,33 @@ use crate::scope::DisposeCallback;
 use crate::{CancellationScope, OverlapPolicy, TimerError};
 
 pub(crate) const NO_NEXT_RUN: i64 = i64::MIN;
+pub(crate) const WALL_CLOCK_RESYNC_THRESHOLD_MS: i64 = 1_000;
+
+/// Computes the current cron virtual timestamp in O(1) from monotonic elapsed time,
+/// re-anchoring to wall-clock `wall_ms` only when `wall_ms` jumps forward past
+/// `virtual_now_ms + WALL_CLOCK_RESYNC_THRESHOLD_MS`.
+#[inline]
+pub(crate) fn resolve_cron_now_ms(
+    anchor_instant: &mut Instant,
+    virtual_base_ms: &mut i64,
+    now_instant: Instant,
+    wall_ms: i64,
+) -> i64 {
+    let elapsed_ms = i64::try_from(
+        now_instant
+            .saturating_duration_since(*anchor_instant)
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    let virtual_now_ms = virtual_base_ms.saturating_add(elapsed_ms);
+    if wall_ms > virtual_now_ms.saturating_add(WALL_CLOCK_RESYNC_THRESHOLD_MS) {
+        *anchor_instant = now_instant;
+        *virtual_base_ms = wall_ms;
+        wall_ms
+    } else {
+        virtual_now_ms
+    }
+}
 
 pub(crate) fn current_utc_ms() -> i64 {
     system_time_to_unix_millis(SystemTime::now()).unwrap_or(0)
@@ -102,34 +129,32 @@ where
         let mut virtual_base_ms = start_utc_ms;
 
         loop {
-            let wall_ms = current_utc_ms();
-            let now_ms = if wall_ms > virtual_base_ms {
-                anchor_instant = Instant::now();
-                wall_ms
-            } else {
-                virtual_base_ms
-            };
+            let now_ms = resolve_cron_now_ms(
+                &mut anchor_instant,
+                &mut virtual_base_ms,
+                Instant::now(),
+                current_utc_ms(),
+            );
             if now_ms < next_run_ms {
-                let wait_ms = (next_run_ms - now_ms) as u64;
-                let deadline = anchor_instant + Duration::from_millis(wait_ms);
+                let offset_ms =
+                    u64::try_from(next_run_ms.saturating_sub(virtual_base_ms)).unwrap_or(0);
+                let deadline = anchor_instant + Duration::from_millis(offset_ms);
                 tokio::time::sleep_until(deadline).await;
-                anchor_instant = deadline;
             }
             if scope.is_disposed() {
                 break;
             }
             let fired_at_ms = next_run_ms;
-            let wall_after = current_utc_ms();
-            let advance_base = if wall_after > fired_at_ms {
-                anchor_instant = Instant::now();
-                wall_after
-            } else {
-                fired_at_ms
-            };
+            let after_ms = resolve_cron_now_ms(
+                &mut anchor_instant,
+                &mut virtual_base_ms,
+                Instant::now(),
+                current_utc_ms(),
+            );
+            let advance_base = fired_at_ms.max(after_ms);
             match schedule.next_utc_millis_after(advance_base) {
                 Some(upcoming) => {
                     next_run_ms = upcoming;
-                    virtual_base_ms = advance_base;
                     if let Some(ref atom) = next_run_atom {
                         atom.store(upcoming, Ordering::Release);
                     }
@@ -470,5 +495,80 @@ impl TimerService {
         Fut: Future<Output = ()> + Send + 'static,
     {
         self.cron_cb(schedule, make_async_dispatcher(callback, overlap))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_cron_now_ms_ignores_sub_threshold_wall_clock_ticks() {
+        let initial_anchor = Instant::now();
+        let initial_base_ms = 1_700_000_000_000_i64;
+        let mut anchor = initial_anchor;
+        let mut base_ms = initial_base_ms;
+
+        // 1ms and exact-threshold (1000ms) wall-clock ticks must not shift the anchor.
+        let now_1ms = resolve_cron_now_ms(
+            &mut anchor,
+            &mut base_ms,
+            initial_anchor,
+            initial_base_ms + 1,
+        );
+        assert_eq!(now_1ms, initial_base_ms);
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(base_ms, initial_base_ms);
+
+        let now_threshold = resolve_cron_now_ms(
+            &mut anchor,
+            &mut base_ms,
+            initial_anchor,
+            initial_base_ms + WALL_CLOCK_RESYNC_THRESHOLD_MS,
+        );
+        assert_eq!(now_threshold, initial_base_ms);
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(base_ms, initial_base_ms);
+
+        // Monotonic elapsed time advances virtual_now_ms even when wall clock barely moves.
+        tokio::time::advance(Duration::from_millis(750)).await;
+        let advanced = Instant::now();
+        let now_after_advance =
+            resolve_cron_now_ms(&mut anchor, &mut base_ms, advanced, initial_base_ms + 5);
+        assert_eq!(now_after_advance, initial_base_ms + 750);
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(base_ms, initial_base_ms);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_cron_now_ms_resyncs_on_forward_wall_jump_above_threshold() {
+        let initial_anchor = Instant::now();
+        let mut anchor = initial_anchor;
+        let mut base_ms = 1_700_000_000_000_i64;
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let after_500 = Instant::now();
+        let jumped_wall_ms = base_ms + 500 + WALL_CLOCK_RESYNC_THRESHOLD_MS + 1;
+
+        let resolved = resolve_cron_now_ms(&mut anchor, &mut base_ms, after_500, jumped_wall_ms);
+        assert_eq!(resolved, jumped_wall_ms);
+        assert_eq!(anchor, after_500);
+        assert_eq!(base_ms, jumped_wall_ms);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_cron_now_ms_stays_monotonic_on_backward_wall_clock_step() {
+        let initial_anchor = Instant::now();
+        let mut anchor = initial_anchor;
+        let mut base_ms = 1_700_000_000_000_i64;
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        let after_400 = Instant::now();
+        let backward_wall_ms = base_ms - 60_000;
+
+        let resolved = resolve_cron_now_ms(&mut anchor, &mut base_ms, after_400, backward_wall_ms);
+        assert_eq!(resolved, 1_700_000_000_400);
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(base_ms, 1_700_000_000_000);
     }
 }
