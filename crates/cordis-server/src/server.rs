@@ -3359,10 +3359,14 @@ async fn handle_ntex_request(
         return resp;
     }
 
+    let peer_ip = ntex_req.peer_addr().map(|addr| addr.ip().to_string());
     let request_timeout_ms = state.config.request_timeout_ms;
     if is_bodyless_request(&payload, &headers) {
-        let req =
+        let mut req =
             Request::new(method.clone(), url, headers, None, body_limit).with_id(req_id.clone());
+        if let Some(ip) = peer_ip {
+            req = req.with_remote_addr(ip);
+        }
         if request_timeout_ms > 0 {
             if tokio::time::timeout(
                 Duration::from_millis(request_timeout_ms),
@@ -3382,7 +3386,7 @@ async fn handle_ntex_request(
         }
     } else {
         let (demand_tx, demand_rx) = oneshot::channel::<mpsc::Sender<Result<Bytes, ServerError>>>();
-        let req = Request::from_lazy_stream(
+        let mut req = Request::from_lazy_stream(
             method.clone(),
             url,
             headers,
@@ -3394,6 +3398,9 @@ async fn handle_ntex_request(
             body_limit,
         )
         .with_id(req_id.clone());
+        if let Some(ip) = peer_ip {
+            req = req.with_remote_addr(ip);
+        }
         let dispatch_fut = drive_with_lazy_payload(
             payload,
             demand_rx,

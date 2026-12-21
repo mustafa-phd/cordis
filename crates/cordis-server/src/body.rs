@@ -19,6 +19,10 @@ use cordis_core::ValidationError;
 use crate::accept::{
     negotiate_accept, negotiate_accept_all, negotiate_encodings, negotiate_encodings_all,
 };
+use crate::cookie::{
+    CookieError, CookieOptions, CookieSigner, format_clear_cookie, format_set_cookie,
+    parse_cookie_header_into,
+};
 use crate::error::{HttpError, ServerError};
 use crate::protocol::{BodyLimit, CompressionOptions, ProblemDetails, RouteDescriptor};
 use crate::route::RouteParams;
@@ -159,6 +163,13 @@ impl Headers {
             Some(HeaderValues::Many(vs)) => vs.clone(),
             None => Vec::new(),
         }
+    }
+
+    pub(crate) fn get_all_slice(&self, name: &str) -> &[String] {
+        with_lower_header_key(name, |lower| match self.entries.get(lower) {
+            Some(vals) => vals.as_slice(),
+            None => &[],
+        })
     }
 
     /// Returns an iterator over all `(lowercase_name, value)` pairs.
@@ -507,11 +518,13 @@ enum RequestBodyState {
 
 struct RequestInner {
     id: String,
+    remote_addr: Option<String>,
     url: String,
     method: String,
     path: String,
     query: Vec<(String, String)>,
     headers: RwLock<Headers>,
+    cookies: RwLock<Option<Option<HashMap<String, String>>>>,
     body: futures_util::lock::Mutex<RequestBodyState>,
     body_limit: Mutex<BodyLimit>,
 }
@@ -597,11 +610,13 @@ impl Request {
         Self {
             inner: Arc::new(RequestInner {
                 id: generate_request_id(),
+                remote_addr: None,
                 url,
                 method: method.into().to_ascii_uppercase(),
                 path,
                 query,
                 headers: RwLock::new(headers),
+                cookies: RwLock::new(None),
                 body: futures_util::lock::Mutex::new(body_state),
                 body_limit: Mutex::new(body_limit),
             }),
@@ -616,6 +631,19 @@ impl Request {
             inner.id = id.into();
         }
         self
+    }
+
+    /// Attaches the peer socket remote address to a freshly constructed [`Request`].
+    pub fn with_remote_addr(mut self, addr: impl Into<String>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.remote_addr = Some(addr.into());
+        }
+        self
+    }
+
+    /// Returns the peer socket remote address, if known.
+    pub fn remote_addr(&self) -> Option<&str> {
+        self.inner.remote_addr.as_deref()
     }
 
     /// Returns the unique request identifier (propagated from the configured request ID header
@@ -698,7 +726,75 @@ impl Request {
         F: FnOnce(&mut Headers) -> R,
     {
         let mut guard = write(&self.inner.headers);
-        f(&mut guard)
+        let result = f(&mut guard);
+        // Invalidate lazy cookie cache if headers were mutated.
+        *write(&self.inner.cookies) = None;
+        result
+    }
+
+    fn ensure_cookies_parsed(&self) {
+        if read(&self.inner.cookies).is_some() {
+            return;
+        }
+        let mut cache = write(&self.inner.cookies);
+        if cache.is_some() {
+            return;
+        }
+        let headers = read(&self.inner.headers);
+        let raw_cookies = headers.get_all_slice("cookie");
+        if raw_cookies.is_empty() {
+            // Zero heap allocations on cookieless requests.
+            *cache = Some(None);
+            return;
+        }
+        let mut parsed = HashMap::new();
+        for raw in raw_cookies {
+            parse_cookie_header_into(raw, &mut parsed);
+        }
+        if parsed.is_empty() {
+            *cache = Some(None);
+        } else {
+            *cache = Some(Some(parsed));
+        }
+    }
+
+    /// Looks up a single parsed RFC 6265 request cookie by `name` in O(1) time after first parse.
+    ///
+    /// Cookieless requests incur zero heap allocations.
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        self.ensure_cookies_parsed();
+        let cache = read(&self.inner.cookies);
+        cache
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|map| map.get(name))
+            .cloned()
+    }
+
+    /// Returns a snapshot of all parsed RFC 6265 request cookies.
+    ///
+    /// Cookieless requests incur zero heap allocations.
+    pub fn cookies(&self) -> HashMap<String, String> {
+        self.ensure_cookies_parsed();
+        let cache = read(&self.inner.cookies);
+        match cache.as_ref().and_then(|opt| opt.as_ref()) {
+            Some(map) => map.clone(),
+            None => HashMap::new(),
+        }
+    }
+
+    /// Looks up and verifies a BLAKE3-signed request cookie using `signer`.
+    ///
+    /// Returns `Some(payload)` if the cookie exists and its signature verifies in constant time
+    /// against any configured secret in `signer`.
+    pub fn signed_cookie(&self, name: &str, signer: &CookieSigner) -> Option<String> {
+        self.ensure_cookies_parsed();
+        let cache = read(&self.inner.cookies);
+        let raw = cache
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|map| map.get(name))?;
+        signer.unsign(raw).map(str::to_owned)
     }
 
     /// Matched route parameters for this request.
@@ -1275,6 +1371,38 @@ impl Response {
     pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> &Self {
         lock(&self.inner).headers.append(name, value);
         self
+    }
+
+    /// Validates and appends a `Set-Cookie` header using typed [`CookieOptions`].
+    pub fn set_cookie(
+        &self,
+        name: &str,
+        value: &str,
+        options: &CookieOptions,
+    ) -> Result<&Self, CookieError> {
+        let header = format_set_cookie(name, value, options)?;
+        self.append_header("set-cookie", header);
+        Ok(self)
+    }
+
+    /// Signs `value` with `signer`, validates attributes, and appends a `Set-Cookie` header.
+    pub fn set_signed_cookie(
+        &self,
+        name: &str,
+        value: &str,
+        options: &CookieOptions,
+        signer: &CookieSigner,
+    ) -> Result<&Self, CookieError> {
+        let signed = signer.sign(value);
+        self.set_cookie(name, &signed, options)
+    }
+
+    /// Appends a `Set-Cookie` header clearing `name` (`Max-Age=0` and Unix epoch `Expires`)
+    /// while preserving matching scope attributes from `options`.
+    pub fn clear_cookie(&self, name: &str, options: &CookieOptions) -> Result<&Self, CookieError> {
+        let header = format_clear_cookie(name, options)?;
+        self.append_header("set-cookie", header);
+        Ok(self)
     }
 
     /// Sets the response body to UTF-8 text, defaulting `content-type` to `text/plain;charset=UTF-8`

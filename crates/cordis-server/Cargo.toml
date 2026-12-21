@@ -8,15 +8,17 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["forwarded", "static-files", "proxy", "cors", "echo", "acl"]
+default = ["forwarded", "static-files", "proxy", "cors", "echo", "acl", "rate-limit"]
 forwarded = []
 static-files = ["dep:cordis-fs", "dep:httpdate", "dep:percent-encoding", "dep:url"]
 proxy = ["dep:cordis-http", "dep:url"]
 cors = []
 echo = []
 acl = []
+rate-limit = ["forwarded"]
 
 [dependencies]
+blake3 = { workspace = true }
 bytes = "1"
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs", optional = true }
