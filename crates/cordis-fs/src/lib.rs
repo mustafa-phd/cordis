@@ -32,7 +32,7 @@ pub use entry::{
 pub use error::{FsError, FsErrorCode, FsResult};
 pub use filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};
 pub use fs::{Fs, MountGuard};
-pub use glob::{GlobMatcher, GlobPattern};
+pub use glob::{GlobError, GlobMatcher, GlobPattern};
 pub use intercept::{FsIntercept, FsInterceptRule, FsPermissionSet, FsPolicy};
 #[cfg(feature = "local")]
 pub use local::LocalFs;

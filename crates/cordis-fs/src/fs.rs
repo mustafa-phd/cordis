@@ -29,6 +29,221 @@ const RENAME_RETRIES: usize = 10;
 const RENAME_BACKOFF_MS: u64 = 20;
 /// Maximum number of concurrent child operations during a recursive directory copy.
 const COPY_DIRECTORY_CONCURRENCY: usize = 16;
+/// Maximum number of symbolic link hops followed when canonicalizing missing paths for policy checks.
+const MAX_POLICY_SYMLINK_DEPTH: usize = 40;
+
+fn is_root_path(url: &Url) -> bool {
+    let path = url.path();
+    if path.is_empty() || path == "/" {
+        return true;
+    }
+    // Windows drive root in file URLs, e.g. `/C:/` or `/C:`.
+    let bytes = path.as_bytes();
+    url.scheme() == "file"
+        && bytes[0] == b'/'
+        && bytes.len() >= 3
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || (bytes.len() == 4 && bytes[3] == b'/'))
+}
+
+/// Split a hierarchical URL into `(parent_dir_url, raw_percent_encoded_leaf, trailing_slash)`.
+/// Returns `None` for non-hierarchical URLs or root paths.
+fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
+    if !is_hierarchical(url) || is_root_path(url) {
+        return None;
+    }
+    let path = url.path();
+    let trailing_slash = path.ends_with('/');
+    let trimmed = if trailing_slash {
+        &path[..path.len() - 1]
+    } else {
+        path
+    };
+    let slash_pos = trimmed.rfind('/')?;
+    let leaf = &trimmed[slash_pos + 1..];
+    if leaf.is_empty() {
+        return None;
+    }
+    let mut parent = url.clone();
+    parent.set_path(&trimmed[..=slash_pos]);
+    Some((parent, leaf.to_owned(), trailing_slash))
+}
+
+/// Re-append raw percent-encoded path segments onto a canonical base URL.
+fn append_encoded_segments(base: &Url, segments: &[String], trailing_slash: bool) -> Url {
+    let mut out = base.clone();
+    let mut path = out.path().trim_end_matches('/').to_owned();
+    for seg in segments {
+        path.push('/');
+        path.push_str(seg);
+    }
+    if trailing_slash && !path.ends_with('/') {
+        path.push('/');
+    }
+    if path.is_empty() {
+        path.push('/');
+    }
+    out.set_path(&path);
+    out
+}
+
+/// Preserve trailing slash on `canonical` if `original` had one (excluding root).
+fn preserve_trailing_slash(mut canonical: Url, original: &Url) -> Url {
+    if is_hierarchical(original)
+        && is_hierarchical(&canonical)
+        && !is_root_path(original)
+        && original.path().ends_with('/')
+        && !canonical.path().ends_with('/')
+    {
+        let mut path = canonical.path().to_owned();
+        path.push('/');
+        canonical.set_path(&path);
+    }
+    canonical
+}
+
+/// Resolve `url` canonically through `provider.realpath`, falling back to the deepest
+/// existing ancestor (and following dangling symlinks via `readlink` when supported)
+/// so missing paths and dangling symlinks cannot bypass `FsPolicy`.
+async fn canonicalize_for_policy(provider: &dyn FsProvider, url: &Url) -> FsResult<Url> {
+    let ops = provider.supported_ops();
+    if !ops.realpath {
+        return Ok(url.clone());
+    }
+    let orig_trailing = is_hierarchical(url) && !is_root_path(url) && url.path().ends_with('/');
+    let mut current = url.clone();
+    let mut suffix: Vec<String> = Vec::new();
+    let mut symlink_hops = 0usize;
+
+    loop {
+        match provider.realpath(current.clone()).await {
+            Ok(res) => {
+                if suffix.is_empty() {
+                    return Ok(preserve_trailing_slash(res.url, url));
+                }
+                suffix.reverse();
+                return Ok(append_encoded_segments(&res.url, &suffix, orig_trailing));
+            }
+            Err(err) if matches!(err.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {
+                // If `current` itself is a dangling symlink whose target parent does not exist,
+                // follow it via `readlink` so we canonicalize the symlink's target rather than
+                // treating `current` as a plain missing segment inside an allowed parent.
+                if ops.readlink
+                    && let Ok(link) = provider.readlink(current.clone()).await
+                {
+                    if symlink_hops >= MAX_POLICY_SYMLINK_DEPTH {
+                        return Err(FsError::new(
+                            FsErrorCode::InvalidPath,
+                            Some(url.clone()),
+                            format!("too many symbolic links while resolving {url}"),
+                        ));
+                    }
+                    symlink_hops += 1;
+                    let parent = match split_parent_leaf(&current) {
+                        Some((p, _, _)) => p,
+                        None => return Err(err),
+                    };
+                    let resolved_target = resolve_path(link.target, Some(&parent))?;
+                    let mut next = resolved_target;
+                    if !suffix.is_empty() {
+                        suffix.reverse();
+                        next = append_encoded_segments(&next, &suffix, orig_trailing);
+                        suffix.clear();
+                    }
+                    current = next;
+                    continue;
+                }
+                let Some((parent, leaf, _)) = split_parent_leaf(&current) else {
+                    if suffix.is_empty() {
+                        return Ok(current);
+                    }
+                    suffix.reverse();
+                    return Ok(append_encoded_segments(&current, &suffix, orig_trailing));
+                };
+                suffix.push(leaf);
+                current = parent;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn canonicalize_local_watch_url(url: &Url) -> FsResult<Url> {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    let Ok(initial_path) = url.to_file_path() else {
+        return Ok(url.clone());
+    };
+    let trailing_slash = is_hierarchical(url) && !is_root_path(url) && url.path().ends_with('/');
+    let mut current = initial_path;
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut symlink_hops = 0usize;
+
+    let canonical_path = loop {
+        match std::fs::canonicalize(&current) {
+            Ok(mut canon) => {
+                for seg in suffix.iter().rev() {
+                    canon.push(seg);
+                }
+                break canon;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(target) = std::fs::read_link(&current) {
+                    if symlink_hops >= MAX_POLICY_SYMLINK_DEPTH {
+                        return Err(FsError::new(
+                            FsErrorCode::InvalidPath,
+                            Some(url.clone()),
+                            format!("too many symbolic links while resolving {url}"),
+                        ));
+                    }
+                    symlink_hops += 1;
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else if let Some(parent) = current.parent() {
+                        parent.join(target)
+                    } else {
+                        target
+                    };
+                    for seg in suffix.drain(..).rev() {
+                        next.push(seg);
+                    }
+                    current = next;
+                    continue;
+                }
+                let Some(leaf) = current.file_name().map(OsString::from) else {
+                    let mut fallback = current;
+                    for seg in suffix.iter().rev() {
+                        fallback.push(seg);
+                    }
+                    break fallback;
+                };
+                let Some(parent) = current.parent() else {
+                    break current;
+                };
+                suffix.push(leaf);
+                current = PathBuf::from(parent);
+            }
+            Err(_) => return Ok(url.clone()),
+        }
+    };
+
+    let canonical_url = if trailing_slash {
+        Url::from_directory_path(&canonical_path)
+    } else {
+        Url::from_file_path(&canonical_path)
+    }
+    .map_err(|()| {
+        FsError::new(
+            FsErrorCode::InvalidPath,
+            Some(url.clone()),
+            format!("failed to convert canonical path for {url}"),
+        )
+    })?;
+    Ok(preserve_trailing_slash(canonical_url, url))
+}
 
 struct CopyLimiterState {
     available: usize,
@@ -626,10 +841,86 @@ impl Fs {
         ))
     }
 
+    /// Resolve `url` canonically and verify `self.policy` permits `required` for `op`.
+    ///
+    /// Returns `Ok(url.clone())` immediately with zero extra provider calls when `self.policy`
+    /// is `None` or the provider does not support `realpath`.
+    async fn resolve_policy_url(
+        &self,
+        mount: &Mount,
+        url: &Url,
+        required: FsPermissionSet,
+        op: &str,
+        follow_leaf: bool,
+    ) -> FsResult<Url> {
+        if self.policy.is_none() || !mount.provider.supported_ops().realpath {
+            return Ok(url.clone());
+        }
+        let provider = mount.provider.as_ref();
+        let canonical = if follow_leaf {
+            canonicalize_for_policy(provider, url).await?
+        } else if let Some((parent, leaf, trailing_slash)) = split_parent_leaf(url) {
+            let canon_parent = canonicalize_for_policy(provider, &parent).await?;
+            append_encoded_segments(&canon_parent, &[leaf], trailing_slash)
+        } else {
+            canonicalize_for_policy(provider, url).await?
+        };
+        self.check_policy(&canonical, required, op)?;
+        Ok(canonical)
+    }
+
+    /// Validate that a symlink `target` resolved relative to the canonical parent directory of
+    /// `canonical_link_url` stays within `self.policy`.
+    async fn validate_symlink_target(
+        &self,
+        mount: &Mount,
+        canonical_link_url: &Url,
+        target: &str,
+        op: &str,
+    ) -> FsResult<()> {
+        let Some(ref policy) = self.policy else {
+            return Ok(());
+        };
+        let parent_dir = match split_parent_leaf(canonical_link_url) {
+            Some((parent, _, _)) => parent,
+            None => canonical_link_url.clone(),
+        };
+        let resolved_target = resolve_path(target, Some(&parent_dir)).map_err(|_| {
+            FsError::intercept_denied(
+                Some(canonical_link_url.clone()),
+                format!(
+                    "intercept policy denied {op}() target {target:?} for {canonical_link_url}"
+                ),
+            )
+        })?;
+        let canonical_target = if mount.provider.supported_ops().realpath {
+            canonicalize_for_policy(mount.provider.as_ref(), &resolved_target)
+                .await
+                .unwrap_or(resolved_target)
+        } else {
+            resolved_target
+        };
+        if policy.permits(&canonical_target, FsPermissionSet::READ)
+            || policy.permits(&canonical_target, FsPermissionSet::WRITE)
+        {
+            return Ok(());
+        }
+        Err(FsError::intercept_denied(
+            Some(canonical_target),
+            format!("intercept policy denied {op}() target {target:?} for {canonical_link_url}"),
+        ))
+    }
+
     /// Mount `provider` at `prefix` (a scheme like `"memory:"`, a URL like `"file:///"`, or `""`).
     ///
     /// Mount prefixes must be disjoint; overlapping mounts return [`FsErrorCode::AlreadyExists`].
     pub fn mount(&self, prefix: &str, provider: Arc<dyn FsProvider>) -> FsResult<MountGuard> {
+        if self.policy.is_some() {
+            return Err(FsError::intercept_denied(
+                None,
+                format!("intercept policy denied mount() for {prefix}"),
+            ));
+        }
         let key = normalize_prefix(prefix)?;
         {
             let mut state = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
@@ -778,9 +1069,27 @@ impl Fs {
 
         let url = url.clone();
         let slices = slices.to_vec();
+        let policy = self.policy.clone();
         let open_fut = async move {
             let provider = mount.provider.as_ref();
             let prefix = mount.prefix.as_str();
+
+            let url = if let Some(ref policy) = policy {
+                if ops.realpath {
+                    let canonical = canonicalize_for_policy(provider, &url).await?;
+                    if !policy.permits(&canonical, FsPermissionSet::READ) {
+                        return Err(FsError::intercept_denied(
+                            Some(canonical.clone()),
+                            format!("intercept policy denied read() for {canonical}"),
+                        ));
+                    }
+                    canonical
+                } else {
+                    url
+                }
+            } else {
+                url
+            };
 
             let check_stat = || async {
                 let stats = provider.stat(url.clone(), true).await?;
@@ -1028,31 +1337,27 @@ impl Fs {
             },
         };
 
+        let canonical_url = self
+            .resolve_policy_url(&mount, url, FsPermissionSet::WRITE, "write", true)
+            .await?;
+
         if !staged && !(options.exclusive && ops.realpath) {
-            if self.policy.is_some()
-                && ops.realpath
-                && ops.stat
-                && let Ok(stats) = provider.stat(url.clone(), false).await
-                && stats.entry_type == EntryType::Symlink
-                && let Ok(resolved) = provider.realpath(url.clone()).await
-            {
-                self.check_policy(&resolved.url, FsPermissionSet::WRITE, "write")?;
-            }
             if options.if_match.is_some() && !native {
-                if is_hierarchical(url) && url.path().ends_with('/') {
+                if is_hierarchical(&canonical_url) && canonical_url.path().ends_with('/') {
                     return Err(FsError::new(
                         FsErrorCode::IsADirectory,
                         Some(url.clone()),
                         format!("expected a file at {url}"),
                     ));
                 }
-                check_version_at(url.clone(), true).await?;
+                check_version_at(canonical_url.clone(), true).await?;
             }
-            return transfer(mount.clone(), url.clone(), forwarded).await;
+            return transfer(mount.clone(), canonical_url, forwarded).await;
         }
 
         let owns = |location: &Url| self.match_mount(location).is_some_and(|m| m.id == mount.id);
-        let target = match file_target(url, &mount.prefix, provider, &owns, staged).await {
+        let target = match file_target(&canonical_url, &mount.prefix, provider, &owns, staged).await
+        {
             Ok(t) => t,
             Err(err) => {
                 if let Some(ref expected) = options.if_match
@@ -1187,7 +1492,10 @@ impl Fs {
         self.check_policy(&url, required, "access")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Access, &url)?;
-        mount.provider.access(url, mode).await
+        let canonical = self
+            .resolve_policy_url(&mount, &url, required, "access", true)
+            .await?;
+        mount.provider.access(canonical, mode).await
     }
 
     /// Rename an entry within the same mount.
@@ -1209,7 +1517,13 @@ impl Fs {
             ));
         }
         mount.require_op(FsOp::Rename, &from)?;
-        mount.provider.rename(from, to).await
+        let canonical_from = self
+            .resolve_policy_url(&mount, &from, FsPermissionSet::WRITE, "rename", false)
+            .await?;
+        let canonical_to = self
+            .resolve_policy_url(&mount, &to, FsPermissionSet::WRITE, "rename", false)
+            .await?;
+        mount.provider.rename(canonical_from, canonical_to).await
     }
 
     /// Remove a file, empty directory, or recursively a directory tree.
@@ -1218,7 +1532,10 @@ impl Fs {
         self.check_policy(&url, FsPermissionSet::WRITE, "remove")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Remove, &url)?;
-        match mount.provider.remove(url, options.recursive).await {
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "remove", false)
+            .await?;
+        match mount.provider.remove(canonical, options.recursive).await {
             Ok(()) => Ok(()),
             Err(err) if options.force && err.code == FsErrorCode::NotFound => Ok(()),
             Err(err) => Err(err),
@@ -1231,7 +1548,12 @@ impl Fs {
         self.check_policy(&url, FsPermissionSet::READ, "stat")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Stat, &url)?;
-        mount.provider.stat(url, options.follow).await
+        let follow_leaf = options.follow
+            || (is_hierarchical(&url) && !is_root_path(&url) && url.path().ends_with('/'));
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::READ, "stat", follow_leaf)
+            .await?;
+        mount.provider.stat(canonical, options.follow).await
     }
 
     /// Returns `true` if `stat()` succeeds, `false` on `NotFound` or `NotADirectory`, and propagates other errors.
@@ -1254,7 +1576,10 @@ impl Fs {
         self.check_policy(url, FsPermissionSet::READ, "readdir")?;
         let mount = self.route(url)?;
         mount.require_op(FsOp::Readdir, url)?;
-        let mut stream = mount.provider.readdir(url.clone()).await?;
+        let canonical = self
+            .resolve_policy_url(&mount, url, FsPermissionSet::READ, "readdir", true)
+            .await?;
+        let mut stream = mount.provider.readdir(canonical).await?;
         let mut out = Vec::new();
         while let Some(item) = stream.next().await {
             let entry = item?;
@@ -1283,7 +1608,10 @@ impl Fs {
         self.check_policy(&url, FsPermissionSet::WRITE, "mkdir")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Mkdir, &url)?;
-        mount.provider.mkdir(url, options.recursive).await
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "mkdir", true)
+            .await?;
+        mount.provider.mkdir(canonical, options.recursive).await
     }
 
     /// Create a symbolic link at `path` storing `target` as given.
@@ -1292,11 +1620,17 @@ impl Fs {
         target: impl Into<String>,
         path: impl Into<PathInput>,
     ) -> FsResult<()> {
+        let target = target.into();
         let url = self.resolve(path)?;
         self.check_policy(&url, FsPermissionSet::WRITE, "symlink")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Symlink, &url)?;
-        mount.provider.symlink(target.into(), url).await
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "symlink", false)
+            .await?;
+        self.validate_symlink_target(&mount, &canonical, &target, "symlink")
+            .await?;
+        mount.provider.symlink(target, canonical).await
     }
 
     /// Read the stored target of a symbolic link.
@@ -1305,7 +1639,10 @@ impl Fs {
         self.check_policy(&url, FsPermissionSet::READ, "readlink")?;
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Readlink, &url)?;
-        Ok(mount.provider.readlink(url).await?.target)
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::READ, "readlink", false)
+            .await?;
+        Ok(mount.provider.readlink(canonical).await?.target)
     }
 
     /// Resolve all symbolic links in `path`, or return the resolved URL as-is if the provider has no `realpath`.
@@ -1316,7 +1653,12 @@ impl Fs {
         if !mount.provider.supported_ops().realpath {
             return Ok(url);
         }
-        Ok(mount.provider.realpath(url).await?.url)
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::READ, "realpath", true)
+            .await?;
+        let resolved = mount.provider.realpath(canonical).await?.url;
+        self.check_policy(&resolved, FsPermissionSet::READ, "realpath")?;
+        Ok(resolved)
     }
 
     /// Copy a file, symlink, or (with `recursive`) directory, including across mounts.
@@ -1391,6 +1733,15 @@ impl Fs {
         stats: Option<Stats>,
     ) -> FsResult<()> {
         let source = self.route(&from)?;
+        let from = self
+            .resolve_policy_url(
+                &source,
+                &from,
+                FsPermissionSet::READ,
+                "copy",
+                options.dereference,
+            )
+            .await?;
         let dest_mount = self.route(&to)?;
         let retryable = dest_mount.id == source.id && source.provider.supported_ops().copy;
         if !retryable {
@@ -1532,6 +1883,11 @@ impl Fs {
         let dest_mount = self.route(&to)?;
         dest_mount.require_op(FsOp::Symlink, &to)?;
         let target = self.readlink(from.clone()).await?;
+        let canonical_to = self
+            .resolve_policy_url(&dest_mount, &to, FsPermissionSet::WRITE, "copy", false)
+            .await?;
+        self.validate_symlink_target(&dest_mount, &canonical_to, &target, "copy")
+            .await?;
         let existing = self.stat_if_exists(&to, false).await?;
         if let Some(ref s) = existing {
             if s.entry_type == EntryType::Directory {
@@ -1550,7 +1906,7 @@ impl Fs {
             }
             self.remove(to.clone(), RemoveOptions::default()).await?;
         }
-        dest_mount.provider.symlink(target, to).await
+        dest_mount.provider.symlink(target, canonical_to).await
     }
 
     async fn stat_if_exists(&self, url: &Url, follow: bool) -> FsResult<Option<Stats>> {
@@ -1569,6 +1925,14 @@ impl Fs {
     ) -> FsResult<Arc<Watcher>> {
         let url = self.resolve(path)?;
         self.check_policy(&url, FsPermissionSet::WATCH, "watch")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let url = if self.policy.is_some() && url.scheme() == "file" {
+            let canonical = canonicalize_local_watch_url(&url)?;
+            self.check_policy(&canonical, FsPermissionSet::WATCH, "watch")?;
+            canonical
+        } else {
+            url
+        };
         let mount = self.route(&url)?;
         mount.require_op(FsOp::Watch, &url)?;
         let watcher = Arc::new(Watcher::new(url, options));
@@ -3130,5 +3494,514 @@ mod tests {
             0,
             "symlink-target intercept check must block before any provider write"
         );
+    }
+
+    #[tokio::test]
+    async fn mount_is_rejected_on_restricted_and_deny_all_views() {
+        let fs = Fs::new();
+        let mem = Arc::new(crate::MemoryFs::new());
+        let _root_guard = fs
+            .mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>)
+            .expect("unrestricted mount succeeds");
+
+        let unrestricted_view = fs.with_intercept(FsIntercept::unrestricted()).unwrap();
+        let temp_guard = unrestricted_view
+            .mount("mem2:", Arc::clone(&mem) as Arc<dyn FsProvider>)
+            .expect("unrestricted derived view can mount");
+        drop(temp_guard);
+
+        let prefix_scoped = fs
+            .with_intercept(FsIntercept::allow(
+                "memory:///allowed/",
+                FsPermissionSet::ALL,
+            ))
+            .unwrap();
+        assert_eq!(
+            prefix_scoped
+                .mount("evil:", Arc::clone(&mem) as Arc<dyn FsProvider>)
+                .err()
+                .expect("prefix-restricted mount must fail")
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        let deny_all = fs.with_intercept(FsIntercept::deny_all()).unwrap();
+        assert_eq!(
+            deny_all
+                .mount("evil:", Arc::clone(&mem) as Arc<dyn FsProvider>)
+                .err()
+                .expect("deny-all mount must fail")
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+    }
+
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
+        let unique = format!(
+            "cordis-fs-symlink-policy-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let raw_root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
+        std::fs::create_dir_all(raw_root.join("secret")).unwrap();
+        let root = std::fs::canonicalize(&raw_root).unwrap();
+
+        let allowed_dir = root.join("allowed");
+        let secret_dir = root.join("secret");
+        std::fs::write(secret_dir.join("marker.txt"), "top-secret").unwrap();
+        std::fs::write(secret_dir.join("removable.txt"), "keep-me").unwrap();
+        std::fs::write(allowed_dir.join("inner.txt"), "inside-ok").unwrap();
+
+        let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+        let secret_url = Url::from_directory_path(&secret_dir).unwrap();
+
+        let fs = Fs::new();
+        let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+
+        // Plant pre-existing symlinks using the unrestricted host handle.
+        fs.symlink(
+            "../secret/marker.txt",
+            allowed_url.join("escape_marker").unwrap(),
+        )
+        .await
+        .unwrap();
+        fs.symlink("../secret", allowed_url.join("dir_escape").unwrap())
+            .await
+            .unwrap();
+        fs.symlink(
+            "../secret/dangling_new.txt",
+            allowed_url.join("dangling_escape").unwrap(),
+        )
+        .await
+        .unwrap();
+        fs.symlink(
+            "../secret/missing_dir/deep.txt",
+            allowed_url.join("dangling_deep").unwrap(),
+        )
+        .await
+        .unwrap();
+        fs.symlink("inner.txt", allowed_url.join("internal_link").unwrap())
+            .await
+            .unwrap();
+
+        let scoped = fs
+            .with_intercept(FsIntercept::allow(
+                allowed_url.as_str(),
+                FsPermissionSet::ALL,
+            ))
+            .unwrap();
+
+        // 0. Baseline lexical escape fails.
+        assert_eq!(
+            scoped
+                .file(secret_url.join("marker.txt").unwrap())
+                .unwrap()
+                .text(None)
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // 1. read_stream through leaf and parent symlinks fails; internal symlink succeeds.
+        assert_eq!(
+            scoped
+                .file(allowed_url.join("escape_marker").unwrap())
+                .unwrap()
+                .text(None)
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .file(allowed_url.join("dir_escape/marker.txt").unwrap())
+                .unwrap()
+                .text(None)
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .file(allowed_url.join("internal_link").unwrap())
+                .unwrap()
+                .text(None)
+                .await
+                .unwrap(),
+            "inside-ok"
+        );
+
+        // 2. write_file (non-staged, staged atomic, exclusive) through leaf, parent, and dangling symlinks fails.
+        for opts in [
+            WriteOptions::default(),
+            WriteOptions {
+                atomic: true,
+                ..WriteOptions::default()
+            },
+            WriteOptions {
+                exclusive: true,
+                ..WriteOptions::default()
+            },
+        ] {
+            for target in [
+                "escape_marker",
+                "dir_escape/new.txt",
+                "dangling_escape",
+                "dangling_deep",
+            ] {
+                assert_eq!(
+                    scoped
+                        .file(allowed_url.join(target).unwrap())
+                        .unwrap()
+                        .write("inert", opts.clone())
+                        .await
+                        .unwrap_err()
+                        .code,
+                    FsErrorCode::InterceptDenied,
+                    "write_file({target}, {opts:?}) must be denied"
+                );
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(secret_dir.join("marker.txt")).unwrap(),
+            "top-secret"
+        );
+        assert!(!secret_dir.join("new.txt").exists());
+        assert!(!secret_dir.join("dangling_new.txt").exists());
+
+        // 3. access through leaf and parent symlinks fails.
+        assert_eq!(
+            scoped
+                .access(
+                    allowed_url.join("escape_marker").unwrap(),
+                    AccessMode::Write
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .access(
+                    allowed_url.join("dir_escape/marker.txt").unwrap(),
+                    AccessMode::Write
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // 4. stat: following leaf/parent fails; non-following through parent fails; non-following on link entry inside allowed succeeds.
+        assert_eq!(
+            scoped
+                .stat(
+                    allowed_url.join("escape_marker").unwrap(),
+                    StatOptions { follow: true }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .stat(
+                    allowed_url.join("dir_escape/marker.txt").unwrap(),
+                    StatOptions { follow: true }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .stat(
+                    allowed_url.join("dir_escape/marker.txt").unwrap(),
+                    StatOptions { follow: false }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .stat(
+                    allowed_url.join("escape_marker").unwrap(),
+                    StatOptions { follow: false }
+                )
+                .await
+                .unwrap()
+                .entry_type,
+            EntryType::Symlink
+        );
+
+        // 5. readdir through parent symlink fails.
+        assert_eq!(
+            scoped
+                .readdir(allowed_url.join("dir_escape/").unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // 6. mkdir (non-recursive and recursive) through parent symlink fails.
+        assert_eq!(
+            scoped
+                .mkdir(
+                    allowed_url.join("dir_escape/sub").unwrap(),
+                    MkdirOptions::default()
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .mkdir(
+                    allowed_url.join("dir_escape/a/b/c").unwrap(),
+                    MkdirOptions { recursive: true }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert!(!secret_dir.join("sub").exists());
+        assert!(!secret_dir.join("a").exists());
+
+        // 7. remove through parent symlink fails without touching secret/.
+        assert_eq!(
+            scoped
+                .remove(
+                    allowed_url.join("dir_escape/removable.txt").unwrap(),
+                    RemoveOptions::default()
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert!(secret_dir.join("removable.txt").exists());
+
+        // 8. rename source or destination through parent symlink fails.
+        assert_eq!(
+            scoped
+                .rename(
+                    allowed_url.join("dir_escape/removable.txt").unwrap(),
+                    allowed_url.join("stolen.txt").unwrap(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .rename(
+                    allowed_url.join("inner.txt").unwrap(),
+                    allowed_url.join("dir_escape/planted.txt").unwrap(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+
+        // 9. symlink creation rejects outside targets, chained outside targets, and parent-symlink destinations; allows internal targets.
+        assert_eq!(
+            scoped
+                .symlink(
+                    "../secret/marker.txt",
+                    allowed_url.join("new_escape").unwrap()
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .symlink("escape_marker", allowed_url.join("chained_escape").unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .symlink(
+                    "inner.txt",
+                    allowed_url.join("dir_escape/planted_link").unwrap()
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        scoped
+            .symlink("inner.txt", allowed_url.join("new_internal").unwrap())
+            .await
+            .unwrap();
+
+        // 10. readlink through parent symlink fails; inside allowed succeeds.
+        assert_eq!(
+            scoped
+                .readlink(allowed_url.join("dir_escape/marker.txt").unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .readlink(allowed_url.join("new_internal").unwrap())
+                .await
+                .unwrap(),
+            "inner.txt"
+        );
+
+        // 11. realpath never discloses outside paths; internal symlink resolves.
+        assert_eq!(
+            scoped
+                .realpath(allowed_url.join("escape_marker").unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .realpath(allowed_url.join("dir_escape/marker.txt").unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .realpath(allowed_url.join("new_internal").unwrap())
+                .await
+                .unwrap(),
+            allowed_url.join("inner.txt").unwrap()
+        );
+
+        // 12. copy rejects dereferencing outside link, copying outside link as link, and writing through parent symlink; allows internal link copy.
+        assert_eq!(
+            scoped
+                .copy(
+                    allowed_url.join("escape_marker").unwrap(),
+                    allowed_url.join("copied_deref.txt").unwrap(),
+                    CopyOptions {
+                        dereference: true,
+                        ..CopyOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .copy(
+                    allowed_url.join("escape_marker").unwrap(),
+                    allowed_url.join("copied_link").unwrap(),
+                    CopyOptions {
+                        dereference: false,
+                        ..CopyOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .copy(
+                    allowed_url.join("inner.txt").unwrap(),
+                    allowed_url.join("dir_escape/copied.txt").unwrap(),
+                    CopyOptions::default(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        scoped
+            .copy(
+                allowed_url.join("new_internal").unwrap(),
+                allowed_url.join("copied_internal_link").unwrap(),
+                CopyOptions {
+                    dereference: false,
+                    ..CopyOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // 13. watch rejects leaf, parent, and missing-under-parent symlink escapes; allows allowed_dir.
+        assert_eq!(
+            scoped
+                .watch(
+                    allowed_url.join("dir_escape").unwrap(),
+                    WatchOptions::default()
+                )
+                .err()
+                .expect("watch through dir_escape must fail")
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .watch(
+                    allowed_url.join("dir_escape/missing_sub").unwrap(),
+                    WatchOptions::default()
+                )
+                .err()
+                .expect("watch through dir_escape/missing_sub must fail")
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        assert_eq!(
+            scoped
+                .watch(
+                    allowed_url.join("escape_marker").unwrap(),
+                    WatchOptions::default()
+                )
+                .err()
+                .expect("watch through escape_marker must fail")
+                .code,
+            FsErrorCode::InterceptDenied
+        );
+        let ok_watcher = scoped
+            .watch(allowed_url.clone(), WatchOptions::default())
+            .expect("watch on allowed dir succeeds");
+        ok_watcher.dispose();
+
+        // 14. Removing a symlink entry located inside allowed dir is permitted.
+        scoped
+            .remove(
+                allowed_url.join("internal_link").unwrap(),
+                RemoveOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
