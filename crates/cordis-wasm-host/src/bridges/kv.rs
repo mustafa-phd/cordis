@@ -7,7 +7,9 @@ use crate::abi::{
 };
 use crate::host::WasmRpcService;
 use futures_util::StreamExt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 use url::Url;
 
@@ -49,6 +51,7 @@ impl Default for KvStoreLimits {
 #[derive(Default)]
 pub(super) struct KvBucket {
     pub(super) entries: HashMap<String, Vec<u8>>,
+    pub(super) sorted_keys: BTreeSet<String>,
     pub(super) total_bytes: usize,
     pub(super) removed: bool,
 }
@@ -151,36 +154,42 @@ impl KvStore {
                 drop(bucket);
                 continue;
             }
-            if let Some(existing) = bucket.entries.get(&key) {
-                let old_entry_bytes = key.len().saturating_add(existing.len());
-                let projected_bytes = bucket
-                    .total_bytes
-                    .saturating_sub(old_entry_bytes)
-                    .saturating_add(new_entry_bytes);
-                if projected_bytes > self.limits.max_total_bytes_per_store {
-                    return Err(format!(
-                        "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
-                        self.limits.max_total_bytes_per_store
-                    ));
+            let bucket = &mut *bucket;
+            let current_len = bucket.entries.len();
+            match bucket.entries.entry(key) {
+                Entry::Occupied(mut occupied) => {
+                    let old_entry_bytes = occupied.key().len().saturating_add(occupied.get().len());
+                    let projected_bytes = bucket
+                        .total_bytes
+                        .saturating_sub(old_entry_bytes)
+                        .saturating_add(new_entry_bytes);
+                    if projected_bytes > self.limits.max_total_bytes_per_store {
+                        return Err(format!(
+                            "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
+                            self.limits.max_total_bytes_per_store
+                        ));
+                    }
+                    bucket.total_bytes = projected_bytes;
+                    *occupied.get_mut() = value;
                 }
-                bucket.total_bytes = projected_bytes;
-                bucket.entries.insert(key, value);
-            } else {
-                if bucket.entries.len() >= self.limits.max_entries_per_store {
-                    return Err(format!(
-                        "kv store \"{store}\" entry quota exceeded: max {} entries allowed",
-                        self.limits.max_entries_per_store
-                    ));
+                Entry::Vacant(vacant) => {
+                    if current_len >= self.limits.max_entries_per_store {
+                        return Err(format!(
+                            "kv store \"{store}\" entry quota exceeded: max {} entries allowed",
+                            self.limits.max_entries_per_store
+                        ));
+                    }
+                    let projected_bytes = bucket.total_bytes.saturating_add(new_entry_bytes);
+                    if projected_bytes > self.limits.max_total_bytes_per_store {
+                        return Err(format!(
+                            "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
+                            self.limits.max_total_bytes_per_store
+                        ));
+                    }
+                    bucket.total_bytes = projected_bytes;
+                    bucket.sorted_keys.insert(vacant.key().clone());
+                    vacant.insert(value);
                 }
-                let projected_bytes = bucket.total_bytes.saturating_add(new_entry_bytes);
-                if projected_bytes > self.limits.max_total_bytes_per_store {
-                    return Err(format!(
-                        "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
-                        self.limits.max_total_bytes_per_store
-                    ));
-                }
-                bucket.total_bytes = projected_bytes;
-                bucket.entries.insert(key, value);
             }
             return Ok(());
         }
@@ -193,7 +202,9 @@ impl KvStore {
         };
         let (removed, became_empty) = {
             let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            let bucket = &mut *bucket;
             if let Some(old_val) = bucket.entries.remove(key) {
+                bucket.sorted_keys.remove(key);
                 let entry_bytes = key.len().saturating_add(old_val.len());
                 bucket.total_bytes = bucket.total_bytes.saturating_sub(entry_bytes);
                 (true, bucket.entries.is_empty())
@@ -241,20 +252,16 @@ impl KvStore {
         let Some(bucket) = self.get_bucket(store) else {
             return Vec::new();
         };
-        let mut keys: Vec<String> = {
-            let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
-            match prefix {
-                Some(pfx) if !pfx.is_empty() => guard
-                    .entries
-                    .keys()
-                    .filter(|k| k.starts_with(pfx))
-                    .cloned()
-                    .collect(),
-                _ => guard.entries.keys().cloned().collect(),
-            }
-        };
-        keys.sort();
-        keys
+        let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
+        match prefix {
+            Some(pfx) if !pfx.is_empty() => guard
+                .sorted_keys
+                .range::<str, _>((Bound::Included(pfx), Bound::Unbounded))
+                .take_while(|k| k.starts_with(pfx))
+                .cloned()
+                .collect(),
+            _ => guard.sorted_keys.iter().cloned().collect(),
+        }
     }
 
     /// Persists all KV buckets as a binary `postcard` snapshot to `url` via `cordis-fs`.
@@ -630,5 +637,96 @@ mod tests {
         kv.set("shared", "after".to_owned(), b"ok".to_vec())
             .unwrap();
         assert_eq!(kv.get("shared", "after"), Some(b"ok".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn kv_store_sorted_keys_index_handles_prefixes_overwrites_deletes_and_snapshots() {
+        let kv = KvStore::new();
+        for key in ["z:1", "app:2", "app:1", "app", "b:1", "app:10"] {
+            kv.set("idx", key.to_owned(), key.as_bytes().to_vec())
+                .unwrap();
+        }
+
+        let all = vec![
+            "app".to_owned(),
+            "app:1".to_owned(),
+            "app:10".to_owned(),
+            "app:2".to_owned(),
+            "b:1".to_owned(),
+            "z:1".to_owned(),
+        ];
+        assert_eq!(kv.list_keys("idx", None), all);
+        assert_eq!(kv.list_keys("idx", Some("")), all);
+        assert_eq!(
+            kv.list_keys("idx", Some("app:")),
+            vec!["app:1".to_owned(), "app:10".to_owned(), "app:2".to_owned()]
+        );
+        assert!(kv.list_keys("idx", Some("missing:")).is_empty());
+
+        // Overwrite updates value in place without duplicating sorted_keys.
+        kv.set("idx", "app:1".to_owned(), b"updated".to_vec())
+            .unwrap();
+        assert_eq!(kv.get("idx", "app:1"), Some(b"updated".to_vec()));
+        assert_eq!(kv.list_keys("idx", None), all);
+
+        // Delete removes key from both entries and sorted_keys.
+        assert!(kv.delete("idx", "app:10"));
+        assert!(!kv.delete("idx", "app:10"));
+        assert_eq!(
+            kv.list_keys("idx", Some("app:")),
+            vec!["app:1".to_owned(), "app:2".to_owned()]
+        );
+
+        // Snapshot round-trip populates sorted_keys accurately.
+        let fs = cordis_fs::Fs::new();
+        let _mount = fs
+            .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
+            .unwrap();
+        let snap_url = Url::parse("memory:///kv-sorted-index.bin").unwrap();
+        kv.save_snapshot(&fs, &snap_url).await.unwrap();
+
+        let restored = KvStore::new();
+        restored.load_snapshot(&fs, &snap_url).await.unwrap();
+        assert_eq!(
+            restored.list_keys("idx", Some("app:")),
+            vec!["app:1".to_owned(), "app:2".to_owned()]
+        );
+        assert_eq!(
+            restored.list_keys("idx", None),
+            vec![
+                "app".to_owned(),
+                "app:1".to_owned(),
+                "app:2".to_owned(),
+                "b:1".to_owned(),
+                "z:1".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn kv_snapshot_decode_handles_duplicate_keys_without_double_counting_bytes() {
+        // Encode a postcard map with 1 store containing 2 entries with the same key ("dup").
+        let raw_entries: Vec<(&str, Vec<u8>)> =
+            vec![("dup", b"123456".to_vec()), ("dup", b"ab".to_vec())];
+        // Outer map len = 1, store name "s", inner map len = raw_entries.len()
+        let mut bytes = vec![1, 1, b's', raw_entries.len() as u8];
+        for (k, v) in raw_entries {
+            bytes.push(k.len() as u8);
+            bytes.extend_from_slice(k.as_bytes());
+            bytes.push(v.len() as u8);
+            bytes.extend_from_slice(&v);
+        }
+
+        let limits = KvStoreLimits {
+            max_total_bytes_per_store: 10,
+            ..KvStoreLimits::default()
+        };
+        let loaded = decode_bounded_snapshot(&bytes, &limits).expect("duplicate key decode");
+        let bucket = loaded.get("s").expect("store s").read().unwrap();
+        assert_eq!(bucket.entries.len(), 1);
+        assert_eq!(bucket.sorted_keys.len(), 1);
+        assert_eq!(bucket.entries.get("dup"), Some(&b"ab".to_vec()));
+        // "dup" (3) + "ab" (2) = 5 bytes
+        assert_eq!(bucket.total_bytes, 5);
     }
 }

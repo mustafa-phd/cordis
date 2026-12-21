@@ -37,7 +37,7 @@ impl WasmPluginLoader {
         let (event_tx, _event_rx) = mpsc::channel(1);
         let schema_ctx = Context::new();
         let schema_resources =
-            PluginResourceRegistry::new(schema_ctx.fiber().id(), self.limits.max_subscriptions);
+            PluginResourceRegistry::new(&schema_ctx, self.limits.max_subscriptions);
         let state = WasmStoreState::new(
             Arc::from(compiled.name()),
             schema_ctx,
@@ -291,8 +291,7 @@ impl WasmPluginLoader {
                 });
 
                 let handle_slot = WasmPluginHandleSlot::new();
-                let resources =
-                    PluginResourceRegistry::new(ctx.fiber().id(), limits.max_subscriptions);
+                let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions);
 
                 let factory = InstanceFactory {
                     engine,

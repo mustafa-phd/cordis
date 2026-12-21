@@ -1,6 +1,7 @@
 use super::kv::{KvBucket, KvStoreLimits};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -163,6 +164,7 @@ impl<'de> Visitor<'de> for BoundedBucketVisitor<'_> {
             .min(self.limits.max_entries_per_store);
         let mut bucket = KvBucket {
             entries: HashMap::with_capacity(initial_cap),
+            sorted_keys: BTreeSet::new(),
             total_bytes: 0,
             removed: false,
         };
@@ -193,25 +195,41 @@ impl<'de> Visitor<'de> for BoundedBucketVisitor<'_> {
                 quota_error: self.quota_error,
             })?;
             let entry_bytes = key.len().saturating_add(value.len());
-            let old_bytes = bucket
-                .entries
-                .get(&key)
-                .map_or(0, |old| key.len().saturating_add(old.len()));
-            let next_total = bucket
-                .total_bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(entry_bytes);
-            if next_total > self.limits.max_total_bytes_per_store {
-                return Err(fail_quota(
-                    self.quota_error,
-                    format!(
-                        "kv snapshot store \"{}\" exceeds max_total_bytes_per_store ({})",
-                        self.store_name, self.limits.max_total_bytes_per_store
-                    ),
-                ));
+            match bucket.entries.entry(key) {
+                Entry::Occupied(mut occupied) => {
+                    let old_bytes = occupied.key().len().saturating_add(occupied.get().len());
+                    let next_total = bucket
+                        .total_bytes
+                        .saturating_sub(old_bytes)
+                        .saturating_add(entry_bytes);
+                    if next_total > self.limits.max_total_bytes_per_store {
+                        return Err(fail_quota(
+                            self.quota_error,
+                            format!(
+                                "kv snapshot store \"{}\" exceeds max_total_bytes_per_store ({})",
+                                self.store_name, self.limits.max_total_bytes_per_store
+                            ),
+                        ));
+                    }
+                    bucket.total_bytes = next_total;
+                    *occupied.get_mut() = value;
+                }
+                Entry::Vacant(vacant) => {
+                    let next_total = bucket.total_bytes.saturating_add(entry_bytes);
+                    if next_total > self.limits.max_total_bytes_per_store {
+                        return Err(fail_quota(
+                            self.quota_error,
+                            format!(
+                                "kv snapshot store \"{}\" exceeds max_total_bytes_per_store ({})",
+                                self.store_name, self.limits.max_total_bytes_per_store
+                            ),
+                        ));
+                    }
+                    bucket.total_bytes = next_total;
+                    bucket.sorted_keys.insert(vacant.key().clone());
+                    vacant.insert(value);
+                }
             }
-            bucket.total_bytes = next_total;
-            bucket.entries.insert(key, value);
         }
         Ok(bucket)
     }

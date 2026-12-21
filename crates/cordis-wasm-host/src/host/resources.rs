@@ -1,8 +1,8 @@
-use super::events::{SharedWasmEvent, WasmEvent, WasmEventRouter};
+use super::events::{HopsGuard, SharedWasmEvent, WasmEventRouter};
 use super::fs_scope::WasmFsScope;
-use crate::abi::{FsWatchEvent, FsWatchEventKind, WasmEventEnvelope, encode_postcard};
+use crate::abi::{FsWatchEvent, FsWatchEventKind, encode_postcard};
 use crate::loader::WasmPluginObserver;
-use cordis_core::Context;
+use cordis_core::{Context, Disposable};
 use cordis_fs::{WatchEventKind, WatchOptions, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +27,7 @@ struct PluginResourceRegistryInner {
     subs_by_topic: HashMap<String, u64>,
     watches_by_id: HashMap<u64, FiberWatchEntry>,
     watches_by_key: HashMap<(String, String), u64>,
+    service_listener: Option<Disposable>,
 }
 
 /// Fiber-scoped registry of event subscriptions and filesystem watches shared across
@@ -41,19 +42,38 @@ pub(crate) struct PluginResourceRegistry {
     next_slot_id: AtomicU64,
     next_sub_id: AtomicU64,
     next_watch_id: AtomicU64,
+    service_epoch: Arc<AtomicU64>,
     inner: Mutex<PluginResourceRegistryInner>,
 }
 
 impl PluginResourceRegistry {
-    pub(crate) fn new(fiber_id: u64, max_subscriptions: usize) -> Arc<Self> {
+    pub(crate) fn new(ctx: &Context, max_subscriptions: usize) -> Arc<Self> {
+        let service_epoch = Arc::new(AtomicU64::new(0));
+        let epoch_for_listener = Arc::clone(&service_epoch);
+        let service_listener = ctx
+            .services()
+            .on_service(move |_change| {
+                epoch_for_listener.fetch_add(1, Ordering::Release);
+                Ok(())
+            })
+            .ok();
         Arc::new(Self {
-            fiber_id,
+            fiber_id: ctx.fiber().id(),
             max_subscriptions,
             next_slot_id: AtomicU64::new(1),
             next_sub_id: AtomicU64::new(1),
             next_watch_id: AtomicU64::new(1),
-            inner: Mutex::new(PluginResourceRegistryInner::default()),
+            service_epoch,
+            inner: Mutex::new(PluginResourceRegistryInner {
+                service_listener,
+                ..PluginResourceRegistryInner::default()
+            }),
         })
+    }
+
+    #[inline]
+    pub(crate) fn service_epoch(&self) -> u64 {
+        self.service_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn alloc_slot_id(&self) -> u64 {
@@ -184,6 +204,9 @@ impl PluginResourceRegistry {
         let ctx_for_emit = ctx.clone();
         let event_name_for_emit = event_name;
         let _unsub = watcher.on_event(move |event| {
+            if ctx_for_emit.events().listener_count(&event_name_for_emit) == 0 {
+                return;
+            }
             let rel_path = WasmFsScope::to_virtual_path(&canonical_root, &event.url);
             let kind = match event.kind {
                 WatchEventKind::Create => FsWatchEventKind::Create,
@@ -200,12 +223,10 @@ impl PluginResourceRegistry {
             if let Ok(payload) = encode_postcard(&wire_event)
                 && payload.len() <= max_payload_bytes
             {
-                let envelope = WasmEventEnvelope {
-                    event_name: event_name_for_emit.clone(),
-                    payload,
-                    hops: 1,
-                };
-                let _ = ctx_for_emit.events().emit::<WasmEvent>(&envelope);
+                let _hops_guard = HopsGuard::enter(1);
+                let _ = ctx_for_emit
+                    .events()
+                    .emit_raw(&event_name_for_emit, Arc::from(payload));
             }
         });
 
@@ -264,7 +285,11 @@ impl PluginResourceRegistry {
     }
 
     pub(crate) fn drain_all(&self) {
-        let (subs, watches): (Vec<FiberSubscriptionEntry>, Vec<FiberWatchEntry>) = {
+        let (subs, watches, service_listener): (
+            Vec<FiberSubscriptionEntry>,
+            Vec<FiberWatchEntry>,
+            Option<Disposable>,
+        ) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -273,8 +298,12 @@ impl PluginResourceRegistry {
             guard.watches_by_key.clear();
             let subs = guard.subs_by_id.drain().map(|(_, v)| v).collect();
             let watches = guard.watches_by_id.drain().map(|(_, v)| v).collect();
-            (subs, watches)
+            let service_listener = guard.service_listener.take();
+            (subs, watches, service_listener)
         };
+        if let Some(listener) = service_listener {
+            let _ = listener.dispose_sync();
+        }
         for sub in subs {
             sub.router.unsubscribe(self.fiber_id, &sub.topic);
         }

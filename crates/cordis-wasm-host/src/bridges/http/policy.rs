@@ -135,7 +135,7 @@ impl WasmHttpPolicy {
         raw_url: &str,
         caller: &WasmRpcCallerContext,
     ) -> Result<Url, String> {
-        self.validate_and_resolve_url(raw_url, caller)
+        self.validate_and_resolve_url_shared(raw_url, caller)
             .await
             .map(|(url, _)| url)
     }
@@ -148,6 +148,17 @@ impl WasmHttpPolicy {
         raw_url: &str,
         caller: &WasmRpcCallerContext,
     ) -> Result<(Url, Vec<SocketAddr>), String> {
+        let (url, addrs) = self
+            .validate_and_resolve_url_shared(raw_url, caller)
+            .await?;
+        Ok((url, addrs.to_vec()))
+    }
+
+    async fn validate_and_resolve_url_shared(
+        &self,
+        raw_url: &str,
+        caller: &WasmRpcCallerContext,
+    ) -> Result<(Url, Arc<[SocketAddr]>), String> {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
             return Err("http request url must be non-empty".to_owned());
@@ -182,16 +193,16 @@ impl WasmHttpPolicy {
         caller.check_outbound_host(&parsed)?;
 
         let port = parsed.port_or_known_default().unwrap_or(80);
-        let validated_addrs = match host {
+        let validated_addrs: Arc<[SocketAddr]> = match host {
             Host::Ipv4(ipv4) => {
                 let ip = IpAddr::V4(ipv4);
                 self.check_ip(ip)?;
-                vec![SocketAddr::new(ip, port)]
+                Arc::from([SocketAddr::new(ip, port)])
             }
             Host::Ipv6(ipv6) => {
                 let ip = IpAddr::V6(ipv6);
                 self.check_ip(ip)?;
-                vec![SocketAddr::new(ip, port)]
+                Arc::from([SocketAddr::new(ip, port)])
             }
             Host::Domain(domain) => {
                 let normalized_domain = normalize_domain_host(domain);
@@ -208,7 +219,7 @@ impl WasmHttpPolicy {
                     self.dns_cache_ttl,
                     self.dns_cache_max_entries,
                 ) {
-                    for addr in &cached {
+                    for addr in cached.iter() {
                         self.check_ip(addr.ip())?;
                     }
                     cached
@@ -236,7 +247,7 @@ impl WasmHttpPolicy {
                         self.dns_cache_ttl,
                         self.dns_cache_max_entries,
                     );
-                    resolved
+                    Arc::from(resolved)
                 }
             }
         };
