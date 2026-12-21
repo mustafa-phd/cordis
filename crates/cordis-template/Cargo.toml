@@ -7,8 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+server = ["dep:cordis-server"]
+
 [dependencies]
 cordis-core = { path = "../cordis-core" }
+cordis-server = { path = "../cordis-server", default-features = false, optional = true }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
 postcard = { workspace = true }

@@ -7,14 +7,15 @@ use std::sync::{Arc, RwLock};
 
 use cordis_core::integrity::{Blake3Hash, IntegrityError, MlDsa65PublicKey};
 use cordis_core::{CallableService, Component, Context, CoreError, EffectOutput, Scoped, Service};
-use cordis_ssr::{HtmlStream, RenderOptions};
+use cordis_ssr::{Html, HtmlStream, PageInfo, RenderHead, RenderOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{CacheUpdateOutcome, SignedTemplateBundle, TemplateCache, TemplateId};
 use crate::error::TemplateError;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler};
 use crate::render::{
-    RenderContext, TemplateStream, render_stream, render_to_string, render_to_string_async,
+    RenderContext, TemplateStream, render_stream, render_to_ssr_document, render_to_ssr_html,
+    render_to_string, render_to_string_async, render_via_ssr_document_stream,
     render_via_ssr_stream, render_via_ssr_string,
 };
 use crate::value::TemplateValue;
@@ -260,6 +261,61 @@ impl TemplateService {
         })?;
         let ctx = self.render_context();
         render_stream(&template, props, &ctx)
+    }
+
+    /// Converts a cached template by `path` into a streaming-capable [`cordis_ssr::Html`] tree.
+    pub fn render_ssr_html(
+        &self,
+        path: impl AsRef<Path>,
+        props: &HashMap<String, TemplateValue>,
+    ) -> Result<Html, TemplateError> {
+        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
+            TemplateError::Cache(format!(
+                "template `{}` not found in cache",
+                path.as_ref().display()
+            ))
+        })?;
+        let ctx = self.render_context();
+        render_to_ssr_html(&template, props, &ctx)
+    }
+
+    /// Converts a cached template by `path` into a full HTML5 [`cordis_ssr::Html`] document
+    /// with [`RenderHead`] hooks and out-of-order `Suspense` support.
+    pub fn render_ssr_document(
+        &self,
+        path: impl AsRef<Path>,
+        props: &HashMap<String, TemplateValue>,
+        lang: &'static str,
+        page: &PageInfo,
+        head: &RenderHead,
+    ) -> Result<Html, TemplateError> {
+        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
+            TemplateError::Cache(format!(
+                "template `{}` not found in cache",
+                path.as_ref().display()
+            ))
+        })?;
+        let ctx = self.render_context();
+        render_to_ssr_document(&template, props, &ctx, lang, page, head)
+    }
+
+    /// Renders a cached template as a full HTML5 [`HtmlStream`] through [`RenderHead`] hooks.
+    pub fn render_ssr_document_stream(
+        &self,
+        path: impl AsRef<Path>,
+        props: &HashMap<String, TemplateValue>,
+        lang: &'static str,
+        page: &PageInfo,
+        head: &RenderHead,
+    ) -> Result<HtmlStream, TemplateError> {
+        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
+            TemplateError::Cache(format!(
+                "template `{}` not found in cache",
+                path.as_ref().display()
+            ))
+        })?;
+        let ctx = self.render_context();
+        render_via_ssr_document_stream(&template, props, &ctx, lang, page, head)
     }
 
     /// Renders a cached template through [`cordis_ssr::render_stream_with_options`].
