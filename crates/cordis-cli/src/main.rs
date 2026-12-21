@@ -19,9 +19,10 @@ fn main() {
     use cordis_cli::{
         Cli, CliAction, CliError, Supervisor, WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec,
         build_cli, collect_info, extra_env_pairs, format_check_report, format_doctor_report,
-        format_error, format_info, format_startup_error, load_cli_env_for_config, parse_args,
-        render_completions, run_build, run_check, run_dev, run_doctor, run_in_process,
-        run_supervised_worker_default,
+        format_error, format_info, format_keygen_output, format_sign_wasm_output,
+        format_startup_error, format_verify_wasm_output, load_cli_env_for_config, parse_args,
+        render_completions, run_build, run_check, run_dev, run_doctor, run_in_process, run_keygen,
+        run_sign_wasm, run_supervised_worker_default, run_verify_wasm,
     };
     use cordis_env::PopulateGuard;
 
@@ -80,6 +81,27 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Ok(CliAction::Keygen(options)) => match run_keygen(&options) {
+            Ok(out) => println!("{}", format_keygen_output(&out)),
+            Err(err) => {
+                eprintln!("cordis keygen error: {err}");
+                std::process::exit(1);
+            }
+        },
+        Ok(CliAction::SignWasm(options)) => match run_sign_wasm(&options) {
+            Ok(out) => println!("{}", format_sign_wasm_output(&out)),
+            Err(err) => {
+                eprintln!("cordis sign-wasm error: {err}");
+                std::process::exit(1);
+            }
+        },
+        Ok(CliAction::VerifyWasm(options)) => match run_verify_wasm(&options) {
+            Ok(out) => println!("{}", format_verify_wasm_output(&out)),
+            Err(err) => {
+                eprintln!("cordis verify-wasm error: {err}");
+                std::process::exit(1);
+            }
+        },
         Ok(CliAction::Completions(shell)) => {
             print!("{}", render_completions(shell));
         }

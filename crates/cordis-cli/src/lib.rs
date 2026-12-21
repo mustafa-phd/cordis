@@ -25,6 +25,8 @@ pub mod diagnostics;
 #[cfg(feature = "runtime")]
 pub mod env_loader;
 pub mod help;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub mod integrity_cli;
 #[cfg(feature = "runtime")]
 pub mod ipc;
 pub mod parser;
@@ -54,7 +56,8 @@ pub use builder::{
 #[cfg(feature = "runtime")]
 pub use cli::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, DevOptions, DoctorOptions, InfoOptions,
-    RunOptions, build_cli, parse_args, parse_input, render_completions,
+    KeygenOptions, RunOptions, SignWasmOptions, VerifyWasmOptions, build_cli, parse_args,
+    parse_input, render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
@@ -78,7 +81,7 @@ pub use diagnostics::{
     run_check, run_doctor,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use diagnostics::{run_check_file, run_doctor_with_env};
+pub use diagnostics::{run_check_file, run_doctor_with_env, run_doctor_with_options};
 #[cfg(feature = "runtime")]
 pub use env_loader::{
     CliEnvResult, build_env_config, extra_env_pairs, load_cli_env_with_reader,
@@ -91,6 +94,12 @@ pub use env_loader::{
 pub use help::{
     create_unknown_help_error, format_error, format_help_not_found, intercept_help,
     resolve_command_name, show_command_help, show_command_list, strip_ansi,
+};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use integrity_cli::{
+    KeygenOutput, SignWasmOutput, VerifyWasmOutput, format_keygen_output, format_sign_wasm_output,
+    format_verify_wasm_output, load_public_key, load_secret_key, load_trust_store_from_paths,
+    run_keygen, run_sign_wasm, run_verify_wasm,
 };
 #[cfg(feature = "runtime")]
 pub use ipc::{

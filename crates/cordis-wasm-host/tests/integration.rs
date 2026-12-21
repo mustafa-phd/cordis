@@ -5,7 +5,7 @@ use cordis_fs::memory::MemoryFs;
 use cordis_fs::{Fs, WriteOptions, WriteSource};
 use cordis_wasm_host::{
     WasmFsScope, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
-    WasmRpcService, decode_postcard, encode_postcard,
+    WasmRpcService, WasmTrustPolicy, decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -47,7 +47,9 @@ async fn loads_wasm_plugin_passes_postcard_config_calls_host_service_and_returns
     let wasm_path = tmp_dir.join("echo_plugin.wasm");
     std::fs::write(&wasm_path, &wasm_bytes).unwrap();
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled = loader.compile_file(&wasm_path).unwrap();
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
@@ -96,7 +98,9 @@ async fn enforces_inject_capability_scoping_for_host_services() {
 
     // Plugin attempts to call "secret" without declaring "secret" in Inject.
     let wasm_bytes = common::build_service_calling_plugin_wasm("secret", "steal", None);
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let compiled = loader.compile_bytes("unauthorized", &wasm_bytes).unwrap();
     let component = loader.into_component(compiled, Inject::empty());
 
@@ -167,6 +171,7 @@ async fn mediates_virtual_fs_through_cordis_fs_and_blocks_escapes() {
     let scope = WasmFsScope::new(fs, Url::parse("memory:///sandbox/").unwrap()).unwrap();
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_fs_scope(scope);
 
     // Allowed virtual path succeeds.
@@ -281,6 +286,7 @@ async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_
     let scope = WasmFsScope::new(fs, root_url).unwrap();
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_fs_scope(scope);
 
     async fn run_plugin(
@@ -498,7 +504,9 @@ async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_
 
 #[test]
 fn rejects_native_addon_artifacts() {
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     for ext in ["node", "so", "dylib", "dll"] {
         let path = std::path::PathBuf::from(format!("/tmp/forbidden_plugin.{ext}"));
         let err = loader.compile_file(&path).err().expect("expected error");
@@ -586,7 +594,9 @@ async fn ntex_bridge_exchanges_postcard_http_envelopes() {
     let ctx = Context::new();
     let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let wasm = common::build_static_plugin_wasm(&[], &encoded_http_resp);
     let compiled = loader.compile_bytes("http-plugin", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
@@ -675,7 +685,9 @@ async fn ntex_bridge_sanitizes_http_500_and_reports_full_error_to_host_hook() {
         )
         .unwrap();
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let trap_wasm = common::build_trapping_event_plugin_wasm();
     let compiled = loader.compile_bytes("http-trapper", &trap_wasm).unwrap();
     let observer = WasmPluginObserver::new();
@@ -845,7 +857,9 @@ async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_ac
     ));
     ctx.provide_named("http-echo", echo_svc).unwrap();
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let wasm = common::build_event_forwarding_plugin_wasm("http-echo");
     let compiled = loader.compile_bytes("users-http-plugin", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
@@ -971,6 +985,7 @@ async fn delivers_subscribed_wasm_events_round_trip_and_respects_unsubscribe() {
     let wasm = common::build_event_pubsub_plugin_wasm("topic:alpha", "recorder");
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["topic:alpha"]);
     let compiled = loader.compile_bytes("event-pubsub", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
@@ -1081,7 +1096,9 @@ async fn delivers_subscribed_wasm_events_round_trip_and_respects_unsubscribe() {
 
 #[tokio::test]
 async fn compile_bytes_async_and_compile_file_async_cache_and_validate_inputs() {
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     assert_eq!(loader.cached_component_count(), 0);
 
     // 1. Valid bytes compile asynchronously and populate the content-addressed cache.
@@ -1207,7 +1224,9 @@ async fn compile_file_async_offloads_jit_without_stalling_current_thread_timer()
     let wasm_path = tmp_dir.join("heavy_component.wasm");
     std::fs::write(&wasm_path, &heavy_wasm).unwrap();
 
-    let loader = WasmPluginLoader::with_defaults().unwrap();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let done = Arc::new(AtomicBool::new(false));
     let ticks = Arc::new(AtomicUsize::new(0));
 
@@ -1289,6 +1308,7 @@ async fn read_file_enforces_max_payload_bytes_via_stat_and_bounded_streaming() {
     };
     let loader = WasmPluginLoader::new(limits.clone())
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_fs_scope(scope);
 
     let ctx = Context::new();
@@ -1403,6 +1423,7 @@ async fn read_file_enforces_max_payload_bytes_via_stat_and_bounded_streaming() {
     let spoof_scope = WasmFsScope::new(spoof_fs, Url::parse("spoof:///sandbox/").unwrap()).unwrap();
     let spoof_loader = WasmPluginLoader::new(limits)
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_fs_scope(spoof_scope);
 
     let toctou_wasm = common::build_fs_reader_plugin_wasm("virtual.bin");
@@ -1465,6 +1486,7 @@ async fn event_router_uses_single_shared_listener_and_handle_clone_shares_arc_in
 
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_allowed_events(["topic:a", "topic:b"]);
 
     let wasm_a = common::build_event_pubsub_plugin_wasm("topic:a", "rec_a");
@@ -1591,7 +1613,9 @@ async fn bounded_instance_pool_runs_concurrent_calls_in_parallel_and_drops_all_s
         max_concurrent_instances: concurrency,
         ..WasmResourceLimits::default()
     };
-    let loader = WasmPluginLoader::new(limits).unwrap();
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let wasm = common::build_event_forwarding_plugin_wasm("parallel_rpc");
     let observer = WasmPluginObserver::new();
     let comp = loader.into_component_with_observer(

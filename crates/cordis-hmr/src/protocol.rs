@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use cordis_core::integrity::Blake3Hash;
 use cordis_fs::FsError;
 use cordis_wasm_host::WasmHostError;
 use serde::{Deserialize, Serialize};
@@ -174,6 +175,12 @@ pub struct HmrStatusResponse {
     pub failed_count: u64,
     /// Total skipped paths since creation.
     pub skipped_count: u64,
+    /// Current BLAKE3 head hash of the HMR transition [`cordis_core::integrity::IntegrityLedger`].
+    #[serde(default)]
+    pub ledger_head: Blake3Hash,
+    /// Total number of verified transition entries in the HMR integrity ledger.
+    #[serde(default)]
+    pub ledger_len: u64,
 }
 
 /// Binary `postcard` error payload returned by the `ntex` control endpoint on bad requests.
@@ -251,6 +258,8 @@ mod tests {
             reloaded_count: 1,
             failed_count: 0,
             skipped_count: 3,
+            ledger_head: Blake3Hash::ZERO,
+            ledger_len: 0,
         };
         let status_bytes = encode_postcard(&status).unwrap();
         assert_eq!(

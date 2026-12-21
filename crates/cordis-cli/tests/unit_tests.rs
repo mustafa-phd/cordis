@@ -259,6 +259,8 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
                 wasm_plugins: vec!["plugin.wasm".to_string()],
                 wasm_manifests: Vec::new(),
                 wasm_inject: vec!["logger".to_string(), "env".to_string()],
+                allow_unsigned_wasm: false,
+                trust_keys: Vec::new(),
                 env_allow: vec!["PUBLIC_API".to_string()],
                 plugin_builds: vec![cordis_cli::PluginBuildConfig {
                     id: Some("demo".to_string()),

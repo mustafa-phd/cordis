@@ -15,7 +15,7 @@ use cordis_fs::{Fs, FsProvider};
 use cordis_wasm_host::{
     WasmFsScope, WasmHostError, WasmManifestLimits, WasmManifestSignature, WasmPluginConfig,
     WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmRpcService,
-    WasmSignatureVerifier, decode_postcard, encode_postcard, sha256_hex,
+    WasmSignatureVerifier, WasmTrustPolicy, decode_postcard, encode_postcard, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -221,6 +221,7 @@ async fn sibling_plugins_have_isolated_manifest_capabilities_fs_roots_and_events
 
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_fs_scope(ws_scope);
 
     let ctx = Context::new();

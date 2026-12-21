@@ -4,7 +4,13 @@ use crate::host::{Plugin, PluginPre, SharedWasmEvent, WasmFsScope, WasmStoreStat
 use crate::limits::{StoreDropTracker, WasmResourceLimits};
 use crate::manifest::{
     WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, format_sha256_hex,
-    parse_sha256_hex,
+    parse_blake3_hex, parse_sha256_hex,
+};
+use crate::signature::{
+    WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, verify_manifest_ml_dsa_65_signature,
+};
+use cordis_core::integrity::{
+    Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash,
 };
 use cordis_core::{
     Component, ComponentRegistry, Context, CoreError, EffectOutput, ErrorEvent, EventKey, Fiber,
@@ -55,6 +61,8 @@ fn reject_native_addon_path(path: &Path) -> Result<(), WasmHostError> {
 #[derive(Clone)]
 pub struct CompiledWasmPlugin {
     name: String,
+    digest: Blake3Hash,
+    signer_key_id: Option<Blake3Hash>,
     plugin_pre: Arc<PluginPre<WasmStoreState>>,
 }
 
@@ -64,6 +72,17 @@ impl CompiledWasmPlugin {
         &self.name
     }
 
+    /// Returns the 32-byte BLAKE3 digest of the compiled `.wasm` bytes.
+    pub fn digest(&self) -> Blake3Hash {
+        self.digest
+    }
+
+    /// Returns the BLAKE3 key ID of the trusted ML-DSA-65 signer that attested this plugin,
+    /// or `None` when loaded under [`WasmTrustPolicy::AllowUnsigned`].
+    pub fn signer_key_id(&self) -> Option<Blake3Hash> {
+        self.signer_key_id
+    }
+
     /// Returns the underlying compiled [`wasmtime::component::Component`].
     pub fn wasm_component(&self) -> &WasmComponent {
         self.plugin_pre.instance_pre().component()
@@ -71,18 +90,19 @@ impl CompiledWasmPlugin {
 }
 
 struct LruNode {
-    key: [u8; 32],
+    key: Blake3Hash,
     value: Arc<PluginPre<WasmStoreState>>,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
-/// Zero-dependency O(1) bounded LRU cache backed by an index-based slab and `HashMap`.
+/// Zero-dependency O(1) bounded LRU cache backed by an index-based slab and `HashMap`
+/// keyed by 32-byte [`Blake3Hash`] artifact digests.
 struct ComponentLruCache {
     capacity: usize,
     nodes: Vec<Option<LruNode>>,
     free_list: Vec<usize>,
-    index: HashMap<[u8; 32], usize>,
+    index: HashMap<Blake3Hash, usize>,
     head: Option<usize>,
     tail: Option<usize>,
 }
@@ -103,7 +123,7 @@ impl ComponentLruCache {
         self.index.len()
     }
 
-    fn get(&mut self, key: &[u8; 32]) -> Option<Arc<PluginPre<WasmStoreState>>> {
+    fn get(&mut self, key: &Blake3Hash) -> Option<Arc<PluginPre<WasmStoreState>>> {
         let idx = *self.index.get(key)?;
         self.move_to_front(idx);
         self.nodes[idx].as_ref().map(|node| Arc::clone(&node.value))
@@ -111,7 +131,7 @@ impl ComponentLruCache {
 
     fn insert(
         &mut self,
-        key: [u8; 32],
+        key: Blake3Hash,
         value: Arc<PluginPre<WasmStoreState>>,
     ) -> Arc<PluginPre<WasmStoreState>> {
         if self.capacity == 0 {
@@ -138,7 +158,7 @@ impl ComponentLruCache {
         value
     }
 
-    fn remove(&mut self, key: &[u8; 32]) -> bool {
+    fn remove(&mut self, key: &Blake3Hash) -> bool {
         let Some(idx) = self.index.remove(key) else {
             return false;
         };
@@ -743,6 +763,9 @@ pub struct WasmPluginLoader {
     fs_scope: Option<WasmFsScope>,
     allowed_events: Arc<HashSet<String>>,
     signature_verifier: Option<WasmSignatureVerifier>,
+    trust_policy: WasmTrustPolicy,
+    trust_store: Arc<WasmTrustStore>,
+    ledger: Arc<Mutex<IntegrityLedger>>,
     component_cache: Arc<Mutex<ComponentLruCache>>,
     tick_epoch: Arc<AtomicU64>,
 }
@@ -800,14 +823,91 @@ impl WasmPluginLoader {
             fs_scope: None,
             allowed_events: Arc::new(HashSet::new()),
             signature_verifier: None,
+            trust_policy: WasmTrustPolicy::Strict,
+            trust_store: Arc::new(WasmTrustStore::new()),
+            ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
             component_cache: Arc::new(Mutex::new(ComponentLruCache::new(cache_capacity))),
             tick_epoch,
         })
     }
 
-    /// Creates a new [`WasmPluginLoader`] with default resource limits.
+    /// Creates a new [`WasmPluginLoader`] with default resource limits and
+    /// [`WasmTrustPolicy::Strict`] post-quantum signature enforcement.
     pub fn with_defaults() -> Result<Self, WasmHostError> {
         Self::new(WasmResourceLimits::default())
+    }
+
+    /// Sets the [`WasmTrustPolicy`] governing whether unsigned `.wasm` plugins are permitted.
+    pub fn with_trust_policy(mut self, policy: WasmTrustPolicy) -> Self {
+        self.trust_policy = policy;
+        self
+    }
+
+    /// Replaces the O(1) [`WasmTrustStore`] containing trusted ML-DSA-65 verifying keys.
+    pub fn with_trust_store(mut self, store: WasmTrustStore) -> Self {
+        self.trust_store = Arc::new(store);
+        self
+    }
+
+    /// Inserts a trusted ML-DSA-65 public key into this loader's O(1) [`WasmTrustStore`].
+    pub fn with_trusted_key(mut self, public_key: MlDsa65PublicKey) -> Self {
+        let mut store = (*self.trust_store).clone();
+        store.insert(public_key);
+        self.trust_store = Arc::new(store);
+        self
+    }
+
+    /// Returns the active [`WasmTrustPolicy`].
+    pub fn trust_policy(&self) -> WasmTrustPolicy {
+        self.trust_policy
+    }
+
+    /// Returns a reference to the configured O(1) [`WasmTrustStore`].
+    pub fn trust_store(&self) -> &WasmTrustStore {
+        &self.trust_store
+    }
+
+    /// Returns a cloned snapshot of the verifiable BLAKE3 [`IntegrityLedger`] recording
+    /// plugin load, reload, unload, and rejection events.
+    pub fn ledger_snapshot(&self) -> IntegrityLedger {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns the current BLAKE3 head digest of the plugin integrity ledger in O(1) time.
+    pub fn ledger_head(&self) -> Blake3Hash {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .head()
+    }
+
+    /// Returns the number of entries in the plugin integrity ledger in O(1) time.
+    pub fn ledger_len(&self) -> usize {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Verifies the entire plugin integrity ledger hash chain in O(n) time.
+    pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .verify()
+    }
+
+    fn record_ledger_event(
+        &self,
+        kind: &str,
+        plugin_name: &str,
+        digest: Blake3Hash,
+        signer_key_id: Option<Blake3Hash>,
+    ) {
+        record_wasm_ledger_event(&self.ledger, kind, plugin_name, digest, signer_key_id);
     }
 
     /// Attaches a capability-scoped [`WasmFsScope`] mediated by `cordis-fs`.
@@ -875,18 +975,32 @@ impl WasmPluginLoader {
         }
     }
 
-    /// Verifies optional SHA-256 content hash and optional post-quantum signature declared in
-    /// `manifest` against raw `.wasm` bytes before compiling or reloading.
+    /// Verifies optional BLAKE3 / SHA-256 content hashes and optional post-quantum signature
+    /// declared in `manifest` against raw `.wasm` bytes before compiling or reloading.
     pub fn verify_manifest_integrity(
         &self,
         manifest: &WasmPluginManifest,
         wasm_bytes: &[u8],
     ) -> Result<(), WasmHostError> {
         manifest.validate()?;
+        if let Some(ref expected_hex) = manifest.expected_blake3 {
+            let expected = parse_blake3_hex(expected_hex)?;
+            let actual = blake3_hash(wasm_bytes);
+            if !constant_time_eq_32(actual.as_bytes(), expected.as_bytes()) {
+                self.record_ledger_event("wasm.rejected", &manifest.name, actual, None);
+                return Err(WasmHostError::DigestMismatch { expected, actual });
+            }
+        }
         if let Some(ref expected_hex) = manifest.expected_sha256 {
             let expected = parse_sha256_hex(expected_hex)?;
-            let actual = content_hash(wasm_bytes);
+            let actual = sha256_bytes(wasm_bytes);
             if !constant_time_eq_32(&actual, &expected) {
+                self.record_ledger_event(
+                    "wasm.rejected",
+                    &manifest.name,
+                    blake3_hash(wasm_bytes),
+                    None,
+                );
                 return Err(WasmHostError::IntegrityMismatch {
                     plugin_name: manifest.name.clone(),
                     reason: format!(
@@ -898,19 +1012,56 @@ impl WasmPluginLoader {
             }
         }
         if let Some(ref sig) = manifest.signature {
-            let verifier = self.signature_verifier.as_ref().ok_or_else(|| {
-                WasmHostError::IntegrityMismatch {
+            if let Some(verifier) = self.signature_verifier.as_ref() {
+                verifier(wasm_bytes, sig).map_err(|reason| {
+                    self.record_ledger_event(
+                        "wasm.rejected",
+                        &manifest.name,
+                        blake3_hash(wasm_bytes),
+                        None,
+                    );
+                    WasmHostError::IntegrityMismatch {
+                        plugin_name: manifest.name.clone(),
+                        reason,
+                    }
+                })?;
+            } else if sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
+                let trust_store = if self.trust_store.is_empty()
+                    && self.trust_policy == WasmTrustPolicy::AllowUnsigned
+                {
+                    None
+                } else {
+                    Some(self.trust_store.as_ref())
+                };
+                verify_manifest_ml_dsa_65_signature(wasm_bytes, sig, trust_store).map_err(
+                    |reason| {
+                        self.record_ledger_event(
+                            "wasm.rejected",
+                            &manifest.name,
+                            blake3_hash(wasm_bytes),
+                            None,
+                        );
+                        WasmHostError::IntegrityMismatch {
+                            plugin_name: manifest.name.clone(),
+                            reason,
+                        }
+                    },
+                )?;
+            } else {
+                self.record_ledger_event(
+                    "wasm.rejected",
+                    &manifest.name,
+                    blake3_hash(wasm_bytes),
+                    None,
+                );
+                return Err(WasmHostError::IntegrityMismatch {
                     plugin_name: manifest.name.clone(),
                     reason: format!(
                         "manifest requires {} signature verification but no signature verifier is configured",
                         sig.algorithm
                     ),
-                }
-            })?;
-            verifier(wasm_bytes, sig).map_err(|reason| WasmHostError::IntegrityMismatch {
-                plugin_name: manifest.name.clone(),
-                reason,
-            })?;
+                });
+            }
         }
         Ok(())
     }
@@ -924,7 +1075,7 @@ impl WasmPluginLoader {
     ///
     /// Returns `true` if a matching entry was present and removed.
     pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
-        let key = content_hash(bytes);
+        let key = blake3_hash(bytes);
         self.lock_cache().remove(&key)
     }
 
@@ -958,16 +1109,99 @@ impl WasmPluginLoader {
 
     /// Compiles and pre-links a `.wasm` binary (or `.wat` component text in tests) into a
     /// [`CompiledWasmPlugin`], reusing any previously compiled `PluginPre` matching the same
-    /// content hash in O(1).
+    /// BLAKE3 content hash in O(1).
+    ///
+    /// Rejects unsigned bytes under [`WasmTrustPolicy::Strict`] (use
+    /// [`WasmPluginLoader::compile_signed_bytes`] or opt into [`WasmTrustPolicy::AllowUnsigned`]).
     pub fn compile_bytes(
         &self,
         name: impl Into<String>,
         bytes: &[u8],
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
-        let key = content_hash(bytes);
-        if let Some(plugin_pre) = self.lock_cache().get(&key) {
-            return Ok(CompiledWasmPlugin { name, plugin_pre });
+        let digest = blake3_hash(bytes);
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            self.record_ledger_event("wasm.rejected", &name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+        }
+        self.compile_verified_bytes_inner(name, bytes, digest, None)
+    }
+
+    /// Verifies a detached [`WasmSignatureEnvelope`] against this loader's O(1) [`WasmTrustStore`]
+    /// and compiles `bytes` into a [`CompiledWasmPlugin`].
+    pub fn compile_signed_bytes(
+        &self,
+        name: impl Into<String>,
+        bytes: &[u8],
+        envelope: &WasmSignatureEnvelope,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let name = name.into();
+        let digest = blake3_hash(bytes);
+        let verified = match self
+            .trust_store
+            .verify_envelope_with_digest(digest, envelope)
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.record_ledger_event("wasm.rejected", &name, digest, Some(envelope.key_id));
+                return Err(err);
+            }
+        };
+        self.compile_verified_bytes_inner(name, bytes, verified.digest, verified.signer_key_id)
+    }
+
+    /// Async version of [`WasmPluginLoader::compile_signed_bytes`] that offloads both
+    /// BLAKE3 hashing / ML-DSA-65 verification and Cranelift JIT compilation onto Tokio's
+    /// blocking pool so async executor threads never stall.
+    pub async fn compile_signed_bytes_async(
+        &self,
+        name: impl Into<String>,
+        bytes: Vec<u8>,
+        envelope: WasmSignatureEnvelope,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let name = name.into();
+        let trust_store = Arc::clone(&self.trust_store);
+        let key_id = envelope.key_id;
+        let (bytes, digest, verified_res) = tokio::task::spawn_blocking(move || {
+            let digest = blake3_hash(&bytes);
+            let res = trust_store.verify_envelope_with_digest(digest, &envelope);
+            (bytes, digest, res)
+        })
+        .await
+        .map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
+        let verified = match verified_res {
+            Ok(v) => v,
+            Err(err) => {
+                self.record_ledger_event("wasm.rejected", &name, digest, Some(key_id));
+                return Err(err);
+            }
+        };
+        self.compile_verified_bytes_async_inner(
+            name,
+            bytes,
+            verified.digest,
+            verified.signer_key_id,
+        )
+        .await
+    }
+
+    fn compile_verified_bytes_inner(
+        &self,
+        name: String,
+        bytes: &[u8],
+        digest: Blake3Hash,
+        signer_key_id: Option<Blake3Hash>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        if let Some(plugin_pre) = self.lock_cache().get(&digest) {
+            return Ok(CompiledWasmPlugin {
+                name,
+                digest,
+                signer_key_id,
+                plugin_pre,
+            });
         }
         let component = WasmComponent::new(&self.engine, bytes).map_err(|err| {
             WasmHostError::from(err)
@@ -981,22 +1215,49 @@ impl WasmPluginLoader {
             WasmHostError::from(err)
                 .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
         })?;
-        let plugin_pre = self.lock_cache().insert(key, Arc::new(plugin_pre));
-        Ok(CompiledWasmPlugin { name, plugin_pre })
+        let plugin_pre = self.lock_cache().insert(digest, Arc::new(plugin_pre));
+        Ok(CompiledWasmPlugin {
+            name,
+            digest,
+            signer_key_id,
+            plugin_pre,
+        })
     }
 
-    /// Async version of [`WasmPluginLoader::compile_bytes`] that checks the content-addressed
-    /// component cache first and offloads Cranelift JIT compilation and WIT pre-linking onto
-    /// Tokio's blocking pool with zero extra buffer copies.
+    /// Async version of [`WasmPluginLoader::compile_bytes`] that checks the BLAKE3
+    /// content-addressed component cache first and offloads Cranelift JIT compilation and WIT
+    /// pre-linking onto Tokio's blocking pool with zero extra buffer copies.
+    ///
+    /// Rejects unsigned bytes under [`WasmTrustPolicy::Strict`].
     pub async fn compile_bytes_async(
         &self,
         name: impl Into<String>,
         bytes: Vec<u8>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
-        let key = content_hash(&bytes);
-        if let Some(plugin_pre) = self.lock_cache().get(&key) {
-            return Ok(CompiledWasmPlugin { name, plugin_pre });
+        let digest = blake3_hash(&bytes);
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            self.record_ledger_event("wasm.rejected", &name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+        }
+        self.compile_verified_bytes_async_inner(name, bytes, digest, None)
+            .await
+    }
+
+    async fn compile_verified_bytes_async_inner(
+        &self,
+        name: String,
+        bytes: Vec<u8>,
+        digest: Blake3Hash,
+        signer_key_id: Option<Blake3Hash>,
+    ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        if let Some(plugin_pre) = self.lock_cache().get(&digest) {
+            return Ok(CompiledWasmPlugin {
+                name,
+                digest,
+                signer_key_id,
+                plugin_pre,
+            });
         }
 
         let engine = self.engine.clone();
@@ -1016,13 +1277,21 @@ impl WasmPluginLoader {
                 .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
         })?;
 
-        let plugin_pre = self.lock_cache().insert(key, Arc::new(plugin_pre));
-        Ok(CompiledWasmPlugin { name, plugin_pre })
+        let plugin_pre = self.lock_cache().insert(digest, Arc::new(plugin_pre));
+        Ok(CompiledWasmPlugin {
+            name,
+            digest,
+            signer_key_id,
+            plugin_pre,
+        })
     }
 
-    /// Reads and compiles a `.wasm` plugin artifact from disk.
+    /// Reads, verifies (under [`WasmTrustPolicy::Strict`]), and compiles a `.wasm` plugin
+    /// artifact from disk.
     ///
-    /// Rejects native addons (`.node`, `.so`, `.dylib`, `.dll`) and non-`.wasm` files.
+    /// Rejects native addons (`.node`, `.so`, `.dylib`, `.dll`), non-`.wasm` files, and
+    /// missing/invalid/untrusted `.wasm.sig` detached ML-DSA-65 signatures before Wasmtime
+    /// touches the bytes.
     pub fn compile_file(
         &self,
         path: impl AsRef<Path>,
@@ -1058,10 +1327,33 @@ impl WasmPluginLoader {
             .and_then(|s| s.to_str())
             .unwrap_or("wasm-plugin")
             .to_owned();
-        self.compile_bytes(name, &bytes)
+
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+            let sig_bytes = std::fs::read(&sig_path).map_err(|err| {
+                let digest = blake3_hash(&bytes);
+                self.record_ledger_event("wasm.rejected", &name, digest, None);
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    WasmHostError::MissingSignature { path: sig_path }
+                } else {
+                    WasmHostError::Io {
+                        path: sig_path,
+                        source: err,
+                    }
+                }
+            })?;
+            let envelope = WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
+                self.record_ledger_event("wasm.rejected", &name, blake3_hash(&bytes), None);
+            })?;
+            return self.compile_signed_bytes(name, &bytes, &envelope);
+        }
+
+        let digest = blake3_hash(&bytes);
+        self.compile_verified_bytes_inner(name, &bytes, digest, None)
     }
 
-    /// Async version of [`WasmPluginLoader::compile_file`] using `tokio::fs`.
+    /// Async version of [`WasmPluginLoader::compile_file`] using `tokio::fs` and offloading
+    /// ML-DSA-65 signature verification onto Tokio's blocking pool.
     pub async fn compile_file_async(
         &self,
         path: impl AsRef<Path>,
@@ -1099,11 +1391,35 @@ impl WasmPluginLoader {
             .and_then(|s| s.to_str())
             .unwrap_or("wasm-plugin")
             .to_owned();
-        self.compile_bytes_async(name, bytes).await
+
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+            let sig_bytes = tokio::fs::read(&sig_path).await.map_err(|err| {
+                let digest = blake3_hash(&bytes);
+                self.record_ledger_event("wasm.rejected", &name, digest, None);
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    WasmHostError::MissingSignature { path: sig_path }
+                } else {
+                    WasmHostError::Io {
+                        path: sig_path,
+                        source: err,
+                    }
+                }
+            })?;
+            let envelope = WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
+                self.record_ledger_event("wasm.rejected", &name, blake3_hash(&bytes), None);
+            })?;
+            return self.compile_signed_bytes_async(name, bytes, envelope).await;
+        }
+
+        let digest = blake3_hash(&bytes);
+        self.compile_verified_bytes_async_inner(name, bytes, digest, None)
+            .await
     }
 
-    /// Verifies `manifest` integrity pins (SHA-256 and optional post-quantum signature) before
-    /// compiling raw `.wasm` bytes into a [`CompiledWasmPlugin`].
+    /// Verifies `manifest` integrity pins (BLAKE3, SHA-256, and optional post-quantum signature)
+    /// and enforces [`WasmTrustPolicy`] before compiling raw `.wasm` bytes into a
+    /// [`CompiledWasmPlugin`].
     pub fn compile_bytes_with_manifest(
         &self,
         manifest: &WasmPluginManifest,
@@ -1115,7 +1431,17 @@ impl WasmPluginLoader {
         } else {
             manifest.name.clone()
         };
-        self.compile_bytes(name, bytes)
+        let digest = blake3_hash(bytes);
+        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+            self.record_ledger_event("wasm.rejected", &name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+        }
+        let signer_key_id = manifest
+            .signature
+            .as_ref()
+            .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
+            .map(|pk| pk.key_id());
+        self.compile_verified_bytes_inner(name, bytes, digest, signer_key_id)
     }
 
     /// Async version of [`WasmPluginLoader::compile_bytes_with_manifest`].
@@ -1130,11 +1456,23 @@ impl WasmPluginLoader {
         } else {
             manifest.name.clone()
         };
-        self.compile_bytes_async(name, bytes).await
+        let digest = blake3_hash(&bytes);
+        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+            self.record_ledger_event("wasm.rejected", &name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+        }
+        let signer_key_id = manifest
+            .signature
+            .as_ref()
+            .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
+            .map(|pk| pk.key_id());
+        self.compile_verified_bytes_async_inner(name, bytes, digest, signer_key_id)
+            .await
     }
 
-    /// Reads a `.wasm` file from disk, verifies `manifest` integrity pins BEFORE compiling,
-    /// and compiles it into a [`CompiledWasmPlugin`].
+    /// Reads a `.wasm` file from disk, verifies `manifest` integrity pins and detached
+    /// `.wasm.sig` (under [`WasmTrustPolicy::Strict`]) BEFORE compiling, and compiles it into a
+    /// [`CompiledWasmPlugin`].
     pub fn compile_file_with_manifest(
         &self,
         path: impl AsRef<Path>,
@@ -1175,10 +1513,37 @@ impl WasmPluginLoader {
         } else {
             manifest.name.clone()
         };
-        self.compile_bytes(name, &bytes)
+
+        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+            let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+            let sig_bytes = std::fs::read(&sig_path).map_err(|err| {
+                self.record_ledger_event("wasm.rejected", &name, blake3_hash(&bytes), None);
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    WasmHostError::MissingSignature { path: sig_path }
+                } else {
+                    WasmHostError::Io {
+                        path: sig_path,
+                        source: err,
+                    }
+                }
+            })?;
+            let envelope = WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
+                self.record_ledger_event("wasm.rejected", &name, blake3_hash(&bytes), None);
+            })?;
+            return self.compile_signed_bytes(name, &bytes, &envelope);
+        }
+
+        let digest = blake3_hash(&bytes);
+        let signer_key_id = manifest
+            .signature
+            .as_ref()
+            .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
+            .map(|pk| pk.key_id());
+        self.compile_verified_bytes_inner(name, &bytes, digest, signer_key_id)
     }
 
-    /// Async version of [`WasmPluginLoader::compile_file_with_manifest`] using `tokio::fs`.
+    /// Async version of [`WasmPluginLoader::compile_file_with_manifest`] using `tokio::fs` and
+    /// offloading ML-DSA-65 signature verification onto Tokio's blocking pool.
     pub async fn compile_file_with_manifest_async(
         &self,
         path: impl AsRef<Path>,
@@ -1221,7 +1586,34 @@ impl WasmPluginLoader {
         } else {
             manifest.name.clone()
         };
-        self.compile_bytes_async(name, bytes).await
+
+        if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+            let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+            let sig_bytes = tokio::fs::read(&sig_path).await.map_err(|err| {
+                self.record_ledger_event("wasm.rejected", &name, blake3_hash(&bytes), None);
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    WasmHostError::MissingSignature { path: sig_path }
+                } else {
+                    WasmHostError::Io {
+                        path: sig_path,
+                        source: err,
+                    }
+                }
+            })?;
+            let envelope = WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| {
+                self.record_ledger_event("wasm.rejected", &name, blake3_hash(&bytes), None);
+            })?;
+            return self.compile_signed_bytes_async(name, bytes, envelope).await;
+        }
+
+        let digest = blake3_hash(&bytes);
+        let signer_key_id = manifest
+            .signature
+            .as_ref()
+            .and_then(|sig| MlDsa65PublicKey::try_from_slice(&sig.public_key).ok())
+            .map(|pk| pk.key_id());
+        self.compile_verified_bytes_async_inner(name, bytes, digest, signer_key_id)
+            .await
     }
 
     /// Wraps a [`CompiledWasmPlugin`] into a `cordis-core::Component` compatible with
@@ -1282,8 +1674,11 @@ impl WasmPluginLoader {
     ) -> Component {
         let engine = self.engine.clone();
         let tick_epoch = Arc::clone(&self.tick_epoch);
+        let ledger = Arc::clone(&self.ledger);
         let plugin_name: Arc<str> = Arc::from(compiled.name.as_str());
         let component_name = compiled.name;
+        let plugin_digest = compiled.digest;
+        let plugin_signer_key_id = compiled.signer_key_id;
         let plugin_pre = compiled.plugin_pre;
         let inject_for_exec = inject.clone();
 
@@ -1293,6 +1688,7 @@ impl WasmPluginLoader {
             let fs_scope = fs_scope.clone();
             let allowed_events = Arc::clone(&allowed_events);
             let tick_epoch = Arc::clone(&tick_epoch);
+            let ledger = Arc::clone(&ledger);
             let plugin_name = Arc::clone(&plugin_name);
             let plugin_pre = Arc::clone(&plugin_pre);
             let inject_for_exec = inject_for_exec.clone();
@@ -1357,6 +1753,19 @@ impl WasmPluginLoader {
                     obs.record_handle(handle.clone());
                 }
 
+                let load_kind = if plugin_signer_key_id.is_some() {
+                    "wasm.load"
+                } else {
+                    "wasm.load.unsigned"
+                };
+                record_wasm_ledger_event(
+                    &ledger,
+                    load_kind,
+                    &plugin_name,
+                    plugin_digest,
+                    plugin_signer_key_id,
+                );
+
                 // Spawn a fiber-scoped delivery task draining subscribed WasmEvent frames
                 // into guest `lifecycle.on-event` asynchronously to avoid re-entrant Store locks.
                 // Every `Err(WasmHostError)` while the handle remains alive is surfaced to
@@ -1392,9 +1801,11 @@ impl WasmPluginLoader {
                 // disposal failure as a contextualized `CoreError`.
                 let dispose_plugin_name = Arc::clone(&plugin_name);
                 let dispose_handle_slot = handle_slot.clone();
+                let dispose_ledger = Arc::clone(&ledger);
                 Ok(EffectOutput::async_disposer(move || {
                     let dispose_plugin_name = Arc::clone(&dispose_plugin_name);
                     let dispose_handle_slot = dispose_handle_slot.clone();
+                    let dispose_ledger = Arc::clone(&dispose_ledger);
                     let pool = Arc::clone(&pool);
                     Box::pin(async move {
                         pool.disposed.store(true, Ordering::Release);
@@ -1475,6 +1886,14 @@ impl WasmPluginLoader {
                             drop(live);
                         }
 
+                        record_wasm_ledger_event(
+                            &dispose_ledger,
+                            "wasm.unload",
+                            &dispose_plugin_name,
+                            plugin_digest,
+                            plugin_signer_key_id,
+                        );
+
                         if let Some(err) = dispose_err {
                             return Err(CoreError::from(err));
                         }
@@ -1497,8 +1916,17 @@ impl WasmPluginLoader {
         new_inject: Inject,
         observer: Option<WasmPluginObserver>,
     ) -> (Component, Vec<Fiber>) {
+        let plugin_name = new_compiled.name.clone();
+        let digest = new_compiled.digest;
+        let signer_key_id = new_compiled.signer_key_id;
         let new_component = self.into_component_with_observer(new_compiled, new_inject, observer);
         let fibers = registry.replace(old_component, new_component.clone());
+        let kind = if signer_key_id.is_some() {
+            "wasm.reload"
+        } else {
+            "wasm.reload.unsigned"
+        };
+        self.record_ledger_event(kind, &plugin_name, digest, signer_key_id);
         (new_component, fibers)
     }
 
@@ -1515,10 +1943,53 @@ impl WasmPluginLoader {
         manifest: &WasmPluginManifest,
         observer: Option<WasmPluginObserver>,
     ) -> Result<(Component, Vec<Fiber>), WasmHostError> {
+        let plugin_name = if manifest.name.trim().is_empty() {
+            new_compiled.name.clone()
+        } else {
+            manifest.name.clone()
+        };
+        let digest = new_compiled.digest;
+        let signer_key_id = new_compiled.signer_key_id;
         let new_component = self.into_component_with_manifest(new_compiled, manifest, observer)?;
         let fibers = registry.replace(old_component, new_component.clone());
+        let kind = if signer_key_id.is_some() {
+            "wasm.reload"
+        } else {
+            "wasm.reload.unsigned"
+        };
+        self.record_ledger_event(kind, &plugin_name, digest, signer_key_id);
         Ok((new_component, fibers))
     }
+}
+
+const WASM_LEDGER_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:ledger:v1\0";
+
+fn record_wasm_ledger_event(
+    ledger: &Mutex<IntegrityLedger>,
+    kind: &str,
+    plugin_name: &str,
+    digest: Blake3Hash,
+    signer_key_id: Option<Blake3Hash>,
+) {
+    let mut hasher = Blake3Hasher::new();
+    hasher
+        .update(WASM_LEDGER_PAYLOAD_DOMAIN)
+        .update_len_prefixed(kind.as_bytes())
+        .update_len_prefixed(plugin_name.as_bytes())
+        .update(digest.as_bytes());
+    match signer_key_id {
+        Some(key_id) => {
+            hasher.update(&[1u8]).update(key_id.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    let payload_hash = hasher.finalize();
+    ledger
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .append(kind, payload_hash);
 }
 
 fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
@@ -1800,7 +2271,8 @@ mod tests {
             max_cached_components: 2,
             ..WasmResourceLimits::default()
         })
-        .unwrap();
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
         let a = minimal_component_bytes(1);
         let b = minimal_component_bytes(2);

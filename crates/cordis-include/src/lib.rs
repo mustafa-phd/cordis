@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use cordis_config_core::{
     ChangeValue, ConfigEngine, ConfigValue, Conflict, DiagnosticWarning, GROUP_NAME, HostError,
     Journal, JournalRecord, LoadReconcileError, ParentTarget, PatchOptions, SpecHostBoundary as _,
-    apply_journal, apply_patches, dump_json, dump_yaml, merge_journal,
+    apply_journal_with_ledger, apply_patches, dump_json, dump_yaml, merge_journal,
 };
+use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
 use cordis_core::{
     AggregateError, Context, CoreError, FiberState, PendingDiagnostic, format_pending_details,
 };
@@ -107,6 +108,7 @@ pub enum IncludeError {
     NotFound(String),
     StaleWrite,
     InvalidConfig(String),
+    Integrity(IntegrityError),
 }
 
 impl fmt::Display for IncludeError {
@@ -121,6 +123,7 @@ impl fmt::Display for IncludeError {
             Self::NotFound(p) => write!(f, "config file not found: {p}"),
             Self::StaleWrite => write!(f, "config file changed before atomic rename"),
             Self::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
+            Self::Integrity(err) => write!(f, "integrity error: {err}"),
         }
     }
 }
@@ -157,12 +160,20 @@ impl From<AggregateError> for IncludeError {
     }
 }
 
+impl From<IntegrityError> for IncludeError {
+    fn from(err: IntegrityError) -> Self {
+        Self::Integrity(err)
+    }
+}
+
 struct IncludeInner {
     engine: ConfigEngine,
     host: NativeSpecHost,
     active_tree: ActiveTree,
     cached_content: Option<String>,
+    cached_digest: Option<Blake3Hash>,
     cached_version: Option<String>,
+    ledger: IntegrityLedger,
     patches: Vec<PatchOptions>,
     conflicts: Vec<Conflict>,
     warnings: Vec<DiagnosticWarning>,
@@ -334,7 +345,9 @@ impl Include {
                 host,
                 active_tree: ActiveTree::new(),
                 cached_content: None,
+                cached_digest: None,
                 cached_version: None,
+                ledger: IntegrityLedger::new(),
                 patches: config.patches,
                 conflicts: Vec::new(),
                 warnings: Vec::new(),
@@ -446,6 +459,50 @@ impl Include {
     /// Returns whether pending journal mutations await persistence.
     pub fn has_pending_write(&self) -> bool {
         self.state.dirty_write.load(Ordering::SeqCst)
+    }
+
+    /// Returns the BLAKE3 digest of the last loaded or written configuration file, if any.
+    pub fn cached_digest(&self) -> Option<Blake3Hash> {
+        lock(&self.state.inner).cached_digest
+    }
+
+    /// Returns a cloned snapshot of this [`Include`]'s BLAKE3 hash-chained [`IntegrityLedger`].
+    pub fn ledger_snapshot(&self) -> IntegrityLedger {
+        lock(&self.state.inner).ledger.clone()
+    }
+
+    /// Returns the current head hash of this [`Include`]'s [`IntegrityLedger`] in O(1) time.
+    pub fn ledger_head(&self) -> Blake3Hash {
+        lock(&self.state.inner).ledger.head()
+    }
+
+    /// Verifies both this [`Include`]'s reconciliation/write [`IntegrityLedger`] and the
+    /// underlying [`ConfigEngine`] journal's hash-chained ledger.
+    pub fn verify_ledger(&self) -> Result<(), IncludeError> {
+        let inner = lock(&self.state.inner);
+        inner.ledger.verify()?;
+        inner.engine.journal().verify_ledger()?;
+        Ok(())
+    }
+
+    /// Serializes the pending [`Journal`] (including its hash-chained ledger) to `postcard` bytes.
+    pub fn export_journal_postcard(&self) -> Result<Vec<u8>, IncludeError> {
+        let inner = lock(&self.state.inner);
+        inner.engine.journal().verify_ledger()?;
+        Ok(inner.engine.journal().to_postcard()?)
+    }
+
+    /// Imports a `postcard`-serialized [`Journal`], rejecting tampered or corrupted ledgers
+    /// before mutating in-memory state.
+    pub fn import_journal_postcard(&self, bytes: &[u8]) -> Result<(), IncludeError> {
+        let journal = Journal::from_postcard(bytes)?;
+        {
+            let mut inner = lock(&self.state.inner);
+            *inner.engine.journal_mut() = journal;
+            Self::rebuild_in_memory_locked(&mut inner)?;
+        }
+        self.state.dirty_write.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Update the overlay patches and re-reconcile against the current cached file content.
@@ -778,9 +835,13 @@ impl Include {
             .text(None)
             .await?;
 
+        let content_digest = blake3_hash(content.as_bytes());
         let should_write_after = {
             let mut inner = lock(&self.state.inner);
-            if inner.cached_content.as_deref() == Some(content.as_str()) {
+            inner.engine.journal().verify_ledger()?;
+            if inner.cached_digest == Some(content_digest)
+                && inner.cached_content.as_deref() == Some(content.as_str())
+            {
                 inner.cached_version = version;
                 return Ok(());
             }
@@ -789,7 +850,9 @@ impl Include {
                 host,
                 active_tree,
                 cached_content,
+                cached_digest,
                 cached_version,
+                ledger,
                 conflicts,
                 warnings,
                 ..
@@ -797,7 +860,12 @@ impl Include {
             let res = engine.load_and_reconcile(&content, host)?;
             active_tree.rebuild(res.effective_tree);
             *cached_content = Some(content);
+            *cached_digest = Some(content_digest);
             *cached_version = version;
+            let _ = ledger.append_postcard(
+                "include.reconcile",
+                &(self.state.url.as_str(), content_digest),
+            );
             conflicts.extend(res.conflicts);
             warnings.extend(res.warnings);
             warnings.extend(host.take_warnings());
@@ -836,8 +904,8 @@ impl Include {
         let patch_res = apply_patches(&base, &inner.patches);
         inner.warnings.extend(patch_res.warnings);
         let mut next_tree = patch_res.data;
-        let journal = inner.engine.journal().clone();
-        let journal_warnings = apply_journal(&mut next_tree, &journal, |_, _| true);
+        let journal_warnings =
+            apply_journal_with_ledger(&mut next_tree, inner.engine.journal_mut(), |_, _| true)?;
         inner.warnings.extend(journal_warnings);
         let prev_tree = inner.host.group().config();
         let actions = cordis_config_core::diff_group(&prev_tree, &next_tree);
@@ -853,12 +921,17 @@ impl Include {
     }
 
     async fn write_pending_journal(&self) -> Result<(), IncludeError> {
-        let (expected, expected_version) = {
+        let (expected, expected_digest, expected_version) = {
             let inner = lock(&self.state.inner);
+            inner.engine.journal().verify_ledger()?;
             if inner.engine.journal().is_empty() {
                 return Ok(());
             }
-            (inner.cached_content.clone(), inner.cached_version.clone())
+            (
+                inner.cached_content.clone(),
+                inner.cached_digest,
+                inner.cached_version.clone(),
+            )
         };
         let Some(expected) = expected else {
             return Ok(());
@@ -877,7 +950,11 @@ impl Include {
             Err(err) => return Err(IncludeError::Fs(err)),
         };
 
-        if current != expected {
+        let disk_changed = match expected_digest {
+            Some(digest) => blake3_hash(current.as_bytes()) != digest,
+            None => current != expected,
+        };
+        if disk_changed {
             // External edit occurred: reconcile first, then retry write.
             self.state.stale_retries.fetch_add(1, Ordering::SeqCst);
             self.state.dirty_read.store(true, Ordering::SeqCst);
@@ -938,12 +1015,15 @@ impl Include {
                     inner.patches = routed_patches.clone();
                     inner.engine.set_patches(routed_patches);
                 }
+                let written_digest = blake3_hash(text.as_bytes());
                 let IncludeInner {
                     engine,
                     host,
                     active_tree,
                     cached_content,
+                    cached_digest,
                     cached_version,
+                    ledger,
                     conflicts,
                     warnings,
                     ..
@@ -951,7 +1031,10 @@ impl Include {
                 let res = engine.load_and_reconcile(&text, host)?;
                 active_tree.rebuild(res.effective_tree);
                 *cached_content = Some(text);
+                *cached_digest = Some(written_digest);
                 *cached_version = next_version;
+                let _ = ledger
+                    .append_postcard("include.write", &(self.state.url.as_str(), written_digest));
                 conflicts.extend(res.conflicts);
                 warnings.extend(res.warnings);
                 Ok(())
@@ -1056,6 +1139,7 @@ impl Include {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cordis_config_core::apply_journal;
     use cordis_core::{Component, EffectOutput, Inject};
     use cordis_fs::memory::{MemoryFs, MemoryTree};
     use cordis_fs::{BoxFuture, FsProvider, FsResult};

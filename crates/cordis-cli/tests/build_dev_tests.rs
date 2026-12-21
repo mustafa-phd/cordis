@@ -771,6 +771,7 @@ fi
             base_url: Some(tmp.path().to_string_lossy().into_owned()),
             path: "./cordis.yml".to_string(),
             watch: true,
+            allow_unsigned_wasm: true,
             ..WorkerConfig::default()
         };
         let mut runtime = NativeRuntime::boot(&worker_cfg, &logger)

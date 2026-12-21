@@ -26,6 +26,7 @@ pub mod limits;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loader;
 pub mod manifest;
+pub mod signature;
 
 pub use abi::{
     AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
@@ -83,5 +84,12 @@ pub use loader::{
 pub use manifest::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
     WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, decode_hex_bytes,
-    format_sha256_hex, parse_sha256_hex,
+    format_sha256_hex, parse_blake3_hex, parse_sha256_hex,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use signature::ml_dsa_65_signature_verifier;
+pub use signature::{
+    VerifiedWasmArtifact, WASM_SIGNATURE_CONTEXT, WASM_SIGNATURE_ENVELOPE_VERSION,
+    WASM_SIGNATURE_SIDECAR_EXT, WasmSignatureEnvelope, WasmTrustBundle, WasmTrustPolicy,
+    WasmTrustStore, blake3_bytes, blake3_hex, verify_manifest_ml_dsa_65_signature,
 };
