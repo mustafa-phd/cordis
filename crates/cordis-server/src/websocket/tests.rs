@@ -314,22 +314,75 @@ fn ws_emit_error_catches_listener_panic_and_runs_siblings() {
 
 #[test]
 fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
-    use super::ntex_service::CloseOnDrop;
+    use std::future::Future;
+    use std::task::Poll;
+
+    use futures_util::FutureExt;
     use ntex::SharedCfg;
-    use ntex::io::Io;
     use ntex::io::testing::IoTest;
-    use ntex::ws::Codec as WsCodec;
+    use ntex::io::{DispatchItem, Dispatcher, Io};
+    use ntex::service::{Ctx, Pipeline, Service};
+    use ntex::time::Seconds;
+    use ntex::ws::{Codec as WsCodec, Message};
+
+    use super::ntex_service::CloseOnDrop;
+
+    struct TestWsService {
+        panic_on_item: bool,
+    }
+
+    impl Service<(), DispatchItem<WsCodec>> for TestWsService {
+        type Res = Option<Message>;
+        type Error = std::io::Error;
+
+        async fn call(
+            &self,
+            item: DispatchItem<WsCodec>,
+            _ctx: Ctx<'_, Self, ()>,
+        ) -> Result<Self::Res, Self::Error> {
+            if self.panic_on_item && matches!(item, DispatchItem::Item(_)) {
+                panic!("simulated dispatcher panic");
+            }
+            Ok(None)
+        }
+    }
+
+    fn assert_close_1011_frame(bytes: &[u8]) {
+        assert!(
+            bytes.len() >= 4,
+            "expected RFC 6455 close frame bytes, got: {bytes:?}"
+        );
+        assert_eq!(bytes[0], 0x88, "expected FIN + Close opcode (0x88)");
+        let payload_len = (bytes[1] & 0x7f) as usize;
+        let payload = &bytes[2..2 + payload_len];
+        let wire_code = u16::from_be_bytes([payload[0], payload[1]]);
+        assert_eq!(wire_code, 1011);
+        assert_eq!(&payload[2..], b"Internal server error");
+    }
 
     let sys = ntex::rt::System::new("ws-close-on-drop-test", ntex::rt::DefaultRuntime);
     sys.block_on(async {
-        // 1. Panic / unwind while armed: sends RFC 6455 1011 close frame, sets Closed,
-        // wakes closed_notify, and fires on_close with (Some(1011), "Internal server error").
+        // 1. Service panic while armed: CloseOnDrop owns Dispatcher (no outer Io), encodes
+        // RFC 6455 1011 close frame, drains it to client_io, sets Closed, wakes closed_notify,
+        // and fires on_close with (Some(1011), "Internal server error").
         {
             let (client_io, server_io) = IoTest::create();
             client_io.remote_buffer_cap(1024);
             let io = Io::new(server_io, SharedCfg::default());
             let io_ref = io.get_ref();
             let codec = WsCodec::new();
+            let dispatcher = Dispatcher::new(
+                io,
+                codec.clone(),
+                Pipeline::new(
+                    (),
+                    TestWsService {
+                        panic_on_item: true,
+                    },
+                ),
+            )
+            .keepalive_timeout(Seconds::ZERO)
+            .skip_first_frame_timeout();
             let ws = ServerWebSocket::new_for_test();
             let closed = Arc::new(Mutex::new(Vec::<(Option<u16>, String)>::new()));
             let closed_cb = Arc::clone(&closed);
@@ -341,11 +394,19 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner));
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let _guard = guard;
-                panic!("simulated dispatcher panic");
-            }));
+            // Send a masked empty client Text frame (RFC 6455: FIN|Text, MASK|0, 4-byte mask)
+            // to trigger TestWsService::call and unwind out of Dispatcher::poll.
+            client_io.write([0x81, 0x80, 0x00, 0x00, 0x00, 0x00]);
+
+            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner), dispatcher);
+            let res = std::panic::AssertUnwindSafe(async move {
+                let mut guard = guard;
+                if let Some(dispatcher) = guard.owner_mut() {
+                    let _ = dispatcher.await;
+                }
+            })
+            .catch_unwind()
+            .await;
             assert!(res.is_err());
 
             assert_eq!(ws.ready_state(), WsReadyState::Closed);
@@ -355,28 +416,32 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 vec![(Some(1011), "Internal server error".to_owned())]
             );
 
-            // Allow ntex Io to flush the encoded close frame to the peer buffer.
+            // Allow the spawned CloseOnDrop drain task to flush the close frame to client_io.
             ntex::time::sleep(std::time::Duration::from_millis(20)).await;
             let bytes = client_io.read_any();
-            assert!(
-                bytes.len() >= 4,
-                "expected RFC 6455 close frame bytes, got: {bytes:?}"
-            );
-            assert_eq!(bytes[0], 0x88, "expected FIN + Close opcode (0x88)");
-            let payload_len = (bytes[1] & 0x7f) as usize;
-            let payload = &bytes[2..2 + payload_len];
-            let wire_code = u16::from_be_bytes([payload[0], payload[1]]);
-            assert_eq!(wire_code, 1011);
-            assert_eq!(&payload[2..], b"Internal server error");
+            assert_close_1011_frame(&bytes);
         }
 
         // 2. Future cancellation while armed: dropping a pending future holding CloseOnDrop
-        // runs the same cleanup and transitions state to Closed.
+        // (with no outer Io) drains the RFC 6455 1011 close frame to client_io and sets Closed.
         {
-            let (_client_io, server_io) = IoTest::create();
+            let (client_io, server_io) = IoTest::create();
+            client_io.remote_buffer_cap(1024);
             let io = Io::new(server_io, SharedCfg::default());
             let io_ref = io.get_ref();
             let codec = WsCodec::new();
+            let dispatcher = Dispatcher::new(
+                io,
+                codec.clone(),
+                Pipeline::new(
+                    (),
+                    TestWsService {
+                        panic_on_item: false,
+                    },
+                ),
+            )
+            .keepalive_timeout(Seconds::ZERO)
+            .skip_first_frame_timeout();
             let ws = ServerWebSocket::new_for_test();
             let closed = Arc::new(Mutex::new(Vec::<(Option<u16>, String)>::new()));
             let closed_cb = Arc::clone(&closed);
@@ -384,11 +449,19 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 lock(&closed_cb).push((code, reason));
             });
 
-            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner));
-            let cancelled_fut = async move {
-                let _guard = guard;
-                std::future::pending::<()>().await;
-            };
+            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner), dispatcher);
+            let mut cancelled_fut = Box::pin(async move {
+                let mut guard = guard;
+                if let Some(dispatcher) = guard.owner_mut() {
+                    let _ = dispatcher.await;
+                }
+            });
+            std::future::poll_fn(|cx| {
+                let poll = cancelled_fut.as_mut().poll(cx);
+                assert!(poll.is_pending());
+                Poll::Ready(())
+            })
+            .await;
             drop(cancelled_fut);
 
             assert_eq!(ws.ready_state(), WsReadyState::Closed);
@@ -396,6 +469,10 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 *lock(&closed),
                 vec![(Some(1011), "Internal server error".to_owned())]
             );
+
+            ntex::time::sleep(std::time::Duration::from_millis(20)).await;
+            let bytes = client_io.read_any();
+            assert_close_1011_frame(&bytes);
         }
 
         // 3. Disarmed guard does not emit close or alter state on normal completion.
@@ -404,6 +481,18 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
             let io = Io::new(server_io, SharedCfg::default());
             let io_ref = io.get_ref();
             let codec = WsCodec::new();
+            let dispatcher = Dispatcher::new(
+                io,
+                codec.clone(),
+                Pipeline::new(
+                    (),
+                    TestWsService {
+                        panic_on_item: false,
+                    },
+                ),
+            )
+            .keepalive_timeout(Seconds::ZERO)
+            .skip_first_frame_timeout();
             let ws = ServerWebSocket::new_for_test();
             let closed = Arc::new(Mutex::new(Vec::<(Option<u16>, String)>::new()));
             let closed_cb = Arc::clone(&closed);
@@ -411,7 +500,7 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 lock(&closed_cb).push((code, reason));
             });
 
-            let mut guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner));
+            let mut guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner), dispatcher);
             guard.disarm();
             drop(guard);
 
@@ -425,6 +514,18 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
             let io = Io::new(server_io, SharedCfg::default());
             let io_ref = io.get_ref();
             let codec = WsCodec::new();
+            let dispatcher = Dispatcher::new(
+                io,
+                codec.clone(),
+                Pipeline::new(
+                    (),
+                    TestWsService {
+                        panic_on_item: false,
+                    },
+                ),
+            )
+            .keepalive_timeout(Seconds::ZERO)
+            .skip_first_frame_timeout();
             let ws = ServerWebSocket::new_for_test();
             let closed = Arc::new(Mutex::new(Vec::<(Option<u16>, String)>::new()));
             let closed_cb = Arc::clone(&closed);
@@ -432,7 +533,7 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 lock(&closed_cb).push((code, reason));
             });
 
-            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner));
+            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner), dispatcher);
             ws.inner.emit_close(Some(1000), "normal".to_owned());
             drop(guard);
 

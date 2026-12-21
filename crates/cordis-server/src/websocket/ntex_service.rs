@@ -256,21 +256,27 @@ impl Drop for HeartbeatTaskGuard {
     }
 }
 
-pub(super) struct CloseOnDrop {
+pub(super) struct CloseOnDrop<D: 'static> {
     io: IoRef,
     codec: WsCodec,
     inner: Arc<WsInner>,
+    io_owner: Option<D>,
     armed: bool,
 }
 
-impl CloseOnDrop {
-    pub(super) fn new(io: IoRef, codec: WsCodec, inner: Arc<WsInner>) -> Self {
+impl<D: 'static> CloseOnDrop<D> {
+    pub(super) fn new(io: IoRef, codec: WsCodec, inner: Arc<WsInner>, io_owner: D) -> Self {
         Self {
             io,
             codec,
             inner,
+            io_owner: Some(io_owner),
             armed: true,
         }
+    }
+
+    pub(super) fn owner_mut(&mut self) -> Option<&mut D> {
+        self.io_owner.as_mut()
     }
 
     pub(super) fn disarm(&mut self) {
@@ -278,7 +284,7 @@ impl CloseOnDrop {
     }
 }
 
-impl Drop for CloseOnDrop {
+impl<D: 'static> Drop for CloseOnDrop<D> {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -293,6 +299,24 @@ impl Drop for CloseOnDrop {
         self.io.close();
         self.inner
             .emit_close(Some(1011), "Internal server error".to_owned());
+
+        if !self.io.is_closed()
+            && let Some(io_owner) = self.io_owner.take()
+        {
+            let io = self.io.clone();
+            let cfg_timeout = io.cfg().shutdown_timeout();
+            let drain_timeout = if cfg_timeout == Seconds::ZERO {
+                Seconds(5)
+            } else {
+                cfg_timeout
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                ntex::rt::spawn(async move {
+                    let _io_owner = io_owner;
+                    let _ = ntex::time::timeout(drain_timeout, io.on_disconnect()).await;
+                });
+            }));
+        }
     }
 }
 
@@ -506,14 +530,16 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
         codec: ws_codec.clone(),
     };
 
-    let close_guard = CloseOnDrop::new(io_ref, ws_codec.clone(), Arc::clone(&inner));
+    let dispatcher = Dispatcher::new(io, ws_codec.clone(), Pipeline::new(conn_state, service))
+        .keepalive_timeout(Seconds::ZERO)
+        .skip_first_frame_timeout();
+    let close_guard = CloseOnDrop::new(io_ref, ws_codec, Arc::clone(&inner), dispatcher);
     let inner_done = Arc::clone(&inner);
     ntex::rt::spawn(async move {
         let mut guard = close_guard;
-        let _ = Dispatcher::new(io, ws_codec, Pipeline::new(conn_state, service))
-            .keepalive_timeout(Seconds::ZERO)
-            .skip_first_frame_timeout()
-            .await;
+        if let Some(dispatcher) = guard.owner_mut() {
+            let _ = dispatcher.await;
+        }
         guard.disarm();
         inner_done.emit_close(None, String::new());
     });
