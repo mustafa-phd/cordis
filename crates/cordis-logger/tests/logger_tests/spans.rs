@@ -500,3 +500,148 @@ fn disabled_level_fast_path_performs_zero_clock_reads_and_zero_binding_allocatio
     assert_eq!(service.sequence_number(), 0);
     assert!(service.buffer_snapshot().is_empty());
 }
+
+#[tokio::test]
+async fn timed_async_futures_are_send_migrate_across_worker_threads_and_isolate_trace_context() {
+    fn assert_send<T: Send>(val: T) -> T {
+        val
+    }
+
+    let now = Arc::new(AtomicU64::new(50_000));
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let service = make_deterministic_service(Arc::clone(&now), Arc::clone(&clock_calls));
+    let logger_a = service.logger("worker.a");
+    let logger_b = service.logger("worker.b");
+
+    let root_a = TraceContext::new([0x12; 16], [0x34; 8], 0x01);
+    let root_b = TraceContext::new([0xab; 16], [0xcd; 8], 0x01);
+
+    let make_migrating_fut = |logger: Logger, root: TraceContext, span_name: &'static str| {
+        Box::pin(assert_send(scope_trace_context(root, async move {
+            let out = assert_send(logger.timed_async(span_name, async {
+                let before_ctx = current_trace_context().expect("child trace active before await");
+                assert_eq!(before_ctx.trace_id, root.trace_id);
+                assert_ne!(before_ctx.span_id, root.span_id);
+                assert_ne!(before_ctx.span_id, [0u8; 8]);
+                let before_thread = std::thread::current().id();
+                logger.info(vec![format!("{span_name}:before").into()]);
+
+                tokio::task::yield_now().await;
+
+                let after_ctx = current_trace_context().expect("child trace active after await");
+                assert_eq!(after_ctx, before_ctx);
+                let after_thread = std::thread::current().id();
+                logger.info(vec![format!("{span_name}:after").into()]);
+
+                (before_ctx, before_thread, after_thread)
+            }))
+            .await;
+            assert_eq!(current_trace_context(), Some(root));
+            out
+        })))
+    };
+
+    let fut_a = make_migrating_fut(logger_a, root_a, "worker.task_a");
+    let fut_b = make_migrating_fut(logger_b, root_b, "worker.task_b");
+
+    // Worker thread 1 polls both futures up to their .await yield point, then hands them off.
+    let (worker_1_id, fut_a, fut_b) = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("worker 1 runtime");
+        rt.block_on(async move {
+            let mut fut_a = fut_a;
+            let mut fut_b = fut_b;
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+
+            assert_eq!(current_trace_context(), None);
+            assert!(fut_a.as_mut().poll(&mut cx).is_pending());
+            // SYNC_TRACE_CONTEXT must remain untouched while fut_a is suspended.
+            assert_eq!(current_trace_context(), None);
+
+            assert!(fut_b.as_mut().poll(&mut cx).is_pending());
+            // SYNC_TRACE_CONTEXT must remain untouched while fut_b is suspended.
+            assert_eq!(current_trace_context(), None);
+
+            (std::thread::current().id(), fut_a, fut_b)
+        })
+    })
+    .join()
+    .expect("worker 1 thread");
+
+    now.store(50_040, Ordering::SeqCst);
+
+    // Worker thread 2 resumes and completes both migrated futures via tokio::spawn.
+    let (worker_2_id, (ctx_a, a_before, a_after), (ctx_b, b_before, b_after)) =
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("worker 2 runtime");
+            rt.block_on(async move {
+                assert_eq!(current_trace_context(), None);
+                let handle_a = tokio::spawn(fut_a);
+                let handle_b = tokio::spawn(fut_b);
+
+                let res_a = handle_a.await.expect("task a join");
+                assert_eq!(current_trace_context(), None);
+                let res_b = handle_b.await.expect("task b join");
+                assert_eq!(current_trace_context(), None);
+
+                (std::thread::current().id(), res_a, res_b)
+            })
+        })
+        .join()
+        .expect("worker 2 thread");
+
+    assert_ne!(worker_1_id, worker_2_id);
+    assert_eq!(a_before, worker_1_id);
+    assert_eq!(a_after, worker_2_id);
+    assert_eq!(b_before, worker_1_id);
+    assert_eq!(b_after, worker_2_id);
+    assert_eq!(ctx_a.trace_id, root_a.trace_id);
+    assert_eq!(ctx_b.trace_id, root_b.trace_id);
+    assert_ne!(ctx_a.span_id, ctx_b.span_id);
+    assert_eq!(current_trace_context(), None);
+
+    let snapshot = service.buffer_snapshot();
+    assert_eq!(snapshot.len(), 6);
+
+    let span_a = snapshot
+        .iter()
+        .find(|m| m.bindings.get("span") == Some(&LogValue::from("worker.task_a")))
+        .expect("task_a completion record");
+    assert_eq!(
+        span_a.trace_id.as_deref(),
+        Some(root_a.trace_id_hex().as_str())
+    );
+    assert_eq!(
+        span_a.span_id.as_deref(),
+        Some(ctx_a.span_id_hex().as_str())
+    );
+    assert_eq!(
+        span_a.bindings.get("parent_span_id"),
+        Some(&LogValue::from(root_a.span_id_hex()))
+    );
+    assert_eq!(span_a.bindings.get("status"), Some(&LogValue::from("ok")));
+    assert_eq!(span_a.bindings.get("duration_ms"), Some(&LogValue::Int(40)));
+
+    let span_b = snapshot
+        .iter()
+        .find(|m| m.bindings.get("span") == Some(&LogValue::from("worker.task_b")))
+        .expect("task_b completion record");
+    assert_eq!(
+        span_b.trace_id.as_deref(),
+        Some(root_b.trace_id_hex().as_str())
+    );
+    assert_eq!(
+        span_b.span_id.as_deref(),
+        Some(ctx_b.span_id_hex().as_str())
+    );
+    assert_eq!(
+        span_b.bindings.get("parent_span_id"),
+        Some(&LogValue::from(root_b.span_id_hex()))
+    );
+    assert_eq!(span_b.bindings.get("status"), Some(&LogValue::from("ok")));
+    assert_eq!(span_b.bindings.get("duration_ms"), Some(&LogValue::Int(40)));
+}

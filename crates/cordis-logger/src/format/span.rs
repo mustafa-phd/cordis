@@ -37,23 +37,13 @@ struct ActiveSpan {
     active_trace: Option<TraceContext>,
     parent_span_id: Option<[u8; 8]>,
     is_error: bool,
-    _sync_trace_guard: Option<SyncTraceContextGuard>,
 }
 
-/// RAII scope guard for measuring operation latency and scoping child W3C [`TraceContext`] spans.
-///
-/// Created via [`Logger::span`], [`Logger::span_with_level`], or [`Logger::span_with_bindings`].
-/// When dropped (or explicitly closed with [`SpanGuard::finish`]), emits a structured completion
-/// record carrying `span`, `duration_ms`, `status` (`"ok"`, `"error"`, or `"panic"`), and
-/// optional `parent_span_id` in `Message.bindings` without changing the `Message` wire format.
-///
-/// When the span's severity level is filtered out by `LoggerService`'s atomic fast path at entry,
-/// `SpanGuard` is a zero-allocation, zero-clock-read no-op.
-pub struct SpanGuard {
+struct AsyncSpanGuard {
     inner: Option<ActiveSpan>,
 }
 
-impl SpanGuard {
+impl AsyncSpanGuard {
     #[inline]
     fn disabled() -> Self {
         Self { inner: None }
@@ -64,45 +54,7 @@ impl SpanGuard {
         self.inner.as_ref().and_then(|active| active.active_trace)
     }
 
-    /// Attaches a dynamic structured binding to this span's completion record.
-    ///
-    /// No-op with zero allocations when the span was disabled at entry.
-    pub fn record(&mut self, key: impl Into<String>, value: impl Into<LogValue>) {
-        let Some(active) = self.inner.as_mut() else {
-            return;
-        };
-        active
-            .extra_bindings
-            .get_or_insert_with(BTreeMap::new)
-            .insert(key.into(), value.into());
-    }
-
-    /// Marks this span's outcome as `"error"` on normal completion (panics still emit `"panic"`).
-    ///
-    /// No-op when the span was disabled at entry.
-    pub fn set_error(&mut self) {
-        if let Some(active) = self.inner.as_mut() {
-            active.is_error = true;
-        }
-    }
-
-    /// Returns elapsed milliseconds since span entry using `LoggerService`'s configured [`crate::ClockFn`].
-    ///
-    /// Returns `0` without invoking the clock when the span was disabled at entry.
-    pub fn elapsed_ms(&self) -> u64 {
-        let Some(active) = self.inner.as_ref() else {
-            return 0;
-        };
-        active
-            .logger
-            .service
-            .now_ms()
-            .saturating_sub(active.start_ms)
-    }
-
-    /// Closes this span immediately, emitting its completion record and restoring any previous
-    /// [`TraceContext`] without double emission when the guard goes out of scope.
-    pub fn finish(mut self) {
+    fn finish(mut self) {
         self.finish_inner();
     }
 
@@ -119,7 +71,6 @@ impl SpanGuard {
             active_trace,
             parent_span_id,
             is_error,
-            _sync_trace_guard,
         } = active;
 
         let end_ms = logger.service.now_ms();
@@ -172,9 +123,104 @@ impl SpanGuard {
             active_trace,
             Some(end_ms),
         );
+    }
+}
 
+impl Drop for AsyncSpanGuard {
+    fn drop(&mut self) {
+        self.finish_inner();
+    }
+}
+
+/// RAII scope guard for measuring operation latency and scoping child W3C [`TraceContext`] spans.
+///
+/// Created via [`Logger::span`], [`Logger::span_with_level`], or [`Logger::span_with_bindings`].
+/// When dropped (or explicitly closed with [`SpanGuard::finish`]), emits a structured completion
+/// record carrying `span`, `duration_ms`, `status` (`"ok"`, `"error"`, or `"panic"`), and
+/// optional `parent_span_id` in `Message.bindings` without changing the `Message` wire format.
+///
+/// When the span's severity level is filtered out by `LoggerService`'s atomic fast path at entry,
+/// `SpanGuard` is a zero-allocation, zero-clock-read no-op.
+///
+/// # Thread Safety & Async Usage
+///
+/// `SpanGuard` is intentionally `!Send` and `!Sync` because it manages thread-local synchronous
+/// [`TraceContext`] state. Use `SpanGuard` only within synchronous scopes; for asynchronous
+/// operations that cross `.await` points, use [`Logger::timed_async`] instead.
+///
+/// Holding a `SpanGuard` across an `.await` inside `tokio::spawn` is rejected at compile time:
+///
+/// ```compile_fail,E0277
+/// use cordis_logger::LoggerService;
+///
+/// fn spawn_with_sync_span(service: LoggerService) {
+///     let logger = service.logger("app");
+///     tokio::spawn(async move {
+///         let _guard = logger.span("invalid.across.await");
+///         tokio::task::yield_now().await;
+///     });
+/// }
+/// ```
+pub struct SpanGuard {
+    inner: AsyncSpanGuard,
+    sync_trace_guard: Option<SyncTraceContextGuard>,
+}
+
+impl SpanGuard {
+    #[inline]
+    fn disabled() -> Self {
+        Self {
+            inner: AsyncSpanGuard::disabled(),
+            sync_trace_guard: None,
+        }
+    }
+
+    /// Attaches a dynamic structured binding to this span's completion record.
+    ///
+    /// No-op with zero allocations when the span was disabled at entry.
+    pub fn record(&mut self, key: impl Into<String>, value: impl Into<LogValue>) {
+        let Some(active) = self.inner.inner.as_mut() else {
+            return;
+        };
+        active
+            .extra_bindings
+            .get_or_insert_with(BTreeMap::new)
+            .insert(key.into(), value.into());
+    }
+
+    /// Marks this span's outcome as `"error"` on normal completion (panics still emit `"panic"`).
+    ///
+    /// No-op when the span was disabled at entry.
+    pub fn set_error(&mut self) {
+        if let Some(active) = self.inner.inner.as_mut() {
+            active.is_error = true;
+        }
+    }
+
+    /// Returns elapsed milliseconds since span entry using `LoggerService`'s configured [`crate::ClockFn`].
+    ///
+    /// Returns `0` without invoking the clock when the span was disabled at entry.
+    pub fn elapsed_ms(&self) -> u64 {
+        let Some(active) = self.inner.inner.as_ref() else {
+            return 0;
+        };
+        active
+            .logger
+            .service
+            .now_ms()
+            .saturating_sub(active.start_ms)
+    }
+
+    /// Closes this span immediately, emitting its completion record and restoring any previous
+    /// [`TraceContext`] without double emission when the guard goes out of scope.
+    pub fn finish(mut self) {
+        self.finish_inner();
+    }
+
+    fn finish_inner(&mut self) {
+        self.inner.finish_inner();
         // Explicitly drop sync trace guard after emission to restore previous TraceContext.
-        drop(_sync_trace_guard);
+        drop(self.sync_trace_guard.take());
     }
 }
 
@@ -201,25 +247,20 @@ impl<F: Future> Future for WasmScopedFuture<F> {
 }
 
 impl Logger {
-    fn enter_span(
+    fn enter_async_span(
         &self,
         name: String,
         level: LoggerLevel,
         extra_bindings: Option<BTreeMap<String, LogValue>>,
-        install_sync_trace: bool,
-    ) -> SpanGuard {
+    ) -> AsyncSpanGuard {
         let start_ms = self.service.now_ms();
         let parent_trace = self.trace_context.or_else(current_trace_context);
-        let (active_trace, parent_span_id, sync_trace_guard) = match parent_trace {
-            Some(parent) => {
-                let child = parent.child_span();
-                let guard = install_sync_trace.then(|| enter_sync_trace_context(child));
-                (Some(child), Some(parent.span_id), guard)
-            }
-            None => (None, None, None),
+        let (active_trace, parent_span_id) = match parent_trace {
+            Some(parent) => (Some(parent.child_span()), Some(parent.span_id)),
+            None => (None, None),
         };
 
-        SpanGuard {
+        AsyncSpanGuard {
             inner: Some(ActiveSpan {
                 logger: self.clone(),
                 name,
@@ -229,8 +270,21 @@ impl Logger {
                 active_trace,
                 parent_span_id,
                 is_error: false,
-                _sync_trace_guard: sync_trace_guard,
             }),
+        }
+    }
+
+    fn enter_sync_span(
+        &self,
+        name: String,
+        level: LoggerLevel,
+        extra_bindings: Option<BTreeMap<String, LogValue>>,
+    ) -> SpanGuard {
+        let inner = self.enter_async_span(name, level, extra_bindings);
+        let sync_trace_guard = inner.active_trace_context().map(enter_sync_trace_context);
+        SpanGuard {
+            inner,
+            sync_trace_guard,
         }
     }
 
@@ -248,7 +302,7 @@ impl Logger {
         if !self.service.is_level_enabled(level.as_u8(), self.level) {
             return SpanGuard::disabled();
         }
-        self.enter_span(name.into(), level, None, true)
+        self.enter_sync_span(name.into(), level, None)
     }
 
     /// Enters an `Info`-level scoped timing span with initial structured bindings.
@@ -267,7 +321,7 @@ impl Logger {
         let collected: BTreeMap<String, LogValue> =
             bindings.into_iter().map(|(k, v)| (k.into(), v)).collect();
         let extra = (!collected.is_empty()).then_some(collected);
-        self.enter_span(name.into(), level, extra, true)
+        self.enter_sync_span(name.into(), level, extra)
     }
 
     /// Times a synchronous closure inside an `Info`-level span, emitting `duration_ms` and
@@ -288,7 +342,7 @@ impl Logger {
         if !self.service.is_level_enabled(level.as_u8(), self.level) {
             return fut.await;
         }
-        let guard = self.enter_span(name.into(), level, None, false);
+        let guard = self.enter_async_span(name.into(), level, None);
         let child_trace = guard.active_trace_context();
         let out = {
             #[cfg(not(target_arch = "wasm32"))]
