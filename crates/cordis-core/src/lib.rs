@@ -53,9 +53,10 @@ pub use fiber::{
 };
 pub use http_envelope::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use http_util::{
-    HOP_BY_HOP_HEADERS, collect_blocked_headers, collect_connection_tokens, decode_percent_lenient,
-    decode_percent_strict, decode_query_component, hex_nibble, is_scheme_only,
-    is_valid_header_value, is_valid_http_token,
+    HOP_BY_HOP_HEADERS, HexDecodeError, collect_blocked_headers, collect_connection_tokens,
+    decode_hex_array, decode_hex_bytes, decode_percent_lenient, decode_percent_strict,
+    decode_query_component, encode_hex_lower, hex_nibble, is_scheme_only, is_valid_header_value,
+    is_valid_http_token,
 };
 pub use integrity::{
     BLAKE3_HASH_LEN, Blake3Hash, Blake3Hasher, HashChain, IntegrityError, IntegrityLedger,

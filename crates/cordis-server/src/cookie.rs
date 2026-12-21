@@ -197,16 +197,6 @@ impl CookieOptions {
     }
 }
 
-/// Returns `true` if `b` is an RFC 7230 `tchar` allowed in a cookie name.
-#[inline]
-const fn is_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-            | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-    )
-}
-
 /// Returns `true` if `b` is an RFC 6265 `cookie-octet`.
 #[inline]
 const fn is_cookie_octet(b: u8) -> bool {
@@ -216,7 +206,7 @@ const fn is_cookie_octet(b: u8) -> bool {
 /// Validates an RFC 6265 cookie name (non-empty HTTP token).
 #[inline]
 pub fn is_valid_cookie_name(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(is_tchar)
+    crate::http_util::is_valid_http_token(name)
 }
 
 /// Validates an RFC 6265 cookie value (either unquoted `cookie-octet`s or `"..."` quoted `cookie-octet`s).

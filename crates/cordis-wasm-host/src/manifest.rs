@@ -524,35 +524,20 @@ pub fn parse_blake3_hex(hex: &str) -> Result<cordis_core::integrity::Blake3Hash,
 pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], WasmHostError> {
     let trimmed = hex.trim();
     let trimmed = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
-    if trimmed.len() != 64 {
-        return Err(WasmHostError::InvalidManifest(format!(
-            "expected_sha256 must be 64 hex characters, got {}",
-            trimmed.len()
-        )));
-    }
-    let bytes = trimmed.as_bytes();
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = decode_hex_nibble(bytes[i * 2]).ok_or_else(|| {
+    cordis_core::decode_hex_array::<32>(trimmed).map_err(|err| match err {
+        cordis_core::HexDecodeError::InvalidLength { actual, .. }
+        | cordis_core::HexDecodeError::OddLength { actual } => WasmHostError::InvalidManifest(
+            format!("expected_sha256 must be 64 hex characters, got {actual}"),
+        ),
+        cordis_core::HexDecodeError::InvalidByte { .. } => {
             WasmHostError::InvalidManifest(format!("expected_sha256 contains non-hex char: {hex}"))
-        })?;
-        let lo = decode_hex_nibble(bytes[i * 2 + 1]).ok_or_else(|| {
-            WasmHostError::InvalidManifest(format!("expected_sha256 contains non-hex char: {hex}"))
-        })?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
+        }
+    })
 }
 
 /// Formats a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
 pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    cordis_core::encode_hex_lower(digest)
 }
 
 /// Constant-time 32-byte digest comparison.
@@ -567,30 +552,18 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// Decodes a hexadecimal string into raw bytes (used for signature/key hex fields).
 pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, WasmHostError> {
     let trimmed = hex.trim();
-    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
+    if trimmed.is_empty() {
         return Err(WasmHostError::InvalidManifest(
             "hex byte field must be a non-empty even-length hex string".to_owned(),
         ));
     }
-    let bytes = trimmed.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
-        let hi = decode_hex_nibble(hi_b).ok_or_else(|| {
+    cordis_core::decode_hex_bytes(trimmed).map_err(|err| match err {
+        cordis_core::HexDecodeError::OddLength { .. }
+        | cordis_core::HexDecodeError::InvalidLength { .. } => WasmHostError::InvalidManifest(
+            "hex byte field must be a non-empty even-length hex string".to_owned(),
+        ),
+        cordis_core::HexDecodeError::InvalidByte { .. } => {
             WasmHostError::InvalidManifest("hex byte field contains non-hex character".to_owned())
-        })?;
-        let lo = decode_hex_nibble(lo_b).ok_or_else(|| {
-            WasmHostError::InvalidManifest("hex byte field contains non-hex character".to_owned())
-        })?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+        }
+    })
 }
