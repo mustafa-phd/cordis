@@ -4,8 +4,11 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::manifest::ManifestValue;
-use crate::manifest::{ManifestError, apply_changes, normalize_changes, stringify_manifest};
+pub use crate::manifest::{DependencyChange, DependencySection, ManifestValue};
+use crate::manifest::{
+    ManifestError, apply_changes, apply_sectioned_changes, normalize_changes,
+    normalize_sectioned_changes, stringify_manifest,
+};
 use crate::pnpm_path::{ParsedDepPath, parse_dep_path};
 use crate::state::{PackageState, RawPackageChange, RawStateDiff, name_of_str, split_name};
 use crate::yarn_classic::parse_lock_versions_pairs;
@@ -58,6 +61,7 @@ impl NetworkMode {
 pub struct WireInstallOptions {
     pub lockfile_mode: LockfileMode,
     pub network_mode: NetworkMode,
+    pub default_section: DependencySection,
 }
 
 impl WireInstallOptions {
@@ -66,6 +70,7 @@ impl WireInstallOptions {
         Self {
             lockfile_mode: LockfileMode::Frozen,
             network_mode: NetworkMode::Online,
+            default_section: DependencySection::Dependencies,
         }
     }
 
@@ -74,6 +79,7 @@ impl WireInstallOptions {
         Self {
             lockfile_mode: LockfileMode::Mutable,
             network_mode: NetworkMode::Offline,
+            default_section: DependencySection::Dependencies,
         }
     }
 
@@ -82,6 +88,7 @@ impl WireInstallOptions {
         Self {
             lockfile_mode: LockfileMode::Frozen,
             network_mode: NetworkMode::Offline,
+            default_section: DependencySection::Dependencies,
         }
     }
 }
@@ -92,6 +99,7 @@ impl From<&crate::service::InstallOptions> for WireInstallOptions {
         Self {
             lockfile_mode: value.lockfile_mode,
             network_mode: value.network_mode,
+            default_section: value.default_section,
         }
     }
 }
@@ -102,6 +110,74 @@ impl From<WireInstallOptions> for crate::service::InstallOptions {
         Self {
             cancel: None,
             lockfile_mode: value.lockfile_mode,
+            network_mode: value.network_mode,
+            default_section: value.default_section,
+        }
+    }
+}
+
+/// Controls whether `PackageManager::update` upgrades within manifest semver ranges
+/// or to the latest available registry versions, compatible with binary `postcard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum UpdateMode {
+    /// Upgrade lockfile-pinned dependencies within declared `package.json` ranges (default).
+    #[default]
+    Range,
+    /// Upgrade dependencies to the latest available versions, ignoring manifest ranges.
+    Latest,
+}
+
+impl UpdateMode {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Range => 0,
+            Self::Latest => 1,
+        }
+    }
+}
+
+/// Positional wire representation of `UpdateOptions` compatible with binary `postcard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WireUpdateOptions {
+    pub mode: UpdateMode,
+    pub network_mode: NetworkMode,
+}
+
+impl WireUpdateOptions {
+    /// Create wire update options with [`UpdateMode::Latest`] and [`NetworkMode::Online`].
+    pub const fn latest() -> Self {
+        Self {
+            mode: UpdateMode::Latest,
+            network_mode: NetworkMode::Online,
+        }
+    }
+
+    /// Create wire update options with [`UpdateMode::Range`] and [`NetworkMode::Offline`].
+    pub const fn offline() -> Self {
+        Self {
+            mode: UpdateMode::Range,
+            network_mode: NetworkMode::Offline,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<&crate::service::UpdateOptions> for WireUpdateOptions {
+    fn from(value: &crate::service::UpdateOptions) -> Self {
+        Self {
+            mode: value.mode,
+            network_mode: value.network_mode,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<WireUpdateOptions> for crate::service::UpdateOptions {
+    fn from(value: WireUpdateOptions) -> Self {
+        Self {
+            cancel: None,
+            mode: value.mode,
             network_mode: value.network_mode,
         }
     }
@@ -159,6 +235,52 @@ pub struct WhyPath {
 pub struct WhyReport {
     pub target: String,
     pub paths: Vec<WhyPath>,
+}
+
+/// Query options for forward dependency tree traversal, compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TreeOptions {
+    pub max_depth: Option<usize>,
+    pub root_package: Option<String>,
+}
+
+/// A single node in a forward dependency tree traversal, compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeNode {
+    pub name: String,
+    pub version: Option<String>,
+    pub realpath: String,
+    pub deduped: bool,
+    pub cycle: bool,
+    pub children: Vec<TreeNode>,
+}
+
+/// Result of a forward dependency tree query, compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TreeReport {
+    pub roots: Vec<TreeNode>,
+}
+
+/// A single physical package instance in a duplicate package report, compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateInstance {
+    pub version: Option<String>,
+    pub realpath: String,
+    pub is_root: bool,
+}
+
+/// A package installed with two or more distinct versions or physical instances,
+/// compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicatePackage {
+    pub name: String,
+    pub instances: Vec<DuplicateInstance>,
+}
+
+/// Result of a duplicate package query, compatible with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DuplicatesReport {
+    pub duplicates: Vec<DuplicatePackage>,
 }
 
 /// Normalized outdated package record returned by `PackageManager::outdated`,
@@ -395,6 +517,13 @@ pub struct ApplyChangesRequest {
     pub changes: Vec<(String, Option<String>)>,
 }
 
+/// Request payload for applying section-targeted dependency changes to a manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplySectionedChangesRequest {
+    pub manifest: ManifestValue,
+    pub changes: Vec<DependencyChange>,
+}
+
 /// Request payload for format-preserving `package.json` serialization.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StringifyManifestRequest {
@@ -433,6 +562,15 @@ pub fn apply_changes_typed(
     manifest
 }
 
+/// Apply section-targeted dependency changes directly on a typed [`ManifestValue`].
+pub fn apply_sectioned_changes_typed(
+    mut manifest: ManifestValue,
+    changes: &[DependencyChange],
+) -> ManifestValue {
+    apply_sectioned_changes(&mut manifest, changes);
+    manifest
+}
+
 /// Format a typed [`ManifestValue`] directly as on-disk `package.json` preserving formatting of `original`.
 pub fn stringify_manifest_typed(
     manifest: ManifestValue,
@@ -456,10 +594,24 @@ pub fn normalize_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, WireError> {
     Ok(postcard::to_allocvec(&normalized)?)
 }
 
+/// Binary `postcard` endpoint for `normalize_sectioned_changes`.
+pub fn normalize_sectioned_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, WireError> {
+    let entries: Vec<DependencyChange> = decode_exact(bytes)?;
+    let normalized = normalize_sectioned_changes(entries).map_err(WireError::Domain)?;
+    Ok(postcard::to_allocvec(&normalized)?)
+}
+
 /// Binary `postcard` endpoint for `apply_changes`.
 pub fn apply_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
     let req: ApplyChangesRequest = decode_exact(bytes)?;
     let updated = apply_changes_typed(req.manifest, &req.changes);
+    postcard::to_allocvec(&updated)
+}
+
+/// Binary `postcard` endpoint for `apply_sectioned_changes`.
+pub fn apply_sectioned_changes_bytes(bytes: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+    let req: ApplySectionedChangesRequest = decode_exact(bytes)?;
+    let updated = apply_sectioned_changes_typed(req.manifest, &req.changes);
     postcard::to_allocvec(&updated)
 }
 
@@ -836,10 +988,12 @@ mod tests {
             WireInstallOptions {
                 lockfile_mode: LockfileMode::Mutable,
                 network_mode: NetworkMode::PreferOffline,
+                default_section: DependencySection::DevDependencies,
             },
             WireInstallOptions {
                 lockfile_mode: LockfileMode::Frozen,
                 network_mode: NetworkMode::PreferOffline,
+                default_section: DependencySection::OptionalDependencies,
             },
         ];
         for opts in cases {
@@ -855,6 +1009,7 @@ mod tests {
             WireInstallOptions {
                 lockfile_mode: LockfileMode::Mutable,
                 network_mode: NetworkMode::Online,
+                default_section: DependencySection::Dependencies,
             }
         );
     }
@@ -1008,5 +1163,125 @@ mod tests {
             trailing_opts.push(0xCD);
             assert!(decode_exact::<WireAuditOptions>(&trailing_opts).is_err());
         }
+    }
+
+    #[test]
+    fn postcard_roundtrips_sectioned_changes_update_tree_and_duplicates() {
+        fn with_trailing<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+            let mut bytes = postcard::to_allocvec(value).unwrap();
+            bytes.push(0xEE);
+            bytes
+        }
+
+        // DependencySection & UpdateMode & WireUpdateOptions
+        for sec in [
+            DependencySection::Dependencies,
+            DependencySection::DevDependencies,
+            DependencySection::OptionalDependencies,
+        ] {
+            let enc = postcard::to_allocvec(&sec).unwrap();
+            assert_eq!(decode_exact::<DependencySection>(&enc).unwrap(), sec);
+            assert!(decode_exact::<DependencySection>(&with_trailing(&sec)).is_err());
+        }
+
+        for mode in [UpdateMode::Range, UpdateMode::Latest] {
+            let enc = postcard::to_allocvec(&mode).unwrap();
+            assert_eq!(decode_exact::<UpdateMode>(&enc).unwrap(), mode);
+            assert!(decode_exact::<UpdateMode>(&with_trailing(&mode)).is_err());
+        }
+
+        for opts in [
+            WireUpdateOptions::default(),
+            WireUpdateOptions::latest(),
+            WireUpdateOptions::offline(),
+        ] {
+            let enc = postcard::to_allocvec(&opts).unwrap();
+            assert_eq!(decode_exact::<WireUpdateOptions>(&enc).unwrap(), opts);
+            assert!(decode_exact::<WireUpdateOptions>(&with_trailing(&opts)).is_err());
+        }
+
+        // normalize_sectioned_changes_bytes & apply_sectioned_changes_bytes
+        let changes = vec![
+            DependencyChange::add("vitest", "^3.0.0", DependencySection::DevDependencies),
+            DependencyChange::add(
+                "fsevents",
+                "^2.3.0",
+                DependencySection::OptionalDependencies,
+            ),
+        ];
+        let norm_bytes =
+            normalize_sectioned_changes_bytes(&postcard::to_allocvec(&changes).unwrap()).unwrap();
+        let norm_out: Vec<DependencyChange> = decode_exact(&norm_bytes).unwrap();
+        assert_eq!(norm_out, changes);
+        assert!(normalize_sectioned_changes_bytes(&with_trailing(&changes)).is_err());
+
+        let req = ApplySectionedChangesRequest {
+            manifest: ManifestValue::Object(vec![(
+                "name".to_owned(),
+                ManifestValue::String("demo".to_owned()),
+            )]),
+            changes,
+        };
+        let applied_bytes =
+            apply_sectioned_changes_bytes(&postcard::to_allocvec(&req).unwrap()).unwrap();
+        let applied: ManifestValue = decode_exact(&applied_bytes).unwrap();
+        assert!(applied.get("devDependencies").is_some());
+        assert!(applied.get("optionalDependencies").is_some());
+        assert!(apply_sectioned_changes_bytes(&with_trailing(&req)).is_err());
+
+        // TreeOptions & TreeReport
+        let tree_opts = TreeOptions {
+            max_depth: Some(2),
+            root_package: Some("app".to_owned()),
+        };
+        let enc_to = postcard::to_allocvec(&tree_opts).unwrap();
+        assert_eq!(decode_exact::<TreeOptions>(&enc_to).unwrap(), tree_opts);
+        assert!(decode_exact::<TreeOptions>(&with_trailing(&tree_opts)).is_err());
+
+        let tree_report = TreeReport {
+            roots: vec![TreeNode {
+                name: "app".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                realpath: "/proj/node_modules/app".to_owned(),
+                deduped: false,
+                cycle: false,
+                children: vec![TreeNode {
+                    name: "shared".to_owned(),
+                    version: Some("2.0.0".to_owned()),
+                    realpath: "/proj/node_modules/shared".to_owned(),
+                    deduped: true,
+                    cycle: false,
+                    children: Vec::new(),
+                }],
+            }],
+        };
+        let enc_tr = postcard::to_allocvec(&tree_report).unwrap();
+        assert_eq!(decode_exact::<TreeReport>(&enc_tr).unwrap(), tree_report);
+        assert!(decode_exact::<TreeReport>(&with_trailing(&tree_report)).is_err());
+
+        // DuplicatesReport
+        let dup_report = DuplicatesReport {
+            duplicates: vec![DuplicatePackage {
+                name: "lodash".to_owned(),
+                instances: vec![
+                    DuplicateInstance {
+                        version: Some("4.17.20".to_owned()),
+                        realpath: "/proj/node_modules/a/node_modules/lodash".to_owned(),
+                        is_root: false,
+                    },
+                    DuplicateInstance {
+                        version: Some("4.17.21".to_owned()),
+                        realpath: "/proj/node_modules/lodash".to_owned(),
+                        is_root: true,
+                    },
+                ],
+            }],
+        };
+        let enc_dr = postcard::to_allocvec(&dup_report).unwrap();
+        assert_eq!(
+            decode_exact::<DuplicatesReport>(&enc_dr).unwrap(),
+            dup_report
+        );
+        assert!(decode_exact::<DuplicatesReport>(&with_trailing(&dup_report)).is_err());
     }
 }

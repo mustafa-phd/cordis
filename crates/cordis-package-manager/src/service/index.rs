@@ -11,7 +11,7 @@ use crate::readers::{ReaderError, read_npm_graph};
 #[cfg(test)]
 use crate::state::InstallState;
 use crate::state::{InstallGraph, PackageIndex};
-use crate::wire::WhyReport;
+use crate::wire::{DuplicatesReport, TreeOptions, TreeReport, WhyReport};
 
 use super::manager::InflightLoad;
 use super::retry::{READ_STATE_MAX_RETRIES, READ_STATE_RETRY_BASE_DELAY, retry_transient_lock};
@@ -195,5 +195,19 @@ impl PackageManager {
     pub async fn why(&self, name: &str) -> Result<WhyReport, PackageManagerError> {
         let index = self.package_index().await?;
         Ok(index.why(name))
+    }
+
+    /// Build a depth-capped, cycle-safe forward dependency tree backed by
+    /// the cached in-memory [`PackageIndex`] without spawning a subprocess.
+    pub async fn tree(&self, options: TreeOptions) -> Result<TreeReport, PackageManagerError> {
+        let index = self.package_index().await?;
+        Ok(index.tree(&options))
+    }
+
+    /// Report packages installed with two or more distinct versions or physical instances,
+    /// backed by the cached in-memory [`PackageIndex`] without spawning a subprocess.
+    pub async fn duplicates(&self) -> Result<DuplicatesReport, PackageManagerError> {
+        let index = self.package_index().await?;
+        Ok(index.duplicates())
     }
 }

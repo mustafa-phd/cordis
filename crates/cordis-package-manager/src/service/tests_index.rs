@@ -970,3 +970,100 @@ async fn canceling_singleflight_leader_wakes_waiting_followers() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn package_manager_tree_and_duplicates_use_cached_index_without_subprocess() {
+    use crate::wire::TreeOptions;
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("cordis-pm-tree-dups-{}-{seq}", std::process::id()));
+    let nm_dir = dir.join("node_modules");
+    std::fs::create_dir_all(nm_dir.join("app-a")).unwrap();
+    std::fs::create_dir_all(nm_dir.join("shared")).unwrap();
+    std::fs::create_dir_all(nm_dir.join("app-a/node_modules/shared")).unwrap();
+
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"demo","packageManager":"npm@10.9.0","dependencies":{"app-a":"1.0.0","shared":"2.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nm_dir.join("app-a/package.json"),
+        r#"{"name":"app-a","version":"1.0.0","dependencies":{"shared":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nm_dir.join("shared/package.json"),
+        r#"{"name":"shared","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nm_dir.join("app-a/node_modules/shared/package.json"),
+        r#"{"name":"shared","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nm_dir.join(".package-lock.json"),
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "dependencies": {
+        "app-a": "1.0.0",
+        "shared": "2.0.0"
+      }
+    },
+    "node_modules/app-a": {
+      "version": "1.0.0",
+      "dependencies": {
+        "shared": "1.0.0"
+      },
+      "resolved": "https://registry.npmjs.org/app-a/-/app-a-1.0.0.tgz",
+      "integrity": "sha512-appa"
+    },
+    "node_modules/shared": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/shared/-/shared-2.0.0.tgz",
+      "integrity": "sha512-shared2"
+    },
+    "node_modules/app-a/node_modules/shared": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/shared/-/shared-1.0.0.tgz",
+      "integrity": "sha512-shared1"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // Empty PATH proves tree() and duplicates() never spawn a subprocess.
+    let mut env = create_env(None);
+    env.insert("PATH".into(), String::new());
+    invalidate_which_cache();
+
+    let pm = PackageManager::new(
+        &dir,
+        PackageManagerConfig {
+            env: Some(env),
+            ..PackageManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let tree = pm.tree(TreeOptions::default()).await.unwrap();
+    assert_eq!(tree.roots.len(), 2);
+    let app_a = tree.roots.iter().find(|n| n.name == "app-a").unwrap();
+    assert_eq!(app_a.children.len(), 1);
+    assert_eq!(app_a.children[0].name, "shared");
+    assert_eq!(app_a.children[0].version.as_deref(), Some("1.0.0"));
+
+    let dups = pm.duplicates().await.unwrap();
+    assert_eq!(dups.duplicates.len(), 1);
+    assert_eq!(dups.duplicates[0].name, "shared");
+    assert_eq!(dups.duplicates[0].instances.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

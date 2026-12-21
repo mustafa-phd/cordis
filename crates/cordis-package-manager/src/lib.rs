@@ -29,8 +29,10 @@ pub mod yaml;
 
 pub use state::{InstallGraph, PackageIndex};
 pub use wire::{
-    AuditAdvisory, AuditReport, AuditScope, AuditSeverity, AuditSummary, LockfileMode, NetworkMode,
-    OutdatedEntry, WhyNode, WhyPath, WhyReport, WireAuditOptions, WireInstallOptions,
+    AuditAdvisory, AuditReport, AuditScope, AuditSeverity, AuditSummary, DependencyChange,
+    DependencySection, DuplicateInstance, DuplicatePackage, DuplicatesReport, LockfileMode,
+    NetworkMode, OutdatedEntry, TreeNode, TreeOptions, TreeReport, UpdateMode, WhyNode, WhyPath,
+    WhyReport, WireAuditOptions, WireInstallOptions, WireUpdateOptions,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,5 +62,5 @@ pub use readers::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{
     AuditOptions, InstallOptions, InstallResult, OutdatedOptions, PackageManager,
-    PackageManagerConfig, PackageManagerError, find_workspace_root,
+    PackageManagerConfig, PackageManagerError, UpdateOptions, find_workspace_root,
 };

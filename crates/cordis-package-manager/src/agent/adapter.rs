@@ -1,10 +1,11 @@
-use crate::wire::{AuditScope, LockfileMode, NetworkMode};
+use crate::wire::{AuditScope, LockfileMode, NetworkMode, UpdateMode};
 
 use super::types::AgentKind;
 
 const LOCKFILE_MODE_COUNT: usize = 2;
 const NETWORK_MODE_COUNT: usize = 3;
 const AUDIT_SCOPE_COUNT: usize = 2;
+const UPDATE_MODE_COUNT: usize = 2;
 
 const YARN_BERRY_OFFLINE_ENV: &[(&str, &str)] = &[("YARN_ENABLE_NETWORK", "false")];
 
@@ -20,6 +21,7 @@ pub struct Adapter {
     pub restored_files: &'static [&'static str],
     install_table: [[&'static [&'static str]; NETWORK_MODE_COUNT]; LOCKFILE_MODE_COUNT],
     recover_table: [&'static [&'static str]; NETWORK_MODE_COUNT],
+    update_table: [[&'static [&'static str]; NETWORK_MODE_COUNT]; UPDATE_MODE_COUNT],
     audit_table: [Option<&'static [&'static str]>; AUDIT_SCOPE_COUNT],
     offline_env: &'static [(&'static str, &'static str)],
 }
@@ -64,6 +66,24 @@ impl Adapter {
         };
         (args, env)
     }
+
+    /// Resolve static CLI arguments and environment overrides for a dependency update
+    /// invocation in O(1) time with zero heap allocation.
+    pub const fn resolve_update_args(
+        &self,
+        mode: UpdateMode,
+        network_mode: NetworkMode,
+    ) -> (
+        &'static [&'static str],
+        &'static [(&'static str, &'static str)],
+    ) {
+        let args = self.update_table[mode.index()][network_mode.index()];
+        let env = match network_mode {
+            NetworkMode::Offline => self.offline_env,
+            NetworkMode::Online | NetworkMode::PreferOffline => &[],
+        };
+        (args, env)
+    }
 }
 
 pub const NPM_ADAPTER: Adapter = Adapter {
@@ -89,6 +109,24 @@ pub const NPM_ADAPTER: Adapter = Adapter {
         &["install", "--no-audit", "--no-fund", "--prefer-offline"],
         &["install", "--no-audit", "--no-fund", "--prefer-offline"],
         &["install", "--no-audit", "--no-fund", "--offline"],
+    ],
+    update_table: [
+        [
+            &["update", "--no-audit", "--no-fund"],
+            &["update", "--no-audit", "--no-fund", "--prefer-offline"],
+            &["update", "--no-audit", "--no-fund", "--offline"],
+        ],
+        [
+            &["update", "--no-audit", "--no-fund", "--save"],
+            &[
+                "update",
+                "--no-audit",
+                "--no-fund",
+                "--save",
+                "--prefer-offline",
+            ],
+            &["update", "--no-audit", "--no-fund", "--save", "--offline"],
+        ],
     ],
     audit_table: [
         Some(&["audit", "--json"]),
@@ -177,6 +215,32 @@ pub const PNPM_ADAPTER: Adapter = Adapter {
             "--config.optimisticRepeatInstall=false",
         ],
     ],
+    update_table: [
+        [
+            &["update", "--config.confirmModulesPurge=false"],
+            &[
+                "update",
+                "--config.confirmModulesPurge=false",
+                "--prefer-offline",
+            ],
+            &["update", "--config.confirmModulesPurge=false", "--offline"],
+        ],
+        [
+            &["update", "--latest", "--config.confirmModulesPurge=false"],
+            &[
+                "update",
+                "--latest",
+                "--config.confirmModulesPurge=false",
+                "--prefer-offline",
+            ],
+            &[
+                "update",
+                "--latest",
+                "--config.confirmModulesPurge=false",
+                "--offline",
+            ],
+        ],
+    ],
     audit_table: [
         Some(&["audit", "--json"]),
         Some(&["audit", "--json", "--prod"]),
@@ -238,6 +302,23 @@ pub const YARN_CLASSIC_ADAPTER: Adapter = Adapter {
             "--offline",
         ],
     ],
+    update_table: [
+        [
+            &["upgrade", "--non-interactive"],
+            &["upgrade", "--non-interactive", "--prefer-offline"],
+            &["upgrade", "--non-interactive", "--offline"],
+        ],
+        [
+            &["upgrade", "--non-interactive", "--latest"],
+            &[
+                "upgrade",
+                "--non-interactive",
+                "--latest",
+                "--prefer-offline",
+            ],
+            &["upgrade", "--non-interactive", "--latest", "--offline"],
+        ],
+    ],
     audit_table: [
         Some(&["audit", "--json"]),
         Some(&["audit", "--json", "--groups", "dependencies"]),
@@ -268,6 +349,10 @@ pub const YARN_BERRY_ADAPTER: Adapter = Adapter {
         &["install", "--immutable"],
         &["install", "--immutable"],
         &["install", "--immutable"],
+    ],
+    update_table: [
+        [&["up", "-R"], &["up", "-R"], &["up", "-R"]],
+        [&["up"], &["up"], &["up"]],
     ],
     audit_table: [
         Some(&["npm", "audit", "--json"]),
