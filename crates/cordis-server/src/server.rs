@@ -40,6 +40,7 @@ use crate::events::{
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
 };
 use crate::health::{HealthIndicatorFn, HealthRegistry, encode_health_report};
+use crate::inject::{InjectRequest, InjectResponse};
 use crate::listen::{BindError, bind_port_range};
 use crate::openapi::{OpenApiInfo, build_openapi_document_bytes};
 use crate::protocol::{
@@ -49,6 +50,7 @@ use crate::protocol::{
 };
 use crate::route::{CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath, is_encoded};
 use crate::schema::{CompiledRouteSchema, RouteSchema};
+use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::{WasmPluginHandler, decode_response_envelope, encode_request_envelope};
 use crate::websocket::{
     ServerWebSocket, WsConfig, accept_ntex_websocket_with_shutdown, write_upgrade_rejection,
@@ -974,16 +976,15 @@ impl Service for Server {
 }
 
 impl Server {
-    /// Creates a new [`Server`], registers it as `"std:server"` on `ctx`,
-    /// binds the TCP listener across `config.port..=config.max_port`,
-    /// starts `ntex::web::HttpServer`, and hooks graceful shutdown to `ctx.fiber()`.
-    pub async fn start(ctx: &Context, mut config: ServerConfig) -> Result<Self, ServerError> {
+    fn init_state_and_dispatcher(
+        ctx: &Context,
+        mut config: ServerConfig,
+        bound_port: u16,
+    ) -> Result<(Arc<ServerState>, Self), ServerError> {
         if let Some(ref mut public_url) = config.public_url {
             *public_url = trim_trailing_slashes(public_url);
         }
 
-        let (listener, bound_port) = bind_port_range(&config.host, config.port, config.max_port)
-            .map_err(bind_to_server_err)?;
         let worker_count = resolve_worker_count(config.workers);
         let initial_host = config.host.clone();
 
@@ -1181,6 +1182,61 @@ impl Server {
             EventOptions::default(),
         )?;
 
+        Ok((state, server))
+    }
+
+    fn provide_and_attach_shutdown(ctx: &Context, server: &Self) -> Result<(), ServerError> {
+        ctx.provide::<Server>(Arc::new(server.clone()))?;
+
+        let close_server = server.clone();
+        ctx.effect(
+            move || {
+                Ok(EffectOutput::async_disposer(move || {
+                    let srv = close_server.clone();
+                    Box::pin(async move {
+                        srv.close().await;
+                        Ok(())
+                    })
+                }))
+            },
+            Some("std:server"),
+        )?;
+        Ok(())
+    }
+
+    /// Creates a socketless in-memory [`Server`] registered as `"std:server"` on `ctx` without
+    /// binding any TCP port or spawning `ntex` worker threads.
+    ///
+    /// Use [`Server::inject`] to dispatch HTTP requests directly through the full middleware,
+    /// routing, compression, error, and hook pipeline in unit and integration tests.
+    pub fn new_in_memory(ctx: &Context, config: ServerConfig) -> Result<Self, ServerError> {
+        let port = config.port;
+        let (_state, server) = Self::init_state_and_dispatcher(ctx, config, port)?;
+        Self::provide_and_attach_shutdown(ctx, &server)?;
+        Ok(server)
+    }
+
+    /// Dispatches an in-memory [`InjectRequest`] directly through the server's HTTP pipeline
+    /// without opening a TCP socket or traversing the network stack.
+    pub async fn inject(&self, req: InjectRequest) -> InjectResponse {
+        handle_inject_request(Arc::clone(&self.state), req).await
+    }
+
+    /// Creates a new [`Server`], registers it as `"std:server"` on `ctx`,
+    /// binds the TCP listener across `config.port..=config.max_port`,
+    /// starts `ntex::web::HttpServer`, and hooks graceful shutdown to `ctx.fiber()`.
+    pub async fn start(ctx: &Context, config: ServerConfig) -> Result<Self, ServerError> {
+        let ntex_tls_cfg = config
+            .tls
+            .as_ref()
+            .map(build_ntex_tls_server_config)
+            .transpose()?;
+
+        let (listener, bound_port) = bind_port_range(&config.host, config.port, config.max_port)
+            .map_err(bind_to_server_err)?;
+        let worker_count = resolve_worker_count(config.workers);
+        let (state, server) = Self::init_state_and_dispatcher(ctx, config, bound_port)?;
+
         // Launch ntex::web::HttpServer on a dedicated ntex System thread.
         let (ready_tx, ready_rx) =
             oneshot::channel::<Result<(ntex::server::Server, ntex::rt::System), String>>();
@@ -1259,7 +1315,16 @@ impl Server {
                     if max_connections > 0 {
                         server_builder = server_builder.max_connections(max_connections);
                     }
-                    let srv = match server_builder.listen(listener, shared_cfg) {
+                    let listen_result = match ntex_tls_cfg.as_ref() {
+                        Some(tls_cfg) => server_builder.listen_tls(
+                            listener,
+                            tls_cfg,
+                            ntex::tls::Rustls,
+                            shared_cfg,
+                        ),
+                        None => server_builder.listen(listener, shared_cfg),
+                    };
+                    let srv = match listen_result {
                         Ok(builder) => builder.run(),
                         Err(err) => {
                             let _ = ready_tx.send(Err(err.to_string()));
@@ -1286,22 +1351,7 @@ impl Server {
             thread: Some(thread),
         });
 
-        // Provide `std:server` service on `ctx` and attach async shutdown disposer to `ctx.fiber()`.
-        ctx.provide::<Server>(Arc::new(server.clone()))?;
-
-        let close_server = server.clone();
-        ctx.effect(
-            move || {
-                Ok(EffectOutput::async_disposer(move || {
-                    let srv = close_server.clone();
-                    Box::pin(async move {
-                        srv.close().await;
-                        Ok(())
-                    })
-                }))
-            },
-            Some("std:server"),
-        )?;
+        Self::provide_and_attach_shutdown(ctx, &server)?;
 
         Ok(server)
     }
@@ -1417,10 +1467,17 @@ impl Server {
         };
         let authority = format_host(&host);
         let port = self.port();
-        let root = match port {
-            80 => format!("http://{authority}"),
-            443 => format!("https://{authority}"),
-            _ => format!("http://{authority}:{port}"),
+        let root = if self.state.config.tls.is_some() {
+            match port {
+                443 => format!("https://{authority}"),
+                _ => format!("https://{authority}:{port}"),
+            }
+        } else {
+            match port {
+                80 => format!("http://{authority}"),
+                443 => format!("https://{authority}"),
+                _ => format!("http://{authority}:{port}"),
+            }
         };
         format!("{root}{path_prefix}")
     }
@@ -2875,6 +2932,333 @@ async fn handle_readiness_probe(state: Arc<ServerState>, ntex_req: HttpRequest) 
             true,
         )
     }
+}
+
+fn headers_byte_len(headers: &Headers) -> usize {
+    let mut total = 0usize;
+    for (k, v) in headers.iter() {
+        total = total.saturating_add(k.len() + v.len() + 4);
+    }
+    total
+}
+
+fn build_inject_probe_response(
+    state: &ServerState,
+    method: &str,
+    accept: Option<&str>,
+    status: u16,
+    report: &HealthReport,
+    force_close: bool,
+) -> InjectResponse {
+    let (content_type, body) = encode_health_report(report, accept);
+    let mut headers = Headers::new();
+    headers.set("content-type", content_type);
+    headers.set("cache-control", "no-store");
+    if force_close {
+        headers.set("connection", "close");
+    }
+    apply_security_headers(&state.config.security_headers, &mut headers);
+    let final_body = if method == "HEAD" {
+        headers.set("content-length", body.len().to_string());
+        Vec::new()
+    } else {
+        body
+    };
+    InjectResponse::new(
+        status,
+        default_status_message(status).to_owned(),
+        headers,
+        final_body,
+    )
+}
+
+async fn handle_inject_request(
+    state: Arc<ServerState>,
+    inject_req: InjectRequest,
+) -> InjectResponse {
+    let _guard = ActiveRequestGuard::new(Arc::clone(&state));
+    let started = Instant::now();
+
+    let (method, url, headers, body) = inject_req.into_parts();
+    let path = url
+        .split_once('?')
+        .map_or(url.as_str(), |(p, _)| p)
+        .to_owned();
+    let is_head = method == "HEAD";
+    let header_bytes = headers_byte_len(&headers);
+    let accept_encoding = headers.get("accept-encoding");
+    let (req_id, req_id_header) = state.resolve_request_id(&headers);
+    let body_limit = state.config.body_limit;
+
+    if state.config.health.enabled {
+        let liveness_path = state.config.health.liveness_path.trim();
+        let readiness_path = state.config.health.readiness_path.trim();
+        if !liveness_path.is_empty() && path == liveness_path {
+            let resp = if method != "GET" && method != "HEAD" {
+                let mut h = Headers::new();
+                h.set("allow", "GET, HEAD");
+                apply_security_headers(&state.config.security_headers, &mut h);
+                InjectResponse::new(405, default_status_message(405).to_owned(), h, Vec::new())
+            } else {
+                let report = HealthReport {
+                    status: HealthStatus::Ok,
+                    indicators: Vec::new(),
+                };
+                build_inject_probe_response(
+                    &state,
+                    &method,
+                    headers.get("accept").as_deref(),
+                    200,
+                    &report,
+                    false,
+                )
+            };
+            return resp;
+        }
+        if !readiness_path.is_empty() && readiness_path != liveness_path && path == readiness_path {
+            let resp = if method != "GET" && method != "HEAD" {
+                let mut h = Headers::new();
+                h.set("allow", "GET, HEAD");
+                apply_security_headers(&state.config.security_headers, &mut h);
+                InjectResponse::new(405, default_status_message(405).to_owned(), h, Vec::new())
+            } else if state.closing.load(Ordering::SeqCst) {
+                let report = HealthReport {
+                    status: HealthStatus::Draining,
+                    indicators: Vec::new(),
+                };
+                build_inject_probe_response(
+                    &state,
+                    &method,
+                    headers.get("accept").as_deref(),
+                    503,
+                    &report,
+                    true,
+                )
+            } else {
+                let report = state
+                    .health_registry
+                    .evaluate_all(state.config.health.indicator_timeout_ms)
+                    .await;
+                let (status, force_close) = if report.status == HealthStatus::Ok {
+                    (200, false)
+                } else {
+                    (503, true)
+                };
+                build_inject_probe_response(
+                    &state,
+                    &method,
+                    headers.get("accept").as_deref(),
+                    status,
+                    &report,
+                    force_close,
+                )
+            };
+            return resp;
+        }
+    }
+
+    let res = Response::new();
+
+    if state.config.max_header_bytes > 0 && header_bytes > state.config.max_header_bytes {
+        let err = ServerError::from(
+            HttpError::new(431, Some("Request Header Fields Too Large"))
+                .with_code("REQUEST_HEADER_FIELDS_TOO_LARGE"),
+        );
+        let req =
+            Request::new(method.clone(), url, headers, None, body_limit).with_id(req_id.clone());
+        state.handle_error(&req, &err, &res);
+        let resp = build_inject_response(
+            &state,
+            &res,
+            is_head,
+            accept_encoding.as_deref(),
+            req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+        )
+        .await;
+        state.log_request(&RequestLogEntry {
+            req_id,
+            method,
+            path,
+            status: resp.status(),
+            latency: started.elapsed(),
+        });
+        return resp;
+    }
+
+    if state.closing.load(Ordering::SeqCst) && state.config.return_503_on_closing {
+        res.set_status(503);
+        res.set_status_text("Service Unavailable");
+        res.set_header("connection", "close");
+        let resp = build_inject_response(
+            &state,
+            &res,
+            is_head,
+            accept_encoding.as_deref(),
+            req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+        )
+        .await;
+        state.log_request(&RequestLogEntry {
+            req_id,
+            method,
+            path,
+            status: resp.status(),
+            latency: started.elapsed(),
+        });
+        return resp;
+    }
+
+    let req = Request::new(method.clone(), url, headers, body, body_limit).with_id(req_id.clone());
+    let request_timeout_ms = state.config.request_timeout_ms;
+    if request_timeout_ms > 0 {
+        if tokio::time::timeout(
+            Duration::from_millis(request_timeout_ms),
+            dispatch_http_request(&state, &req, &res),
+        )
+        .await
+        .is_err()
+        {
+            res.reset();
+            let err = ServerError::from(
+                HttpError::new(504, Some("Gateway Timeout")).with_code("GATEWAY_TIMEOUT"),
+            );
+            handle_request_error(&state, &req, &res, err).await;
+        }
+    } else {
+        dispatch_http_request(&state, &req, &res).await;
+    }
+
+    let resp = build_inject_response(
+        &state,
+        &res,
+        is_head,
+        accept_encoding.as_deref(),
+        req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+    )
+    .await;
+    let status = resp.status();
+    let latency = started.elapsed();
+    state.log_request(&RequestLogEntry {
+        req_id: req_id.clone(),
+        method: method.clone(),
+        path: path.clone(),
+        status,
+        latency,
+    });
+    if let Some(hooks) = res.matched_hooks()
+        && !hooks.on_response.is_empty()
+    {
+        let info = ResponseHookInfo {
+            req_id,
+            method,
+            path,
+            status,
+            latency,
+            route: res.matched_route(),
+        };
+        for hook in &hooks.on_response {
+            hook(info.clone()).await;
+        }
+    }
+    resp
+}
+
+async fn build_inject_response(
+    state: &ServerState,
+    res: &Response,
+    is_head: bool,
+    accept_encoding: Option<&str>,
+    request_id_header: Option<(&str, &str)>,
+) -> InjectResponse {
+    let (status, status_text, mut headers, raw_body, compression_override) = res.take_raw_parts();
+    if let Some((header_name, req_id)) = request_id_header
+        && !headers.has(header_name)
+    {
+        headers.set(header_name, req_id);
+    }
+    apply_security_headers(&state.config.security_headers, &mut headers);
+
+    if is_head {
+        let explicit_len = headers
+            .get("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if explicit_len.is_none()
+            && let ResponseBody::Bytes(ref b) = raw_body
+            && !b.is_empty()
+            && status >= 200
+            && !matches!(status, 204 | 304)
+        {
+            headers.set("content-length", b.len().to_string());
+        }
+        drop(raw_body);
+        return InjectResponse::new(status, status_text, headers, Vec::new());
+    }
+
+    let body = match raw_body {
+        ResponseBody::Empty => FinalizedBody::Empty,
+        ResponseBody::Bytes(b) if b.is_empty() => FinalizedBody::Empty,
+        ResponseBody::Bytes(b) => FinalizedBody::Bytes(b),
+        ResponseBody::Stream(tee) => tee.into_body().await,
+    };
+
+    let known_len = match &body {
+        FinalizedBody::Empty => Some(0),
+        FinalizedBody::Bytes(b) => Some(b.len() as u64),
+        FinalizedBody::Stream(_) => headers
+            .get("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok()),
+    };
+
+    let comp_cfg = state
+        .config
+        .compression
+        .resolve(compression_override.as_ref());
+    let chosen_encoding = if matches!(body, FinalizedBody::Empty) {
+        None
+    } else {
+        select_compression(
+            &comp_cfg,
+            false,
+            status,
+            accept_encoding,
+            &headers,
+            known_len,
+        )
+    };
+
+    let final_body = match (body, chosen_encoding) {
+        (FinalizedBody::Bytes(raw), Some(encoding)) => {
+            let raw_bytes = Bytes::from(raw);
+            match compress_bytes_async(encoding, raw_bytes.clone()).await {
+                Ok(compressed) => {
+                    apply_compression_headers(&mut headers, encoding);
+                    FinalizedBody::Bytes(compressed)
+                }
+                Err(_) => FinalizedBody::Bytes(raw_bytes.to_vec()),
+            }
+        }
+        (FinalizedBody::Stream(stream), Some(encoding)) => {
+            apply_compression_headers(&mut headers, encoding);
+            FinalizedBody::Stream(compress_stream(encoding, stream))
+        }
+        (other, _) => other,
+    };
+
+    let bytes = match final_body {
+        FinalizedBody::Empty => Vec::new(),
+        FinalizedBody::Bytes(b) => b,
+        FinalizedBody::Stream(mut stream) => {
+            let mut out = Vec::new();
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(chunk) => out.extend_from_slice(&chunk),
+                    Err(_) => break,
+                }
+            }
+            out
+        }
+    };
+
+    InjectResponse::new(status, status_text, headers, bytes)
 }
 
 async fn handle_ntex_request(

@@ -502,6 +502,99 @@ impl ProblemDetails {
     }
 }
 
+/// Inbound TLS configuration for [`crate::Server`], serializable via `postcard`.
+///
+/// Defaults to post-quantum hybrid key exchange (`X25519MLKEM768`) with classical fallback
+/// (`X25519`, `secp256r1`, `secp384r1`) via `rustls` + `aws-lc-rs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerTlsConfig {
+    /// PEM-encoded leaf certificate followed by any intermediate CA certificates.
+    pub cert_chain_pem: Option<Vec<u8>>,
+    /// PEM-encoded private key (PKCS#8, PKCS#1 RSA, or SEC1 EC).
+    pub private_key_pem: Option<Vec<u8>>,
+    /// DER-encoded certificate chain (leaf first), used when `cert_chain_pem` is `None`.
+    pub cert_chain_der: Vec<Vec<u8>>,
+    /// DER-encoded private key (PKCS#8, PKCS#1, or SEC1), used when `private_key_pem` is `None`.
+    pub private_key_der: Option<Vec<u8>>,
+    /// Optional PEM-encoded CA certificates for verifying client certificates (mTLS).
+    pub client_ca_pem: Vec<Vec<u8>>,
+    /// Optional DER-encoded CA certificates for verifying client certificates (mTLS).
+    pub client_ca_der: Vec<Vec<u8>>,
+    /// Whether to require a valid client certificate when client CAs are configured.
+    /// Defaults to `false` (optional client auth if `client_ca_*` is non-empty).
+    pub require_client_cert: bool,
+    /// ALPN protocol identifiers advertised by the server.
+    /// Empty defaults to `["h2", "http/1.1"]`.
+    pub alpn_protocols: Vec<Vec<u8>>,
+    /// When `true`, restricts TLS handshakes to TLS 1.3 with post-quantum hybrid key exchange
+    /// (`X25519MLKEM768`) only, rejecting classical-only clients. Defaults to `false`.
+    pub require_pq_kex: bool,
+}
+
+impl ServerTlsConfig {
+    /// Creates a [`ServerTlsConfig`] from PEM-encoded certificate chain and private key bytes.
+    pub fn from_pem(
+        cert_chain_pem: impl Into<Vec<u8>>,
+        private_key_pem: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            cert_chain_pem: Some(cert_chain_pem.into()),
+            private_key_pem: Some(private_key_pem.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a [`ServerTlsConfig`] from DER-encoded certificate chain and private key bytes.
+    pub fn from_der(cert_chain_der: Vec<Vec<u8>>, private_key_der: impl Into<Vec<u8>>) -> Self {
+        Self {
+            cert_chain_der,
+            private_key_der: Some(private_key_der.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Appends a PEM-encoded client CA certificate for mTLS verification.
+    pub fn with_client_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.client_ca_pem.push(pem.into());
+        self
+    }
+
+    /// Appends a DER-encoded client CA certificate for mTLS verification.
+    pub fn with_client_ca_der(mut self, der: impl Into<Vec<u8>>) -> Self {
+        self.client_ca_der.push(der.into());
+        self
+    }
+
+    /// Sets whether a client certificate is mandatory when client CAs are configured.
+    pub fn with_require_client_cert(mut self, require: bool) -> Self {
+        self.require_client_cert = require;
+        self
+    }
+
+    /// Overrides advertised ALPN protocols (e.g. `[b"http/1.1".to_vec()]`).
+    pub fn with_alpn_protocols(mut self, protocols: Vec<Vec<u8>>) -> Self {
+        self.alpn_protocols = protocols;
+        self
+    }
+
+    /// Enables or disables strict post-quantum key exchange (`X25519MLKEM768` + TLS 1.3 only).
+    pub fn with_require_pq_kex(mut self, require: bool) -> Self {
+        self.require_pq_kex = require;
+        self
+    }
+
+    /// Serializes this TLS config to binary `postcard` format.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        cordis_core::encode_postcard(self)
+    }
+
+    /// Deserializes a [`ServerTlsConfig`] from binary `postcard` bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        cordis_core::decode_postcard(bytes)
+    }
+}
+
 /// Configuration for [`crate::Server`], serializable via `postcard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -556,6 +649,8 @@ pub struct ServerConfig {
     pub health: HealthProbeConfig,
     /// Wire error response format (`Legacy` default, or RFC 9457 `ProblemDetails`).
     pub error_format: ErrorFormat,
+    /// Optional inbound TLS configuration (enables HTTPS and WSS with post-quantum hybrid key exchange).
+    pub tls: Option<ServerTlsConfig>,
 }
 
 impl Default for ServerConfig {
@@ -583,6 +678,7 @@ impl Default for ServerConfig {
             security_headers: SecurityHeadersConfig::default(),
             health: HealthProbeConfig::default(),
             error_format: ErrorFormat::Legacy,
+            tls: None,
         }
     }
 }
@@ -638,6 +734,12 @@ impl ServerConfig {
     /// Configures the wire error response format (`Legacy` or RFC 9457 `ProblemDetails`).
     pub fn with_error_format(mut self, format: ErrorFormat) -> Self {
         self.error_format = format;
+        self
+    }
+
+    /// Configures inbound TLS for HTTPS and WSS connections.
+    pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
+        self.tls = Some(tls);
         self
     }
 

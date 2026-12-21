@@ -20,6 +20,14 @@ use crate::error::HttpError;
 
 type CloseListener = Box<dyn FnOnce() + Send + 'static>;
 pub type WsRecvFuture = Pin<Box<dyn Future<Output = Option<Result<WsMessage, HttpError>>> + Send>>;
+pub type WsReadyFuture = Pin<Box<dyn Future<Output = Result<WsOpenInfo, HttpError>> + Send>>;
+
+/// Metadata resolved once a WebSocket opening handshake (`101 Switching Protocols`) succeeds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WsOpenInfo {
+    /// Negotiated `Sec-WebSocket-Protocol` response header value, if any.
+    pub protocol: Option<String>,
+}
 
 /// Controller that can cancel an associated [`AbortSignal`], backed by `cordis-core`.
 #[derive(Clone, Default, Debug)]
@@ -120,6 +128,12 @@ pub struct WebSocketInit {
     pub protocols: Vec<String>,
     pub proxy: Option<ProxyDescriptor>,
     pub timeout: Option<u64>,
+    /// Optional maximum WebSocket frame/message payload size in bytes (`Some(0)` disables the limit;
+    /// `None` uses the transport default).
+    pub max_payload: Option<usize>,
+    /// Optional bounded capacity for incoming/outgoing WebSocket message channels
+    /// (`None` uses the transport default).
+    pub channel_capacity: Option<usize>,
 }
 
 /// Payload for the `http/fetch` async cascade event.
@@ -163,6 +177,11 @@ pub trait WsHandleBackend: Send + Sync + 'static {
     fn is_closed(&self) -> bool;
     fn close_info(&self) -> Option<(u16, String)>;
     fn recv_box(&self) -> WsRecvFuture;
+    /// Resolves when the WebSocket opening handshake succeeds (returning negotiated metadata)
+    /// or fails with a typed [`HttpError`].
+    fn ready_box(&self) -> WsReadyFuture {
+        Box::pin(async { Ok(WsOpenInfo::default()) })
+    }
 }
 
 /// Context-scoped WebSocket client handle returned by `Http::ws()`.
@@ -192,6 +211,12 @@ impl ClientWebSocket {
     /// Creates a mock/in-memory [`ClientWebSocket`] for testing `http/websocket` listeners.
     pub fn mock() -> Self {
         Self::from_backend(Arc::new(MockWsBackend::default()))
+    }
+
+    /// Waits for the WebSocket opening handshake to complete, returning negotiated metadata
+    /// (such as `Sec-WebSocket-Protocol`) or the typed [`HttpError`] if the handshake failed.
+    pub async fn ready(&self) -> Result<WsOpenInfo, HttpError> {
+        self.backend.ready_box().await
     }
 
     /// Sends a WebSocket message.

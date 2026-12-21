@@ -81,17 +81,20 @@ mod native {
     use futures_util::{StreamExt, stream};
     use ntex::client::error::{ClientError, ConnectError as NtexClientConnectError};
     use ntex::client::{Client, ClientConfig};
+    use ntex::connect::rustls::TlsConnector as RustlsTlsConnector;
     use ntex::connect::{Connect, ConnectError};
     use ntex::http::Method;
-    use ntex::http::header::{HeaderName, HeaderValue};
+    use ntex::http::header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
     use ntex::io::{Base, Io, IoConfig};
     use ntex::service::{Ctx, Service};
     use ntex::time::Millis;
     use ntex::ws::{
         CloseCode, CloseReason, Frame, Item as WsContinuationItem, Message, WsClient,
         WsClientConfig, WsSink,
+        error::{ProtocolError, WsError},
     };
     use ntex::{Error as NtexError, SharedCfg};
+    use rustls::ClientConfig as RustlsClientConfig;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
     use tokio::sync::{Notify, mpsc, oneshot};
@@ -104,11 +107,13 @@ mod native {
     use crate::error::{HttpError, HttpErrorCode};
     use crate::events::{
         AbortSignal, ClientWebSocket, FetchInit, WebSocketInit, WsHandleBackend, WsMessage,
+        WsOpenInfo, WsReadyFuture,
     };
     use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
     use crate::socks::{
         ConnectTimeoutRegistry, DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS, ProxyConnector,
     };
+    use crate::tls::{HttpTlsConfig, build_rustls_client_config};
     use crate::wire::{
         MAX_HTTP1_HEADER_BYTES, MAX_HTTP1_HEADERS, MAX_HTTP1_LINE_BYTES, is_valid_http_field_value,
         is_valid_http_host, is_valid_http_token, is_valid_request_target, read_line_bounded,
@@ -347,21 +352,33 @@ mod native {
 
     /// Native HTTP and WebSocket transport backed by `ntex::client::Client` and `ntex::ws::WsClient`
     /// running on a sharded pool of `ntex::rt::System` worker threads, each with its own
-    /// `Client`, `ConnectTimeoutRegistry`, and 64-entry LRU proxy pool.
+    /// `Client`, `ConnectTimeoutRegistry`, and 64-entry LRU proxy pool sharing one pre-built
+    /// `Arc<rustls::ClientConfig>` (preferring post-quantum hybrid `X25519MLKEM768`).
     pub struct NtexHttpTransport {
         workers: Vec<mpsc::UnboundedSender<WorkerCmd>>,
         next_worker: AtomicUsize,
         closed: AtomicBool,
         threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+        http_tls: Arc<RustlsClientConfig>,
     }
 
     impl NtexHttpTransport {
         /// Creates a new [`NtexHttpTransport`] with the default worker count
-        /// (`available_parallelism().clamp(1, 16)`) and 64-entry per-worker LRU proxy cache.
+        /// (`available_parallelism().clamp(1, 16)`), 64-entry per-worker LRU proxy cache,
+        /// and default PQ-preferring TLS configuration.
         pub fn new() -> Self {
             Self::with_workers_and_proxy_cache_limit(
                 default_worker_count(),
                 PROXY_DISPATCHER_CACHE_LIMIT,
+            )
+        }
+
+        /// Creates a new [`NtexHttpTransport`] with a custom [`HttpTlsConfig`].
+        pub fn with_tls_config(tls: HttpTlsConfig) -> Result<Self, HttpError> {
+            Self::with_workers_proxy_cache_and_tls(
+                default_worker_count(),
+                PROXY_DISPATCHER_CACHE_LIMIT,
+                tls,
             )
         }
 
@@ -382,12 +399,33 @@ mod native {
             worker_count: usize,
             max_proxy_entries: usize,
         ) -> Self {
+            Self::with_workers_proxy_cache_and_tls(
+                worker_count,
+                max_proxy_entries,
+                HttpTlsConfig::default(),
+            )
+            .expect("default HttpTlsConfig must build valid rustls ClientConfig")
+        }
+
+        /// Creates a new [`NtexHttpTransport`] with explicit worker count, per-worker LRU proxy
+        /// cache capacity, and [`HttpTlsConfig`]. Constructs shared `Arc<rustls::ClientConfig>`
+        /// instances once and reuses them across all workers and requests.
+        pub fn with_workers_proxy_cache_and_tls(
+            worker_count: usize,
+            max_proxy_entries: usize,
+            tls: HttpTlsConfig,
+        ) -> Result<Self, HttpError> {
+            let http_tls =
+                build_rustls_client_config(&tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
+            let ws_tls = build_rustls_client_config(&tls, vec![b"http/1.1".to_vec()])?;
             let count = worker_count.clamp(MIN_WORKERS, MAX_WORKERS);
             let mut workers = Vec::with_capacity(count);
             let mut threads = Vec::with_capacity(count);
 
             for idx in 0..count {
                 let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCmd>();
+                let worker_http_tls = Arc::clone(&http_tls);
+                let worker_ws_tls = Arc::clone(&ws_tls);
                 let handle = std::thread::Builder::new()
                     .name(format!("cordis-http-ntex-{idx}"))
                     .spawn(move || {
@@ -397,10 +435,15 @@ mod native {
                         );
                         sys.block_on(async move {
                             let connect_timeouts = ConnectTimeoutRegistry::new();
+                            let direct_connector = DirectConnector {
+                                connect_timeouts: connect_timeouts.clone(),
+                            };
                             let default_client = Client::builder()
-                                .connector(DirectConnector {
-                                    connect_timeouts: connect_timeouts.clone(),
-                                })
+                                .connector(direct_connector.clone())
+                                .tls_connector(
+                                    RustlsTlsConnector::from(Arc::clone(&worker_http_tls))
+                                        .connector(direct_connector),
+                                )
                                 .build(build_shared_client_cfg("CORDIS-HTTP"));
                             let pool = Rc::new(RefCell::new(
                                 LruProxyPool::<CachedProxyClient>::with_capacity(max_proxy_entries),
@@ -417,11 +460,13 @@ mod native {
                                         let default_client = default_client.clone();
                                         let pool = Rc::clone(&pool);
                                         let connect_timeouts = connect_timeouts.clone();
+                                        let http_tls = Arc::clone(&worker_http_tls);
                                         ntex::rt::spawn(async move {
                                             let res = execute_fetch(
                                                 &default_client,
                                                 &pool,
                                                 &connect_timeouts,
+                                                &http_tls,
                                                 url,
                                                 init,
                                                 scope,
@@ -440,10 +485,14 @@ mod native {
                                     } => {
                                         let pool = Rc::clone(&pool);
                                         let connect_timeouts = connect_timeouts.clone();
+                                        let http_tls = Arc::clone(&worker_http_tls);
+                                        let ws_tls = Arc::clone(&worker_ws_tls);
                                         ntex::rt::spawn(async move {
                                             execute_websocket(
                                                 &pool,
                                                 &connect_timeouts,
+                                                &http_tls,
+                                                &ws_tls,
                                                 url,
                                                 init,
                                                 scope,
@@ -481,12 +530,19 @@ mod native {
                 threads.push(handle);
             }
 
-            Self {
+            Ok(Self {
                 workers,
                 next_worker: AtomicUsize::new(0),
                 closed: AtomicBool::new(false),
                 threads: Mutex::new(threads),
-            }
+                http_tls,
+            })
+        }
+
+        /// Returns the shared `Arc<rustls::ClientConfig>` used by this transport.
+        #[inline]
+        pub fn tls_client_config(&self) -> &Arc<RustlsClientConfig> {
+            &self.http_tls
         }
 
         /// Returns the number of sharded `ntex` worker threads in this transport pool.
@@ -575,6 +631,7 @@ mod native {
     fn build_cached_proxy_client(
         proxy: &ProxyDescriptor,
         connect_timeouts: &ConnectTimeoutRegistry,
+        http_tls: &Arc<RustlsClientConfig>,
     ) -> Result<CachedProxyClient, HttpError> {
         match proxy {
             ProxyDescriptor::Http { url } => {
@@ -588,7 +645,12 @@ mod native {
                     HttpError::config_error(format!("invalid HTTP proxy URL: {e}")).with_cause(e)
                 })?;
                 let cfg = build_shared_client_cfg("CORDIS-HTTP-PROXY");
-                let client = Client::builder().connector(connector.clone()).build(cfg);
+                let client = Client::builder()
+                    .connector(connector.clone())
+                    .tls_connector(
+                        RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector.clone()),
+                    )
+                    .build(cfg);
                 Ok(CachedProxyClient {
                     client,
                     connector,
@@ -599,7 +661,12 @@ mod native {
                 let connector = ProxyConnector::socks(socks.clone())
                     .with_connect_timeouts(connect_timeouts.clone());
                 let cfg = build_shared_client_cfg("CORDIS-SOCKS-PROXY");
-                let client = Client::builder().connector(connector.clone()).build(cfg);
+                let client = Client::builder()
+                    .connector(connector.clone())
+                    .tls_connector(
+                        RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector.clone()),
+                    )
+                    .build(cfg);
                 Ok(CachedProxyClient {
                     client,
                     connector,
@@ -616,6 +683,7 @@ mod native {
         default_client: &Client,
         pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
         connect_timeouts: &ConnectTimeoutRegistry,
+        http_tls: &Arc<RustlsClientConfig>,
         mut url: Url,
         mut init: FetchInit,
         scope: Option<HttpProxyScope>,
@@ -628,6 +696,7 @@ mod native {
                 default_client,
                 pool,
                 connect_timeouts,
+                http_tls,
                 url.clone(),
                 init.clone(),
                 scope.clone(),
@@ -723,6 +792,7 @@ mod native {
         default_client: &Client,
         pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
         connect_timeouts: &ConnectTimeoutRegistry,
+        http_tls: &Arc<RustlsClientConfig>,
         url: Url,
         init: FetchInit,
         scope: Option<HttpProxyScope>,
@@ -745,7 +815,13 @@ mod native {
                 let entry = p.get_or_insert_with(
                     init.proxy.as_ref().unwrap(),
                     scope.as_ref(),
-                    || build_cached_proxy_client(init.proxy.as_ref().unwrap(), connect_timeouts),
+                    || {
+                        build_cached_proxy_client(
+                            init.proxy.as_ref().unwrap(),
+                            connect_timeouts,
+                            http_tls,
+                        )
+                    },
                     |evicted| evicted.close(),
                 )?;
                 entry.http_forward.clone().unwrap()
@@ -758,7 +834,7 @@ mod native {
             let entry = p.get_or_insert_with(
                 proxy,
                 scope.as_ref(),
-                || build_cached_proxy_client(proxy, connect_timeouts),
+                || build_cached_proxy_client(proxy, connect_timeouts, http_tls),
                 |evicted| evicted.close(),
             )?;
             entry.client.clone()
@@ -1728,6 +1804,8 @@ mod native {
         closed: AtomicBool,
         close_info: Mutex<Option<(u16, String)>>,
         close_notify: Notify,
+        ready_result: Mutex<Option<Result<WsOpenInfo, HttpError>>>,
+        ready_notify: Notify,
     }
 
     impl NtexWsState {
@@ -1737,6 +1815,15 @@ mod native {
 
         fn close_info(&self) -> Option<(u16, String)> {
             lock(&self.close_info).clone()
+        }
+
+        fn set_ready(&self, result: Result<WsOpenInfo, HttpError>) {
+            let mut guard = lock(&self.ready_result);
+            if guard.is_none() {
+                *guard = Some(result);
+                drop(guard);
+                self.ready_notify.notify_waiters();
+            }
         }
     }
 
@@ -1798,6 +1885,22 @@ mod native {
             Box::pin(async move {
                 let mut guard = rx.lock().await;
                 guard.recv().await
+            })
+        }
+
+        fn ready_box(&self) -> WsReadyFuture {
+            let state = Arc::clone(&self.state);
+            Box::pin(async move {
+                loop {
+                    let notified = state.ready_notify.notified();
+                    if let Some(res) = lock(&state.ready_result).clone() {
+                        return res;
+                    }
+                    if state.is_closed() {
+                        return Err(HttpError::config_error("WebSocket closed before handshake"));
+                    }
+                    notified.await;
+                }
             })
         }
     }
@@ -1913,12 +2016,22 @@ mod native {
             proxy_scope: Option<HttpProxyScope>,
         ) -> Result<ClientWebSocket, HttpError> {
             let _ = validate_request_headers(&init.headers)?;
-            let (cmd_tx, cmd_rx) = mpsc::channel(WS_OUTGOING_CHANNEL_CAPACITY);
-            let (in_tx, in_rx) = mpsc::channel(WS_INCOMING_CHANNEL_CAPACITY);
+            let out_cap = init
+                .channel_capacity
+                .filter(|&c| c > 0)
+                .unwrap_or(WS_OUTGOING_CHANNEL_CAPACITY);
+            let in_cap = init
+                .channel_capacity
+                .filter(|&c| c > 0)
+                .unwrap_or(WS_INCOMING_CHANNEL_CAPACITY);
+            let (cmd_tx, cmd_rx) = mpsc::channel(out_cap);
+            let (in_tx, in_rx) = mpsc::channel(in_cap);
             let state = Arc::new(NtexWsState {
                 closed: AtomicBool::new(false),
                 close_info: Mutex::new(None),
                 close_notify: Notify::new(),
+                ready_result: Mutex::new(None),
+                ready_notify: Notify::new(),
             });
             let handle = Arc::new(NtexWsHandle {
                 state: Arc::clone(&state),
@@ -1943,6 +2056,8 @@ mod native {
     async fn execute_websocket(
         pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
         connect_timeouts: &ConnectTimeoutRegistry,
+        http_tls: &Arc<RustlsClientConfig>,
+        ws_tls: &Arc<RustlsClientConfig>,
         url: Url,
         init: WebSocketInit,
         scope: Option<HttpProxyScope>,
@@ -1952,16 +2067,26 @@ mod native {
     ) {
         if in_tx.is_closed() && !state.is_closed() {
             state.closed.store(true, Ordering::SeqCst);
+            state.set_ready(Err(HttpError::config_error(
+                "WebSocket dropped before handshake",
+            )));
             return;
         }
         if let Err(err) = validate_request_headers(&init.headers) {
             state.closed.store(true, Ordering::SeqCst);
+            state.set_ready(Err(err.clone()));
             let _ = in_tx.send(Err(err)).await;
             return;
         }
 
+        let effective_max_payload = match init.max_payload {
+            Some(0) => usize::MAX,
+            Some(limit) => limit,
+            None => MAX_WS_CONTINUATION_BYTES,
+        };
         let mut ws_cfg = WsClientConfig::new()
-            .set_max_message_size(MAX_WS_CONTINUATION_BYTES)
+            .set_max_frame_size(effective_max_payload)
+            .set_max_message_size(effective_max_payload)
             .set_close_timeout(millis_from_u64(WS_CLOSE_HANDSHAKE_TIMEOUT_MS));
         if init.timeout.is_some() {
             // Let `tokio::time::timeout` (and `connect_timeouts` for proxy handshakes)
@@ -1979,30 +2104,30 @@ mod native {
             let name = match HeaderName::from_str(k) {
                 Ok(n) => n,
                 Err(_) => {
+                    let err = HttpError::config_error("invalid HTTP header name");
                     state.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx
-                        .send(Err(HttpError::config_error("invalid HTTP header name")))
-                        .await;
+                    state.set_ready(Err(err.clone()));
+                    let _ = in_tx.send(Err(err)).await;
                     return;
                 }
             };
             let val = match HeaderValue::from_str(&joined) {
                 Ok(v) => v,
                 Err(_) => {
+                    let err = HttpError::config_error("invalid HTTP header value");
                     state.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx
-                        .send(Err(HttpError::config_error("invalid HTTP header value")))
-                        .await;
+                    state.set_ready(Err(err.clone()));
+                    let _ = in_tx.send(Err(err)).await;
                     return;
                 }
             };
             match ws_cfg.set_header(name, val) {
                 Ok(next_cfg) => ws_cfg = next_cfg,
                 Err(err) => {
+                    let http_err = HttpError::config_error(err.to_string());
                     state.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx
-                        .send(Err(HttpError::config_error(err.to_string())))
-                        .await;
+                    state.set_ready(Err(http_err.clone()));
+                    let _ = in_tx.send(Err(http_err)).await;
                     return;
                 }
             }
@@ -2011,10 +2136,10 @@ mod native {
             match ws_cfg.set_protocols(init.protocols.iter().map(String::as_str)) {
                 Ok(next_cfg) => ws_cfg = next_cfg,
                 Err(err) => {
+                    let http_err = HttpError::config_error(err.to_string());
                     state.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx
-                        .send(Err(HttpError::config_error(err.to_string())))
-                        .await;
+                    state.set_ready(Err(http_err.clone()));
+                    let _ = in_tx.send(Err(http_err)).await;
                     return;
                 }
             }
@@ -2055,44 +2180,80 @@ mod native {
             }
         };
 
+        let is_tls = matches!(url.scheme(), "wss" | "https");
         let connect_result = if let Some(ref proxy) = init.proxy {
             let connector_res = {
                 let mut p = pool.borrow_mut();
                 p.get_or_insert_with(
                     proxy,
                     scope.as_ref(),
-                    || build_cached_proxy_client(proxy, connect_timeouts),
+                    || build_cached_proxy_client(proxy, connect_timeouts, http_tls),
                     |evicted| evicted.close(),
                 )
                 .map(|entry| entry.connector.clone())
             };
             match connector_res {
                 Ok(connector) => {
-                    let client = WsClient::new(url.as_str(), shared_cfg).connector(connector);
-                    let fut = client.connect();
-                    match ws_timeout_ms {
-                        Some(ms) => {
-                            match tokio::time::timeout(Duration::from_millis(ms), fut).await {
-                                Ok(Ok(conn)) => Ok(conn.seal()),
-                                Ok(Err(e)) => Err(map_ws_err(e)),
-                                Err(_) => Err(HttpError::timeout("GET", url.as_str(), ms)),
+                    if is_tls {
+                        let tls_connector =
+                            RustlsTlsConnector::from(Arc::clone(ws_tls)).connector(connector);
+                        let client =
+                            WsClient::new(url.as_str(), shared_cfg).connector(tls_connector);
+                        let fut = client.connect();
+                        match ws_timeout_ms {
+                            Some(ms) => {
+                                match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+                                    Ok(Ok(conn)) => Ok(conn.seal()),
+                                    Ok(Err(e)) => Err(map_ws_err(e)),
+                                    Err(_) => Err(HttpError::timeout("GET", url.as_str(), ms)),
+                                }
                             }
+                            None => fut.await.map(|conn| conn.seal()).map_err(map_ws_err),
                         }
-                        None => fut.await.map(|conn| conn.seal()).map_err(map_ws_err),
+                    } else {
+                        let client = WsClient::new(url.as_str(), shared_cfg).connector(connector);
+                        let fut = client.connect();
+                        match ws_timeout_ms {
+                            Some(ms) => {
+                                match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+                                    Ok(Ok(conn)) => Ok(conn.seal()),
+                                    Ok(Err(e)) => Err(map_ws_err(e)),
+                                    Err(_) => Err(HttpError::timeout("GET", url.as_str(), ms)),
+                                }
+                            }
+                            None => fut.await.map(|conn| conn.seal()).map_err(map_ws_err),
+                        }
                     }
                 }
                 Err(err) => Err(err),
             }
         } else {
-            let client = WsClient::new(url.as_str(), shared_cfg);
-            let fut = client.connect();
-            match ws_timeout_ms {
-                Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
-                    Ok(Ok(conn)) => Ok(conn.seal()),
-                    Ok(Err(e)) => Err(map_ws_err(e)),
-                    Err(_) => Err(HttpError::timeout("GET", url.as_str(), ms)),
-                },
-                None => fut.await.map(|conn| conn.seal()).map_err(map_ws_err),
+            let direct = DirectConnector {
+                connect_timeouts: connect_timeouts.clone(),
+            };
+            if is_tls {
+                let tls_connector = RustlsTlsConnector::from(Arc::clone(ws_tls)).connector(direct);
+                let client = WsClient::new(url.as_str(), shared_cfg).connector(tls_connector);
+                let fut = client.connect();
+                match ws_timeout_ms {
+                    Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+                        Ok(Ok(conn)) => Ok(conn.seal()),
+                        Ok(Err(e)) => Err(map_ws_err(e)),
+                        Err(_) => Err(HttpError::timeout("GET", url.as_str(), ms)),
+                    },
+                    None => fut.await.map(|conn| conn.seal()).map_err(map_ws_err),
+                }
+            } else {
+                let client = WsClient::new(url.as_str(), shared_cfg).connector(direct);
+                let fut = client.connect();
+                match ws_timeout_ms {
+                    Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+                        Ok(Ok(conn)) => Ok(conn.seal()),
+                        Ok(Err(e)) => Err(map_ws_err(e)),
+                        Err(_) => Err(HttpError::timeout("GET", url.as_str(), ms)),
+                    },
+                    None => fut.await.map(|conn| conn.seal()).map_err(map_ws_err),
+                }
             }
         };
 
@@ -2100,10 +2261,21 @@ mod native {
             Ok(c) => c,
             Err(err) => {
                 state.closed.store(true, Ordering::SeqCst);
+                state.set_ready(Err(err.clone()));
                 let _ = in_tx.send(Err(err)).await;
                 return;
             }
         };
+
+        let negotiated_protocol = conn
+            .response()
+            .headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        state.set_ready(Ok(WsOpenInfo {
+            protocol: negotiated_protocol,
+        }));
 
         let sink: WsSink = conn.sink();
         let rx = conn.receiver();
@@ -2196,7 +2368,7 @@ mod native {
         // sequences up to `MAX_WS_CONTINUATION_BYTES`.
         let mut close_rx = Some(close_rx);
         let mut close_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
-        let mut reassembler = WsContinuationReassembler::new(MAX_WS_CONTINUATION_BYTES);
+        let mut reassembler = WsContinuationReassembler::new(effective_max_payload);
 
         loop {
             let next_item = if let Some(deadline) = close_deadline.as_mut() {
@@ -2314,7 +2486,21 @@ mod native {
                     }
                     Ok(None) => {}
                     Err(msg) => {
-                        state.closed.store(true, Ordering::SeqCst);
+                        let is_size_limit = msg.contains("exceeds maximum size");
+                        if is_size_limit {
+                            if !state.closed.swap(true, Ordering::SeqCst) {
+                                *lock(&state.close_info) =
+                                    Some((1009, "Message too big".to_owned()));
+                            }
+                            let _ = sink
+                                .send(Message::Close(Some(CloseReason {
+                                    code: CloseCode::Size,
+                                    description: Some("Message too big".to_owned()),
+                                })))
+                                .await;
+                        } else {
+                            state.closed.store(true, Ordering::SeqCst);
+                        }
                         sink.io().close();
                         let _ = in_tx
                             .send(Err(HttpError::network(
@@ -2326,6 +2512,29 @@ mod native {
                         break;
                     }
                 },
+                Err(WsError::Protocol(ProtocolError::Overflow)) => {
+                    if !state.closed.swap(true, Ordering::SeqCst) {
+                        *lock(&state.close_info) = Some((1009, "Message too big".to_owned()));
+                    }
+                    let _ = sink
+                        .send(Message::Close(Some(CloseReason {
+                            code: CloseCode::Size,
+                            description: Some("Message too big".to_owned()),
+                        })))
+                        .await;
+                    sink.io().close();
+                    let _ = in_tx
+                        .send(Err(HttpError::network(
+                            "GET",
+                            url.as_str(),
+                            Some(Arc::new(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Message too big",
+                            ))),
+                        )))
+                        .await;
+                    break;
+                }
                 Err(err) => {
                     state.closed.store(true, Ordering::SeqCst);
                     sink.io().close();
