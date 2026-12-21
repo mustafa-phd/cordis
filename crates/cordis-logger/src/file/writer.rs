@@ -10,8 +10,9 @@ use crate::console::utc_parts_from_millis;
 use crate::exporter::ExportOutcome;
 use crate::lock::lock;
 use crate::pool::{
-    CachedSender, NEXT_WRITER_ID, PendingRecyclerList, THREAD_SENDER_CACHE_LIMIT,
-    current_thread_recycler, release_format_buffer, worker_recycle_buffer,
+    CachedSender, NEXT_WRITER_ID, PendingRecyclerList, THREAD_SENDER_CACHE_LIMIT, WorkerRecyclers,
+    current_thread_recycler, register_pending_recycler, release_format_buffer,
+    worker_recycle_buffer,
 };
 use crate::value::LogError;
 
@@ -390,15 +391,14 @@ impl BackgroundFileWriter {
         let worker_shutdown = Arc::clone(&shutdown_requested);
         let has_pending_recyclers = Arc::new(AtomicBool::new(false));
         let worker_has_pending_recyclers = Arc::clone(&has_pending_recyclers);
-        let pending_recyclers: PendingRecyclerList = Arc::new(Mutex::new(Vec::new()));
+        let pending_recyclers: PendingRecyclerList = Arc::new(Mutex::new(HashMap::new()));
         let worker_pending_recyclers = Arc::clone(&pending_recyclers);
 
         let handle = std::thread::Builder::new()
             .name("cordis-logger-file".to_string())
             .spawn(move || {
                 let mut batch = BatchSettlement::new();
-                let mut recyclers: HashMap<u64, std::sync::mpsc::SyncSender<Vec<u8>>> =
-                    HashMap::new();
+                let mut recyclers = WorkerRecyclers::new();
                 loop {
                     let first = match rx.try_recv() {
                         Ok(op) => op,
@@ -578,8 +578,11 @@ impl BackgroundFileWriter {
                 let cloned = lock(&self.sender).clone();
                 if let Some(tx) = cloned {
                     if let Some(recycler) = current_thread_recycler() {
-                        lock(&self.pending_recyclers).push(recycler);
-                        self.has_pending_recyclers.store(true, Ordering::Release);
+                        register_pending_recycler(
+                            &self.pending_recyclers,
+                            &self.has_pending_recyclers,
+                            recycler,
+                        );
                     }
                     let res = tx.try_send(op);
                     if !matches!(res, Err(std::sync::mpsc::TrySendError::Disconnected(_))) {
@@ -711,5 +714,50 @@ impl BackgroundFileWriter {
         {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::acquire_byte_buffer;
+
+    #[test]
+    fn repeated_tls_cache_misses_across_many_file_writers_drain_pending_recyclers() {
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-logger-file-writer-cache-miss-{}",
+            NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let writer_count = THREAD_SENDER_CACHE_LIMIT + 4;
+        let mut writers = Vec::with_capacity(writer_count);
+        for i in 0..writer_count {
+            let sink =
+                RotatingFileSink::open(&dir.join(format!("w{i}.log")), RotationPolicy::None, None)
+                    .expect("open file sink");
+            writers.push(BackgroundFileWriter::spawn(sink, 64));
+        }
+
+        for round in 0..12 {
+            for writer in &writers {
+                let (mut buf, recycler_id) = acquire_byte_buffer();
+                buf.extend_from_slice(format!("round-{round}\n").as_bytes());
+                let outcome = writer.enqueue(buf, 1_700_000_000_000, 0, false, recycler_id);
+                assert!(matches!(outcome, ExportOutcome::Delivered));
+            }
+        }
+
+        for writer in &writers {
+            writer.flush();
+            assert!(
+                lock(&writer.pending_recyclers).is_empty(),
+                "pending_recyclers should be drained after flush"
+            );
+            assert!(!writer.has_pending_recyclers.load(Ordering::Acquire));
+            writer.shutdown_and_join();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
