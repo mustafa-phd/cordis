@@ -46,7 +46,7 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32-wasip2
 
       - name: Rust Cache
         if: steps.detect.outputs.has_cargo == 'true'

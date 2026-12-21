@@ -4,8 +4,7 @@ This repository is incrementally migrating components to Rust alongside the exis
 
 ## Prerequisites
 
-- Rust `1.99.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target
-- `wasm-bindgen-cli` matching the `wasm-bindgen` version pinned in `Cargo.lock`
+- Rust `1.99.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` and `wasm32-wasip2` targets
 
 ## Yarn / TypeScript Verification
 
