@@ -5,9 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis_core::integrity::{Blake3Hash, IntegrityLedger, MlDsa65PublicKey};
+#[cfg(feature = "hmr")]
+use cordis_core::lock::lock;
 use cordis_core::{Component, Context, Fiber, FiberOptions, FiberSnapshot, Inject};
 use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsProvider, MountGuard, PathInput, WatchFilter, WatchOptions, Watcher};
+#[cfg(feature = "hmr")]
+use cordis_hmr::WasmHmr;
 use cordis_include::{Include, IncludeConfig};
 use cordis_logger::Logger;
 use cordis_wasm_host::{
@@ -116,6 +120,8 @@ pub struct NativeRuntime {
     pub(super) config_watch_unsub: Option<Box<dyn FnOnce() + Send>>,
     pub(super) config_change_rx: Option<mpsc::UnboundedReceiver<()>>,
     pub(super) synced_include_components: HashMap<PathBuf, u64>,
+    #[cfg(feature = "hmr")]
+    pub(super) hmr: Arc<Mutex<Option<WasmHmr>>>,
 }
 
 impl NativeRuntime {
@@ -470,6 +476,8 @@ impl NativeRuntime {
             config_watch_unsub: None,
             config_change_rx: None,
             synced_include_components: HashMap::new(),
+            #[cfg(feature = "hmr")]
+            hmr: Arc::new(Mutex::new(None)),
         };
 
         if config.watch {
@@ -559,8 +567,31 @@ impl NativeRuntime {
 
     /// Returns the latest [`WasmPluginObserver`] for a watched `.wasm` plugin path, if tracked.
     pub fn latest_wasm_observer(&self, path: &Path) -> Option<WasmPluginObserver> {
+        #[cfg(feature = "hmr")]
+        if let Some(observer) = self.attached_hmr().and_then(|h| h.latest_observer(path)) {
+            return Some(observer);
+        }
         self.resolve_watched_plugin(path)
             .map(|entry| entry.observer.clone())
+    }
+
+    #[cfg(feature = "hmr")]
+    pub(crate) fn attach_hmr(&self, hmr: WasmHmr) -> Arc<Mutex<Option<WasmHmr>>> {
+        for (canonical_path, watched) in &self.watched_plugins {
+            let _ = hmr.register(
+                canonical_path,
+                watched.component.clone(),
+                (*watched.manifest).clone(),
+                Some(watched.observer.clone()),
+            );
+        }
+        *lock(&self.hmr) = Some(hmr);
+        Arc::clone(&self.hmr)
+    }
+
+    #[cfg(feature = "hmr")]
+    pub(super) fn attached_hmr(&self) -> Option<WasmHmr> {
+        lock(&self.hmr).clone()
     }
 
     /// Returns the stored [`WasmPluginManifest`] for a watched `.wasm` plugin path, if tracked.
@@ -644,6 +675,10 @@ impl NativeRuntime {
         while self.in_flight_reloads.join_next().await.is_some() {}
         self.in_flight_paths.clear();
         self.watched_plugins.clear();
+        #[cfg(feature = "hmr")]
+        {
+            *lock(&self.hmr) = None;
+        }
 
         let signal_name = signal.map(SignalKind::as_str);
         let include = &self.include;

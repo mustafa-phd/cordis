@@ -9,7 +9,9 @@ use cordis_cli::{
     load_plugin_builds_from_file,
 };
 use cordis_hmr::{
-    HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, ReloadErrorPhase, ReloadEvent,
+    HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME,
+    HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE, ReloadErrorPhase, ReloadEvent,
+    decode_postcard,
 };
 use cordis_logger::LoggerService;
 use cordis_wasm_host::encode_postcard;
@@ -18,7 +20,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::native_build::{
-    RevPayload, TempDir, build_static_component_wasm, write_executable_script,
+    RevPayload, TempDir, build_static_component_wasm, build_trapping_init_component_wasm,
+    write_executable_script,
 };
 
 struct RawHttpResponse {
@@ -70,6 +73,59 @@ async fn send_http_get(
         headers,
         body: body.to_string(),
     }
+}
+
+async fn send_http_post_postcard(
+    addr: SocketAddr,
+    path: &str,
+    bearer_token: &str,
+    body: &[u8],
+) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect to loopback dev HMR server");
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_token}\r\nContent-Type: {POSTCARD_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header/body separator");
+    let head_str = std::str::from_utf8(&raw[..sep]).expect("valid utf-8 HTTP headers");
+    let status_line = head_str.lines().next().unwrap_or_default().to_string();
+    (status_line, raw[sep + 4..].to_vec())
+}
+
+async fn drive_until_sse_frame(
+    runtime: &mut NativeRuntime,
+    coordinator: &mut DevWatchCoordinator,
+    hmr_server: &DevHmrServer,
+    sse: &mut SseClient,
+    logger: &cordis_logger::Logger,
+) -> (SseFrame, bool) {
+    let mut saw_build_ok = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            () = runtime.next_watch_event(logger) => {}
+            ev = coordinator.next_event(logger) => {
+                let forwarded = hmr_server.forward_build_event(&ev, |id| coordinator.plugin_output_path(id));
+                if matches!(ev, DevBuildEvent::Succeeded(_)) {
+                    assert!(forwarded.is_none(), "Succeeded must not emit false Reloaded");
+                    saw_build_ok = true;
+                }
+            }
+            frame = sse.next_frame() => return (frame, saw_build_ok),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    panic!("timed out waiting for SSE frame");
 }
 
 struct SseClient {
@@ -471,18 +527,25 @@ fi
         Some(0)
     );
 
-    // 4. Trigger a subsequent clean rebuild and verify ReloadEvent::Reloaded arrives over SSE.
+    // 4. Trigger a subsequent clean rebuild and verify ReloadEvent::Reloaded arrives over SSE
+    //    only after NativeRuntime reloads the .wasm plugin with replaced_fibers >= 1.
     std::fs::write(&lib_rs, "V2").unwrap();
     coordinator.notify_path(lib_rs);
 
     let mut saw_succeeded_build = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !saw_succeeded_build {
+    while tokio::time::Instant::now() < deadline
+        && (!saw_succeeded_build || runtime.wasm_reload_count() < 1)
+    {
         tokio::select! {
             () = runtime.next_watch_event(&logger) => {}
             ev = coordinator.next_event(&logger) => {
-                hmr_server.forward_build_event(&ev, |id| coordinator.plugin_output_path(id));
+                let forwarded = hmr_server.forward_build_event(&ev, |id| coordinator.plugin_output_path(id));
                 if matches!(ev, DevBuildEvent::Succeeded(_)) {
+                    assert!(
+                        forwarded.is_none(),
+                        "DevBuildEvent::Succeeded must not emit premature Reloaded for NativeRuntime-managed plugin"
+                    );
                     saw_succeeded_build = true;
                 }
             }
@@ -490,6 +553,10 @@ fi
         }
     }
     assert!(saw_succeeded_build, "expected DevBuildEvent::Succeeded");
+    assert!(
+        runtime.wasm_reload_count() >= 1,
+        "expected NativeRuntime to complete WASM reload"
+    );
 
     let reloaded_frame = tokio::time::timeout(Duration::from_secs(3), sse.next_frame())
         .await
@@ -514,6 +581,15 @@ fi
             .and_then(|v| v.get("path"))
             .and_then(|v| v.as_str())
             .is_some_and(|p| p.ends_with("counter.wasm"))
+    );
+    let replaced_fibers = reloaded_json
+        .get("event")
+        .and_then(|v| v.get("replaced_fibers"))
+        .and_then(|v| v.as_u64())
+        .expect("replaced_fibers integer in reloaded SSE event");
+    assert!(
+        replaced_fibers >= 1,
+        "expected replaced_fibers >= 1 after real WASM reload, got {replaced_fibers}"
     );
 
     // 5. Graceful shutdown completes promptly even while the SSE stream is still open.
@@ -556,4 +632,225 @@ async fn dev_hmr_server_binds_concurrent_ephemeral_ports_without_conflict() {
     srv_b.shutdown().await;
     hmr_a.dispose();
     hmr_b.dispose();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_hmr_surfaces_runtime_init_and_abi_failures_with_rollback_and_post_reload() {
+    let tmp = TempDir::new("dev-hmr-bridge");
+    let plugin_dir = tmp.path().join("plugins/counter");
+    std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
+
+    let wasm_v1 = build_static_component_wasm(&encode_postcard(&RevPayload { rev: 1 }).unwrap());
+    let wasm_v2 = build_static_component_wasm(&encode_postcard(&RevPayload { rev: 2 }).unwrap());
+    let wasm_trap = build_trapping_init_component_wasm();
+    // Valid WASM magic header (passes atomic_write_wasm), but core module missing component ABI.
+    let wasm_bad_abi: &[u8] = b"\0asm\x01\x00\x00\x00";
+
+    std::fs::write(plugin_dir.join("v1.wasm"), &wasm_v1).unwrap();
+    std::fs::write(plugin_dir.join("v2.wasm"), &wasm_v2).unwrap();
+    std::fs::write(plugin_dir.join("trap.wasm"), &wasm_trap).unwrap();
+    std::fs::write(plugin_dir.join("bad_abi.wasm"), wasm_bad_abi).unwrap();
+    std::fs::write(plugin_dir.join("src/lib.rs"), "V1").unwrap();
+
+    let compiler = plugin_dir.join("compile.sh");
+    write_executable_script(
+        &compiler,
+        r#"#!/bin/sh
+if grep -q "TRAP_INIT" src/lib.rs; then
+  cp trap.wasm staged.wasm
+elif grep -q "BAD_ABI" src/lib.rs; then
+  cp bad_abi.wasm staged.wasm
+elif grep -q "V2" src/lib.rs; then
+  cp v2.wasm staged.wasm
+else
+  cp v1.wasm staged.wasm
+fi
+"#,
+    );
+
+    let config_path = tmp.path().join("cordis.yml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "- id: counter\n  name: ./dist/counter.wasm\n  source: ./plugins/counter\n  artifact: ./staged.wasm\n  output: ./dist/counter.wasm\n  build:\n    - {}\n",
+            compiler.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let specs = load_plugin_builds_from_file(
+        &config_path,
+        &BTreeMap::new(),
+        &[],
+        &BuildRunOptions::default(),
+    )
+    .expect("load plugin builds");
+    assert!(build_all_plugins(&specs, Some(1)).await.is_ok());
+
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("dev-hmr-bridge-test");
+    let worker_cfg = WorkerConfig {
+        base_url: Some(tmp.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_string(),
+        watch: true,
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let mut runtime = NativeRuntime::boot(&worker_cfg, &logger)
+        .await
+        .expect("boot NativeRuntime");
+    let mut coordinator =
+        DevWatchCoordinator::start(runtime.fs(), specs, Duration::from_millis(30))
+            .expect("start DevWatchCoordinator");
+    let hmr_server = DevHmrServer::start_for_runtime(&runtime, 0)
+        .await
+        .expect("start loopback DevHmrServer");
+
+    // Watched plugin is registered in WasmHmr without starting duplicate WasmHmr file watchers.
+    assert_eq!(hmr_server.hmr().watched_plugin_count(), 1);
+    assert_eq!(hmr_server.hmr().watched_file_count(), 0);
+
+    let addr = hmr_server.local_addr();
+    let client_resp = send_http_get(addr, HMR_CLIENT_ROUTE, &[]).await;
+    let cookie_pair = client_resp
+        .header("set-cookie")
+        .expect("Set-Cookie header")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_string();
+    let mut sse = SseClient::connect(addr, &cookie_pair).await;
+    let connected = tokio::time::timeout(Duration::from_secs(3), sse.next_frame())
+        .await
+        .expect("connected SSE frame");
+    assert_eq!(connected.event.as_deref(), Some("connected"));
+
+    let dist_wasm = std::fs::canonicalize(tmp.path().join("dist/counter.wasm")).unwrap();
+    let lib_rs = std::fs::canonicalize(plugin_dir.join("src/lib.rs")).unwrap();
+
+    // 1. Clean compile producing a guest that traps in `init()` must emit ReloadEvent::Failed
+    //    (never a false ReloadEvent::Reloaded) and preserve the previous healthy v1 fiber.
+    std::fs::write(&lib_rs, "TRAP_INIT").unwrap();
+    coordinator.notify_path(lib_rs.clone());
+    let (trap_frame, saw_build_ok) = drive_until_sse_frame(
+        &mut runtime,
+        &mut coordinator,
+        &hmr_server,
+        &mut sse,
+        &logger,
+    )
+    .await;
+    assert!(
+        saw_build_ok,
+        "expected DevBuildEvent::Succeeded for trap build"
+    );
+    assert_eq!(trap_frame.event.as_deref(), Some("failed"));
+    let trap_json: sonic_rs::Value = sonic_rs::from_str(&trap_frame.data).unwrap();
+    assert_eq!(
+        trap_json
+            .get("event")
+            .and_then(|v| v.get("error"))
+            .and_then(|v| v.get("phase"))
+            .and_then(|v| v.as_str()),
+        Some("settle_rollback")
+    );
+    assert_eq!(runtime.wasm_reload_count(), 0);
+    let v1_handle = runtime
+        .latest_wasm_observer(&dist_wasm)
+        .expect("v1 observer remains tracked after rollback")
+        .latest_handle()
+        .expect("active v1 handle");
+    assert_eq!(
+        decode_postcard::<RevPayload>(v1_handle.init_output_bytes()).unwrap(),
+        RevPayload { rev: 1 }
+    );
+
+    // 2. Clean compile producing an invalid WASM component (ABI failure) must emit
+    //    ReloadEvent::Failed (phase: compile) and keep v1 active.
+    std::fs::write(&lib_rs, "BAD_ABI").unwrap();
+    coordinator.notify_path(lib_rs.clone());
+    let (abi_frame, _) = drive_until_sse_frame(
+        &mut runtime,
+        &mut coordinator,
+        &hmr_server,
+        &mut sse,
+        &logger,
+    )
+    .await;
+    assert_eq!(abi_frame.event.as_deref(), Some("failed"));
+    let abi_json: sonic_rs::Value = sonic_rs::from_str(&abi_frame.data).unwrap();
+    assert_eq!(
+        abi_json
+            .get("event")
+            .and_then(|v| v.get("error"))
+            .and_then(|v| v.get("phase"))
+            .and_then(|v| v.as_str()),
+        Some("compile")
+    );
+    assert_eq!(runtime.wasm_reload_count(), 0);
+
+    // 3. Clean rebuild to v2 emits ReloadEvent::Reloaded with replaced_fibers >= 1.
+    std::fs::write(&lib_rs, "V2").unwrap();
+    coordinator.notify_path(lib_rs);
+    let (v2_frame, _) = drive_until_sse_frame(
+        &mut runtime,
+        &mut coordinator,
+        &hmr_server,
+        &mut sse,
+        &logger,
+    )
+    .await;
+    assert_eq!(v2_frame.event.as_deref(), Some("reloaded"));
+    let v2_json: sonic_rs::Value = sonic_rs::from_str(&v2_frame.data).unwrap();
+    let v2_replaced = v2_json
+        .get("event")
+        .and_then(|v| v.get("replaced_fibers"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert!(
+        v2_replaced >= 1,
+        "expected replaced_fibers >= 1, got {v2_replaced}"
+    );
+
+    // 4. POST /hmr/reload reloads watched dev plugins and returns non-zero reloaded count.
+    let req_bytes = encode_postcard(&HmrReloadRequest::default()).unwrap();
+    let (status_line, resp_body) =
+        send_http_post_postcard(addr, HMR_RELOAD_ROUTE, hmr_server.auth_token(), &req_bytes).await;
+    assert!(
+        status_line.starts_with("HTTP/1.1 200"),
+        "got: {status_line}"
+    );
+    let reload_resp: HmrReloadResponse =
+        decode_postcard(&resp_body).expect("decode HmrReloadResponse postcard");
+    assert_eq!(reload_resp.results.len(), 1);
+    match &reload_resp.results[0] {
+        ReloadEvent::Reloaded {
+            path,
+            replaced_fibers,
+            ..
+        } => {
+            assert!(path.ends_with("counter.wasm"));
+            assert!(*replaced_fibers >= 1);
+        }
+        other => panic!("expected ReloadEvent::Reloaded from POST /hmr/reload, got {other:?}"),
+    }
+
+    let v2_handle = runtime
+        .latest_wasm_observer(&dist_wasm)
+        .expect("v2 observer after POST /hmr/reload")
+        .latest_handle()
+        .expect("active v2 handle");
+    assert_eq!(
+        decode_postcard::<RevPayload>(v2_handle.init_output_bytes()).unwrap(),
+        RevPayload { rev: 2 }
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), hmr_server.shutdown())
+        .await
+        .expect("DevHmrServer shutdown must complete promptly");
+    drop(sse);
+    coordinator.shutdown().await;
+    runtime.shutdown(None).await;
 }

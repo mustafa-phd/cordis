@@ -118,6 +118,33 @@ pub(crate) fn build_static_component_wasm(init_bytes: &[u8]) -> Vec<u8> {
     wat::parse_str(&wat).expect("valid static component WAT")
 }
 
+/// Builds a valid Component Model `.wasm` binary whose `lifecycle.init` traps (`unreachable`).
+pub(crate) fn build_trapping_init_component_wasm() -> Vec<u8> {
+    wat::parse_str(
+        r#"(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
+    (func (export "init") (param i32 i32) (result i32) unreachable)
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+    (func (export "dispose") (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)))
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "realloc" (core func $realloc))
+  (func $init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $i "init") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+  (func $dispose (result (result (error string)))
+    (canon lift (core func $i "dispose") (memory $mem) (realloc $realloc)))
+  (instance $lc (export "init" (func $init)) (export "on-event" (func $on_event)) (export "dispose" (func $dispose)))
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lc)))"#,
+    )
+    .expect("valid trapping component WAT")
+}
+
 #[cfg(unix)]
 pub(crate) fn write_executable_script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
