@@ -602,10 +602,10 @@ async fn package_index_fails_closed_when_agent_missing_without_npm_lockfile() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn package_index_npm_fallback_does_not_cache_degraded_result() {
+async fn package_index_npm_fallback_caches_index_and_why_reuses_it() {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "cordis-pm-fallback-nocache-{}-{seq}",
+        "cordis-pm-fallback-cache-{}-{seq}",
         std::process::id()
     ));
     let nm_dir = dir.join("node_modules");
@@ -614,7 +614,7 @@ async fn package_index_npm_fallback_does_not_cache_degraded_result() {
 
     std::fs::write(
         dir.join("package.json"),
-        r#"{"name":"demo","packageManager":"npm@10.9.0"}"#,
+        r#"{"name":"demo","packageManager":"npm@10.9.0","dependencies":{"alpha":"1.0.0"}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -657,13 +657,316 @@ async fn package_index_npm_fallback_does_not_cache_degraded_result() {
         Some("1.0.0")
     );
     assert!(
-        pm.cached_index.read().await.is_none(),
-        "degraded npm fallback result must not be cached"
+        pm.cached_index.read().await.is_some(),
+        "npm fallback result must be cached"
     );
 
     let idx2 = pm.package_index().await.unwrap();
-    assert!(!Arc::ptr_eq(&idx1, &idx2));
+    assert!(
+        Arc::ptr_eq(&idx1, &idx2),
+        "repeated package_index() calls in npm fallback workspace must reuse cached Arc"
+    );
+
+    // why() also reuses the cached Arc<PackageIndex> without reparsing.
+    let report = pm.why("alpha").await.unwrap();
+    assert_eq!(report.target, "alpha");
+    assert!(!report.paths.is_empty());
+    let cached_after_why = pm.cached_index.read().await.clone().unwrap();
+    assert!(Arc::ptr_eq(&idx1, &cached_after_why));
+
+    // invalidate_cache() clears the cached fallback index so the next call rebuilds it.
+    pm.invalidate_cache().await;
     assert!(pm.cached_index.read().await.is_none());
+    let idx3 = pm.package_index().await.unwrap();
+    assert!(!Arc::ptr_eq(&idx1, &idx3));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn setup_mock_pnpm_workspace(label: &str) -> (std::path::PathBuf, PackageManagerConfig) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cordis-pm-{label}-{}-{seq}", std::process::id()));
+    let bin_dir = dir.join("bin");
+    let nm_dir = dir.join("node_modules");
+    let pkg_a_dir = nm_dir.join("alpha");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&pkg_a_dir).unwrap();
+
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"demo","packageManager":"pnpm@10.33.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_a_dir.join("package.json"),
+        r#"{"name":"alpha","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nm_dir.join(".modules.yaml"),
+        "hoistedLocations:\n  alpha@1.0.0:\n    - node_modules/alpha\n",
+    )
+    .unwrap();
+
+    let mock_pnpm = bin_dir.join("pnpm");
+    std::fs::write(
+        &mock_pnpm,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo '10.33.0'; exit 0; fi\n\
+         if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"node-linker\" ]; then echo 'hoisted'; exit 0; fi\n\
+         if [ \"$1\" = \"config\" ] && [ \"$2\" = \"get\" ] && [ \"$3\" = \"enable-global-virtual-store\" ]; then echo 'false'; exit 0; fi\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = create_env(None);
+    env.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
+    invalidate_which_cache();
+
+    let config = PackageManagerConfig {
+        env: Some(env),
+        ..PackageManagerConfig::default()
+    };
+    (dir, config)
+}
+
+#[cfg(unix)]
+async fn wait_for_inflight_followers(pm: &PackageManager, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count = {
+                let guard = pm
+                    .index_inflight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .as_ref()
+                    .map_or(0, |active| active.tx.receiver_count())
+            };
+            if count >= expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for singleflight followers to subscribe");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn package_index_coalesces_32_concurrent_cold_cache_callers_to_single_parse() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    let (dir, config) = setup_mock_pnpm_workspace("singleflight-32");
+    let pm = Arc::new(PackageManager::new(&dir, config).await.unwrap());
+
+    let parse_count = Arc::new(AtomicUsize::new(0));
+    let leader_entered = Arc::new(Notify::new());
+    let release_leader = Arc::new(Notify::new());
+
+    let mut handles = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let pm = Arc::clone(&pm);
+        let parse_count = Arc::clone(&parse_count);
+        let leader_entered = Arc::clone(&leader_entered);
+        let release_leader = Arc::clone(&release_leader);
+        handles.push(tokio::spawn(async move {
+            pm.package_index_with(1, Duration::from_millis(1), |agent| {
+                let parse_count = Arc::clone(&parse_count);
+                let leader_entered = Arc::clone(&leader_entered);
+                let release_leader = Arc::clone(&release_leader);
+                async move {
+                    parse_count.fetch_add(1, Ordering::SeqCst);
+                    leader_entered.notify_one();
+                    release_leader.notified().await;
+                    agent.read_state().await
+                }
+            })
+            .await
+        }));
+    }
+
+    leader_entered.notified().await;
+    wait_for_inflight_followers(&pm, 31).await;
+    release_leader.notify_one();
+
+    let mut results = Vec::with_capacity(32);
+    for handle in handles {
+        results.push(handle.await.unwrap().unwrap());
+    }
+
+    assert_eq!(
+        parse_count.load(Ordering::SeqCst),
+        1,
+        "32 concurrent cold-cache callers must coalesce into 1 lockfile parse"
+    );
+    let first = &results[0];
+    assert_eq!(
+        first
+            .get_by_name("alpha")
+            .and_then(|p| p.version.as_deref()),
+        Some("1.0.0")
+    );
+    for idx in &results[1..] {
+        assert!(Arc::ptr_eq(first, idx));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalidate_cache_completes_immediately_during_transient_lock_retry_sleep() {
+    use tokio::sync::Notify;
+
+    let (dir, config) = setup_mock_pnpm_workspace("invalidate-during-retry");
+    let pm = Arc::new(PackageManager::new(&dir, config).await.unwrap());
+
+    let attempt_started = Arc::new(Notify::new());
+    let pm_loader = Arc::clone(&pm);
+    let attempt_started_loader = Arc::clone(&attempt_started);
+    let loader = tokio::spawn(async move {
+        pm_loader
+            .package_index_with(5, Duration::from_secs(10), |_agent| {
+                let attempt_started = Arc::clone(&attempt_started_loader);
+                async move {
+                    attempt_started.notify_one();
+                    Err(ReaderError::Io(std::io::Error::from_raw_os_error(
+                        libc::EBUSY,
+                    )))
+                }
+            })
+            .await
+    });
+
+    attempt_started.notified().await;
+    // Yield once so retry_transient_lock enters its 10s sleep.
+    tokio::task::yield_now().await;
+
+    tokio::time::timeout(Duration::from_millis(200), pm.invalidate_cache())
+        .await
+        .expect("invalidate_cache must not block behind retry_transient_lock sleep");
+
+    loader.abort();
+    let _ = loader.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_package_index_load_after_invalidate_cache_does_not_overwrite_cache() {
+    use tokio::sync::Notify;
+
+    let (dir, config) = setup_mock_pnpm_workspace("stale-epoch");
+    let pm = Arc::new(PackageManager::new(&dir, config).await.unwrap());
+
+    let leader_entered = Arc::new(Notify::new());
+    let release_leader = Arc::new(Notify::new());
+
+    let pm_loader = Arc::clone(&pm);
+    let leader_entered_task = Arc::clone(&leader_entered);
+    let release_leader_task = Arc::clone(&release_leader);
+    let stale_loader = tokio::spawn(async move {
+        pm_loader
+            .package_index_with(1, Duration::from_millis(1), |agent| {
+                let leader_entered = Arc::clone(&leader_entered_task);
+                let release_leader = Arc::clone(&release_leader_task);
+                async move {
+                    leader_entered.notify_one();
+                    release_leader.notified().await;
+                    agent.read_state().await
+                }
+            })
+            .await
+    });
+
+    leader_entered.notified().await;
+    pm.invalidate_cache().await;
+    release_leader.notify_one();
+
+    let stale_idx = stale_loader.await.unwrap().unwrap();
+    assert_eq!(
+        stale_idx
+            .get_by_name("alpha")
+            .and_then(|p| p.version.as_deref()),
+        Some("1.0.0")
+    );
+    assert!(
+        pm.cached_index.read().await.is_none(),
+        "stale load completing after invalidate_cache must not populate cached_index"
+    );
+
+    // Subsequent load builds and caches a fresh index.
+    let fresh_idx = pm.package_index().await.unwrap();
+    assert!(!Arc::ptr_eq(&stale_idx, &fresh_idx));
+    assert!(pm.cached_index.read().await.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn canceling_singleflight_leader_wakes_waiting_followers() {
+    use tokio::sync::Notify;
+
+    let (dir, config) = setup_mock_pnpm_workspace("cancel-leader");
+    let pm = Arc::new(PackageManager::new(&dir, config).await.unwrap());
+
+    let leader_entered = Arc::new(Notify::new());
+    let pm_leader = Arc::clone(&pm);
+    let leader_entered_task = Arc::clone(&leader_entered);
+    let leader = tokio::spawn(async move {
+        pm_leader
+            .package_index_with(1, Duration::from_millis(1), |_agent| {
+                let leader_entered = Arc::clone(&leader_entered_task);
+                async move {
+                    leader_entered.notify_one();
+                    std::future::pending::<Result<crate::state::InstallState, ReaderError>>().await
+                }
+            })
+            .await
+    });
+
+    leader_entered.notified().await;
+
+    let mut followers = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let pm = Arc::clone(&pm);
+        followers.push(tokio::spawn(async move { pm.package_index().await }));
+    }
+
+    wait_for_inflight_followers(&pm, 4).await;
+
+    // Cancel the leader mid-flight; Drop guard must clear the slot and wake all followers.
+    leader.abort();
+    let _ = leader.await;
+
+    let mut results = Vec::with_capacity(4);
+    for follower in followers {
+        let idx = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("follower hung after singleflight leader cancellation")
+            .unwrap()
+            .unwrap();
+        results.push(idx);
+    }
+
+    let first = &results[0];
+    assert_eq!(
+        first
+            .get_by_name("alpha")
+            .and_then(|p| p.version.as_deref()),
+        Some("1.0.0")
+    );
+    for idx in &results[1..] {
+        assert!(Arc::ptr_eq(first, idx));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
