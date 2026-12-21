@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use cordis_env::{
     EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,
-    EnvValueSource, EnvValueType, MemoryFileReader, SecretString, load_env_with_config,
-    validate_env_with_sources,
+    EnvValueSource, EnvValueType, LoadEnvRequest, LoadedEnv, MemoryFileReader, SecretString,
+    from_loaded, from_map, load_env_bytes, load_env_with_config, validate_env_with_sources,
 };
 
 #[test]
@@ -571,4 +571,130 @@ fn schema_validation_coerces_duration_and_byte_size_with_defaults_provenance_and
     assert!(msg.contains("[REDACTED]"), "missing redaction: {msg}");
     assert!(!msg.contains("99secretunit"), "secret ttl leaked: {msg}");
     assert!(!msg.contains("5topsecret"), "secret limit leaked: {msg}");
+}
+
+#[test]
+fn schema_secret_keys_survive_postcard_round_trip_and_redact_config_errors() {
+    #[derive(Debug, serde::Deserialize)]
+    struct SecretPinConfig {
+        #[allow(dead_code)]
+        custom_pin: u32,
+    }
+
+    let env_file = "HOST=127.0.0.1\nCUSTOM_PIN=bad-pin-987654\nBACKUP_CODE=135791\n";
+    let schema = EnvSchema {
+        fields: BTreeMap::from([
+            (
+                "HOST".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::String,
+                    required: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "CUSTOM_PIN".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::String,
+                    required: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "BACKUP_CODE".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+    let cfg = EnvConfig {
+        schema: Some(schema),
+        ..Default::default()
+    };
+
+    let mut reader = MemoryFileReader::new();
+    reader.insert(".env", env_file);
+    let loaded = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap();
+
+    // Direct EnvMap postcard round-trip preserves schema secret keys and deterministic bytes.
+    let env_bytes = loaded.env.to_postcard().expect("encode EnvMap");
+    let decoded_env = EnvMap::from_postcard(&env_bytes).expect("decode EnvMap");
+    assert_eq!(decoded_env, loaded.env);
+    assert_eq!(
+        decoded_env,
+        EnvMap::new(loaded.env.as_map().clone()),
+        "PartialEq on EnvMap should compare only values"
+    );
+    assert_eq!(
+        decoded_env.to_postcard().expect("re-encode EnvMap"),
+        env_bytes,
+        "EnvMap postcard encoding should be deterministic"
+    );
+    assert!(decoded_env.is_secret_key("CUSTOM_PIN"));
+    assert!(decoded_env.is_secret_key("BACKUP_CODE"));
+    assert!(!decoded_env.is_secret_key("HOST"));
+
+    let env_dbg = format!("{decoded_env:?}");
+    assert!(env_dbg.contains("\"HOST\": \"127.0.0.1\""));
+    assert!(env_dbg.contains("\"CUSTOM_PIN\": \"[REDACTED]\""));
+    assert!(env_dbg.contains("\"BACKUP_CODE\": \"[REDACTED]\""));
+    assert!(!env_dbg.contains("bad-pin-987654"));
+    assert!(!env_dbg.contains("135791"));
+
+    // Wire load_env_bytes round-trip preserves schema secret keys in LoadedEnv.
+    let req_bytes = postcard::to_allocvec(&LoadEnvRequest {
+        config: cfg,
+        process_env: BTreeMap::new(),
+        files: BTreeMap::from([("./.env".into(), env_file.into())]),
+    })
+    .unwrap();
+    let wire_bytes = load_env_bytes(&req_bytes).unwrap();
+    let wire_loaded: Result<LoadedEnv, EnvError> = postcard::from_bytes(&wire_bytes).unwrap();
+    let wire_loaded = wire_loaded.expect("load_env_bytes should succeed");
+
+    assert_eq!(wire_loaded.env.to_postcard().unwrap(), env_bytes);
+    assert!(wire_loaded.env.is_secret_key("CUSTOM_PIN"));
+    assert!(wire_loaded.env.is_secret_key("BACKUP_CODE"));
+    assert!(!wire_loaded.env.is_secret_key("HOST"));
+
+    let wire_dbg = format!("{wire_loaded:?}");
+    assert!(wire_dbg.contains("127.0.0.1"));
+    assert!(wire_dbg.contains("[REDACTED]"));
+    assert!(!wire_dbg.contains("bad-pin-987654"));
+    assert!(!wire_dbg.contains("135791"));
+
+    // Typed config parse errors from both from_map and from_loaded remain redacted.
+    let map_err = from_map::<SecretPinConfig>(&decoded_env, "")
+        .unwrap_err()
+        .to_string();
+    assert!(map_err.contains("CUSTOM_PIN"), "missing key: {map_err}");
+    assert!(
+        map_err.contains("[REDACTED]"),
+        "missing redaction: {map_err}"
+    );
+    assert!(
+        !map_err.contains("bad-pin-987654"),
+        "CUSTOM_PIN leaked in from_map error: {map_err}"
+    );
+
+    let loaded_err = from_loaded::<SecretPinConfig>(&wire_loaded, "")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        loaded_err.contains("CUSTOM_PIN"),
+        "missing key: {loaded_err}"
+    );
+    assert!(
+        loaded_err.contains("[REDACTED]"),
+        "missing redaction: {loaded_err}"
+    );
+    assert!(
+        !loaded_err.contains("bad-pin-987654"),
+        "CUSTOM_PIN leaked in from_loaded error: {loaded_err}"
+    );
 }

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::parser::{EnvParseDiagnostic, expand_env, parse_dotenv_with_diagnostics};
 use crate::units::{ByteSize, parse_byte_size, parse_duration};
@@ -286,11 +286,52 @@ impl fmt::Display for SecretString {
     }
 }
 
+fn serialize_sorted_secret_keys<S>(keys: &HashSet<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    serializer.collect_seq(sorted)
+}
+
+fn deserialize_secret_keys<'de, D>(deserializer: D) -> Result<HashSet<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SecretKeysVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SecretKeysVisitor {
+        type Value = HashSet<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence of secret key names")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut keys = HashSet::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+            while let Some(key) = seq.next_element::<String>()? {
+                keys.insert(key);
+            }
+            Ok(keys)
+        }
+    }
+
+    deserializer.deserialize_seq(SecretKeysVisitor)
+}
+
 /// Read-only frozen environment map produced by [`load_env_with_reader`].
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EnvMap {
     values: BTreeMap<String, String>,
-    #[serde(skip)]
+    #[serde(
+        default,
+        serialize_with = "serialize_sorted_secret_keys",
+        deserialize_with = "deserialize_secret_keys"
+    )]
     secret_keys: HashSet<String>,
 }
 
