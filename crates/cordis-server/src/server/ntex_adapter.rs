@@ -348,10 +348,6 @@ async fn handle_ntex_request(
     }
 
     let url = ntex_req.uri().path_and_query().as_str().to_owned();
-    let path = url
-        .split_once('?')
-        .map_or(url.as_str(), |(p, _)| p)
-        .to_owned();
     let method = ntex_req.method().as_str().to_owned();
     let is_head = method == "HEAD";
     let header_bytes = request_header_bytes(&ntex_req);
@@ -366,8 +362,7 @@ async fn handle_ntex_request(
             HttpError::new(431, Some("Request Header Fields Too Large"))
                 .with_code("REQUEST_HEADER_FIELDS_TOO_LARGE"),
         );
-        let req =
-            Request::new(method.clone(), url, headers, None, body_limit).with_id(req_id.clone());
+        let req = Request::new(method, url, headers, None, body_limit).with_id(req_id);
         state.handle_error(&req, &err, &res);
         let resp = build_ntex_response(
             &state,
@@ -375,15 +370,17 @@ async fn handle_ntex_request(
             true,
             is_head,
             accept_encoding.as_deref(),
-            req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+            req_id_header.map(|h| (h, req.id())),
         )
         .await;
-        state.log_request(&RequestLogEntry {
-            req_id,
-            method,
-            path,
-            status: resp.status().as_u16(),
-            latency: started.elapsed(),
+        let status = resp.status().as_u16();
+        let latency = started.elapsed();
+        state.log_request_lazy(|| RequestLogEntry {
+            req_id: req.id().to_owned(),
+            method: req.method().to_owned(),
+            path: req.path().to_owned(),
+            status,
+            latency,
         });
         return resp;
     }
@@ -398,24 +395,28 @@ async fn handle_ntex_request(
             true,
             is_head,
             accept_encoding.as_deref(),
-            req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+            req_id_header.map(|h| (h, req_id.as_str())),
         )
         .await;
-        state.log_request(&RequestLogEntry {
+        let status = resp.status().as_u16();
+        let latency = started.elapsed();
+        state.log_request_lazy(|| RequestLogEntry {
             req_id,
             method,
-            path,
-            status: resp.status().as_u16(),
-            latency: started.elapsed(),
+            path: url
+                .split_once('?')
+                .map_or(url.as_str(), |(p, _)| p)
+                .to_owned(),
+            status,
+            latency,
         });
         return resp;
     }
 
     let peer_ip = ntex_req.peer_addr().map(|addr| addr.ip().to_string());
     let request_timeout_ms = state.config.request_timeout_ms;
-    if is_bodyless_request(&payload, &headers) {
-        let mut req =
-            Request::new(method.clone(), url, headers, None, body_limit).with_id(req_id.clone());
+    let req = if is_bodyless_request(&payload, &headers) {
+        let mut req = Request::new(method, url, headers, None, body_limit).with_id(req_id);
         if let Some(ip) = peer_ip {
             req = req.with_remote_addr(ip);
         }
@@ -436,11 +437,12 @@ async fn handle_ntex_request(
         } else {
             dispatch_http_request(&state, &req, &res).await;
         }
+        req
     } else {
         let (demand_tx, demand_rx) =
             oneshot::channel::<mpsc::Sender<Result<BodyChunk, ServerError>>>();
         let mut req = Request::from_lazy_chunk_stream(
-            method.clone(),
+            method,
             url,
             headers,
             move || {
@@ -450,7 +452,7 @@ async fn handle_ntex_request(
             },
             body_limit,
         )
-        .with_id(req_id.clone());
+        .with_id(req_id);
         if let Some(ip) = peer_ip {
             req = req.with_remote_addr(ip);
         }
@@ -473,7 +475,8 @@ async fn handle_ntex_request(
         } else {
             dispatch_fut.await;
         }
-    }
+        req
+    };
 
     let resp = build_ntex_response(
         &state,
@@ -481,15 +484,15 @@ async fn handle_ntex_request(
         false,
         is_head,
         accept_encoding.as_deref(),
-        req_id_header.as_deref().map(|h| (h, req_id.as_str())),
+        req_id_header.map(|h| (h, req.id())),
     )
     .await;
     let status = resp.status().as_u16();
     let latency = started.elapsed();
-    state.log_request(&RequestLogEntry {
-        req_id: req_id.clone(),
-        method: method.clone(),
-        path: path.clone(),
+    state.log_request_lazy(|| RequestLogEntry {
+        req_id: req.id().to_owned(),
+        method: req.method().to_owned(),
+        path: req.path().to_owned(),
         status,
         latency,
     });
@@ -497,9 +500,9 @@ async fn handle_ntex_request(
         && !hooks.on_response.is_empty()
     {
         let info = ResponseHookInfo {
-            req_id,
-            method,
-            path,
+            req_id: req.id().to_owned(),
+            method: req.method().to_owned(),
+            path: req.path().to_owned(),
             status,
             latency,
             route: res.matched_route(),
@@ -582,23 +585,22 @@ async fn build_ntex_response(
         ResponseBody::Stream(tee) => tee.into_native_body().await,
     };
 
-    let known_len = match &body {
-        NativeFinalizedBody::Empty => Some(0),
-        NativeFinalizedBody::Bytes(b) => Some(b.len() as u64),
-        NativeFinalizedBody::Stream(_) => headers
-            .get("content-length")
-            .and_then(|v| v.trim().parse::<u64>().ok()),
-    };
-
-    let comp_cfg = state
-        .config
-        .compression
-        .resolve(compression_override.as_ref());
     let chosen_encoding = if matches!(body, NativeFinalizedBody::Empty) {
         None
     } else {
+        let known_len = match &body {
+            NativeFinalizedBody::Empty => Some(0),
+            NativeFinalizedBody::Bytes(b) => Some(b.len() as u64),
+            NativeFinalizedBody::Stream(_) => headers
+                .get("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok()),
+        };
+        let comp_cfg = state
+            .config
+            .compression
+            .resolve_cow(compression_override.as_ref());
         select_compression(
-            &comp_cfg,
+            comp_cfg.as_ref(),
             false,
             status,
             accept_encoding,

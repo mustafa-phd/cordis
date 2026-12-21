@@ -108,6 +108,7 @@ pub(super) struct ServerState {
     pub(super) id: u64,
     pub(super) ctx: Context,
     pub(super) config: ServerConfig,
+    pub(super) request_id_header: Option<String>,
     pub(super) worker_count: usize,
     pub(super) host: Mutex<String>,
     pub(super) port: AtomicU16,
@@ -142,9 +143,12 @@ pub fn resolve_worker_count(workers: Option<usize>) -> usize {
 }
 
 impl ServerState {
-    pub(super) fn log_request(&self, entry: &RequestLogEntry) {
-        if let Some(logger) = self.ctx.get_named::<ServerLogger>("std:logger") {
-            logger.log_request(entry);
+    pub(super) fn log_request_lazy(&self, build: impl FnOnce() -> RequestLogEntry) {
+        if let Some(logger) = self.ctx.get_named::<ServerLogger>("std:logger")
+            && logger.has_request_logger()
+        {
+            let entry = build();
+            logger.log_request(&entry);
         }
     }
 
@@ -163,24 +167,32 @@ impl ServerState {
         }
     }
 
-    pub(super) fn resolve_request_id(&self, headers: &Headers) -> (String, Option<String>) {
-        let header_name = self
-            .config
-            .request_id_header
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
+    pub(super) fn resolve_request_id(&self, headers: &Headers) -> (String, Option<&str>) {
+        let header_name = self.request_id_header.as_deref();
         let id = header_name
-            .as_deref()
-            .and_then(|name| headers.get(name))
-            .map(|v| {
-                v.chars()
-                    .filter(|&c| c != '\r' && c != '\n')
-                    .collect::<String>()
+            .and_then(|name| headers.get_cow(name))
+            .and_then(|v| {
+                if memchr::memchr2(b'\r', b'\n', v.as_bytes()).is_some() {
+                    let cleaned: String = v.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                    let trimmed = cleaned.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed.len() == cleaned.len() {
+                        Some(cleaned)
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                } else {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed.len() == v.len() {
+                        Some(v.into_owned())
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                }
             })
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
             .unwrap_or_else(generate_request_id);
         (id, header_name)
     }

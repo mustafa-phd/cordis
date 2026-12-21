@@ -65,6 +65,11 @@ impl ServerLogger {
         self
     }
 
+    /// Returns `true` if a structured request completion callback is attached.
+    pub fn has_request_logger(&self) -> bool {
+        self.on_request.is_some()
+    }
+
     /// Emits a plain error log entry.
     pub fn error(&self, message: &str) {
         (self.on_error)(message);
