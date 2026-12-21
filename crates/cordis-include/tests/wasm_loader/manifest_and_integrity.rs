@@ -438,3 +438,372 @@ async fn declarative_wasm_plugin_verifies_ml_dsa_65_signature_and_blake3_pin_and
             .any(|e| e.kind == "include.wasm.unload")
     );
 }
+
+#[test]
+fn parse_decl_wasm_manifest_parses_v020_allowlists_and_head_hook_limits() {
+    use cordis_include::parse_decl_wasm_manifest;
+    use cordis_spec::ConfigValue;
+
+    // 1. snake_case allowlists + limits.max_head_hooks_per_plugin.
+    let snake_decl = ConfigValue::object(vec![
+        (
+            "id".to_owned(),
+            ConfigValue::String("v020-snake".to_owned()),
+        ),
+        (
+            "name".to_owned(),
+            ConfigValue::String("./plugin.wasm".to_owned()),
+        ),
+        (
+            "allowed_outbound_hosts".to_owned(),
+            ConfigValue::Array(vec![
+                ConfigValue::String("https://api.example.com".to_owned()),
+                ConfigValue::String("*.cdn.example.com:443".to_owned()),
+            ]),
+        ),
+        (
+            "allowed_env".to_owned(),
+            ConfigValue::Array(vec![
+                ConfigValue::String("APP_ENV".to_owned()),
+                ConfigValue::String("LOG_LEVEL".to_owned()),
+            ]),
+        ),
+        (
+            "allowed_kv_stores".to_owned(),
+            ConfigValue::String("sessions".to_owned()),
+        ),
+        (
+            "allowed_variables".to_owned(),
+            ConfigValue::Array(vec![ConfigValue::String("feature_flag".to_owned())]),
+        ),
+        (
+            "limits".to_owned(),
+            ConfigValue::object(vec![(
+                "max_head_hooks_per_plugin".to_owned(),
+                ConfigValue::Int(8),
+            )]),
+        ),
+    ]);
+
+    let manifest = parse_decl_wasm_manifest(&snake_decl).expect("snake_case 0.2.0 manifest");
+    assert!(
+        manifest
+            .allowed_outbound_hosts
+            .contains("https://api.example.com")
+    );
+    assert!(
+        manifest
+            .allowed_outbound_hosts
+            .contains("*.cdn.example.com:443")
+    );
+    assert!(manifest.allowed_env.contains("APP_ENV"));
+    assert!(manifest.allowed_env.contains("LOG_LEVEL"));
+    assert!(manifest.allowed_kv_stores.contains("sessions"));
+    assert!(manifest.allowed_variables.contains("feature_flag"));
+    assert_eq!(
+        manifest
+            .limits
+            .as_ref()
+            .and_then(|l| l.max_head_hooks_per_plugin),
+        Some(8)
+    );
+
+    // 2. camelCase allowlist keys.
+    let camel_decl = ConfigValue::object(vec![
+        (
+            "id".to_owned(),
+            ConfigValue::String("v020-camel".to_owned()),
+        ),
+        (
+            "name".to_owned(),
+            ConfigValue::String("./plugin.wasm".to_owned()),
+        ),
+        (
+            "allowedOutboundHosts".to_owned(),
+            ConfigValue::String("https://camel.example.com".to_owned()),
+        ),
+        (
+            "allowedEnv".to_owned(),
+            ConfigValue::Array(vec![ConfigValue::String("CAMEL_VAR".to_owned())]),
+        ),
+        (
+            "allowedKvStores".to_owned(),
+            ConfigValue::Array(vec![ConfigValue::String("camel_kv".to_owned())]),
+        ),
+        (
+            "allowedVariables".to_owned(),
+            ConfigValue::String("camel_runtime_var".to_owned()),
+        ),
+    ]);
+
+    let camel_manifest = parse_decl_wasm_manifest(&camel_decl).expect("camelCase 0.2.0 manifest");
+    assert!(
+        camel_manifest
+            .allowed_outbound_hosts
+            .contains("https://camel.example.com")
+    );
+    assert!(camel_manifest.allowed_env.contains("CAMEL_VAR"));
+    assert!(camel_manifest.allowed_kv_stores.contains("camel_kv"));
+    assert!(
+        camel_manifest
+            .allowed_variables
+            .contains("camel_runtime_var")
+    );
+
+    // 3. When both snake_case and camelCase appear, snake_case takes precedence.
+    let both_decl = ConfigValue::object(vec![
+        ("id".to_owned(), ConfigValue::String("v020-both".to_owned())),
+        (
+            "name".to_owned(),
+            ConfigValue::String("./plugin.wasm".to_owned()),
+        ),
+        (
+            "allowed_env".to_owned(),
+            ConfigValue::String("SNAKE_WINS".to_owned()),
+        ),
+        (
+            "allowedEnv".to_owned(),
+            ConfigValue::String("CAMEL_IGNORED".to_owned()),
+        ),
+    ]);
+    let both_manifest = parse_decl_wasm_manifest(&both_decl).expect("precedence manifest");
+    assert!(both_manifest.allowed_env.contains("SNAKE_WINS"));
+    assert!(!both_manifest.allowed_env.contains("CAMEL_IGNORED"));
+}
+
+#[test]
+fn parse_decl_wasm_manifest_rejects_invalid_v020_limits_and_allowlist_entries() {
+    use cordis_include::parse_decl_wasm_manifest;
+    use cordis_spec::ConfigValue;
+
+    let cases: Vec<(&str, ConfigValue)> = vec![
+        (
+            "zero max_head_hooks_per_plugin",
+            ConfigValue::object(vec![
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("./p.wasm".to_owned()),
+                ),
+                (
+                    "limits".to_owned(),
+                    ConfigValue::object(vec![(
+                        "max_head_hooks_per_plugin".to_owned(),
+                        ConfigValue::Int(0),
+                    )]),
+                ),
+            ]),
+        ),
+        (
+            "negative max_head_hooks_per_plugin",
+            ConfigValue::object(vec![
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("./p.wasm".to_owned()),
+                ),
+                (
+                    "limits".to_owned(),
+                    ConfigValue::object(vec![(
+                        "max_head_hooks_per_plugin".to_owned(),
+                        ConfigValue::Int(-1),
+                    )]),
+                ),
+            ]),
+        ),
+        (
+            "non-integer max_head_hooks_per_plugin",
+            ConfigValue::object(vec![
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("./p.wasm".to_owned()),
+                ),
+                (
+                    "limits".to_owned(),
+                    ConfigValue::object(vec![(
+                        "max_head_hooks_per_plugin".to_owned(),
+                        ConfigValue::String("4".to_owned()),
+                    )]),
+                ),
+            ]),
+        ),
+        (
+            "whitespace-only allowed_outbound_hosts string",
+            ConfigValue::object(vec![
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("./p.wasm".to_owned()),
+                ),
+                (
+                    "allowed_outbound_hosts".to_owned(),
+                    ConfigValue::String("   ".to_owned()),
+                ),
+            ]),
+        ),
+        (
+            "empty allowed_env list entry",
+            ConfigValue::object(vec![
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("./p.wasm".to_owned()),
+                ),
+                (
+                    "allowed_env".to_owned(),
+                    ConfigValue::Array(vec![ConfigValue::String("".to_owned())]),
+                ),
+            ]),
+        ),
+        (
+            "non-string allowed_kv_stores entry",
+            ConfigValue::object(vec![
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("./p.wasm".to_owned()),
+                ),
+                (
+                    "allowed_kv_stores".to_owned(),
+                    ConfigValue::Array(vec![ConfigValue::Int(123)]),
+                ),
+            ]),
+        ),
+        (
+            "invalid type for allowed_variables",
+            ConfigValue::object(vec![
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("./p.wasm".to_owned()),
+                ),
+                ("allowed_variables".to_owned(), ConfigValue::Bool(true)),
+            ]),
+        ),
+    ];
+
+    for (label, decl) in cases {
+        let err = parse_decl_wasm_manifest(&decl)
+            .expect_err(&format!("expected validation failure for case: {label}"));
+        assert!(
+            !err.to_string().is_empty(),
+            "error message must be non-empty for case: {label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn declarative_wasm_v020_manifest_passes_inline_ml_dsa_65_verification() {
+    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_wasm_host::{
+        WasmManifestLimits, WasmPluginManifest, WasmTrustStore, sign_manifest_ml_dsa_65_signature,
+    };
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    let temp = TempDir::new("wasm-v020-inline-sig");
+    let wasm_bytes = build_config_echo_plugin_wasm();
+    let wasm_path = temp.path.join("signed_v020.wasm");
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let mut trust_store = WasmTrustStore::new();
+    let expected_key_id = trust_store.insert(kp.public_key().clone());
+
+    let mut expected_manifest = WasmPluginManifest::new("signed-v020");
+    expected_manifest
+        .allowed_outbound_hosts
+        .insert("https://api.example.com".to_owned());
+    expected_manifest.allowed_env.insert("APP_MODE".to_owned());
+    expected_manifest
+        .allowed_kv_stores
+        .insert("cache".to_owned());
+    expected_manifest
+        .allowed_variables
+        .insert("region".to_owned());
+    expected_manifest.limits = Some(WasmManifestLimits {
+        max_head_hooks_per_plugin: Some(6),
+        ..WasmManifestLimits::default()
+    });
+
+    let inline_sig =
+        sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_bytes, &expected_manifest)
+            .unwrap();
+
+    let yaml = format!(
+        r#"- id: signed-v020
+  name: {wasm}
+  allowed_outbound_hosts:
+    - "https://api.example.com"
+  allowed_env:
+    - "APP_MODE"
+  allowedKvStores:
+    - "cache"
+  allowedVariables: "region"
+  limits:
+    max_head_hooks_per_plugin: 6
+  signature:
+    algorithm: "{alg}"
+    public_key: "{pk}"
+    signature: "{sig}"
+"#,
+        wasm = wasm_path.display(),
+        alg = inline_sig.algorithm,
+        pk = hex_encode(&inline_sig.public_key),
+        sig = hex_encode(&inline_sig.signature),
+    );
+
+    let mut tree = BTreeMap::new();
+    tree.insert("cordis.yml".to_owned(), MemoryTree::text(yaml));
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &tree).unwrap();
+    let fs = Fs::new();
+    let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
+    std::mem::forget(guard);
+
+    let strict_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(trust_store);
+
+    let include = Include::start_with_wasm_loader(
+        Context::new(),
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        ComponentMap::new(),
+        strict_loader,
+        None,
+    )
+    .await
+    .expect("signed 0.2.0 declarative manifest must pass strict inline ML-DSA-65 verification");
+    include.settle().await.unwrap();
+
+    let active = include
+        .wasm_plugins()
+        .get(&wasm_path)
+        .expect("signed 0.2.0 plugin must be active");
+    assert_eq!(active.signer_key_id, Some(expected_key_id));
+    assert!(
+        active
+            .manifest
+            .allowed_outbound_hosts
+            .contains("https://api.example.com")
+    );
+    assert!(active.manifest.allowed_env.contains("APP_MODE"));
+    assert!(active.manifest.allowed_kv_stores.contains("cache"));
+    assert!(active.manifest.allowed_variables.contains("region"));
+    assert_eq!(
+        active
+            .manifest
+            .limits
+            .as_ref()
+            .and_then(|l| l.max_head_hooks_per_plugin),
+        Some(6)
+    );
+
+    include.dispose().await.unwrap();
+}

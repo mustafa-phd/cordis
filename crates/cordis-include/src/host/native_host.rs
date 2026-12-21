@@ -10,19 +10,20 @@ use cordis_spec::{
     PathSegment, SourceLocation, SpecHostBoundary,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_wasm_host::{WasmPluginLoader, WasmResourceLimits};
+use cordis_wasm_host::WasmPluginLoader;
 
-#[cfg(not(target_arch = "wasm32"))]
-use super::manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
 use super::types::{
     ActiveIsolateMap, ComponentMap, WasmExprEvaluator, is_native_dynamic_library, is_wasm_specifier,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use super::types::{decl_name, extract_group_items, is_decl_disabled, unwrap_raw};
-#[cfg(not(target_arch = "wasm32"))]
 use super::wasm_path::resolve_confined_wasm_path;
 #[cfg(not(target_arch = "wasm32"))]
 use super::wasm_table::WasmPluginTable;
+#[cfg(not(target_arch = "wasm32"))]
+use super::wasm_validation::{
+    SharedValidatedWasmBatch, ValidatedWasmBatch, new_shared_validated_wasm_batch,
+    publish_shared_validated_wasm, validate_wasm_actions_sync,
+};
 
 /// Native Rust implementation of [`SpecHostBoundary`] bridging `cordis-spec`
 /// to `cordis-core` and `crate::group`.
@@ -45,6 +46,10 @@ pub struct NativeSpecHost {
     wasm_plugins: WasmPluginTable,
     #[cfg(not(target_arch = "wasm32"))]
     base_dir: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    shared_validated_wasm: SharedValidatedWasmBatch,
+    #[cfg(not(target_arch = "wasm32"))]
+    prevalidated_wasm: Option<ValidatedWasmBatch>,
     warnings: Vec<DiagnosticWarning>,
     applied_isolates: Vec<IsolatePlan>,
 }
@@ -69,6 +74,10 @@ impl NativeSpecHost {
             wasm_plugins: WasmPluginTable::new(),
             #[cfg(not(target_arch = "wasm32"))]
             base_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_validated_wasm: new_shared_validated_wasm_batch(),
+            #[cfg(not(target_arch = "wasm32"))]
+            prevalidated_wasm: None,
             warnings: Vec::new(),
             applied_isolates: Vec::new(),
         }
@@ -121,6 +130,22 @@ impl NativeSpecHost {
         self
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_shared_validated_wasm(mut self, batch: SharedValidatedWasmBatch) -> Self {
+        self.shared_validated_wasm = batch;
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_prevalidated_wasm_batch(&mut self, batch: ValidatedWasmBatch) {
+        self.prevalidated_wasm = Some(batch);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear_prevalidated_wasm_batch(&mut self) {
+        self.prevalidated_wasm = None;
+    }
+
     /// Returns the managed [`Group`].
     pub fn group(&self) -> &Group {
         &self.group
@@ -166,65 +191,24 @@ impl NativeSpecHost {
 
     /// Validates all declarative `.wasm` manifest entries and their typed configs across
     /// `actions` (including nested `@cordisjs/group` declarations) BEFORE spawning the first plugin.
+    ///
+    /// Reuses any off-lock pre-validated batch attached via [`Self::set_prevalidated_wasm_batch`];
+    /// falls back to single-canonicalize-base synchronous validation for direct callers and
+    /// publishes the resulting batch to the shared handoff slot so `spawn_inner_fiber` and initial
+    /// async activation avoid redundant passes.
     #[cfg(not(target_arch = "wasm32"))]
-    fn validate_wasm_group_actions(&self, actions: &[GroupAction]) -> Result<(), HostError> {
-        for action in actions {
-            match action {
-                GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => {
-                    self.validate_decl_tree(config)?;
-                }
-                GroupAction::Remove { .. } => {}
-            }
+    fn validate_wasm_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError> {
+        let prevalidated = self.prevalidated_wasm.take();
+        let batch = validate_wasm_actions_sync(
+            actions,
+            self.base_dir.as_deref(),
+            self.wasm_loader.as_ref(),
+            &self.components,
+            prevalidated,
+        )?;
+        if !batch.is_empty() {
+            publish_shared_validated_wasm(&self.shared_validated_wasm, batch);
         }
-        Ok(())
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn validate_decl_tree(&self, decl: &ConfigValue) -> Result<(), HostError> {
-        let decl = unwrap_raw(decl);
-        let name = decl_name(decl);
-
-        if is_decl_disabled(decl) {
-            return Ok(());
-        }
-
-        if name == GROUP_NAME {
-            for item in extract_group_items(decl) {
-                self.validate_decl_tree(&item)?;
-            }
-            return Ok(());
-        }
-
-        if !is_wasm_specifier(&name) || self.components.contains(&name) {
-            return Ok(());
-        }
-
-        if let Some(ref base_dir) = self.base_dir {
-            resolve_confined_wasm_path(&name, Some(base_dir))
-                .map_err(|err| HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err))?;
-        }
-
-        let manifest = parse_decl_wasm_manifest(decl)
-            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
-
-        if let Some(ref schema) = manifest.config_schema {
-            validate_decl_wasm_config(&name, decl.get("config"), schema)
-                .map_err(|err| HostError::new("INVALID_WASM_CONFIG", err.to_string()))?;
-        }
-
-        if let Some(ref loader) = self.wasm_loader {
-            loader
-                .resolve_manifest_limits(&manifest)
-                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
-            loader
-                .resolve_manifest_fs_scope(&manifest)
-                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
-        } else if let Some(ref overrides) = manifest.limits {
-            WasmResourceLimits::default()
-                .apply_manifest_limits(overrides)
-                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
-        }
-
         Ok(())
     }
 }

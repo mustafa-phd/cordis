@@ -140,14 +140,34 @@ impl WasmPluginTable {
 
     /// Decrements the reference count for `path` in O(1) time and evicts the entry
     /// when its reference count reaches zero.
+    ///
+    /// Checks `by_path` directly under the lock first (zero syscalls for canonical paths or
+    /// empty tables) and only falls back to `std::fs::canonicalize` on a miss.
     pub fn remove(&self, path: &Path) -> Option<ActiveWasmPlugin> {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.by_path.contains_key(path) {
+                let evicted = decrement_path_slot(&mut inner.by_path, path);
+                if let Some(ref plugin) = evicted {
+                    let evicted_path = plugin.path.to_string_lossy().into_owned();
+                    let _ = inner
+                        .ledger
+                        .append_postcard("include.wasm.unload", &(evicted_path, plugin.digest));
+                }
+                return evicted;
+            }
+            if inner.by_path.is_empty() {
+                return None;
+            }
+        }
+
+        let canonical = std::fs::canonicalize(path).ok()?;
+        if canonical == path {
+            return None;
+        }
+
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let evicted = if inner.by_path.contains_key(&canonical) {
-            decrement_path_slot(&mut inner.by_path, &canonical)
-        } else {
-            decrement_path_slot(&mut inner.by_path, path)
-        };
+        let evicted = decrement_path_slot(&mut inner.by_path, &canonical);
         if let Some(ref plugin) = evicted {
             let evicted_path = plugin.path.to_string_lossy().into_owned();
             let _ = inner
@@ -158,13 +178,29 @@ impl WasmPluginTable {
     }
 
     /// Looks up an active `.wasm` plugin by canonical or raw path in O(1) time.
+    ///
+    /// Queries `by_path` directly under the lock first (zero syscalls for canonical paths or
+    /// empty tables) and only falls back to `std::fs::canonicalize` on a miss.
     pub fn get(&self, path: &Path) -> Option<ActiveWasmPlugin> {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = inner.by_path.get(path) {
+                return Some(slot.plugin.clone());
+            }
+            if inner.by_path.is_empty() {
+                return None;
+            }
+        }
+
+        let canonical = std::fs::canonicalize(path).ok()?;
+        if canonical == path {
+            return None;
+        }
+
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .by_path
             .get(&canonical)
-            .or_else(|| inner.by_path.get(path))
             .map(|slot| slot.plugin.clone())
     }
 

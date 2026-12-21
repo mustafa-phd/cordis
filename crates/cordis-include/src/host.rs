@@ -8,6 +8,8 @@ mod types;
 mod wasm_path;
 #[cfg(not(target_arch = "wasm32"))]
 mod wasm_table;
+#[cfg(not(target_arch = "wasm32"))]
+mod wasm_validation;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
@@ -25,3 +27,7 @@ pub use types::{
 pub(crate) use types::{GlobalRealmMap, resolve_inner_fiber};
 #[cfg(not(target_arch = "wasm32"))]
 pub use wasm_table::{ActiveWasmPlugin, WasmPluginTable};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use wasm_validation::{
+    ValidatedWasmBatch, new_shared_validated_wasm_batch, prevalidate_wasm_actions_async,
+};

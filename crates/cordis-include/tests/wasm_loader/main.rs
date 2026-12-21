@@ -4,3 +4,4 @@ mod containment;
 mod helpers;
 mod lifecycle;
 mod manifest_and_integrity;
+mod offlock_validation;
