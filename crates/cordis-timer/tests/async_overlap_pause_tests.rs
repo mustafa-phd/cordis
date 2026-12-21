@@ -17,6 +17,10 @@ fn postcard_roundtrip_for_overlap_policy_and_named_timer_info_paused() {
             kind: NamedTimerKind::Interval { delay_ms: 500 },
             next_run_utc_ms: Some(1_781_514_000_000),
             paused,
+            last_run_utc_ms: Some(1_781_513_999_500),
+            run_count: 7,
+            skipped_count: 2,
+            running: !paused,
         };
         let bytes = info.to_postcard().unwrap();
         let decoded = NamedTimerInfo::from_postcard(&bytes).unwrap();

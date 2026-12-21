@@ -95,6 +95,14 @@ pub struct NamedTimerInfo {
     pub next_run_utc_ms: Option<i64>,
     /// Whether this named timer is currently paused.
     pub paused: bool,
+    /// Most recent UTC execution start time as Unix epoch milliseconds, if the timer has run.
+    pub last_run_utc_ms: Option<i64>,
+    /// Total number of executions started for this named timer.
+    pub run_count: u64,
+    /// Number of ticks skipped due to [`OverlapPolicy::Skip`] while an execution was in flight.
+    pub skipped_count: u64,
+    /// Whether at least one execution is currently in progress.
+    pub running: bool,
 }
 
 impl NamedTimerInfo {

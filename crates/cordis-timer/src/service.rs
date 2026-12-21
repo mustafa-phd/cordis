@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use crate::cron::{CronSchedule, system_time_to_unix_millis};
 use crate::interval::IntervalStream;
 use crate::lock::lock;
-use crate::registry::NamedTimerRegistry;
+use crate::registry::{NamedTimerMetrics, NamedTimerRegistry};
 use crate::scheduled::Scheduled;
 use crate::scope::DisposeCallback;
 use crate::{CancellationScope, OverlapPolicy, TimerError};
@@ -73,10 +73,12 @@ impl Drop for InFlightGuard {
 }
 
 /// Wraps an async callback into an O(1) synchronous dispatcher that spawns each execution on
-/// `tokio`, enforcing [`OverlapPolicy::Skip`] with an atomic RAII drop guard.
+/// `tokio`, enforcing [`OverlapPolicy::Skip`] with an atomic RAII drop guard and optionally
+/// updating lock-free [`NamedTimerMetrics`].
 pub(crate) fn make_async_dispatcher<F, Fut>(
     callback: F,
     overlap: OverlapPolicy,
+    metrics: Option<Arc<NamedTimerMetrics>>,
 ) -> impl Fn() + Send + Sync + 'static
 where
     F: Fn() -> Fut + Send + Sync + 'static,
@@ -90,16 +92,23 @@ where
     move || {
         if let Some(ref flag) = in_flight {
             let Some(guard) = InFlightGuard::try_acquire(flag) else {
+                if let Some(ref m) = metrics {
+                    m.record_skip();
+                }
                 return;
             };
+            let active_guard = metrics.as_ref().map(NamedTimerMetrics::start_run);
             let cb = Arc::clone(&cb);
             tokio::spawn(async move {
                 let _guard = guard;
+                let _active_guard = active_guard;
                 cb().await;
             });
         } else {
+            let active_guard = metrics.as_ref().map(NamedTimerMetrics::start_run);
             let cb = Arc::clone(&cb);
             tokio::spawn(async move {
+                let _active_guard = active_guard;
                 cb().await;
             });
         }
@@ -420,7 +429,7 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.interval_cb(delay, make_async_dispatcher(callback, overlap))
+        self.interval_cb(delay, make_async_dispatcher(callback, overlap, None))
     }
 
     /// Yield every `delay` as an async [`IntervalStream`], supporting concurrent reads,
@@ -494,7 +503,7 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.cron_cb(schedule, make_async_dispatcher(callback, overlap))
+        self.cron_cb(schedule, make_async_dispatcher(callback, overlap, None))
     }
 }
 
