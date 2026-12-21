@@ -13,7 +13,7 @@ use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
 use crate::error::TemplateError;
 use crate::ir::CompiledTemplate;
 use crate::value::TemplateValue;
-use crate::vm::{VmBudget, VmStack};
+use crate::vm::VmBudget;
 
 use super::context::{OutputSegment, RenderContext, RenderSink};
 use super::eval::eval_template_into;
@@ -30,7 +30,6 @@ pub fn render_to_string(
     let mut out = String::with_capacity(template.estimated_size);
     let mut emitted_styles = HashSet::new();
     let mut budget = VmBudget::new(ctx.limits);
-    let mut stack = VmStack::with_capacity(16);
     let mut sink = RenderSink::Direct(&mut out);
     eval_template_into(
         template,
@@ -40,7 +39,6 @@ pub fn render_to_string(
         &mut budget,
         ctx,
         0,
-        &mut stack,
         &mut sink,
     )?;
     Ok(out)
@@ -128,7 +126,6 @@ pub fn render_stream(
     let mut segments = Vec::new();
     let mut emitted_styles = HashSet::new();
     let mut budget = VmBudget::new(ctx.limits);
-    let mut stack = VmStack::with_capacity(16);
     let mut sink = RenderSink::Segments(&mut segments);
     eval_template_into(
         template,
@@ -138,7 +135,6 @@ pub fn render_stream(
         &mut budget,
         ctx,
         0,
-        &mut stack,
         &mut sink,
     )?;
 
@@ -191,7 +187,6 @@ pub fn render_to_ssr_html(
     let mut segments = Vec::new();
     let mut emitted_styles = HashSet::new();
     let mut budget = VmBudget::new(ctx.limits);
-    let mut stack = VmStack::with_capacity(16);
     let mut sink = RenderSink::Segments(&mut segments);
     eval_template_into(
         template,
@@ -201,7 +196,6 @@ pub fn render_to_ssr_html(
         &mut budget,
         ctx,
         0,
-        &mut stack,
         &mut sink,
     )?;
 

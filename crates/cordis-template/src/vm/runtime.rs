@@ -1,7 +1,8 @@
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::value::TemplateValue;
 
-use super::exec::{TrackedValue, Vm, VmLocals};
+use super::exec::{Vm, VmLocals};
+use super::stack::{LocalEnv, OperandStack, StackValue, TrackedValue};
 use super::types::{BytecodeChunk, HostRegistry, VmFrame, VmLimits};
 
 /// Cumulative deterministic resource budget shared across frontmatter execution,
@@ -110,17 +111,52 @@ impl VmBudget {
 
 /// Reusable operand stack buffer for zero-allocation expression evaluation across template ops.
 #[derive(Debug, Default)]
-pub(crate) struct VmStack(Vec<TrackedValue>);
+pub(crate) struct VmStack<'a>(OperandStack<'a>);
 
-impl VmStack {
+impl<'a> VmStack<'a> {
     #[inline]
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self(Vec::with_capacity(cap))
+        Self(OperandStack::with_capacity(cap))
     }
 
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.0.clear();
+    }
+}
+
+/// Result of evaluating an expression against a borrowed [`LocalEnv`], preserving zero-clone
+/// references until a caller explicitly needs an owned [`TemplateValue`].
+#[derive(Debug)]
+pub(crate) enum EvalValue<'a> {
+    Owned(TemplateValue),
+    Borrowed(&'a TemplateValue),
+}
+
+impl<'a> EvalValue<'a> {
+    #[inline]
+    pub(crate) fn as_ref(&self) -> &TemplateValue {
+        match self {
+            Self::Owned(val) => val,
+            Self::Borrowed(val) => val,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_owned(
+        self,
+        budget: &mut VmBudget,
+        span: SourceSpan,
+    ) -> Result<TemplateValue, TemplateError> {
+        match self {
+            Self::Owned(val) => Ok(val),
+            Self::Borrowed(val_ref) => {
+                let remaining = budget.remaining_allocations();
+                let weight = val_ref.alloc_weight_capped(remaining);
+                budget.charge_alloc(weight, span)?;
+                Ok(val_ref.clone())
+            }
+        }
     }
 }
 
@@ -166,7 +202,9 @@ pub fn execute_chunk_with_budget(
     let fuel_used = fuel_before.saturating_sub(vm.budget.fuel_remaining());
     let locals = match vm.locals {
         VmLocals::Owned(tracked) => tracked.into_iter().map(|t| t.value).collect(),
-        VmLocals::Borrowed(_) => unreachable!("execute_chunk_with_budget always uses owned locals"),
+        VmLocals::Borrowed(_) | VmLocals::Env(_) => {
+            unreachable!("execute_chunk_with_budget always uses owned locals")
+        }
     };
     Ok(VmFrame { locals, fuel_used })
 }
@@ -191,17 +229,37 @@ pub fn eval_expression_with_budget(
     hosts: &HostRegistry,
     budget: &mut VmBudget,
 ) -> Result<TemplateValue, TemplateError> {
-    let mut stack = VmStack::with_capacity(16);
+    let mut stack = VmStack::with_capacity(8);
     eval_expression_with_stack_and_budget(chunk, locals, hosts, &mut stack, budget)
+}
+
+/// Evaluates a compiled expression [`BytecodeChunk`] against a scoped read-only [`LocalEnv`],
+/// returning a borrowed reference whenever the expression resolves to an existing local or child
+/// without allocating or cloning.
+pub(crate) fn eval_expression_borrowed_with_budget<'a>(
+    chunk: &BytecodeChunk,
+    env: &'a LocalEnv<'a>,
+    hosts: &HostRegistry,
+    budget: &mut VmBudget,
+) -> Result<EvalValue<'a>, TemplateError> {
+    let mut stack = OperandStack::new();
+    let mut vm = Vm::new(chunk, VmLocals::Env(env), &mut stack, hosts, budget);
+    vm.run()?;
+    let result = match stack.pop() {
+        None => EvalValue::Owned(TemplateValue::Null),
+        Some(StackValue::Owned(tracked)) => EvalValue::Owned(tracked.value),
+        Some(StackValue::Borrowed(val_ref)) => EvalValue::Borrowed(val_ref),
+    };
+    Ok(result)
 }
 
 /// Evaluates a compiled expression [`BytecodeChunk`] against read-only borrowed locals,
 /// reusing the caller-owned [`VmStack`] operand buffer and a shared [`VmBudget`].
-pub(crate) fn eval_expression_with_stack_and_budget(
+pub(crate) fn eval_expression_with_stack_and_budget<'a>(
     chunk: &BytecodeChunk,
-    locals: &[TemplateValue],
+    locals: &'a [TemplateValue],
     hosts: &HostRegistry,
-    stack: &mut VmStack,
+    stack: &mut VmStack<'a>,
     budget: &mut VmBudget,
 ) -> Result<TemplateValue, TemplateError> {
     stack.clear();
@@ -213,23 +271,30 @@ pub(crate) fn eval_expression_with_stack_and_budget(
         budget,
     );
     vm.run()?;
-    let result = stack
-        .0
-        .pop()
-        .map_or(TemplateValue::Null, |tracked| tracked.value);
+    let popped = stack.0.pop();
     stack.clear();
-    Ok(result)
+    let span = chunk.spans.last().copied().unwrap_or_default();
+    match popped {
+        None => Ok(TemplateValue::Null),
+        Some(StackValue::Owned(tracked)) => Ok(tracked.value),
+        Some(StackValue::Borrowed(val_ref)) => {
+            let remaining = budget.remaining_allocations();
+            let weight = val_ref.alloc_weight_capped(remaining);
+            budget.charge_alloc(weight, span)?;
+            Ok(val_ref.clone())
+        }
+    }
 }
 
 /// Evaluates a compiled expression [`BytecodeChunk`] against read-only borrowed locals,
 /// reusing the caller-owned [`VmStack`] operand buffer with a fresh [`VmBudget`].
 #[cfg(test)]
-pub(crate) fn eval_expression_with_stack(
+pub(crate) fn eval_expression_with_stack<'a>(
     chunk: &BytecodeChunk,
-    locals: &[TemplateValue],
+    locals: &'a [TemplateValue],
     hosts: &HostRegistry,
     limits: &VmLimits,
-    stack: &mut VmStack,
+    stack: &mut VmStack<'a>,
 ) -> Result<TemplateValue, TemplateError> {
     let mut budget = VmBudget::new(*limits);
     eval_expression_with_stack_and_budget(chunk, locals, hosts, stack, &mut budget)

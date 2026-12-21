@@ -14,6 +14,7 @@ mod exec;
 mod lexer;
 mod ops;
 mod runtime;
+mod stack;
 mod types;
 
 #[cfg(test)]
@@ -23,11 +24,12 @@ pub use cache::{
     BytecodeCache, DEFAULT_BYTECODE_CACHE_CAPACITY, compile_expression, compile_frontmatter,
     compile_frontmatter_with_prebound, hash_frontmatter, normalize_frontmatter,
 };
-#[cfg(test)]
-pub(crate) use runtime::eval_expression_with_stack;
+pub(crate) use runtime::{EvalValue, eval_expression_borrowed_with_budget};
 pub use runtime::{
     VmBudget, eval_expression, eval_expression_with_budget, execute_chunk,
     execute_chunk_with_budget,
 };
-pub(crate) use runtime::{VmStack, eval_expression_with_stack_and_budget};
+#[cfg(test)]
+pub(crate) use runtime::{VmStack, eval_expression_with_stack};
+pub(crate) use stack::LocalEnv;
 pub use types::{BytecodeChunk, HostFn, HostRegistry, Op, TemplateImport, VmFrame, VmLimits};

@@ -1,18 +1,19 @@
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::value::TemplateValue;
 
-use super::exec::{TrackedValue, Vm, VmLocals};
+use super::exec::{Vm, VmLocals};
+use super::stack::{StackValue, TrackedValue};
 
-impl Vm<'_, '_, '_> {
+impl Vm<'_, '_, '_, '_> {
     pub(super) fn exec_iter_init(
         &mut self,
         iter_slot: u16,
         idx_slot: u16,
         span: SourceSpan,
     ) -> Result<(), TemplateError> {
-        let iterable = self.pop(span)?;
+        let iterable_sv = self.pop(span)?;
         match &self.locals {
-            VmLocals::Borrowed(_) => {
+            VmLocals::Borrowed(_) | VmLocals::Env(_) => {
                 return Err(TemplateError::vm(
                     VmErrorKind::InvalidBytecode(
                         "IterInit is not allowed on read-only borrowed locals".to_owned(),
@@ -39,6 +40,7 @@ impl Vm<'_, '_, '_> {
                 }
             }
         }
+        let iterable = self.materialize(iterable_sv, span)?;
         let (items, iter_weight) = match iterable.value {
             TemplateValue::List(items) => (items, iterable.weight),
             TemplateValue::Map(map) => {
@@ -191,8 +193,11 @@ impl Vm<'_, '_, '_> {
                 span,
             ));
         }
-        let start = self.stack.len() - n;
-        let args: Vec<TemplateValue> = self.stack.drain(start..).map(|t| t.value).collect();
+        let popped = self.stack.pop_n(n);
+        let mut args = Vec::with_capacity(n);
+        for sv in popped {
+            args.push(self.materialize(sv, span)?.value);
+        }
         let Some(func) = self.hosts.get(name) else {
             return Err(TemplateError::vm(
                 VmErrorKind::UnknownHostFunction(name.to_owned()),
@@ -202,29 +207,29 @@ impl Vm<'_, '_, '_> {
         let ret =
             func(&args).map_err(|msg| TemplateError::vm(VmErrorKind::HostCallFailed(msg), span))?;
         let weight = self.charge_value_weight(&ret, span)?;
-        self.push(TrackedValue { value: ret, weight }, span)?;
+        self.push(StackValue::Owned(TrackedValue { value: ret, weight }), span)?;
         Ok(())
     }
 }
 
 pub(super) fn numeric_binop(
-    lhs: TemplateValue,
-    rhs: TemplateValue,
+    lhs: &TemplateValue,
+    rhs: &TemplateValue,
     int_op: impl FnOnce(i64, i64) -> i64,
     float_op: impl FnOnce(f64, f64) -> f64,
     sym: &str,
     span: SourceSpan,
 ) -> Result<TemplateValue, TemplateError> {
     match (lhs, rhs) {
-        (TemplateValue::Int(a), TemplateValue::Int(b)) => Ok(TemplateValue::Int(int_op(a, b))),
+        (TemplateValue::Int(a), TemplateValue::Int(b)) => Ok(TemplateValue::Int(int_op(*a, *b))),
         (TemplateValue::Float(a), TemplateValue::Float(b)) => {
-            Ok(TemplateValue::Float(float_op(a, b)))
+            Ok(TemplateValue::Float(float_op(*a, *b)))
         }
         (TemplateValue::Int(a), TemplateValue::Float(b)) => {
-            Ok(TemplateValue::Float(float_op(a as f64, b)))
+            Ok(TemplateValue::Float(float_op(*a as f64, *b)))
         }
         (TemplateValue::Float(a), TemplateValue::Int(b)) => {
-            Ok(TemplateValue::Float(float_op(a, b as f64)))
+            Ok(TemplateValue::Float(float_op(*a, *b as f64)))
         }
         (a, b) => Err(TemplateError::vm(
             VmErrorKind::TypeMismatch(format!(
@@ -280,6 +285,37 @@ pub(super) fn compare_values(
                 "cannot compare {} and {}",
                 a.type_name(),
                 b.type_name()
+            )),
+            span,
+        )),
+    }
+}
+
+#[inline]
+pub(super) fn resolve_borrowed_field<'a>(
+    target: &'a TemplateValue,
+    field: &str,
+    span: SourceSpan,
+) -> Result<StackValue<'a>, TemplateError> {
+    match target {
+        TemplateValue::Map(map) => {
+            if let Some(val_ref) = map.get(field) {
+                Ok(StackValue::Borrowed(val_ref))
+            } else {
+                Ok(StackValue::Owned(TrackedValue::scalar(TemplateValue::Null)))
+            }
+        }
+        TemplateValue::List(list) if field == "length" => Ok(StackValue::Owned(
+            TrackedValue::scalar(TemplateValue::Int(list.len() as i64)),
+        )),
+        TemplateValue::String(s) if field == "length" => Ok(StackValue::Owned(
+            TrackedValue::scalar(TemplateValue::Int(s.len() as i64)),
+        )),
+        TemplateValue::Null => Ok(StackValue::Owned(TrackedValue::scalar(TemplateValue::Null))),
+        other => Err(TemplateError::vm(
+            VmErrorKind::TypeMismatch(format!(
+                "cannot access field `{field}` on {}",
+                other.type_name()
             )),
             span,
         )),

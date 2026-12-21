@@ -57,7 +57,7 @@ fn load_local_field_handles_map_list_string_null_and_type_mismatch() {
     let limits = VmLimits::default();
     let mut stack = VmStack::with_capacity(8);
 
-    let eval = |expr: &str, stack: &mut VmStack| {
+    let eval = |expr: &str, stack: &mut _| {
         let chunk =
             compile_expression(expr, &slots, SourceSpan::default(), &limits).expect("compile");
         eval_expression_with_stack(&chunk, &locals, &hosts, &limits, stack)
@@ -232,12 +232,12 @@ fn branching_field_access_skips_peephole_fusion_while_direct_access_fuses() {
     let limits = VmLimits::default();
     let mut stack = VmStack::with_capacity(8);
 
-    let eval_res = |expr: &str, stack: &mut VmStack| {
+    let eval_res = |expr: &str, stack: &mut _| {
         let chunk =
             compile_expression(expr, &slots, SourceSpan::default(), &limits).expect("compile");
         eval_expression_with_stack(&chunk, &locals, &hosts, &limits, stack)
     };
-    let eval = |expr: &str, stack: &mut VmStack| eval_res(expr, stack).expect("eval");
+    let eval = |expr: &str, stack: &mut _| eval_res(expr, stack).expect("eval");
 
     // Ternary branches
     assert_eq!(
@@ -359,4 +359,148 @@ fn frontmatter_cache_key_is_collision_resistant_and_aligned_with_hash_frontmatte
     assert_eq!(compiled.hash, hash);
     let fetched = cache.get(&hash).expect("cache hit via hash_frontmatter");
     assert!(std::sync::Arc::ptr_eq(&compiled, &fetched));
+}
+
+#[test]
+fn borrowed_stack_multi_hop_and_indexed_reads_do_not_charge_container_weight() {
+    let mut slots = HashMap::new();
+    slots.insert("root".to_owned(), 0u16);
+    slots.insert("items".to_owned(), 1u16);
+    slots.insert("idx".to_owned(), 2u16);
+
+    let mut nested = HashMap::with_capacity(3_201);
+    for k in 0..3_200 {
+        nested.insert(
+            format!("sibling_{k:04}"),
+            TemplateValue::from("payload-value"),
+        );
+    }
+    nested.insert("leaf".to_owned(), TemplateValue::from("ok"));
+
+    let mut root = HashMap::new();
+    root.insert("nested".to_owned(), TemplateValue::Map(nested));
+
+    let items: Vec<TemplateValue> = (0..1_000)
+        .map(|i| TemplateValue::String(format!("item-{i:04}-{}", "x".repeat(80))))
+        .collect();
+
+    let locals = vec![
+        TemplateValue::Map(root),
+        TemplateValue::List(items),
+        TemplateValue::Int(500),
+    ];
+    let hosts = HostRegistry::new();
+    let tight = VmLimits {
+        max_allocations: 256,
+        ..VmLimits::default()
+    };
+
+    // Multi-hop `{root.nested.leaf}` ignores all 3,200 sibling keys.
+    let multihop = compile_expression("root.nested.leaf", &slots, SourceSpan::default(), &tight)
+        .expect("compile multihop");
+    let env = LocalEnv::Base(&locals);
+    let mut borrowed_budget = VmBudget::new(tight);
+    let borrowed =
+        eval_expression_borrowed_with_budget(&multihop, &env, &hosts, &mut borrowed_budget)
+            .expect("borrowed multihop");
+    assert_eq!(borrowed.as_ref(), &TemplateValue::from("ok"));
+    assert_eq!(
+        borrowed_budget.allocations(),
+        0,
+        "borrowed multi-hop traversal must not charge any allocations"
+    );
+
+    let mut owned_budget = VmBudget::new(tight);
+    let owned = eval_expression_with_budget(&multihop, &locals, &hosts, &mut owned_budget)
+        .expect("owned multihop");
+    assert_eq!(owned, TemplateValue::from("ok"));
+    assert_eq!(
+        owned_budget.allocations(),
+        2,
+        "owned return should only charge the leaf string weight"
+    );
+
+    // Indexed `items[idx]` borrows directly without walking the 1,000-element list.
+    let indexed = compile_expression("items[idx]", &slots, SourceSpan::default(), &tight)
+        .expect("compile indexed");
+    let mut idx_borrowed_budget = VmBudget::new(tight);
+    let idx_borrowed =
+        eval_expression_borrowed_with_budget(&indexed, &env, &hosts, &mut idx_borrowed_budget)
+            .expect("borrowed indexed");
+    let expected = format!("item-0500-{}", "x".repeat(80));
+    assert_eq!(
+        idx_borrowed.as_ref(),
+        &TemplateValue::from(expected.as_str())
+    );
+    assert_eq!(idx_borrowed_budget.allocations(), 0);
+
+    let mut idx_owned_budget = VmBudget::new(tight);
+    let idx_owned = eval_expression_with_budget(&indexed, &locals, &hosts, &mut idx_owned_budget)
+        .expect("owned indexed");
+    assert_eq!(idx_owned, TemplateValue::from(expected.as_str()));
+    assert_eq!(idx_owned_budget.allocations(), expected.len());
+}
+
+#[test]
+fn borrowed_stack_materialization_enforces_allocation_budget() {
+    let mut slots = HashMap::new();
+    slots.insert("big".to_owned(), 0u16);
+
+    let big_list: Vec<TemplateValue> = (0..200)
+        .map(|i| TemplateValue::String(format!("entry-{i:04}-payload")))
+        .collect();
+    let locals = vec![TemplateValue::List(big_list)];
+
+    let mut hosts = HostRegistry::new();
+    hosts.register("echo", |args| {
+        Ok(args.first().cloned().unwrap_or(TemplateValue::Null))
+    });
+
+    let tight = VmLimits {
+        max_allocations: 128,
+        ..VmLimits::default()
+    };
+
+    for expr in ["big", "[big]", "{ a: big }", "echo(big)", "\"\" + big"] {
+        let chunk = compile_expression(expr, &slots, SourceSpan::default(), &tight)
+            .unwrap_or_else(|e| panic!("compile `{expr}` failed: {e:?}"));
+        let err = eval_expression(&chunk, &locals, &hosts, &tight)
+            .expect_err(&format!("expected AllocationLimitExceeded for `{expr}`"));
+        assert!(
+            matches!(
+                err,
+                TemplateError::Vm {
+                    kind: VmErrorKind::AllocationLimitExceeded { limit: 128 },
+                    ..
+                }
+            ),
+            "expected AllocationLimitExceeded(128) for `{expr}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn operand_stack_overflow_spills_cleanly_and_enforces_max_depth() {
+    let hosts = HostRegistry::new();
+    let limits = VmLimits::default();
+    let expr = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]";
+    let chunk = compile_expression(expr, &HashMap::new(), SourceSpan::default(), &limits)
+        .expect("compile wide list");
+    let val = eval_expression(&chunk, &[], &hosts, &limits).expect("eval wide list");
+    let expected = TemplateValue::List((1..=16).map(TemplateValue::Int).collect());
+    assert_eq!(val, expected);
+
+    let tight_depth = VmLimits {
+        max_depth: 10,
+        ..VmLimits::default()
+    };
+    let err = eval_expression(&chunk, &[], &hosts, &tight_depth)
+        .expect_err("expected DepthExceeded when stack exceeds max_depth");
+    assert!(matches!(
+        err,
+        TemplateError::Vm {
+            kind: VmErrorKind::DepthExceeded { limit: 10 },
+            ..
+        }
+    ));
 }

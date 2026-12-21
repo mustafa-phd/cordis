@@ -7,14 +7,47 @@ use cordis_ssr::{
     escape_template, escape_text, sanitize_url_attr, write_island_open_with_encoded_props,
 };
 
-use crate::error::{TemplateError, VmErrorKind};
+use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{CompiledTemplate, DEFAULT_SLOT, IrOp, PropArg};
 use crate::value::TemplateValue;
 use crate::vm::{
-    VmBudget, VmStack, eval_expression_with_stack_and_budget, execute_chunk_with_budget,
+    BytecodeChunk, EvalValue, LocalEnv, VmBudget, eval_expression_borrowed_with_budget,
+    execute_chunk_with_budget,
 };
 
 use super::context::{OutputSegment, RenderContext, RenderSink};
+
+#[inline]
+fn expr_span(chunk: &BytecodeChunk) -> SourceSpan {
+    chunk.spans.first().copied().unwrap_or_default()
+}
+
+#[inline]
+fn charge_borrowed_for_render(
+    val: &EvalValue<'_>,
+    budget: &mut VmBudget,
+    span: SourceSpan,
+) -> Result<(), TemplateError> {
+    if let EvalValue::Borrowed(v) = val {
+        let remaining = budget.remaining_allocations();
+        let weight = v.alloc_weight_capped(remaining);
+        budget.charge_alloc(weight, span)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn display_cow(val: &TemplateValue) -> Cow<'_, str> {
+    match val {
+        TemplateValue::Null => Cow::Borrowed(""),
+        TemplateValue::Bool(true) => Cow::Borrowed("true"),
+        TemplateValue::Bool(false) => Cow::Borrowed("false"),
+        TemplateValue::String(s) => Cow::Borrowed(s.as_str()),
+        TemplateValue::Int(n) => Cow::Owned(n.to_string()),
+        TemplateValue::Float(f) => Cow::Owned(f.to_string()),
+        TemplateValue::List(_) | TemplateValue::Map(_) => Cow::Owned(val.to_json_string()),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_template_into(
@@ -25,7 +58,6 @@ pub(super) fn eval_template_into(
     budget: &mut VmBudget,
     ctx: &RenderContext,
     depth: usize,
-    stack: &mut VmStack,
     sink: &mut RenderSink<'_>,
 ) -> Result<(), TemplateError> {
     if depth > ctx.max_component_depth {
@@ -75,15 +107,15 @@ pub(super) fn eval_template_into(
         }
     }
 
+    let env = LocalEnv::Base(&locals);
     eval_ops_into(
         &template.ops,
-        &mut locals,
+        &env,
         &mut dense_slots,
         emitted_styles,
         budget,
         ctx,
         depth,
-        stack,
         sink,
     )
 }
@@ -91,13 +123,12 @@ pub(super) fn eval_template_into(
 #[allow(clippy::too_many_arguments)]
 fn eval_ops_into(
     ops: &[IrOp],
-    locals: &mut Vec<TemplateValue>,
+    env: &LocalEnv<'_>,
     dense_slots: &mut [Option<Vec<OutputSegment>>],
     emitted_styles: &mut HashSet<Blake3Hash>,
     budget: &mut VmBudget,
     ctx: &RenderContext,
     depth: usize,
-    stack: &mut VmStack,
     sink: &mut RenderSink<'_>,
 ) -> Result<(), TemplateError> {
     for op in ops {
@@ -106,10 +137,10 @@ fn eval_ops_into(
                 sink.push_str(html);
             }
             IrOp::TextExpr { expr, in_template } => {
-                let val =
-                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
-                let text = val.to_display_string();
-                let escaped = escape_text(&text);
+                let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
+                charge_borrowed_for_render(&val, budget, expr_span(expr))?;
+                let text = display_cow(val.as_ref());
+                let escaped = escape_text(text.as_ref());
                 if *in_template {
                     let safe = escape_template(escaped.as_ref());
                     sink.push_str(safe.as_ref());
@@ -123,21 +154,21 @@ fn eval_ops_into(
                 standalone,
                 is_url,
             } => {
-                let val =
-                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
+                let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
+                charge_borrowed_for_render(&val, budget, expr_span(expr))?;
                 if *standalone {
-                    match val {
+                    match val.as_ref() {
                         TemplateValue::Null | TemplateValue::Bool(false) => {}
                         TemplateValue::Bool(true) => {
                             sink.push_str(" ");
                             sink.push_str(name);
                         }
                         other => {
-                            let s = other.to_display_string();
+                            let s = display_cow(other);
                             let sanitized = if *is_url {
-                                sanitize_url_attr(&s)
+                                sanitize_url_attr(s.as_ref())
                             } else {
-                                Cow::Borrowed(s.as_str())
+                                Cow::Borrowed(s.as_ref())
                             };
                             let escaped = escape_attr(sanitized.as_ref());
                             sink.push_str(" ");
@@ -148,76 +179,73 @@ fn eval_ops_into(
                         }
                     }
                 } else {
-                    let s = val.to_display_string();
+                    let s = display_cow(val.as_ref());
                     let sanitized = if *is_url {
-                        sanitize_url_attr(&s)
+                        sanitize_url_attr(s.as_ref())
                     } else {
-                        Cow::Borrowed(s.as_str())
+                        Cow::Borrowed(s.as_ref())
                     };
                     let escaped = escape_attr(sanitized.as_ref());
                     sink.push_str(escaped.as_ref());
                 }
             }
             IrOp::StyleExpr(expr) => {
-                let val =
-                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
-                let css = val.to_display_string();
-                let escaped = escape_style(&css);
+                let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
+                charge_borrowed_for_render(&val, budget, expr_span(expr))?;
+                let css = display_cow(val.as_ref());
+                let escaped = escape_style(css.as_ref());
                 sink.push_str(escaped.as_ref());
             }
             IrOp::StyleBlock { dedup_id, ops } => {
                 if dedup_id.is_none_or(|id| emitted_styles.insert(id)) {
                     eval_style_ops_into(
                         ops,
-                        locals,
+                        env,
                         dense_slots,
                         emitted_styles,
                         budget,
                         ctx,
                         depth,
-                        stack,
                         sink,
                     )?;
                 }
             }
             IrOp::ScriptJsonExpr(expr) => {
-                let val =
-                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
-                let json = val.to_json_string();
+                let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
+                charge_borrowed_for_render(&val, budget, expr_span(expr))?;
+                let json = val.as_ref().to_json_string();
                 let escaped = escape_script_json(&json);
                 sink.push_str(escaped.as_ref());
             }
             IrOp::RawExpr { expr, in_template } => {
-                let val =
-                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
-                let raw_html = val.to_display_string();
+                let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
+                charge_borrowed_for_render(&val, budget, expr_span(expr))?;
+                let raw_html = display_cow(val.as_ref());
                 if *in_template {
-                    let safe = escape_template(&raw_html);
+                    let safe = escape_template(raw_html.as_ref());
                     sink.push_str(safe.as_ref());
                 } else {
-                    sink.push_str(&raw_html);
+                    sink.push_str(raw_html.as_ref());
                 }
             }
             IrOp::Conditional { branches, else_ops } => {
                 let mut matched = false;
                 for branch in branches {
-                    let cond = eval_expression_with_stack_and_budget(
+                    let cond = eval_expression_borrowed_with_budget(
                         &branch.condition,
-                        locals,
+                        env,
                         &ctx.hosts,
-                        stack,
                         budget,
                     )?;
-                    if cond.is_truthy() {
+                    if cond.as_ref().is_truthy() {
                         eval_ops_into(
                             &branch.ops,
-                            locals,
+                            env,
                             dense_slots,
                             emitted_styles,
                             budget,
                             ctx,
                             depth,
-                            stack,
                             sink,
                         )?;
                         matched = true;
@@ -227,13 +255,12 @@ fn eval_ops_into(
                 if !matched && !else_ops.is_empty() {
                     eval_ops_into(
                         else_ops,
-                        locals,
+                        env,
                         dense_slots,
                         emitted_styles,
                         budget,
                         ctx,
                         depth,
-                        stack,
                         sink,
                     )?;
                 }
@@ -246,15 +273,86 @@ fn eval_ops_into(
                 body,
                 else_ops,
             } => {
-                let iter_val = eval_expression_with_stack_and_budget(
-                    iterable, locals, &ctx.hosts, stack, budget,
-                )?;
-                let items: Vec<TemplateValue> = match iter_val {
-                    TemplateValue::List(items) => items,
+                let iter_val =
+                    eval_expression_borrowed_with_budget(iterable, env, &ctx.hosts, budget)?;
+                match iter_val.as_ref() {
+                    TemplateValue::List(items) => {
+                        if items.is_empty() {
+                            if !else_ops.is_empty() {
+                                eval_ops_into(
+                                    else_ops,
+                                    env,
+                                    dense_slots,
+                                    emitted_styles,
+                                    budget,
+                                    ctx,
+                                    depth,
+                                    sink,
+                                )?;
+                            }
+                        } else {
+                            for (i, item) in items.iter().enumerate() {
+                                budget.charge_loop_iteration(*span)?;
+                                let loop_env = LocalEnv::LoopFrame {
+                                    parent: env,
+                                    item_slot: *item_slot,
+                                    item,
+                                    index_slot: *index_slot,
+                                    index: TemplateValue::Int(i as i64),
+                                };
+                                eval_ops_into(
+                                    body,
+                                    &loop_env,
+                                    dense_slots,
+                                    emitted_styles,
+                                    budget,
+                                    ctx,
+                                    depth,
+                                    sink,
+                                )?;
+                            }
+                        }
+                    }
                     TemplateValue::Map(map) => {
-                        let mut keys: Vec<String> = map.into_keys().collect();
-                        keys.sort();
-                        keys.into_iter().map(TemplateValue::String).collect()
+                        if map.is_empty() {
+                            if !else_ops.is_empty() {
+                                eval_ops_into(
+                                    else_ops,
+                                    env,
+                                    dense_slots,
+                                    emitted_styles,
+                                    budget,
+                                    ctx,
+                                    depth,
+                                    sink,
+                                )?;
+                            }
+                        } else {
+                            budget.charge_alloc(map.len(), *span)?;
+                            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                            keys.sort_unstable();
+                            for (i, key) in keys.into_iter().enumerate() {
+                                budget.charge_loop_iteration(*span)?;
+                                let key_val = TemplateValue::String(key.to_owned());
+                                let loop_env = LocalEnv::LoopFrame {
+                                    parent: env,
+                                    item_slot: *item_slot,
+                                    item: &key_val,
+                                    index_slot: *index_slot,
+                                    index: TemplateValue::Int(i as i64),
+                                };
+                                eval_ops_into(
+                                    body,
+                                    &loop_env,
+                                    dense_slots,
+                                    emitted_styles,
+                                    budget,
+                                    ctx,
+                                    depth,
+                                    sink,
+                                )?;
+                            }
+                        }
                     }
                     other => {
                         return Err(TemplateError::vm(
@@ -264,46 +362,6 @@ fn eval_ops_into(
                             )),
                             *span,
                         ));
-                    }
-                };
-
-                if items.is_empty() {
-                    if !else_ops.is_empty() {
-                        eval_ops_into(
-                            else_ops,
-                            locals,
-                            dense_slots,
-                            emitted_styles,
-                            budget,
-                            ctx,
-                            depth,
-                            stack,
-                            sink,
-                        )?;
-                    }
-                } else {
-                    let max_slot = index_slot.map_or(*item_slot, |idx| (*item_slot).max(idx));
-                    let needed = usize::from(max_slot) + 1;
-                    if locals.len() < needed {
-                        locals.resize(needed, TemplateValue::Null);
-                    }
-                    for (i, item) in items.into_iter().enumerate() {
-                        budget.charge_loop_iteration(*span)?;
-                        locals[usize::from(*item_slot)] = item;
-                        if let Some(idx_slot) = *index_slot {
-                            locals[usize::from(idx_slot)] = TemplateValue::Int(i as i64);
-                        }
-                        eval_ops_into(
-                            body,
-                            locals,
-                            dense_slots,
-                            emitted_styles,
-                            budget,
-                            ctx,
-                            depth,
-                            stack,
-                            sink,
-                        )?;
                     }
                 }
             }
@@ -335,13 +393,12 @@ fn eval_ops_into(
                         let mut fb_emitted_styles = HashSet::new();
                         eval_ops_into(
                             fallback,
-                            locals,
+                            env,
                             dense_slots,
                             &mut fb_emitted_styles,
                             budget,
                             ctx,
                             depth + 1,
-                            stack,
                             &mut fb_sink,
                         )?;
                         (!fb_buf.is_empty()).then_some(fb_buf)
@@ -358,13 +415,12 @@ fn eval_ops_into(
                     }
                     eval_ops_into(
                         fallback,
-                        locals,
+                        env,
                         dense_slots,
                         emitted_styles,
                         budget,
                         ctx,
                         depth + 1,
-                        stack,
                         sink,
                     )?;
                 }
@@ -379,9 +435,10 @@ fn eval_ops_into(
                 for binding in props {
                     let val = match &binding.arg {
                         PropArg::Static(v) => v.clone(),
-                        PropArg::Expr(chunk) => eval_expression_with_stack_and_budget(
-                            chunk, locals, &ctx.hosts, stack, budget,
-                        )?,
+                        PropArg::Expr(chunk) => {
+                            eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?
+                                .into_owned(budget, expr_span(chunk))?
+                        }
                     };
                     child_props.insert(binding.name.clone(), val);
                 }
@@ -428,13 +485,12 @@ fn eval_ops_into(
                         let mut slot_sink = RenderSink::Segments(&mut segs);
                         eval_ops_into(
                             slot_ops,
-                            locals,
+                            env,
                             dense_slots,
                             emitted_styles,
                             budget,
                             ctx,
                             depth + 1,
-                            stack,
                             &mut slot_sink,
                         )?;
                         if !segs.is_empty() {
@@ -462,15 +518,15 @@ fn eval_ops_into(
                     child_locals.resize(needed_child_locals, TemplateValue::Null);
                 }
 
+                let child_env = LocalEnv::Base(&child_locals);
                 eval_ops_into(
                     &child_template.ops,
-                    &mut child_locals,
+                    &child_env,
                     &mut child_dense_slots,
                     emitted_styles,
                     budget,
                     ctx,
                     depth + 1,
-                    stack,
                     sink,
                 )?;
 
@@ -490,13 +546,12 @@ fn eval_ops_into(
 #[allow(clippy::too_many_arguments)]
 fn eval_style_ops_into(
     ops: &[IrOp],
-    locals: &mut Vec<TemplateValue>,
+    env: &LocalEnv<'_>,
     dense_slots: &mut [Option<Vec<OutputSegment>>],
     emitted_styles: &mut HashSet<Blake3Hash>,
     budget: &mut VmBudget,
     ctx: &RenderContext,
     depth: usize,
-    stack: &mut VmStack,
     sink: &mut RenderSink<'_>,
 ) -> Result<(), TemplateError> {
     let mut trailing_lt = false;
@@ -512,14 +567,14 @@ fn eval_style_ops_into(
                 }
             }
             IrOp::StyleExpr(expr) => {
-                let val =
-                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
-                let css = val.to_display_string();
+                let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
+                charge_borrowed_for_render(&val, budget, expr_span(expr))?;
+                let css = display_cow(val.as_ref());
                 if !css.is_empty() {
                     if trailing_lt && css.starts_with('/') {
                         sink.push_str("\\");
                     }
-                    let escaped = escape_style(&css);
+                    let escaped = escape_style(css.as_ref());
                     sink.push_str(escaped.as_ref());
                     trailing_lt = css.ends_with('<');
                 }
@@ -528,13 +583,12 @@ fn eval_style_ops_into(
                 trailing_lt = false;
                 eval_ops_into(
                     std::slice::from_ref(other),
-                    locals,
+                    env,
                     dense_slots,
                     emitted_styles,
                     budget,
                     ctx,
                     depth,
-                    stack,
                     sink,
                 )?;
             }
