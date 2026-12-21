@@ -1,17 +1,99 @@
-/// Append `chunk` to `buf`, keeping at most the trailing `limit` bytes on a UTF-8 char boundary.
-pub(super) fn push_tail(buf: &mut String, chunk: &str, limit: usize) {
-    if limit == 0 {
-        buf.clear();
-        return;
-    }
-    buf.push_str(chunk);
-    if buf.len() > limit {
-        let mut cut = buf.len() - limit;
-        while cut < buf.len() && !buf.is_char_boundary(cut) {
-            cut += 1;
+/// Circular byte buffer retaining at most the trailing `limit` bytes of UTF-8 output.
+pub(super) struct TailRingBuffer {
+    buf: Vec<u8>,
+    limit: usize,
+    head: usize,
+    len: usize,
+}
+
+impl TailRingBuffer {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            head: 0,
+            len: 0,
         }
-        buf.drain(..cut);
     }
+
+    pub(super) fn push_str(&mut self, chunk: &str) {
+        let bytes = chunk.as_bytes();
+        if self.limit == 0 || bytes.is_empty() {
+            return;
+        }
+
+        if bytes.len() >= self.limit {
+            let tail = &bytes[bytes.len() - self.limit..];
+            self.buf.clear();
+            self.buf.extend_from_slice(tail);
+            self.head = 0;
+            self.len = self.limit;
+            return;
+        }
+
+        if self.buf.len() < self.limit {
+            let space = self.limit - self.buf.len();
+            if bytes.len() <= space {
+                self.buf.extend_from_slice(bytes);
+                self.len = self.buf.len();
+                return;
+            }
+            self.buf.extend_from_slice(&bytes[..space]);
+            let rem = &bytes[space..];
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.head = rem.len();
+            self.len = self.limit;
+            return;
+        }
+
+        let first = (self.limit - self.head).min(bytes.len());
+        self.buf[self.head..self.head + first].copy_from_slice(&bytes[..first]);
+        let rem = bytes.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&bytes[first..]);
+            self.head = rem;
+        } else {
+            self.head = (self.head + first) % self.limit;
+        }
+    }
+
+    pub(super) fn into_string(mut self) -> String {
+        if self.len == 0 {
+            return String::new();
+        }
+        if self.head != 0 {
+            self.buf.rotate_left(self.head);
+        }
+        self.buf.truncate(self.len);
+        bytes_to_utf8_tail(self.buf)
+    }
+}
+
+impl std::fmt::Display for TailRingBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let mut linear = Vec::with_capacity(self.len);
+        if self.head == 0 {
+            linear.extend_from_slice(&self.buf[..self.len]);
+        } else {
+            linear.extend_from_slice(&self.buf[self.head..self.len]);
+            linear.extend_from_slice(&self.buf[..self.head]);
+        }
+        f.write_str(&bytes_to_utf8_tail(linear))
+    }
+}
+
+fn bytes_to_utf8_tail(mut bytes: Vec<u8>) -> String {
+    let skip = bytes
+        .iter()
+        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+        .count();
+    if skip > 0 {
+        bytes.drain(..skip);
+    }
+    String::from_utf8(bytes).expect("tail of valid UTF-8 after skipping continuation bytes")
 }
 
 /// Incremental UTF-8 decoder with a fixed 4-byte stack carry buffer.

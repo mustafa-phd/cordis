@@ -6,7 +6,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::kill::{ProcessGroupGuard, kill_tree};
-use super::stream::{Utf8StreamDecoder, push_tail};
+use super::stream::{TailRingBuffer, Utf8StreamDecoder};
 use super::types::{CancellationToken, RunError, RunOptions, RunOutput, RunResult};
 
 fn is_windows_batch(file: &Path) -> bool {
@@ -144,9 +144,9 @@ async fn run_inner(
     let mut child_stdout = child.stdout.take();
     let mut child_stderr = child.stderr.take();
 
-    let mut stdout_buf = String::new();
-    let mut stderr_buf = String::new();
-    let mut output_buf = String::new();
+    let mut stdout_buf = TailRingBuffer::new(options.limit);
+    let mut stderr_buf = TailRingBuffer::new(options.limit);
+    let mut output_buf = TailRingBuffer::new(options.limit);
     let mut out_chunk = [0u8; 4096];
     let mut err_chunk = [0u8; 4096];
     let mut stdout_decoder = Utf8StreamDecoder::default();
@@ -199,8 +199,8 @@ async fn run_inner(
                         decoded.clear();
                         stdout_decoder.finish(&mut decoded);
                         if !decoded.is_empty() {
-                            push_tail(&mut stdout_buf, &decoded, options.limit);
-                            push_tail(&mut output_buf, &decoded, options.limit);
+                            stdout_buf.push_str(&decoded);
+                            output_buf.push_str(&decoded);
                             if let Some(ref cb) = options.on_output {
                                 cb(&decoded);
                             }
@@ -210,8 +210,8 @@ async fn run_inner(
                         decoded.clear();
                         stdout_decoder.decode(&out_chunk[..n], &mut decoded);
                         if !decoded.is_empty() {
-                            push_tail(&mut stdout_buf, &decoded, options.limit);
-                            push_tail(&mut output_buf, &decoded, options.limit);
+                            stdout_buf.push_str(&decoded);
+                            output_buf.push_str(&decoded);
                             if let Some(ref cb) = options.on_output {
                                 cb(&decoded);
                             }
@@ -234,8 +234,8 @@ async fn run_inner(
                         decoded.clear();
                         stderr_decoder.finish(&mut decoded);
                         if !decoded.is_empty() {
-                            push_tail(&mut stderr_buf, &decoded, options.limit);
-                            push_tail(&mut output_buf, &decoded, options.limit);
+                            stderr_buf.push_str(&decoded);
+                            output_buf.push_str(&decoded);
                             if let Some(ref cb) = options.on_output {
                                 cb(&decoded);
                             }
@@ -245,8 +245,8 @@ async fn run_inner(
                         decoded.clear();
                         stderr_decoder.decode(&err_chunk[..n], &mut decoded);
                         if !decoded.is_empty() {
-                            push_tail(&mut stderr_buf, &decoded, options.limit);
-                            push_tail(&mut output_buf, &decoded, options.limit);
+                            stderr_buf.push_str(&decoded);
+                            output_buf.push_str(&decoded);
                             if let Some(ref cb) = options.on_output {
                                 cb(&decoded);
                             }
@@ -265,7 +265,7 @@ async fn run_inner(
                     Err(err) => {
                         failure = Some(RunError {
                             message: format!("failed waiting for {}: {err}", file.display()),
-                            output: output_buf.clone(),
+                            output: output_buf.to_string(),
                             code: None,
                             cancelled: false,
                             timed_out: false,
@@ -283,7 +283,7 @@ async fn run_inner(
                 };
                 failure = Some(RunError {
                     message: format!("{command} produced no output for {ms}ms"),
-                    output: output_buf.clone(),
+                    output: output_buf.to_string(),
                     code: None,
                     cancelled: false,
                     timed_out: true,
@@ -293,7 +293,7 @@ async fn run_inner(
             reason = cancel_fut => {
                 failure = Some(RunError {
                     message: reason,
-                    output: output_buf.clone(),
+                    output: output_buf.to_string(),
                     code: None,
                     cancelled: true,
                     timed_out: false,
@@ -316,9 +316,9 @@ async fn run_inner(
 
     Ok((
         RunOutput {
-            stdout: stdout_buf,
-            stderr: stderr_buf,
-            output: output_buf,
+            stdout: stdout_buf.into_string(),
+            stderr: stderr_buf.into_string(),
+            output: output_buf.into_string(),
             code: status.code(),
         },
         status,
