@@ -1,6 +1,8 @@
 mod cache;
 mod compile;
 mod handle;
+#[cfg(test)]
+mod header_tests;
 mod helpers;
 mod instance;
 mod lifecycle;

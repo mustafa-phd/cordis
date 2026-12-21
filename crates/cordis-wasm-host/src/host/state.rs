@@ -2,19 +2,21 @@ use super::cordis;
 use super::events::{HopsGuard, SharedWasmEvent};
 use super::fs_scope::WasmFsScope;
 use super::matcher::{OutboundHostMatcher, format_capability_denial};
-use super::resources::PluginResourceRegistry;
+use super::resources::{PluginResourceRegistry, UNCACHED_SERVICE_EPOCH};
 use super::rpc::{WasmRpcCallerContext, WasmRpcService};
-use crate::abi::encode_postcard;
+use crate::abi::{SERVICE_LOGGER, encode_postcard};
 use crate::limits::{StoreDropGuard, StoreDropTracker, WasmResourceLimits};
 use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver};
 use cordis_core::{Context, Inject};
 use cordis_fs::{DirEntry, MkdirOptions, RemoveOptions, StatOptions, WriteOptions, WriteSource};
+use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use futures_util::StreamExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use tokio::sync::mpsc;
 use wasmtime::StoreLimits;
+use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 
 /// Per-store state held inside each `wasmtime::Store<WasmStoreState>`.
 ///
@@ -28,6 +30,12 @@ pub struct WasmStoreState {
     pub(crate) limits: StoreLimits,
     wasi_ctx: wasmtime_wasi::WasiCtx,
     wasi_table: wasmtime_wasi::ResourceTable,
+    stdout_pipe: MemoryOutputPipe,
+    stderr_pipe: MemoryOutputPipe,
+    stdout_cursor: usize,
+    stderr_cursor: usize,
+    max_stdio_bytes: usize,
+    logger: Option<Arc<LoggerService>>,
     plugin_name: Arc<str>,
     ctx: Context,
     inject: Inject,
@@ -73,8 +81,15 @@ impl WasmStoreState {
         handle_slot: Option<WasmPluginHandleSlot>,
         resources: Arc<PluginResourceRegistry>,
         drop_tracker: Option<&Arc<StoreDropTracker>>,
+        logger: Option<Arc<LoggerService>>,
     ) -> Self {
         let slot_id = resources.alloc_slot_id();
+        let stdout_pipe = MemoryOutputPipe::new(limits.max_stdio_bytes);
+        let stderr_pipe = MemoryOutputPipe::new(limits.max_stdio_bytes);
+        let wasi_ctx = wasmtime_wasi::WasiCtxBuilder::new()
+            .stdout(stdout_pipe.clone())
+            .stderr(stderr_pipe.clone())
+            .build();
         let caller_context = Arc::new(WasmRpcCallerContext {
             owner_id: Some(ctx.fiber().id()),
             plugin_name: Some(Arc::clone(&plugin_name)),
@@ -95,8 +110,14 @@ impl WasmStoreState {
         });
         Self {
             limits: limits.build_store_limits(),
-            wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
+            wasi_ctx,
             wasi_table: wasmtime_wasi::ResourceTable::new(),
+            stdout_pipe,
+            stderr_pipe,
+            stdout_cursor: 0,
+            stderr_cursor: 0,
+            max_stdio_bytes: limits.max_stdio_bytes,
+            logger,
             plugin_name,
             ctx,
             inject,
@@ -117,6 +138,109 @@ impl WasmStoreState {
 
     pub(crate) fn set_active_event_hops(&mut self, hops: u8) {
         self.caller_context.set_active_event_hops(hops);
+    }
+
+    fn resolve_logger(&self) -> Option<Arc<LoggerService>> {
+        self.logger.clone().or_else(|| {
+            self.ctx
+                .get_named::<LoggerService>(SERVICE_LOGGER)
+                .map(|scoped| scoped.into_inner())
+        })
+    }
+
+    fn emit_stdio_lines(
+        logger: &LoggerService,
+        plugin_name: &str,
+        stream_name: &str,
+        kind: LoggerType,
+        level: u8,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            "plugin".to_owned(),
+            LogValue::String(plugin_name.to_owned()),
+        );
+        bindings.insert(
+            "stream".to_owned(),
+            LogValue::String(stream_name.to_owned()),
+        );
+        for line in text.lines() {
+            logger.log_with_bindings(
+                kind,
+                level,
+                vec![LogValue::String(line.to_owned())],
+                plugin_name,
+                None,
+                None,
+                &bindings,
+            );
+        }
+    }
+
+    /// Flushes any unread WASI stdout and stderr lines into [`LoggerService`], advancing O(1)
+    /// per-stream read cursors so pooled instances never re-emit previous calls' output.
+    pub(crate) fn flush_stdio(&mut self) {
+        let stdout_bytes = self.stdout_pipe.contents();
+        let stderr_bytes = self.stderr_pipe.contents();
+        let stdout_start = self.stdout_cursor.min(stdout_bytes.len());
+        let stderr_start = self.stderr_cursor.min(stderr_bytes.len());
+        self.stdout_cursor = stdout_bytes.len();
+        self.stderr_cursor = stderr_bytes.len();
+
+        let new_stdout = &stdout_bytes[stdout_start..];
+        let new_stderr = &stderr_bytes[stderr_start..];
+        if new_stdout.is_empty() && new_stderr.is_empty() {
+            return;
+        }
+
+        if let Some(logger) = self.resolve_logger() {
+            Self::emit_stdio_lines(
+                &logger,
+                self.plugin_name.as_ref(),
+                "stdout",
+                LoggerType::Info,
+                LoggerLevel::Info.as_u8(),
+                new_stdout,
+            );
+            Self::emit_stdio_lines(
+                &logger,
+                self.plugin_name.as_ref(),
+                "stderr",
+                LoggerType::Error,
+                LoggerLevel::Error.as_u8(),
+                new_stderr,
+            );
+        }
+    }
+
+    /// Flushes unread WASI stdio to [`LoggerService`] and returns a bounded, UTF-8-safe excerpt
+    /// of any unread stderr bytes written during the failing invocation.
+    pub(crate) fn flush_stdio_and_take_stderr_excerpt(&mut self) -> Option<String> {
+        let stderr_bytes = self.stderr_pipe.contents();
+        let stderr_start = self.stderr_cursor.min(stderr_bytes.len());
+        let new_stderr = &stderr_bytes[stderr_start..];
+
+        let excerpt = if new_stderr.is_empty() || self.max_stdio_bytes == 0 {
+            None
+        } else {
+            let lossy = String::from_utf8_lossy(new_stderr);
+            let trimmed = lossy.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let end = trimmed.floor_char_boundary(self.max_stdio_bytes);
+                let bounded = trimmed[..end].trim_end();
+                (!bounded.is_empty()).then(|| bounded.to_owned())
+            }
+        };
+
+        self.flush_stdio();
+        excerpt
     }
 
     pub(super) fn check_payload_size(&self, len: usize) -> Result<(), String> {
@@ -152,12 +276,18 @@ impl WasmStoreState {
         })
     }
 
-    fn sync_service_cache_epoch(&mut self) {
+    fn sync_service_cache_epoch(&mut self) -> bool {
         let current = self.resources.service_epoch();
+        if current == UNCACHED_SERVICE_EPOCH {
+            self.service_cache.clear();
+            self.service_cache_epoch = UNCACHED_SERVICE_EPOCH;
+            return false;
+        }
         if self.service_cache_epoch != current {
             self.service_cache.clear();
             self.service_cache_epoch = current;
         }
+        true
     }
 
     /// Shared capability-scoped service call implementation used by both `0.1.0` and `0.2.0`
@@ -178,8 +308,8 @@ impl WasmStoreState {
         }
         self.check_payload_size(payload.len())?;
 
-        self.sync_service_cache_epoch();
-        let service = if let Some(cached) = self.service_cache.get(&service_name) {
+        let cache_active = self.sync_service_cache_epoch();
+        let service = if cache_active && let Some(cached) = self.service_cache.get(&service_name) {
             Arc::clone(cached)
         } else {
             let epoch = self.service_cache_epoch;
@@ -188,7 +318,7 @@ impl WasmStoreState {
                 .service_named::<WasmRpcService>(&service_name)
                 .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
             let svc = scoped.into_inner();
-            if self.resources.service_epoch() == epoch {
+            if cache_active && self.resources.service_epoch() == epoch {
                 self.service_cache.insert(service_name, Arc::clone(&svc));
             }
             svc
@@ -205,13 +335,13 @@ impl WasmStoreState {
         if !self.inject.contains(&service_name) {
             return false;
         }
-        self.sync_service_cache_epoch();
-        if self.service_cache.contains_key(&service_name) {
+        let cache_active = self.sync_service_cache_epoch();
+        if cache_active && self.service_cache.contains_key(&service_name) {
             return true;
         }
         let epoch = self.service_cache_epoch;
         if let Ok(scoped) = self.ctx.service_named::<WasmRpcService>(&service_name) {
-            if self.resources.service_epoch() == epoch {
+            if cache_active && self.resources.service_epoch() == epoch {
                 self.service_cache.insert(service_name, scoped.into_inner());
             }
             return true;

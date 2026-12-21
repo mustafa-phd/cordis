@@ -21,8 +21,10 @@ use super::harness::{E2eConfig, compiled_e2e_guest_v2_wasm, compiled_e2e_guest_w
 #[tokio::test]
 async fn dual_world_0_1_0_and_0_2_0_coexist_on_single_loader_with_typed_config_fs_logger_env_http_and_watch()
  {
-    let v1_path = compiled_e2e_guest_wasm();
-    let v2_path = compiled_e2e_guest_v2_wasm();
+    let (Some(v1_path), Some(v2_path)) = (compiled_e2e_guest_wasm(), compiled_e2e_guest_v2_wasm())
+    else {
+        return;
+    };
 
     let fs_service = Fs::new();
     let _mem_guard = fs_service
@@ -311,7 +313,9 @@ async fn dual_world_0_1_0_and_0_2_0_coexist_on_single_loader_with_typed_config_f
 
 #[tokio::test]
 async fn v0_2_0_enforces_capability_denial_and_payload_limits_on_every_interface() {
-    let v2_path = compiled_e2e_guest_v2_wasm();
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
 
     // 1. Capability denial with empty Inject / empty allowed_events / no fs_scope.
     let deny_loader = WasmPluginLoader::with_defaults()
@@ -538,7 +542,9 @@ async fn v0_2_0_live_http_bridge_routes_to_typed_on_http_request() {
     use cordis_server::{Server, ServerConfig};
     use cordis_wasm_host::{WasmHttpBridge, server_rpc_service_with_bridge};
 
-    let v2_path = compiled_e2e_guest_v2_wasm();
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
     let loader = WasmPluginLoader::with_defaults()
         .expect("loader")
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);

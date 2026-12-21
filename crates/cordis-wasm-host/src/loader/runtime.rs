@@ -9,6 +9,7 @@ use crate::limits::WasmResourceLimits;
 use crate::manifest::WasmPluginManifest;
 use crate::signature::{WasmTrustPolicy, WasmTrustStore};
 use cordis_core::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
+use cordis_logger::LoggerService;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,7 @@ pub struct WasmPluginLoader {
     pub(super) linker: Arc<Linker<WasmStoreState>>,
     pub(super) limits: WasmResourceLimits,
     pub(super) fs_scope: Option<WasmFsScope>,
+    pub(super) logger: Option<Arc<LoggerService>>,
     pub(super) module_root: Option<PathBuf>,
     pub(super) allowed_events: Arc<HashSet<String>>,
     pub(super) signature_verifier: Option<WasmSignatureVerifier>,
@@ -92,6 +94,7 @@ impl WasmPluginLoader {
             linker: Arc::new(linker),
             limits,
             fs_scope: None,
+            logger: None,
             module_root: None,
             allowed_events: Arc::new(HashSet::new()),
             signature_verifier: None,
@@ -189,6 +192,17 @@ impl WasmPluginLoader {
     pub fn with_fs_scope(mut self, fs_scope: WasmFsScope) -> Self {
         self.fs_scope = Some(fs_scope);
         self
+    }
+
+    /// Attaches an explicit [`LoggerService`] sink for captured guest WASI stdout/stderr lines.
+    pub fn with_logger(mut self, logger: Arc<LoggerService>) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    /// Returns the configured [`LoggerService`] sink for captured guest WASI stdio, if any.
+    pub fn logger(&self) -> Option<&Arc<LoggerService>> {
+        self.logger.as_ref()
     }
 
     /// Constrains file-based `.wasm` compilation to paths whose canonical target resides

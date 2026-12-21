@@ -94,6 +94,8 @@ pub struct WasmErrorContext {
     pub event_name: Option<String>,
     /// Optional classified trap details when a Wasmtime trap or limit violation occurred.
     pub trap: Option<WasmTrapKind>,
+    /// Optional bounded guest WASI stderr excerpt captured before dropping a trapped store.
+    pub stderr_excerpt: Option<String>,
 }
 
 impl WasmErrorContext {
@@ -104,6 +106,7 @@ impl WasmErrorContext {
             stage,
             event_name: None,
             trap: None,
+            stderr_excerpt: None,
         }
     }
 
@@ -118,6 +121,12 @@ impl WasmErrorContext {
         self.trap = Some(trap);
         self
     }
+
+    /// Attaches a bounded guest stderr excerpt to this context.
+    pub fn with_stderr_excerpt(mut self, stderr_excerpt: impl Into<String>) -> Self {
+        self.stderr_excerpt = Some(stderr_excerpt.into());
+        self
+    }
 }
 
 /// Errors produced by the Cordis WebAssembly Component Model host runtime.
@@ -127,6 +136,9 @@ pub enum WasmHostError {
     NativeAddonForbidden { path: PathBuf },
     /// Attempted to load an artifact that is not a valid `.wasm` module/component.
     InvalidArtifact { message: String },
+    /// Attempted to load a core WebAssembly 1.0 module (`\0asm\x01\x00\x00\x00`) instead of a
+    /// WebAssembly Component Model binary (`\0asm\x0d\x00\x01\x00`).
+    UnsupportedCoreModule { path: Option<PathBuf> },
     /// Failed to read a plugin artifact from disk.
     Io {
         path: PathBuf,
@@ -216,6 +228,11 @@ impl WasmHostError {
         self.context().and_then(|ctx| ctx.trap.as_ref())
     }
 
+    /// Returns the bounded guest stderr excerpt, if attached.
+    pub fn stderr_excerpt(&self) -> Option<&str> {
+        self.context().and_then(|ctx| ctx.stderr_excerpt.as_deref())
+    }
+
     /// Returns `true` if this error (or its wrapped source) originates from Wasmtime.
     pub fn is_wasmtime(&self) -> bool {
         match self {
@@ -236,6 +253,14 @@ impl fmt::Display for WasmHostError {
                 path.display()
             ),
             Self::InvalidArtifact { message } => write!(f, "invalid wasm artifact: {message}"),
+            Self::UnsupportedCoreModule { path: Some(path) } => write!(
+                f,
+                "unsupported core WebAssembly 1.0 module {}: Cordis requires a WebAssembly Component Model binary (wrap core WASI Preview 1 modules with `wasm-tools component new <module>.wasm --adapt wasi_snapshot_preview1.reactor.wasm -o <component>.wasm`)",
+                path.display()
+            ),
+            Self::UnsupportedCoreModule { path: None } => f.write_str(
+                "unsupported core WebAssembly 1.0 module: Cordis requires a WebAssembly Component Model binary (wrap core WASI Preview 1 modules with `wasm-tools component new <module>.wasm --adapt wasi_snapshot_preview1.reactor.wasm -o <component>.wasm`)",
+            ),
             Self::Io { path, source } => {
                 write!(
                     f,
@@ -313,10 +338,14 @@ impl fmt::Display for WasmHostError {
                     write!(f, " (event \"{event_name}\")")?;
                 }
                 if let Some(trap) = &context.trap {
-                    write!(f, ": {trap}")
+                    write!(f, ": {trap}")?;
                 } else {
-                    write!(f, ": {source}")
+                    write!(f, ": {source}")?;
                 }
+                if let Some(stderr) = &context.stderr_excerpt {
+                    write!(f, " (stderr: {stderr})")?;
+                }
+                Ok(())
             }
         }
     }

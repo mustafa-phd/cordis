@@ -66,17 +66,66 @@ pub(super) fn validate_wasm_file_path(path: &Path) -> Result<(), WasmHostError> 
     Ok(())
 }
 
-/// Validates that `bytes` starts with the 4-byte WebAssembly magic header (`\0asm`).
-pub(super) fn validate_wasm_magic(path: &Path, bytes: &[u8]) -> Result<(), WasmHostError> {
-    if !bytes.starts_with(b"\0asm") {
-        return Err(WasmHostError::InvalidArtifact {
-            message: format!(
+const WASM_MAGIC: &[u8] = b"\0asm";
+const WASM_CORE_MODULE_VERSION: &[u8] = b"\x01\x00\x00\x00";
+const WASM_COMPONENT_MODEL_VERSION: &[u8] = b"\x0d\x00\x01\x00";
+
+/// Validates the 8-byte WebAssembly binary header in O(1) time without regex or unsafe code.
+///
+/// - Rejects non-`\0asm` or truncated (`< 8` bytes) inputs with [`WasmHostError::InvalidArtifact`].
+/// - Rejects core WebAssembly 1.0 modules (`\0asm\x01\x00\x00\x00`) with
+///   [`WasmHostError::UnsupportedCoreModule`].
+/// - Accepts Component Model binaries (`\0asm\x0d\x00\x01\x00`).
+/// - Rejects any other 4-byte version/layer header with [`WasmHostError::InvalidArtifact`].
+pub(super) fn validate_wasm_component_header(
+    path: Option<&Path>,
+    bytes: &[u8],
+) -> Result<(), WasmHostError> {
+    if !bytes.starts_with(WASM_MAGIC) {
+        let message = match path {
+            Some(path) => format!(
                 "file {} does not start with WebAssembly magic header",
                 path.display()
             ),
-        });
+            None => "binary does not start with WebAssembly magic header".to_owned(),
+        };
+        return Err(WasmHostError::InvalidArtifact { message });
     }
-    Ok(())
+    if bytes.len() < 8 {
+        let message = match path {
+            Some(path) => format!(
+                "file {} is truncated ({} bytes; expected at least 8-byte WebAssembly header)",
+                path.display(),
+                bytes.len()
+            ),
+            None => format!(
+                "binary is truncated ({} bytes; expected at least 8-byte WebAssembly header)",
+                bytes.len()
+            ),
+        };
+        return Err(WasmHostError::InvalidArtifact { message });
+    }
+    match &bytes[4..8] {
+        WASM_COMPONENT_MODEL_VERSION => Ok(()),
+        WASM_CORE_MODULE_VERSION => Err(WasmHostError::UnsupportedCoreModule {
+            path: path.map(Path::to_path_buf),
+        }),
+        version => {
+            let message = match path {
+                Some(path) => format!(
+                    "file {} has unsupported WebAssembly binary header version {:02x?}; expected Component Model header {:02x?}",
+                    path.display(),
+                    version,
+                    WASM_COMPONENT_MODEL_VERSION
+                ),
+                None => format!(
+                    "binary has unsupported WebAssembly header version {:02x?}; expected Component Model header {:02x?}",
+                    version, WASM_COMPONENT_MODEL_VERSION
+                ),
+            };
+            Err(WasmHostError::InvalidArtifact { message })
+        }
+    }
 }
 
 /// Derives a default plugin name from `path`'s UTF-8 file stem, falling back to `"wasm-plugin"`.
@@ -405,11 +454,15 @@ pub(super) fn contextualize_wasmtime_error(
     event_name: Option<&str>,
     limits: &WasmResourceLimits,
     err: wasmtime::Error,
+    stderr_excerpt: Option<String>,
 ) -> WasmHostError {
     let trap = classify_wasmtime_error(&err, limits, stage);
     let mut context = WasmErrorContext::new(plugin_name, stage).with_trap(trap);
     if let Some(event_name) = event_name {
         context = context.with_event(event_name);
+    }
+    if let Some(stderr_excerpt) = stderr_excerpt {
+        context = context.with_stderr_excerpt(stderr_excerpt);
     }
     WasmHostError::Wasmtime(err).with_context(context)
 }

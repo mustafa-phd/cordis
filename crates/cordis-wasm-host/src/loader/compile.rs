@@ -4,8 +4,8 @@ use super::cache::{
 use super::helpers::{
     default_plugin_name_from_path, extract_manifest_signer_key_id, hash_bytes_async,
     map_sidecar_read_error, read_file_bounded, read_file_bounded_async, record_wasm_ledger_event,
-    resolve_manifest_plugin_name, sha256_bytes, validate_wasm_file_path, validate_wasm_magic,
-    verify_manifest_integrity_with_digest,
+    resolve_manifest_plugin_name, sha256_bytes, validate_wasm_component_header,
+    validate_wasm_file_path, verify_manifest_integrity_with_digest,
 };
 use super::runtime::WasmPluginLoader;
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
@@ -158,6 +158,9 @@ impl WasmPluginLoader {
                 plugin_pre,
             });
         }
+        validate_wasm_component_header(None, bytes).map_err(|err| {
+            err.with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
         let component = WasmComponent::new(&self.engine, bytes).map_err(|err| {
             WasmHostError::from(err)
                 .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
@@ -237,6 +240,9 @@ impl WasmPluginLoader {
                 plugin_pre,
             });
         }
+        validate_wasm_component_header(None, &bytes).map_err(|err| {
+            err.with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
 
         loop {
             let mut waiter_rx: Option<InFlightCompileReceiver> = None;
@@ -709,7 +715,7 @@ impl WasmPluginLoader {
         let path = self.resolve_confined_file_path(path.as_ref())?;
 
         let bytes = read_file_bounded(&path, self.limits.max_wasm_module_bytes)?;
-        validate_wasm_magic(&path, &bytes)?;
+        validate_wasm_component_header(Some(&path), &bytes)?;
 
         let name = default_plugin_name_from_path(&path);
 
@@ -731,7 +737,7 @@ impl WasmPluginLoader {
         let path = self.resolve_confined_file_path_async(path.as_ref()).await?;
 
         let bytes = read_file_bounded_async(&path, self.limits.max_wasm_module_bytes).await?;
-        validate_wasm_magic(&path, &bytes)?;
+        validate_wasm_component_header(Some(&path), &bytes)?;
 
         let name = default_plugin_name_from_path(&path);
 
@@ -789,7 +795,7 @@ impl WasmPluginLoader {
         let path = self.resolve_confined_file_path(path.as_ref())?;
 
         let bytes = read_file_bounded(&path, self.limits.max_wasm_module_bytes)?;
-        validate_wasm_magic(&path, &bytes)?;
+        validate_wasm_component_header(Some(&path), &bytes)?;
 
         let digest = self.verify_manifest_integrity_sync(manifest, &bytes)?;
         let name = resolve_manifest_plugin_name(manifest, Some(&path));
@@ -812,7 +818,7 @@ impl WasmPluginLoader {
     ) -> Result<(PathBuf, String, Vec<u8>, Blake3Hash), WasmHostError> {
         let path = self.resolve_confined_file_path_async(path).await?;
         let bytes = read_file_bounded_async(&path, self.limits.max_wasm_module_bytes).await?;
-        validate_wasm_magic(&path, &bytes)?;
+        validate_wasm_component_header(Some(&path), &bytes)?;
         let name = resolve_manifest_plugin_name(manifest, Some(&path));
         let (bytes, digest) = hash_bytes_async(&name, bytes).await?;
         Ok((path, name, bytes, digest))

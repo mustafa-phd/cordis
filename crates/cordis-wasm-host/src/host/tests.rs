@@ -293,6 +293,7 @@ async fn cached_caller_context_updates_active_event_hops_in_place() {
         None,
         resources,
         None,
+        None,
     );
 
     let initial_ptr = Arc::as_ptr(&state.caller_context);
@@ -377,6 +378,7 @@ async fn read_dir_enforces_max_payload_bytes() {
             None,
             resources,
             None,
+            None,
         )
     };
 
@@ -442,6 +444,7 @@ async fn wasm_store_state_caches_rpc_services_and_invalidates_on_registry_change
         None,
         None,
         Arc::clone(&resources),
+        None,
         None,
     );
 
@@ -586,4 +589,89 @@ async fn wasm_event_router_early_returns_without_subscribers_and_watch_propagate
 
     registry.drain_all();
     router.unsubscribe(1, "topic:active");
+}
+
+#[tokio::test]
+async fn wasm_store_state_bypasses_rpc_service_cache_after_drain_all_during_dispose() {
+    use crate::host::cordis::plugin::service::Host as _;
+
+    let ctx = Context::new();
+    let limits = WasmResourceLimits::default();
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions);
+
+    let mut state = WasmStoreState::new(
+        Arc::from("dispose-cache-plugin"),
+        ctx.clone(),
+        Inject::from(["dep"]),
+        &limits,
+        None,
+        Arc::new(HashSet::new()),
+        None,
+        None,
+        None,
+        None,
+        event_tx,
+        None,
+        None,
+        Arc::clone(&resources),
+        None,
+        None,
+    );
+
+    // 1. Register dependency service and populate WasmStoreState::service_cache during init().
+    let dep_svc = Arc::new(WasmRpcService::new_sync("dep", |_method, _payload| {
+        Ok(b"alive".to_vec())
+    }));
+    let dep_disp = ctx.provide_named("dep", Arc::clone(&dep_svc)).unwrap();
+    assert!(state.has_service("dep".to_owned()).await);
+    assert_eq!(
+        state
+            .call("dep".to_owned(), "ping".to_owned(), Vec::new())
+            .await
+            .unwrap(),
+        b"alive"
+    );
+
+    // 2. Drain resources (as lifecycle disposal does before calling guest `lifecycle.dispose()`),
+    //    then dispose the dependency service.
+    resources.drain_all();
+    dep_disp.dispose().await.unwrap();
+
+    // 3. During guest `dispose()`, WasmStoreState must invalidate and bypass its service cache
+    //    and observe the disposed dependency as absent.
+    assert!(
+        !state.has_service("dep".to_owned()).await,
+        "disposed service must not be served from stale cache after drain_all()"
+    );
+    assert!(
+        state
+            .call("dep".to_owned(), "ping".to_owned(), Vec::new())
+            .await
+            .is_err(),
+        "calling disposed service after drain_all() must fail"
+    );
+
+    // 4. A service registered after drain_all() is resolved directly without being cached,
+    //    so its subsequent disposal is also observed immediately without a live listener.
+    let late_svc = Arc::new(WasmRpcService::new_sync("dep", |_method, _payload| {
+        Ok(b"late".to_vec())
+    }));
+    let late_disp = ctx.provide_named("dep", late_svc).unwrap();
+    assert!(state.has_service("dep".to_owned()).await);
+    assert_eq!(
+        state
+            .call("dep".to_owned(), "ping".to_owned(), Vec::new())
+            .await
+            .unwrap(),
+        b"late"
+    );
+    late_disp.dispose().await.unwrap();
+    assert!(!state.has_service("dep".to_owned()).await);
+    assert!(
+        state
+            .call("dep".to_owned(), "ping".to_owned(), Vec::new())
+            .await
+            .is_err()
+    );
 }

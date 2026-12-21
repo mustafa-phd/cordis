@@ -63,7 +63,7 @@ async fn compile_bytes_async_and_compile_file_async_cache_and_validate_inputs() 
 
     // 2. Malformed bytes return a contextualized Wasmtime error without polluting the cache.
     let bad_err = loader
-        .compile_bytes_async("malformed", b"\0asm\x01\x00\x00\x00invalid".to_vec())
+        .compile_bytes_async("malformed", b"\0asm\x0d\x00\x01\x00invalid".to_vec())
         .await
         .err()
         .expect("malformed bytes must fail compilation");
