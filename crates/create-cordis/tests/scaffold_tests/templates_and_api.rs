@@ -1,0 +1,295 @@
+use std::path::PathBuf;
+
+use create_cordis::{
+    ScaffoldOptions, is_valid_cargo_name, parse_args, to_valid_cargo_name, try_parse_args,
+    validate_template_rel_path,
+};
+
+use crate::harness::{make_temp_dir, run_cli};
+
+#[test]
+fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
+    // 1. Default template with --yes creates rust-app offline with runnable cordis.yml
+    let r1 = run_cli(&["demo", "--yes"], None);
+    assert_eq!(r1.code, 0, "output: {}", r1.output);
+    let cargo1 = std::fs::read_to_string(r1.cwd.join("demo/Cargo.toml")).unwrap();
+    let main1 = std::fs::read_to_string(r1.cwd.join("demo/src/main.rs")).unwrap();
+    let tc1 = std::fs::read_to_string(r1.cwd.join("demo/rust-toolchain.toml")).unwrap();
+    let yml1 = std::fs::read_to_string(r1.cwd.join("demo/cordis.yml")).unwrap();
+    assert!(cargo1.contains("resolver = \"3\""));
+    assert!(cargo1.contains("name = \"demo\""));
+    assert!(cargo1.contains("edition = \"2024\""));
+    assert!(cargo1.contains("rust-version = \"1.100.1\""));
+    assert!(cargo1.contains("cordis-core"));
+    assert!(cargo1.contains("cordis-server"));
+    assert!(cargo1.contains("ntex"));
+    assert!(cargo1.contains("tokio"));
+    assert!(cargo1.contains("serde"));
+    assert!(cargo1.contains("futures-util"));
+    assert!(cargo1.contains("postcard"));
+    assert!(!cargo1.contains("regex"));
+    assert!(main1.contains("#![forbid(unsafe_code)]"));
+    assert!(main1.contains("cordis_core"));
+    assert!(main1.contains("cordis_server"));
+    assert!(main1.contains("POSTCARD_CONTENT_TYPE"));
+    assert!(main1.contains("demo"));
+    assert!(tc1.contains("1.100.1"));
+    assert!(yml1.contains("demo"));
+    assert!(yml1.contains("[]"));
+    assert!(!r1.cwd.join("demo/package.json").exists());
+    assert!(!r1.cwd.join("demo/.yarn").exists());
+    assert!(r1.stdout.contains("  cd demo"));
+    assert!(r1.stdout.contains("  cargo check"));
+    assert!(r1.stdout.contains("  cargo test"));
+    assert!(r1.stdout.contains("  cargo run"));
+    assert!(r1.stdout.contains("  cordis check"));
+    assert!(r1.stdout.contains("  cordis doctor"));
+    assert!(r1.stdout.contains("  cordis run"));
+
+    // 2. Explicit --template rust-app
+    let r_explicit = run_cli(&["my-svc", "--template", "rust-app", "--yes"], None);
+    assert_eq!(r_explicit.code, 0, "output: {}", r_explicit.output);
+    assert!(r_explicit.cwd.join("my-svc/Cargo.toml").exists());
+    assert!(r_explicit.cwd.join("my-svc/src/main.rs").exists());
+    assert!(r_explicit.cwd.join("my-svc/cordis.yml").exists());
+
+    // 3. Explicit --template wasm-plugin (Wasmtime Component Model via cordis-guest)
+    let r2 = run_cli(&["my-plugin", "--template", "wasm-plugin", "--yes"], None);
+    assert_eq!(r2.code, 0, "output: {}", r2.output);
+    let cargo2 = std::fs::read_to_string(r2.cwd.join("my-plugin/Cargo.toml")).unwrap();
+    let lib2 = std::fs::read_to_string(r2.cwd.join("my-plugin/src/lib.rs")).unwrap();
+    let tc2 = std::fs::read_to_string(r2.cwd.join("my-plugin/rust-toolchain.toml")).unwrap();
+    let yml2 = std::fs::read_to_string(r2.cwd.join("my-plugin/cordis.yml")).unwrap();
+    let readme2 = std::fs::read_to_string(r2.cwd.join("my-plugin/README.md")).unwrap();
+    assert!(cargo2.contains("resolver = \"3\""));
+    assert!(cargo2.contains("name = \"my-plugin\""));
+    assert!(cargo2.contains("edition = \"2024\""));
+    assert!(cargo2.contains("rust-version = \"1.100.1\""));
+    assert!(cargo2.contains("cdylib"));
+    assert!(cargo2.contains("cordis-guest"));
+    assert!(cargo2.contains("serde"));
+    assert!(cargo2.contains("postcard"));
+    assert!(!cargo2.contains("regex"));
+    assert!(lib2.contains("#![forbid(unsafe_code)]"));
+    assert!(lib2.contains("cordis_guest::prelude::*"));
+    assert!(lib2.contains("plugin!(PluginConfig, apply)"));
+    assert!(lib2.contains("postcard::from_bytes"));
+    assert!(lib2.contains("my-plugin"));
+    assert!(tc2.contains("wasm32-wasip2"));
+    assert!(yml2.contains("- id: my-plugin"));
+    assert!(yml2.contains("name: ./target/wasm32-wasip2/release/my_plugin.wasm"));
+    assert!(yml2.contains("source: ."));
+    assert!(yml2.contains("cordis dev"));
+    assert!(yml2.contains("cordis build"));
+    assert!(yml2.contains("cordis keygen"));
+    assert!(yml2.contains("cordis run --trust-key"));
+    assert!(readme2.contains("cordis dev"));
+    assert!(readme2.contains("cordis build"));
+    assert!(readme2.contains("cordis keygen"));
+    assert!(readme2.contains("cordis build --release --sign-key"));
+    assert!(readme2.contains("cordis run --trust-key"));
+    assert!(readme2.contains("cordis check"));
+    assert!(readme2.contains("cordis doctor"));
+    assert!(readme2.contains("cargo test"));
+    for content in [&cargo2, &lib2, &tc2, &yml2, &readme2] {
+        for forbidden in [
+            "wasm-bindgen",
+            "wasm_bindgen",
+            "js-sys",
+            "serde-wasm-bindgen",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "wasm-plugin must not contain {forbidden}:\n{content}"
+            );
+        }
+    }
+    assert!(!r2.cwd.join("my-plugin/package.json").exists());
+    assert!(r2.stdout.contains("  cd my-plugin"));
+    assert!(r2.stdout.contains("  cargo test"));
+    assert!(r2.stdout.contains("  cordis dev"));
+    assert!(r2.stdout.contains("  cordis build"));
+    assert!(
+        !r2.stdout
+            .contains("  cargo build --target wasm32-wasip2 --release")
+    );
+    assert!(r2.stdout.contains("  cordis check"));
+    assert!(r2.stdout.contains("  cordis doctor"));
+    assert!(r2.stdout.contains("  cordis run"));
+    assert!(
+        r2.stdout
+            .contains("  cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm")
+    );
+}
+
+#[test]
+fn public_helpers_and_postcard_round_trip() {
+    let args = parse_args(["-y", "myapp", "-t", "wasm-plugin"]);
+    assert!(args.yes);
+    assert_eq!(args.project.as_deref(), Some("myapp"));
+    assert_eq!(args.template.as_deref(), Some("wasm-plugin"));
+
+    assert!(try_parse_args(["--template", "--yes"]).is_err());
+    assert!(is_valid_cargo_name("my_app-1"));
+    assert_eq!(to_valid_cargo_name("My App!"), "my-app");
+    assert!(validate_template_rel_path(".GIT/config").is_err());
+
+    let opts = ScaffoldOptions::default();
+    assert_eq!(opts.template, "rust-app");
+    let bytes = opts.to_postcard().unwrap();
+    assert_eq!(ScaffoldOptions::from_postcard(&bytes).unwrap(), opts);
+}
+
+#[test]
+fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
+    let canonical_wit = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-wasm-host/wit/cordis-plugin.wit"),
+    )
+    .expect("read canonical cordis-plugin.wit");
+
+    let cases: &[(&str, &str, &str)] = &[
+        ("wasm-plugin-c", "my-c-plugin", "src/plugin.c"),
+        ("wasm-plugin-go", "my-go-plugin", "main.go"),
+        ("wasm-plugin-python", "my-py-plugin", "app.py"),
+        ("wasm-plugin-js", "my-js-plugin", "src/plugin.js"),
+    ];
+
+    for &(template, project, guest_file) in cases {
+        let crate_ident = project.replace('-', "_");
+
+        // 1. --dry-run lists planned files without writing to disk
+        let dry = run_cli(&[project, "--template", template, "--dry-run"], None);
+        assert_eq!(dry.code, 0, "dry-run {template} failed: {}", dry.output);
+        assert!(
+            dry.stdout
+                .contains(&format!("Template: {template} (built-in offline)"))
+        );
+        assert!(
+            dry.stdout
+                .contains(&format!("{project}/wit/cordis-plugin.wit"))
+        );
+        assert!(dry.stdout.contains(&format!("{project}/{guest_file}")));
+        assert!(!dry.cwd.join(project).exists());
+
+        // 2. Real scaffold writes files with rendered placeholders and exact WIT parity
+        let res = run_cli(&[project, "--template", template, "--yes"], None);
+        assert_eq!(res.code, 0, "scaffold {template} failed: {}", res.output);
+
+        let wit = std::fs::read_to_string(res.cwd.join(project).join("wit/cordis-plugin.wit"))
+            .expect("read scaffolded wit/cordis-plugin.wit");
+        assert_eq!(
+            wit, canonical_wit,
+            "template {template} wit/cordis-plugin.wit must match canonical host WIT"
+        );
+
+        let guest_src = std::fs::read_to_string(res.cwd.join(project).join(guest_file))
+            .expect("read scaffolded guest source");
+        assert!(guest_src.contains(project));
+        assert!(!guest_src.contains("{{project_name}}"));
+        assert!(!guest_src.contains("{{crate_name}}"));
+
+        let yml = std::fs::read_to_string(res.cwd.join(project).join("cordis.yml"))
+            .expect("read scaffolded cordis.yml");
+        assert!(yml.contains(&format!("- id: {project}")));
+        assert!(yml.contains(&format!("./build/{crate_ident}.wasm")));
+
+        let readme = std::fs::read_to_string(res.cwd.join(project).join("README.md"))
+            .expect("read scaffolded README.md");
+        assert!(readme.contains("cordis sign-wasm"));
+        assert!(readme.contains("cordis verify-wasm"));
+        assert!(readme.contains("postcard"));
+        assert!(res.stdout.contains("cordis sign-wasm"));
+    }
+}
+
+#[test]
+fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
+    let cwd = make_temp_dir("with-args");
+
+    // 1. Named rust-app project
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some("lib-app".to_string()),
+            template: Some("rust-app".to_string()),
+            yes: true,
+            ..Default::default()
+        },
+        &cwd,
+    );
+    assert_eq!(code, 0);
+    assert!(cwd.join("lib-app/Cargo.toml").is_file());
+    assert!(cwd.join("lib-app/cordis.yml").is_file());
+
+    // 2. Dry-run does not create directory on disk
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some("dry-only".to_string()),
+            template: Some("wasm-plugin".to_string()),
+            dry_run: true,
+            yes: true,
+            ..Default::default()
+        },
+        &cwd,
+    );
+    assert_eq!(code, 0);
+    assert!(!cwd.join("dry-only").exists());
+
+    // 3. In-place `.` with only `.git` succeeds and preserves `.git`
+    let inplace = make_temp_dir("with-args-inplace");
+    std::fs::create_dir_all(inplace.join(".git")).unwrap();
+    std::fs::write(inplace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some(".".to_string()),
+            template: Some("wasm-plugin".to_string()),
+            yes: true,
+            ..Default::default()
+        },
+        &inplace,
+    );
+    assert_eq!(code, 0);
+    assert!(inplace.join("Cargo.toml").is_file());
+    assert!(inplace.join("wit/cordis-plugin.wit").is_file());
+    assert!(inplace.join(".git/HEAD").is_file());
+
+    // 4. Forced overwrite of non-empty sibling clears stale files while preserving `.git`
+    let sibling = cwd.join("existing-plugin");
+    std::fs::create_dir_all(sibling.join(".git")).unwrap();
+    std::fs::write(sibling.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(sibling.join("old.txt"), "stale").unwrap();
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some("existing-plugin".to_string()),
+            template: Some("wasm-plugin".to_string()),
+            forced: true,
+            yes: true,
+            ..Default::default()
+        },
+        &cwd,
+    );
+    assert_eq!(code, 0);
+    assert!(sibling.join("Cargo.toml").is_file());
+    assert!(sibling.join(".git/HEAD").is_file());
+    assert!(!sibling.join("old.txt").exists());
+
+    // 5. Invalid template returns non-zero exit code
+    let code = create_cordis::run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        create_cordis::CreateArgs {
+            project: Some("bad-tpl".to_string()),
+            template: Some("not-a-template".to_string()),
+            yes: true,
+            ..Default::default()
+        },
+        &cwd,
+    );
+    assert_eq!(code, 1);
+    assert!(!cwd.join("bad-tpl").exists());
+
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&inplace);
+}
