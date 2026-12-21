@@ -3,7 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::html::{h, raw, style, text, Html, SsrError};
+use crate::escape::escape_template;
+use crate::html::{fragment, h, raw, style, text, Html, SsrError};
 
 /// Host-to-WASM-guest request to render a deferred SSR fragment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,13 +67,26 @@ pub struct FragmentResponse {
 }
 
 impl FragmentResponse {
-    /// Converts the response body into an [`Html`] node or [`SsrError::Deferred`].
+    /// Converts the response (preserving any [`HeadElement`] entries) into an
+    /// [`Html`] node or [`SsrError::Deferred`].
+    ///
+    /// Any `</template` sequences inside [`FragmentBody::Markup`] are escaped
+    /// case-insensitively so guest markup cannot break out of `<template>` tags.
     #[inline]
     pub fn into_html(self) -> Result<Html, SsrError> {
-        match self.body {
-            FragmentBody::Text(s) => Ok(text(s)),
-            FragmentBody::Markup(m) => Ok(raw(m)),
-            FragmentBody::Error(msg) => Err(SsrError::Deferred(msg)),
+        let body = match self.body {
+            FragmentBody::Text(s) => text(s),
+            FragmentBody::Markup(m) => match escape_template(&m) {
+                std::borrow::Cow::Borrowed(_) => raw(m),
+                std::borrow::Cow::Owned(escaped) => raw(escaped),
+            },
+            FragmentBody::Error(msg) => return Err(SsrError::Deferred(msg)),
+        };
+        if self.head.is_empty() {
+            Ok(body)
+        } else {
+            let head_nodes = self.head.into_iter().map(HeadElement::into_html).collect();
+            Ok(fragment([Html::Head(head_nodes), body]))
         }
     }
 }

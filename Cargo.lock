@@ -676,6 +676,7 @@ dependencies = [
 name = "cordis-ssr"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "futures-util",
  "postcard",
  "serde",

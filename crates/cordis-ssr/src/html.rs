@@ -18,6 +18,8 @@ pub const FALLBACK: &str =
 pub enum SsrError {
     /// A deferred `Suspense` boundary failed to resolve.
     Deferred(String),
+    /// A deferred `Suspense` boundary or overall render exceeded its timeout budget.
+    Timeout(String),
     /// Binary `postcard` serialization or deserialization failed.
     Codec(String),
 }
@@ -28,12 +30,19 @@ impl SsrError {
     pub fn deferred(message: impl Into<String>) -> Self {
         Self::Deferred(message.into())
     }
+
+    /// Creates a timeout error from any displayable message.
+    #[inline]
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::Timeout(message.into())
+    }
 }
 
 impl fmt::Display for SsrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Deferred(msg) => write!(f, "deferred section failed: {msg}"),
+            Self::Timeout(msg) => write!(f, "ssr timeout: {msg}"),
             Self::Codec(msg) => write!(f, "fragment codec error: {msg}"),
         }
     }
@@ -76,6 +85,12 @@ pub enum Html {
     Raw(Cow<'static, str>),
     /// A flat sequence of child nodes without a wrapper element.
     Fragment(Vec<Html>),
+    /// Head elements contributed by a fragment or deferred boundary.
+    ///
+    /// Injected before `</head>` during shell/buffered rendering, appended to
+    /// `document.head` via the swap runtime for deferred streaming chunks, or
+    /// emitted inline when rendering a standalone fragment without `<head>`.
+    Head(Vec<Html>),
     /// Async boundary: renders `fallback` immediately and streams the resolved
     /// `content` out of order when ready.
     Suspense {
