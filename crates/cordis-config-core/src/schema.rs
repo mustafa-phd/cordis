@@ -4,7 +4,7 @@
 //! `$.retry.backoffFactor`) and derives [`serde::Serialize`]/[`serde::Deserialize`] for
 //! compact binary `postcard` transport across native and WASM boundaries.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
@@ -624,115 +624,22 @@ impl<'a> PathStack<'a> {
     }
 }
 
-/// Computes bounded Levenshtein edit distance over slices, stopping early once distance exceeds `max_distance`.
-fn levenshtein_slice<T: PartialEq>(a: &[T], b: &[T], max_distance: usize) -> usize {
-    let m = a.len();
-    let n = b.len();
-    if m.abs_diff(n) > max_distance {
-        return max_distance.saturating_add(1);
-    }
-    if m == 0 {
-        return n;
-    }
-    if n == 0 {
-        return m;
-    }
-
-    const STACK_CAP: usize = 64;
-    if n <= STACK_CAP {
-        let mut prev = [0usize; STACK_CAP + 1];
-        let mut curr = [0usize; STACK_CAP + 1];
-        for (j, slot) in prev.iter_mut().take(n + 1).enumerate() {
-            *slot = j;
-        }
-        for (i, ca) in a.iter().enumerate() {
-            curr[0] = i + 1;
-            let mut row_min = curr[0];
-            for (j, cb) in b.iter().enumerate() {
-                let cost = usize::from(ca != cb);
-                let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-                curr[j + 1] = val;
-                if val < row_min {
-                    row_min = val;
-                }
-            }
-            if row_min > max_distance {
-                return max_distance.saturating_add(1);
-            }
-            prev[..=n].copy_from_slice(&curr[..=n]);
-        }
-        return prev[n];
-    }
-
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr: Vec<usize> = vec![0; n + 1];
-
-    for (i, ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-            curr[j + 1] = val;
-            if val < row_min {
-                row_min = val;
-            }
-        }
-        if row_min > max_distance {
-            return max_distance.saturating_add(1);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-
-    prev[n]
-}
-
-/// Computes bounded Levenshtein edit distance, stopping early once distance exceeds `max_distance`.
-fn levenshtein(a: &str, b: &str, max_distance: usize) -> usize {
-    if a == b {
-        return 0;
-    }
-    // Every UTF-8 scalar occupies 1..=4 bytes, so a byte-length difference larger than
-    // `max_distance * 4` guarantees the character edit distance exceeds `max_distance`
-    // without allocating `Vec<char>` on huge untrusted input.
-    if a.len().abs_diff(b.len()) > max_distance.saturating_mul(4) {
-        return max_distance.saturating_add(1);
-    }
-    if a.is_ascii() && b.is_ascii() {
-        return levenshtein_slice(a.as_bytes(), b.as_bytes(), max_distance);
-    }
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    levenshtein_slice(&a_chars, &b_chars, max_distance)
-}
-
 fn format_did_you_mean<'a, I>(target: &str, candidates: I) -> String
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let unique: BTreeSet<&'a str> = candidates.into_iter().collect();
-    let mut matches: Vec<(&'a str, usize)> = Vec::new();
-    for candidate in unique {
-        if candidate == target {
-            continue;
-        }
-        let distance = levenshtein(target, candidate, MAX_SUGGESTION_DISTANCE);
-        if distance <= MAX_SUGGESTION_DISTANCE {
-            matches.push((candidate, distance));
-        }
-    }
+    let matches = cordis_core::diagnostics::find_closest_services(
+        target,
+        candidates,
+        MAX_SUGGESTION_DISTANCE,
+    );
     if matches.is_empty() {
         return String::new();
     }
-    matches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-    let cap = 20
-        + matches
-            .iter()
-            .map(|(name, _)| name.len() + 6)
-            .sum::<usize>();
+    let cap = 20 + matches.iter().map(|name| name.len() + 6).sum::<usize>();
     let mut out = String::with_capacity(cap);
     out.push_str(" (did you mean ");
-    for (idx, (name, _)) in matches.iter().enumerate() {
+    for (idx, name) in matches.iter().enumerate() {
         if idx > 0 {
             out.push_str(" or ");
         }
@@ -1224,5 +1131,31 @@ mod tests {
         let err = schema.validate(&value).unwrap_err();
         assert!(err.message.contains("unknown field"));
         assert!(!err.message.contains("did you mean"));
+    }
+
+    #[test]
+    fn format_did_you_mean_sorts_deduplicates_and_handles_boundaries_and_non_ascii() {
+        // Sorts by ascending edit distance then lexicographically, deduplicating and skipping self.
+        assert_eq!(
+            format_did_you_mean("cat", ["cat", "bar", "car", "bat", "car", "cart", "zzzzzz"]),
+            " (did you mean \"bat\" or \"car\" or \"cart\" or \"bar\"?)"
+        );
+
+        // Early-exit boundary at MAX_SUGGESTION_DISTANCE = 2 (distance 2 included, distance 3 excluded).
+        assert_eq!(
+            format_did_you_mean("abcxy", ["abcde"]),
+            " (did you mean \"abcde\"?)"
+        );
+        assert_eq!(format_did_you_mean("abxyz", ["abcde"]), "");
+
+        // Non-ASCII inputs.
+        assert_eq!(
+            format_did_you_mean("café", ["cafe", "tea"]),
+            " (did you mean \"cafe\"?)"
+        );
+        assert_eq!(
+            format_did_you_mean("日本語", ["日本", "英語"]),
+            " (did you mean \"日本\" or \"英語\"?)"
+        );
     }
 }

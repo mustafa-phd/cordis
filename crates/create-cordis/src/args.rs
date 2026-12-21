@@ -20,13 +20,29 @@ const fn is_known_short_flag(ch: char) -> bool {
     matches!(ch, 'd' | 'f' | 'g' | 'h' | 't' | 'v' | 'y')
 }
 
-/// Computes optimal string alignment (restricted Damerau-Levenshtein) distance
-/// so single-character transpositions (e.g. `froce` -> `force`) have distance 1.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let m = a_chars.len();
-    let n = b_chars.len();
+#[derive(Default)]
+struct EditDistanceBufs {
+    prev2: Vec<usize>,
+    prev1: Vec<usize>,
+    curr: Vec<usize>,
+    a_chars: Vec<char>,
+    b_chars: Vec<char>,
+    lower_bytes: Vec<u8>,
+}
+
+fn edit_distance_slices<T: PartialEq>(
+    a: &[T],
+    b: &[T],
+    max_distance: usize,
+    prev2: &mut Vec<usize>,
+    prev1: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> usize {
+    let m = a.len();
+    let n = b.len();
+    if m.abs_diff(n) > max_distance {
+        return max_distance.saturating_add(1);
+    }
     if m == 0 {
         return n;
     }
@@ -34,29 +50,70 @@ fn edit_distance(a: &str, b: &str) -> usize {
         return m;
     }
 
-    let mut prev2 = vec![0usize; n + 1];
-    let mut prev1: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
+    prev2.resize(n + 1, 0);
+    prev1.clear();
+    prev1.extend(0..=n);
+    curr.resize(n + 1, 0);
 
     for i in 1..=m {
         curr[0] = i;
+        let mut row_min = i;
         for j in 1..=n {
-            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+            let cost = usize::from(a[i - 1] != b[j - 1]);
             let mut best = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
-            if i > 1
-                && j > 1
-                && a_chars[i - 1] == b_chars[j - 2]
-                && a_chars[i - 2] == b_chars[j - 1]
-            {
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 best = best.min(prev2[j - 2] + 1);
             }
             curr[j] = best;
+            if best < row_min {
+                row_min = best;
+            }
         }
-        std::mem::swap(&mut prev2, &mut prev1);
-        std::mem::swap(&mut prev1, &mut curr);
+        if row_min > max_distance {
+            return max_distance.saturating_add(1);
+        }
+        std::mem::swap(prev2, prev1);
+        std::mem::swap(prev1, curr);
     }
 
     prev1[n]
+}
+
+/// Computes bounded optimal string alignment (restricted Damerau-Levenshtein) distance
+/// so single-character transpositions (e.g. `froce` -> `force`) have distance 1,
+/// returning `max_distance.saturating_add(1)` once the distance is guaranteed to exceed `max_distance`.
+#[cfg(test)]
+fn edit_distance(a: &str, b: &str, max_distance: usize) -> usize {
+    if a == b {
+        return 0;
+    }
+    if max_distance == 0 {
+        return 1;
+    }
+    if a.len().abs_diff(b.len()) > max_distance.saturating_mul(4) {
+        return max_distance.saturating_add(1);
+    }
+    let mut bufs = EditDistanceBufs::default();
+    if a.is_ascii() && b.is_ascii() {
+        return edit_distance_slices(
+            a.as_bytes(),
+            b.as_bytes(),
+            max_distance,
+            &mut bufs.prev2,
+            &mut bufs.prev1,
+            &mut bufs.curr,
+        );
+    }
+    bufs.a_chars.extend(a.chars());
+    bufs.b_chars.extend(b.chars());
+    edit_distance_slices(
+        &bufs.a_chars,
+        &bufs.b_chars,
+        max_distance,
+        &mut bufs.prev2,
+        &mut bufs.prev1,
+        &mut bufs.curr,
+    )
 }
 
 /// Returns the closest candidate within edit-distance threshold, or `None` if no
@@ -65,11 +122,23 @@ fn find_closest_match<'a, I>(input: &str, candidates: I) -> Option<&'a str>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let query = input.to_lowercase();
+    let query = if input.is_ascii() {
+        input.to_ascii_lowercase()
+    } else {
+        input.to_lowercase()
+    };
     if query.is_empty() {
         return None;
     }
-    let query_len = query.chars().count();
+
+    let query_is_ascii = query.is_ascii();
+    let mut bufs = EditDistanceBufs::default();
+    let query_len = if query_is_ascii {
+        query.len()
+    } else {
+        bufs.a_chars.extend(query.chars());
+        bufs.a_chars.len()
+    };
 
     let mut best: Option<&'a str> = None;
     let mut best_distance = usize::MAX;
@@ -78,19 +147,160 @@ where
         if candidate.is_empty() {
             continue;
         }
-        let normalized = candidate.to_lowercase();
+
+        if query_is_ascii && candidate.is_ascii() {
+            if query_len < 2 {
+                if candidate.len() == query_len
+                    && candidate.eq_ignore_ascii_case(&query)
+                    && candidate != input
+                {
+                    return Some(candidate);
+                }
+                continue;
+            }
+            let max_len = query_len.max(candidate.len());
+            let max_distance = ((max_len * 2) / 5).clamp(1, 3);
+            let bound = max_distance.min(best_distance - 1);
+            if query_len.abs_diff(candidate.len()) > bound {
+                continue;
+            }
+            bufs.lower_bytes.clear();
+            bufs.lower_bytes
+                .extend(candidate.bytes().map(|b| b.to_ascii_lowercase()));
+            let distance = if query.as_bytes() == bufs.lower_bytes.as_slice() {
+                0
+            } else if bound == 0 {
+                1
+            } else {
+                edit_distance_slices(
+                    query.as_bytes(),
+                    &bufs.lower_bytes,
+                    bound,
+                    &mut bufs.prev2,
+                    &mut bufs.prev1,
+                    &mut bufs.curr,
+                )
+            };
+            if distance <= bound {
+                best_distance = distance;
+                best = Some(candidate);
+                if best_distance == 0 {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let normalized = if candidate.is_ascii() {
+            if query_len < 2 {
+                continue;
+            }
+            let max_len = query_len.max(candidate.len());
+            let max_distance = ((max_len * 2) / 5).clamp(1, 3);
+            let bound = max_distance.min(best_distance - 1);
+            if query_len.abs_diff(candidate.len()) > bound {
+                continue;
+            }
+            bufs.b_chars.clear();
+            bufs.b_chars.extend(
+                candidate
+                    .bytes()
+                    .map(|b| char::from(b.to_ascii_lowercase())),
+            );
+            let distance = if bufs.a_chars == bufs.b_chars {
+                0
+            } else if bound == 0 {
+                1
+            } else {
+                edit_distance_slices(
+                    &bufs.a_chars,
+                    &bufs.b_chars,
+                    bound,
+                    &mut bufs.prev2,
+                    &mut bufs.prev1,
+                    &mut bufs.curr,
+                )
+            };
+            if distance <= bound {
+                best_distance = distance;
+                best = Some(candidate);
+                if best_distance == 0 {
+                    break;
+                }
+            }
+            continue;
+        } else {
+            candidate.to_lowercase()
+        };
+
         if query_len < 2 {
             if normalized == query && candidate != input {
                 return Some(candidate);
             }
             continue;
         }
-        let max_len = query_len.max(normalized.chars().count());
-        let max_distance = ((max_len * 2) / 5).clamp(1, 3);
-        let distance = edit_distance(&query, &normalized);
-        if distance <= max_distance && distance < best_distance {
-            best_distance = distance;
-            best = Some(candidate);
+
+        let distance = if query_is_ascii && normalized.is_ascii() {
+            let max_len = query_len.max(normalized.len());
+            let max_distance = ((max_len * 2) / 5).clamp(1, 3);
+            let bound = max_distance.min(best_distance - 1);
+            if query_len.abs_diff(normalized.len()) > bound {
+                continue;
+            }
+            let dist = if query == normalized {
+                0
+            } else if bound == 0 {
+                1
+            } else {
+                edit_distance_slices(
+                    query.as_bytes(),
+                    normalized.as_bytes(),
+                    bound,
+                    &mut bufs.prev2,
+                    &mut bufs.prev1,
+                    &mut bufs.curr,
+                )
+            };
+            if dist > bound {
+                continue;
+            }
+            dist
+        } else {
+            if bufs.a_chars.is_empty() {
+                bufs.a_chars.extend(query.chars());
+            }
+            bufs.b_chars.clear();
+            bufs.b_chars.extend(normalized.chars());
+            let max_len = query_len.max(bufs.b_chars.len());
+            let max_distance = ((max_len * 2) / 5).clamp(1, 3);
+            let bound = max_distance.min(best_distance - 1);
+            if query_len.abs_diff(bufs.b_chars.len()) > bound {
+                continue;
+            }
+            let dist = if bufs.a_chars == bufs.b_chars {
+                0
+            } else if bound == 0 {
+                1
+            } else {
+                edit_distance_slices(
+                    &bufs.a_chars,
+                    &bufs.b_chars,
+                    bound,
+                    &mut bufs.prev2,
+                    &mut bufs.prev1,
+                    &mut bufs.curr,
+                )
+            };
+            if dist > bound {
+                continue;
+            }
+            dist
+        };
+
+        best_distance = distance;
+        best = Some(candidate);
+        if best_distance == 0 {
+            break;
         }
     }
 
@@ -532,5 +742,42 @@ mod tests {
         let bytes = postcard::to_allocvec(&args).unwrap();
         let decoded: CreateArgs = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, args);
+    }
+
+    #[test]
+    fn edit_distance_and_closest_match_handle_transpositions_bounds_non_ascii_and_ties() {
+        // Transposition distance 1 (ASCII and non-ASCII).
+        assert_eq!(edit_distance("froce", "force", 1), 1);
+        assert_eq!(edit_distance("rnu", "run", 1), 1);
+        assert_eq!(edit_distance("caéf", "café", 1), 1);
+        assert_eq!(edit_distance("日語本", "日本語", 1), 1);
+
+        // Early-exit boundaries and length-difference pruning.
+        assert_eq!(edit_distance("abcdef", "abcxyz", 2), 3);
+        assert_eq!(edit_distance("abcdef", "abcxyz", 3), 3);
+        assert_eq!(edit_distance("abc", "abcdef", 2), 3);
+        assert_eq!(edit_distance("abc", "abd", 0), 1);
+        assert_eq!(edit_distance("abc", "abc", 0), 0);
+        assert_eq!(edit_distance("日", "日本語英語", 1), 2);
+
+        // First-best tie-breaking.
+        assert_eq!(find_closest_match("cat", ["bat", "car"]), Some("bat"));
+        assert_eq!(find_closest_match("cat", ["car", "bat"]), Some("car"));
+
+        // Adaptive threshold boundary: max_len = 5 => ((5 * 2) / 5).clamp(1, 3) = 2.
+        assert_eq!(find_closest_match("abcxy", ["abcde"]), Some("abcde"));
+        assert_eq!(find_closest_match("abxyz", ["abcde"]), None);
+
+        // Non-ASCII inputs and single-character case-only fallback.
+        assert_eq!(find_closest_match("CAFÉ", ["café", "tea"]), Some("café"));
+        assert_eq!(find_closest_match("caéf", ["café", "tea"]), Some("café"));
+        assert_eq!(
+            find_closest_match("日語本", ["日本語", "英語"]),
+            Some("日本語")
+        );
+        assert_eq!(find_closest_match("a", ["a", "b"]), None);
+        assert_eq!(find_closest_match("a", ["a", "A"]), Some("A"));
+        assert_eq!(find_closest_match("ä", ["ä", "Ä"]), Some("Ä"));
+        assert_eq!(find_closest_match("ä", ["ö", "ü"]), None);
     }
 }

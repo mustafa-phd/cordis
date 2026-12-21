@@ -6,43 +6,7 @@
 /// between two strings so single-character transpositions (e.g. `rnu` -> `run`)
 /// count as edit distance 1.
 pub fn edit_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let m = a_chars.len();
-    let n = b_chars.len();
-    if m == 0 {
-        return n;
-    }
-    if n == 0 {
-        return m;
-    }
-
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
-        row[0] = i;
-    }
-    for (j, cell) in dp[0].iter_mut().enumerate().take(n + 1) {
-        *cell = j;
-    }
-
-    for i in 1..=m {
-        for j in 1..=n {
-            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
-            let mut best = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
-            if i > 1
-                && j > 1
-                && a_chars[i - 1] == b_chars[j - 2]
-                && a_chars[i - 2] == b_chars[j - 1]
-            {
-                best = best.min(dp[i - 2][j - 2] + 1);
-            }
-            dp[i][j] = best;
-        }
-    }
-
-    dp[m][n]
+    cordis_core::diagnostics::damerau_levenshtein(a, b, usize::MAX)
 }
 
 /// Finds the closest candidate to `input` using edit distance, or `None`
@@ -52,35 +16,59 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let query = input.to_lowercase();
-    if query.is_empty() {
-        return None;
-    }
-    let query_len = query.chars().count();
+    cordis_core::diagnostics::find_closest_match(input, candidates)
+}
 
-    let mut best: Option<String> = None;
-    let mut best_distance = usize::MAX;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for candidate in candidates {
-        let candidate_str = candidate.as_ref();
-        if candidate_str.is_empty() {
-            continue;
-        }
-        let normalized = candidate_str.to_lowercase();
-        if query_len < 2 {
-            if normalized == query && candidate_str != input {
-                return Some(candidate_str.to_string());
-            }
-            continue;
-        }
-        let max_len = query_len.max(normalized.chars().count());
-        let max_distance = ((max_len * 2) / 5).clamp(1, 3);
-        let distance = edit_distance(&query, &normalized);
-        if distance <= max_distance && distance < best_distance {
-            best_distance = distance;
-            best = Some(candidate_str.to_string());
-        }
+    #[test]
+    fn edit_distance_handles_transpositions_and_non_ascii() {
+        assert_eq!(edit_distance("rnu", "run"), 1);
+        assert_eq!(edit_distance("bulid", "build"), 1);
+        assert_eq!(edit_distance("caéf", "café"), 1);
+        assert_eq!(edit_distance("日語本", "日本語"), 1);
+        assert_eq!(edit_distance("café", "cafe"), 1);
     }
 
-    best
+    #[test]
+    fn find_closest_match_preserves_threshold_tie_breaking_and_non_ascii() {
+        // First-best tie-breaking when two candidates have identical distance.
+        assert_eq!(
+            find_closest_match("cat", ["bat", "car"]),
+            Some("bat".to_string())
+        );
+        assert_eq!(
+            find_closest_match("cat", ["car", "bat"]),
+            Some("car".to_string())
+        );
+
+        // Threshold boundary: max_len = 5 => ((5 * 2) / 5).clamp(1, 3) = 2.
+        assert_eq!(
+            find_closest_match("abcxy", ["abcde"]),
+            Some("abcde".to_string())
+        );
+        assert_eq!(find_closest_match("abxyz", ["abcde"]), None);
+
+        // Non-ASCII case-insensitive and transposition matches.
+        assert_eq!(
+            find_closest_match("CAFÉ", ["café", "tea"]),
+            Some("café".to_string())
+        );
+        assert_eq!(
+            find_closest_match("caéf", ["café", "tea"]),
+            Some("café".to_string())
+        );
+        assert_eq!(
+            find_closest_match("日語本", ["日本語", "英語"]),
+            Some("日本語".to_string())
+        );
+
+        // Single-character case-only fallback (ASCII and non-ASCII).
+        assert_eq!(find_closest_match("a", ["a", "b"]), None);
+        assert_eq!(find_closest_match("a", ["a", "A"]), Some("A".to_string()));
+        assert_eq!(find_closest_match("ä", ["ä", "Ä"]), Some("Ä".to_string()));
+        assert_eq!(find_closest_match("ä", ["ö", "ü"]), None);
+    }
 }
