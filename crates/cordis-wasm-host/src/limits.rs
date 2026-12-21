@@ -4,7 +4,7 @@ use std::time::Duration;
 use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
 /// Default bounded capacity for per-plugin asynchronous event delivery queues.
-pub(crate) const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
+pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
 /// Default maximum WASM execution stack size in bytes (512 KiB).
 pub const DEFAULT_MAX_WASM_STACK_BYTES: usize = 512 * 1024;
@@ -14,6 +14,19 @@ pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
 /// Default maximum event propagation hop depth before rejecting re-emits.
 pub const DEFAULT_MAX_EVENT_HOPS: u8 = 8;
+/// Default maximum compiled `PluginPre` entries retained in the content-addressed LRU cache.
+pub const DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
+/// Default maximum concurrent live instances per mounted plugin handle.
+///
+/// Defaults to `1` so stateful plugins keep single-instance isolation semantics unless they
+/// opt into stateless concurrent execution.
+pub const DEFAULT_MAX_CONCURRENT_INSTANCES: usize = 1;
+/// Default total component instance slots reserved by the Wasmtime pooling allocator.
+pub const DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128;
+/// Default total linear memory slots reserved by the Wasmtime pooling allocator.
+pub const DEFAULT_POOL_TOTAL_MEMORIES: u32 = 256;
+/// Default total table slots reserved by the Wasmtime pooling allocator.
+pub const DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
 
 /// Per-store resource budget enforced on every sandboxed WASM plugin instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,12 +36,27 @@ pub struct WasmResourceLimits {
     /// Maximum WASM execution stack bytes configured on the Wasmtime `Engine` (default: 512 KiB).
     pub max_wasm_stack_bytes: usize,
     /// Maximum byte length accepted by hostcall payloads (`service::call`, `events::emit`,
-    /// `fs::write_file`) (default: 1 MiB).
+    /// `fs::read_file`, `fs::write_file`) (default: 1 MiB).
     pub max_payload_bytes: usize,
     /// Maximum concurrent event subscriptions per plugin store (default: 256).
     pub max_subscriptions: usize,
     /// Maximum event hop depth before `events::emit` rejects re-entrant/bouncing emits (default: 8).
     pub max_event_hops: u8,
+    /// Bounded capacity for each plugin's asynchronous event delivery queue (default: 256).
+    pub event_queue_capacity: usize,
+    /// Maximum compiled `PluginPre` entries kept in the loader's O(1) LRU cache (default: 64).
+    pub max_cached_components: usize,
+    /// Maximum concurrent live instances pooled per mounted plugin handle (default: 1).
+    pub max_concurrent_instances: usize,
+    /// Whether to configure Wasmtime's `InstanceAllocationStrategy::Pooling` on the engine
+    /// (default: `true`).
+    pub enable_pooling_allocator: bool,
+    /// Total component instance slots reserved by the Wasmtime pooling allocator (default: 128).
+    pub pool_total_component_instances: u32,
+    /// Total linear memory slots reserved by the Wasmtime pooling allocator (default: 256).
+    pub pool_total_memories: u32,
+    /// Total table slots reserved by the Wasmtime pooling allocator (default: 256).
+    pub pool_total_tables: u32,
     /// Maximum table elements per store (default: 10,000).
     pub max_table_elements: u32,
     /// Maximum concurrent instances per store (default: 10).
@@ -56,6 +84,13 @@ impl Default for WasmResourceLimits {
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
             max_event_hops: DEFAULT_MAX_EVENT_HOPS,
+            event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
+            max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
+            max_concurrent_instances: DEFAULT_MAX_CONCURRENT_INSTANCES,
+            enable_pooling_allocator: true,
+            pool_total_component_instances: DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
+            pool_total_memories: DEFAULT_POOL_TOTAL_MEMORIES,
+            pool_total_tables: DEFAULT_POOL_TOTAL_TABLES,
             max_table_elements: 10_000,
             max_instances: 10,
             max_tables: 10,

@@ -48,9 +48,13 @@ pub use http::{
     HTTP_ROUTE_EVENT_PREFIX,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use limits::{StoreDropTracker, WasmResourceLimits};
+pub use limits::{
+    StoreDropTracker, WasmResourceLimits, DEFAULT_EVENT_QUEUE_CAPACITY,
+    DEFAULT_MAX_CACHED_COMPONENTS, DEFAULT_MAX_CONCURRENT_INSTANCES,
+    DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES, DEFAULT_POOL_TOTAL_MEMORIES, DEFAULT_POOL_TOTAL_TABLES,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use loader::{
-    CompiledWasmPlugin, WasmPluginHandle, WasmPluginLoader, WasmPluginObserver,
-    FORBIDDEN_NATIVE_EXTENSIONS,
+    CompiledWasmPlugin, WasmEventDropHook, WasmPluginErrorHook, WasmPluginHandle, WasmPluginLoader,
+    WasmPluginObserver, FORBIDDEN_NATIVE_EXTENSIONS,
 };

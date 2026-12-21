@@ -1240,3 +1240,395 @@ async fn compile_file_async_offloads_jit_without_stalling_current_thread_timer()
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn read_file_enforces_max_payload_bytes_via_stat_and_bounded_streaming() {
+    use cordis_fs::{
+        EntryType, FsProvider, FsResult, MkdirOptions, ReadOptions, ReadResult, RealpathResult,
+        Stats, SupportedOps,
+    };
+    use cordis_wasm_host::WasmResourceLimits;
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. MemoryFs: file <= max_payload_bytes succeeds; 65536-byte large.bin fails.
+    let fs = Fs::new();
+    let _guard = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+    fs.mkdir(
+        Url::parse("memory:///sandbox").unwrap(),
+        MkdirOptions { recursive: true },
+    )
+    .await
+    .unwrap();
+
+    fs.file(Url::parse("memory:///sandbox/exact.bin").unwrap())
+        .unwrap()
+        .write(
+            WriteSource::Bytes(vec![0xAB; 1024]),
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    fs.file(Url::parse("memory:///sandbox/large.bin").unwrap())
+        .unwrap()
+        .write(
+            WriteSource::Bytes(vec![0xCD; 65_536]),
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let scope = WasmFsScope::new(fs, Url::parse("memory:///sandbox/").unwrap()).unwrap();
+    let limits = WasmResourceLimits {
+        max_payload_bytes: 1024,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits.clone())
+        .unwrap()
+        .with_fs_scope(scope);
+
+    let ctx = Context::new();
+    let exact_wasm = common::build_fs_reader_plugin_wasm("exact.bin");
+    let exact_observer = WasmPluginObserver::new();
+    let exact_fiber = ctx
+        .components()
+        .use_component_with(
+            loader.into_component_with_observer(
+                loader.compile_bytes("exact-reader", &exact_wasm).unwrap(),
+                Inject::empty(),
+                Some(exact_observer.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(exact_fiber.settle().await, FiberSnapshot::Active);
+    assert_eq!(
+        exact_observer
+            .latest_handle()
+            .unwrap()
+            .init_output_bytes()
+            .len(),
+        1024
+    );
+    exact_fiber.dispose().await.unwrap();
+
+    let large_wasm = common::build_fs_reader_plugin_wasm("large.bin");
+    let large_fiber = ctx
+        .components()
+        .use_component_with(
+            loader.into_component(
+                loader.compile_bytes("large-reader", &large_wasm).unwrap(),
+                Inject::empty(),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    match large_fiber.settle().await {
+        FiberSnapshot::Failed { reason } => assert!(
+            reason.contains("exceeds maximum allowed"),
+            "expected max_payload_bytes rejection for large.bin, got: {reason}"
+        ),
+        other => panic!("expected Failed snapshot for large.bin, got {other:?}"),
+    }
+
+    // 2. Virtual/TOCTOU file where `stat` reports size 0 but stream emits 128 x 512-byte chunks:
+    //    streaming read must reject as soon as accumulated bytes exceed 1024 and stop polling early.
+    struct SpoofedZeroStatFs {
+        chunks_yielded: Arc<AtomicUsize>,
+    }
+
+    impl FsProvider for SpoofedZeroStatFs {
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                read: true,
+                stat: true,
+                realpath: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn stat(&self, _url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            Box::pin(async {
+                Ok(Stats {
+                    entry_type: EntryType::File,
+                    size: 0,
+                    mtime_ms: 0,
+                    mode: None,
+                    ino: None,
+                    dev: None,
+                    version: None,
+                })
+            })
+        }
+
+        fn read(&self, _url: Url, _options: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+            let counter = Arc::clone(&self.chunks_yielded);
+            Box::pin(async move {
+                let stream =
+                    futures_util::stream::unfold((0usize, counter), |(idx, counter)| async move {
+                        if idx >= 128 {
+                            return None;
+                        }
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Some((Ok(vec![0xEF; 512]), (idx + 1, counter)))
+                    });
+                Ok(ReadResult {
+                    stream: Box::pin(stream),
+                    version: None,
+                })
+            })
+        }
+
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+            Box::pin(async move { Ok(RealpathResult { url }) })
+        }
+    }
+
+    let chunks_yielded = Arc::new(AtomicUsize::new(0));
+    let spoof_fs = Fs::new();
+    let _spoof_guard = spoof_fs
+        .mount(
+            "spoof:",
+            Arc::new(SpoofedZeroStatFs {
+                chunks_yielded: Arc::clone(&chunks_yielded),
+            }),
+        )
+        .unwrap();
+    let spoof_scope = WasmFsScope::new(spoof_fs, Url::parse("spoof:///sandbox/").unwrap()).unwrap();
+    let spoof_loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_fs_scope(spoof_scope);
+
+    let toctou_wasm = common::build_fs_reader_plugin_wasm("virtual.bin");
+    let toctou_fiber = ctx
+        .components()
+        .use_component_with(
+            spoof_loader.into_component(
+                spoof_loader
+                    .compile_bytes("toctou-reader", &toctou_wasm)
+                    .unwrap(),
+                Inject::empty(),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    match toctou_fiber.settle().await {
+        FiberSnapshot::Failed { reason } => assert!(
+            reason.contains("exceeds maximum allowed"),
+            "expected streaming byte cap rejection, got: {reason}"
+        ),
+        other => panic!("expected Failed snapshot for virtual.bin, got {other:?}"),
+    }
+    assert!(
+        chunks_yielded.load(Ordering::SeqCst) <= 3,
+        "streaming read must stop immediately after exceeding 1024 bytes, yielded {} chunks",
+        chunks_yielded.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn event_router_uses_single_shared_listener_and_handle_clone_shares_arc_init_output() {
+    use cordis_core::EventKey;
+    use cordis_wasm_host::{WasmEvent, WasmEventEnvelope};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let ctx = Context::new();
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+
+    let hits_a_clone = Arc::clone(&hits_a);
+    ctx.provide_named(
+        "rec_a",
+        Arc::new(WasmRpcService::new_sync("rec_a", move |_, _| {
+            hits_a_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        })),
+    )
+    .unwrap();
+    let hits_b_clone = Arc::clone(&hits_b);
+    ctx.provide_named(
+        "rec_b",
+        Arc::new(WasmRpcService::new_sync("rec_b", move |_, _| {
+            hits_b_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        })),
+    )
+    .unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_allowed_events(["topic:a", "topic:b"]);
+
+    let wasm_a = common::build_event_pubsub_plugin_wasm("topic:a", "rec_a");
+    let wasm_b = common::build_event_pubsub_plugin_wasm("topic:b", "rec_b");
+    let fiber_a = ctx
+        .components()
+        .use_component_with(
+            loader.into_component(
+                loader.compile_bytes("sub-a", &wasm_a).unwrap(),
+                Inject::from(["rec_a"]),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    let fiber_b = ctx
+        .components()
+        .use_component_with(
+            loader.into_component(
+                loader.compile_bytes("sub-b", &wasm_b).unwrap(),
+                Inject::from(["rec_b"]),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+    // Only ONE shared "wasm:event" listener is attached on the root context across all plugins.
+    assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 1);
+
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:a".to_owned(),
+            payload: vec![1, 2, 3],
+            hops: 0,
+        })
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hits_a.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+    fiber_a.dispose().await.unwrap();
+    fiber_b.dispose().await.unwrap();
+    assert_eq!(
+        ctx.events().listener_count(WasmEvent::NAME),
+        0,
+        "all router listeners must be cleaned up after subscriber fibers dispose"
+    );
+
+    // Verify WasmPluginHandle::clone shares the Arc<[u8]> backing buffer in O(1).
+    let large_init = vec![0x5Au8; 16 * 1024];
+    let static_wasm = common::build_static_plugin_wasm(&large_init, b"ok");
+    let observer = WasmPluginObserver::new();
+    let static_fiber = ctx
+        .components()
+        .use_component_with(
+            loader.into_component_with_observer(
+                loader.compile_bytes("large-init", &static_wasm).unwrap(),
+                Inject::empty(),
+                Some(observer.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(static_fiber.settle().await, FiberSnapshot::Active);
+
+    let handle1 = observer.latest_handle().unwrap();
+    let handle2 = handle1.clone();
+    assert_eq!(
+        handle1.init_output_bytes().as_ptr(),
+        handle2.init_output_bytes().as_ptr(),
+        "WasmPluginHandle::clone must share Arc<[u8]> init_output without copying"
+    );
+    assert_eq!(
+        handle1.name().as_ptr(),
+        handle2.name().as_ptr(),
+        "WasmPluginHandle::clone must share Arc<str> plugin_name without copying"
+    );
+
+    static_fiber.dispose().await.unwrap();
+    assert!(observer.drop_tracker().all_dropped());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_instance_pool_runs_concurrent_calls_in_parallel_and_drops_all_stores() {
+    use cordis_wasm_host::WasmResourceLimits;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Barrier;
+
+    let ctx = Context::new();
+    let concurrency = 8usize;
+    let barrier = Arc::new(Barrier::new(concurrency));
+    let completed = Arc::new(AtomicUsize::new(0));
+
+    let barrier_for_svc = Arc::clone(&barrier);
+    let completed_for_svc = Arc::clone(&completed);
+    ctx.provide_named(
+        "parallel_rpc",
+        Arc::new(WasmRpcService::new(
+            "parallel_rpc",
+            move |_method, payload| {
+                let barrier = Arc::clone(&barrier_for_svc);
+                let completed = Arc::clone(&completed_for_svc);
+                Box::pin(async move {
+                    // All 8 concurrent calls MUST reach this barrier simultaneously; a single
+                    // serialized AsyncMutex would deadlock here.
+                    barrier.wait().await;
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    Ok(payload)
+                })
+            },
+        )),
+    )
+    .unwrap();
+
+    let limits = WasmResourceLimits {
+        max_concurrent_instances: concurrency,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits).unwrap();
+    let wasm = common::build_event_forwarding_plugin_wasm("parallel_rpc");
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        loader.compile_bytes("parallel-stateless", &wasm).unwrap(),
+        Inject::from(["parallel_rpc"]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let handle = observer.latest_handle().unwrap();
+    // Run 16 concurrent calls (2 waves of 8 hitting the 8-way barrier).
+    let mut tasks = Vec::with_capacity(concurrency * 2);
+    for i in 0..(concurrency * 2) {
+        let h = handle.clone();
+        tasks.push(tokio::spawn(async move {
+            let payload = vec![i as u8; 4];
+            let resp = h.call_event("req", payload.clone()).await.unwrap();
+            assert_eq!(resp, payload);
+        }));
+    }
+    for task in tasks {
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("parallel pooled calls must not serialize or deadlock")
+            .unwrap();
+    }
+    assert_eq!(completed.load(Ordering::SeqCst), concurrency * 2);
+
+    // Disposal must deterministically drain and drop all pooled Wasmtime stores.
+    fiber.dispose().await.unwrap();
+    assert!(
+        observer.drop_tracker().all_dropped(),
+        "expected all pooled stores to be dropped on fiber disposal"
+    );
+    assert_eq!(observer.drop_tracker().dropped_count(), concurrency);
+}

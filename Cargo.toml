@@ -25,4 +25,5 @@ wasmtime = { version = "51.0.2", default-features = false, features = [
   "wat",
   "runtime",
   "std",
+  "pooling-allocator",
 ] }

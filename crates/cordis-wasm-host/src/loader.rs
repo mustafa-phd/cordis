@@ -1,21 +1,33 @@
 use crate::abi::{decode_postcard, encode_postcard, WasmPluginConfig};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
-use crate::host::{Plugin, WasmFsScope, WasmStoreState};
-use crate::limits::{StoreDropTracker, WasmResourceLimits, DEFAULT_EVENT_QUEUE_CAPACITY};
-use cordis_core::{Component, ComponentRegistry, CoreError, EffectOutput, Fiber, Inject};
+use crate::host::{Plugin, PluginPre, SharedWasmEvent, WasmFsScope, WasmStoreState};
+use crate::limits::{StoreDropTracker, WasmResourceLimits};
+use cordis_core::{
+    Component, ComponentRegistry, Context, CoreError, EffectOutput, ErrorEvent, EventKey, Fiber,
+    FiberErrorReport, Inject,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Semaphore};
 use wasmtime::component::{Component as WasmComponent, Linker};
-use wasmtime::{Config, Engine, Store, Trap, UpdateDeadline};
+use wasmtime::{
+    Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap,
+    UpdateDeadline,
+};
 
 /// File extensions forbidden across all Cordis plugin loaders (native addons).
 pub const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] = &["node", "so", "dylib", "dll", "pyd", "sl"];
+
+/// Callback invoked whenever a subscribed event frame is dropped due to a full or closed queue.
+pub type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+
+/// Callback invoked whenever asynchronous event delivery fails with a [`WasmHostError`].
+pub type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 
 /// Rejects forbidden native addon file paths.
 fn reject_native_addon_path(path: &Path) -> Result<(), WasmHostError> {
@@ -30,12 +42,12 @@ fn reject_native_addon_path(path: &Path) -> Result<(), WasmHostError> {
     Ok(())
 }
 
-/// Compiled WebAssembly Component Model artifact ready for instantiation inside
-/// one or more `cordis-core` fibers.
+/// Compiled and pre-linked WebAssembly Component Model artifact ready for fast
+/// instantiation inside one or more `cordis-core` fibers.
 #[derive(Clone)]
 pub struct CompiledWasmPlugin {
     name: String,
-    component: WasmComponent,
+    plugin_pre: Arc<PluginPre<WasmStoreState>>,
 }
 
 impl CompiledWasmPlugin {
@@ -46,7 +58,167 @@ impl CompiledWasmPlugin {
 
     /// Returns the underlying compiled [`wasmtime::component::Component`].
     pub fn wasm_component(&self) -> &WasmComponent {
-        &self.component
+        self.plugin_pre.instance_pre().component()
+    }
+}
+
+struct LruNode {
+    key: [u8; 32],
+    value: Arc<PluginPre<WasmStoreState>>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Zero-dependency O(1) bounded LRU cache backed by an index-based slab and `HashMap`.
+struct ComponentLruCache {
+    capacity: usize,
+    nodes: Vec<Option<LruNode>>,
+    free_list: Vec<usize>,
+    index: HashMap<[u8; 32], usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl ComponentLruCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+            index: HashMap::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<Arc<PluginPre<WasmStoreState>>> {
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        self.nodes[idx].as_ref().map(|node| Arc::clone(&node.value))
+    }
+
+    fn insert(
+        &mut self,
+        key: [u8; 32],
+        value: Arc<PluginPre<WasmStoreState>>,
+    ) -> Arc<PluginPre<WasmStoreState>> {
+        if self.capacity == 0 {
+            return value;
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            self.move_to_front(idx);
+            return self.nodes[idx]
+                .as_ref()
+                .map(|node| Arc::clone(&node.value))
+                .unwrap_or(value);
+        }
+        if self.index.len() >= self.capacity {
+            self.evict_lru();
+        }
+        let idx = self.alloc_slot(LruNode {
+            key,
+            value: Arc::clone(&value),
+            prev: None,
+            next: None,
+        });
+        self.push_front(idx);
+        self.index.insert(key, idx);
+        value
+    }
+
+    fn remove(&mut self, key: &[u8; 32]) -> bool {
+        let Some(idx) = self.index.remove(key) else {
+            return false;
+        };
+        self.unlink(idx);
+        self.nodes[idx] = None;
+        self.free_list.push(idx);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free_list.clear();
+        self.index.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    fn alloc_slot(&mut self, node: LruNode) -> usize {
+        if let Some(idx) = self.free_list.pop() {
+            self.nodes[idx] = Some(node);
+            idx
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        }
+    }
+
+    fn evict_lru(&mut self) {
+        let Some(tail_idx) = self.tail else {
+            return;
+        };
+        self.unlink(tail_idx);
+        if let Some(node) = self.nodes[tail_idx].take() {
+            self.index.remove(&node.key);
+        }
+        self.free_list.push(tail_idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(head_idx) = old_head {
+            if let Some(head_node) = self.nodes[head_idx].as_mut() {
+                head_node.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes[idx].as_ref() {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        match prev {
+            Some(prev_idx) => {
+                if let Some(prev_node) = self.nodes[prev_idx].as_mut() {
+                    prev_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(next_idx) => {
+                if let Some(next_node) = self.nodes[next_idx].as_mut() {
+                    next_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = None;
+        }
     }
 }
 
@@ -85,16 +257,148 @@ fn arm_store_epoch_deadline(
     store.set_epoch_deadline(1);
 }
 
-/// Handle to a running WASM plugin instance inside a `cordis-core` [`Fiber`].
+struct InstanceFactory {
+    engine: Engine,
+    plugin_pre: Arc<PluginPre<WasmStoreState>>,
+    plugin_name: Arc<str>,
+    ctx: Context,
+    inject: Inject,
+    limits: WasmResourceLimits,
+    fs_scope: Option<WasmFsScope>,
+    allowed_events: Arc<HashSet<String>>,
+    event_tx: mpsc::Sender<SharedWasmEvent>,
+    observer: Option<WasmPluginObserver>,
+    tick_epoch: Arc<AtomicU64>,
+    aborted: Arc<AtomicBool>,
+    config_bytes: Arc<[u8]>,
+}
+
+impl InstanceFactory {
+    async fn instantiate_and_init(&self) -> Result<(LivePluginInstance, Vec<u8>), WasmHostError> {
+        let state = WasmStoreState::new(
+            self.ctx.clone(),
+            self.inject.clone(),
+            &self.limits,
+            self.fs_scope.clone(),
+            Arc::clone(&self.allowed_events),
+            self.event_tx.clone(),
+            self.observer.clone(),
+            self.observer.as_ref().map(WasmPluginObserver::drop_tracker),
+        );
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+
+        store
+            .set_fuel(self.limits.initial_fuel.unwrap_or(u64::MAX))
+            .map_err(|err| {
+                contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Instantiate,
+                    None,
+                    &self.limits,
+                    err,
+                )
+            })?;
+
+        // Isolate epoch traps per plugin store: only trap when this plugin's
+        // abort flag is set or its own tick deadline expires.
+        let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
+        let aborted_for_cb = Arc::clone(&self.aborted);
+        let tick_epoch_for_cb = Arc::clone(&self.tick_epoch);
+        let deadline_tick_for_cb = Arc::clone(&deadline_tick);
+        store.epoch_deadline_callback(move |_store_ctx| {
+            if aborted_for_cb.load(Ordering::Acquire) {
+                return Ok(UpdateDeadline::Interrupt);
+            }
+            let deadline = deadline_tick_for_cb.load(Ordering::Acquire);
+            if deadline != u64::MAX && tick_epoch_for_cb.load(Ordering::Acquire) >= deadline {
+                return Ok(UpdateDeadline::Interrupt);
+            }
+            Ok(UpdateDeadline::Continue(1))
+        });
+        arm_store_epoch_deadline(
+            &mut store,
+            &self.tick_epoch,
+            &deadline_tick,
+            self.limits.epoch_deadline,
+        );
+
+        let bindings = self
+            .plugin_pre
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|err| {
+                contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Instantiate,
+                    None,
+                    &self.limits,
+                    err,
+                )
+            })?;
+
+        let init_output = bindings
+            .cordis_plugin_lifecycle()
+            .call_init(&mut store, &self.config_bytes)
+            .await
+            .map_err(|err| {
+                contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Init,
+                    None,
+                    &self.limits,
+                    err,
+                )
+            })?
+            .map_err(|msg| {
+                WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(
+                    self.plugin_name.as_ref(),
+                    WasmLifecycleStage::Init,
+                ))
+            })?;
+
+        Ok((
+            LivePluginInstance {
+                store,
+                bindings,
+                limits: self.limits.clone(),
+                aborted: Arc::clone(&self.aborted),
+                tick_epoch: Arc::clone(&self.tick_epoch),
+                deadline_tick,
+                disposed: false,
+            },
+            init_output,
+        ))
+    }
+}
+
+struct InstancePool {
+    max_instances: usize,
+    permits: Arc<Semaphore>,
+    idle: Mutex<VecDeque<LivePluginInstance>>,
+    disposed: AtomicBool,
+    factory: InstanceFactory,
+}
+
+impl InstancePool {
+    fn lock_idle(&self) -> MutexGuard<'_, VecDeque<LivePluginInstance>> {
+        self.idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Handle to a running WASM plugin instance pool inside a `cordis-core` [`Fiber`].
 ///
+/// Cloning a handle is an O(1) reference-count increment regardless of `init_output` size.
 /// Allows host code (such as the `ntex` HTTP bridge or tests) to inspect the
 /// `postcard`-encoded initialization output and invoke `lifecycle.on-event`
 /// with binary `postcard` payloads.
 #[derive(Clone)]
 pub struct WasmPluginHandle {
-    plugin_name: String,
-    init_output: Vec<u8>,
-    instance: Arc<AsyncMutex<Option<LivePluginInstance>>>,
+    plugin_name: Arc<str>,
+    init_output: Arc<[u8]>,
+    pool: Arc<InstancePool>,
 }
 
 impl WasmPluginHandle {
@@ -112,7 +416,7 @@ impl WasmPluginHandle {
     pub fn decode_init_output<T: DeserializeOwned>(&self) -> Result<T, WasmHostError> {
         decode_postcard(&self.init_output).map_err(|err| {
             err.with_context(WasmErrorContext::new(
-                &self.plugin_name,
+                self.plugin_name.as_ref(),
                 WasmLifecycleStage::Decode,
             ))
         })
@@ -124,67 +428,109 @@ impl WasmPluginHandle {
         event_name: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, WasmHostError> {
-        self.call_event_with_hops(event_name, payload, 0).await
+        self.call_event_with_hops(event_name, &payload, 0).await
     }
 
     async fn call_event_with_hops(
         &self,
         event_name: &str,
-        payload: Vec<u8>,
+        payload: &[u8],
         hops: u8,
     ) -> Result<Vec<u8>, WasmHostError> {
-        let mut guard = self.instance.lock().await;
-        let live = guard.as_mut().ok_or_else(|| {
+        let disposed_err = || {
             WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name))
                 .with_context(
-                    WasmErrorContext::new(&self.plugin_name, WasmLifecycleStage::Event)
+                    WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
                         .with_event(event_name),
                 )
-        })?;
-        if live.aborted.load(Ordering::Acquire) {
+        };
+        if self.pool.disposed.load(Ordering::Acquire) {
+            return Err(disposed_err());
+        }
+
+        let _permit = self
+            .pool
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| disposed_err())?;
+
+        if self.pool.disposed.load(Ordering::Acquire) {
+            return Err(disposed_err());
+        }
+        if self.pool.factory.aborted.load(Ordering::Acquire) {
             return Err(WasmHostError::GuestError(format!(
                 "plugin \"{}\" has been aborted",
                 self.plugin_name
             ))
             .with_context(
-                WasmErrorContext::new(&self.plugin_name, WasmLifecycleStage::Event)
+                WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
                     .with_event(event_name),
             ));
         }
-        live.store
+
+        let maybe_idle = { self.pool.lock_idle().pop_front() };
+        let mut live = match maybe_idle {
+            Some(live) => live,
+            None => {
+                let (live, _) = self.pool.factory.instantiate_and_init().await?;
+                live
+            }
+        };
+
+        if let Err(err) = live
+            .store
             .set_fuel(live.limits.initial_fuel.unwrap_or(u64::MAX))
-            .map_err(|err| {
-                contextualize_wasmtime_error(
-                    &self.plugin_name,
-                    WasmLifecycleStage::Event,
-                    Some(event_name),
-                    &live.limits,
-                    err,
-                )
-            })?;
-        live.arm_epoch_deadline();
-        live.store.data_mut().set_active_event_hops(hops);
-        let result = live
-            .bindings
-            .cordis_plugin_lifecycle()
-            .call_on_event(&mut live.store, event_name, &payload)
-            .await;
-        live.store.data_mut().set_active_event_hops(0);
-        let guest_result = result.map_err(|err| {
-            contextualize_wasmtime_error(
+        {
+            drop(live);
+            return Err(contextualize_wasmtime_error(
                 &self.plugin_name,
                 WasmLifecycleStage::Event,
                 Some(event_name),
-                &live.limits,
+                &self.pool.factory.limits,
                 err,
-            )
-        })?;
-        guest_result.map_err(|msg| {
-            WasmHostError::GuestError(msg).with_context(
-                WasmErrorContext::new(&self.plugin_name, WasmLifecycleStage::Event)
-                    .with_event(event_name),
-            )
-        })
+            ));
+        }
+        live.arm_epoch_deadline();
+        live.store.data_mut().set_active_event_hops(hops);
+
+        // Execute guest `on-event` without holding any mutex so pooled instances run in parallel.
+        let result = live
+            .bindings
+            .cordis_plugin_lifecycle()
+            .call_on_event(&mut live.store, event_name, payload)
+            .await;
+
+        match result {
+            Ok(guest_result) => {
+                live.store.data_mut().set_active_event_hops(0);
+                if !self.pool.disposed.load(Ordering::Acquire)
+                    && !self.pool.factory.aborted.load(Ordering::Acquire)
+                {
+                    self.pool.lock_idle().push_back(live);
+                } else {
+                    drop(live);
+                }
+                guest_result.map_err(|msg| {
+                    WasmHostError::GuestError(msg).with_context(
+                        WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
+                            .with_event(event_name),
+                    )
+                })
+            }
+            Err(err) => {
+                // Discard trapped or aborted slots instead of returning them to the idle pool.
+                let limits = live.limits.clone();
+                drop(live);
+                Err(contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Event,
+                    Some(event_name),
+                    &limits,
+                    err,
+                ))
+            }
+        }
     }
 
     /// Invokes guest `lifecycle.on-event` with a typed `Serialize` payload and
@@ -202,33 +548,35 @@ impl WasmPluginHandle {
         let response_bytes = self.call_event(event_name, encoded).await?;
         decode_postcard(&response_bytes).map_err(|err| {
             err.with_context(
-                WasmErrorContext::new(&self.plugin_name, WasmLifecycleStage::Decode)
+                WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Decode)
                     .with_event(event_name),
             )
         })
     }
 
-    /// Returns `true` if the underlying Wasmtime store is still live.
+    /// Returns `true` if the underlying plugin instance pool is still live.
     pub async fn is_alive(&self) -> bool {
-        self.instance.lock().await.is_some()
+        !self.pool.disposed.load(Ordering::Acquire)
     }
 }
 
-/// Observer attached to a [`WasmPluginLoader`] component to capture live handles
-/// and observe Wasmtime `Store` drops across hot reloads and disposal.
+/// Observer attached to a [`WasmPluginLoader`] component to capture live handles,
+/// observe Wasmtime `Store` drops across hot reloads and disposal, and receive
+/// event queue drop and async delivery error telemetry.
 #[derive(Clone, Default)]
 pub struct WasmPluginObserver {
     drop_tracker: Arc<StoreDropTracker>,
     latest_handle: Arc<Mutex<Option<WasmPluginHandle>>>,
+    dropped_events: Arc<AtomicU64>,
+    error_count: Arc<AtomicU64>,
+    on_event_dropped: Arc<Mutex<Option<WasmEventDropHook>>>,
+    on_error: Arc<Mutex<Option<WasmPluginErrorHook>>>,
 }
 
 impl WasmPluginObserver {
     /// Creates a new [`WasmPluginObserver`].
     pub fn new() -> Self {
-        Self {
-            drop_tracker: StoreDropTracker::new(),
-            latest_handle: Arc::new(Mutex::new(None)),
-        }
+        Self::default()
     }
 
     /// Returns the [`StoreDropTracker`] observing all stores created for this observer.
@@ -238,11 +586,91 @@ impl WasmPluginObserver {
 
     /// Returns the most recently initialized [`WasmPluginHandle`], if any.
     pub fn latest_handle(&self) -> Option<WasmPluginHandle> {
-        self.latest_handle.lock().unwrap().clone()
+        self.latest_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns the total number of subscribed event frames dropped due to queue overflow or closure.
+    pub fn dropped_event_count(&self) -> u64 {
+        self.dropped_events.load(Ordering::Acquire)
+    }
+
+    /// Returns the total number of async event delivery errors observed for this plugin.
+    pub fn error_count(&self) -> u64 {
+        self.error_count.load(Ordering::Acquire)
+    }
+
+    /// Attaches a callback invoked whenever an event frame is dropped for this plugin.
+    pub fn with_on_event_dropped<F>(self, hook: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.set_on_event_dropped(hook);
+        self
+    }
+
+    /// Sets or replaces the callback invoked whenever an event frame is dropped for this plugin.
+    pub fn set_on_event_dropped<F>(&self, hook: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        *self
+            .on_event_dropped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(hook));
+    }
+
+    /// Attaches a callback invoked whenever async event delivery fails with a [`WasmHostError`].
+    pub fn with_on_error<F>(self, hook: F) -> Self
+    where
+        F: Fn(&WasmHostError) + Send + Sync + 'static,
+    {
+        self.set_on_error(hook);
+        self
+    }
+
+    /// Sets or replaces the callback invoked whenever async event delivery fails.
+    pub fn set_on_error<F>(&self, hook: F)
+    where
+        F: Fn(&WasmHostError) + Send + Sync + 'static,
+    {
+        *self
+            .on_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(hook));
     }
 
     fn record_handle(&self, handle: WasmPluginHandle) {
-        *self.latest_handle.lock().unwrap() = Some(handle);
+        *self
+            .latest_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    pub(crate) fn record_dropped_event(&self, topic: &str) {
+        self.dropped_events.fetch_add(1, Ordering::Release);
+        let hook = self
+            .on_event_dropped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(topic);
+        }
+    }
+
+    pub(crate) fn record_error(&self, err: &WasmHostError) {
+        self.error_count.fetch_add(1, Ordering::Release);
+        let hook = self
+            .on_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(err);
+        }
     }
 }
 
@@ -256,7 +684,7 @@ pub struct WasmPluginLoader {
     limits: WasmResourceLimits,
     fs_scope: Option<WasmFsScope>,
     allowed_events: Arc<HashSet<String>>,
-    component_cache: Arc<Mutex<HashMap<[u8; 32], WasmComponent>>>,
+    component_cache: Arc<Mutex<ComponentLruCache>>,
     tick_epoch: Arc<AtomicU64>,
 }
 
@@ -269,6 +697,32 @@ impl WasmPluginLoader {
         config.epoch_interruption(true);
         config.max_wasm_stack(limits.max_wasm_stack_bytes);
 
+        if limits.enable_pooling_allocator {
+            let mut pool = PoolingAllocationConfig::default();
+            let total_components = limits.pool_total_component_instances.max(1);
+            let max_instances_per_component =
+                u32::try_from(limits.max_instances.max(1)).unwrap_or(u32::MAX);
+            let total_core_instances = total_components
+                .saturating_mul(max_instances_per_component)
+                .max(total_components);
+            let max_memories = u32::try_from(limits.max_memories.max(1)).unwrap_or(u32::MAX);
+            let max_tables = u32::try_from(limits.max_tables.max(1)).unwrap_or(u32::MAX);
+
+            pool.total_component_instances(total_components);
+            pool.total_core_instances(total_core_instances);
+            pool.total_memories(limits.pool_total_memories.max(1));
+            pool.total_tables(limits.pool_total_tables.max(1));
+            pool.max_memories_per_component(max_memories);
+            pool.max_memories_per_module(max_memories);
+            pool.max_tables_per_component(max_tables);
+            pool.max_tables_per_module(max_tables);
+            pool.max_core_instances_per_component(max_instances_per_component);
+            pool.max_memory_size(limits.max_memory_bytes);
+            pool.table_elements(limits.max_table_elements as usize);
+            config.memory_reservation(limits.max_memory_bytes.max(64 * 1024) as u64);
+            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        }
+
         let engine = Engine::new(&config)?;
         let mut linker = Linker::<WasmStoreState>::new(&engine);
         Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| state)?;
@@ -278,13 +732,14 @@ impl WasmPluginLoader {
             spawn_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
         }
 
+        let cache_capacity = limits.max_cached_components;
         Ok(Self {
             engine,
             linker: Arc::new(linker),
             limits,
             fs_scope: None,
             allowed_events: Arc::new(HashSet::new()),
-            component_cache: Arc::new(Mutex::new(HashMap::new())),
+            component_cache: Arc::new(Mutex::new(ComponentLruCache::new(cache_capacity))),
             tick_epoch,
         })
     }
@@ -320,7 +775,20 @@ impl WasmPluginLoader {
         self.lock_cache().len()
     }
 
-    fn lock_cache(&self) -> MutexGuard<'_, HashMap<[u8; 32], WasmComponent>> {
+    /// Explicitly evicts a compiled component matching `bytes` from the content-addressed LRU cache.
+    ///
+    /// Returns `true` if a matching entry was present and removed.
+    pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
+        let key = content_hash(bytes);
+        self.lock_cache().remove(&key)
+    }
+
+    /// Clears all entries from the content-addressed compiled component LRU cache.
+    pub fn clear_component_cache(&self) {
+        self.lock_cache().clear();
+    }
+
+    fn lock_cache(&self) -> MutexGuard<'_, ComponentLruCache> {
         self.component_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -343,8 +811,9 @@ impl WasmPluginLoader {
         self.engine.increment_epoch();
     }
 
-    /// Compiles a `.wasm` binary (or `.wat` component text in tests) into a [`CompiledWasmPlugin`],
-    /// reusing any previously compiled component matching the same content hash.
+    /// Compiles and pre-links a `.wasm` binary (or `.wat` component text in tests) into a
+    /// [`CompiledWasmPlugin`], reusing any previously compiled `PluginPre` matching the same
+    /// content hash in O(1).
     pub fn compile_bytes(
         &self,
         name: impl Into<String>,
@@ -352,24 +821,28 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
         let key = content_hash(bytes);
-        if let Some(component) = self.lock_cache().get(&key).cloned() {
-            return Ok(CompiledWasmPlugin { name, component });
+        if let Some(plugin_pre) = self.lock_cache().get(&key) {
+            return Ok(CompiledWasmPlugin { name, plugin_pre });
         }
         let component = WasmComponent::new(&self.engine, bytes).map_err(|err| {
             WasmHostError::from(err)
                 .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
         })?;
-        let component = self
-            .lock_cache()
-            .entry(key)
-            .or_insert_with(|| component.clone())
-            .clone();
-        Ok(CompiledWasmPlugin { name, component })
+        let instance_pre = self.linker.instantiate_pre(&component).map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
+        let plugin_pre = PluginPre::new(instance_pre).map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
+        let plugin_pre = self.lock_cache().insert(key, Arc::new(plugin_pre));
+        Ok(CompiledWasmPlugin { name, plugin_pre })
     }
 
     /// Async version of [`WasmPluginLoader::compile_bytes`] that checks the content-addressed
-    /// component cache first and offloads Cranelift JIT compilation onto Tokio's blocking pool
-    /// with zero extra buffer copies.
+    /// component cache first and offloads Cranelift JIT compilation and WIT pre-linking onto
+    /// Tokio's blocking pool with zero extra buffer copies.
     pub async fn compile_bytes_async(
         &self,
         name: impl Into<String>,
@@ -377,28 +850,29 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
         let key = content_hash(&bytes);
-        if let Some(component) = self.lock_cache().get(&key).cloned() {
-            return Ok(CompiledWasmPlugin { name, component });
+        if let Some(plugin_pre) = self.lock_cache().get(&key) {
+            return Ok(CompiledWasmPlugin { name, plugin_pre });
         }
 
         let engine = self.engine.clone();
-        let component = tokio::task::spawn_blocking(move || WasmComponent::new(&engine, &bytes))
-            .await
-            .map_err(|err| {
-                WasmHostError::from(err)
-                    .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-            })?
-            .map_err(|err| {
-                WasmHostError::from(err)
-                    .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-            })?;
+        let linker = Arc::clone(&self.linker);
+        let plugin_pre = tokio::task::spawn_blocking(move || {
+            let component = WasmComponent::new(&engine, &bytes)?;
+            let instance_pre = linker.instantiate_pre(&component)?;
+            PluginPre::new(instance_pre)
+        })
+        .await
+        .map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?
+        .map_err(|err| {
+            WasmHostError::from(err)
+                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+        })?;
 
-        let component = self
-            .lock_cache()
-            .entry(key)
-            .or_insert_with(|| component.clone())
-            .clone();
-        Ok(CompiledWasmPlugin { name, component })
+        let plugin_pre = self.lock_cache().insert(key, Arc::new(plugin_pre));
+        Ok(CompiledWasmPlugin { name, plugin_pre })
     }
 
     /// Reads and compiles a `.wasm` plugin artifact from disk.
@@ -498,80 +972,32 @@ impl WasmPluginLoader {
         observer: Option<WasmPluginObserver>,
     ) -> Component {
         let engine = self.engine.clone();
-        let linker = Arc::clone(&self.linker);
         let limits = self.limits.clone();
         let fs_scope = self.fs_scope.clone();
         let allowed_events = Arc::clone(&self.allowed_events);
         let tick_epoch = Arc::clone(&self.tick_epoch);
-        let plugin_name = compiled.name.clone();
-        let wasm_component = compiled.component;
+        let plugin_name: Arc<str> = Arc::from(compiled.name.as_str());
+        let component_name = compiled.name;
+        let plugin_pre = compiled.plugin_pre;
         let inject_for_exec = inject.clone();
 
         Component::from_executor(Arc::new(move |ctx, raw_config| {
             let engine = engine.clone();
-            let linker = Arc::clone(&linker);
             let limits = limits.clone();
             let fs_scope = fs_scope.clone();
             let allowed_events = Arc::clone(&allowed_events);
             let tick_epoch = Arc::clone(&tick_epoch);
-            let plugin_name = plugin_name.clone();
-            let wasm_component = wasm_component.clone();
+            let plugin_name = Arc::clone(&plugin_name);
+            let plugin_pre = Arc::clone(&plugin_pre);
             let inject_for_exec = inject_for_exec.clone();
             let observer = observer.clone();
 
             Box::pin(async move {
-                let config_bytes = extract_postcard_config(&raw_config)?;
-                let (event_tx, mut event_rx) = mpsc::channel(DEFAULT_EVENT_QUEUE_CAPACITY);
+                let config_bytes: Arc<[u8]> = Arc::from(extract_postcard_config(&raw_config)?);
+                let queue_capacity = limits.event_queue_capacity.max(1);
+                let (event_tx, mut event_rx) = mpsc::channel(queue_capacity);
 
-                let state = WasmStoreState::new(
-                    ctx.clone(),
-                    inject_for_exec,
-                    &limits,
-                    fs_scope,
-                    allowed_events,
-                    event_tx,
-                    observer.as_ref().map(WasmPluginObserver::drop_tracker),
-                );
-                let mut store = Store::new(&engine, state);
-                store.limiter(|s| &mut s.limits);
-
-                store
-                    .set_fuel(limits.initial_fuel.unwrap_or(u64::MAX))
-                    .map_err(|err| {
-                        contextualize_wasmtime_error(
-                            &plugin_name,
-                            WasmLifecycleStage::Instantiate,
-                            None,
-                            &limits,
-                            err,
-                        )
-                    })?;
-
-                // Isolate epoch traps per plugin store: only trap when this plugin's
-                // abort flag is set or its own tick deadline expires.
                 let aborted = Arc::new(AtomicBool::new(false));
-                let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
-                let aborted_for_cb = Arc::clone(&aborted);
-                let tick_epoch_for_cb = Arc::clone(&tick_epoch);
-                let deadline_tick_for_cb = Arc::clone(&deadline_tick);
-                store.epoch_deadline_callback(move |_store_ctx| {
-                    if aborted_for_cb.load(Ordering::Acquire) {
-                        return Ok(UpdateDeadline::Interrupt);
-                    }
-                    let deadline = deadline_tick_for_cb.load(Ordering::Acquire);
-                    if deadline != u64::MAX && tick_epoch_for_cb.load(Ordering::Acquire) >= deadline
-                    {
-                        return Ok(UpdateDeadline::Interrupt);
-                    }
-                    Ok(UpdateDeadline::Continue(1))
-                });
-                arm_store_epoch_deadline(
-                    &mut store,
-                    &tick_epoch,
-                    &deadline_tick,
-                    limits.epoch_deadline,
-                );
-
                 // Tie epoch interruption directly to the owning Fiber's AbortSignal so
                 // disposal or hot-reload interrupts only this plugin without trapping
                 // healthy sibling plugins sharing the Engine.
@@ -582,52 +1008,39 @@ impl WasmPluginLoader {
                     engine_for_abort.increment_epoch();
                 });
 
-                let bindings = Plugin::instantiate_async(&mut store, &wasm_component, &linker)
-                    .await
-                    .map_err(|err| {
-                        contextualize_wasmtime_error(
-                            &plugin_name,
-                            WasmLifecycleStage::Instantiate,
-                            None,
-                            &limits,
-                            err,
-                        )
-                    })?;
-
-                let init_output = bindings
-                    .cordis_plugin_lifecycle()
-                    .call_init(&mut store, &config_bytes)
-                    .await
-                    .map_err(|err| {
-                        contextualize_wasmtime_error(
-                            &plugin_name,
-                            WasmLifecycleStage::Init,
-                            None,
-                            &limits,
-                            err,
-                        )
-                    })?
-                    .map_err(|msg| {
-                        WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(
-                            &plugin_name,
-                            WasmLifecycleStage::Init,
-                        ))
-                    })?;
-
-                let live_slot = Arc::new(AsyncMutex::new(Some(LivePluginInstance {
-                    store,
-                    bindings,
+                let factory = InstanceFactory {
+                    engine,
+                    plugin_pre,
+                    plugin_name: Arc::clone(&plugin_name),
+                    ctx: ctx.clone(),
+                    inject: inject_for_exec,
                     limits: limits.clone(),
-                    aborted,
+                    fs_scope,
+                    allowed_events,
+                    event_tx,
+                    observer: observer.clone(),
                     tick_epoch,
-                    deadline_tick,
-                    disposed: false,
-                })));
+                    aborted,
+                    config_bytes,
+                };
+
+                let (initial_instance, init_output) = factory.instantiate_and_init().await?;
+                let max_instances = limits.max_concurrent_instances.max(1);
+                let mut idle = VecDeque::with_capacity(max_instances);
+                idle.push_back(initial_instance);
+
+                let pool = Arc::new(InstancePool {
+                    max_instances,
+                    permits: Arc::new(Semaphore::new(max_instances)),
+                    idle: Mutex::new(idle),
+                    disposed: AtomicBool::new(false),
+                    factory,
+                });
 
                 let handle = WasmPluginHandle {
-                    plugin_name: plugin_name.clone(),
-                    init_output,
-                    instance: Arc::clone(&live_slot),
+                    plugin_name: Arc::clone(&plugin_name),
+                    init_output: Arc::from(init_output),
+                    pool: Arc::clone(&pool),
                 };
 
                 if let Some(obs) = &observer {
@@ -636,38 +1049,60 @@ impl WasmPluginLoader {
 
                 // Spawn a fiber-scoped delivery task draining subscribed WasmEvent frames
                 // into guest `lifecycle.on-event` asynchronously to avoid re-entrant Store locks.
+                // Every `Err(WasmHostError)` while the handle remains alive is surfaced to
+                // `WasmPluginObserver` and emitted via `ErrorEvent` (with stderr fallback).
                 let delivery_handle = handle.clone();
+                let delivery_ctx = ctx.clone();
+                let delivery_observer = observer.clone();
                 let delivery_task = tokio::spawn(async move {
                     while let Some(envelope) = event_rx.recv().await {
-                        if delivery_handle
+                        if let Err(err) = delivery_handle
                             .call_event_with_hops(
                                 &envelope.event_name,
-                                envelope.payload,
+                                &envelope.payload,
                                 envelope.hops,
                             )
                             .await
-                            .is_err()
-                            && !delivery_handle.is_alive().await
                         {
-                            break;
+                            if !delivery_handle.is_alive().await {
+                                break;
+                            }
+                            if let Some(obs) = &delivery_observer {
+                                obs.record_error(&err);
+                            }
+                            report_delivery_error(&delivery_ctx, &err);
                         }
                     }
                 });
 
-                // Register the live handle in an async disposer so Fiber teardown or
-                // `ComponentRegistry::replace` stops event delivery, calls
-                // `lifecycle.dispose()`, drops the `wasmtime::Store` unconditionally,
-                // and propagates any disposal failure as a contextualized `CoreError`.
-                let dispose_plugin_name = plugin_name.clone();
+                // Register the live pool in an async disposer so Fiber teardown or
+                // `ComponentRegistry::replace` stops event delivery, drains all in-flight
+                // and idle slots, calls `lifecycle.dispose()` on every live instance,
+                // drops all `wasmtime::Store` values unconditionally, and propagates any
+                // disposal failure as a contextualized `CoreError`.
+                let dispose_plugin_name = Arc::clone(&plugin_name);
                 Ok(EffectOutput::async_disposer(move || {
-                    let dispose_plugin_name = dispose_plugin_name.clone();
+                    let dispose_plugin_name = Arc::clone(&dispose_plugin_name);
+                    let pool = Arc::clone(&pool);
                     Box::pin(async move {
+                        pool.disposed.store(true, Ordering::Release);
                         delivery_task.abort();
                         let _ = delivery_task.await;
 
+                        // Wait for any in-flight calls to finish or abort and release their permits,
+                        // then close the semaphore so no further checkouts can occur.
+                        let max_permits = u32::try_from(pool.max_instances).unwrap_or(u32::MAX);
+                        let drained_permits = pool.permits.acquire_many(max_permits).await.ok();
+                        pool.permits.close();
+                        drop(drained_permits);
+
+                        let instances: Vec<LivePluginInstance> = {
+                            let mut idle = pool.lock_idle();
+                            idle.drain(..).collect()
+                        };
+
                         let mut dispose_err: Option<WasmHostError> = None;
-                        let mut guard = live_slot.lock().await;
-                        if let Some(mut live) = guard.take() {
+                        for mut live in instances {
                             if !live.disposed {
                                 live.disposed = true;
                                 // Clear the abort flag so `lifecycle.dispose()` can run
@@ -677,13 +1112,15 @@ impl WasmPluginLoader {
                                     .store
                                     .set_fuel(live.limits.dispose_fuel.unwrap_or(u64::MAX))
                                 {
-                                    dispose_err = Some(contextualize_wasmtime_error(
-                                        &dispose_plugin_name,
-                                        WasmLifecycleStage::Dispose,
-                                        None,
-                                        &live.limits,
-                                        err,
-                                    ));
+                                    if dispose_err.is_none() {
+                                        dispose_err = Some(contextualize_wasmtime_error(
+                                            &dispose_plugin_name,
+                                            WasmLifecycleStage::Dispose,
+                                            None,
+                                            &live.limits,
+                                            err,
+                                        ));
+                                    }
                                 } else {
                                     live.arm_epoch_deadline();
                                     match live
@@ -694,22 +1131,27 @@ impl WasmPluginLoader {
                                     {
                                         Ok(Ok(())) => {}
                                         Ok(Err(msg)) => {
-                                            dispose_err =
-                                                Some(WasmHostError::GuestError(msg).with_context(
-                                                    WasmErrorContext::new(
-                                                        &dispose_plugin_name,
-                                                        WasmLifecycleStage::Dispose,
+                                            if dispose_err.is_none() {
+                                                dispose_err = Some(
+                                                    WasmHostError::GuestError(msg).with_context(
+                                                        WasmErrorContext::new(
+                                                            dispose_plugin_name.as_ref(),
+                                                            WasmLifecycleStage::Dispose,
+                                                        ),
                                                     ),
-                                                ));
+                                                );
+                                            }
                                         }
                                         Err(err) => {
-                                            dispose_err = Some(contextualize_wasmtime_error(
-                                                &dispose_plugin_name,
-                                                WasmLifecycleStage::Dispose,
-                                                None,
-                                                &live.limits,
-                                                err,
-                                            ));
+                                            if dispose_err.is_none() {
+                                                dispose_err = Some(contextualize_wasmtime_error(
+                                                    &dispose_plugin_name,
+                                                    WasmLifecycleStage::Dispose,
+                                                    None,
+                                                    &live.limits,
+                                                    err,
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -719,7 +1161,6 @@ impl WasmPluginLoader {
                             // stays deterministic.
                             drop(live);
                         }
-                        drop(guard);
 
                         if let Some(err) = dispose_err {
                             return Err(CoreError::from(err));
@@ -729,7 +1170,7 @@ impl WasmPluginLoader {
                 }))
             })
         }))
-        .with_name(compiled.name)
+        .with_name(component_name)
         .with_inject(inject)
     }
 
@@ -746,6 +1187,30 @@ impl WasmPluginLoader {
         let new_component = self.into_component_with_observer(new_compiled, new_inject, observer);
         let fibers = registry.replace(old_component, new_component.clone());
         (new_component, fibers)
+    }
+}
+
+fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
+    let report = FiberErrorReport {
+        fiber: ctx.fiber().clone(),
+        error: CoreError::custom(err.to_string()),
+    };
+    let events = ctx.components().events();
+    if !events.has_hooks(ErrorEvent::NAME) {
+        eprintln!(
+            "[cordis-wasm-host] unhandled event delivery error on fiber #{}: {}",
+            ctx.fiber().id(),
+            err
+        );
+        return;
+    }
+    if let Err(listener_err) = events.emit::<ErrorEvent>(&report) {
+        eprintln!(
+            "[cordis-wasm-host] error listener failed while reporting fiber #{} error ({}): {}",
+            ctx.fiber().id(),
+            err,
+            listener_err
+        );
     }
 }
 
@@ -783,6 +1248,8 @@ fn classify_wasmtime_error(
             || msg.contains("memory growth")
             || msg.contains("memory minimum size")
             || msg.contains("memory limit")
+            || msg.contains("maximum memory size")
+            || msg.contains("exceeds the maximum")
         {
             return WasmTrapKind::MemoryLimitExceeded {
                 max_memory_bytes: limits.max_memory_bytes,
@@ -932,4 +1399,85 @@ fn content_hash(data: &[u8]) -> [u8; 32] {
         out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_component_bytes(tag: u8) -> Vec<u8> {
+        let wat = format!(
+            r#"
+(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const {tag}))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "realloc" (core func $realloc))
+  (func $init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $i "init") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+  (func $dispose (result (result (error string)))
+    (canon lift (core func $i "dispose") (memory $mem) (realloc $realloc)))
+  (instance $lc
+    (export "init" (func $init))
+    (export "on-event" (func $on_event))
+    (export "dispose" (func $dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lc))
+)
+"#
+        );
+        wat::parse_str(&wat).expect("valid minimal component WAT")
+    }
+
+    #[test]
+    fn component_lru_cache_evicts_least_recently_used_and_supports_remove_and_clear() {
+        let loader = WasmPluginLoader::new(WasmResourceLimits {
+            max_cached_components: 2,
+            ..WasmResourceLimits::default()
+        })
+        .unwrap();
+
+        let a = minimal_component_bytes(1);
+        let b = minimal_component_bytes(2);
+        let c = minimal_component_bytes(3);
+
+        loader.compile_bytes("a", &a).unwrap();
+        loader.compile_bytes("b", &b).unwrap();
+        assert_eq!(loader.cached_component_count(), 2);
+
+        // Touch `a` so `b` becomes LRU.
+        loader.compile_bytes("a-hit", &a).unwrap();
+        // Insert `c` -> evicts `b`, keeping `a` and `c`.
+        loader.compile_bytes("c", &c).unwrap();
+        assert_eq!(loader.cached_component_count(), 2);
+
+        // `b` was evicted, so explicit eviction of `b` returns false while `a` returns true.
+        assert!(!loader.evict_cached_component(&b));
+        assert!(loader.evict_cached_component(&a));
+        assert_eq!(loader.cached_component_count(), 1);
+
+        loader.clear_component_cache();
+        assert_eq!(loader.cached_component_count(), 0);
+    }
 }
