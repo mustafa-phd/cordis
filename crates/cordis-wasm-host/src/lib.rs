@@ -108,6 +108,7 @@ pub use signature::{
     WASM_SIGNATURE_SIDECAR_EXT, WasmSignatureEnvelope, WasmTrustBundle, WasmTrustPolicy,
     WasmTrustStore, blake3_bytes, blake3_hex, manifest_signing_payload,
     sign_manifest_ml_dsa_65_signature_deterministic, verify_manifest_ml_dsa_65_signature,
+    verify_manifest_ml_dsa_65_signature_with_digest,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use signature::{ml_dsa_65_signature_verifier, sign_manifest_ml_dsa_65_signature};

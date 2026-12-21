@@ -18,7 +18,8 @@ use crate::host::{
 use crate::limits::WasmResourceLimits;
 use crate::manifest::{WasmConfigSchema, WasmPluginManifest};
 use cordis_core::{Component, ComponentRegistry, Context, CoreError, EffectOutput, Fiber, Inject};
-use std::collections::{HashSet, VecDeque};
+use futures_util::future::join_all;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, mpsc};
@@ -351,8 +352,8 @@ impl WasmPluginLoader {
 
                 let (initial_instance, init_output) = factory.instantiate_and_init().await?;
                 let max_instances = limits.max_concurrent_instances.max(1);
-                let mut idle = VecDeque::with_capacity(max_instances);
-                idle.push_back(initial_instance);
+                let mut idle = Vec::with_capacity(max_instances);
+                idle.push(initial_instance);
 
                 let pool = Arc::new(InstancePool {
                     max_instances,
@@ -561,22 +562,24 @@ impl WasmPluginLoader {
 
                         let instances: Vec<LivePluginInstance> = {
                             let mut idle = pool.lock_idle();
-                            idle.drain(..).collect()
+                            std::mem::take(&mut *idle)
                         };
 
-                        let mut dispose_err: Option<WasmHostError> = None;
-                        for mut live in instances {
-                            if !live.disposed {
-                                live.disposed = true;
-                                // Clear the abort flag so `lifecycle.dispose()` can run
-                                // with its dedicated fuel and epoch budget.
-                                live.aborted.store(false, Ordering::Release);
-                                if let Err(err) = live
-                                    .store
-                                    .set_fuel(live.limits.dispose_fuel.unwrap_or(u64::MAX))
-                                {
-                                    if dispose_err.is_none() {
-                                        dispose_err = Some(contextualize_wasmtime_error(
+                        // Clear the abort flag once so all concurrent `lifecycle.dispose()` calls
+                        // run with their dedicated fuel and epoch budgets.
+                        pool.factory.aborted.store(false, Ordering::Release);
+
+                        let dispose_futures = instances.into_iter().map(|mut live| {
+                            let dispose_plugin_name = Arc::clone(&dispose_plugin_name);
+                            async move {
+                                let mut err_out: Option<WasmHostError> = None;
+                                if !live.disposed {
+                                    live.disposed = true;
+                                    if let Err(err) = live
+                                        .store
+                                        .set_fuel(live.limits.dispose_fuel.unwrap_or(u64::MAX))
+                                    {
+                                        err_out = Some(contextualize_wasmtime_error(
                                             &dispose_plugin_name,
                                             WasmLifecycleStage::Dispose,
                                             None,
@@ -584,31 +587,29 @@ impl WasmPluginLoader {
                                             err,
                                             None,
                                         ));
-                                    }
-                                } else {
-                                    live.arm_epoch_deadline();
-                                    let dispose_result = match &live.bindings {
-                                        VersionedPlugin::V0_1_0(plugin) => {
-                                            plugin
-                                                .cordis_plugin_lifecycle()
-                                                .call_dispose(&mut live.store)
-                                                .await
-                                        }
-                                        VersionedPlugin::V0_2_0(plugin) => {
-                                            plugin
-                                                .cordis_plugin_lifecycle()
-                                                .call_dispose(&mut live.store)
-                                                .await
-                                        }
-                                    };
-                                    match dispose_result {
-                                        Ok(Ok(())) => {
-                                            live.store.data_mut().flush_stdio();
-                                        }
-                                        Ok(Err(msg)) => {
-                                            live.store.data_mut().flush_stdio();
-                                            if dispose_err.is_none() {
-                                                dispose_err = Some(
+                                    } else {
+                                        live.arm_epoch_deadline();
+                                        let dispose_result = match &live.bindings {
+                                            VersionedPlugin::V0_1_0(plugin) => {
+                                                plugin
+                                                    .cordis_plugin_lifecycle()
+                                                    .call_dispose(&mut live.store)
+                                                    .await
+                                            }
+                                            VersionedPlugin::V0_2_0(plugin) => {
+                                                plugin
+                                                    .cordis_plugin_lifecycle()
+                                                    .call_dispose(&mut live.store)
+                                                    .await
+                                            }
+                                        };
+                                        match dispose_result {
+                                            Ok(Ok(())) => {
+                                                live.store.data_mut().flush_stdio();
+                                            }
+                                            Ok(Err(msg)) => {
+                                                live.store.data_mut().flush_stdio();
+                                                err_out = Some(
                                                     WasmHostError::GuestError(msg).with_context(
                                                         WasmErrorContext::new(
                                                             dispose_plugin_name.as_ref(),
@@ -617,14 +618,12 @@ impl WasmPluginLoader {
                                                     ),
                                                 );
                                             }
-                                        }
-                                        Err(err) => {
-                                            let stderr_excerpt = live
-                                                .store
-                                                .data_mut()
-                                                .flush_stdio_and_take_stderr_excerpt();
-                                            if dispose_err.is_none() {
-                                                dispose_err = Some(contextualize_wasmtime_error(
+                                            Err(err) => {
+                                                let stderr_excerpt = live
+                                                    .store
+                                                    .data_mut()
+                                                    .flush_stdio_and_take_stderr_excerpt();
+                                                err_out = Some(contextualize_wasmtime_error(
                                                     &dispose_plugin_name,
                                                     WasmLifecycleStage::Dispose,
                                                     None,
@@ -636,12 +635,16 @@ impl WasmPluginLoader {
                                         }
                                     }
                                 }
+                                // `live` (and its `wasmtime::Store<WasmStoreState>`) drops
+                                // unconditionally BEFORE returning so `StoreDropTracker::all_dropped()`
+                                // stays deterministic.
+                                drop(live);
+                                err_out
                             }
-                            // `live` (and its `wasmtime::Store<WasmStoreState>`) drops unconditionally
-                            // BEFORE returning any disposal error so `StoreDropTracker::all_dropped()`
-                            // stays deterministic.
-                            drop(live);
-                        }
+                        });
+
+                        let dispose_err =
+                            join_all(dispose_futures).await.into_iter().flatten().next();
 
                         record_wasm_ledger_event(
                             &dispose_ledger,

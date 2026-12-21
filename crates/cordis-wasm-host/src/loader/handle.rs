@@ -110,7 +110,7 @@ impl WasmPluginHandle {
             ));
         }
 
-        let maybe_idle = { self.pool.lock_idle().pop_front() };
+        let maybe_idle = { self.pool.lock_idle().pop() };
         let mut live = match maybe_idle {
             Some(live) => live,
             None => {
@@ -144,7 +144,7 @@ impl WasmPluginHandle {
         if !self.pool.disposed.load(Ordering::Acquire)
             && !self.pool.factory.aborted.load(Ordering::Acquire)
         {
-            self.pool.lock_idle().push_back(live);
+            self.pool.lock_idle().push(live);
         } else {
             drop(live);
         }

@@ -5,7 +5,9 @@ use crate::manifest::{
     WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, format_sha256_hex,
     parse_blake3_hex, parse_sha256_hex,
 };
-use crate::signature::{WasmTrustStore, verify_manifest_ml_dsa_65_signature_with_digest};
+use crate::signature::{
+    VerifiedWasmArtifact, WasmTrustStore, verify_manifest_ml_dsa_65_signature_with_digest,
+};
 use cordis_core::{
     Blake3Hash, Blake3Hasher, Context, CoreError, ErrorEvent, EventKey, FiberErrorReport,
     IntegrityLedger, MlDsa65PublicKey, blake3_hash,
@@ -283,7 +285,7 @@ pub(super) fn verify_manifest_integrity_with_digest(
     signature_verifier: Option<&WasmSignatureVerifier>,
     trust_store: &WasmTrustStore,
     ledger: &Mutex<IntegrityLedger>,
-) -> Result<Blake3Hash, WasmHostError> {
+) -> Result<VerifiedWasmArtifact, WasmHostError> {
     manifest.validate()?;
     let digest = blake3_hash(wasm_bytes);
     if let Some(ref expected_hex) = manifest.expected_blake3 {
@@ -311,6 +313,7 @@ pub(super) fn verify_manifest_integrity_with_digest(
             });
         }
     }
+    let mut signer_key_id = None;
     if let Some(ref sig) = manifest.signature {
         if let Some(verifier) = signature_verifier {
             verifier(wasm_bytes, manifest, sig).map_err(|reason| {
@@ -320,8 +323,9 @@ pub(super) fn verify_manifest_integrity_with_digest(
                     reason,
                 }
             })?;
+            signer_key_id = extract_manifest_signer_key_id(manifest);
         } else if sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
-            verify_manifest_ml_dsa_65_signature_with_digest(
+            let key_id = verify_manifest_ml_dsa_65_signature_with_digest(
                 digest,
                 manifest,
                 sig,
@@ -334,6 +338,7 @@ pub(super) fn verify_manifest_integrity_with_digest(
                     reason,
                 }
             })?;
+            signer_key_id = Some(key_id);
         } else {
             record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
             return Err(WasmHostError::IntegrityMismatch {
@@ -345,7 +350,10 @@ pub(super) fn verify_manifest_integrity_with_digest(
             });
         }
     }
-    Ok(digest)
+    Ok(VerifiedWasmArtifact {
+        digest,
+        signer_key_id,
+    })
 }
 
 pub(super) fn record_wasm_ledger_event(

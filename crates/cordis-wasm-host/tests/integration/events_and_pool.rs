@@ -519,3 +519,400 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
     let _ = sub_fiber.dispose().await;
     let _ = emit_fiber.dispose().await;
 }
+
+/// Builds a Component Model `.wasm` plugin whose:
+/// - `init`: calls `pool_probe::init`, stores the returned 8-byte little-endian instance ID at
+///   linear memory offset 1024, and returns `Ok(id_bytes)`.
+/// - `on-event(event_name, payload)`: if `event_name` starts with `b'w'` ("work"), calls
+///   `pool_probe::work` passing the 8-byte instance ID, then returns `Ok(id_bytes)`; otherwise
+///   returns `Ok(id_bytes)` directly from linear memory without calling any host RPC.
+/// - `dispose`: calls `pool_probe::dispose` passing the 8-byte instance ID from offset 1024 and
+///   propagates any host error string as `Err(msg)`.
+fn build_pool_probe_plugin_wasm() -> Vec<u8> {
+    let wat = r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+    (export "has-service" (func (param "service-name" string) (result bool)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 64) "pool_probe")
+    (data (i32.const 128) "init")
+    (data (i32.const 144) "work")
+    (data (i32.const 160) "dispose")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (local $res_ptr i32)
+      (call $svc_call
+        (i32.const 64) (i32.const 10)
+        (i32.const 128) (i32.const 4)
+        (local.get $cfg_ptr) (local.get $cfg_len)
+        (i32.const 256)
+      )
+      ;; Copy 8-byte instance ID from Ok payload into offset 1024.
+      (if (i32.eqz (i32.load (i32.const 256)))
+        (then
+          (local.set $res_ptr (i32.load (i32.const 260)))
+          (i64.store (i32.const 1024) (i64.load (local.get $res_ptr)))
+        )
+      )
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      ;; If event name starts with 'w' (0x77), invoke pool_probe::work with our 8-byte ID.
+      (if (i32.and (i32.gt_u (local.get $ev_len) (i32.const 0))
+                   (i32.eq (i32.load8_u (local.get $ev_ptr)) (i32.const 0x77)))
+        (then
+          (call $svc_call
+            (i32.const 64) (i32.const 10)
+            (i32.const 144) (i32.const 4)
+            (i32.const 1024) (i32.const 8)
+            (i32.const 256)
+          )
+        )
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 1024))
+      (i32.store (i32.const 264) (i32.const 8))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (call $svc_call
+        (i32.const 64) (i32.const 10)
+        (i32.const 160) (i32.const 7)
+        (i32.const 1024) (i32.const 8)
+        (i32.const 256)
+      )
+      ;; If svc_call returned Ok(list<u8>), discriminant at 256 is 0 -> Ok(()).
+      ;; If svc_call returned Err(string), discriminant at 256 is 1 and (260, 264) is (ptr, len) -> Err(string).
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    wat::parse_str(wat).expect("valid pool probe component WAT")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lifo_instance_pool_reuses_warm_instance_and_disposes_concurrently_via_join_all() {
+    use cordis_wasm_host::WasmResourceLimits;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::sync::Barrier;
+
+    let ctx = Context::new();
+    let pool_size = 4usize;
+    let next_id = Arc::new(AtomicU64::new(1));
+    let work_barrier = Arc::new(Barrier::new(pool_size));
+    let dispose_barrier = Arc::new(Barrier::new(pool_size));
+    let disposed_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+    let next_id_svc = Arc::clone(&next_id);
+    let work_barrier_svc = Arc::clone(&work_barrier);
+    let dispose_barrier_svc = Arc::clone(&dispose_barrier);
+    let disposed_ids_svc = Arc::clone(&disposed_ids);
+
+    ctx.provide_named(
+        "pool_probe",
+        Arc::new(WasmRpcService::new("pool_probe", move |method, payload| {
+            let next_id = Arc::clone(&next_id_svc);
+            let work_barrier = Arc::clone(&work_barrier_svc);
+            let dispose_barrier = Arc::clone(&dispose_barrier_svc);
+            let disposed_ids = Arc::clone(&disposed_ids_svc);
+            let method = method.to_owned();
+            Box::pin(async move {
+                match method.as_str() {
+                    "init" => {
+                        let id = next_id.fetch_add(1, Ordering::SeqCst);
+                        Ok(id.to_le_bytes().to_vec())
+                    }
+                    "work" => {
+                        work_barrier.wait().await;
+                        Ok(payload)
+                    }
+                    "dispose" => {
+                        let id = u64::from_le_bytes(payload.as_slice().try_into().unwrap());
+                        // All 4 pooled instances MUST reach this barrier concurrently; serial
+                        // disposal would deadlock here.
+                        dispose_barrier.wait().await;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        disposed_ids.lock().unwrap().push(id);
+                        Ok(Vec::new())
+                    }
+                    other => Err(format!("unexpected method {other}")),
+                }
+            })
+        })),
+    )
+    .unwrap();
+
+    let limits = WasmResourceLimits {
+        max_concurrent_instances: pool_size,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let wasm = build_pool_probe_plugin_wasm();
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        loader.compile_bytes("lifo-pool-probe", &wasm).unwrap(),
+        Inject::from(["pool_probe"]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let handle = observer.latest_handle().unwrap();
+
+    // 1. Warm all 4 pooled instances concurrently via the 4-way barrier.
+    let mut warmup_tasks = Vec::with_capacity(pool_size);
+    for _ in 0..pool_size {
+        let h = handle.clone();
+        warmup_tasks.push(tokio::spawn(async move {
+            let bytes = h.call_event("work", Vec::new()).await.unwrap();
+            u64::from_le_bytes(bytes.as_slice().try_into().unwrap())
+        }));
+    }
+    let mut warmed_ids = HashSet::new();
+    for task in warmup_tasks {
+        let id = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("warmup must not deadlock")
+            .unwrap();
+        warmed_ids.insert(id);
+    }
+    assert_eq!(warmed_ids.len(), pool_size);
+
+    // 2. Under LIFO stack reuse, sequential calls MUST repeatedly reuse the single hottest
+    //    instance at the top of the stack instead of rotating across all 4 pooled instances.
+    let mut sequential_ids = Vec::with_capacity(12);
+    for _ in 0..12 {
+        let bytes = handle.call_event("id", Vec::new()).await.unwrap();
+        let id = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
+        sequential_ids.push(id);
+    }
+    let hot_id = sequential_ids[0];
+    assert!(
+        sequential_ids.iter().all(|&id| id == hot_id),
+        "expected LIFO stack to reuse single warm instance {hot_id}, got rotation: {sequential_ids:?}"
+    );
+
+    // 3. Concurrent join_all disposal must complete all 4 x 80ms disposals in ~1x duration
+    //    (and pass the 4-way barrier without deadlocking) while dropping all stores.
+    let dispose_start = Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), fiber.dispose())
+        .await
+        .expect("concurrent join_all disposal must not deadlock")
+        .unwrap();
+    let dispose_elapsed = dispose_start.elapsed();
+    assert!(
+        dispose_elapsed < Duration::from_millis(280),
+        "expected concurrent disposal (~80ms), took {dispose_elapsed:?} (serial would be >= 320ms)"
+    );
+
+    let disposed_set: HashSet<u64> = disposed_ids.lock().unwrap().iter().copied().collect();
+    assert_eq!(disposed_set, warmed_ids);
+    assert!(observer.drop_tracker().all_dropped());
+    assert_eq!(observer.drop_tracker().dropped_count(), pool_size);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_join_all_disposal_runs_all_instances_and_drops_all_stores_on_error() {
+    use cordis_wasm_host::WasmResourceLimits;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+
+    let ctx = Context::new();
+    let pool_size = 4usize;
+    let next_id = Arc::new(AtomicU64::new(1));
+    let work_barrier = Arc::new(Barrier::new(pool_size));
+    let dispose_barrier = Arc::new(Barrier::new(pool_size));
+    let disposed_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+    let next_id_svc = Arc::clone(&next_id);
+    let work_barrier_svc = Arc::clone(&work_barrier);
+    let dispose_barrier_svc = Arc::clone(&dispose_barrier);
+    let disposed_ids_svc = Arc::clone(&disposed_ids);
+
+    ctx.provide_named(
+        "pool_probe",
+        Arc::new(WasmRpcService::new("pool_probe", move |method, payload| {
+            let next_id = Arc::clone(&next_id_svc);
+            let work_barrier = Arc::clone(&work_barrier_svc);
+            let dispose_barrier = Arc::clone(&dispose_barrier_svc);
+            let disposed_ids = Arc::clone(&disposed_ids_svc);
+            let method = method.to_owned();
+            Box::pin(async move {
+                match method.as_str() {
+                    "init" => {
+                        let id = next_id.fetch_add(1, Ordering::SeqCst);
+                        Ok(id.to_le_bytes().to_vec())
+                    }
+                    "work" => {
+                        work_barrier.wait().await;
+                        Ok(payload)
+                    }
+                    "dispose" => {
+                        let id = u64::from_le_bytes(payload.as_slice().try_into().unwrap());
+                        dispose_barrier.wait().await;
+                        disposed_ids.lock().unwrap().push(id);
+                        if id == 2 {
+                            Err("boom-dispose-instance-2".to_owned())
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    }
+                    other => Err(format!("unexpected method {other}")),
+                }
+            })
+        })),
+    )
+    .unwrap();
+
+    let limits = WasmResourceLimits {
+        max_concurrent_instances: pool_size,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let wasm = build_pool_probe_plugin_wasm();
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        loader
+            .compile_bytes("lifo-pool-dispose-err", &wasm)
+            .unwrap(),
+        Inject::from(["pool_probe"]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let handle = observer.latest_handle().unwrap();
+    let mut warmup_tasks = Vec::with_capacity(pool_size);
+    for _ in 0..pool_size {
+        let h = handle.clone();
+        warmup_tasks.push(tokio::spawn(async move {
+            let bytes = h.call_event("work", Vec::new()).await.unwrap();
+            u64::from_le_bytes(bytes.as_slice().try_into().unwrap())
+        }));
+    }
+    let mut warmed_ids = HashSet::new();
+    for task in warmup_tasks {
+        let id = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("warmup must not deadlock")
+            .unwrap();
+        warmed_ids.insert(id);
+    }
+    assert_eq!(warmed_ids.len(), pool_size);
+
+    let ledger_before = loader.ledger_len();
+    let dispose_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let dispose_errors_cb = Arc::clone(&dispose_errors);
+    let _err_listener = ctx
+        .components()
+        .events()
+        .on::<cordis_core::ErrorEvent, _>(
+            move |report| {
+                dispose_errors_cb
+                    .lock()
+                    .unwrap()
+                    .push(report.error.to_string());
+                Ok(())
+            },
+            cordis_core::EventOptions::default(),
+        )
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), fiber.dispose())
+        .await
+        .expect("concurrent disposal with error must not deadlock")
+        .unwrap();
+    let recorded_errors = dispose_errors.lock().unwrap();
+    assert!(
+        recorded_errors
+            .iter()
+            .any(|msg| msg.contains("boom-dispose-instance-2")),
+        "expected ErrorEvent to receive failing dispose error, got: {recorded_errors:?}"
+    );
+
+    // All 4 instances still ran call_dispose and all 4 Wasmtime stores dropped deterministically.
+    let disposed_set: HashSet<u64> = disposed_ids.lock().unwrap().iter().copied().collect();
+    assert_eq!(disposed_set, warmed_ids);
+    assert!(observer.drop_tracker().all_dropped());
+    assert_eq!(observer.drop_tracker().dropped_count(), pool_size);
+
+    // Integrity ledger still recorded wasm.unload and remains verifiable.
+    assert_eq!(loader.ledger_len(), ledger_before + 1);
+    assert!(loader.verify_ledger().is_ok());
+}
