@@ -1,8 +1,8 @@
 //! Read-only environment info, configuration validation (`check`), and local
-//! health diagnostics (`doctor`) for `cordis-cli-cordis`.
+//! health diagnostics (`doctor`) for `cordis-cli`.
 //!
 //! All filesystem probes are gated behind `#[cfg(not(target_arch = "wasm32"))]`
-//! so `cordis-cli-cordis` stays cleanly buildable on `wasm32-unknown-unknown`.
+//! so `cordis-cli` stays cleanly buildable on `wasm32-unknown-unknown`.
 
 mod check;
 mod doctor;

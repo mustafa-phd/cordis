@@ -1,4 +1,4 @@
-//! Configuration and validation for `cordis-server-proxy` (zero-regex, `postcard`-serializable).
+//! Configuration and validation for `cordis_server::proxy` (zero-regex, `postcard`-serializable).
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -1,4 +1,4 @@
-//! Native `cordis-server` and `cordis-http` integration for `cordis-server-proxy`.
+//! Native `cordis-server` and `cordis-http` integration for `cordis_server::proxy`.
 
 use cordis_core::lock::{read, write};
 use std::sync::atomic::{AtomicBool, Ordering};

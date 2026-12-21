@@ -134,10 +134,10 @@ For full runnable starter projects in this repository, see:
 
 ## Next Steps
 
-- [Rust Quickstart](./rust-quickstart.md): build and run a native `cordis-server` HTTP server, `cordis-cli-cordis`, and a Wasmtime plugin without Node.js.
+- [Rust Quickstart](./rust-quickstart.md): build and run a native `cordis-server` HTTP server, `cordis-cli`, and a Wasmtime plugin without Node.js.
 - [Effects](./essentials/effects.md): learn how `ctx.effect()` handles synchronous, asynchronous, and generator teardowns.
 - [HTTP Server](./essentials/http-server.md): build HTTP and WebSocket routes with native Rust `cordis-server` (`examples/rust-server`) or the legacy Node.js `@cordisjs/server` (`examples/http-api`).
 - [CLI Reference](./essentials/cli.md): exact usage for `npx cordis ./cordis.yml` and `@cordisjs/cli-cordis` (`run --watch --inspect --log-level --daemon`).
 - [Fiber](./advanced/fiber.md): explore fiber lifecycle states, dynamic configuration updates, and graceful shutdown.
-- [Rust & WASM Plugins](./advanced/rust-wasm-plugins.md): author WASM-only Rust `1.100.1` plugins with binary `postcard`, `serde-wasm-bindgen`, and `cordis-wasm-host`.
+- [Rust & WASM Plugins](./advanced/rust-wasm-plugins.md): author WASM-only Rust `1.100.1` plugins with `cordis-guest`, binary `postcard`, and `cordis-wasm-host`.
 - [API Reference](../reference/cordis/index.md): browse the reference documentation for `Context`, `Fiber`, `Component`, `Service`, and `EventEmitter`.
