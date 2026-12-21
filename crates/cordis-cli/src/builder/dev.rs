@@ -216,6 +216,43 @@ impl DevWatchCoordinator {
         self.watches.len()
     }
 
+    /// Waits until all attached source watchers have completed their initial recursive
+    /// directory scan and OS watch registration.
+    pub async fn wait_ready(&self) {
+        struct UnsubGuard(Option<Box<dyn FnOnce() + Send>>);
+
+        impl Drop for UnsubGuard {
+            fn drop(&mut self) {
+                if let Some(unsub) = self.0.take() {
+                    unsub();
+                }
+            }
+        }
+
+        let mut pending = Vec::new();
+        for watch in &self.watches {
+            if watch.watcher.is_ready() || watch.watcher.is_closed() {
+                continue;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let tx_cell = std::sync::Mutex::new(Some(tx));
+            let unsub = UnsubGuard(Some(watch.watcher.on_ready(move || {
+                if let Some(tx) = cordis_core::lock::lock(&tx_cell).take() {
+                    let _ = tx.send(());
+                }
+            })));
+            if watch.watcher.is_closed() {
+                drop(unsub);
+                continue;
+            }
+            pending.push((rx, unsub));
+        }
+
+        for (rx, _unsub) in pending {
+            let _ = rx.await;
+        }
+    }
+
     /// Returns the configured `.wasm` output path for `plugin_id`, if present.
     pub fn plugin_output_path(&self, plugin_id: &str) -> Option<&Path> {
         self.specs
@@ -552,6 +589,7 @@ pub async fn run_dev(
             return Err(err);
         }
     };
+    coordinator.wait_ready().await;
 
     #[cfg(feature = "hmr")]
     let hmr_server = match DevHmrServer::start_for_runtime(&runtime, options.hmr_port).await {

@@ -197,6 +197,7 @@ fi
         DevWatchCoordinator::start(runtime.fs(), specs, Duration::from_millis(40))
             .expect("start source watch coordinator");
     assert_eq!(coordinator.watched_count(), 1);
+    coordinator.wait_ready().await;
 
     // Helper to drive both NativeRuntime and DevWatchCoordinator until a condition holds.
     let lib_rs = std::fs::canonicalize(plugin_dir.join("src/lib.rs")).unwrap();
@@ -406,6 +407,7 @@ fi
         sign_key.clone(),
     )
     .expect("start signed dev watch coordinator");
+    coordinator.wait_ready().await;
 
     let lib_rs = std::fs::canonicalize(plugin_dir.join("src/lib.rs")).unwrap();
     std::fs::write(&lib_rs, "V2").unwrap();
