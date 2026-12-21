@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::wire::{WhyNode, WhyPath, WhyReport};
+use crate::wire::{
+    DuplicateInstance, DuplicatePackage, DuplicatesReport, TreeNode, TreeOptions, TreeReport,
+    WhyNode, WhyPath, WhyReport,
+};
 
 use super::types::{InstallGraph, InstallState, PackageState};
 
@@ -241,5 +244,166 @@ impl PackageIndex {
             target: name.to_string(),
             paths,
         }
+    }
+
+    /// Build a deterministic, cycle-safe forward dependency tree in O(V + E) time.
+    ///
+    /// Tracks `on_stack` for O(1) cycle detection (`cycle: true`) and `expanded` for
+    /// Cargo-style `(*)` subtree deduplication (`deduped: true`). When `options.max_depth`
+    /// is `Some(0)`, returns root nodes with empty `children`. When `options.root_package`
+    /// is specified and not found, returns an empty [`TreeReport`].
+    pub fn tree(&self, options: &TreeOptions) -> TreeReport {
+        let root_ids: Vec<usize> = match options.root_package.as_deref() {
+            Some(name) => {
+                let Some(all_matches) = self.by_name.get(name) else {
+                    return TreeReport { roots: Vec::new() };
+                };
+                self.dedup_target_ids(all_matches)
+            }
+            None => self.root_dependencies.clone(),
+        };
+
+        let node_count = self.packages.len();
+        let mut on_stack = vec![false; node_count];
+        let mut expanded = vec![false; node_count];
+        let mut roots = Vec::with_capacity(root_ids.len());
+
+        for id in root_ids {
+            roots.push(self.build_tree_node(
+                id,
+                0,
+                options.max_depth,
+                &mut on_stack,
+                &mut expanded,
+            ));
+        }
+
+        TreeReport { roots }
+    }
+
+    fn dedup_target_ids(&self, all_targets: &[usize]) -> Vec<usize> {
+        let mut connected_realpaths: HashSet<&str> = HashSet::new();
+        for &id in all_targets {
+            if self.is_root[id] || !self.dependents[id].is_empty() {
+                connected_realpaths.insert(self.packages[id].realpath.as_str());
+            }
+        }
+
+        let mut seen_realpaths: HashSet<&str> = HashSet::new();
+        let mut selected = Vec::with_capacity(all_targets.len());
+        for &id in all_targets {
+            let rp = self.packages[id].realpath.as_str();
+            let is_connected = self.is_root[id] || !self.dependents[id].is_empty();
+            if (is_connected || !connected_realpaths.contains(rp)) && seen_realpaths.insert(rp) {
+                selected.push(id);
+            }
+        }
+        selected
+    }
+
+    fn build_tree_node(
+        &self,
+        id: usize,
+        depth: usize,
+        max_depth: Option<usize>,
+        on_stack: &mut [bool],
+        expanded: &mut [bool],
+    ) -> TreeNode {
+        let pkg = &self.packages[id];
+        if on_stack[id] {
+            return TreeNode {
+                name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                realpath: pkg.realpath.clone(),
+                deduped: false,
+                cycle: true,
+                children: Vec::new(),
+            };
+        }
+
+        if let Some(limit) = max_depth
+            && depth >= limit
+        {
+            return TreeNode {
+                name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                realpath: pkg.realpath.clone(),
+                deduped: false,
+                cycle: false,
+                children: Vec::new(),
+            };
+        }
+
+        if expanded[id] {
+            return TreeNode {
+                name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                realpath: pkg.realpath.clone(),
+                deduped: true,
+                cycle: false,
+                children: Vec::new(),
+            };
+        }
+
+        on_stack[id] = true;
+        let deps = &self.dependencies[id];
+        let mut children = Vec::with_capacity(deps.len());
+        for &child_id in deps {
+            children.push(self.build_tree_node(child_id, depth + 1, max_depth, on_stack, expanded));
+        }
+        on_stack[id] = false;
+        expanded[id] = true;
+
+        TreeNode {
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            realpath: pkg.realpath.clone(),
+            deduped: false,
+            cycle: false,
+            children,
+        }
+    }
+
+    /// Report packages installed with two or more distinct versions or physical instances,
+    /// deduplicating isolated symlink aliases by `realpath` and sorting results by name.
+    pub fn duplicates(&self) -> DuplicatesReport {
+        let mut duplicates: Vec<DuplicatePackage> = Vec::new();
+
+        for (name, ids) in &self.by_name {
+            if ids.len() < 2 {
+                continue;
+            }
+
+            let mut instances: Vec<DuplicateInstance> = Vec::with_capacity(ids.len());
+            let mut by_realpath: HashMap<&str, usize> = HashMap::with_capacity(ids.len());
+
+            for &id in ids {
+                let pkg = &self.packages[id];
+                let rp = pkg.realpath.as_str();
+                if let Some(&existing_idx) = by_realpath.get(rp) {
+                    instances[existing_idx].is_root |= self.is_root[id];
+                    if instances[existing_idx].version.is_none() && pkg.version.is_some() {
+                        instances[existing_idx].version = pkg.version.clone();
+                    }
+                } else {
+                    by_realpath.insert(rp, instances.len());
+                    instances.push(DuplicateInstance {
+                        version: pkg.version.clone(),
+                        realpath: pkg.realpath.clone(),
+                        is_root: self.is_root[id],
+                    });
+                }
+            }
+
+            if instances.len() >= 2 {
+                duplicates.push(DuplicatePackage {
+                    name: name.clone(),
+                    instances,
+                });
+            }
+        }
+
+        duplicates.sort_by(|a, b| a.name.cmp(&b.name));
+        DuplicatesReport { duplicates }
     }
 }

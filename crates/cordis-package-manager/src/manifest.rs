@@ -12,6 +12,63 @@ use crate::json::{self, JsonError};
 /// The dependency fields that an installation reads. `peerDependencies` is not one of them.
 pub const FIELDS: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
 
+/// Target dependency section in `package.json`, aligned with [`FIELDS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DependencySection {
+    #[default]
+    Dependencies,
+    DevDependencies,
+    OptionalDependencies,
+}
+
+impl DependencySection {
+    /// Return the O(1) index into [`FIELDS`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Dependencies => 0,
+            Self::DevDependencies => 1,
+            Self::OptionalDependencies => 2,
+        }
+    }
+
+    /// Return the `package.json` object field name for this section.
+    pub const fn field_name(self) -> &'static str {
+        FIELDS[self.index()]
+    }
+}
+
+/// A single dependency addition, update, or removal targeting a specific [`DependencySection`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyChange {
+    pub name: String,
+    pub spec: Option<String>,
+    pub section: DependencySection,
+}
+
+impl DependencyChange {
+    /// Create a change that adds or updates `name` with `spec` in `section`.
+    pub fn add(
+        name: impl Into<String>,
+        spec: impl Into<String>,
+        section: DependencySection,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            spec: Some(spec.into()),
+            section,
+        }
+    }
+
+    /// Create a change that removes `name` from all dependency sections in [`FIELDS`].
+    pub fn remove(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            spec: None,
+            section: DependencySection::Dependencies,
+        }
+    }
+}
+
 /// Typed `serde` representation of a JSON manifest value preserving object key order.
 ///
 /// Used both for binary `postcard` transport across the WASM boundary and direct
@@ -243,6 +300,28 @@ pub fn normalize_changes(
     Ok(result)
 }
 
+/// Validate and normalize section-targeted dependency change entries.
+pub fn normalize_sectioned_changes(
+    entries: Vec<DependencyChange>,
+) -> Result<Vec<DependencyChange>, String> {
+    let mut result = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !is_valid_package_name(&entry.name) {
+            return Err(format!("invalid package name \"{}\"", entry.name));
+        }
+        if let Some(ref s) = entry.spec
+            && s.trim().is_empty()
+        {
+            return Err(format!(
+                "invalid spec for \"{}\", expected a non-empty string or null",
+                entry.name
+            ));
+        }
+        result.push(entry);
+    }
+    Ok(result)
+}
+
 /// Primary weight approximating ICU `en` collation for ASCII package-name characters:
 /// `_-:.@*/~0123456789aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ`.
 fn en_primary_weight(c: char) -> u32 {
@@ -318,14 +397,14 @@ fn obj_insert(entries: &mut Vec<(String, ManifestValue)>, key: String, value: Ma
     }
 }
 
-fn ensure_dependencies_section(root: &mut Vec<(String, ManifestValue)>) -> Option<usize> {
-    obj_insert(
-        root,
-        "dependencies".to_string(),
-        ManifestValue::Object(Vec::new()),
-    );
+fn ensure_section(
+    root: &mut Vec<(String, ManifestValue)>,
+    section: DependencySection,
+) -> Option<usize> {
+    let field = section.field_name();
+    obj_insert(root, field.to_string(), ManifestValue::Object(Vec::new()));
     root.iter()
-        .rposition(|(k, _)| k == "dependencies")
+        .rposition(|(k, _)| k == field)
         .filter(|&idx| root[idx].1.as_object().is_some())
 }
 
@@ -412,6 +491,17 @@ impl IndexedSection {
 /// `dependencies` otherwise. A removed dependency is removed from every field of `FIELDS`.
 /// A field whose keys were sorted stays sorted.
 pub fn apply_changes(manifest: &mut ManifestValue, changes: &[(String, Option<String>)]) {
+    apply_changes_with_default_section(manifest, changes, DependencySection::Dependencies);
+}
+
+/// Apply the changes directly to a [`ManifestValue`] object, inserting newly added packages
+/// into `default_section` when they are not already declared in any field of [`FIELDS`].
+/// A removed dependency is removed from every field of [`FIELDS`], and sorted sections stay sorted.
+pub fn apply_changes_with_default_section(
+    manifest: &mut ManifestValue,
+    changes: &[(String, Option<String>)],
+    default_section: DependencySection,
+) {
     if changes.is_empty() {
         return;
     }
@@ -419,41 +509,14 @@ pub fn apply_changes(manifest: &mut ManifestValue, changes: &[(String, Option<St
         return;
     };
 
-    // Locate the last-occurring entry in `root` for each dependency section in a single pass.
-    let mut section_root_idx: [Option<usize>; 3] = [None; 3];
-    for (idx, (k, _)) in root.iter().enumerate() {
-        for (field_idx, &field) in FIELDS.iter().enumerate() {
-            if k == field {
-                section_root_idx[field_idx] = Some(idx);
-            }
-        }
-    }
-
-    let mut sorted = [false; 3];
-    let mut total_entries = 0usize;
-    for (i, slot) in section_root_idx.iter_mut().enumerate() {
-        if let Some(root_idx) = *slot {
-            if let Some(obj) = root[root_idx].1.as_object() {
-                sorted[i] = is_sorted(obj);
-                total_entries += obj.len();
-            } else {
-                *slot = None;
-            }
-        }
-    }
+    let (mut section_root_idx, sorted, total_entries) = scan_sections(root);
+    let default_idx = default_section.index();
 
     let use_indexed = changes.len() > SMALL_CHANGES_THRESHOLD
         && total_entries.saturating_add(changes.len()) > SMALL_INDEXED_WORK_THRESHOLD;
 
     if use_indexed {
-        let mut sections: [Option<IndexedSection>; 3] = [None, None, None];
-        for (i, &slot) in section_root_idx.iter().enumerate() {
-            if let Some(root_idx) = slot
-                && let Some(obj) = root[root_idx].1.as_object_mut()
-            {
-                sections[i] = Some(IndexedSection::new(std::mem::take(obj)));
-            }
-        }
+        let mut sections = build_indexed_sections(root, section_root_idx);
 
         for (name, spec) in changes {
             let Some(spec) = spec else {
@@ -471,29 +534,19 @@ pub fn apply_changes(manifest: &mut ManifestValue, changes: &[(String, Option<St
             }
 
             if !updated {
-                if sections[0].is_none()
-                    && let Some(deps_idx) = ensure_dependencies_section(root)
+                if sections[default_idx].is_none()
+                    && let Some(sec_idx) = ensure_section(root, default_section)
                 {
-                    section_root_idx[0] = Some(deps_idx);
-                    sections[0] = Some(IndexedSection::new(Vec::new()));
+                    section_root_idx[default_idx] = Some(sec_idx);
+                    sections[default_idx] = Some(IndexedSection::new(Vec::new()));
                 }
-                if let Some(deps) = sections[0].as_mut() {
-                    deps.insert_or_update(name, spec);
+                if let Some(target) = sections[default_idx].as_mut() {
+                    target.insert_or_update(name, spec);
                 }
             }
         }
 
-        for (i, slot) in section_root_idx.iter().enumerate() {
-            if let (Some(root_idx), Some(section)) = (*slot, sections[i].take())
-                && let Some(obj) = root[root_idx].1.as_object_mut()
-            {
-                let mut entries = section.into_compacted_entries();
-                if sorted[i] {
-                    entries.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
-                }
-                *obj = entries;
-            }
-        }
+        commit_indexed_sections(root, section_root_idx, sorted, sections);
     } else {
         for (name, spec) in changes {
             let Some(spec) = spec else {
@@ -516,26 +569,166 @@ pub fn apply_changes(manifest: &mut ManifestValue, changes: &[(String, Option<St
             }
 
             if !updated {
-                if section_root_idx[0].is_none() {
-                    section_root_idx[0] = ensure_dependencies_section(root);
+                if section_root_idx[default_idx].is_none() {
+                    section_root_idx[default_idx] = ensure_section(root, default_section);
                 }
-                if let Some(deps_idx) = section_root_idx[0]
-                    && let Some(obj) = root[deps_idx].1.as_object_mut()
+                if let Some(sec_idx) = section_root_idx[default_idx]
+                    && let Some(obj) = root[sec_idx].1.as_object_mut()
                 {
                     obj_insert(obj, name.clone(), ManifestValue::String(spec.clone()));
                 }
             }
         }
 
-        for (i, slot) in section_root_idx.iter().enumerate() {
-            if !sorted[i] {
+        sort_sections(root, section_root_idx, sorted);
+    }
+}
+
+/// Apply section-targeted dependency changes directly to a [`ManifestValue`] object.
+///
+/// Additions and updates write into each change's explicit [`DependencyChange::section`],
+/// creating missing sections on demand. Removals (`spec: None`) remove the package from
+/// every field of [`FIELDS`] while leaving `peerDependencies` untouched. Sorted sections
+/// stay sorted and both indexed and linear fast paths are preserved.
+pub fn apply_sectioned_changes(manifest: &mut ManifestValue, changes: &[DependencyChange]) {
+    if changes.is_empty() {
+        return;
+    }
+    let Some(root) = manifest.as_object_mut() else {
+        return;
+    };
+
+    let (mut section_root_idx, sorted, total_entries) = scan_sections(root);
+
+    let use_indexed = changes.len() > SMALL_CHANGES_THRESHOLD
+        && total_entries.saturating_add(changes.len()) > SMALL_INDEXED_WORK_THRESHOLD;
+
+    if use_indexed {
+        let mut sections = build_indexed_sections(root, section_root_idx);
+
+        for change in changes {
+            let Some(ref spec) = change.spec else {
+                for section in sections.iter_mut().flatten() {
+                    section.remove(&change.name);
+                }
                 continue;
-            }
-            if let Some(root_idx) = *slot
-                && let Some(obj) = root[root_idx].1.as_object_mut()
+            };
+
+            let target_idx = change.section.index();
+            if sections[target_idx].is_none()
+                && let Some(sec_idx) = ensure_section(root, change.section)
             {
-                obj.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
+                section_root_idx[target_idx] = Some(sec_idx);
+                sections[target_idx] = Some(IndexedSection::new(Vec::new()));
             }
+            if let Some(target) = sections[target_idx].as_mut() {
+                target.insert_or_update(&change.name, spec);
+            }
+        }
+
+        commit_indexed_sections(root, section_root_idx, sorted, sections);
+    } else {
+        for change in changes {
+            let Some(ref spec) = change.spec else {
+                for root_idx in section_root_idx.into_iter().flatten() {
+                    if let Some(obj) = root[root_idx].1.as_object_mut() {
+                        obj_remove(obj, &change.name);
+                    }
+                }
+                continue;
+            };
+
+            let target_idx = change.section.index();
+            if section_root_idx[target_idx].is_none() {
+                section_root_idx[target_idx] = ensure_section(root, change.section);
+            }
+            if let Some(sec_idx) = section_root_idx[target_idx]
+                && let Some(obj) = root[sec_idx].1.as_object_mut()
+            {
+                obj_insert(
+                    obj,
+                    change.name.clone(),
+                    ManifestValue::String(spec.clone()),
+                );
+            }
+        }
+
+        sort_sections(root, section_root_idx, sorted);
+    }
+}
+
+fn scan_sections(root: &[(String, ManifestValue)]) -> ([Option<usize>; 3], [bool; 3], usize) {
+    let mut section_root_idx: [Option<usize>; 3] = [None; 3];
+    for (idx, (k, _)) in root.iter().enumerate() {
+        for (field_idx, &field) in FIELDS.iter().enumerate() {
+            if k == field {
+                section_root_idx[field_idx] = Some(idx);
+            }
+        }
+    }
+
+    let mut sorted = [false; 3];
+    let mut total_entries = 0usize;
+    for (i, slot) in section_root_idx.iter_mut().enumerate() {
+        if let Some(root_idx) = *slot {
+            if let Some(obj) = root[root_idx].1.as_object() {
+                sorted[i] = is_sorted(obj);
+                total_entries += obj.len();
+            } else {
+                *slot = None;
+            }
+        }
+    }
+    (section_root_idx, sorted, total_entries)
+}
+
+fn build_indexed_sections(
+    root: &mut [(String, ManifestValue)],
+    section_root_idx: [Option<usize>; 3],
+) -> [Option<IndexedSection>; 3] {
+    let mut sections: [Option<IndexedSection>; 3] = [None, None, None];
+    for (i, &slot) in section_root_idx.iter().enumerate() {
+        if let Some(root_idx) = slot
+            && let Some(obj) = root[root_idx].1.as_object_mut()
+        {
+            sections[i] = Some(IndexedSection::new(std::mem::take(obj)));
+        }
+    }
+    sections
+}
+
+fn commit_indexed_sections(
+    root: &mut [(String, ManifestValue)],
+    section_root_idx: [Option<usize>; 3],
+    sorted: [bool; 3],
+    mut sections: [Option<IndexedSection>; 3],
+) {
+    for (i, slot) in section_root_idx.iter().enumerate() {
+        if let (Some(root_idx), Some(section)) = (*slot, sections[i].take())
+            && let Some(obj) = root[root_idx].1.as_object_mut()
+        {
+            let mut entries = section.into_compacted_entries();
+            if sorted[i] {
+                entries.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
+            }
+            *obj = entries;
+        }
+    }
+}
+
+fn sort_sections(
+    root: &mut [(String, ManifestValue)],
+    section_root_idx: [Option<usize>; 3],
+    sorted: [bool; 3],
+) {
+    for (i, slot) in section_root_idx.iter().enumerate() {
+        if !sorted[i] {
+            continue;
+        }
+        if let Some(root_idx) = *slot
+            && let Some(obj) = root[root_idx].1.as_object_mut()
+        {
+            obj.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
         }
     }
 }
@@ -1055,5 +1248,149 @@ mod tests {
         let actual_json = stringify_manifest(&actual, "{\n  \"name\": \"x\"\n}\n").unwrap();
         let expected_json = stringify_manifest(&expected, "{\n  \"name\": \"x\"\n}\n").unwrap();
         assert_eq!(actual_json, expected_json);
+    }
+
+    #[test]
+    fn dependency_section_index_matches_fields() {
+        assert_eq!(DependencySection::Dependencies.index(), 0);
+        assert_eq!(DependencySection::DevDependencies.index(), 1);
+        assert_eq!(DependencySection::OptionalDependencies.index(), 2);
+        for section in [
+            DependencySection::Dependencies,
+            DependencySection::DevDependencies,
+            DependencySection::OptionalDependencies,
+        ] {
+            assert_eq!(section.field_name(), FIELDS[section.index()]);
+        }
+        assert_eq!(
+            DependencySection::default(),
+            DependencySection::Dependencies
+        );
+    }
+
+    #[test]
+    fn apply_sectioned_changes_creates_missing_sections_and_preserves_sorting() {
+        for pad in [0usize, 300] {
+            let mut deps = vec![("alpha".into(), s("1.0.0")), ("zeta".into(), s("1.0.0"))];
+            for i in 0..pad {
+                deps.push((format!("m-{i:04}"), s("1.0.0")));
+            }
+            deps.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
+
+            let mut manifest = obj(vec![
+                ("name", s("demo")),
+                ("dependencies", ManifestValue::Object(deps)),
+                ("peerDependencies", obj(vec![("react", s("^18.0.0"))])),
+            ]);
+
+            let mut changes = vec![
+                DependencyChange::add("beta", "^2.0.0", DependencySection::Dependencies),
+                DependencyChange::add("vitest", "^3.0.0", DependencySection::DevDependencies),
+                DependencyChange::add(
+                    "fsevents",
+                    "^2.3.0",
+                    DependencySection::OptionalDependencies,
+                ),
+                DependencyChange::remove("zeta"),
+                DependencyChange::remove("react"),
+            ];
+            if pad > 0 {
+                for i in 0..10 {
+                    changes.push(DependencyChange::add(
+                        format!("dev-tool-{i:02}"),
+                        "^1.0.0",
+                        DependencySection::DevDependencies,
+                    ));
+                }
+            }
+
+            apply_sectioned_changes(&mut manifest, &changes);
+
+            // Sorted dependencies stays sorted and zeta was removed
+            let dep_entries = manifest.get("dependencies").unwrap().as_object().unwrap();
+            assert!(is_sorted(dep_entries));
+            assert!(
+                dep_entries
+                    .iter()
+                    .any(|(k, v)| k == "beta" && v == &s("^2.0.0"))
+            );
+            assert!(!dep_entries.iter().any(|(k, _)| k == "zeta"));
+
+            // devDependencies and optionalDependencies created on demand
+            let dev_entries = manifest
+                .get("devDependencies")
+                .unwrap()
+                .as_object()
+                .unwrap();
+            assert!(
+                dev_entries
+                    .iter()
+                    .any(|(k, v)| k == "vitest" && v == &s("^3.0.0"))
+            );
+
+            let opt_entries = manifest
+                .get("optionalDependencies")
+                .unwrap()
+                .as_object()
+                .unwrap();
+            assert_eq!(opt_entries, &[("fsevents".into(), s("^2.3.0"))]);
+
+            // peerDependencies untouched
+            assert_eq!(
+                manifest.get("peerDependencies"),
+                Some(&obj(vec![("react", s("^18.0.0"))]))
+            );
+        }
+    }
+
+    #[test]
+    fn apply_changes_with_default_section_targets_requested_section_for_new_packages() {
+        let mut manifest = obj(vec![
+            ("name", s("demo")),
+            ("dependencies", obj(vec![("existing", s("1.0.0"))])),
+        ]);
+        apply_changes_with_default_section(
+            &mut manifest,
+            &[
+                ("existing".into(), Some("1.1.0".into())),
+                ("new-dev".into(), Some("^2.0.0".into())),
+            ],
+            DependencySection::DevDependencies,
+        );
+        assert_eq!(
+            manifest.get("dependencies"),
+            Some(&obj(vec![("existing", s("1.1.0"))]))
+        );
+        assert_eq!(
+            manifest.get("devDependencies"),
+            Some(&obj(vec![("new-dev", s("^2.0.0"))]))
+        );
+    }
+
+    #[test]
+    fn validates_sectioned_changes() {
+        assert!(
+            normalize_sectioned_changes(vec![
+                DependencyChange::add("@scope/pkg", "^1.0.0", DependencySection::DevDependencies),
+                DependencyChange::remove("old"),
+            ])
+            .is_ok()
+        );
+        assert!(
+            normalize_sectioned_changes(vec![DependencyChange::add(
+                "../bad",
+                "1.0.0",
+                DependencySection::Dependencies
+            )])
+            .is_err()
+        );
+        assert!(
+            normalize_sectioned_changes(vec![DependencyChange::add(
+                "ok",
+                "   ",
+                DependencySection::OptionalDependencies
+            )])
+            .is_err()
+        );
     }
 }

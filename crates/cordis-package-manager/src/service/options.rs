@@ -2,9 +2,10 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::agent::AgentInfo;
+use crate::manifest::DependencySection;
 use crate::process::{CancellationToken, OutputCallback};
 use crate::state::StateDiff;
-use crate::wire::{AuditScope, AuditSeverity, LockfileMode, NetworkMode};
+use crate::wire::{AuditScope, AuditSeverity, LockfileMode, NetworkMode, UpdateMode};
 
 /// Default inactivity timeout for package manager install subprocesses (10 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -44,12 +45,14 @@ impl fmt::Debug for PackageManagerConfig {
     }
 }
 
-/// Options for [`PackageManager::install`](super::PackageManager::install).
+/// Options for [`PackageManager::install`](super::PackageManager::install) and
+/// [`PackageManager::install_sectioned`](super::PackageManager::install_sectioned).
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
     pub cancel: Option<CancellationToken>,
     pub lockfile_mode: LockfileMode,
     pub network_mode: NetworkMode,
+    pub default_section: DependencySection,
 }
 
 impl InstallOptions {
@@ -59,6 +62,7 @@ impl InstallOptions {
             cancel: None,
             lockfile_mode: LockfileMode::Frozen,
             network_mode: NetworkMode::Online,
+            default_section: DependencySection::Dependencies,
         }
     }
 
@@ -68,6 +72,7 @@ impl InstallOptions {
             cancel: None,
             lockfile_mode: LockfileMode::Mutable,
             network_mode: NetworkMode::Offline,
+            default_section: DependencySection::Dependencies,
         }
     }
 
@@ -76,6 +81,35 @@ impl InstallOptions {
         Self {
             cancel: None,
             lockfile_mode: LockfileMode::Frozen,
+            network_mode: NetworkMode::Offline,
+            default_section: DependencySection::Dependencies,
+        }
+    }
+}
+
+/// Options for [`PackageManager::update`](super::PackageManager::update).
+#[derive(Debug, Clone, Default)]
+pub struct UpdateOptions {
+    pub cancel: Option<CancellationToken>,
+    pub mode: UpdateMode,
+    pub network_mode: NetworkMode,
+}
+
+impl UpdateOptions {
+    /// Create update options with [`UpdateMode::Latest`] and [`NetworkMode::Online`].
+    pub fn latest() -> Self {
+        Self {
+            cancel: None,
+            mode: UpdateMode::Latest,
+            network_mode: NetworkMode::Online,
+        }
+    }
+
+    /// Create update options with [`UpdateMode::Range`] and [`NetworkMode::Offline`].
+    pub fn offline() -> Self {
+        Self {
+            cancel: None,
+            mode: UpdateMode::Range,
             network_mode: NetworkMode::Offline,
         }
     }

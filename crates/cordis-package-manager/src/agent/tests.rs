@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::wire::{AuditScope, LockfileMode, NetworkMode};
+use crate::wire::{AuditScope, LockfileMode, NetworkMode, UpdateMode};
 
 use super::*;
 
@@ -472,5 +472,179 @@ fn resolves_static_audit_args_for_all_adapters_and_scopes() {
     assert_eq!(
         adapter_for(AgentKind::YarnBerry).resolve_audit_args(AuditScope::Prod),
         Some(&["npm", "audit", "--json", "--environment", "production"][..])
+    );
+}
+
+#[test]
+fn resolves_static_update_args_for_all_adapters_and_modes() {
+    // npm
+    assert_eq!(
+        NPM_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::Online),
+        (&["update", "--no-audit", "--no-fund"][..], &[][..])
+    );
+    assert_eq!(
+        NPM_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::PreferOffline),
+        (
+            &["update", "--no-audit", "--no-fund", "--prefer-offline"][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        NPM_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::Offline),
+        (
+            &["update", "--no-audit", "--no-fund", "--offline"][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        NPM_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::Online),
+        (
+            &["update", "--no-audit", "--no-fund", "--save"][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        NPM_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::PreferOffline),
+        (
+            &[
+                "update",
+                "--no-audit",
+                "--no-fund",
+                "--save",
+                "--prefer-offline"
+            ][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        NPM_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::Offline),
+        (
+            &["update", "--no-audit", "--no-fund", "--save", "--offline"][..],
+            &[][..]
+        )
+    );
+
+    // pnpm
+    assert_eq!(
+        PNPM_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::Online),
+        (
+            &["update", "--config.confirmModulesPurge=false"][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        PNPM_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::PreferOffline),
+        (
+            &[
+                "update",
+                "--config.confirmModulesPurge=false",
+                "--prefer-offline"
+            ][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        PNPM_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::Offline),
+        (
+            &["update", "--config.confirmModulesPurge=false", "--offline"][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        PNPM_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::Online),
+        (
+            &["update", "--latest", "--config.confirmModulesPurge=false"][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        PNPM_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::PreferOffline),
+        (
+            &[
+                "update",
+                "--latest",
+                "--config.confirmModulesPurge=false",
+                "--prefer-offline"
+            ][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        PNPM_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::Offline),
+        (
+            &[
+                "update",
+                "--latest",
+                "--config.confirmModulesPurge=false",
+                "--offline"
+            ][..],
+            &[][..]
+        )
+    );
+
+    // yarn-classic
+    assert_eq!(
+        YARN_CLASSIC_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::Online),
+        (&["upgrade", "--non-interactive"][..], &[][..])
+    );
+    assert_eq!(
+        YARN_CLASSIC_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::PreferOffline),
+        (
+            &["upgrade", "--non-interactive", "--prefer-offline"][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        YARN_CLASSIC_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::Offline),
+        (&["upgrade", "--non-interactive", "--offline"][..], &[][..])
+    );
+    assert_eq!(
+        YARN_CLASSIC_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::Online),
+        (&["upgrade", "--non-interactive", "--latest"][..], &[][..])
+    );
+    assert_eq!(
+        YARN_CLASSIC_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::PreferOffline),
+        (
+            &[
+                "upgrade",
+                "--non-interactive",
+                "--latest",
+                "--prefer-offline"
+            ][..],
+            &[][..]
+        )
+    );
+    assert_eq!(
+        YARN_CLASSIC_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::Offline),
+        (
+            &["upgrade", "--non-interactive", "--latest", "--offline"][..],
+            &[][..]
+        )
+    );
+
+    // yarn-berry
+    assert_eq!(
+        YARN_BERRY_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::Online),
+        (&["up", "-R"][..], &[][..])
+    );
+    assert_eq!(
+        YARN_BERRY_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::PreferOffline),
+        (&["up", "-R"][..], &[][..])
+    );
+    assert_eq!(
+        YARN_BERRY_ADAPTER.resolve_update_args(UpdateMode::Range, NetworkMode::Offline),
+        (&["up", "-R"][..], &[("YARN_ENABLE_NETWORK", "false")][..])
+    );
+    assert_eq!(
+        YARN_BERRY_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::Online),
+        (&["up"][..], &[][..])
+    );
+    assert_eq!(
+        YARN_BERRY_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::PreferOffline),
+        (&["up"][..], &[][..])
+    );
+    assert_eq!(
+        YARN_BERRY_ADAPTER.resolve_update_args(UpdateMode::Latest, NetworkMode::Offline),
+        (&["up"][..], &[("YARN_ENABLE_NETWORK", "false")][..])
     );
 }

@@ -4,7 +4,10 @@ use cordis_core::integrity::blake3_hash;
 
 use crate::backup::FileBackup;
 use crate::files::{is_missing, resolve_path};
-use crate::manifest::{ManifestValue, apply_changes, normalize_changes, stringify_manifest};
+use crate::manifest::{
+    DependencyChange, ManifestValue, apply_changes_with_default_section, apply_sectioned_changes,
+    normalize_changes, normalize_sectioned_changes, stringify_manifest,
+};
 use crate::process::{DEFAULT_OUTPUT_LIMIT, RunOptions, create_env, run};
 use crate::state::{InstallGraph, PackageIndex, diff_state_with_root};
 use crate::wire::LockfileMode;
@@ -16,6 +19,9 @@ impl PackageManager {
     /// Apply dependency changes to `package.json` and run the package manager install.
     /// Concurrent calls are serialized via a `tokio::sync::Mutex` queue, and failures
     /// restore `package.json`, lockfiles, and `node_modules`.
+    ///
+    /// Newly added packages not already declared in `package.json` are written to
+    /// `options.default_section` (`dependencies` by default).
     pub async fn install(
         &self,
         changes: Vec<(String, Option<String>)>,
@@ -23,21 +29,47 @@ impl PackageManager {
     ) -> Result<InstallResult, PackageManagerError> {
         let entries = normalize_changes(changes).map_err(PackageManagerError::InvalidChanges)?;
         let _queue_guard = self.install_queue.lock().await;
-        self.install_locked(&entries, &options).await
+        let has_changes = !entries.is_empty();
+        let default_section = options.default_section;
+        self.install_locked(has_changes, &options, |manifest| {
+            apply_changes_with_default_section(manifest, &entries, default_section);
+        })
+        .await
     }
 
-    async fn install_locked(
+    /// Apply section-targeted dependency changes to `package.json` and run the package manager
+    /// install in a single serialized, rollback-protected transaction.
+    pub async fn install_sectioned(
         &self,
-        changes: &[(String, Option<String>)],
-        options: &InstallOptions,
+        changes: Vec<DependencyChange>,
+        options: InstallOptions,
     ) -> Result<InstallResult, PackageManagerError> {
+        let entries =
+            normalize_sectioned_changes(changes).map_err(PackageManagerError::InvalidChanges)?;
+        let _queue_guard = self.install_queue.lock().await;
+        let has_changes = !entries.is_empty();
+        self.install_locked(has_changes, &options, |manifest| {
+            apply_sectioned_changes(manifest, &entries);
+        })
+        .await
+    }
+
+    async fn install_locked<F>(
+        &self,
+        has_changes: bool,
+        options: &InstallOptions,
+        apply: F,
+    ) -> Result<InstallResult, PackageManagerError>
+    where
+        F: FnOnce(&mut ManifestValue),
+    {
         if let Some(ref cancel) = options.cancel
             && let Some(reason) = cancel.reason()
         {
             return Err(PackageManagerError::Cancelled(reason));
         }
 
-        if options.lockfile_mode == LockfileMode::Frozen && !changes.is_empty() {
+        if options.lockfile_mode == LockfileMode::Frozen && has_changes {
             return Err(PackageManagerError::InvalidChanges(
                 "cannot apply dependency changes in frozen lockfile mode".to_string(),
             ));
@@ -69,7 +101,7 @@ impl PackageManager {
         }
 
         let manifest_path = resolve_path(&self.root, "package.json");
-        let prepared_manifest = if changes.is_empty() {
+        let prepared_manifest = if !has_changes {
             None
         } else {
             let original = tokio::fs::read_to_string(&manifest_path).await?;
@@ -115,7 +147,7 @@ impl PackageManager {
 
         let install_attempt: Result<(InstallResult, InstallGraph), PackageManagerError> = async {
             if let Some((original, mut manifest)) = prepared_manifest {
-                apply_changes(&mut manifest, changes);
+                apply(&mut manifest);
                 let updated_text = stringify_manifest(&manifest, &original)?;
                 tokio::fs::write(&manifest_path, updated_text).await?;
             }

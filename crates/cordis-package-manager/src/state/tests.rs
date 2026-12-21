@@ -534,3 +534,175 @@ fn diff_state_with_root_merges_directly_and_resolves_paths() {
             .all(|c| c.before.is_some() && c.after.is_some())
     );
 }
+
+#[test]
+fn tree_handles_depth_limits_diamonds_cycles_and_unknown_root() {
+    use crate::wire::TreeOptions;
+
+    let mut state = InstallState::new();
+    state.insert(
+        "node_modules/root-a".into(),
+        pkg_ver("root-a", "1.0.0", "/proj/node_modules/root-a"),
+    );
+    state.insert(
+        "node_modules/root-b".into(),
+        pkg_ver("root-b", "1.0.0", "/proj/node_modules/root-b"),
+    );
+    state.insert(
+        "node_modules/shared".into(),
+        pkg_ver("shared", "2.0.0", "/proj/node_modules/shared"),
+    );
+    state.insert(
+        "node_modules/leaf".into(),
+        pkg_ver("leaf", "3.0.0", "/proj/node_modules/leaf"),
+    );
+    state.insert(
+        "node_modules/cyc-a".into(),
+        pkg_ver("cyc-a", "1.0.0", "/proj/node_modules/cyc-a"),
+    );
+    state.insert(
+        "node_modules/cyc-b".into(),
+        pkg_ver("cyc-b", "1.0.0", "/proj/node_modules/cyc-b"),
+    );
+
+    let graph = InstallGraph {
+        state,
+        root_dependencies: vec![
+            "node_modules/root-a".into(),
+            "node_modules/root-b".into(),
+            "node_modules/cyc-a".into(),
+        ],
+        edges: vec![
+            // Diamond: root-a -> shared -> leaf, root-b -> shared -> leaf
+            ("node_modules/root-a".into(), "node_modules/shared".into()),
+            ("node_modules/root-b".into(), "node_modules/shared".into()),
+            ("node_modules/shared".into(), "node_modules/leaf".into()),
+            // Cycle: cyc-a -> cyc-b -> cyc-a
+            ("node_modules/cyc-a".into(), "node_modules/cyc-b".into()),
+            ("node_modules/cyc-b".into(), "node_modules/cyc-a".into()),
+        ],
+    };
+
+    let index = PackageIndex::from_graph(graph);
+
+    // 1. max_depth: Some(0) returns roots with empty children
+    let depth0 = index.tree(&TreeOptions {
+        max_depth: Some(0),
+        root_package: None,
+    });
+    assert_eq!(depth0.roots.len(), 3);
+    assert!(depth0.roots.iter().all(|n| n.children.is_empty()));
+
+    // 2. max_depth: Some(1) expands direct children only
+    let depth1 = index.tree(&TreeOptions {
+        max_depth: Some(1),
+        root_package: None,
+    });
+    let root_a_d1 = depth1.roots.iter().find(|n| n.name == "root-a").unwrap();
+    assert_eq!(root_a_d1.children.len(), 1);
+    assert_eq!(root_a_d1.children[0].name, "shared");
+    assert!(root_a_d1.children[0].children.is_empty());
+
+    // 3. Full traversal: diamond deduplication and cycle termination
+    let full = index.tree(&TreeOptions::default());
+    let cyc_a = full.roots.iter().find(|n| n.name == "cyc-a").unwrap();
+    assert!(!cyc_a.cycle);
+    assert_eq!(cyc_a.children.len(), 1);
+    let cyc_b = &cyc_a.children[0];
+    assert_eq!(cyc_b.name, "cyc-b");
+    assert_eq!(cyc_b.children.len(), 1);
+    assert_eq!(cyc_b.children[0].name, "cyc-a");
+    assert!(cyc_b.children[0].cycle);
+    assert!(cyc_b.children[0].children.is_empty());
+
+    let root_a = full.roots.iter().find(|n| n.name == "root-a").unwrap();
+    let root_b = full.roots.iter().find(|n| n.name == "root-b").unwrap();
+    // root-a visits shared first -> expanded with leaf child
+    assert_eq!(root_a.children[0].name, "shared");
+    assert!(!root_a.children[0].deduped);
+    assert_eq!(root_a.children[0].children.len(), 1);
+    assert_eq!(root_a.children[0].children[0].name, "leaf");
+    // root-b visits shared second -> deduped: true with empty children
+    assert_eq!(root_b.children[0].name, "shared");
+    assert!(root_b.children[0].deduped);
+    assert!(root_b.children[0].children.is_empty());
+
+    // 4. root_package filtering and unknown root
+    let sub = index.tree(&TreeOptions {
+        max_depth: None,
+        root_package: Some("shared".into()),
+    });
+    assert_eq!(sub.roots.len(), 1);
+    assert_eq!(sub.roots[0].name, "shared");
+    assert_eq!(sub.roots[0].children.len(), 1);
+    assert_eq!(sub.roots[0].children[0].name, "leaf");
+
+    let missing = index.tree(&TreeOptions {
+        max_depth: None,
+        root_package: Some("does-not-exist".into()),
+    });
+    assert!(missing.roots.is_empty());
+}
+
+#[test]
+fn duplicates_reports_multi_version_packages_and_ignores_isolated_symlink_aliases() {
+    let mut state = InstallState::new();
+    // Isolated symlink aliases pointing to the SAME realpath -> NOT a duplicate
+    state.insert(
+        "node_modules/same".into(),
+        pkg_ver(
+            "same",
+            "1.0.0",
+            "/proj/node_modules/.pnpm/same@1.0.0/node_modules/same",
+        ),
+    );
+    state.insert(
+        "node_modules/.pnpm/app@1.0.0/node_modules/same".into(),
+        pkg_ver(
+            "same",
+            "1.0.0",
+            "/proj/node_modules/.pnpm/same@1.0.0/node_modules/same",
+        ),
+    );
+    // Two distinct versions of `zlib`
+    state.insert(
+        "node_modules/zlib".into(),
+        pkg_ver("zlib", "2.0.0", "/proj/node_modules/zlib"),
+    );
+    state.insert(
+        "node_modules/a/node_modules/zlib".into(),
+        pkg_ver("zlib", "1.0.0", "/proj/node_modules/a/node_modules/zlib"),
+    );
+    // Two distinct versions of `alpha` (should sort before `zlib`)
+    state.insert(
+        "node_modules/alpha".into(),
+        pkg_ver("alpha", "1.0.0", "/proj/node_modules/alpha"),
+    );
+    state.insert(
+        "node_modules/b/node_modules/alpha".into(),
+        pkg_ver("alpha", "2.0.0", "/proj/node_modules/b/node_modules/alpha"),
+    );
+
+    let index = PackageIndex::from_graph(InstallGraph {
+        state,
+        root_dependencies: vec!["node_modules/same".into(), "node_modules/zlib".into()],
+        edges: Vec::new(),
+    });
+
+    let report = index.duplicates();
+    let names: Vec<&str> = report.duplicates.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "zlib"]);
+
+    let zlib = &report.duplicates[1];
+    assert_eq!(zlib.instances.len(), 2);
+    assert!(
+        zlib.instances
+            .iter()
+            .any(|i| i.version.as_deref() == Some("2.0.0") && i.is_root)
+    );
+    assert!(
+        zlib.instances
+            .iter()
+            .any(|i| i.version.as_deref() == Some("1.0.0") && !i.is_root)
+    );
+}
