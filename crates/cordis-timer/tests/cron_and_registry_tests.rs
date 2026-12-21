@@ -357,6 +357,10 @@ fn postcard_roundtrip_for_cron_and_registry_types() {
         },
         next_run_utc_ms: Some(1_781_514_000_000),
         paused: false,
+        last_run_utc_ms: None,
+        run_count: 0,
+        skipped_count: 0,
+        running: false,
     };
     let info_bytes = info.to_postcard().unwrap();
     assert_eq!(NamedTimerInfo::from_postcard(&info_bytes).unwrap(), info);
@@ -971,6 +975,10 @@ fn postcard_roundtrip_preserves_utc_offset_and_new_error_variants() {
         },
         next_run_utc_ms: Some(1_781_514_000_000),
         paused: true,
+        last_run_utc_ms: Some(1_781_427_600_000),
+        run_count: 12,
+        skipped_count: 1,
+        running: false,
     };
     assert_eq!(
         NamedTimerInfo::from_postcard(&info.to_postcard().unwrap()).unwrap(),

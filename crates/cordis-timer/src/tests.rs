@@ -566,4 +566,34 @@ mod native_tests {
         h4.dispose();
         assert_eq!(scope.disposer_count(), 0);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn trigger_named_timeout_removes_disposer_without_leaks() {
+        let scope = CancellationScope::new();
+        let timer = TimerService::new(scope.clone());
+        let fired = Arc::new(AtomicUsize::new(0));
+        let f = Arc::clone(&fired);
+
+        let _handle = timer
+            .named_timeout_cb(
+                "oneshot-trigger",
+                Duration::from_secs(30),
+                ConflictPolicy::Reject,
+                move || {
+                    f.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+        assert_eq!(scope.disposer_count(), 1);
+        assert_eq!(timer.named_timer_count(), 1);
+
+        assert!(timer.trigger_named_timer("oneshot-trigger"));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert_eq!(scope.disposer_count(), 0);
+        assert_eq!(timer.named_timer_count(), 0);
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
 }

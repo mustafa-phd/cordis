@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use crate::{
     OverlapPolicy,
 };
 
-fn read_next_run(atom: &AtomicI64) -> Option<i64> {
+fn read_timestamp(atom: &AtomicI64) -> Option<i64> {
     match atom.load(Ordering::Acquire) {
         NO_NEXT_RUN => None,
         ms => Some(ms),
@@ -34,13 +34,98 @@ fn add_delay_utc_ms(base_utc_ms: i64, delay: Duration) -> Option<i64> {
     base_utc_ms.checked_add(delta)
 }
 
+type TriggerCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// RAII guard that decrements `active_runs` on normal completion, panic unwind, or task abort.
+pub(crate) struct ActiveRunGuard {
+    metrics: Arc<NamedTimerMetrics>,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        self.metrics.active_runs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Lock-free atomic execution telemetry for a registered named timer.
+pub(crate) struct NamedTimerMetrics {
+    last_run_utc_ms: AtomicI64,
+    run_count: AtomicU64,
+    skipped_count: AtomicU64,
+    active_runs: AtomicUsize,
+}
+
+impl NamedTimerMetrics {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_run_utc_ms: AtomicI64::new(NO_NEXT_RUN),
+            run_count: AtomicU64::new(0),
+            skipped_count: AtomicU64::new(0),
+            active_runs: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn start_run(self: &Arc<Self>) -> ActiveRunGuard {
+        self.last_run_utc_ms
+            .store(current_utc_ms(), Ordering::Release);
+        self.run_count.fetch_add(1, Ordering::AcqRel);
+        self.active_runs.fetch_add(1, Ordering::AcqRel);
+        ActiveRunGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_skip(&self) {
+        self.skipped_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn last_run_utc_ms(&self) -> Option<i64> {
+        read_timestamp(&self.last_run_utc_ms)
+    }
+
+    #[inline]
+    fn run_count(&self) -> u64 {
+        self.run_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn skipped_count(&self) -> u64 {
+        self.skipped_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_running(&self) -> bool {
+        self.active_runs.load(Ordering::Acquire) > 0
+    }
+}
+
 struct NamedTimerEntry {
     generation: u64,
     kind: NamedTimerKind,
     next_run_utc_ms: Arc<AtomicI64>,
     paused: Arc<AtomicBool>,
+    metrics: Arc<NamedTimerMetrics>,
+    trigger: TriggerCallback,
     abort: Option<AbortHandle>,
     disposer_id: Option<u64>,
+}
+
+impl NamedTimerEntry {
+    fn to_info(&self, name: String) -> NamedTimerInfo {
+        NamedTimerInfo {
+            name,
+            kind: self.kind.clone(),
+            next_run_utc_ms: read_timestamp(&self.next_run_utc_ms),
+            paused: self.paused.load(Ordering::Acquire),
+            last_run_utc_ms: self.metrics.last_run_utc_ms(),
+            run_count: self.metrics.run_count(),
+            skipped_count: self.metrics.skipped_count(),
+            running: self.metrics.is_running(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -70,25 +155,13 @@ impl TimerService {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let name = name.into();
-        let start_utc_ms = current_utc_ms();
-        let initial_next_run = schedule.next_utc_millis_after(start_utc_ms);
-        let kind = NamedTimerKind::Cron {
-            expression: schedule.expression().to_owned(),
-            utc_offset_secs: schedule.utc_offset_secs(),
-        };
-        let (generation, next_run_atom, paused) =
-            self.reserve_named_slot(name.clone(), kind, initial_next_run, policy)?;
-
-        let abort = spawn_cron_task(
-            self.scope.clone(),
-            schedule,
-            start_utc_ms,
-            Some(next_run_atom),
-            Arc::clone(&paused),
-            callback,
-        );
-        self.finalize_named_slot(name, generation, paused, abort)
+        let metrics = Arc::new(NamedTimerMetrics::new());
+        let metrics_cb = Arc::clone(&metrics);
+        let dispatcher: TriggerCallback = Arc::new(move || {
+            let _active_guard = metrics_cb.start_run();
+            callback();
+        });
+        self.register_named_cron(name.into(), schedule, policy, metrics, dispatcher)
     }
 
     /// Register a named recurring async cron job in the O(1) registry, spawning each execution
@@ -105,12 +178,48 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.named_cron_cb(
-            name,
-            schedule,
+        let metrics = Arc::new(NamedTimerMetrics::new());
+        let dispatcher: TriggerCallback = Arc::new(make_async_dispatcher(
+            callback,
+            overlap,
+            Some(Arc::clone(&metrics)),
+        ));
+        self.register_named_cron(name.into(), schedule, policy, metrics, dispatcher)
+    }
+
+    fn register_named_cron(
+        &self,
+        name: String,
+        schedule: CronSchedule,
+        policy: ConflictPolicy,
+        metrics: Arc<NamedTimerMetrics>,
+        dispatcher: TriggerCallback,
+    ) -> Result<TimerHandle, NamedTimerError> {
+        let start_utc_ms = current_utc_ms();
+        let initial_next_run = schedule.next_utc_millis_after(start_utc_ms);
+        let kind = NamedTimerKind::Cron {
+            expression: schedule.expression().to_owned(),
+            utc_offset_secs: schedule.utc_offset_secs(),
+        };
+        let trigger = Arc::clone(&dispatcher);
+        let (generation, next_run_atom, paused) = self.reserve_named_slot(
+            name.clone(),
+            kind,
+            initial_next_run,
             policy,
-            make_async_dispatcher(callback, overlap),
-        )
+            metrics,
+            move |_| trigger,
+        )?;
+
+        let abort = spawn_cron_task(
+            self.scope.clone(),
+            schedule,
+            start_utc_ms,
+            Some(next_run_atom),
+            Arc::clone(&paused),
+            move || dispatcher(),
+        );
+        self.finalize_named_slot(name, generation, paused, abort)
     }
 
     /// Parse `expr` as a [`CronSchedule`] and register a named recurring UTC cron job.
@@ -173,16 +282,61 @@ impl TimerService {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let name = name.into();
+        let metrics = Arc::new(NamedTimerMetrics::new());
+        let metrics_cb = Arc::clone(&metrics);
+        let dispatcher: TriggerCallback = Arc::new(move || {
+            let _active_guard = metrics_cb.start_run();
+            callback();
+        });
+        self.register_named_interval(name.into(), delay, policy, metrics, dispatcher)
+    }
+
+    /// Register a named recurring async interval timer in the O(1) registry, spawning each
+    /// execution on `tokio` with the given [`OverlapPolicy`].
+    pub fn named_interval_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        delay: Duration,
+        policy: ConflictPolicy,
+        overlap: OverlapPolicy,
+        callback: F,
+    ) -> Result<TimerHandle, NamedTimerError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let metrics = Arc::new(NamedTimerMetrics::new());
+        let dispatcher: TriggerCallback = Arc::new(make_async_dispatcher(
+            callback,
+            overlap,
+            Some(Arc::clone(&metrics)),
+        ));
+        self.register_named_interval(name.into(), delay, policy, metrics, dispatcher)
+    }
+
+    fn register_named_interval(
+        &self,
+        name: String,
+        delay: Duration,
+        policy: ConflictPolicy,
+        metrics: Arc<NamedTimerMetrics>,
+        dispatcher: TriggerCallback,
+    ) -> Result<TimerHandle, NamedTimerError> {
         let delay = normalize_interval_delay(delay);
         let delay_ms = duration_to_ms_u64(delay);
         let start_utc_ms = current_utc_ms();
         let initial_next_run = add_delay_utc_ms(start_utc_ms, delay);
         let kind = NamedTimerKind::Interval { delay_ms };
-        let (generation, next_run_atom, paused) =
-            self.reserve_named_slot(name.clone(), kind, initial_next_run, policy)?;
+        let trigger = Arc::clone(&dispatcher);
+        let (generation, next_run_atom, paused) = self.reserve_named_slot(
+            name.clone(),
+            kind,
+            initial_next_run,
+            policy,
+            metrics,
+            move |_| trigger,
+        )?;
 
-        let cb = Arc::new(callback);
         let scope = self.scope.clone();
         let paused_task = Arc::clone(&paused);
         let start = Instant::now() + delay;
@@ -200,34 +354,12 @@ impl TimerService {
                 scheduled_ms = add_delay_utc_ms(base, delay);
                 next_run_atom.store(scheduled_ms.unwrap_or(NO_NEXT_RUN), Ordering::Release);
                 if !paused_task.load(Ordering::Acquire) {
-                    cb();
+                    dispatcher();
                 }
             }
         });
 
         self.finalize_named_slot(name, generation, paused, join.abort_handle())
-    }
-
-    /// Register a named recurring async interval timer in the O(1) registry, spawning each
-    /// execution on `tokio` with the given [`OverlapPolicy`].
-    pub fn named_interval_async<F, Fut>(
-        &self,
-        name: impl Into<String>,
-        delay: Duration,
-        policy: ConflictPolicy,
-        overlap: OverlapPolicy,
-        callback: F,
-    ) -> Result<TimerHandle, NamedTimerError>
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        self.named_interval_cb(
-            name,
-            delay,
-            policy,
-            make_async_dispatcher(callback, overlap),
-        )
     }
 
     /// Register a named one-shot timeout timer in the O(1) registry.
@@ -247,10 +379,46 @@ impl TimerService {
         let delay_ms = duration_to_ms_u64(delay);
         let initial_next_run = add_delay_utc_ms(current_utc_ms(), delay);
         let kind = NamedTimerKind::Timeout { delay_ms };
-        let (generation, _next_run_atom, paused) =
-            self.reserve_named_slot(name.clone(), kind, initial_next_run, policy)?;
-
+        let metrics = Arc::new(NamedTimerMetrics::new());
         let cb = Arc::new(Mutex::new(Some(callback)));
+
+        let reg_trigger = Arc::clone(&self.registry);
+        let scope_trigger = self.scope.clone();
+        let name_trigger = name.clone();
+        let cb_trigger = Arc::clone(&cb);
+        let metrics_trigger = Arc::clone(&metrics);
+        let (generation, _next_run_atom, paused) = self.reserve_named_slot(
+            name.clone(),
+            kind,
+            initial_next_run,
+            policy,
+            Arc::clone(&metrics),
+            move |generation| {
+                Arc::new(move || {
+                    let removed = {
+                        let mut reg = lock(&reg_trigger);
+                        if let Some(entry) = reg.entries.get(&name_trigger)
+                            && entry.generation == generation
+                        {
+                            reg.entries.remove(&name_trigger)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(entry) = removed {
+                        cleanup_named_entry(&scope_trigger, entry);
+                    }
+                    if scope_trigger.is_disposed() {
+                        return;
+                    }
+                    if let Some(f) = lock(&cb_trigger).take() {
+                        let _active_guard = metrics_trigger.start_run();
+                        f();
+                    }
+                })
+            },
+        )?;
+
         let scope = self.scope.clone();
         let paused_task = Arc::clone(&paused);
         let reg_task = Arc::clone(&self.registry);
@@ -275,6 +443,7 @@ impl TimerService {
                 return;
             }
             if let Some(f) = lock(&cb).take() {
+                let _active_guard = metrics.start_run();
                 f();
             }
         });
@@ -290,13 +459,9 @@ impl TimerService {
     /// Looks up metadata for an active named timer in O(1) time.
     pub fn get_named_timer(&self, name: &str) -> Option<NamedTimerInfo> {
         let reg = lock(&self.registry);
-        let entry = reg.entries.get(name)?;
-        Some(NamedTimerInfo {
-            name: name.to_owned(),
-            kind: entry.kind.clone(),
-            next_run_utc_ms: read_next_run(&entry.next_run_utc_ms),
-            paused: entry.paused.load(Ordering::Acquire),
-        })
+        reg.entries
+            .get(name)
+            .map(|entry| entry.to_info(name.to_owned()))
     }
 
     /// Returns the next scheduled UTC execution time (in Unix epoch milliseconds)
@@ -304,7 +469,37 @@ impl TimerService {
     pub fn next_run_utc_ms(&self, name: &str) -> Option<i64> {
         let reg = lock(&self.registry);
         let entry = reg.entries.get(name)?;
-        read_next_run(&entry.next_run_utc_ms)
+        read_timestamp(&entry.next_run_utc_ms)
+    }
+
+    /// Immediately invokes the callback for an active named timer in O(1) time.
+    ///
+    /// Returns `false` if the owning [`CancellationScope`] has been disposed or no active
+    /// timer with `name` exists.
+    ///
+    /// - The registry lock is released before invoking the callback to prevent deadlocks
+    ///   when callbacks inspect or mutate the registry (e.g. `get_named_timer` or
+    ///   `cancel_named_timer`).
+    /// - Triggering a paused recurring timer fires immediately on demand without unpausing
+    ///   its schedule.
+    /// - Triggering a one-shot timeout removes its registry entry, aborts its sleep task,
+    ///   and removes its scope disposer before invoking the callback so it never double-fires.
+    pub fn trigger_named_timer(&self, name: &str) -> bool {
+        if self.scope.is_disposed() {
+            return false;
+        }
+        let trigger = {
+            let reg = lock(&self.registry);
+            reg.entries
+                .get(name)
+                .map(|entry| Arc::clone(&entry.trigger))
+        };
+        if let Some(trigger) = trigger {
+            trigger();
+            true
+        } else {
+            false
+        }
     }
 
     /// Pauses an active named timer in O(1) time without removing its registration.
@@ -361,12 +556,7 @@ impl TimerService {
         let reg = lock(&self.registry);
         reg.entries
             .iter()
-            .map(|(name, entry)| NamedTimerInfo {
-                name: name.clone(),
-                kind: entry.kind.clone(),
-                next_run_utc_ms: read_next_run(&entry.next_run_utc_ms),
-                paused: entry.paused.load(Ordering::Acquire),
-            })
+            .map(|(name, entry)| entry.to_info(name.clone()))
             .collect()
     }
 
@@ -376,6 +566,8 @@ impl TimerService {
         kind: NamedTimerKind,
         initial_next_run_ms: Option<i64>,
         policy: ConflictPolicy,
+        metrics: Arc<NamedTimerMetrics>,
+        make_trigger: impl FnOnce(u64) -> TriggerCallback,
     ) -> Result<(u64, Arc<AtomicI64>, Arc<AtomicBool>), NamedTimerError> {
         if name.is_empty() {
             return Err(NamedTimerError::EmptyName);
@@ -400,6 +592,7 @@ impl TimerService {
             let next_run_atom =
                 Arc::new(AtomicI64::new(initial_next_run_ms.unwrap_or(NO_NEXT_RUN)));
             let paused = Arc::new(AtomicBool::new(false));
+            let trigger = make_trigger(generation);
             let old_entry = reg.entries.insert(
                 name,
                 NamedTimerEntry {
@@ -407,6 +600,8 @@ impl TimerService {
                     kind,
                     next_run_utc_ms: Arc::clone(&next_run_atom),
                     paused: Arc::clone(&paused),
+                    metrics,
+                    trigger,
                     abort: None,
                     disposer_id: None,
                 },
