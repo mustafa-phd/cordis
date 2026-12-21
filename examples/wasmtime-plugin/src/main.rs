@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,6 +36,13 @@ struct PluginResponse {
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 static COMPILED_COMPONENT_PATH: OnceLock<PathBuf> = OnceLock::new();
 
+fn resolve_guest_target_dir(guest_dir: &Path, cargo_target_dir: Option<&OsStr>) -> PathBuf {
+    match cargo_target_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => guest_dir.join("target"),
+    }
+}
+
 /// Resolves (and compiles if needed) the `wasm32-wasip2` Component Model binary
 /// from `examples/wasm-plugin` (`cordis-guest`, zero inline WAT).
 fn resolve_compiled_plugin_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -60,18 +68,22 @@ fn resolve_compiled_plugin_wasm() -> Result<PathBuf, Box<dyn std::error::Error>>
         .ok_or("missing examples/ parent directory")?
         .join("wasm-plugin");
     let guest_manifest = guest_dir.join("Cargo.toml");
-    let wasm_path = guest_dir
-        .join("target")
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR");
+    let target_dir = resolve_guest_target_dir(&guest_dir, cargo_target_dir.as_deref());
+    let wasm_path = target_dir
         .join("wasm32-wasip2")
         .join("debug")
         .join("cordis_example_wasm_plugin.wasm");
 
     let status = Command::new("cargo")
         .arg("build")
+        .arg("--locked")
         .arg("--manifest-path")
         .arg(&guest_manifest)
         .arg("--target")
         .arg("wasm32-wasip2")
+        .arg("--target-dir")
+        .arg(&target_dir)
         .status()?;
     if !status.success() {
         return Err(format!(
@@ -254,5 +266,31 @@ mod tests {
 
         fiber.dispose().await.unwrap();
         assert!(observer.drop_tracker().all_dropped());
+    }
+
+    #[test]
+    fn resolve_guest_target_dir_falls_back_when_unset_or_empty() {
+        let guest_dir = Path::new("/workspace/examples/wasm-plugin");
+        let expected = guest_dir.join("target");
+
+        assert_eq!(resolve_guest_target_dir(guest_dir, None), expected);
+        assert_eq!(
+            resolve_guest_target_dir(guest_dir, Some(OsStr::new(""))),
+            expected
+        );
+    }
+
+    #[test]
+    fn resolve_guest_target_dir_preserves_relative_and_absolute_paths() {
+        let guest_dir = Path::new("/workspace/examples/wasm-plugin");
+
+        assert_eq!(
+            resolve_guest_target_dir(guest_dir, Some(OsStr::new("custom-target"))),
+            PathBuf::from("custom-target")
+        );
+        assert_eq!(
+            resolve_guest_target_dir(guest_dir, Some(OsStr::new("/tmp/cordis-custom-target"))),
+            PathBuf::from("/tmp/cordis-custom-target")
+        );
     }
 }
