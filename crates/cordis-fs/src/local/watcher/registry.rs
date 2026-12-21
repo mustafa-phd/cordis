@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
 use url::Url;
 
-use crate::{FsError, FsResult};
+use crate::{FsError, FsPolicy, FsResult};
 
 use super::super::error::{Operation, to_fs_error};
 use super::error::{
     CompiledFilter, is_symlink_loop_or_not_found, is_transient_not_found, notify_error_to_fs_error,
-    passes_filter, path_to_dir_url, relative_posix,
+    passes_filter, path_to_dir_url, policy_permits_path, relative_posix,
 };
 
 /// Internal abstraction over OS directory watch registration to enable deterministic unit tests.
@@ -176,6 +176,7 @@ pub(super) fn register_dir_tree(
     start_logical: &Path,
     parent_logical: Option<&Path>,
     filter: Option<&CompiledFilter>,
+    policy: Option<&FsPolicy>,
     watcher_url: &Url,
     strict_start: bool,
     collect_files: bool,
@@ -208,6 +209,7 @@ pub(super) fn register_dir_tree(
         start_canonical,
         parent_logical,
         filter,
+        policy,
         watcher_url,
         strict_start,
         collect_files,
@@ -224,6 +226,7 @@ pub(super) fn register_dir_tree_with_canonical(
     start_canonical: PathBuf,
     parent_logical: Option<&Path>,
     filter: Option<&CompiledFilter>,
+    policy: Option<&FsPolicy>,
     watcher_url: &Url,
     strict_start: bool,
     collect_files: bool,
@@ -231,6 +234,10 @@ pub(super) fn register_dir_tree_with_canonical(
     errors: &mut Vec<FsError>,
 ) -> FsResult<Vec<PathBuf>> {
     if stop_flag.load(Ordering::Acquire) {
+        return Ok(Vec::new());
+    }
+
+    if !policy_permits_path(policy, &start_canonical, true) {
         return Ok(Vec::new());
     }
 
@@ -314,6 +321,9 @@ pub(super) fn register_dir_tree_with_canonical(
                             }
                         }
                         let child_canonical = canonical.join(&name);
+                        if !policy_permits_path(policy, &child_canonical, true) {
+                            continue;
+                        }
                         if !visited_ancestors.contains(&child_canonical)
                             && !registry.logical_to_canonical.contains_key(&child_logical)
                         {
@@ -338,6 +348,9 @@ pub(super) fn register_dir_tree_with_canonical(
                                 }
                                 match std::fs::canonicalize(&child_logical) {
                                     Ok(child_canonical) => {
+                                        if !policy_permits_path(policy, &child_canonical, true) {
+                                            continue;
+                                        }
                                         if !visited_ancestors.contains(&child_canonical)
                                             && !registry
                                                 .logical_to_canonical
@@ -368,6 +381,15 @@ pub(super) fn register_dir_tree_with_canonical(
                                         continue;
                                     }
                                 }
+                                if policy.is_some() {
+                                    let Ok(file_canonical) = std::fs::canonicalize(&child_logical)
+                                    else {
+                                        continue;
+                                    };
+                                    if !policy_permits_path(policy, &file_canonical, false) {
+                                        continue;
+                                    }
+                                }
                                 discovered_files.push(child_logical);
                             }
                             Ok(_) => {}
@@ -385,6 +407,11 @@ pub(super) fn register_dir_tree_with_canonical(
                             if !passes_filter(f, &rel, false) {
                                 continue;
                             }
+                        }
+                        if policy.is_some()
+                            && !policy_permits_path(policy, &canonical.join(&name), false)
+                        {
+                            continue;
                         }
                         discovered_files.push(child_logical);
                     }

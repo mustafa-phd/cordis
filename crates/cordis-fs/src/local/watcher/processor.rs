@@ -11,7 +11,7 @@ use crate::{FsErrorCode, WatchEvent, WatchEventKind, Watcher};
 use super::super::error::{Operation, classify_io_error, to_fs_error};
 use super::error::{
     CompiledFilter, is_non_regular_special, is_temporary_path, passes_filter, path_to_dir_url,
-    relative_posix,
+    policy_permits_path, relative_posix,
 };
 use super::map_event_kind;
 use super::registry::{
@@ -47,6 +47,7 @@ impl EventProcessor {
         let Some(kind) = map_event_kind(&event.kind) else {
             return Vec::new();
         };
+        let policy = watcher.policy().map(Arc::as_ref);
         let mut out = Vec::new();
 
         for raw_path in event.paths {
@@ -62,6 +63,14 @@ impl EventProcessor {
                 }
                 // Drop directory change events even in single-file watch mode.
                 if let Ok(meta) = std::fs::metadata(&raw_path) {
+                    if policy.is_some() {
+                        let allowed = std::fs::canonicalize(&raw_path).ok().is_some_and(|canon| {
+                            policy_permits_path(policy, &canon, meta.is_dir())
+                        });
+                        if !allowed {
+                            continue;
+                        }
+                    }
                     if meta.is_dir() {
                         let dir_kind = match kind {
                             WatchEventKind::Create => WatchEventKind::CreateDir,
@@ -164,8 +173,19 @@ impl EventProcessor {
                                     continue;
                                 }
                                 let mut scan_errors = Vec::new();
+                                let canon_now = std::fs::canonicalize(&path).ok();
+                                if policy.is_some() {
+                                    let allowed = canon_now.as_deref().is_some_and(|canon| {
+                                        policy_permits_path(policy, canon, true)
+                                    });
+                                    if !allowed {
+                                        let mut reg =
+                                            self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                                        unwatch_dir_tree(&mut reg, &path);
+                                        continue;
+                                    }
+                                }
                                 let discovered_files = {
-                                    let canon_now = std::fs::canonicalize(&path).ok();
                                     let mut reg =
                                         self.registry.lock().unwrap_or_else(|e| e.into_inner());
                                     let needs_register = match (
@@ -190,6 +210,7 @@ impl EventProcessor {
                                                 canon,
                                                 path.parent(),
                                                 self.keep.as_deref(),
+                                                policy,
                                                 watcher.url(),
                                                 false,
                                                 true,
@@ -204,6 +225,7 @@ impl EventProcessor {
                                                 &path,
                                                 path.parent(),
                                                 self.keep.as_deref(),
+                                                policy,
                                                 watcher.url(),
                                                 false,
                                                 true,
@@ -259,6 +281,15 @@ impl EventProcessor {
                                 {
                                     continue;
                                 }
+                                if policy.is_some() {
+                                    let allowed =
+                                        std::fs::canonicalize(&path).ok().is_some_and(|canon| {
+                                            policy_permits_path(policy, &canon, false)
+                                        });
+                                    if !allowed {
+                                        continue;
+                                    }
+                                }
                                 kind
                             }
                             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -267,6 +298,12 @@ impl EventProcessor {
                                         self.registry.lock().unwrap_or_else(|e| e.into_inner());
                                     unwatch_dir_tree(&mut reg, &path)
                                 };
+                                if policy.is_some()
+                                    && std::fs::symlink_metadata(&path)
+                                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                                {
+                                    continue;
+                                }
                                 let is_dir = was_watched_dir
                                     || matches!(
                                         event.kind,

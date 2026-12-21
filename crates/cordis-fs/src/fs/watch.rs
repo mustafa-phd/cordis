@@ -103,7 +103,7 @@ impl Fs {
         } else {
             url
         };
-        let watcher = Arc::new(Watcher::new(url, options));
+        let watcher = Arc::new(Watcher::new(url, options).with_policy(self.policy.clone()));
         let disposer = mount.provider.watch(Arc::clone(&watcher))?;
         if let Some(d) = watcher.set_disposer(Some(disposer)) {
             d();
