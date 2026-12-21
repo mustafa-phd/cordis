@@ -287,3 +287,169 @@ async fn local_permissions_and_cross_mount_copy_and_host_rejection() {
         FsErrorCode::InvalidPath
     );
 }
+
+#[tokio::test]
+async fn local_readdir_eager_errors_before_polling() {
+    use cordis_fs::FsProvider;
+
+    let dir = TempDir::new("readdir-eager-err");
+    std::fs::write(dir.path().join("file.txt"), "hello").unwrap();
+
+    let provider = LocalFs::new();
+
+    // Missing directory fails eagerly before returning a stream
+    let err = provider
+        .readdir(dir.url("does-not-exist/"))
+        .await
+        .err()
+        .expect("missing dir should fail eagerly");
+    assert_eq!(err.code, FsErrorCode::NotFound);
+
+    // Regular file fails eagerly with NotADirectory
+    let err = provider
+        .readdir(dir.url("file.txt"))
+        .await
+        .err()
+        .expect("file path should fail eagerly");
+    assert_eq!(err.code, FsErrorCode::NotADirectory);
+
+    // Invalid URL scheme fails eagerly with InvalidPath
+    let err = provider
+        .readdir(Url::parse("memory:///tmp/").unwrap())
+        .await
+        .err()
+        .expect("non-file URL should fail eagerly");
+    assert_eq!(err.code, FsErrorCode::InvalidPath);
+
+    // Unreadable directory fails eagerly with PermissionDenied (non-root Unix)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        #[allow(unsafe_code)]
+        let is_root = {
+            // SAFETY: `geteuid` has no preconditions.
+            unsafe { libc::geteuid() == 0 }
+        };
+        if !is_root {
+            let secret = dir.path().join("no-read");
+            std::fs::create_dir(&secret).unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = provider
+                .readdir(dir.url("no-read/"))
+                .await
+                .err()
+                .expect("unreadable dir should fail eagerly");
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(err.code, FsErrorCode::PermissionDenied);
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_readdir_lazy_batched_streaming_and_walk_max_entries_early_drop() {
+    use std::collections::HashMap;
+
+    use cordis_fs::{EntryType, FsProvider, WalkOptions};
+    use futures_util::StreamExt;
+
+    let dir = TempDir::new("readdir-batched");
+    let total_files = 300usize;
+    for i in 0..total_files {
+        std::fs::write(dir.path().join(format!("file-{i:04}.txt")), b"").unwrap();
+    }
+    std::fs::create_dir(dir.path().join("subdir")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("file-0000.txt", dir.path().join("link.txt")).unwrap();
+
+    let provider = LocalFs::new();
+
+    // 1. Full batched scan spans multiple 128-entry batches and preserves entry types.
+    let mut stream = provider.readdir(dir.url("")).await.unwrap();
+    let mut seen = HashMap::new();
+    while let Some(item) = stream.next().await {
+        let entry = item.unwrap();
+        seen.insert(entry.name, entry.entry_type);
+    }
+    #[cfg(unix)]
+    let expected_total = total_files + 2;
+    #[cfg(not(unix))]
+    let expected_total = total_files + 1;
+    assert_eq!(seen.len(), expected_total);
+    assert_eq!(seen.get("subdir"), Some(&EntryType::Directory));
+    assert_eq!(seen.get("file-0000.txt"), Some(&EntryType::File));
+    assert_eq!(seen.get("file-0299.txt"), Some(&EntryType::File));
+    #[cfg(unix)]
+    assert_eq!(seen.get("link.txt"), Some(&EntryType::Symlink));
+
+    // 2. Dropping the stream before polling and after polling 1 entry works cleanly.
+    let unpolled = provider.readdir(dir.url("")).await.unwrap();
+    drop(unpolled);
+
+    let mut early = provider.readdir(dir.url("")).await.unwrap();
+    let first = early.next().await.expect("first entry").unwrap();
+    assert!(!first.name.is_empty());
+    drop(early);
+
+    // 3. Fs::walk with max_entries stops early on a large directory without scanning all entries.
+    let large_dir = TempDir::new("walk-max-entries");
+    for i in 0..1000usize {
+        std::fs::write(large_dir.path().join(format!("item-{i:04}.txt")), b"").unwrap();
+    }
+    let fs = Fs::new();
+    fs.mount("file:", Arc::new(LocalFs::new()))
+        .unwrap()
+        .detach();
+
+    let mut walk = fs
+        .walk(
+            large_dir.url(""),
+            WalkOptions {
+                max_entries: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut walked = Vec::new();
+    while let Some(entry) = walk.next().await {
+        walked.push(entry.unwrap());
+    }
+    assert_eq!(walked.len(), 10);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_readdir_mid_batch_error_yields_preceding_entries_then_terminates() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    use cordis_fs::FsProvider;
+    use futures_util::StreamExt;
+
+    let dir = TempDir::new("readdir-mid-err");
+    for i in 0..20 {
+        std::fs::write(dir.path().join(format!("valid-{i:02}.txt")), b"ok").unwrap();
+    }
+    let bad_name = OsStr::from_bytes(&[b'b', b'a', b'd', b'-', 0x80, 0xfe]);
+    std::fs::write(dir.path().join(bad_name), b"bad").unwrap();
+
+    let provider = LocalFs::new();
+    let mut stream = provider.readdir(dir.url("")).await.unwrap();
+
+    let mut saw_error = false;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(entry) => assert!(entry.name.starts_with("valid-")),
+            Err(err) => {
+                assert_eq!(err.code, FsErrorCode::InvalidPath);
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_error, "stream must yield the invalid UTF-8 error");
+    assert!(
+        stream.next().await.is_none(),
+        "stream must terminate cleanly after yielding an error"
+    );
+}
