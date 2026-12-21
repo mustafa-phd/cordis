@@ -93,14 +93,14 @@ mod native {
     use ntex::{Error as NtexError, SharedCfg};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{mpsc, oneshot, Notify};
     use url::Url;
 
     use crate::body::HttpResponse;
     use crate::config::{
         sanitize_parsed_url, sanitize_url, HttpHeaders, HttpProxyScope, ProxyDescriptor,
     };
-    use crate::error::HttpError;
+    use crate::error::{HttpError, HttpErrorCode};
     use crate::events::{
         AbortSignal, ClientWebSocket, FetchInit, WebSocketInit, WsHandleBackend, WsMessage,
     };
@@ -123,6 +123,8 @@ mod native {
     const MAX_WORKERS: usize = 16;
     const WS_CLOSE_HANDSHAKE_TIMEOUT_MS: u64 = 250;
     const MAX_WS_CONTINUATION_BYTES: usize = 16 * 1024 * 1024;
+    const WS_INCOMING_CHANNEL_CAPACITY: usize = 64;
+    const WS_OUTGOING_CHANNEL_CAPACITY: usize = 64;
 
     fn default_worker_count() -> usize {
         std::thread::available_parallelism()
@@ -237,9 +239,9 @@ mod native {
             url: Url,
             init: WebSocketInit,
             scope: Option<HttpProxyScope>,
-            backend: Arc<NtexWsBackend>,
-            in_tx: mpsc::UnboundedSender<Result<WsMessage, HttpError>>,
-            cmd_rx: mpsc::UnboundedReceiver<WsOutCmd>,
+            state: Arc<NtexWsState>,
+            in_tx: mpsc::Sender<Result<WsMessage, HttpError>>,
+            cmd_rx: mpsc::Receiver<WsOutCmd>,
         },
         EvictProxy {
             registration_id: u64,
@@ -432,7 +434,7 @@ mod native {
                                         url,
                                         init,
                                         scope,
-                                        backend,
+                                        state,
                                         in_tx,
                                         cmd_rx,
                                     } => {
@@ -445,7 +447,7 @@ mod native {
                                                 url,
                                                 init,
                                                 scope,
-                                                backend,
+                                                state,
                                                 in_tx,
                                                 cmd_rx,
                                             )
@@ -1727,29 +1729,13 @@ mod native {
         }
     }
 
-    struct NtexWsBackend {
-        cmd_tx: mpsc::UnboundedSender<WsOutCmd>,
+    struct NtexWsState {
         closed: AtomicBool,
         close_info: Mutex<Option<(u16, String)>>,
+        close_notify: Notify,
     }
 
-    impl WsHandleBackend for NtexWsBackend {
-        fn send(&self, msg: WsMessage) -> Result<(), HttpError> {
-            if self.closed.load(Ordering::SeqCst) {
-                return Err(HttpError::config_error("WebSocket is closed"));
-            }
-            self.cmd_tx
-                .send(WsOutCmd::Send(msg))
-                .map_err(|_| HttpError::config_error("WebSocket is closed"))
-        }
-
-        fn close(&self, code: u16, reason: &str) {
-            if !self.closed.swap(true, Ordering::SeqCst) {
-                *self.close_info.lock().unwrap() = Some((code, reason.to_owned()));
-                let _ = self.cmd_tx.send(WsOutCmd::Close(code, reason.to_owned()));
-            }
-        }
-
+    impl NtexWsState {
         fn is_closed(&self) -> bool {
             self.closed.load(Ordering::SeqCst)
         }
@@ -1757,42 +1743,57 @@ mod native {
         fn close_info(&self) -> Option<(u16, String)> {
             self.close_info.lock().unwrap().clone()
         }
-
-        fn recv_box(
-            &self,
-        ) -> Pin<Box<dyn Future<Output = Option<Result<WsMessage, HttpError>>> + Send>> {
-            // SAFETY: We move an Arc clone of self? Wait - WsHandleBackend takes &self.
-            // To return a 'static future without unsafe, we cannot borrow &self directly.
-            // Instead we use a dedicated recv channel via Arc in ClientWebSocket or return None if locked.
-            // Let's use `in_rx` via a helper on `NtexWsBackend`? No, we need `Arc<tokio::sync::Mutex<...>>`.
-            // Actually we can store `Arc<tokio::sync::Mutex<...>>` inside `NtexWsBackend`!
-            // Let's handle that cleanly below.
-            let _ = self;
-            Box::pin(async { None })
-        }
     }
 
-    /// Wrapper so `recv_box` can clone an `Arc` of the receiver cleanly.
+    /// Client-owned WebSocket handle; dropping the last clone drops both `cmd_tx` and `in_rx`
+    /// so `execute_websocket` promptly terminates its writer/reader loops and closes the socket.
     struct NtexWsHandle {
-        inner: Arc<NtexWsBackend>,
-        in_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<WsMessage, HttpError>>>>,
+        state: Arc<NtexWsState>,
+        cmd_tx: mpsc::Sender<WsOutCmd>,
+        in_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Result<WsMessage, HttpError>>>>,
     }
 
     impl WsHandleBackend for NtexWsHandle {
         fn send(&self, msg: WsMessage) -> Result<(), HttpError> {
-            self.inner.send(msg)
+            if self.state.is_closed() {
+                return Err(HttpError::config_error("WebSocket is closed"));
+            }
+            match self.cmd_tx.try_send(WsOutCmd::Send(msg)) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => Err(HttpError::new(
+                    "WebSocket send queue is full",
+                    Some(HttpErrorCode::NetworkError),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(HttpError::config_error("WebSocket is closed"))
+                }
+            }
         }
 
         fn close(&self, code: u16, reason: &str) {
-            self.inner.close(code, reason);
+            if !self.state.closed.swap(true, Ordering::SeqCst) {
+                let reason_owned = reason.to_owned();
+                *self.state.close_info.lock().unwrap() = Some((code, reason_owned.clone()));
+                if let Err(mpsc::error::TrySendError::Full(_)) =
+                    self.cmd_tx.try_send(WsOutCmd::Close(code, reason_owned))
+                {
+                    // Queue is full under backpressure: wake writer out-of-band so close is never dropped.
+                    self.state.close_notify.notify_one();
+                }
+            }
         }
 
         fn is_closed(&self) -> bool {
-            self.inner.is_closed()
+            self.state.is_closed()
         }
 
         fn close_info(&self) -> Option<(u16, String)> {
-            self.inner.close_info()
+            self.state.close_info()
         }
 
         fn recv_box(
@@ -1917,15 +1918,16 @@ mod native {
             proxy_scope: Option<HttpProxyScope>,
         ) -> Result<ClientWebSocket, HttpError> {
             let _ = validate_request_headers(&init.headers)?;
-            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-            let (in_tx, in_rx) = mpsc::unbounded_channel();
-            let backend = Arc::new(NtexWsBackend {
-                cmd_tx,
+            let (cmd_tx, cmd_rx) = mpsc::channel(WS_OUTGOING_CHANNEL_CAPACITY);
+            let (in_tx, in_rx) = mpsc::channel(WS_INCOMING_CHANNEL_CAPACITY);
+            let state = Arc::new(NtexWsState {
                 closed: AtomicBool::new(false),
                 close_info: Mutex::new(None),
+                close_notify: Notify::new(),
             });
             let handle = Arc::new(NtexWsHandle {
-                inner: Arc::clone(&backend),
+                state: Arc::clone(&state),
+                cmd_tx,
                 in_rx: Arc::new(tokio::sync::Mutex::new(in_rx)),
             });
             self.select_worker()
@@ -1933,7 +1935,7 @@ mod native {
                     url,
                     init,
                     scope: proxy_scope,
-                    backend,
+                    state,
                     in_tx,
                     cmd_rx,
                 })
@@ -1949,13 +1951,17 @@ mod native {
         url: Url,
         init: WebSocketInit,
         scope: Option<HttpProxyScope>,
-        backend: Arc<NtexWsBackend>,
-        in_tx: mpsc::UnboundedSender<Result<WsMessage, HttpError>>,
-        mut cmd_rx: mpsc::UnboundedReceiver<WsOutCmd>,
+        state: Arc<NtexWsState>,
+        in_tx: mpsc::Sender<Result<WsMessage, HttpError>>,
+        mut cmd_rx: mpsc::Receiver<WsOutCmd>,
     ) {
+        if in_tx.is_closed() && !state.is_closed() {
+            state.closed.store(true, Ordering::SeqCst);
+            return;
+        }
         if let Err(err) = validate_request_headers(&init.headers) {
-            backend.closed.store(true, Ordering::SeqCst);
-            let _ = in_tx.send(Err(err));
+            state.closed.store(true, Ordering::SeqCst);
+            let _ = in_tx.send(Err(err)).await;
             return;
         }
 
@@ -1978,24 +1984,30 @@ mod native {
             let name = match HeaderName::from_str(k) {
                 Ok(n) => n,
                 Err(_) => {
-                    backend.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx.send(Err(HttpError::config_error("invalid HTTP header name")));
+                    state.closed.store(true, Ordering::SeqCst);
+                    let _ = in_tx
+                        .send(Err(HttpError::config_error("invalid HTTP header name")))
+                        .await;
                     return;
                 }
             };
             let val = match HeaderValue::from_str(&joined) {
                 Ok(v) => v,
                 Err(_) => {
-                    backend.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx.send(Err(HttpError::config_error("invalid HTTP header value")));
+                    state.closed.store(true, Ordering::SeqCst);
+                    let _ = in_tx
+                        .send(Err(HttpError::config_error("invalid HTTP header value")))
+                        .await;
                     return;
                 }
             };
             match ws_cfg.set_header(name, val) {
                 Ok(next_cfg) => ws_cfg = next_cfg,
                 Err(err) => {
-                    backend.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx.send(Err(HttpError::config_error(err.to_string())));
+                    state.closed.store(true, Ordering::SeqCst);
+                    let _ = in_tx
+                        .send(Err(HttpError::config_error(err.to_string())))
+                        .await;
                     return;
                 }
             }
@@ -2004,8 +2016,10 @@ mod native {
             match ws_cfg.set_protocols(init.protocols.iter().map(String::as_str)) {
                 Ok(next_cfg) => ws_cfg = next_cfg,
                 Err(err) => {
-                    backend.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx.send(Err(HttpError::config_error(err.to_string())));
+                    state.closed.store(true, Ordering::SeqCst);
+                    let _ = in_tx
+                        .send(Err(HttpError::config_error(err.to_string())))
+                        .await;
                     return;
                 }
             }
@@ -2090,8 +2104,8 @@ mod native {
         let conn = match connect_result {
             Ok(c) => c,
             Err(err) => {
-                backend.closed.store(true, Ordering::SeqCst);
-                let _ = in_tx.send(Err(err));
+                state.closed.store(true, Ordering::SeqCst);
+                let _ = in_tx.send(Err(err)).await;
                 return;
             }
         };
@@ -2099,8 +2113,8 @@ mod native {
         let sink: WsSink = conn.sink();
         let rx = conn.receiver();
 
-        if backend.is_closed() {
-            if let Some((code, reason)) = backend.close_info() {
+        if state.is_closed() {
+            if let Some((code, reason)) = state.close_info() {
                 let _ = sink
                     .send(Message::Close(Some(CloseReason {
                         code: CloseCode::from(code),
@@ -2115,58 +2129,76 @@ mod native {
             sink.io().close();
             return;
         }
+        if in_tx.is_closed() {
+            sink.io().close();
+            state.closed.store(true, Ordering::SeqCst);
+            return;
+        }
 
         let (close_tx, close_rx) = oneshot::channel::<()>();
 
         // Spawn outgoing command writer.
         let sink_out = sink.clone();
+        let state_out = Arc::clone(&state);
         ntex::rt::spawn(async move {
             let mut close_tx = Some(close_tx);
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    WsOutCmd::Send(msg) => {
-                        let wire = match msg {
-                            WsMessage::Text(t) => Message::Text(t.into()),
-                            WsMessage::Binary(b) => Message::Binary(ntex::util::Bytes::from(b)),
-                            WsMessage::Ping(b) => Message::Ping(ntex::util::Bytes::from(b)),
-                            WsMessage::Pong(b) => Message::Pong(ntex::util::Bytes::from(b)),
-                            WsMessage::Close { code, reason } => {
-                                Message::Close(Some(CloseReason {
-                                    code: CloseCode::from(code),
-                                    description: if reason.is_empty() {
-                                        None
-                                    } else {
-                                        Some(reason)
-                                    },
-                                }))
-                            }
-                        };
-                        if sink_out.send(wire).await.is_err() {
-                            break;
-                        }
-                    }
-                    WsOutCmd::Close(code, reason) => {
-                        let _ = sink_out
-                            .send(Message::Close(Some(CloseReason {
-                                code: CloseCode::from(code),
-                                description: if reason.is_empty() {
-                                    None
-                                } else {
-                                    Some(reason)
-                                },
-                            })))
-                            .await;
+            let close_message = |code: u16, reason: String| {
+                Message::Close(Some(CloseReason {
+                    code: CloseCode::from(code),
+                    description: if reason.is_empty() {
+                        None
+                    } else {
+                        Some(reason)
+                    },
+                }))
+            };
+            loop {
+                tokio::select! {
+                    _ = state_out.close_notify.notified() => {
+                        let (code, reason) = state_out
+                            .close_info()
+                            .unwrap_or_else(|| (1000, String::new()));
+                        let _ = sink_out.send(close_message(code, reason)).await;
                         if let Some(tx) = close_tx.take() {
                             let _ = tx.send(());
                         }
                         break;
                     }
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            // All `ClientWebSocket` handles dropped without explicit close;
+                            // dropping `close_tx` signals the reader loop to tear down.
+                            break;
+                        };
+                        match cmd {
+                            WsOutCmd::Send(msg) => {
+                                let wire = match msg {
+                                    WsMessage::Text(t) => Message::Text(t.into()),
+                                    WsMessage::Binary(b) => Message::Binary(ntex::util::Bytes::from(b)),
+                                    WsMessage::Ping(b) => Message::Ping(ntex::util::Bytes::from(b)),
+                                    WsMessage::Pong(b) => Message::Pong(ntex::util::Bytes::from(b)),
+                                    WsMessage::Close { code, reason } => close_message(code, reason),
+                                };
+                                if sink_out.send(wire).await.is_err() {
+                                    break;
+                                }
+                            }
+                            WsOutCmd::Close(code, reason) => {
+                                let _ = sink_out.send(close_message(code, reason)).await;
+                                if let Some(tx) = close_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         });
 
-        // Pump incoming frames to `backend.in_tx`, coordinating close teardown via `close_rx`
-        // and reassembling `Frame::Continuation` sequences up to `MAX_WS_CONTINUATION_BYTES`.
+        // Pump incoming frames to `in_tx`, coordinating close teardown via `close_rx` and
+        // drop cancellation via `in_tx.closed()`, and reassembling `Frame::Continuation`
+        // sequences up to `MAX_WS_CONTINUATION_BYTES`.
         let mut close_rx = Some(close_rx);
         let mut close_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let mut reassembler = WsContinuationReassembler::new(MAX_WS_CONTINUATION_BYTES);
@@ -2189,12 +2221,22 @@ mod native {
                             close_deadline = Some(Box::pin(tokio::time::sleep(
                                 Duration::from_millis(WS_CLOSE_HANDSHAKE_TIMEOUT_MS),
                             )));
+                            continue;
                         }
-                        continue;
+                        // Writer exited without sending an explicit close frame (e.g. handles dropped).
+                        break;
+                    }
+                    _ = in_tx.closed(), if !state.is_closed() => {
+                        break;
                     }
                 }
             } else {
-                rx.recv().await
+                tokio::select! {
+                    item = rx.recv() => item,
+                    _ = in_tx.closed(), if !state.is_closed() => {
+                        break;
+                    }
+                }
             };
 
             let Some(item) = next_item else {
@@ -2202,59 +2244,109 @@ mod native {
             };
 
             match item {
-                Ok(Frame::Text(b)) => {
-                    let text = String::from_utf8_lossy(&b).into_owned();
-                    let _ = in_tx.send(Ok(WsMessage::Text(text)));
-                }
+                Ok(Frame::Text(b)) => match std::str::from_utf8(&b) {
+                    Ok(text) => {
+                        if in_tx
+                            .send(Ok(WsMessage::Text(text.to_owned())))
+                            .await
+                            .is_err()
+                            && !state.is_closed()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let reason = "invalid UTF-8 in WebSocket text frame";
+                        if !state.closed.swap(true, Ordering::SeqCst) {
+                            *state.close_info.lock().unwrap() = Some((1007, reason.to_owned()));
+                        }
+                        let _ = sink
+                            .send(Message::Close(Some(CloseReason {
+                                code: CloseCode::from(1007),
+                                description: Some(reason.to_owned()),
+                            })))
+                            .await;
+                        sink.io().close();
+                        let _ = in_tx
+                            .send(Err(HttpError::network(
+                                "GET",
+                                url.as_str(),
+                                Some(Arc::new(io::Error::new(io::ErrorKind::InvalidData, reason))),
+                            )))
+                            .await;
+                        break;
+                    }
+                },
                 Ok(Frame::Binary(b)) => {
-                    let _ = in_tx.send(Ok(WsMessage::Binary(b.to_vec())));
+                    if in_tx.send(Ok(WsMessage::Binary(b.to_vec()))).await.is_err()
+                        && !state.is_closed()
+                    {
+                        break;
+                    }
                 }
                 Ok(Frame::Ping(b)) => {
-                    let _ = in_tx.send(Ok(WsMessage::Ping(b.to_vec())));
+                    if in_tx.send(Ok(WsMessage::Ping(b.to_vec()))).await.is_err()
+                        && !state.is_closed()
+                    {
+                        break;
+                    }
                 }
                 Ok(Frame::Pong(b)) => {
-                    let _ = in_tx.send(Ok(WsMessage::Pong(b.to_vec())));
+                    if in_tx.send(Ok(WsMessage::Pong(b.to_vec()))).await.is_err()
+                        && !state.is_closed()
+                    {
+                        break;
+                    }
                 }
                 Ok(Frame::Close(reason)) => {
                     let (code, desc) = match reason {
                         Some(r) => (u16::from(r.code), r.description.unwrap_or_default()),
                         None => (1000, String::new()),
                     };
-                    if !backend.closed.swap(true, Ordering::SeqCst) {
-                        *backend.close_info.lock().unwrap() = Some((code, desc.clone()));
+                    if !state.closed.swap(true, Ordering::SeqCst) {
+                        *state.close_info.lock().unwrap() = Some((code, desc.clone()));
                     }
-                    let _ = in_tx.send(Ok(WsMessage::Close { code, reason: desc }));
+                    let _ = in_tx
+                        .send(Ok(WsMessage::Close { code, reason: desc }))
+                        .await;
                     break;
                 }
                 Ok(Frame::Continuation(cont)) => match reassembler.push(cont) {
                     Ok(Some(msg)) => {
-                        let _ = in_tx.send(Ok(msg));
+                        if in_tx.send(Ok(msg)).await.is_err() && !state.is_closed() {
+                            break;
+                        }
                     }
                     Ok(None) => {}
                     Err(msg) => {
-                        backend.closed.store(true, Ordering::SeqCst);
-                        let _ = in_tx.send(Err(HttpError::network(
-                            "GET",
-                            url.as_str(),
-                            Some(Arc::new(io::Error::new(io::ErrorKind::InvalidData, msg))),
-                        )));
+                        state.closed.store(true, Ordering::SeqCst);
                         sink.io().close();
+                        let _ = in_tx
+                            .send(Err(HttpError::network(
+                                "GET",
+                                url.as_str(),
+                                Some(Arc::new(io::Error::new(io::ErrorKind::InvalidData, msg))),
+                            )))
+                            .await;
                         break;
                     }
                 },
                 Err(err) => {
-                    backend.closed.store(true, Ordering::SeqCst);
-                    let _ = in_tx.send(Err(HttpError::network(
-                        "GET",
-                        url.as_str(),
-                        Some(Arc::new(io::Error::other(err.to_string()))),
-                    )));
+                    state.closed.store(true, Ordering::SeqCst);
+                    sink.io().close();
+                    let _ = in_tx
+                        .send(Err(HttpError::network(
+                            "GET",
+                            url.as_str(),
+                            Some(Arc::new(io::Error::other(err.to_string()))),
+                        )))
+                        .await;
                     break;
                 }
             }
         }
         sink.io().close();
-        backend.closed.store(true, Ordering::SeqCst);
+        state.closed.store(true, Ordering::SeqCst);
     }
 
     #[cfg(test)]

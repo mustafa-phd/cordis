@@ -797,7 +797,7 @@ impl Http {
         self.decode_response(resp, &config).await
     }
 
-    /// Sends an HTTP HEAD request and returns the response headers.
+    /// Sends an HTTP HEAD request with default status validation (`status < 400`) and returns the response headers.
     pub async fn head(
         &self,
         url: &str,
@@ -806,6 +806,9 @@ impl Http {
         config.method = Some("HEAD".to_owned());
         if config.response_type.is_none() {
             config.response_type = Some(ResponseType::Headers);
+        }
+        if config.validate_status.is_none() {
+            config.validate_status = Some(Arc::new(default_validate_status));
         }
         let resp = self.request(url, config.clone()).await?;
         self.decode_response(resp, &config).await
