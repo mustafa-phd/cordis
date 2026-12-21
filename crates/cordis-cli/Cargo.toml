@@ -38,12 +38,12 @@ required-features = ["runtime"]
 
 [[test]]
 name = "build_dev_tests"
-path = "tests/build_dev_tests.rs"
+path = "tests/build_dev_tests/main.rs"
 required-features = ["runtime"]
 
 [[test]]
 name = "diagnostics_tests"
-path = "tests/diagnostics_tests.rs"
+path = "tests/diagnostics_tests/main.rs"
 required-features = ["runtime"]
 
 [[test]]
@@ -53,7 +53,7 @@ required-features = ["runtime"]
 
 [[test]]
 name = "runtime_bootstrap"
-path = "tests/runtime_bootstrap.rs"
+path = "tests/runtime_bootstrap/main.rs"
 required-features = ["runtime"]
 
 [[test]]
@@ -63,13 +63,13 @@ required-features = ["runtime"]
 
 [[test]]
 name = "supervisor_lifecycle"
-path = "tests/supervisor_lifecycle.rs"
+path = "tests/supervisor_lifecycle/main.rs"
 harness = false
 required-features = ["runtime"]
 
 [[test]]
 name = "unit_tests"
-path = "tests/unit_tests.rs"
+path = "tests/unit_tests/main.rs"
 required-features = ["runtime"]
 
 [dependencies]
