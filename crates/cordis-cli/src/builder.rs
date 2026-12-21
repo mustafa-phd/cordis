@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use cordis_config_core::{interpolate_env, parse_yaml};
 use cordis_core::integrity::{MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey};
-use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
+use cordis_fs::{Fs, GlobMatcher, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_logger::Logger;
 use cordis_wasm_host::WasmSignatureEnvelope;
 use futures_util::stream::{self, StreamExt};
@@ -44,6 +44,10 @@ pub struct BuildRunOptions {
     pub target: String,
     /// Maximum number of independent plugins to compile concurrently.
     pub jobs: Option<usize>,
+    /// Additional glob/path ignore patterns applied across all watched plugin roots.
+    pub watch_ignore: Vec<String>,
+    /// Additional file extensions applied across all watched plugin roots.
+    pub watch_extensions: Vec<String>,
 }
 
 impl Default for BuildRunOptions {
@@ -52,6 +56,8 @@ impl Default for BuildRunOptions {
             release: false,
             target: DEFAULT_WASM_BUILD_TARGET.to_string(),
             jobs: None,
+            watch_ignore: Vec::new(),
+            watch_extensions: Vec::new(),
         }
     }
 }
@@ -67,6 +73,10 @@ pub struct ResolvedPluginBuild {
     pub watch_targets: Vec<PathBuf>,
     /// Extra relative POSIX paths under `source_dir` explicitly allowed by the zero-regex watch filter.
     pub extra_watch_rel_paths: HashSet<String>,
+    /// Merged ignore glob patterns (config + CLI) excluded from source watching.
+    pub watch_ignore: Vec<String>,
+    /// Normalized lowercase file extensions (without leading `.`) that trigger rebuilds in O(1).
+    pub watch_extensions: HashSet<String>,
     /// Destination `.wasm` artifact path (strictly validated).
     pub output_path: PathBuf,
     /// Optional intermediate `.wasm` artifact path produced by the build command.
@@ -280,6 +290,23 @@ pub fn resolve_plugin_builds(
             }
         }
 
+        let mut watch_ignore =
+            Vec::with_capacity(cfg.watch_ignore.len() + options.watch_ignore.len());
+        for pattern in cfg.watch_ignore.iter().chain(&options.watch_ignore) {
+            let trimmed = pattern.trim();
+            if !trimmed.is_empty() && !watch_ignore.iter().any(|existing| existing == trimmed) {
+                watch_ignore.push(trimmed.to_string());
+            }
+        }
+
+        let mut watch_extensions =
+            HashSet::with_capacity(cfg.watch_extensions.len() + options.watch_extensions.len());
+        for ext in cfg.watch_extensions.iter().chain(&options.watch_extensions) {
+            if let Some(normalized) = normalize_watch_extension(ext) {
+                watch_extensions.insert(normalized);
+            }
+        }
+
         let (command_argv, uses_default_cargo) = if cfg.build.is_empty() {
             let mut argv = vec![
                 "cargo".to_string(),
@@ -300,6 +327,8 @@ pub fn resolve_plugin_builds(
             source_dir,
             watch_targets,
             extra_watch_rel_paths,
+            watch_ignore,
+            watch_extensions,
             output_path,
             artifact_path,
             command_argv,
@@ -683,15 +712,121 @@ pub async fn build_all_plugins_with_signing(
     }
 }
 
+/// Normalizes a configured watch extension by trimming whitespace, stripping leading `.`,
+/// and lowercasing ASCII characters (e.g. `".WIT"` -> `Some("wit")`).
+///
+/// Returns `None` for empty entries.
+pub fn normalize_watch_extension(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+fn expand_watch_ignore_patterns(raw_patterns: &[String]) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(raw_patterns.len());
+    for raw in raw_patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut normalized = if trimmed.contains('\\') {
+            trimmed.replace('\\', "/")
+        } else {
+            trimmed.to_string()
+        };
+        let had_trailing_slash = normalized.ends_with('/');
+        while let Some(rest) = normalized.strip_prefix("./") {
+            normalized = rest.to_string();
+        }
+        while let Some(rest) = normalized.strip_prefix('/') {
+            normalized = rest.to_string();
+        }
+        while let Some(rest) = normalized.strip_suffix('/') {
+            normalized = rest.to_string();
+        }
+        if normalized.is_empty() {
+            continue;
+        }
+
+        let has_glob_meta = normalized.contains(['*', '?', '[', '{']);
+        if !has_glob_meta {
+            if !normalized.contains('/') {
+                expanded.push(normalized.clone());
+                expanded.push(format!("{normalized}/**"));
+                expanded.push(format!("**/{normalized}"));
+                expanded.push(format!("**/{normalized}/**"));
+            } else {
+                expanded.push(normalized.clone());
+                expanded.push(format!("{normalized}/**"));
+            }
+        } else {
+            expanded.push(normalized.clone());
+            if had_trailing_slash {
+                expanded.push(format!("{normalized}/**"));
+            } else if let Some(prefix) = normalized.strip_suffix("/**")
+                && !prefix.is_empty()
+            {
+                expanded.push(prefix.to_string());
+            }
+        }
+    }
+    expanded
+}
+
+/// Compiles `watch_ignore` patterns once into a bounded zero-regex [`GlobMatcher`],
+/// mapping [`cordis_fs::GlobError`] to [`BuildError::Config`].
+pub fn compile_watch_ignore_matcher(
+    watch_ignore: &[String],
+) -> Result<Option<GlobMatcher>, BuildError> {
+    let expanded = expand_watch_ignore_patterns(watch_ignore);
+    if expanded.is_empty() {
+        return Ok(None);
+    }
+    GlobMatcher::try_new(&expanded)
+        .map(Some)
+        .map_err(|err| BuildError::Config(format!("invalid watch_ignore glob pattern: {err}")))
+}
+
 /// Builds a zero-regex [`WatchFilter::Predicate`] for watching a Rust WASM plugin source tree.
 ///
 /// - Always excludes `target/` and `.git/` directories and any descendants beneath them.
 /// - Excludes `.wasm` files by default (preventing rebuild loops when outputs live inside `source`).
 /// - Matches `.rs`, `Cargo.toml`, `Cargo.lock`, and any explicitly configured relative watch paths.
 pub fn source_watch_filter(extra_watch_rel_paths: HashSet<String>) -> WatchFilter {
+    let watch_extensions = HashSet::new();
     WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| {
-        matches_source_watch_path(rel, is_dir, &extra_watch_rel_paths)
+        matches_source_watch_path_with_filters(
+            rel,
+            is_dir,
+            &extra_watch_rel_paths,
+            None,
+            &watch_extensions,
+        )
     }))
+}
+
+/// Builds a zero-regex [`WatchFilter::Predicate`] with compiled `watch_ignore` globs and
+/// O(1) `watch_extensions` lookups, failing fast with [`BuildError::Config`] on invalid globs.
+pub fn try_source_watch_filter(
+    extra_watch_rel_paths: HashSet<String>,
+    watch_ignore: &[String],
+    watch_extensions: HashSet<String>,
+) -> Result<WatchFilter, BuildError> {
+    let ignore_matcher = compile_watch_ignore_matcher(watch_ignore)?;
+    Ok(WatchFilter::Predicate(Arc::new(
+        move |rel: &str, is_dir: bool| {
+            matches_source_watch_path_with_filters(
+                rel,
+                is_dir,
+                &extra_watch_rel_paths,
+                ignore_matcher.as_ref(),
+                &watch_extensions,
+            )
+        },
+    )))
 }
 
 /// Pure zero-regex predicate backing [`source_watch_filter`].
@@ -699,6 +834,28 @@ pub fn matches_source_watch_path(
     rel: &str,
     is_dir: bool,
     extra_watch_rel_paths: &HashSet<String>,
+) -> bool {
+    let empty_extensions = HashSet::new();
+    matches_source_watch_path_with_filters(
+        rel,
+        is_dir,
+        extra_watch_rel_paths,
+        None,
+        &empty_extensions,
+    )
+}
+
+/// Pure zero-regex predicate backing [`try_source_watch_filter`].
+///
+/// Rejects `target`, `.git`, and compiled `GlobMatcher` ignore matches first, always excludes
+/// `.wasm` outputs to prevent rebuild loops, and matches `extra_watch_rel_paths`, `Cargo.toml`,
+/// `Cargo.lock`, `.rs`, or any normalized extension in `watch_extensions` in O(1).
+pub fn matches_source_watch_path_with_filters(
+    rel: &str,
+    is_dir: bool,
+    extra_watch_rel_paths: &HashSet<String>,
+    ignore_matcher: Option<&GlobMatcher>,
+    watch_extensions: &HashSet<String>,
 ) -> bool {
     let trimmed = rel.trim_matches(['/', '\\']);
     if trimmed.is_empty() {
@@ -711,23 +868,49 @@ pub fn matches_source_watch_path(
         }
     }
 
+    if let Some(matcher) = ignore_matcher {
+        if trimmed.contains('\\') {
+            let posix = trimmed.replace('\\', "/");
+            if matcher.is_match(&posix) {
+                return false;
+            }
+        } else if matcher.is_match(trimmed) {
+            return false;
+        }
+    }
+
     if is_dir {
         return true;
+    }
+
+    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if let Some((_, ext)) = file_name.rsplit_once('.')
+        && ext.eq_ignore_ascii_case("wasm")
+    {
+        return false;
     }
 
     if !extra_watch_rel_paths.is_empty() && matches_extra_watch(trimmed, extra_watch_rel_paths) {
         return true;
     }
 
-    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     if file_name == "Cargo.toml" || file_name == "Cargo.lock" {
         return true;
     }
     if let Some((_, ext)) = file_name.rsplit_once('.') {
-        if ext.eq_ignore_ascii_case("wasm") {
-            return false;
+        if ext.eq_ignore_ascii_case("rs") {
+            return true;
         }
-        return ext.eq_ignore_ascii_case("rs");
+        if !watch_extensions.is_empty() {
+            if watch_extensions.contains(ext) {
+                return true;
+            }
+            if ext.bytes().any(|b| b.is_ascii_uppercase())
+                && watch_extensions.contains(&ext.to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
     }
     false
 }
@@ -755,6 +938,8 @@ pub struct SourceWatchIndex {
     root_to_plugins: HashMap<PathBuf, Vec<usize>>,
     exact_file_to_plugins: HashMap<PathBuf, Vec<usize>>,
     root_extra_watch: HashMap<PathBuf, HashSet<String>>,
+    root_watch_ignore: HashMap<PathBuf, Vec<String>>,
+    root_watch_extensions: HashMap<PathBuf, HashSet<String>>,
 }
 
 impl SourceWatchIndex {
@@ -762,25 +947,54 @@ impl SourceWatchIndex {
     pub fn from_specs(specs: &[ResolvedPluginBuild]) -> Self {
         let mut index = Self::default();
         for (idx, spec) in specs.iter().enumerate() {
-            index.register_dir(spec.source_dir.clone(), idx, &spec.extra_watch_rel_paths);
+            index.register_dir(
+                spec.source_dir.clone(),
+                idx,
+                &spec.extra_watch_rel_paths,
+                &spec.watch_ignore,
+                &spec.watch_extensions,
+            );
             for target in &spec.watch_targets {
                 if target.is_file() {
                     index.register_exact_file(target.clone(), idx);
                 } else {
-                    index.register_dir(target.clone(), idx, &HashSet::new());
+                    index.register_dir(
+                        target.clone(),
+                        idx,
+                        &HashSet::new(),
+                        &spec.watch_ignore,
+                        &spec.watch_extensions,
+                    );
                 }
             }
         }
         index
     }
 
-    fn register_dir(&mut self, dir: PathBuf, plugin_idx: usize, extra_rel: &HashSet<String>) {
+    fn register_dir(
+        &mut self,
+        dir: PathBuf,
+        plugin_idx: usize,
+        extra_rel: &HashSet<String>,
+        watch_ignore: &[String],
+        watch_extensions: &HashSet<String>,
+    ) {
         let entry = self.root_to_plugins.entry(dir.clone()).or_default();
         if !entry.contains(&plugin_idx) {
             entry.push(plugin_idx);
         }
-        let extra = self.root_extra_watch.entry(dir).or_default();
+        let extra = self.root_extra_watch.entry(dir.clone()).or_default();
         extra.extend(extra_rel.iter().cloned());
+
+        let ignores = self.root_watch_ignore.entry(dir.clone()).or_default();
+        for pattern in watch_ignore {
+            if !ignores.iter().any(|existing| existing == pattern) {
+                ignores.push(pattern.clone());
+            }
+        }
+
+        let exts = self.root_watch_extensions.entry(dir).or_default();
+        exts.extend(watch_extensions.iter().cloned());
     }
 
     fn register_exact_file(&mut self, file: PathBuf, plugin_idx: usize) {
@@ -793,6 +1007,19 @@ impl SourceWatchIndex {
     /// Returns all unique watched root directories paired with their merged extra relative watch paths.
     pub fn watched_dirs(&self) -> impl Iterator<Item = (&PathBuf, &HashSet<String>)> {
         self.root_extra_watch.iter()
+    }
+
+    /// Returns the merged `watch_ignore` patterns configured for `dir`.
+    pub fn watch_ignore_for(&self, dir: &Path) -> &[String] {
+        self.root_watch_ignore
+            .get(dir)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns the merged normalized `watch_extensions` configured for `dir`.
+    pub fn watch_extensions_for(&self, dir: &Path) -> Option<&HashSet<String>> {
+        self.root_watch_extensions.get(dir)
     }
 
     /// Returns all unique exact watched file paths.
@@ -906,6 +1133,9 @@ impl DevWatchCoordinator {
         let (build_done_tx, build_done_rx) = mpsc::unbounded_channel();
         let mut watches: Vec<ActiveSourceWatch> = Vec::new();
 
+        // Compile all per-root watch filters up front so invalid ignore globs fail fast
+        // with `BuildError::Config` before any filesystem watchers are started.
+        let mut compiled_dir_watches = Vec::with_capacity(index.root_extra_watch.len());
         for (dir, extra_rel) in index.watched_dirs() {
             let url = Url::from_directory_path(dir).map_err(|()| {
                 BuildError::Io(format!(
@@ -913,8 +1143,16 @@ impl DevWatchCoordinator {
                     dir.display()
                 ))
             })?;
+            let watch_ignore = index.watch_ignore_for(dir);
+            let watch_extensions = index.watch_extensions_for(dir).cloned().unwrap_or_default();
+            let filter =
+                try_source_watch_filter(extra_rel.clone(), watch_ignore, watch_extensions)?;
+            compiled_dir_watches.push((dir.clone(), url, filter));
+        }
+
+        for (dir, url, filter) in compiled_dir_watches {
             let options = WatchOptions {
-                filter: Some(source_watch_filter(extra_rel.clone())),
+                filter: Some(filter),
                 debounce_ms: None,
             };
             let watcher = fs.watch(PathInput::from(url), options).map_err(|err| {
@@ -1236,6 +1474,7 @@ pub async fn run_build(
         release: options.release,
         target: options.target.clone(),
         jobs: options.jobs,
+        ..BuildRunOptions::default()
     };
     let specs = load_plugin_builds_from_file(Path::new(&options.path), env_map, &[], &run_opts)?;
     if specs.is_empty() {
@@ -1298,6 +1537,8 @@ pub async fn run_dev(
         release: options.release,
         target: options.target.clone(),
         jobs: options.jobs,
+        watch_ignore: options.watch_ignore.clone(),
+        watch_extensions: options.watch_extensions.clone(),
     };
     let specs = load_plugin_builds_from_file(
         Path::new(&options.config.path),

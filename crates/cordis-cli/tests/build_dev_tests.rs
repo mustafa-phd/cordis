@@ -261,11 +261,116 @@ fn extract_plugin_builds_validates_wasm_only_and_rejects_shell_strings() {
         id: Some("native".to_string()),
         source: "./src".to_string(),
         watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        watch_extensions: Vec::new(),
         build: Vec::new(),
         output: "./libnative.so".to_string(),
         artifact: None,
     });
     assert!(cfg.validate_plugins().is_err());
+}
+
+#[test]
+fn yaml_parses_watch_ignore_and_watch_extensions_in_snake_and_camel_case() {
+    let yaml = r#"
+- id: snake-case
+  source: ./crates/a
+  output: ./dist/a.wasm
+  watch_ignore:
+    - node_modules
+    - "**/*.gen.rs"
+  watch_extensions:
+    - .WIT
+    - toml
+- id: camel-case
+  source: ./crates/b
+  output: ./dist/b.wasm
+  watchIgnore: "dist/"
+  watchExtensions: ".sql"
+"#;
+    let doc = parse_yaml(yaml);
+    assert!(
+        doc.errors.is_empty(),
+        "unexpected yaml errors: {:?}",
+        doc.errors
+    );
+    let builds = extract_plugin_builds(&doc.value).expect("valid plugin builds");
+    assert_eq!(builds.len(), 2);
+
+    assert_eq!(
+        builds[0].watch_ignore,
+        vec!["node_modules".to_string(), "**/*.gen.rs".to_string()]
+    );
+    assert_eq!(
+        builds[0].watch_extensions,
+        vec![".WIT".to_string(), "toml".to_string()]
+    );
+    assert_eq!(builds[1].watch_ignore, vec!["dist/".to_string()]);
+    assert_eq!(builds[1].watch_extensions, vec![".sql".to_string()]);
+
+    // Reject empty or non-string entries in watch_ignore / watch_extensions.
+    for bad_yaml in [
+        "- id: bad1\n  source: ./a\n  output: ./a.wasm\n  watch_ignore: \"   \"\n",
+        "- id: bad2\n  source: ./a\n  output: ./a.wasm\n  watchIgnore:\n    - ok\n    - \"\"\n",
+        "- id: bad3\n  source: ./a\n  output: ./a.wasm\n  watch_extensions: 123\n",
+        "- id: bad4\n  source: ./a\n  output: ./a.wasm\n  watchExtensions:\n    - 42\n",
+    ] {
+        let parsed = parse_yaml(bad_yaml);
+        assert!(
+            extract_plugin_builds(&parsed.value).is_err(),
+            "expected invalid watch filter YAML to fail: {bad_yaml}"
+        );
+    }
+}
+
+#[test]
+fn cli_parses_repeatable_watch_ignore_and_watch_ext_flags_and_completions() {
+    let parsed = parse_args(
+        &args(&[
+            "dev",
+            "--watch-ignore",
+            "node_modules,dist",
+            "--watch-ignore",
+            "**/*.{log,tmp}",
+            "--watch-ext",
+            ".WIT,toml",
+            "--watch-ext",
+            "sql",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse dev watch filter flags");
+
+    match parsed {
+        CliAction::Dev(opts) => {
+            assert_eq!(
+                opts.watch_ignore,
+                vec![
+                    "node_modules".to_string(),
+                    "dist".to_string(),
+                    "**/*.{log,tmp}".to_string(),
+                ]
+            );
+            assert_eq!(
+                opts.watch_extensions,
+                vec![".WIT".to_string(), "toml".to_string(), "sql".to_string()]
+            );
+        }
+        other => panic!("expected Dev action, got {other:?}"),
+    }
+
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        let script = render_completions(shell);
+        assert!(
+            script.contains("watch-ignore"),
+            "{shell} completions should include `--watch-ignore`"
+        );
+        assert!(
+            script.contains("watch-ext"),
+            "{shell} completions should include `--watch-ext`"
+        );
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -453,6 +558,8 @@ mod native {
                 id: Some("a".to_string()),
                 source: "./plugins/a".to_string(),
                 watch: vec!["../../shared/common.rs".to_string()],
+                watch_ignore: Vec::new(),
+                watch_extensions: Vec::new(),
                 build: Vec::new(),
                 output: "./dist/a.wasm".to_string(),
                 artifact: None,
@@ -461,6 +568,8 @@ mod native {
                 id: Some("b".to_string()),
                 source: "./plugins/b".to_string(),
                 watch: vec!["../../shared/common.rs".to_string()],
+                watch_ignore: Vec::new(),
+                watch_extensions: Vec::new(),
                 build: Vec::new(),
                 output: "./dist/b.wasm".to_string(),
                 artifact: None,
@@ -546,6 +655,8 @@ mod native {
                 id: Some("a".to_string()),
                 source: "./a".to_string(),
                 watch: Vec::new(),
+                watch_ignore: Vec::new(),
+                watch_extensions: Vec::new(),
                 build: vec![
                     "cp".to_string(),
                     "prebuilt.wasm".to_string(),
@@ -558,6 +669,8 @@ mod native {
                 id: Some("b".to_string()),
                 source: "./b".to_string(),
                 watch: Vec::new(),
+                watch_ignore: Vec::new(),
+                watch_extensions: Vec::new(),
                 build: vec![
                     "cp".to_string(),
                     "prebuilt.wasm".to_string(),
@@ -592,6 +705,8 @@ mod native {
             id: Some("a".to_string()),
             source: "./a".to_string(),
             watch: Vec::new(),
+            watch_ignore: Vec::new(),
+            watch_extensions: Vec::new(),
             build: vec![fail_script.to_string_lossy().into_owned()],
             output: "./dist/a.wasm".to_string(),
             artifact: Some("./staged.wasm".to_string()),
@@ -641,6 +756,8 @@ cp ok.wasm staged.wasm
             id: Some("demo".to_string()),
             source: "./plugin".to_string(),
             watch: Vec::new(),
+            watch_ignore: Vec::new(),
+            watch_extensions: Vec::new(),
             build: vec![builder_script.to_string_lossy().into_owned()],
             output: "./dist/demo.wasm".to_string(),
             artifact: Some("./staged.wasm".to_string()),
@@ -1028,5 +1145,167 @@ fi
 
         coordinator.shutdown().await;
         runtime.shutdown(None).await;
+    }
+
+    #[test]
+    fn glob_matcher_watch_ignore_prunes_directories_and_matches_custom_extensions() {
+        let mut exts = HashSet::new();
+        exts.insert(cordis_cli::normalize_watch_extension(".WIT").unwrap());
+        exts.insert(cordis_cli::normalize_watch_extension("  ..TOML ").unwrap());
+        // Even if `.wasm` is explicitly added, `.wasm` outputs must remain excluded.
+        exts.insert(cordis_cli::normalize_watch_extension(".WASM").unwrap());
+
+        let ignore_patterns = vec![
+            "node_modules".to_string(),
+            "dist/".to_string(),
+            "src/generated".to_string(),
+            "**/*.gen.rs".to_string(),
+            "**/*.{log,tmp}".to_string(),
+        ];
+
+        let filter = cordis_cli::try_source_watch_filter(HashSet::new(), &ignore_patterns, exts)
+            .expect("compile watch filter");
+        let compiled = CompiledWatchFilter::compile(&filter).expect("compile predicate");
+
+        // Bare directory ignores prune the directory itself and all descendants (root and nested).
+        assert!(!compiled.matches("node_modules", true));
+        assert!(!compiled.matches("node_modules/pkg/lib.rs", false));
+        assert!(!compiled.matches("packages/sub/node_modules", true));
+        assert!(!compiled.matches("packages/sub/node_modules/a.rs", false));
+        assert!(!compiled.matches("dist", true));
+        assert!(!compiled.matches("dist/bundle.rs", false));
+        assert!(!compiled.matches("src/generated", true));
+        assert!(!compiled.matches("src/generated/bindings.rs", false));
+
+        // Prefix-similar directory names are not falsely pruned.
+        assert!(compiled.matches("node_modules_extra", true));
+        assert!(compiled.matches("node_modules_extra/lib.rs", false));
+
+        // Glob ignores reject matching files.
+        assert!(!compiled.matches("src/schema.gen.rs", false));
+        assert!(!compiled.matches("nested/debug.log", false));
+        assert!(!compiled.matches("scratch.tmp", false));
+
+        // Default excludes (target, .git, .wasm) remain active even when wasm is in watch_extensions.
+        assert!(!compiled.matches("target", true));
+        assert!(!compiled.matches("target/debug/plugin.rs", false));
+        assert!(!compiled.matches(".git", true));
+        assert!(!compiled.matches(".git/HEAD", false));
+        assert!(!compiled.matches("out.wasm", false));
+        assert!(!compiled.matches("src/plugin.WASM", false));
+
+        // Default Rust/Cargo watches and O(1) custom extensions (case-insensitive) match.
+        assert!(compiled.matches("src/lib.rs", false));
+        assert!(compiled.matches("Cargo.toml", false));
+        assert!(compiled.matches("Cargo.lock", false));
+        assert!(compiled.matches("wit/world.wit", false));
+        assert!(compiled.matches("wit/WORLD.WIT", false));
+        assert!(compiled.matches("config/settings.toml", false));
+        assert!(compiled.matches("config/SETTINGS.TOML", false));
+        assert!(!compiled.matches("README.md", false));
+    }
+
+    #[test]
+    fn resolve_plugin_builds_merges_config_and_cli_watch_filters() {
+        let tmp = TempDir::new("merge-watch-filters");
+        std::fs::create_dir_all(tmp.path().join("plugin/src")).unwrap();
+
+        let configs = vec![PluginBuildConfig {
+            id: Some("merged".to_string()),
+            source: "./plugin".to_string(),
+            watch: Vec::new(),
+            watch_ignore: vec!["node_modules".to_string(), "dist".to_string()],
+            watch_extensions: vec![".WIT".to_string()],
+            build: Vec::new(),
+            output: "./out/merged.wasm".to_string(),
+            artifact: None,
+        }];
+        let run_opts = BuildRunOptions {
+            watch_ignore: vec!["dist".to_string(), "**/*.gen.rs".to_string()],
+            watch_extensions: vec!["toml".to_string(), "wit".to_string()],
+            ..BuildRunOptions::default()
+        };
+
+        let specs = resolve_plugin_builds(&configs, tmp.path(), &run_opts).expect("resolve builds");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0].watch_ignore,
+            vec![
+                "node_modules".to_string(),
+                "dist".to_string(),
+                "**/*.gen.rs".to_string(),
+            ]
+        );
+        assert!(specs[0].watch_extensions.contains("wit"));
+        assert!(specs[0].watch_extensions.contains("toml"));
+        assert_eq!(specs[0].watch_extensions.len(), 2);
+
+        let index = SourceWatchIndex::from_specs(&specs);
+        assert_eq!(
+            index.watch_ignore_for(&specs[0].source_dir),
+            specs[0].watch_ignore.as_slice()
+        );
+        assert_eq!(
+            index.watch_extensions_for(&specs[0].source_dir),
+            Some(&specs[0].watch_extensions)
+        );
+    }
+
+    #[test]
+    fn invalid_watch_ignore_glob_reports_config_error_before_starting_watchers() {
+        let tmp = TempDir::new("invalid-glob");
+        let plugin_dir = tmp.path().join("plugin");
+        std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
+
+        // Exceeds MAX_BRACE_DEPTH (16) in cordis_fs::GlobMatcher::try_new.
+        let deep_braces = format!("{}a{}", "{".repeat(20), "}".repeat(20));
+        let err = cordis_cli::try_source_watch_filter(
+            HashSet::new(),
+            std::slice::from_ref(&deep_braces),
+            HashSet::new(),
+        )
+        .expect_err("deep brace glob must fail");
+        assert!(
+            matches!(err, BuildError::Config(ref msg) if msg.contains("watch_ignore")),
+            "expected BuildError::Config for invalid glob, got: {err:?}"
+        );
+
+        // Exceeds MAX_PATTERN_BYTES (4096) via DevWatchCoordinator::start_with_signing.
+        let oversized = "a".repeat(5000);
+        let configs = vec![PluginBuildConfig {
+            id: Some("bad-glob".to_string()),
+            source: "./plugin".to_string(),
+            watch: Vec::new(),
+            watch_ignore: vec![oversized],
+            watch_extensions: Vec::new(),
+            build: Vec::new(),
+            output: "./dist/bad.wasm".to_string(),
+            artifact: None,
+        }];
+        let specs = resolve_plugin_builds(&configs, tmp.path(), &BuildRunOptions::default())
+            .expect("resolve builds");
+
+        let fs = cordis_fs::Fs::with_base_url(url::Url::from_directory_path(tmp.path()).unwrap())
+            .unwrap();
+        let _mount = fs
+            .mount(
+                "file:///",
+                std::sync::Arc::new(cordis_fs::local::LocalFs::new()),
+            )
+            .unwrap();
+
+        let err = match DevWatchCoordinator::start_with_signing(
+            &fs,
+            specs,
+            Duration::from_millis(50),
+            None,
+        ) {
+            Ok(_) => panic!("invalid glob must fail before starting watchers"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, BuildError::Config(ref msg) if msg.contains("watch_ignore")),
+            "expected BuildError::Config from DevWatchCoordinator::start_with_signing, got: {err:?}"
+        );
     }
 }

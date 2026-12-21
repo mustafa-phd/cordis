@@ -52,8 +52,9 @@ pub use builder::{
     PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild, SourceWatchIndex,
     atomic_write_wasm, atomic_write_wasm_signature, build_all_plugins,
     build_all_plugins_with_signing, build_single_plugin, build_single_plugin_with_signing,
-    load_plugin_builds_from_file, matches_source_watch_path, resolve_dev_signing_session,
-    resolve_plugin_builds, run_build, run_dev, source_watch_filter,
+    compile_watch_ignore_matcher, load_plugin_builds_from_file, matches_source_watch_path,
+    matches_source_watch_path_with_filters, normalize_watch_extension, resolve_dev_signing_session,
+    resolve_plugin_builds, run_build, run_dev, source_watch_filter, try_source_watch_filter,
 };
 #[cfg(feature = "runtime")]
 pub use cli::{

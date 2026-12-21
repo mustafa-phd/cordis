@@ -124,6 +124,12 @@ pub struct PluginBuildConfig {
     /// When empty, defaults to watching `source` for `.rs`, `Cargo.toml`, and `Cargo.lock`.
     #[serde(default)]
     pub watch: Vec<String>,
+    /// Relative paths or glob patterns excluded from source watching for this plugin.
+    #[serde(default)]
+    pub watch_ignore: Vec<String>,
+    /// Additional file extensions (with or without leading `.`) that trigger plugin rebuilds.
+    #[serde(default)]
+    pub watch_extensions: Vec<String>,
     /// Optional explicit build command argument vector (`[program, arg1, ...]`).
     /// Executed directly via `tokio::process::Command` without shell interpolation.
     /// When empty, defaults to `["cargo", "build", "--target", <target>]` (plus `--release` if enabled).
@@ -282,13 +288,30 @@ fn collect_plugin_builds(
                     }
                 };
 
-                let watch = parse_watch_list(value.get("watch"), &entry_label)?;
+                let watch = parse_non_empty_string_list(value.get("watch"), "watch", &entry_label)?;
+                let watch_ignore_raw = value
+                    .get("watch_ignore")
+                    .filter(|v| !matches!(v, ConfigValue::Null))
+                    .or_else(|| value.get("watchIgnore"));
+                let watch_ignore =
+                    parse_non_empty_string_list(watch_ignore_raw, "watch_ignore", &entry_label)?;
+                let watch_extensions_raw = value
+                    .get("watch_extensions")
+                    .filter(|v| !matches!(v, ConfigValue::Null))
+                    .or_else(|| value.get("watchExtensions"));
+                let watch_extensions = parse_non_empty_string_list(
+                    watch_extensions_raw,
+                    "watch_extensions",
+                    &entry_label,
+                )?;
                 let build = parse_build_argv(value.get("build"), &entry_label)?;
 
                 let cfg = PluginBuildConfig {
                     id,
                     source,
                     watch,
+                    watch_ignore,
+                    watch_extensions,
                     build,
                     output,
                     artifact,
@@ -333,19 +356,22 @@ fn collect_plugin_builds(
     }
 }
 
-fn parse_watch_list(
+fn parse_non_empty_string_list(
     raw: Option<&ConfigValue>,
+    field_name: &str,
     entry_label: &str,
 ) -> Result<Vec<String>, PluginBuildConfigError> {
     match raw {
         None | Some(ConfigValue::Null) => Ok(Vec::new()),
-        Some(ConfigValue::RawValue(inner)) => parse_watch_list(Some(inner), entry_label),
+        Some(ConfigValue::RawValue(inner)) => {
+            parse_non_empty_string_list(Some(inner), field_name, entry_label)
+        }
         Some(ConfigValue::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 return Err(PluginBuildConfigError::InvalidField {
                     entry: entry_label.to_string(),
-                    message: "`watch` entries must be non-empty path strings".to_string(),
+                    message: format!("`{field_name}` entries must be non-empty strings"),
                 });
             }
             Ok(vec![trimmed.to_string()])
@@ -356,7 +382,7 @@ fn parse_watch_list(
                 let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     return Err(PluginBuildConfigError::InvalidField {
                         entry: entry_label.to_string(),
-                        message: "`watch` must contain only non-empty path strings".to_string(),
+                        message: format!("`{field_name}` must contain only non-empty strings"),
                     });
                 };
                 out.push(s.to_string());
@@ -365,7 +391,7 @@ fn parse_watch_list(
         }
         Some(_) => Err(PluginBuildConfigError::InvalidField {
             entry: entry_label.to_string(),
-            message: "`watch` must be a path string or list of path strings".to_string(),
+            message: format!("`{field_name}` must be a string or list of strings"),
         }),
     }
 }
