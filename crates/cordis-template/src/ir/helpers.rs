@@ -6,7 +6,7 @@ use crate::error::TemplateError;
 use crate::parser::{AttrPart, ParsedAttr, RawTextPart, TemplateNode};
 use crate::vm::{BytecodeChunk, Op};
 
-use super::types::{IrOp, PropArg};
+use super::types::{AttrSanitizer, IrOp, PropArg};
 
 pub(super) fn extract_static_attr(attrs: &[ParsedAttr], target: &str) -> Option<String> {
     for attr in attrs {
@@ -75,6 +75,39 @@ pub fn is_url_attr(name: &str) -> bool {
         6 => name.eq_ignore_ascii_case("action") || name.eq_ignore_ascii_case("poster"),
         10 => name.eq_ignore_ascii_case("formaction") || name.eq_ignore_ascii_case("xlink:href"),
         _ => false,
+    }
+}
+
+/// Classifies inline HTML/SVG event handler attributes (`on*` in any ASCII case)
+/// in O(1) time without regular expressions.
+#[inline]
+pub fn is_event_handler_attr(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 2 && bytes[0].eq_ignore_ascii_case(&b'o') && bytes[1].eq_ignore_ascii_case(&b'n')
+}
+
+/// Classifies the `iframe` `srcdoc` attribute (ASCII case-insensitive) in O(1) time.
+#[inline]
+pub fn is_srcdoc_attr(name: &str) -> bool {
+    name.len() == 6 && name.eq_ignore_ascii_case("srcdoc")
+}
+
+/// Classifies the `srcset` attribute (ASCII case-insensitive) in O(1) time.
+#[inline]
+pub fn is_srcset_attr(name: &str) -> bool {
+    name.len() == 6 && name.eq_ignore_ascii_case("srcset")
+}
+
+/// Classifies the runtime [`AttrSanitizer`] required for an HTML/SVG attribute name
+/// in O(1) time.
+#[inline]
+pub fn attr_sanitizer(name: &str) -> AttrSanitizer {
+    if is_url_attr(name) {
+        AttrSanitizer::Url
+    } else if is_srcset_attr(name) {
+        AttrSanitizer::Srcset
+    } else {
+        AttrSanitizer::Plain
     }
 }
 

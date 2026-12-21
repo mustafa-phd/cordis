@@ -386,6 +386,91 @@ pub fn sanitize_url_attr(url: &str) -> Cow<'_, str> {
     Cow::Borrowed(trimmed)
 }
 
+/// Sanitizes an HTML `srcset` attribute value by parsing comma-separated image
+/// candidate strings without regular expressions and validating each candidate URL
+/// with [`sanitize_url_attr`].
+///
+/// - Follows HTML5 `srcset` candidate tokenization so URLs containing embedded commas
+///   (e.g. CDN transformation paths) and width/density descriptors (`480w`, `2x`) are
+///   preserved.
+/// - Allows relative URLs and safe schemes (`http:`, `https:`, `mailto:`, `tel:`)
+///   while replacing disallowed schemes (`javascript:`, `vbscript:`, `data:`, etc.)
+///   with `"about:blank"`.
+/// - Returns `Cow::Borrowed(srcset)` with zero heap allocation when all candidate URLs
+///   are already safe.
+#[inline]
+pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
+    let bytes = srcset.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+
+    while i < len {
+        // Skip leading ASCII whitespace and commas between candidates.
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        // Collect candidate URL token (non-ASCII-whitespace sequence).
+        let url_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let token_end = i;
+
+        // Per HTML5 srcset parsing: trailing commas terminate the candidate with no descriptor.
+        let mut url_end = token_end;
+        while url_end > url_start && bytes[url_end - 1] == b',' {
+            url_end -= 1;
+        }
+        let had_trailing_comma = url_end < token_end;
+
+        if url_end > url_start {
+            let url = &srcset[url_start..url_end];
+            let sanitized = sanitize_url_attr(url);
+            if sanitized.as_ref() != url {
+                let buf = out.get_or_insert_with(|| String::with_capacity(len + 16));
+                if last_copied < url_start {
+                    buf.push_str(&srcset[last_copied..url_start]);
+                }
+                buf.push_str(sanitized.as_ref());
+                last_copied = url_end;
+            }
+        }
+
+        if !had_trailing_comma {
+            // Advance past optional width/density descriptor up to the next comma outside parentheses.
+            let mut in_parens = false;
+            while i < len {
+                match bytes[i] {
+                    b'(' => in_parens = true,
+                    b')' => in_parens = false,
+                    b',' if !in_parens => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
+
+    match out {
+        None => Cow::Borrowed(srcset),
+        Some(mut buf) => {
+            if last_copied < len {
+                buf.push_str(&srcset[last_copied..]);
+            }
+            Cow::Owned(buf)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +538,71 @@ mod tests {
                 res.as_ref(),
                 "about:blank",
                 "expected about:blank for {unsafe_url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_srcset_attr_allows_safe_candidates_zero_alloc_and_preserves_descriptors() {
+        for safe in [
+            "",
+            "https://example.com/img.png",
+            "https://example.com/a.jpg 1x, https://example.com/b.jpg 2x",
+            "http://cdn.example.com/small.jpg 480w, https://cdn.example.com/large.jpg 1024w",
+            "/images/logo.png 1x, ./images/logo@2x.png 2x, logo@3x.png 3x",
+            "https://res.cloudinary.com/demo/image/upload/w_300,c_scale/a.jpg 300w, https://res.cloudinary.com/demo/image/upload/w_600,c_scale/b.jpg 600w",
+            "/a.png, /b.png",
+        ] {
+            let res = sanitize_srcset_attr(safe);
+            assert!(
+                matches!(res, Cow::Borrowed(_)),
+                "must not allocate for safe srcset {safe:?}"
+            );
+            assert_eq!(res.as_ref(), safe);
+        }
+    }
+
+    #[test]
+    fn sanitize_srcset_attr_neutralizes_disallowed_schemes_across_candidates() {
+        let cases = [
+            ("javascript:alert(1)", "about:blank"),
+            ("JAVASCRIPT:alert(1) 1x", "about:blank 1x"),
+            (
+                "javascript:alert(1) 1x, https://example.com/ok.png 2x",
+                "about:blank 1x, https://example.com/ok.png 2x",
+            ),
+            (
+                "https://example.com/ok.png 480w, vbscript:msgbox(1) 800w",
+                "https://example.com/ok.png 480w, about:blank 800w",
+            ),
+            (
+                "data:text/html,<script>alert(1)</script> 1x, /safe.png 2x",
+                "about:blank 1x, /safe.png 2x",
+            ),
+            (
+                "DATA:image/svg+xml;base64,PHN2Zz4= 1x, JaVaScRiPt:evil() 2x",
+                "about:blank 1x, about:blank 2x",
+            ),
+            (
+                "https://example.com/a.png, javascript:alert(1)",
+                "https://example.com/a.png, about:blank",
+            ),
+            (
+                "javascript:alert(1), https://example.com/a.png 2x",
+                "about:blank, https://example.com/a.png 2x",
+            ),
+            (
+                "  \x00javascript:alert(1) 1x, /ok.png 2x",
+                "  about:blank 1x, /ok.png 2x",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let res = sanitize_srcset_attr(input);
+            assert_eq!(
+                res.as_ref(),
+                expected,
+                "unexpected sanitization for srcset {input:?}"
             );
         }
     }

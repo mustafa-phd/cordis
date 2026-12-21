@@ -498,6 +498,18 @@ pub struct ConditionalBranch {
     pub ops: Vec<IrOp>,
 }
 
+/// Runtime sanitization strategy applied to a dynamic HTML attribute value
+/// before HTML attribute escaping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttrSanitizer {
+    /// Plain HTML attribute escaping (`escape_attr`) with no URL validation.
+    Plain,
+    /// Single-URL scheme allowlist (`sanitize_url_attr`) followed by `escape_attr`.
+    Url,
+    /// Comma-separated `srcset` candidate URL validation (`sanitize_srcset_attr`) followed by `escape_attr`.
+    Srcset,
+}
+
 /// Flat pre-compiled IR instruction for a `.cordis` / `.astro` template.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IrOp {
@@ -508,15 +520,15 @@ pub enum IrOp {
         expr: BytecodeChunk,
         in_template: bool,
     },
-    /// Dynamic expression in HTML attribute context (escaped via `escape_attr`,
-    /// and validated via `sanitize_url_attr` first when `is_url` is `true`).
+    /// Dynamic expression in HTML attribute context (sanitized according to `sanitizer`
+    /// and then escaped via `escape_attr`).
     AttrExpr {
         name: String,
         expr: BytecodeChunk,
         /// When `true`, `Bool(false)`/`Null` omits the attribute and `Bool(true)` emits a boolean flag.
         standalone: bool,
-        /// When `true`, the runtime value is validated via `sanitize_url_attr` before `escape_attr`.
-        is_url: bool,
+        /// Runtime sanitization strategy applied before `escape_attr`.
+        sanitizer: AttrSanitizer,
     },
     /// Dynamic expression inside `<style>` (escaped via `escape_style`).
     StyleExpr(BytecodeChunk),
@@ -645,10 +657,29 @@ impl CompiledTemplate {
                 match op {
                     IrOp::StaticHtml(_)
                     | IrOp::TextExpr { .. }
-                    | IrOp::AttrExpr { .. }
                     | IrOp::StyleExpr(_)
                     | IrOp::ScriptJsonExpr(_)
                     | IrOp::RawExpr { .. } => {}
+                    IrOp::AttrExpr {
+                        name, sanitizer, ..
+                    } => {
+                        if super::helpers::is_event_handler_attr(name) {
+                            return Err(TemplateError::Codec(format!(
+                                "AttrExpr targets forbidden inline event handler attribute `{name}`"
+                            )));
+                        }
+                        if super::helpers::is_srcdoc_attr(name) {
+                            return Err(TemplateError::Codec(format!(
+                                "AttrExpr targets forbidden attribute `{name}`"
+                            )));
+                        }
+                        let expected = super::helpers::attr_sanitizer(name);
+                        if *sanitizer != expected {
+                            return Err(TemplateError::Codec(format!(
+                                "AttrExpr sanitizer mismatch for attribute `{name}`: expected {expected:?}, got {sanitizer:?}"
+                            )));
+                        }
+                    }
                     IrOp::StyleBlock { ops: nested, .. } => {
                         stack.push((nested, depth + 1));
                     }

@@ -10,8 +10,10 @@ mod helpers;
 mod types;
 
 pub use compiler::TemplateCompiler;
-pub use helpers::is_url_attr;
+pub use helpers::{
+    attr_sanitizer, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr,
+};
 pub use types::{
-    CompiledTemplate, ComponentLibrary, ConditionalBranch, DEFAULT_SLOT, IrOp, PropArg,
-    PropBinding, PropSchema, SlotSchema, TEMPLATE_HASH_DOMAIN, compute_template_hash,
+    AttrSanitizer, CompiledTemplate, ComponentLibrary, ConditionalBranch, DEFAULT_SLOT, IrOp,
+    PropArg, PropBinding, PropSchema, SlotSchema, TEMPLATE_HASH_DOMAIN, compute_template_hash,
 };

@@ -274,7 +274,7 @@ fn raw_text_literal_style_and_json_script_compile_verbatim_and_support_explicit_
 
 #[test]
 fn url_attribute_sanitization_blocks_dangerous_schemes_in_dynamic_and_interpolated_attrs() {
-    use cordis_template::{IrOp, is_url_attr};
+    use cordis_template::{AttrSanitizer, IrOp, is_url_attr};
 
     // O(1) classifier checks
     for attr in [
@@ -312,7 +312,7 @@ fn url_attribute_sanitization_blocks_dangerous_schemes_in_dynamic_and_interpolat
     );
     let compiled = compiler.compile(src).expect("compile URL template");
 
-    // Verify postcard round-trip preserves `is_url` on `IrOp::AttrExpr`
+    // Verify postcard round-trip preserves `sanitizer` on `IrOp::AttrExpr`
     let encoded = compiled.to_postcard().expect("encode");
     let decoded = CompiledTemplate::from_postcard(&encoded).expect("decode");
     assert_eq!(decoded, compiled);
@@ -320,7 +320,7 @@ fn url_attribute_sanitization_blocks_dangerous_schemes_in_dynamic_and_interpolat
         op,
         IrOp::AttrExpr {
             name,
-            is_url: true,
+            sanitizer: AttrSanitizer::Url,
             ..
         } if name == "href"
     )));
@@ -328,7 +328,7 @@ fn url_attribute_sanitization_blocks_dangerous_schemes_in_dynamic_and_interpolat
         op,
         IrOp::AttrExpr {
             name,
-            is_url: false,
+            sanitizer: AttrSanitizer::Plain,
             ..
         } if name == "title"
     )));
@@ -401,6 +401,259 @@ fn url_attribute_sanitization_blocks_dangerous_schemes_in_dynamic_and_interpolat
     assert!(safe_html.contains("<blockquote cite=\"#ref:1\"></blockquote>"));
     assert!(safe_html.contains("<object data=\"?item=1:2\"></object>"));
     assert!(safe_html.contains("<use xlink:href=\"tel:+15551234\" />"));
+}
+
+#[test]
+fn dynamic_event_handlers_and_srcdoc_are_rejected_at_compile_time_while_static_and_components_work()
+{
+    use cordis_template::{
+        AttrSanitizer, ComponentLibrary, TemplateError, attr_sanitizer, is_event_handler_attr,
+        is_srcdoc_attr, is_srcset_attr,
+    };
+
+    // O(1) classifier checks
+    for handler in ["onclick", "OnError", "ONLOAD", "onMouseOver", "onfocus"] {
+        assert!(
+            is_event_handler_attr(handler),
+            "{handler} must be classified as event handler"
+        );
+    }
+    for non_handler in ["", "o", "on", "data-onclick", "class", "srcdoc", "srcset"] {
+        assert!(
+            !is_event_handler_attr(non_handler),
+            "{non_handler} must not be classified as event handler"
+        );
+    }
+    assert!(is_srcdoc_attr("srcdoc"));
+    assert!(is_srcdoc_attr("SRCDOC"));
+    assert!(is_srcdoc_attr("SrcDoc"));
+    assert!(!is_srcdoc_attr("src"));
+    assert!(!is_srcdoc_attr("srcset"));
+
+    assert!(is_srcset_attr("srcset"));
+    assert!(is_srcset_attr("SRCSET"));
+    assert!(is_srcset_attr("SrcSet"));
+    assert!(!is_srcset_attr("src"));
+    assert!(!is_srcset_attr("srcdoc"));
+
+    assert_eq!(attr_sanitizer("href"), AttrSanitizer::Url);
+    assert_eq!(attr_sanitizer("SRCSET"), AttrSanitizer::Srcset);
+    assert_eq!(attr_sanitizer("class"), AttrSanitizer::Plain);
+
+    let compiler = TemplateCompiler::new();
+
+    // 1. Standalone and interpolated on* (mixed ASCII case) and srcdoc fail with TemplateError::Compile + span
+    let rejected_cases = [
+        ("<button onclick={props.x}>Go</button>", "onclick", 17usize),
+        ("<img OnError={props.x} />", "OnError", 14usize),
+        ("<body ONLOAD=\"run({props.x})\"></body>", "ONLOAD", 6usize),
+        (
+            "<div onMouseOver=\"prefix-{props.x}\"></div>",
+            "onMouseOver",
+            5usize,
+        ),
+        ("<iframe srcdoc={props.html}></iframe>", "srcdoc", 16usize),
+        (
+            "<iframe SrcDoc=\"<p>{props.html}</p>\"></iframe>",
+            "SrcDoc",
+            8usize,
+        ),
+        (
+            "<style onload={props.x}>p { color: red; }</style>",
+            "onload",
+            15usize,
+        ),
+        (
+            "<script ONERROR={props.x}>console.log(1)</script>",
+            "ONERROR",
+            17usize,
+        ),
+    ];
+
+    for (src, attr_name, expected_offset) in rejected_cases {
+        let err = compiler
+            .compile(src)
+            .expect_err(&format!("expected compile error for {src}"));
+        match err {
+            TemplateError::Compile { message, span } => {
+                assert!(
+                    message.contains(attr_name),
+                    "expected error for `{attr_name}` to mention attribute name, got: {message}"
+                );
+                assert_eq!(
+                    span.offset, expected_offset,
+                    "expected span offset {expected_offset} for {src}, got {span:?}"
+                );
+                assert_eq!(span.line, 1, "expected span line 1 for {src}, got {span:?}");
+                assert_eq!(
+                    span.column,
+                    expected_offset + 1,
+                    "expected span column {} for {src}, got {span:?}",
+                    expected_offset + 1
+                );
+            }
+            other => panic!("expected TemplateError::Compile for {src}, got {other:?}"),
+        }
+    }
+
+    // 2. Static on* and srcdoc attributes compile and render unchanged
+    let static_tpl = compiler
+        .compile(
+            "<button onclick=\"alert('ok')\">Hi</button><iframe srcdoc=\"<p>static</p>\"></iframe>",
+        )
+        .expect("static on* and srcdoc should compile");
+    let static_html =
+        render_to_string(&static_tpl, &HashMap::new(), &RenderContext::new()).expect("render");
+    assert_eq!(
+        static_html,
+        "<button onclick=\"alert(&#39;ok&#39;)\">Hi</button><iframe srcdoc=\"&lt;p&gt;static&lt;/p&gt;\"></iframe>"
+    );
+
+    // 3. Component prop bindings named onclick / srcdoc continue to work
+    let child_tpl = Arc::new(
+        compiler
+            .compile("<span data-action={props.onclick} data-doc={props.srcdoc}></span>")
+            .expect("compile child"),
+    );
+    let parent_tpl = compiler
+        .compile("<CustomCard onclick={props.action} srcdoc=\"doc-{props.id}\" />")
+        .expect("compile parent component call");
+    let mut lib = ComponentLibrary::new();
+    lib.register("CustomCard", child_tpl);
+    let ctx = RenderContext::new().with_components(Arc::new(lib));
+    let mut props = HashMap::new();
+    props.insert("action".to_owned(), TemplateValue::from("submit"));
+    props.insert("id".to_owned(), TemplateValue::from(42i64));
+    let rendered = render_to_string(&parent_tpl, &props, &ctx).expect("render component");
+    assert_eq!(
+        rendered,
+        "<span data-action=\"submit\" data-doc=\"doc-42\"></span>"
+    );
+}
+
+#[test]
+fn srcset_attribute_sanitization_covers_dynamic_and_interpolated_candidates() {
+    use cordis_template::{AttrSanitizer, IrOp};
+
+    let compiler = TemplateCompiler::new();
+    let src = concat!(
+        "<img srcset={props.direct} />",
+        "<source SRCSET=\"{props.a} 1x, {props.b} 2x, /static.png 3x\" />",
+    );
+    let compiled = compiler.compile(src).expect("compile srcset template");
+
+    // Verify postcard round-trip preserves AttrSanitizer::Srcset on both standalone and interpolated ops
+    let encoded = compiled.to_postcard().expect("encode");
+    let decoded = CompiledTemplate::from_postcard(&encoded).expect("decode");
+    assert_eq!(decoded, compiled);
+    assert!(decoded.ops.iter().any(|op| matches!(
+        op,
+        IrOp::AttrExpr {
+            name,
+            standalone: true,
+            sanitizer: AttrSanitizer::Srcset,
+            ..
+        } if name == "srcset"
+    )));
+    assert!(decoded.ops.iter().any(|op| matches!(
+        op,
+        IrOp::AttrExpr {
+            name,
+            standalone: false,
+            sanitizer: AttrSanitizer::Srcset,
+            ..
+        } if name == "SRCSET"
+    )));
+
+    // 1. Disallowed schemes neutralized to about:blank; valid candidates preserved
+    let mut bad_props = HashMap::new();
+    bad_props.insert(
+        "direct".to_owned(),
+        TemplateValue::from(
+            "javascript:alert(1) 480w, https://cdn.example.com/pic.jpg?a=1&b=2 800w, data:text/html,<script>alert(1)</script> 1200w",
+        ),
+    );
+    bad_props.insert("a".to_owned(), TemplateValue::from("vbscript:msgbox(1)"));
+    bad_props.insert(
+        "b".to_owned(),
+        TemplateValue::from("  \tJaVaScRiPt:alert(2)"),
+    );
+    let bad_html = render_to_string(&decoded, &bad_props, &RenderContext::new()).expect("render");
+    assert_eq!(
+        bad_html,
+        "<img srcset=\"about:blank 480w, https://cdn.example.com/pic.jpg?a=1&amp;b=2 800w, about:blank 1200w\"><source SRCSET=\"about:blank 1x,   \tabout:blank 2x, /static.png 3x\">"
+    );
+
+    // 2. Valid http:, https:, and relative URLs preserved with descriptors and HTML escaping
+    let mut safe_props = HashMap::new();
+    safe_props.insert(
+        "direct".to_owned(),
+        TemplateValue::from(
+            "http://example.com/a.jpg 1x, https://example.com/b.jpg?w=2&h=2 2x, /rel/c.jpg 3x",
+        ),
+    );
+    safe_props.insert(
+        "a".to_owned(),
+        TemplateValue::from("https://cdn.test/1.png"),
+    );
+    safe_props.insert("b".to_owned(), TemplateValue::from("./2.png"));
+    let safe_html = render_to_string(&decoded, &safe_props, &RenderContext::new()).expect("render");
+    assert_eq!(
+        safe_html,
+        "<img srcset=\"http://example.com/a.jpg 1x, https://example.com/b.jpg?w=2&amp;h=2 2x, /rel/c.jpg 3x\"><source SRCSET=\"https://cdn.test/1.png 1x, ./2.png 2x, /static.png 3x\">"
+    );
+}
+
+#[test]
+fn compiled_template_from_postcard_rejects_tampered_attr_expr_invariants() {
+    use cordis_template::{AttrSanitizer, IrOp, TemplateError};
+
+    let compiler = TemplateCompiler::new();
+    let base = compiler
+        .compile("<a href={props.url}>link</a>")
+        .expect("compile base");
+
+    let extract_expr = |tpl: &CompiledTemplate| {
+        tpl.ops
+            .iter()
+            .find_map(|op| match op {
+                IrOp::AttrExpr { expr, .. } => Some(expr.clone()),
+                _ => None,
+            })
+            .expect("base AttrExpr")
+    };
+    let expr = extract_expr(&base);
+
+    let tampered_cases = [
+        ("onclick", AttrSanitizer::Plain),
+        ("OnError", AttrSanitizer::Plain),
+        ("srcdoc", AttrSanitizer::Plain),
+        ("SRCDOC", AttrSanitizer::Url),
+        ("href", AttrSanitizer::Plain),
+        ("HREF", AttrSanitizer::Srcset),
+        ("srcset", AttrSanitizer::Plain),
+        ("SRCSET", AttrSanitizer::Url),
+        ("class", AttrSanitizer::Url),
+        ("title", AttrSanitizer::Srcset),
+    ];
+
+    for (attr_name, bad_sanitizer) in tampered_cases {
+        let mut tampered = base.clone();
+        tampered.ops = vec![IrOp::AttrExpr {
+            name: attr_name.to_owned(),
+            expr: expr.clone(),
+            standalone: true,
+            sanitizer: bad_sanitizer,
+        }];
+        let bytes = tampered.to_postcard().expect("encode tampered");
+        let err = CompiledTemplate::from_postcard(&bytes).expect_err(&format!(
+            "expected from_postcard to reject ({attr_name}, {bad_sanitizer:?})"
+        ));
+        assert!(
+            matches!(err, TemplateError::Codec(_)),
+            "expected TemplateError::Codec for ({attr_name}, {bad_sanitizer:?}), got {err:?}"
+        );
+    }
 }
 
 #[tokio::test]
