@@ -4,12 +4,20 @@
 //!
 //! Port of `@cordisjs/timer`:
 //! - [`CancellationScope`] for automatic cleanup of all timers registered under a scope
+//! - [`CronSchedule`] zero-dependency bitmask cron parser and O(1) UTC next-run calculator
 //! - [`TimerService`] on native targets (`tokio::time`) providing:
 //!   - `timeout` (future) and `timeout_cb` (callback + handle)
 //!   - `interval` (concurrent async stream) and `interval_cb` (callback + handle)
+//!   - `cron_cb` (calendar UTC cron callback + handle)
+//!   - O(1) named timer registry (`named_cron_cb`, `named_cron_expr_cb`, `named_interval_cb`,
+//!     `named_timeout_cb`, `has_named_timer`, `get_named_timer`, `next_run_utc_ms`,
+//!     `cancel_named_timer`, `list_named_timers`, `named_timer_count`)
 //!   - `throttle` (monotonic clock, optional `no_trailing`, re-entrant safe)
 //!   - `debounce` (re-entrant safe)
-//! - Core configuration, error, and scope types compile cleanly on `wasm32-unknown-unknown`.
+//! - Core configuration, cron, error, metadata, and scope types compile cleanly on `wasm32-unknown-unknown`.
+
+pub mod cron;
+pub use cron::{CronError, CronField, CronSchedule};
 
 mod lock {
     use std::sync::PoisonError;
@@ -65,6 +73,89 @@ impl TimerConfig {
         postcard::from_bytes(bytes)
     }
 }
+
+/// Policy controlling how [`TimerService`] handles registering a named timer when a timer
+/// with the same name is already active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictPolicy {
+    /// Reject registration with [`NamedTimerError::AlreadyExists`].
+    #[default]
+    Reject,
+    /// Cancel and replace the existing named timer in O(1) time.
+    Replace,
+}
+
+/// Classification and configuration metadata for a registered named timer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NamedTimerKind {
+    /// One-shot timeout firing after `delay_ms` milliseconds.
+    Timeout { delay_ms: u64 },
+    /// Recurring interval firing every `delay_ms` milliseconds.
+    Interval { delay_ms: u64 },
+    /// Recurring UTC calendar cron job defined by `expression`.
+    Cron { expression: String },
+}
+
+/// Serializable metadata snapshot for an active named timer in [`TimerService`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedTimerInfo {
+    pub name: String,
+    pub kind: NamedTimerKind,
+    /// Next scheduled UTC execution time as Unix epoch milliseconds, if upcoming.
+    pub next_run_utc_ms: Option<i64>,
+}
+
+impl NamedTimerInfo {
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+/// Structured, `serde`-serializable error returned by named timer registration APIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NamedTimerError {
+    /// The owning [`CancellationScope`] has already been disposed.
+    Disposed,
+    /// The supplied timer name was empty.
+    EmptyName,
+    /// A timer with this name is already active and [`ConflictPolicy::Reject`] was specified.
+    AlreadyExists(String),
+    /// The supplied cron expression could not be parsed.
+    InvalidCron(CronError),
+}
+
+impl NamedTimerError {
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+impl From<CronError> for NamedTimerError {
+    fn from(err: CronError) -> Self {
+        Self::InvalidCron(err)
+    }
+}
+
+impl fmt::Display for NamedTimerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disposed => f.write_str("Context has been disposed"),
+            Self::EmptyName => f.write_str("timer name must not be empty"),
+            Self::AlreadyExists(name) => write!(f, "named timer '{name}' already exists"),
+            Self::InvalidCron(err) => write!(f, "invalid cron expression: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for NamedTimerError {}
 
 type DisposeCallback = Box<dyn FnOnce() + Send>;
 
@@ -362,20 +453,137 @@ impl CancellationScope {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::future::{Future, poll_fn};
     use std::pin::pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::task::Poll;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use tokio::sync::{Notify, oneshot};
     use tokio::task::AbortHandle;
     use tokio::time::Instant;
 
+    use crate::cron::{CronSchedule, system_time_to_unix_millis};
     use crate::lock::lock;
-    use crate::{CancellationScope, TimerError};
+    use crate::{
+        CancellationScope, ConflictPolicy, NamedTimerError, NamedTimerInfo, NamedTimerKind,
+        TimerError,
+    };
+
+    const NO_NEXT_RUN: i64 = i64::MIN;
+
+    fn current_utc_ms() -> i64 {
+        system_time_to_unix_millis(SystemTime::now()).unwrap_or(0)
+    }
+
+    fn read_next_run(atom: &AtomicI64) -> Option<i64> {
+        match atom.load(Ordering::Acquire) {
+            NO_NEXT_RUN => None,
+            ms => Some(ms),
+        }
+    }
+
+    fn duration_to_ms_u64(delay: Duration) -> u64 {
+        u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn add_delay_utc_ms(base_utc_ms: i64, delay: Duration) -> Option<i64> {
+        let delta = i64::try_from(delay.as_millis()).ok()?;
+        base_utc_ms.checked_add(delta)
+    }
+
+    struct NamedTimerEntry {
+        generation: u64,
+        kind: NamedTimerKind,
+        next_run_utc_ms: Arc<AtomicI64>,
+        abort: Option<AbortHandle>,
+        disposer_id: Option<u64>,
+    }
+
+    #[derive(Default)]
+    struct NamedTimerRegistry {
+        next_generation: u64,
+        entries: HashMap<String, NamedTimerEntry>,
+    }
+
+    fn cleanup_named_entry(scope: &CancellationScope, entry: NamedTimerEntry) {
+        if let Some(abort) = entry.abort {
+            abort.abort();
+        }
+        if let Some(id) = entry.disposer_id {
+            scope.remove_disposer(id);
+        }
+    }
+
+    fn spawn_cron_task<F>(
+        scope: CancellationScope,
+        schedule: CronSchedule,
+        start_utc_ms: i64,
+        next_run_atom: Option<Arc<AtomicI64>>,
+        callback: F,
+    ) -> AbortHandle
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let cb = Arc::new(callback);
+        let mut anchor_instant = Instant::now();
+        let join = tokio::spawn(async move {
+            let Some(mut next_run_ms) = schedule.next_utc_millis_after(start_utc_ms) else {
+                if let Some(ref atom) = next_run_atom {
+                    atom.store(NO_NEXT_RUN, Ordering::Release);
+                }
+                return;
+            };
+            let mut virtual_base_ms = start_utc_ms;
+
+            loop {
+                let wall_ms = current_utc_ms();
+                let now_ms = if wall_ms > virtual_base_ms {
+                    anchor_instant = Instant::now();
+                    wall_ms
+                } else {
+                    virtual_base_ms
+                };
+                if now_ms < next_run_ms {
+                    let wait_ms = (next_run_ms - now_ms) as u64;
+                    let deadline = anchor_instant + Duration::from_millis(wait_ms);
+                    tokio::time::sleep_until(deadline).await;
+                    anchor_instant = deadline;
+                }
+                if scope.is_disposed() {
+                    break;
+                }
+                let fired_at_ms = next_run_ms;
+                let wall_after = current_utc_ms();
+                let advance_base = if wall_after > fired_at_ms {
+                    anchor_instant = Instant::now();
+                    wall_after
+                } else {
+                    fired_at_ms
+                };
+                match schedule.next_utc_millis_after(advance_base) {
+                    Some(upcoming) => {
+                        next_run_ms = upcoming;
+                        virtual_base_ms = advance_base;
+                        if let Some(ref atom) = next_run_atom {
+                            atom.store(upcoming, Ordering::Release);
+                        }
+                    }
+                    None => {
+                        if let Some(ref atom) = next_run_atom {
+                            atom.store(NO_NEXT_RUN, Ordering::Release);
+                        }
+                        cb();
+                        break;
+                    }
+                }
+                cb();
+            }
+        });
+        join.abort_handle()
+    }
 
     fn normalize_interval_delay(delay: Duration) -> Duration {
         if delay.is_zero() {
@@ -411,15 +619,19 @@ mod native {
         disposer_id: Option<u64>,
     }
 
-    /// Scoped timer service backed by `tokio::time`.
+    /// Scoped timer service backed by `tokio::time` with an O(1) named timer registry.
     #[derive(Clone)]
     pub struct TimerService {
         scope: CancellationScope,
+        registry: Arc<Mutex<NamedTimerRegistry>>,
     }
 
     impl TimerService {
         pub fn new(scope: CancellationScope) -> Self {
-            Self { scope }
+            Self {
+                scope,
+                registry: Arc::new(Mutex::new(NamedTimerRegistry::default())),
+            }
         }
 
         pub fn scope(&self) -> &CancellationScope {
@@ -601,6 +813,349 @@ mod native {
             F: Fn(A) + Send + Sync + 'static,
         {
             Scheduled::new_debounce(self.scope.clone(), delay, Arc::new(callback))
+        }
+
+        /// Invoke `callback` repeatedly according to a UTC [`CronSchedule`], returning a
+        /// [`TimerHandle`] that cancels it.
+        pub fn cron_cb<F>(&self, schedule: &CronSchedule, callback: F) -> TimerHandle
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+            if self.scope.is_disposed() {
+                return TimerHandle::new(|| {});
+            }
+
+            let start_utc_ms = current_utc_ms();
+            let abort = spawn_cron_task(
+                self.scope.clone(),
+                schedule.clone(),
+                start_utc_ms,
+                None,
+                callback,
+            );
+            let abort_scope = abort.clone();
+            let disposer_id = self.scope.on_dispose(move || {
+                abort_scope.abort();
+            });
+
+            let scope_handle = self.scope.clone();
+            TimerHandle::new(move || {
+                abort.abort();
+                if let Some(id) = disposer_id {
+                    scope_handle.remove_disposer(id);
+                }
+            })
+        }
+
+        /// Register a named recurring UTC cron job in the O(1) registry.
+        pub fn named_cron_cb<F>(
+            &self,
+            name: impl Into<String>,
+            schedule: CronSchedule,
+            policy: ConflictPolicy,
+            callback: F,
+        ) -> Result<TimerHandle, NamedTimerError>
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+            let name = name.into();
+            let start_utc_ms = current_utc_ms();
+            let initial_next_run = schedule.next_utc_millis_after(start_utc_ms);
+            let kind = NamedTimerKind::Cron {
+                expression: schedule.expression().to_owned(),
+            };
+            let (generation, next_run_atom) =
+                self.reserve_named_slot(name.clone(), kind, initial_next_run, policy)?;
+
+            let abort = spawn_cron_task(
+                self.scope.clone(),
+                schedule,
+                start_utc_ms,
+                Some(next_run_atom),
+                callback,
+            );
+            self.finalize_named_slot(name, generation, abort)
+        }
+
+        /// Parse `expr` as a [`CronSchedule`] and register a named recurring UTC cron job.
+        pub fn named_cron_expr_cb<F>(
+            &self,
+            name: impl Into<String>,
+            expr: &str,
+            policy: ConflictPolicy,
+            callback: F,
+        ) -> Result<TimerHandle, NamedTimerError>
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+            let schedule = CronSchedule::parse(expr)?;
+            self.named_cron_cb(name, schedule, policy, callback)
+        }
+
+        /// Register a named recurring interval timer in the O(1) registry.
+        pub fn named_interval_cb<F>(
+            &self,
+            name: impl Into<String>,
+            delay: Duration,
+            policy: ConflictPolicy,
+            callback: F,
+        ) -> Result<TimerHandle, NamedTimerError>
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+            let name = name.into();
+            let delay = normalize_interval_delay(delay);
+            let delay_ms = duration_to_ms_u64(delay);
+            let start_utc_ms = current_utc_ms();
+            let initial_next_run = add_delay_utc_ms(start_utc_ms, delay);
+            let kind = NamedTimerKind::Interval { delay_ms };
+            let (generation, next_run_atom) =
+                self.reserve_named_slot(name.clone(), kind, initial_next_run, policy)?;
+
+            let cb = Arc::new(callback);
+            let scope = self.scope.clone();
+            let start = Instant::now() + delay;
+            let join = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval_at(start, delay);
+                let mut scheduled_ms = initial_next_run;
+                loop {
+                    ticker.tick().await;
+                    if scope.is_disposed() {
+                        break;
+                    }
+                    let base = scheduled_ms
+                        .map(|ms| current_utc_ms().max(ms))
+                        .unwrap_or_else(current_utc_ms);
+                    scheduled_ms = add_delay_utc_ms(base, delay);
+                    next_run_atom.store(scheduled_ms.unwrap_or(NO_NEXT_RUN), Ordering::Release);
+                    cb();
+                }
+            });
+
+            self.finalize_named_slot(name, generation, join.abort_handle())
+        }
+
+        /// Register a named one-shot timeout timer in the O(1) registry.
+        ///
+        /// Once the timeout fires, its registry entry and scope disposer are automatically removed.
+        pub fn named_timeout_cb<F>(
+            &self,
+            name: impl Into<String>,
+            delay: Duration,
+            policy: ConflictPolicy,
+            callback: F,
+        ) -> Result<TimerHandle, NamedTimerError>
+        where
+            F: FnOnce() + Send + 'static,
+        {
+            let name = name.into();
+            let delay_ms = duration_to_ms_u64(delay);
+            let initial_next_run = add_delay_utc_ms(current_utc_ms(), delay);
+            let kind = NamedTimerKind::Timeout { delay_ms };
+            let (generation, _next_run_atom) =
+                self.reserve_named_slot(name.clone(), kind, initial_next_run, policy)?;
+
+            let cb = Arc::new(Mutex::new(Some(callback)));
+            let scope = self.scope.clone();
+            let reg_task = Arc::clone(&self.registry);
+            let name_task = name.clone();
+            let deadline = Instant::now() + delay;
+            let join = tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                let disposer_id = {
+                    let mut reg = lock(&reg_task);
+                    if let Some(entry) = reg.entries.get(&name_task)
+                        && entry.generation == generation
+                    {
+                        reg.entries.remove(&name_task).and_then(|e| e.disposer_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(id) = disposer_id {
+                    scope.remove_disposer(id);
+                }
+                if scope.is_disposed() {
+                    return;
+                }
+                if let Some(f) = lock(&cb).take() {
+                    f();
+                }
+            });
+
+            self.finalize_named_slot(name, generation, join.abort_handle())
+        }
+
+        /// Returns `true` if a named timer with `name` is currently active in O(1) time.
+        pub fn has_named_timer(&self, name: &str) -> bool {
+            lock(&self.registry).entries.contains_key(name)
+        }
+
+        /// Looks up metadata for an active named timer in O(1) time.
+        pub fn get_named_timer(&self, name: &str) -> Option<NamedTimerInfo> {
+            let reg = lock(&self.registry);
+            let entry = reg.entries.get(name)?;
+            Some(NamedTimerInfo {
+                name: name.to_owned(),
+                kind: entry.kind.clone(),
+                next_run_utc_ms: read_next_run(&entry.next_run_utc_ms),
+            })
+        }
+
+        /// Returns the next scheduled UTC execution time (in Unix epoch milliseconds)
+        /// for `name` in O(1) time.
+        pub fn next_run_utc_ms(&self, name: &str) -> Option<i64> {
+            let reg = lock(&self.registry);
+            let entry = reg.entries.get(name)?;
+            read_next_run(&entry.next_run_utc_ms)
+        }
+
+        /// Cancels an active named timer in O(1) time, aborting its task and removing its
+        /// scope disposer. Returns `true` if a timer with `name` existed.
+        pub fn cancel_named_timer(&self, name: &str) -> bool {
+            let removed = lock(&self.registry).entries.remove(name);
+            if let Some(entry) = removed {
+                cleanup_named_entry(&self.scope, entry);
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Returns the number of currently active named timers in O(1) time.
+        pub fn named_timer_count(&self) -> usize {
+            lock(&self.registry).entries.len()
+        }
+
+        /// Returns metadata snapshots for all currently active named timers.
+        pub fn list_named_timers(&self) -> Vec<NamedTimerInfo> {
+            let reg = lock(&self.registry);
+            reg.entries
+                .iter()
+                .map(|(name, entry)| NamedTimerInfo {
+                    name: name.clone(),
+                    kind: entry.kind.clone(),
+                    next_run_utc_ms: read_next_run(&entry.next_run_utc_ms),
+                })
+                .collect()
+        }
+
+        fn reserve_named_slot(
+            &self,
+            name: String,
+            kind: NamedTimerKind,
+            initial_next_run_ms: Option<i64>,
+            policy: ConflictPolicy,
+        ) -> Result<(u64, Arc<AtomicI64>), NamedTimerError> {
+            if name.is_empty() {
+                return Err(NamedTimerError::EmptyName);
+            }
+            if self.scope.is_disposed() {
+                return Err(NamedTimerError::Disposed);
+            }
+
+            let (generation, next_run_atom, old_entry) = {
+                let mut reg = lock(&self.registry);
+                if self.scope.is_disposed() {
+                    return Err(NamedTimerError::Disposed);
+                }
+                if reg.entries.contains_key(&name) && policy == ConflictPolicy::Reject {
+                    return Err(NamedTimerError::AlreadyExists(name));
+                }
+                reg.next_generation = match reg.next_generation.wrapping_add(1) {
+                    0 => 1,
+                    next => next,
+                };
+                let generation = reg.next_generation;
+                let next_run_atom =
+                    Arc::new(AtomicI64::new(initial_next_run_ms.unwrap_or(NO_NEXT_RUN)));
+                let old_entry = reg.entries.insert(
+                    name,
+                    NamedTimerEntry {
+                        generation,
+                        kind,
+                        next_run_utc_ms: Arc::clone(&next_run_atom),
+                        abort: None,
+                        disposer_id: None,
+                    },
+                );
+                (generation, next_run_atom, old_entry)
+            };
+
+            if let Some(old) = old_entry {
+                cleanup_named_entry(&self.scope, old);
+            }
+
+            Ok((generation, next_run_atom))
+        }
+
+        fn finalize_named_slot(
+            &self,
+            name: String,
+            generation: u64,
+            abort: AbortHandle,
+        ) -> Result<TimerHandle, NamedTimerError> {
+            let reg_dispose = Arc::clone(&self.registry);
+            let name_dispose = name.clone();
+            let abort_dispose = abort.clone();
+            let disposer_id = self.scope.on_dispose(move || {
+                abort_dispose.abort();
+                let mut reg = lock(&reg_dispose);
+                if let Some(entry) = reg.entries.get(&name_dispose)
+                    && entry.generation == generation
+                {
+                    reg.entries.remove(&name_dispose);
+                }
+            });
+
+            let Some(disposer_id) = disposer_id else {
+                let mut reg = lock(&self.registry);
+                if let Some(entry) = reg.entries.get(&name)
+                    && entry.generation == generation
+                {
+                    reg.entries.remove(&name);
+                }
+                drop(reg);
+                abort.abort();
+                return Err(NamedTimerError::Disposed);
+            };
+
+            let still_active = {
+                let mut reg = lock(&self.registry);
+                if let Some(entry) = reg.entries.get_mut(&name)
+                    && entry.generation == generation
+                {
+                    entry.abort = Some(abort.clone());
+                    entry.disposer_id = Some(disposer_id);
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if !still_active {
+                abort.abort();
+                self.scope.remove_disposer(disposer_id);
+                return Ok(TimerHandle::new(|| {}));
+            }
+
+            let reg_handle = Arc::clone(&self.registry);
+            let scope_handle = self.scope.clone();
+            Ok(TimerHandle::new(move || {
+                let removed = {
+                    let mut reg = lock(&reg_handle);
+                    if let Some(entry) = reg.entries.get(&name)
+                        && entry.generation == generation
+                    {
+                        reg.entries.remove(&name)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    cleanup_named_entry(&scope_handle, entry);
+                }
+            }))
         }
     }
 
@@ -1362,6 +1917,74 @@ mod native {
 
             assert_eq!(fired.load(Ordering::Acquire), ITERATIONS);
             assert_eq!(scope.disposer_count(), 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn named_timer_replace_cancel_and_oneshot_leave_zero_leaked_disposers() {
+            let scope = CancellationScope::new();
+            let timer = TimerService::new(scope.clone());
+
+            // Register and replace 200 times under the same name.
+            for _ in 0..200 {
+                timer
+                    .named_interval_cb(
+                        "hot-reload",
+                        Duration::from_secs(60),
+                        ConflictPolicy::Replace,
+                        || {},
+                    )
+                    .unwrap();
+                assert_eq!(scope.disposer_count(), 1);
+                assert_eq!(timer.named_timer_count(), 1);
+            }
+
+            // Cancel by name removes disposer and entry in O(1).
+            assert!(timer.cancel_named_timer("hot-reload"));
+            assert_eq!(scope.disposer_count(), 0);
+            assert_eq!(timer.named_timer_count(), 0);
+            assert!(
+                scope.slab_slot_count() <= 2,
+                "disposer slab should reuse slots (got {})",
+                scope.slab_slot_count()
+            );
+
+            // One-shot named timeout auto-cleans both registry entry and scope disposer.
+            let done = Arc::new(Notify::new());
+            let done_cb = Arc::clone(&done);
+            timer
+                .named_timeout_cb(
+                    "oneshot",
+                    Duration::from_millis(50),
+                    ConflictPolicy::Reject,
+                    move || {
+                        done_cb.notify_one();
+                    },
+                )
+                .unwrap();
+            assert_eq!(scope.disposer_count(), 1);
+            tokio::time::advance(Duration::from_millis(50)).await;
+            done.notified().await;
+            assert_eq!(scope.disposer_count(), 0);
+            assert_eq!(timer.named_timer_count(), 0);
+
+            // Scope disposal clears all active named timers and disposers.
+            timer
+                .named_cron_expr_cb("daily", "@daily", ConflictPolicy::Reject, || {})
+                .unwrap();
+            timer
+                .named_interval_cb(
+                    "poll",
+                    Duration::from_secs(5),
+                    ConflictPolicy::Reject,
+                    || {},
+                )
+                .unwrap();
+            assert_eq!(scope.disposer_count(), 2);
+            assert_eq!(timer.named_timer_count(), 2);
+
+            scope.dispose();
+            assert_eq!(scope.disposer_count(), 0);
+            assert_eq!(timer.named_timer_count(), 0);
         }
     }
 }
