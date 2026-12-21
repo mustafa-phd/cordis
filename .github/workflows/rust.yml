@@ -91,3 +91,27 @@ jobs:
       - name: Example WASM Plugin Test
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
+
+      - name: Example Rust Server Format Check
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo fmt --manifest-path examples/rust-server/Cargo.toml -- --check
+
+      - name: Example Rust Server Clippy
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked --manifest-path examples/rust-server/Cargo.toml --all-targets -- -D warnings
+
+      - name: Example Rust Server Test
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo test --locked --manifest-path examples/rust-server/Cargo.toml --all-targets
+
+      - name: Example Wasmtime Plugin Format Check
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo fmt --manifest-path examples/wasmtime-plugin/Cargo.toml -- --check
+
+      - name: Example Wasmtime Plugin Clippy
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -- -D warnings
+
+      - name: Example Wasmtime Plugin Test
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo test --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
