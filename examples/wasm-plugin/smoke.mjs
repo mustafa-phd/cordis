@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,14 +7,12 @@ import { fileURLToPath } from 'node:url'
 const pluginDir = dirname(fileURLToPath(import.meta.url))
 const entryPath = join(pluginDir, 'pkg', 'cordis_example_wasm_plugin.js')
 
-if (!existsSync(entryPath)) {
-  const build = spawnSync(process.execPath, [join(pluginDir, 'build.mjs')], {
-    cwd: pluginDir,
-    stdio: 'inherit',
-  })
-  if (build.error) throw build.error
-  if (build.status !== 0) process.exit(build.status ?? 1)
-}
+const build = spawnSync(process.execPath, [join(pluginDir, 'build.mjs')], {
+  cwd: pluginDir,
+  stdio: 'inherit',
+})
+if (build.error) throw build.error
+if (build.status !== 0) process.exit(build.status ?? 1)
 
 const require = createRequire(import.meta.url)
 const wasm = require(entryPath)
