@@ -26,7 +26,8 @@ use crate::builtin_registry::{
     BuiltinServiceContext, WasmRpcBridges, build_builtin_components, register_wasm_rpc_bridges,
 };
 use crate::config::{
-    SignalKind, WorkerConfig, find_wasm_sidecar_manifest, load_wasm_manifest_file,
+    DEFAULT_WASM_BUILD_TARGET, SignalKind, WorkerConfig, find_wasm_sidecar_manifest,
+    load_wasm_manifest_file,
 };
 use crate::ipc::async_io::{into_message_stream, read_frame, write_frame};
 use crate::ipc::{
@@ -202,10 +203,24 @@ impl NativeRuntime {
                         .compile_file_with_manifest_async(&resolved, &manifest)
                         .await
                         .map_err(|err| {
-                            io_err(
-                                std::io::ErrorKind::InvalidInput,
-                                format!("failed to compile --wasm plugin {specifier:?}: {err}"),
-                            )
+                            let msg =
+                                format!("failed to compile --wasm plugin {specifier:?}: {err}");
+                            if matches!(
+                                &err,
+                                cordis_wasm_host::WasmHostError::Io { source, .. }
+                                    if source.kind() == std::io::ErrorKind::NotFound
+                            ) || is_not_found_message(&err.to_string().to_ascii_lowercase())
+                            {
+                                startup_io_err(
+                                    std::io::ErrorKind::NotFound,
+                                    StartupErrorKind::MissingWasmPlugin {
+                                        path: specifier.clone(),
+                                    },
+                                    msg,
+                                )
+                            } else {
+                                io_err(std::io::ErrorKind::InvalidInput, msg)
+                            }
                         });
                     CompiledPreload {
                         idx,
@@ -325,9 +340,12 @@ impl NativeRuntime {
                 rpc_bridges.dispose();
                 let detail = err.to_string();
                 let kind = classify_io_error_kind(&detail, std::io::ErrorKind::InvalidInput);
-                return Err(io_err(
+                let msg = format!("failed to load config {:?}: {detail}", config.path);
+                return Err(classify_config_startup_error(
                     kind,
-                    format!("failed to load config {:?}: {detail}", config.path),
+                    &config.path,
+                    &detail,
+                    msg,
                 ));
             }
         };
@@ -338,9 +356,12 @@ impl NativeRuntime {
             rpc_bridges.dispose();
             let detail = err.to_string();
             let kind = classify_io_error_kind(&detail, std::io::ErrorKind::InvalidInput);
-            return Err(io_err(
+            let msg = format!("failed to settle config {:?}: {detail}", config.path);
+            return Err(classify_config_startup_error(
                 kind,
-                format!("failed to settle config {:?}: {detail}", config.path),
+                &config.path,
+                &detail,
+                msg,
             ));
         }
 
@@ -874,7 +895,20 @@ pub async fn run_supervised_worker(
     socket_path: &Path,
     max_frame_size: usize,
 ) -> Result<i32, IpcError> {
-    let stream = UnixStream::connect(socket_path).await?;
+    let stream = UnixStream::connect(socket_path).await.map_err(|err| {
+        let io_kind = err.kind();
+        let detail = format!(
+            "failed to connect to supervisor IPC socket {}: {err}",
+            socket_path.display()
+        );
+        startup_io_err(
+            io_kind,
+            StartupErrorKind::IpcSocket {
+                detail: detail.clone(),
+            },
+            detail,
+        )
+    })?;
     let (mut reader, mut writer) = stream.into_split();
 
     let bootstrap = match read_frame(&mut reader, max_frame_size).await? {
@@ -990,6 +1024,108 @@ pub async fn run_supervised_worker_default(socket_path: &Path) -> Result<i32, Ip
     run_supervised_worker(socket_path, DEFAULT_MAX_FRAME_SIZE).await
 }
 
+/// Structured startup error classification attached to [`IpcError::Io`] so
+/// [`format_startup_error`] emits accurate recovery hints without guessing from generic
+/// `io::ErrorKind::NotFound`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupErrorKind {
+    MissingConfig { path: String },
+    MissingWasmPlugin { path: String },
+    MissingManifest { path: String },
+    IpcSocket { detail: String },
+    ConfigLoad { path: String },
+}
+
+/// Structured startup error payload wrapped inside `std::io::Error` (and thus `IpcError::Io`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupError {
+    pub kind: StartupErrorKind,
+    pub message: String,
+}
+
+impl StartupError {
+    /// Creates a new [`StartupError`] and wraps it in an [`IpcError::Io`].
+    pub fn into_ipc_error(self, io_kind: std::io::ErrorKind) -> IpcError {
+        IpcError::Io(std::io::Error::new(io_kind, self))
+    }
+}
+
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StartupError {}
+
+fn startup_io_err(
+    io_kind: std::io::ErrorKind,
+    kind: StartupErrorKind,
+    message: impl Into<String>,
+) -> IpcError {
+    StartupError {
+        kind,
+        message: message.into(),
+    }
+    .into_ipc_error(io_kind)
+}
+
+fn classify_config_startup_error(
+    io_kind: std::io::ErrorKind,
+    config_path: &str,
+    detail: &str,
+    msg: String,
+) -> IpcError {
+    let lower = detail.to_ascii_lowercase();
+    if io_kind == std::io::ErrorKind::NotFound || is_not_found_message(&lower) {
+        if let Some(wasm_path) = extract_wasm_path_from_error(detail) {
+            return startup_io_err(
+                std::io::ErrorKind::NotFound,
+                StartupErrorKind::MissingWasmPlugin { path: wasm_path },
+                msg,
+            );
+        }
+        if lower.contains("manifest") {
+            return startup_io_err(
+                std::io::ErrorKind::NotFound,
+                StartupErrorKind::MissingManifest {
+                    path: config_path.to_string(),
+                },
+                msg,
+            );
+        }
+        return startup_io_err(
+            std::io::ErrorKind::NotFound,
+            StartupErrorKind::MissingConfig {
+                path: config_path.to_string(),
+            },
+            msg,
+        );
+    }
+    startup_io_err(
+        io_kind,
+        StartupErrorKind::ConfigLoad {
+            path: config_path.to_string(),
+        },
+        msg,
+    )
+}
+
+fn extract_wasm_path_from_error(detail: &str) -> Option<String> {
+    for raw in detail.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ':' | ';' | '(' | ')' | '[' | ']'
+            )
+        });
+        if cleaned.to_ascii_lowercase().ends_with(".wasm") {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
 fn io_err(kind: std::io::ErrorKind, message: impl Into<String>) -> IpcError {
     IpcError::Io(std::io::Error::new(kind, message.into()))
 }
@@ -1027,6 +1163,36 @@ fn is_permission_denied_message(lower: &str) -> bool {
     lower.contains("permission denied") || lower.contains("eacces")
 }
 
+fn push_missing_config_hint(out: &mut String, target: Option<&str>) {
+    match target {
+        Some(path) => out.push_str(&format!(
+            "\nhint: configuration file \"{path}\" was not found."
+        )),
+        None => out.push_str("\nhint: configuration file was not found."),
+    }
+    out.push_str(
+        "\n  - Run `create-cordis` to scaffold a new project\n  - Pass an explicit config path: `cordis run <path/to/cordis.yml>`\n  - Run `cordis doctor` to diagnose your workspace",
+    );
+}
+
+fn push_missing_wasm_hint(out: &mut String, wasm_path: &str) {
+    out.push_str(&format!(
+        "\nhint: WebAssembly plugin \"{wasm_path}\" was not found.\n  - Verify the `.wasm` plugin path in your config or `--wasm` flag\n  - Build the plugin component for `{DEFAULT_WASM_BUILD_TARGET}` (`cargo build --target {DEFAULT_WASM_BUILD_TARGET}`)\n  - Run `cordis doctor` to diagnose plugin paths and artifacts"
+    ));
+}
+
+fn push_missing_manifest_hint(out: &mut String, manifest_path: &str) {
+    out.push_str(&format!(
+        "\nhint: WASM plugin manifest \"{manifest_path}\" was not found.\n  - Verify the `--wasm-manifest` path or sidecar `.manifest.postcard` file\n  - Run `cordis doctor` to diagnose plugin manifests"
+    ));
+}
+
+fn push_ipc_socket_hint(out: &mut String) {
+    out.push_str(
+        "\nhint: failed to communicate over the supervisor/worker IPC socket.\n  - Verify `TMPDIR` is writable and not cleared while Cordis is starting\n  - Run `cordis doctor` to verify IPC temp directory permissions",
+    );
+}
+
 /// Formats a CLI startup or worker error with concise, actionable next-step recovery hints.
 pub fn format_startup_error(prefix: &str, err: &IpcError, config_path: Option<&str>) -> String {
     let message = err.to_string();
@@ -1038,20 +1204,57 @@ pub fn format_startup_error(prefix: &str, err: &IpcError, config_path: Option<&s
 
     let mut out = format!("{prefix}: {message}");
 
+    // Prefer structured StartupError context when attached to IpcError::Io.
+    if let IpcError::Io(io) = err
+        && let Some(startup) = io.get_ref().and_then(|e| e.downcast_ref::<StartupError>())
+    {
+        match &startup.kind {
+            StartupErrorKind::MissingWasmPlugin { path } => {
+                push_missing_wasm_hint(&mut out, path);
+                return out;
+            }
+            StartupErrorKind::MissingManifest { path } => {
+                push_missing_manifest_hint(&mut out, path);
+                return out;
+            }
+            StartupErrorKind::MissingConfig { path } => {
+                push_missing_config_hint(&mut out, Some(path.as_str()));
+                return out;
+            }
+            StartupErrorKind::IpcSocket { .. } => {
+                push_ipc_socket_hint(&mut out);
+                return out;
+            }
+            StartupErrorKind::ConfigLoad { path } => {
+                if io_kind == Some(std::io::ErrorKind::AddrInUse) || is_addr_in_use_message(&lower)
+                {
+                    out.push_str(
+                        "\nhint: the configured port is already in use.\n  - Stop the process using that port or choose a different port in your config\n  - Configure `max_port` to allow automatic port fallback\n  - Run `cordis doctor` to inspect your environment",
+                    );
+                } else {
+                    out.push_str(&format!(
+                        "\nhint: run `cordis check {path}` or `cordis doctor` to validate configuration syntax and plugin paths."
+                    ));
+                }
+                return out;
+            }
+        }
+    }
+
     if io_kind == Some(std::io::ErrorKind::AddrInUse) || is_addr_in_use_message(&lower) {
         out.push_str(
             "\nhint: the configured port is already in use.\n  - Stop the process using that port or choose a different port in your config\n  - Configure `max_port` to allow automatic port fallback\n  - Run `cordis doctor` to inspect your environment",
         );
     } else if io_kind == Some(std::io::ErrorKind::NotFound) || is_not_found_message(&lower) {
-        match config_path {
-            Some(target) => out.push_str(&format!(
-                "\nhint: configuration file \"{target}\" was not found."
-            )),
-            None => out.push_str("\nhint: configuration file was not found."),
+        if let Some(wasm_path) = extract_wasm_path_from_error(&message) {
+            push_missing_wasm_hint(&mut out, &wasm_path);
+        } else if lower.contains("manifest") {
+            push_missing_manifest_hint(&mut out, config_path.unwrap_or("<manifest>"));
+        } else if lower.contains("socket") {
+            push_ipc_socket_hint(&mut out);
+        } else {
+            push_missing_config_hint(&mut out, config_path);
         }
-        out.push_str(
-            "\n  - Run `create-cordis` to scaffold a new project\n  - Pass an explicit config path: `cordis run <path/to/cordis.yml>`\n  - Run `cordis doctor` to diagnose your workspace",
-        );
     } else if io_kind == Some(std::io::ErrorKind::PermissionDenied)
         || is_permission_denied_message(&lower)
     {
@@ -1161,11 +1364,33 @@ fn resolve_preload_manifest(
 ) -> Result<WasmPluginManifest, IpcError> {
     let mut manifest = if let Some(explicit) = explicit_manifest {
         let manifest_path = resolve_wasm_plugin_path(explicit, workspace_root)?;
-        load_wasm_manifest_file(&manifest_path)
-            .map_err(|err| io_err(std::io::ErrorKind::InvalidInput, err))?
+        load_wasm_manifest_file(&manifest_path).map_err(|err| {
+            if is_not_found_message(&err.to_ascii_lowercase()) {
+                startup_io_err(
+                    std::io::ErrorKind::NotFound,
+                    StartupErrorKind::MissingManifest {
+                        path: explicit.to_string(),
+                    },
+                    err,
+                )
+            } else {
+                io_err(std::io::ErrorKind::InvalidInput, err)
+            }
+        })?
     } else if let Some(sidecar_path) = find_wasm_sidecar_manifest(resolved_wasm_path) {
-        load_wasm_manifest_file(&sidecar_path)
-            .map_err(|err| io_err(std::io::ErrorKind::InvalidInput, err))?
+        load_wasm_manifest_file(&sidecar_path).map_err(|err| {
+            if is_not_found_message(&err.to_ascii_lowercase()) {
+                startup_io_err(
+                    std::io::ErrorKind::NotFound,
+                    StartupErrorKind::MissingManifest {
+                        path: sidecar_path.display().to_string(),
+                    },
+                    err,
+                )
+            } else {
+                io_err(std::io::ErrorKind::InvalidInput, err)
+            }
+        })?
     } else {
         let stem = resolved_wasm_path
             .file_stem()

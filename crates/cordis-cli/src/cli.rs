@@ -72,11 +72,13 @@ pub struct DevOptions {
     pub env: EnvLoadOptions,
 }
 
-/// Resolved options for the `cordis info` command.
+/// Resolved options for the `cordis info [path]` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InfoOptions {
     pub config_path: String,
     pub log_level: Option<String>,
+    pub env: EnvLoadOptions,
+    pub json: bool,
 }
 
 /// Resolved options for the `cordis check [path]` command.
@@ -85,6 +87,7 @@ pub struct CheckOptions {
     pub path: String,
     pub extra_plugins: Vec<String>,
     pub env: EnvLoadOptions,
+    pub json: bool,
 }
 
 /// Resolved options for the `cordis doctor [path]` command.
@@ -96,6 +99,7 @@ pub struct DoctorOptions {
     pub allow_unsigned_wasm: bool,
     pub trust_keys: Vec<String>,
     pub ledgers: Vec<String>,
+    pub json: bool,
 }
 
 /// Resolved options for the `cordis keygen` command.
@@ -178,6 +182,31 @@ fn register_env_options(cmd: &CommandHandle) {
         OptionConfig::default(),
     )
     .expect("--no-env option should register");
+}
+
+fn register_wasm_option(cmd: &CommandHandle) {
+    cmd.option(
+        "--wasm [...path:string]",
+        "Preload a WebAssembly (.wasm) plugin module (repeatable)",
+        OptionConfig::default(),
+    )
+    .expect("--wasm option should register");
+}
+
+fn register_json_option(cmd: &CommandHandle) {
+    cmd.option(
+        "--json",
+        "Emit machine-readable JSON output",
+        OptionConfig::default(),
+    )
+    .expect("--json option should register");
+}
+
+fn extract_json_option(argv: &Argv) -> bool {
+    argv.options
+        .get("json")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn extract_env_options(argv: &Argv) -> Result<EnvLoadOptions, String> {
@@ -346,21 +375,47 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         Ok(None)
     });
 
-    // `cordis info`
+    // `cordis info [path]`
     let info_cmd = cli
         .command(
-            "info",
+            "info [path]",
             "Print runtime environment and configuration summary",
             CommandConfig::default(),
         )
         .expect("info command should register");
+    info_cmd
+        .option(
+            "--log-level [level:log-level]",
+            "Set log verbosity level or target filter (e.g. info, http=debug, db::pool=warn)",
+            OptionConfig::default(),
+        )
+        .expect("--log-level option should register");
+    register_env_options(&info_cmd);
+    register_json_option(&info_cmd);
     let info_slot = Arc::clone(&pending_action);
     let info_config_path = base_config.path.clone();
     let info_log_level = base_config.log_level.clone();
-    info_cmd.action(move |_argv| {
+    info_cmd.action(move |argv| {
+        let config_path = argv
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| info_config_path.clone());
+        let log_level = argv
+            .options
+            .get("logLevel")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| info_log_level.clone());
+        let env = extract_env_options(argv)?;
+        let json = extract_json_option(argv);
         *lock(&info_slot) = Some(CliAction::Info(InfoOptions {
-            config_path: info_config_path.clone(),
-            log_level: info_log_level.clone(),
+            config_path,
+            log_level,
+            env,
+            json,
         }));
         Ok(None)
     });
@@ -373,7 +428,9 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             CommandConfig::default(),
         )
         .expect("check command should register");
+    register_wasm_option(&check_cmd);
     register_env_options(&check_cmd);
+    register_json_option(&check_cmd);
     let check_slot = Arc::clone(&pending_action);
     let check_default_path = base_config.path.clone();
     let check_extra_plugins = base_config.wasm_plugins.clone();
@@ -385,11 +442,17 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| check_default_path.clone());
+        let mut extra_plugins = check_extra_plugins.clone();
+        if let Some(wasm_opt) = argv.options.get("wasm") {
+            extract_wasm_paths(wasm_opt, &mut extra_plugins)?;
+        }
         let env = extract_env_options(argv)?;
+        let json = extract_json_option(argv);
         *lock(&check_slot) = Some(CliAction::Check(CheckOptions {
             path,
-            extra_plugins: check_extra_plugins.clone(),
+            extra_plugins,
             env,
+            json,
         }));
         Ok(None)
     });
@@ -402,6 +465,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             CommandConfig::default(),
         )
         .expect("doctor command should register");
+    register_wasm_option(&doctor_cmd);
     doctor_cmd
         .option(
             "--allow-unsigned-wasm",
@@ -424,6 +488,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         )
         .expect("--ledger option should register");
     register_env_options(&doctor_cmd);
+    register_json_option(&doctor_cmd);
     let doctor_slot = Arc::clone(&pending_action);
     let doctor_default_path = base_config.path.clone();
     let doctor_extra_plugins = base_config.wasm_plugins.clone();
@@ -437,6 +502,10 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| doctor_default_path.clone());
+        let mut extra_plugins = doctor_extra_plugins.clone();
+        if let Some(wasm_opt) = argv.options.get("wasm") {
+            extract_wasm_paths(wasm_opt, &mut extra_plugins)?;
+        }
         let env = extract_env_options(argv)?;
         let allow_unsigned_wasm = argv
             .options
@@ -451,13 +520,15 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         if let Some(opt) = argv.options.get("ledger") {
             extract_string_list(opt, "--ledger", &mut ledgers)?;
         }
+        let json = extract_json_option(argv);
         *lock(&doctor_slot) = Some(CliAction::Doctor(DoctorOptions {
             path,
-            extra_plugins: doctor_extra_plugins.clone(),
+            extra_plugins,
             env,
             allow_unsigned_wasm,
             trust_keys,
             ledgers,
+            json,
         }));
         Ok(None)
     });
@@ -692,13 +763,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--in-process option should register");
-    run_cmd
-        .option(
-            "--wasm [...path:string]",
-            "Preload a WebAssembly (.wasm) plugin module (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--wasm option should register");
+    register_wasm_option(&run_cmd);
     run_cmd
         .option(
             "--wasm-manifest [...path:string]",

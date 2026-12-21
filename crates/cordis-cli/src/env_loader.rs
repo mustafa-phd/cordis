@@ -8,7 +8,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use cordis_env::{
-    EnvConfig, EnvError, EnvMap, EnvValueSource, FileReader, LoadedEnv, load_env_with_config,
+    EnvConfig, EnvError, EnvMap, EnvParseDiagnostic, EnvValueSource, FileReader, LoadedEnv,
+    load_env_with_config,
 };
 
 use crate::config::EnvLoadOptions;
@@ -162,4 +163,44 @@ pub fn extra_env_pairs(loaded: &LoadedEnv) -> Vec<(String, String)> {
         }
     }
     pairs
+}
+
+/// Formats a single [`EnvParseDiagnostic`] into a concise, secret-safe warning line.
+///
+/// Includes file path (when known), 1-based line number, diagnostic kind, and message,
+/// without ever printing raw `.env` variable values.
+pub fn format_env_parse_warning(diag: &EnvParseDiagnostic) -> String {
+    match &diag.file {
+        Some(file) => format!(
+            "cordis warning: .env parse issue in {file}:{} ({}): {}",
+            diag.line, diag.kind, diag.message
+        ),
+        None => format!(
+            "cordis warning: .env parse issue at line {} ({}): {}",
+            diag.line, diag.kind, diag.message
+        ),
+    }
+}
+
+/// Formats all [`EnvParseDiagnostic`] items into concise, secret-safe warning lines.
+pub fn format_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) -> Vec<String> {
+    diagnostics.iter().map(format_env_parse_warning).collect()
+}
+
+/// Writes formatted `.env` parse warnings to `writer` (never printing raw secret values).
+pub fn report_env_parse_warnings_to(
+    diagnostics: &[EnvParseDiagnostic],
+    writer: &mut dyn std::io::Write,
+) {
+    for diag in diagnostics {
+        let _ = writeln!(writer, "{}", format_env_parse_warning(diag));
+    }
+}
+
+/// Writes formatted `.env` parse warnings to `stderr` (never printing raw secret values).
+pub fn report_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) {
+    if diagnostics.is_empty() {
+        return;
+    }
+    report_env_parse_warnings_to(diagnostics, &mut std::io::stderr());
 }

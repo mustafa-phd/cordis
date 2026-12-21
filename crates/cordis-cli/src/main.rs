@@ -18,11 +18,12 @@ fn main() {
 
     use cordis_cli::{
         Cli, CliAction, CliError, Supervisor, WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec,
-        build_cli, collect_info, extra_env_pairs, format_check_report, format_doctor_report,
-        format_error, format_info, format_keygen_output, format_sign_wasm_output,
-        format_startup_error, format_verify_wasm_output, load_cli_env_for_config, parse_args,
-        render_completions, run_build, run_check, run_dev, run_doctor, run_in_process, run_keygen,
-        run_sign_wasm, run_supervised_worker_default, run_verify_wasm,
+        build_cli, collect_info, extra_env_pairs, format_check_report, format_check_report_json,
+        format_doctor_report, format_doctor_report_json, format_error, format_info,
+        format_info_json, format_keygen_output, format_sign_wasm_output, format_startup_error,
+        format_verify_wasm_output, load_cli_env_for_config, parse_args, render_completions,
+        report_env_parse_warnings, run_build, run_check, run_dev, run_doctor, run_in_process,
+        run_keygen, run_sign_wasm, run_supervised_worker_default, run_verify_wasm,
     };
     use cordis_env::PopulateGuard;
 
@@ -62,21 +63,54 @@ fn main() {
         }
         Ok(CliAction::Info(options)) => {
             let report = collect_info(&options);
-            println!("{}", format_info(&report));
+            if options.json {
+                match format_info_json(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("cordis info error: failed to serialize JSON: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                println!("{}", format_info(&report));
+            }
         }
         Ok(CliAction::Check(options)) => {
             let report = run_check(&options);
-            let rendered = format_check_report(&report);
-            if report.is_ok() {
-                println!("{rendered}");
+            if options.json {
+                match format_check_report_json(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("cordis check error: failed to serialize JSON: {err}");
+                        std::process::exit(1);
+                    }
+                }
+                if !report.is_ok() {
+                    std::process::exit(1);
+                }
             } else {
-                eprintln!("{rendered}");
-                std::process::exit(1);
+                let rendered = format_check_report(&report);
+                if report.is_ok() {
+                    println!("{rendered}");
+                } else {
+                    eprintln!("{rendered}");
+                    std::process::exit(1);
+                }
             }
         }
         Ok(CliAction::Doctor(options)) => {
             let report = run_doctor(&options);
-            println!("{}", format_doctor_report(&report));
+            if options.json {
+                match format_doctor_report_json(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("cordis doctor error: failed to serialize JSON: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                println!("{}", format_doctor_report(&report));
+            }
             if report.has_failures() {
                 std::process::exit(1);
             }
@@ -113,6 +147,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            report_env_parse_warnings(&env_res.loaded.diagnostics);
             let rt = build_tokio_runtime();
             let result = rt.block_on(run_build(&options, env_res.loaded.env.as_map()));
             drop(rt);
@@ -134,6 +169,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            report_env_parse_warnings(&env_res.loaded.diagnostics);
             let env_map = env_res.loaded.env.as_map().clone();
             let env_guard = (!env_res.disabled).then(|| PopulateGuard::apply(&env_res.loaded));
             let rt = build_tokio_runtime();
@@ -160,6 +196,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            report_env_parse_warnings(&env_res.loaded.diagnostics);
 
             if run.in_process {
                 // Apply PopulateGuard strictly BEFORE spawning multi-threaded Tokio worker threads
