@@ -93,6 +93,7 @@ pub(super) struct EffectEntry {
     label: Option<String>,
     place: Place,
     registered_at: Timestamp,
+    has_async_subtree: bool,
     children: Mutex<Vec<Arc<EffectEntry>>>,
     disposer: Mutex<Option<DisposerFn>>,
     pub(super) disposed: AtomicBool,
@@ -111,14 +112,48 @@ impl EffectEntry {
     }
 
     fn has_async_disposer(&self) -> bool {
-        if self.disposed.load(Ordering::SeqCst) {
+        if !self.has_async_subtree || self.disposed.load(Ordering::SeqCst) {
             return false;
         }
         if matches!(lock(&self.disposer).as_ref(), Some(DisposerFn::Async(_))) {
             return true;
         }
-        let children = lock(&self.children).clone();
-        children.iter().any(|child| child.has_async_disposer())
+        let mut stack: Vec<Arc<EffectEntry>> = Vec::new();
+        {
+            let children = lock(&self.children);
+            for child in children.iter() {
+                if child.has_async_subtree && !child.disposed.load(Ordering::SeqCst) {
+                    stack.push(Arc::clone(child));
+                }
+            }
+        }
+        while let Some(node) = stack.pop() {
+            if node.disposed.load(Ordering::SeqCst) {
+                continue;
+            }
+            if matches!(lock(&node.disposer).as_ref(), Some(DisposerFn::Async(_))) {
+                return true;
+            }
+            let children = lock(&node.children);
+            for child in children.iter() {
+                if child.has_async_subtree && !child.disposed.load(Ordering::SeqCst) {
+                    stack.push(Arc::clone(child));
+                }
+            }
+        }
+        false
+    }
+
+    fn run_sync_disposer(&self) -> Result<(), CoreError> {
+        let disposer = lock(&self.disposer).take();
+        if let Some(DisposerFn::Sync(f)) = disposer {
+            match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+                Ok(res) => res,
+                Err(payload) => Err(CoreError::from_panic(payload, "sync disposer")),
+            }
+        } else {
+            Ok(())
+        }
     }
 
     fn dispose_sync_only(&self) -> Result<(), CoreError> {
@@ -130,32 +165,93 @@ impl EffectEntry {
                 FiberErrorCode::AsyncDisposalRequired,
             )));
         }
+        self.dispose_sync_unchecked()
+    }
+
+    fn dispose_sync_unchecked(&self) -> Result<(), CoreError> {
+        struct DisposeFrame {
+            entry: Arc<EffectEntry>,
+            children: Vec<Arc<EffectEntry>>,
+            finalize: Option<Box<dyn FnOnce() + Send>>,
+        }
+
         if self.disposed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let finalize = lock(&self.on_finalize).take();
-        let children: Vec<Arc<EffectEntry>> = std::mem::take(&mut *lock(&self.children));
+        let root_finalize = lock(&self.on_finalize).take();
+        let mut root_children: Vec<Arc<EffectEntry>> = std::mem::take(&mut *lock(&self.children));
         let mut first_err: Option<CoreError> = None;
-        for child in children.into_iter().rev() {
-            if let Err(err) = child.dispose_sync_only()
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+
+        if !root_children.is_empty() {
+            let mut stack: Vec<DisposeFrame> = Vec::new();
+            while let Some(child) = root_children.pop() {
+                if child.disposed.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                let child_finalize = lock(&child.on_finalize).take();
+                let child_children: Vec<Arc<EffectEntry>> =
+                    std::mem::take(&mut *lock(&child.children));
+                if child_children.is_empty() {
+                    if let Err(err) = child.run_sync_disposer()
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                    if let Some(fin) = child_finalize {
+                        fin();
+                    }
+                    continue;
+                }
+                stack.push(DisposeFrame {
+                    entry: child,
+                    children: child_children,
+                    finalize: child_finalize,
+                });
+
+                while let Some(frame) = stack.last_mut() {
+                    if let Some(next_child) = frame.children.pop() {
+                        if next_child.disposed.swap(true, Ordering::SeqCst) {
+                            continue;
+                        }
+                        let next_finalize = lock(&next_child.on_finalize).take();
+                        let next_children: Vec<Arc<EffectEntry>> =
+                            std::mem::take(&mut *lock(&next_child.children));
+                        if next_children.is_empty() {
+                            if let Err(err) = next_child.run_sync_disposer()
+                                && first_err.is_none()
+                            {
+                                first_err = Some(err);
+                            }
+                            if let Some(fin) = next_finalize {
+                                fin();
+                            }
+                        } else {
+                            stack.push(DisposeFrame {
+                                entry: next_child,
+                                children: next_children,
+                                finalize: next_finalize,
+                            });
+                        }
+                    } else if let Some(done) = stack.pop() {
+                        if let Err(err) = done.entry.run_sync_disposer()
+                            && first_err.is_none()
+                        {
+                            first_err = Some(err);
+                        }
+                        if let Some(fin) = done.finalize {
+                            fin();
+                        }
+                    }
+                }
             }
         }
-        let disposer = lock(&self.disposer).take();
-        if let Some(DisposerFn::Sync(f)) = disposer {
-            let res = match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-                Ok(res) => res,
-                Err(payload) => Err(CoreError::from_panic(payload, "sync disposer")),
-            };
-            if let Err(err) = res
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
+
+        if let Err(err) = self.run_sync_disposer()
+            && first_err.is_none()
+        {
+            first_err = Some(err);
         }
-        if let Some(fin) = finalize {
+        if let Some(fin) = root_finalize {
             fin();
         }
         match first_err {
@@ -314,17 +410,22 @@ impl Fiber {
     ) -> Disposable {
         let place = Place::caller();
         let registered_at = Timestamp::now();
-        let (disposer, children, child_ids) = match output {
-            EffectOutput::None => (None, Vec::new(), Vec::new()),
-            EffectOutput::Disposer(d) => (Some(d), Vec::new(), Vec::new()),
+        let (disposer, children, child_ids, has_async_subtree) = match output {
+            EffectOutput::None => (None, Vec::new(), Vec::new(), false),
+            EffectOutput::Disposer(d) => {
+                let is_async = matches!(d, DisposerFn::Async(_));
+                (Some(d), Vec::new(), Vec::new(), is_async)
+            }
             EffectOutput::Children(list) => {
                 let mut entries = Vec::with_capacity(list.len());
                 let mut ids = Vec::with_capacity(list.len());
+                let mut has_async = false;
                 for d in list {
+                    has_async |= d.entry.has_async_subtree;
                     ids.push(d.entry.id);
                     entries.push(d.entry);
                 }
-                (None, entries, ids)
+                (None, entries, ids, has_async)
             }
         };
 
@@ -335,6 +436,7 @@ impl Fiber {
             label,
             place,
             registered_at,
+            has_async_subtree,
             children: Mutex::new(children),
             disposer: Mutex::new(disposer),
             disposed: AtomicBool::new(false),
