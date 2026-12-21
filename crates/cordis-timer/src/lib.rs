@@ -11,8 +11,9 @@
 //!   - `debounce` (re-entrant safe)
 //! - Core configuration, error, and scope types compile cleanly on `wasm32-unknown-unknown`.
 
-use std::collections::BTreeMap;
 use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -56,15 +57,169 @@ impl TimerConfig {
 
 type DisposeCallback = Box<dyn FnOnce() + Send>;
 
+fn invoke_disposer_isolated<F: FnOnce()>(callback: F) {
+    let _ = catch_unwind(AssertUnwindSafe(callback));
+}
+
+enum SlotState {
+    Occupied {
+        callback: DisposeCallback,
+        prev: Option<usize>,
+        next: Option<usize>,
+    },
+    Vacant {
+        next_free: Option<usize>,
+    },
+}
+
+struct DisposerSlot {
+    generation: u32,
+    state: SlotState,
+}
+
+#[derive(Default)]
+struct DisposerSlab {
+    slots: Vec<DisposerSlot>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    free_head: Option<usize>,
+}
+
+impl DisposerSlab {
+    fn encode_id(index: usize, generation: u32) -> u64 {
+        let index = u32::try_from(index).expect("disposer slab capacity exceeded u32::MAX");
+        (u64::from(generation) << 32) | u64::from(index)
+    }
+
+    fn decode_id(id: u64) -> (usize, u32) {
+        ((id & 0xFFFF_FFFF) as usize, (id >> 32) as u32)
+    }
+
+    fn next_generation(generation: u32) -> u32 {
+        match generation.wrapping_add(1) {
+            0 => 1,
+            next => next,
+        }
+    }
+
+    fn insert(&mut self, callback: DisposeCallback) -> u64 {
+        let prev = self.tail;
+        let (index, generation) = if let Some(index) = self.free_head {
+            let slot = &mut self.slots[index];
+            let next_free = match slot.state {
+                SlotState::Vacant { next_free } => next_free,
+                SlotState::Occupied { .. } => unreachable!("free list pointed to occupied slot"),
+            };
+            self.free_head = next_free;
+            slot.state = SlotState::Occupied {
+                callback,
+                prev,
+                next: None,
+            };
+            (index, slot.generation)
+        } else {
+            let index = self.slots.len();
+            let generation = 1;
+            self.slots.push(DisposerSlot {
+                generation,
+                state: SlotState::Occupied {
+                    callback,
+                    prev,
+                    next: None,
+                },
+            });
+            (index, generation)
+        };
+
+        if let Some(old_tail) = prev {
+            if let SlotState::Occupied { next, .. } = &mut self.slots[old_tail].state {
+                *next = Some(index);
+            }
+        } else {
+            self.head = Some(index);
+        }
+        self.tail = Some(index);
+
+        Self::encode_id(index, generation)
+    }
+
+    fn remove(&mut self, id: u64) -> Option<DisposeCallback> {
+        let (index, generation) = Self::decode_id(id);
+        let slot = self.slots.get_mut(index)?;
+        if slot.generation != generation || !matches!(slot.state, SlotState::Occupied { .. }) {
+            return None;
+        }
+
+        slot.generation = Self::next_generation(slot.generation);
+        let old_state = std::mem::replace(
+            &mut slot.state,
+            SlotState::Vacant {
+                next_free: self.free_head,
+            },
+        );
+        self.free_head = Some(index);
+
+        let SlotState::Occupied {
+            callback,
+            prev,
+            next,
+        } = old_state
+        else {
+            unreachable!();
+        };
+
+        if let Some(prev_index) = prev {
+            if let SlotState::Occupied {
+                next: prev_next, ..
+            } = &mut self.slots[prev_index].state
+            {
+                *prev_next = next;
+            }
+        } else {
+            self.head = next;
+        }
+
+        if let Some(next_index) = next {
+            if let SlotState::Occupied {
+                prev: next_prev, ..
+            } = &mut self.slots[next_index].state
+            {
+                *next_prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+
+        Some(callback)
+    }
+
+    fn run_all_lifo(mut self) {
+        let mut cursor = self.tail;
+        while let Some(index) = cursor {
+            let state = std::mem::replace(
+                &mut self.slots[index].state,
+                SlotState::Vacant { next_free: None },
+            );
+            match state {
+                SlotState::Occupied { callback, prev, .. } => {
+                    cursor = prev;
+                    invoke_disposer_isolated(callback);
+                }
+                SlotState::Vacant { .. } => break,
+            }
+        }
+    }
+}
+
 struct ScopeInner {
     disposed: bool,
-    callbacks: BTreeMap<u64, DisposeCallback>,
-    next_id: u64,
+    callbacks: DisposerSlab,
 }
 
 /// Cancellation scope that tracks and disposes all timers registered within it.
 #[derive(Clone)]
 pub struct CancellationScope {
+    disposed: Arc<AtomicBool>,
     inner: Arc<Mutex<ScopeInner>>,
     #[cfg(not(target_arch = "wasm32"))]
     notify: Arc<tokio::sync::Notify>,
@@ -79,10 +234,10 @@ impl Default for CancellationScope {
 impl CancellationScope {
     pub fn new() -> Self {
         Self {
+            disposed: Arc::new(AtomicBool::new(false)),
             inner: Arc::new(Mutex::new(ScopeInner {
                 disposed: false,
-                callbacks: BTreeMap::new(),
-                next_id: 0,
+                callbacks: DisposerSlab::default(),
             })),
             #[cfg(not(target_arch = "wasm32"))]
             notify: Arc::new(tokio::sync::Notify::new()),
@@ -98,7 +253,7 @@ impl CancellationScope {
     }
 
     pub fn is_disposed(&self) -> bool {
-        self.inner.lock().unwrap().disposed
+        self.disposed.load(Ordering::Acquire)
     }
 
     /// Registers a cleanup callback executed when this scope is disposed.
@@ -107,22 +262,27 @@ impl CancellationScope {
     where
         F: FnOnce() + Send + 'static,
     {
+        if self.is_disposed() {
+            invoke_disposer_isolated(callback);
+            return None;
+        }
         let mut guard = self.inner.lock().unwrap();
         if guard.disposed {
             drop(guard);
-            callback();
+            invoke_disposer_isolated(callback);
             return None;
         }
-        guard.next_id += 1;
-        let id = guard.next_id;
-        guard.callbacks.insert(id, Box::new(callback));
+        let id = guard.callbacks.insert(Box::new(callback));
         Some(id)
     }
 
     /// Unregisters a previously registered disposal callback by ID.
     pub fn remove_disposer(&self, id: u64) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.callbacks.remove(&id);
+        let removed = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.callbacks.remove(id)
+        };
+        drop(removed);
     }
 
     /// Disposes this scope and runs all registered cleanup callbacks in reverse order.
@@ -133,13 +293,12 @@ impl CancellationScope {
                 return;
             }
             guard.disposed = true;
+            self.disposed.store(true, Ordering::Release);
             std::mem::take(&mut guard.callbacks)
         };
         #[cfg(not(target_arch = "wasm32"))]
         self.notify.notify_waiters();
-        for cb in callbacks.into_values().rev() {
-            cb();
-        }
+        callbacks.run_all_lifo();
     }
 }
 
@@ -148,11 +307,12 @@ mod native {
     use std::collections::VecDeque;
     use std::future::{poll_fn, Future};
     use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::task::Poll;
     use std::time::Duration;
 
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, Notify};
     use tokio::task::AbortHandle;
     use tokio::time::Instant;
 
@@ -523,6 +683,7 @@ mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
     enum ScheduleKind {
         Throttle { delay: Duration, no_trailing: bool },
         Debounce { delay: Duration },
@@ -530,11 +691,24 @@ mod native {
 
     struct ScheduledInner<A> {
         disposed: bool,
-        pending: Option<AbortHandle>,
+        pending_args: Option<A>,
+        pending_deadline: Option<Instant>,
+        update_last_call: bool,
+        worker_started: bool,
         last_call: Option<Instant>,
         generation: u64,
         disposer_id: Option<u64>,
-        _marker: std::marker::PhantomData<fn(A)>,
+    }
+
+    struct WorkerExitGuard<A> {
+        inner: Arc<Mutex<ScheduledInner<A>>>,
+    }
+
+    impl<A> Drop for WorkerExitGuard<A> {
+        fn drop(&mut self) {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.worker_started = false;
+        }
     }
 
     /// Throttled or debounced callable handle with automatic scope cleanup and manual `dispose()`.
@@ -543,20 +717,19 @@ mod native {
         kind: ScheduleKind,
         callback: Arc<dyn Fn(A) + Send + Sync>,
         inner: Arc<Mutex<ScheduledInner<A>>>,
+        disposed: Arc<AtomicBool>,
+        notify: Arc<Notify>,
     }
 
     impl<A: Send + 'static> Clone for Scheduled<A> {
         fn clone(&self) -> Self {
             Self {
                 scope: self.scope.clone(),
-                kind: match self.kind {
-                    ScheduleKind::Throttle { delay, no_trailing } => {
-                        ScheduleKind::Throttle { delay, no_trailing }
-                    }
-                    ScheduleKind::Debounce { delay } => ScheduleKind::Debounce { delay },
-                },
+                kind: self.kind,
                 callback: Arc::clone(&self.callback),
                 inner: Arc::clone(&self.inner),
+                disposed: Arc::clone(&self.disposed),
+                notify: Arc::clone(&self.notify),
             }
         }
     }
@@ -588,132 +761,225 @@ mod native {
             kind: ScheduleKind,
             callback: Arc<dyn Fn(A) + Send + Sync>,
         ) -> Self {
+            let initially_disposed = scope.is_disposed();
+            let disposed = Arc::new(AtomicBool::new(initially_disposed));
+            let notify = Arc::new(Notify::new());
             let inner = Arc::new(Mutex::new(ScheduledInner {
-                disposed: scope.is_disposed(),
-                pending: None,
+                disposed: initially_disposed,
+                pending_args: None,
+                pending_deadline: None,
+                update_last_call: false,
+                worker_started: false,
                 last_call: None,
                 generation: 0,
                 disposer_id: None,
-                _marker: std::marker::PhantomData,
             }));
 
             let inner_dispose = Arc::clone(&inner);
+            let disposed_flag = Arc::clone(&disposed);
+            let notify_dispose = Arc::clone(&notify);
             let disposer_id = scope.on_dispose(move || {
-                let mut guard = inner_dispose.lock().unwrap();
-                guard.disposed = true;
-                guard.generation += 1;
-                if let Some(abort) = guard.pending.take() {
-                    abort.abort();
-                }
+                let dropped_args = {
+                    let mut guard = inner_dispose.lock().unwrap();
+                    guard.disposed = true;
+                    disposed_flag.store(true, Ordering::Release);
+                    guard.generation = guard.generation.wrapping_add(1);
+                    guard.pending_deadline = None;
+                    guard.pending_args.take()
+                };
+                notify_dispose.notify_one();
+                drop(dropped_args);
             });
-            inner.lock().unwrap().disposer_id = disposer_id;
+            if let Some(id) = disposer_id {
+                let mut guard = inner.lock().unwrap();
+                if !guard.disposed {
+                    guard.disposer_id = Some(id);
+                }
+            }
 
             Self {
                 scope,
                 kind,
                 callback,
                 inner,
+                disposed,
+                notify,
             }
         }
 
         /// Invokes the throttled or debounced wrapper with `args`.
         pub fn call(&self, args: A) {
-            match self.kind {
-                ScheduleKind::Throttle { delay, no_trailing } => {
-                    let action: Option<Duration> = {
-                        let mut guard = self.inner.lock().unwrap();
-                        if guard.disposed || self.scope.is_disposed() {
-                            return;
-                        }
-                        if let Some(abort) = guard.pending.take() {
-                            abort.abort();
-                        }
-                        let now = Instant::now();
-                        let should_run_now = match guard.last_call {
-                            None => true,
-                            Some(last) => now.saturating_duration_since(last) >= delay,
-                        };
-                        if should_run_now {
-                            guard.last_call = Some(now);
-                            None // run immediately after releasing lock
-                        } else if !no_trailing {
-                            let elapsed = now.saturating_duration_since(guard.last_call.unwrap());
-                            let remaining = delay.saturating_sub(elapsed);
-                            Some(remaining)
-                        } else {
-                            return;
-                        }
-                    };
+            if self.disposed.load(Ordering::Acquire) || self.scope.is_disposed() {
+                return;
+            }
 
-                    match action {
-                        None => {
-                            // Lock is released before invoking callback so re-entrant `call()`
-                            // can schedule a trailing timer without deadlock or losing its handle.
-                            (self.callback)(args);
+            let mut invoke_now: Option<A> = None;
+            let mut replaced_args: Option<A> = None;
+            let mut should_spawn = false;
+            let mut should_notify = false;
+
+            {
+                let mut guard = self.inner.lock().unwrap();
+                if guard.disposed || self.scope.is_disposed() {
+                    replaced_args = Some(args);
+                } else {
+                    match self.kind {
+                        ScheduleKind::Throttle { delay, no_trailing } => {
+                            let now = Instant::now();
+                            let should_run_now = match guard.last_call {
+                                None => true,
+                                Some(last) => now.saturating_duration_since(last) >= delay,
+                            };
+                            if should_run_now {
+                                guard.last_call = Some(now);
+                                if guard.pending_deadline.is_some() {
+                                    guard.generation = guard.generation.wrapping_add(1);
+                                    guard.pending_deadline = None;
+                                    replaced_args = guard.pending_args.take();
+                                    should_notify = guard.worker_started;
+                                }
+                                invoke_now = Some(args);
+                            } else if !no_trailing {
+                                let elapsed =
+                                    now.saturating_duration_since(guard.last_call.unwrap());
+                                let remaining = delay.saturating_sub(elapsed);
+                                guard.generation = guard.generation.wrapping_add(1);
+                                replaced_args = guard.pending_args.replace(args);
+                                guard.pending_deadline = Some(now + remaining);
+                                guard.update_last_call = true;
+                                if !guard.worker_started {
+                                    guard.worker_started = true;
+                                    should_spawn = true;
+                                } else {
+                                    should_notify = true;
+                                }
+                            } else {
+                                replaced_args = Some(args);
+                            }
                         }
-                        Some(remaining) => {
-                            self.schedule_trailing(remaining, args, true);
+                        ScheduleKind::Debounce { delay } => {
+                            let now = Instant::now();
+                            guard.generation = guard.generation.wrapping_add(1);
+                            replaced_args = guard.pending_args.replace(args);
+                            guard.pending_deadline = Some(now + delay);
+                            guard.update_last_call = false;
+                            if !guard.worker_started {
+                                guard.worker_started = true;
+                                should_spawn = true;
+                            } else {
+                                should_notify = true;
+                            }
                         }
                     }
                 }
-                ScheduleKind::Debounce { delay } => {
-                    {
-                        let mut guard = self.inner.lock().unwrap();
-                        if guard.disposed || self.scope.is_disposed() {
-                            return;
-                        }
-                        if let Some(abort) = guard.pending.take() {
-                            abort.abort();
-                        }
-                    }
-                    self.schedule_trailing(delay, args, false);
-                }
+            }
+
+            // Drop any replaced or discarded args outside the lock to prevent re-entrant Drop deadlocks.
+            drop(replaced_args);
+
+            if should_spawn {
+                self.spawn_worker();
+            } else if should_notify {
+                self.notify.notify_one();
+            }
+
+            if let Some(args) = invoke_now {
+                // Lock is released before invoking callback so re-entrant `call()`
+                // can schedule a trailing timer without deadlock or losing its handle.
+                (self.callback)(args);
             }
         }
 
-        fn schedule_trailing(&self, delay: Duration, args: A, update_last_call: bool) {
-            let mut guard = self.inner.lock().unwrap();
-            if guard.disposed || self.scope.is_disposed() {
-                return;
-            }
-            guard.generation += 1;
-            let gen = guard.generation;
+        fn spawn_worker(&self) {
             let inner = Arc::clone(&self.inner);
             let scope = self.scope.clone();
-            let cb = Arc::clone(&self.callback);
+            let disposed = Arc::clone(&self.disposed);
+            let notify = Arc::clone(&self.notify);
+            let callback = Arc::clone(&self.callback);
 
-            let deadline = Instant::now() + delay;
-            let join = tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
-                {
-                    let mut g = inner.lock().unwrap();
-                    if g.disposed || scope.is_disposed() || g.generation != gen {
+            tokio::spawn(async move {
+                let _exit_guard = WorkerExitGuard {
+                    inner: Arc::clone(&inner),
+                };
+                let mut sleep = pin!(tokio::time::sleep_until(Instant::now()));
+
+                loop {
+                    let mut notified = pin!(notify.notified());
+                    notified.as_mut().enable();
+
+                    if disposed.load(Ordering::Acquire) || scope.is_disposed() {
                         return;
                     }
-                    g.pending = None;
-                    if update_last_call {
-                        g.last_call = Some(Instant::now());
+
+                    let target = {
+                        let guard = inner.lock().unwrap();
+                        if guard.disposed || scope.is_disposed() {
+                            return;
+                        }
+                        guard
+                            .pending_deadline
+                            .map(|deadline| (deadline, guard.generation))
+                    };
+
+                    let Some((deadline, expected_gen)) = target else {
+                        notified.await;
+                        continue;
+                    };
+
+                    sleep.as_mut().reset(deadline);
+
+                    let fired = poll_fn(|cx| {
+                        if notified.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(false);
+                        }
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(true);
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+
+                    if !fired {
+                        continue;
+                    }
+
+                    let args_to_run = {
+                        let mut guard = inner.lock().unwrap();
+                        if guard.disposed || scope.is_disposed() {
+                            return;
+                        }
+                        if guard.generation != expected_gen {
+                            continue;
+                        }
+                        guard.pending_deadline = None;
+                        if guard.update_last_call {
+                            guard.last_call = Some(Instant::now());
+                        }
+                        guard.pending_args.take()
+                    };
+
+                    if let Some(args) = args_to_run {
+                        callback(args);
                     }
                 }
-                cb(args);
             });
-            guard.pending = Some(join.abort_handle());
         }
 
         /// Cancels any pending invocation and prevents future invocations.
         pub fn dispose(&self) {
-            let disposer_id = {
+            let (disposer_id, dropped_args) = {
                 let mut guard = self.inner.lock().unwrap();
                 guard.disposed = true;
-                guard.generation += 1;
-                if let Some(abort) = guard.pending.take() {
-                    abort.abort();
-                }
-                guard.disposer_id.take()
+                self.disposed.store(true, Ordering::Release);
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.pending_deadline = None;
+                (guard.disposer_id.take(), guard.pending_args.take())
             };
+            self.notify.notify_one();
             if let Some(id) = disposer_id {
                 self.scope.remove_disposer(id);
             }
+            drop(dropped_args);
         }
     }
 
@@ -836,6 +1102,106 @@ mod native {
             // Remaining callbacks (#2, #3, #6) must run in strict LIFO order: 6, 3, 2.
             scope.dispose();
             assert_eq!(*order.lock().unwrap(), vec![6, 3, 2]);
+        }
+
+        #[test]
+        fn disposer_slab_reuses_slots_with_generation_tags_and_preserves_lifo() {
+            let scope = CancellationScope::new();
+            let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+            let mut ids = Vec::new();
+            for i in 1..=5 {
+                let ord = Arc::clone(&order);
+                ids.push(
+                    scope
+                        .on_dispose(move || {
+                            ord.lock().unwrap().push(i);
+                        })
+                        .unwrap(),
+                );
+            }
+
+            // Remove head (#1), middle (#3), and tail (#5).
+            scope.remove_disposer(ids[0]);
+            scope.remove_disposer(ids[2]);
+            scope.remove_disposer(ids[4]);
+
+            // Duplicate removals and invalid ID 0 are safe no-ops.
+            scope.remove_disposer(ids[0]);
+            scope.remove_disposer(0);
+
+            // Register new callbacks that reuse the freed slab slots.
+            let mut reused_ids = Vec::new();
+            for i in 6..=8 {
+                let ord = Arc::clone(&order);
+                reused_ids.push(
+                    scope
+                        .on_dispose(move || {
+                            ord.lock().unwrap().push(i);
+                        })
+                        .unwrap(),
+                );
+            }
+
+            // Removing stale IDs from freed slots must NOT remove the newly registered callbacks.
+            scope.remove_disposer(ids[0]);
+            scope.remove_disposer(ids[2]);
+            scope.remove_disposer(ids[4]);
+
+            // Remove one of the reused callbacks (#7).
+            scope.remove_disposer(reused_ids[1]);
+
+            // Remaining callbacks (#2, #4, #6, #8) must run in strict LIFO order: 8, 6, 4, 2.
+            scope.dispose();
+            assert!(scope.is_disposed());
+            assert_eq!(*order.lock().unwrap(), vec![8, 6, 4, 2]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn scheduled_worker_is_lazy_and_exits_promptly_on_dispose() {
+            let scope = CancellationScope::new();
+            let timer = TimerService::new(scope.clone());
+
+            // Unused debounce and no_trailing throttle spawn zero workers.
+            let unused_debounce = timer.debounce(Duration::from_millis(100), |_: usize| {});
+            assert!(!unused_debounce.inner.lock().unwrap().worker_started);
+
+            let no_trailing = timer.throttle(Duration::from_millis(100), true, |_: usize| {});
+            no_trailing.call(1);
+            no_trailing.call(2);
+            assert!(!no_trailing.inner.lock().unwrap().worker_started);
+
+            // First debounce call spawns the persistent worker.
+            let fired = Arc::new(Mutex::new(Vec::<usize>::new()));
+            let f = Arc::clone(&fired);
+            let debounced = timer.debounce(Duration::from_millis(100), move |v| {
+                f.lock().unwrap().push(v);
+            });
+            assert!(!debounced.inner.lock().unwrap().worker_started);
+            debounced.call(1);
+            assert!(debounced.inner.lock().unwrap().worker_started);
+            tokio::task::yield_now().await;
+
+            // Disposing wakes the worker so it exits promptly and clears worker_started via Drop guard.
+            debounced.dispose();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!debounced.inner.lock().unwrap().worker_started);
+            assert!(fired.lock().unwrap().is_empty());
+
+            // Scope disposal also exits a running worker promptly.
+            let child = scope.child();
+            let child_timer = TimerService::new(child.clone());
+            let debounced2 = child_timer.debounce(Duration::from_millis(100), |_: usize| {});
+            debounced2.call(42);
+            assert!(debounced2.inner.lock().unwrap().worker_started);
+            tokio::task::yield_now().await;
+            child.dispose();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!debounced2.inner.lock().unwrap().worker_started);
         }
     }
 }
