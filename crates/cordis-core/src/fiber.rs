@@ -22,7 +22,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
@@ -1371,6 +1373,51 @@ pub enum FiberState {
     Updating,
 }
 
+impl FiberState {
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::Pending => 0,
+            Self::Loading => 1,
+            Self::Active => 2,
+            Self::Failed => 3,
+            Self::Disposed => 4,
+            Self::Unloading => 5,
+            Self::Updating => 6,
+        }
+    }
+
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Pending,
+            1 => Self::Loading,
+            2 => Self::Active,
+            3 => Self::Failed,
+            4 => Self::Disposed,
+            5 => Self::Unloading,
+            6 => Self::Updating,
+            _ => Self::Disposed,
+        }
+    }
+}
+
+/// Lock-free atomic cell storing a [`FiberState`], shared between [`Fiber`] and
+/// the dependency graph so state transitions avoid acquiring `dep_graph` write locks.
+pub(crate) struct AtomicFiberState(AtomicU8);
+
+impl AtomicFiberState {
+    pub(crate) fn new(state: FiberState) -> Self {
+        Self(AtomicU8::new(state.to_u8()))
+    }
+
+    pub(crate) fn load(&self) -> FiberState {
+        FiberState::from_u8(self.0.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn store(&self, state: FiberState) {
+        self.0.store(state.to_u8(), Ordering::Release);
+    }
+}
+
 /// Snapshot of a fiber's lifecycle state and associated diagnostic data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FiberSnapshot {
@@ -1474,9 +1521,12 @@ pub(crate) struct FiberInner {
     use_root_deadlines: bool,
     base_scope: OnceLock<BaseContextScope>,
     parent: OnceLock<Context>,
+    state_cell: Arc<AtomicFiberState>,
     local_admission: RwLock<LocalAdmission>,
     admission_cache: RwLock<AdmissionCache>,
     data: RwLock<FiberData>,
+    #[cfg(test)]
+    local_admission_rebuilds: AtomicUsize,
 }
 
 /// Represents an instantiation of a component, managing its 7-state lifecycle,
@@ -1659,6 +1709,11 @@ impl Fiber {
     }
 
     fn rebuild_local_admission(&self) {
+        #[cfg(test)]
+        self.inner
+            .local_admission_rebuilds
+            .fetch_add(1, Ordering::Relaxed);
+
         let base_scope = self.base_scope();
         let isolated_from_parent = self.compute_isolated_from_parent();
 
@@ -1939,6 +1994,19 @@ impl Fiber {
         }
     }
 
+    fn init_inject_internal(&self, inject: Inject) {
+        let names = inject.names();
+        {
+            let mut data = write(&self.inner.data);
+            data.inject = inject;
+            data.staged.clear();
+        }
+        for name in names {
+            self.inner.root.services.track(self, &name);
+            self.stage(&name);
+        }
+    }
+
     fn set_inject_internal(&self, inject: Inject) {
         let prev_names = {
             let mut data = write(&self.inner.data);
@@ -2145,6 +2213,7 @@ impl Fiber {
                 }
             });
             data.state = new_state;
+            self.inner.state_cell.store(new_state);
             let is_ready = matches!(new_state, FiberState::Active | FiberState::Updating);
             let waiters = if !has_inertia {
                 std::mem::take(&mut data.inertia_waiters)
@@ -2175,11 +2244,6 @@ impl Fiber {
         if old_state == new_state {
             return;
         }
-
-        self.inner
-            .root
-            .components
-            .update_fiber_state(self.id(), new_state);
 
         self.emit_status_event(old_state);
 
@@ -2722,6 +2786,7 @@ impl Fiber {
             use_root_deadlines: cfg!(not(target_arch = "wasm32")),
             base_scope: OnceLock::new(),
             parent: OnceLock::new(),
+            state_cell: Arc::new(AtomicFiberState::new(FiberState::Active)),
             local_admission: RwLock::new(LocalAdmission::default()),
             admission_cache: RwLock::new(AdmissionCache::default()),
             data: RwLock::new(FiberData {
@@ -2753,6 +2818,8 @@ impl Fiber {
                 root_ctx: None,
                 parent_disposer: None,
             }),
+            #[cfg(test)]
+            local_admission_rebuilds: AtomicUsize::new(0),
         });
         Self { inner }
     }
@@ -2795,6 +2862,7 @@ impl Fiber {
                 use_root_deadlines,
                 base_scope: OnceLock::new(),
                 parent: parent_cell,
+                state_cell: Arc::new(AtomicFiberState::new(FiberState::Pending)),
                 local_admission: RwLock::new(LocalAdmission::default()),
                 admission_cache: RwLock::new(AdmissionCache::default()),
                 data: RwLock::new(FiberData {
@@ -2826,6 +2894,8 @@ impl Fiber {
                     root_ctx: parent.fiber().root_ctx(),
                     parent_disposer: None,
                 }),
+                #[cfg(test)]
+                local_admission_rebuilds: AtomicUsize::new(0),
             }),
         };
 
@@ -2846,10 +2916,13 @@ impl Fiber {
                     &inject,
                     &runtime,
                 );
-                fiber_for_setup.set_inject_internal(inject);
+                fiber_for_setup.init_inject_internal(inject);
                 fiber_for_setup.emit_fiber_event();
                 fiber_for_setup.validate_config();
                 fiber_for_setup.advance_inactive();
+                if read(&fiber_for_setup.inner.data).committed.is_none() {
+                    fiber_for_setup.rebuild_local_admission();
+                }
 
                 let fiber_for_dispose = fiber_for_setup.clone();
                 Ok(EffectOutput::async_disposer(move || {
@@ -3032,9 +3105,13 @@ impl Fiber {
         read(&self.inner.data).inject.get_metadata::<M>(name)
     }
 
+    pub(crate) fn state_cell(&self) -> Arc<AtomicFiberState> {
+        Arc::clone(&self.inner.state_cell)
+    }
+
     /// Current [`FiberState`] of this fiber.
     pub fn state(&self) -> FiberState {
-        read(&self.inner.data).state
+        self.inner.state_cell.load()
     }
 
     /// Snapshot of the current lifecycle state and associated data.
@@ -3792,5 +3869,96 @@ mod tests {
         assert_eq!(lock(&immediate).as_deref(), Some("shutdown"));
         assert_eq!(signal.listener_count(), 0);
         drop(sub);
+    }
+
+    #[test]
+    fn atomic_fiber_state_round_trips_all_seven_variants() {
+        let variants = [
+            FiberState::Pending,
+            FiberState::Loading,
+            FiberState::Active,
+            FiberState::Failed,
+            FiberState::Disposed,
+            FiberState::Unloading,
+            FiberState::Updating,
+        ];
+        let cell = AtomicFiberState::new(FiberState::Pending);
+        for state in variants {
+            cell.store(state);
+            assert_eq!(cell.load(), state);
+            assert_eq!(FiberState::from_u8(state.to_u8()), state);
+        }
+    }
+
+    #[tokio::test]
+    async fn mount_and_dispose_cycle_uses_at_most_two_dep_graph_writes_and_one_admission_rebuild() {
+        let root = Context::new();
+        root.provide_named("dep_a", Arc::new(1u32)).unwrap();
+
+        // Reset counter after root setup and initial provision.
+        root.inner.root.components.reset_dep_graph_write_count();
+
+        // 1. Satisfied inject path: new_child + load + active + dispose.
+        let comp = Component::new(|_ctx| Ok(EffectOutput::None))
+            .with_name("single-pass-child")
+            .with_inject(["dep_a"]);
+        let fiber = root.use_component(comp).unwrap();
+
+        // Registering the child acquires dep_graph write lock exactly once (no duplicate update_fiber_injects)
+        // and rebuilds local_admission exactly once.
+        assert_eq!(root.inner.root.components.dep_graph_write_count(), 1);
+        assert_eq!(
+            fiber.inner.local_admission_rebuilds.load(Ordering::Relaxed),
+            1
+        );
+
+        // Transitioning Loading -> Active does not acquire dep_graph write lock, yet snapshot sees Active.
+        fiber.await_active().await.unwrap();
+        assert_eq!(root.inner.root.components.dep_graph_write_count(), 1);
+        let snap_active = root.dependency_graph();
+        let active_node = snap_active
+            .nodes
+            .iter()
+            .find(|n| n.fiber_id == fiber.id())
+            .expect("active fiber should be in snapshot");
+        assert_eq!(active_node.state, FiberState::Active);
+
+        // Disposing acquires dep_graph write lock once more (dispose_fiber); Unloading -> Disposed
+        // transitions do not acquire dep_graph write lock, yet snapshot sees Disposed.
+        fiber.dispose().await.unwrap();
+        assert_eq!(root.inner.root.components.dep_graph_write_count(), 2);
+        let snap_disposed = root.dependency_graph();
+        let disposed_node = snap_disposed
+            .nodes
+            .iter()
+            .find(|n| n.fiber_id == fiber.id())
+            .expect("disposed fiber should be in snapshot");
+        assert_eq!(disposed_node.state, FiberState::Disposed);
+
+        // 2. Pending inject path: new_child still acquires dep_graph write lock once and rebuilds
+        // local_admission exactly once.
+        root.inner.root.components.reset_dep_graph_write_count();
+        let pending_comp = Component::new(|_ctx| Ok(EffectOutput::None))
+            .with_name("pending-child")
+            .with_inject(["missing_dep"]);
+        let pending_fiber = root.use_component(pending_comp).unwrap();
+        assert_eq!(root.inner.root.components.dep_graph_write_count(), 1);
+        assert_eq!(
+            pending_fiber
+                .inner
+                .local_admission_rebuilds
+                .load(Ordering::Relaxed),
+            1
+        );
+        let snap_pending = root.dependency_graph();
+        let pending_node = snap_pending
+            .nodes
+            .iter()
+            .find(|n| n.fiber_id == pending_fiber.id())
+            .expect("pending fiber should be in snapshot");
+        assert_eq!(pending_node.state, FiberState::Pending);
+
+        pending_fiber.dispose().await.unwrap();
+        assert_eq!(root.inner.root.components.dep_graph_write_count(), 2);
     }
 }

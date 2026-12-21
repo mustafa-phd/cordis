@@ -7,12 +7,14 @@ use crate::diagnostics::{
 };
 use crate::error::{AggregateError, CoreError, FiberError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
-use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
+use crate::fiber::{AtomicFiberState, Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
 use crate::lock::{lock, read, write};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
 use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -433,14 +435,14 @@ pub(crate) type ServiceKey = (RealmId, String);
 
 struct DisposedDepNode {
     display_name: String,
-    state: FiberState,
+    state: Arc<AtomicFiberState>,
     realms: Vec<RealmId>,
     declared_provides: Vec<String>,
 }
 
 struct FiberDepNode {
     display_name: String,
-    state: FiberState,
+    state: Arc<AtomicFiberState>,
     injects: HashSet<ServiceKey>,
     declared_provides: HashSet<ServiceKey>,
     live_provides: HashMap<ServiceKey, usize>,
@@ -537,10 +539,15 @@ impl DependencyGraph {
         }
     }
 
-    fn register_root_fiber(&mut self, fiber_id: u64, display_name: String) {
+    fn register_root_fiber(
+        &mut self,
+        fiber_id: u64,
+        display_name: String,
+        state: Arc<AtomicFiberState>,
+    ) {
         self.nodes.entry(fiber_id).or_insert_with(|| FiberDepNode {
             display_name,
-            state: FiberState::Active,
+            state,
             injects: HashSet::new(),
             declared_provides: HashSet::new(),
             live_provides: HashMap::new(),
@@ -551,7 +558,7 @@ impl DependencyGraph {
         &mut self,
         fiber_id: u64,
         display_name: String,
-        state: FiberState,
+        state: Arc<AtomicFiberState>,
         injects: HashSet<ServiceKey>,
         declared_provides: HashSet<ServiceKey>,
     ) {
@@ -612,7 +619,7 @@ impl DependencyGraph {
 
         let disposed = DisposedDepNode {
             display_name: node.display_name,
-            state: FiberState::Disposed,
+            state: node.state,
             realms: realm_set.into_iter().collect(),
             declared_provides: declared_set.into_iter().collect(),
         };
@@ -628,14 +635,6 @@ impl DependencyGraph {
         }
         if self.disposed_nodes.is_empty() {
             self.disposed_order.clear();
-        }
-    }
-
-    fn update_fiber_state(&mut self, fiber_id: u64, state: FiberState) {
-        if let Some(node) = self.nodes.get_mut(&fiber_id) {
-            node.state = state;
-        } else if let Some(node) = self.disposed_nodes.get_mut(&fiber_id) {
-            node.state = state;
         }
     }
 
@@ -686,7 +685,7 @@ impl DependencyGraph {
             nodes.push(DependencyGraphNode {
                 fiber_id,
                 name: dep_node.display_name.clone(),
-                state: dep_node.state,
+                state: dep_node.state.load(),
                 realms: realm_set.into_iter().collect(),
                 declared_provides: declared_set.into_iter().collect(),
                 live_provides: live_set.into_iter().collect(),
@@ -697,7 +696,7 @@ impl DependencyGraph {
             nodes.push(DependencyGraphNode {
                 fiber_id,
                 name: disposed.display_name.clone(),
-                state: disposed.state,
+                state: disposed.state.load(),
                 realms: disposed.realms.clone(),
                 declared_provides: disposed.declared_provides.clone(),
                 live_provides: Vec::new(),
@@ -946,7 +945,7 @@ mod tests {
         graph.register_fiber(
             1,
             "ephemeral".to_owned(),
-            FiberState::Active,
+            Arc::new(AtomicFiberState::new(FiberState::Active)),
             HashSet::new(),
             HashSet::new(),
         );
@@ -969,7 +968,7 @@ mod tests {
             graph.register_fiber(
                 id,
                 format!("f{id}"),
-                FiberState::Active,
+                Arc::new(AtomicFiberState::new(FiberState::Active)),
                 HashSet::new(),
                 HashSet::new(),
             );
@@ -981,7 +980,7 @@ mod tests {
         graph.register_fiber(
             1,
             "f1-reused".to_owned(),
-            FiberState::Active,
+            Arc::new(AtomicFiberState::new(FiberState::Active)),
             HashSet::new(),
             HashSet::new(),
         );
@@ -994,7 +993,7 @@ mod tests {
             graph.register_fiber(
                 id,
                 format!("f{id}"),
-                FiberState::Active,
+                Arc::new(AtomicFiberState::new(FiberState::Active)),
                 HashSet::new(),
                 HashSet::new(),
             );
@@ -1010,14 +1009,14 @@ mod tests {
         graph.register_fiber(
             3,
             "f3-reused".to_owned(),
-            FiberState::Active,
+            Arc::new(AtomicFiberState::new(FiberState::Active)),
             HashSet::new(),
             HashSet::new(),
         );
         graph.register_fiber(
             4,
             "f4-reused".to_owned(),
-            FiberState::Active,
+            Arc::new(AtomicFiberState::new(FiberState::Active)),
             HashSet::new(),
             HashSet::new(),
         );
@@ -1032,6 +1031,8 @@ pub(crate) struct ComponentRegistryInner {
     aliases: RwLock<HashMap<u64, Component>>,
     pub(crate) dep_graph: RwLock<DependencyGraph>,
     pub(crate) events: Arc<EventEmitterInner>,
+    #[cfg(test)]
+    dep_graph_writes: AtomicUsize,
 }
 
 impl ComponentRegistryInner {
@@ -1042,7 +1043,25 @@ impl ComponentRegistryInner {
             aliases: RwLock::new(HashMap::new()),
             dep_graph: RwLock::new(DependencyGraph::default()),
             events: Arc::new(EventEmitterInner::new("ctx[Context.components]")),
+            #[cfg(test)]
+            dep_graph_writes: AtomicUsize::new(0),
         }
+    }
+
+    fn write_dep_graph(&self) -> std::sync::RwLockWriteGuard<'_, DependencyGraph> {
+        #[cfg(test)]
+        self.dep_graph_writes.fetch_add(1, Ordering::Relaxed);
+        write(&self.dep_graph)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dep_graph_write_count(&self) -> usize {
+        self.dep_graph_writes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_dep_graph_write_count(&self) {
+        self.dep_graph_writes.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn allocate_id(&self) -> u64 {
@@ -1070,8 +1089,14 @@ impl ComponentRegistryInner {
         read(&self.runtimes).values().cloned().collect()
     }
 
-    pub(crate) fn register_root_fiber(&self, fiber_id: u64, display_name: String) {
-        write(&self.dep_graph).register_root_fiber(fiber_id, display_name);
+    pub(crate) fn register_root_fiber(
+        &self,
+        fiber_id: u64,
+        display_name: String,
+        state: Arc<AtomicFiberState>,
+    ) {
+        self.write_dep_graph()
+            .register_root_fiber(fiber_id, display_name, state);
     }
 
     pub(crate) fn register_fiber_deps(
@@ -1094,8 +1119,8 @@ impl ComponentRegistryInner {
             runtime.provide().iter().map(String::as_str),
         );
         let display_name = fiber.name();
-        let state = fiber.state();
-        write(&self.dep_graph).register_fiber(
+        let state = fiber.state_cell();
+        self.write_dep_graph().register_fiber(
             fiber.id(),
             display_name,
             state,
@@ -1105,11 +1130,7 @@ impl ComponentRegistryInner {
     }
 
     pub(crate) fn unregister_fiber_deps(&self, fiber_id: u64) {
-        write(&self.dep_graph).dispose_fiber(fiber_id);
-    }
-
-    pub(crate) fn update_fiber_state(&self, fiber_id: u64, state: FiberState) {
-        write(&self.dep_graph).update_fiber_state(fiber_id, state);
+        self.write_dep_graph().dispose_fiber(fiber_id);
     }
 
     pub(crate) fn collect_dependency_graph(&self) -> DependencyGraphSnapshot {
@@ -1125,7 +1146,8 @@ impl ComponentRegistryInner {
             root,
             inject_names.iter().map(String::as_str),
         );
-        write(&self.dep_graph).set_fiber_injects(fiber.id(), injects);
+        self.write_dep_graph()
+            .set_fiber_injects(fiber.id(), injects);
     }
 
     pub(crate) fn update_fiber_runtime(&self, fiber: &Fiber, runtime: &ComponentRuntime) {
@@ -1137,15 +1159,18 @@ impl ComponentRegistryInner {
             runtime.provide().iter().map(String::as_str),
         );
         let display_name = fiber.name();
-        write(&self.dep_graph).update_fiber_runtime(fiber.id(), display_name, declared_provides);
+        self.write_dep_graph()
+            .update_fiber_runtime(fiber.id(), display_name, declared_provides);
     }
 
     pub(crate) fn add_fiber_live_provision(&self, fiber_id: u64, realm: RealmId, name: String) {
-        write(&self.dep_graph).add_live_provision(fiber_id, (realm, name));
+        self.write_dep_graph()
+            .add_live_provision(fiber_id, (realm, name));
     }
 
     pub(crate) fn remove_fiber_live_provision(&self, fiber_id: u64, realm: RealmId, name: &str) {
-        write(&self.dep_graph).remove_live_provision(fiber_id, &(realm, name.to_owned()));
+        self.write_dep_graph()
+            .remove_live_provision(fiber_id, &(realm, name.to_owned()));
     }
 
     pub(crate) fn validate_new_component(

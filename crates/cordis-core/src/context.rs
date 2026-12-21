@@ -596,8 +596,11 @@ impl Context {
         });
 
         let root_fiber = Fiber::new_root(Arc::clone(&root));
-        root.components
-            .register_root_fiber(root_fiber.id(), root_fiber.name());
+        root.components.register_root_fiber(
+            root_fiber.id(),
+            root_fiber.name(),
+            root_fiber.state_cell(),
+        );
         let root_gen = root_fiber.generation();
         let ctx = Self {
             inner: Arc::new(ContextNode {
