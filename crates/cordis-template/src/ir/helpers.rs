@@ -60,43 +60,7 @@ pub(super) fn strip_slot_projection(node: &TemplateNode) -> Option<(String, Temp
     ))
 }
 
-/// Classifies URL-bearing HTML/SVG attributes in O(1) time using a length-switched
-/// ASCII case-insensitive matcher (`href`, `src`, `action`, `formaction`, `poster`,
-/// `cite`, `data`, `xlink:href`).
-#[inline]
-pub fn is_url_attr(name: &str) -> bool {
-    match name.len() {
-        3 => name.eq_ignore_ascii_case("src"),
-        4 => {
-            name.eq_ignore_ascii_case("href")
-                || name.eq_ignore_ascii_case("cite")
-                || name.eq_ignore_ascii_case("data")
-        }
-        6 => name.eq_ignore_ascii_case("action") || name.eq_ignore_ascii_case("poster"),
-        10 => name.eq_ignore_ascii_case("formaction") || name.eq_ignore_ascii_case("xlink:href"),
-        _ => false,
-    }
-}
-
-/// Classifies inline HTML/SVG event handler attributes (`on*` in any ASCII case)
-/// in O(1) time without regular expressions.
-#[inline]
-pub fn is_event_handler_attr(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    bytes.len() > 2 && bytes[0].eq_ignore_ascii_case(&b'o') && bytes[1].eq_ignore_ascii_case(&b'n')
-}
-
-/// Classifies the `iframe` `srcdoc` attribute (ASCII case-insensitive) in O(1) time.
-#[inline]
-pub fn is_srcdoc_attr(name: &str) -> bool {
-    name.len() == 6 && name.eq_ignore_ascii_case("srcdoc")
-}
-
-/// Classifies the `srcset` attribute (ASCII case-insensitive) in O(1) time.
-#[inline]
-pub fn is_srcset_attr(name: &str) -> bool {
-    name.len() == 6 && name.eq_ignore_ascii_case("srcset")
-}
+pub use cordis_ssr::{is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr};
 
 /// Classifies the runtime [`AttrSanitizer`] required for an HTML/SVG attribute name
 /// in O(1) time.

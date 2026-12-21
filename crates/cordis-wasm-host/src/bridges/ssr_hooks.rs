@@ -572,4 +572,245 @@ mod tests {
         assert!(obs_a.drop_tracker().all_dropped());
         assert!(obs_b.drop_tracker().all_dropped());
     }
+
+    #[test]
+    fn to_ssr_head_element_sanitizes_malicious_link_href_and_preserves_safe_links() {
+        assert_eq!(
+            SsrBridge::to_ssr_head_element(&SsrHeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "javascript:alert(1)".to_owned(),
+            }),
+            cordis_ssr::HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "about:blank".to_owned(),
+            }
+        );
+        assert_eq!(
+            SsrBridge::to_ssr_head_element(&SsrHeadElement::Link {
+                rel: "canonical".to_owned(),
+                href: "vbscript:msgbox(1)".to_owned(),
+            }),
+            cordis_ssr::HeadElement::Link {
+                rel: "canonical".to_owned(),
+                href: "about:blank".to_owned(),
+            }
+        );
+        assert_eq!(
+            SsrBridge::to_ssr_head_element(&SsrHeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "data:text/css,body{}".to_owned(),
+            }),
+            cordis_ssr::HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "about:blank".to_owned(),
+            }
+        );
+        assert_eq!(
+            SsrBridge::to_ssr_head_element(&SsrHeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "https://cdn.example.com/site.css".to_owned(),
+            }),
+            cordis_ssr::HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "https://cdn.example.com/site.css".to_owned(),
+            }
+        );
+        assert_eq!(
+            SsrBridge::to_ssr_head_element(&SsrHeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/assets/app.css".to_owned(),
+            }),
+            cordis_ssr::HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/assets/app.css".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collect_head_elements_sanitizes_malicious_hrefs_before_dedupe() {
+        use crate::loader::{WasmPluginLoader, WasmPluginObserver};
+        use crate::signature::WasmTrustPolicy;
+        use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+
+        let wat = r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "head_xss")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (call $svc_call
+        (i32.const 64) (i32.const 8)
+        (local.get $ev_ptr) (local.get $ev_len)
+        (local.get $payload_ptr) (local.get $payload_len)
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+        let wasm_bytes = wat::parse_str(wat).expect("valid WAT");
+
+        let ctx = Context::new();
+        ctx.provide_named(
+            "head_xss",
+            Arc::new(WasmRpcService::new("head_xss", move |_method, _payload| {
+                Box::pin(async move {
+                    let elements = vec![
+                        SsrHeadElement::Link {
+                            rel: "stylesheet".to_owned(),
+                            href: "javascript:alert(1)".to_owned(),
+                        },
+                        SsrHeadElement::Link {
+                            rel: "stylesheet".to_owned(),
+                            href: "data:text/css,body{color:red}".to_owned(),
+                        },
+                        SsrHeadElement::Link {
+                            rel: "stylesheet".to_owned(),
+                            href: "https://cdn.example.com/app.css".to_owned(),
+                        },
+                        SsrHeadElement::Link {
+                            rel: "stylesheet".to_owned(),
+                            href: "/local.css".to_owned(),
+                        },
+                        SsrHeadElement::Link {
+                            rel: "stylesheet".to_owned(),
+                            href: "/local.css".to_owned(),
+                        },
+                        SsrHeadElement::Link {
+                            rel: "canonical".to_owned(),
+                            href: "vbscript:msgbox(1)".to_owned(),
+                        },
+                    ];
+                    encode_postcard(&elements).map_err(|e| e.to_string())
+                })
+            })),
+        )
+        .unwrap();
+
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let compiled = loader
+            .compile_bytes_async("plugin-xss", wasm_bytes)
+            .await
+            .unwrap();
+        let obs = WasmPluginObserver::new();
+        let comp = loader.into_component_with_observer(
+            compiled,
+            Inject::from_names(["head_xss"]),
+            Some(obs.clone()),
+        );
+        let fiber = ctx
+            .components()
+            .use_component_with(comp, Arc::new(()), FiberOptions::default())
+            .unwrap();
+        assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+        let bridge = SsrBridge::new();
+        let slot = WasmPluginHandleSlot::new();
+        slot.set(obs.latest_handle().unwrap());
+        let caller = WasmRpcCallerContext::for_plugin(
+            303,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_handle(slot);
+        bridge
+            .register_head_hook_for_caller(&caller, "head:xss".to_owned(), 1)
+            .unwrap();
+
+        let collected = bridge
+            .collect_head_elements(&cordis_ssr::PageInfo::new("/xss", "XSS"))
+            .await;
+
+        assert_eq!(
+            collected,
+            vec![
+                // Both javascript: and data: stylesheets sanitized to "about:blank" and deduped to 1.
+                cordis_ssr::HeadElement::Link {
+                    rel: "stylesheet".to_owned(),
+                    href: "about:blank".to_owned(),
+                },
+                cordis_ssr::HeadElement::Link {
+                    rel: "stylesheet".to_owned(),
+                    href: "https://cdn.example.com/app.css".to_owned(),
+                },
+                // Duplicate relative stylesheet deduplicated cleanly.
+                cordis_ssr::HeadElement::Link {
+                    rel: "stylesheet".to_owned(),
+                    href: "/local.css".to_owned(),
+                },
+                cordis_ssr::HeadElement::Link {
+                    rel: "canonical".to_owned(),
+                    href: "about:blank".to_owned(),
+                },
+            ]
+        );
+
+        fiber.dispose().await.unwrap();
+        assert!(obs.drop_tracker().all_dropped());
+    }
 }

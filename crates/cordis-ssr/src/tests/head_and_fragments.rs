@@ -364,3 +364,70 @@ fn public_dedupe_head_elements_and_dedupe_head_nodes_apply_canonical_rules() {
         r#"<meta name="ROBOTS" content="noindex"><link rel="stylesheet" href="/a.css"><link rel="canonical" href="/new">"#
     );
 }
+
+#[test]
+fn head_element_link_sanitizes_malicious_href_and_preserves_safe_links() {
+    let malicious_js = HeadElement::Link {
+        rel: "stylesheet".to_owned(),
+        href: "javascript:alert(1)".to_owned(),
+    };
+    let malicious_vbs = HeadElement::Link {
+        rel: "canonical".to_owned(),
+        href: "vbscript:msgbox(1)".to_owned(),
+    };
+    let malicious_data = HeadElement::Link {
+        rel: "stylesheet".to_owned(),
+        href: "data:text/css,body{background:red}".to_owned(),
+    };
+    let safe_https = HeadElement::Link {
+        rel: "stylesheet".to_owned(),
+        href: "https://cdn.example.com/app.css".to_owned(),
+    };
+    let safe_relative = HeadElement::Link {
+        rel: "stylesheet".to_owned(),
+        href: "/static/theme.css".to_owned(),
+    };
+    let safe_relative_dup = HeadElement::Link {
+        rel: "stylesheet".to_owned(),
+        href: "/static/theme.css".to_owned(),
+    };
+
+    assert_eq!(
+        render_sync(malicious_js.clone().into_html()),
+        r#"<link rel="stylesheet" href="about:blank">"#
+    );
+    assert_eq!(
+        render_sync(malicious_vbs.clone().into_html()),
+        r#"<link rel="canonical" href="about:blank">"#
+    );
+    assert_eq!(
+        render_sync(malicious_data.clone().into_html()),
+        r#"<link rel="stylesheet" href="about:blank">"#
+    );
+    assert_eq!(
+        render_sync(safe_https.clone().into_html()),
+        r#"<link rel="stylesheet" href="https://cdn.example.com/app.css">"#
+    );
+    assert_eq!(
+        render_sync(safe_relative.clone().into_html()),
+        r#"<link rel="stylesheet" href="/static/theme.css">"#
+    );
+
+    // Deduplication over converted HeadElement nodes preserves valid links once and neutralizes unsafe ones.
+    let deduped = dedupe_head_nodes([
+        malicious_js.into_html(),
+        malicious_data.into_html(),
+        safe_https.into_html(),
+        safe_relative.into_html(),
+        safe_relative_dup.into_html(),
+        malicious_vbs.into_html(),
+    ]);
+    let rendered = render_sync(fragment(deduped));
+    assert!(!rendered.contains("javascript:"));
+    assert!(!rendered.contains("vbscript:"));
+    assert!(!rendered.contains("data:text/css"));
+    assert_eq!(
+        rendered,
+        r#"<link rel="stylesheet" href="about:blank"><link rel="stylesheet" href="https://cdn.example.com/app.css"><link rel="stylesheet" href="/static/theme.css"><link rel="canonical" href="about:blank">"#
+    );
+}
