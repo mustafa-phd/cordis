@@ -75,11 +75,11 @@ impl WasmHmr {
         let total = targets.len();
         let concurrency = reload_concurrency();
 
-        // Phase 1: Bounded-parallel preparation (async canonicalize, registry lookup, manifest-enforced compile).
+        // Phase 1: Bounded-parallel preparation (async canonicalize, registry lookup, BLAKE3 digest pre-check, manifest-enforced compile).
         let mut prepared: Vec<(usize, PreparedReload)> =
             stream::iter(targets.into_iter().enumerate())
                 .map(|(idx, raw_path)| async move {
-                    let outcome = self.prepare_reload(raw_path).await;
+                    let outcome = self.prepare_reload(raw_path, skip_unchanged).await;
                     (idx, outcome)
                 })
                 .buffer_unordered(concurrency)
@@ -327,7 +327,7 @@ impl WasmHmr {
         results
     }
 
-    async fn prepare_reload(&self, raw_path: PathBuf) -> PreparedReload {
+    async fn prepare_reload(&self, raw_path: PathBuf, skip_unchanged: bool) -> PreparedReload {
         let display_path = raw_path.to_string_lossy().into_owned();
         if is_forbidden_native_extension(&display_path) {
             return PreparedReload::Immediate(ReloadEvent::Skipped {
@@ -373,18 +373,33 @@ impl WasmHmr {
             entry.manifest.name.clone()
         };
 
-        // Compile asynchronously with mandatory manifest validation BEFORE touching live fibers.
+        let skip_if_digest = if skip_unchanged && entry.digest != Blake3Hash::ZERO {
+            Some(entry.digest)
+        } else {
+            None
+        };
+
+        // Pre-check BLAKE3 digest and compile asynchronously with mandatory manifest validation
+        // BEFORE touching live fibers.
         match self
             .inner
             .loader
-            .compile_file_with_manifest_async(&entry.path, &entry.manifest)
+            .compile_file_with_manifest_if_changed_async(
+                &entry.path,
+                &entry.manifest,
+                skip_if_digest,
+            )
             .await
         {
-            Ok(compiled) => PreparedReload::Ready {
+            Ok(Some(compiled)) => PreparedReload::Ready {
                 canonical_str,
                 entry: Box::new(entry),
                 compiled,
             },
+            Ok(None) => PreparedReload::Immediate(ReloadEvent::Skipped {
+                path: canonical_str,
+                reason: "artifact digest unchanged".to_owned(),
+            }),
             Err(err) => PreparedReload::Immediate(ReloadEvent::Failed {
                 path: canonical_str.clone(),
                 error: ReloadError {
@@ -404,4 +419,190 @@ fn reload_concurrency() -> usize {
         .map(|n| n.get())
         .unwrap_or(4)
         .max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
+    use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
+    use cordis_wasm_host::{
+        WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmSignatureEnvelope,
+        WasmTrustStore,
+    };
+    use std::sync::Arc;
+
+    fn minimal_component_wasm(tag: u8) -> Vec<u8> {
+        let wat = format!(
+            r#"
+(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const {tag}))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "realloc" (core func $realloc))
+  (func $init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $i "init") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+  (func $dispose (result (result (error string)))
+    (canon lift (core func $i "dispose") (memory $mem) (realloc $realloc)))
+  (instance $lc
+    (export "init" (func $init))
+    (export "on-event" (func $on_event))
+    (export "dispose" (func $dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lc))
+)
+"#
+        );
+        wat::parse_str(&wat).expect("valid minimal component WAT")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_batch_locked_precheck_preserves_order_skips_unchanged_and_reloads_zero_digest()
+    {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("cordis-hmr-reload-precheck-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kp = MlDsa65Keypair::generate().unwrap();
+        let mut store = WasmTrustStore::new();
+        store.insert(kp.public_key().clone());
+
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_store(store);
+        let ctx = Context::new();
+        let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+
+        let names = ["alpha", "beta", "gamma", "delta"];
+        let mut paths = Vec::new();
+        let mut canonicals = Vec::new();
+        let mut fibers = Vec::new();
+
+        for (idx, name) in names.iter().enumerate() {
+            let path = dir.join(format!("{name}.wasm"));
+            let sig_path = WasmSignatureEnvelope::sidecar_path_for(&path);
+            let bytes = minimal_component_wasm((idx as u8) + 1);
+            let digest = blake3_hash(&bytes);
+            let env = WasmSignatureEnvelope::sign(kp.secret_key(), &bytes, None).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            std::fs::write(&sig_path, env.to_postcard().unwrap()).unwrap();
+
+            let compiled = loader.compile_file(&path).unwrap();
+            let comp = loader.into_component_with_observer(compiled, Inject::empty(), None);
+            let fiber = ctx
+                .components()
+                .use_component_with(
+                    comp.clone(),
+                    Arc::new(WasmPluginConfig::empty()),
+                    FiberOptions::default(),
+                )
+                .unwrap();
+            assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+            let canonical = if *name == "delta" {
+                // Register `delta` with Blake3Hash::ZERO via `register`.
+                hmr.register(&path, comp, WasmPluginManifest::new(*name), None)
+                    .unwrap()
+            } else {
+                hmr.register_with_digest(&path, comp, WasmPluginManifest::new(*name), None, digest)
+                    .unwrap()
+            };
+
+            paths.push(path);
+            canonicals.push(canonical);
+            fibers.push(fiber);
+        }
+
+        // Evict compile cache and delete `.wasm.sig` for unchanged `alpha` and `gamma`.
+        loader.clear_component_cache();
+        assert_eq!(loader.cached_component_count(), 0);
+        std::fs::remove_file(WasmSignatureEnvelope::sidecar_path_for(&paths[0])).unwrap();
+        std::fs::remove_file(WasmSignatureEnvelope::sidecar_path_for(&paths[2])).unwrap();
+
+        // Modify `beta` with a valid v2 signature.
+        let beta_v2 = minimal_component_wasm(42);
+        let beta_v2_env = WasmSignatureEnvelope::sign(kp.secret_key(), &beta_v2, None).unwrap();
+        std::fs::write(&paths[1], &beta_v2).unwrap();
+        std::fs::write(
+            WasmSignatureEnvelope::sidecar_path_for(&paths[1]),
+            beta_v2_env.to_postcard().unwrap(),
+        )
+        .unwrap();
+
+        let _guard = hmr.inner.reload_lock.lock().await;
+        let events = hmr.reload_batch_locked(paths.clone(), true).await;
+        drop(_guard);
+
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[0],
+            ReloadEvent::Skipped {
+                path: canonicals[0].to_string_lossy().into_owned(),
+                reason: "artifact digest unchanged".to_owned(),
+            }
+        );
+        assert!(matches!(
+            &events[1],
+            ReloadEvent::Reloaded {
+                path,
+                plugin_name,
+                replaced_fibers: 1,
+            } if *path == canonicals[1].to_string_lossy() && plugin_name == "beta"
+        ));
+        assert_eq!(
+            events[2],
+            ReloadEvent::Skipped {
+                path: canonicals[2].to_string_lossy().into_owned(),
+                reason: "artifact digest unchanged".to_owned(),
+            }
+        );
+        assert!(matches!(
+            &events[3],
+            ReloadEvent::Reloaded {
+                path,
+                plugin_name,
+                replaced_fibers: 1,
+            } if *path == canonicals[3].to_string_lossy() && plugin_name == "delta"
+        ));
+
+        // Only `beta` (changed) and `delta` (registered with Blake3Hash::ZERO) were compiled.
+        assert_eq!(loader.cached_component_count(), 2);
+
+        // Forced reload (`skip_unchanged = false`) on `alpha` must NOT skip and must fail closed
+        // because `alpha.wasm.sig` was removed.
+        let forced_ev = hmr.reload_path(&paths[0]).await;
+        assert!(matches!(
+            forced_ev,
+            ReloadEvent::Failed { error, .. } if error.phase == ReloadErrorPhase::Compile
+        ));
+        assert_eq!(loader.cached_component_count(), 2);
+
+        hmr.dispose();
+        for fiber in fibers {
+            fiber.dispose().await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
