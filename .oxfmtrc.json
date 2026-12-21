@@ -16,6 +16,7 @@
     "rusts",
     "crates/*/pkg",
     "crates/**/*.toml",
+    "crates/create-cordis/templates",
     "examples/*/pkg",
     "examples/*/target",
     "examples/**/*.toml",
