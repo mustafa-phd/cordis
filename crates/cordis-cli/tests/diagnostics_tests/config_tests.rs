@@ -197,6 +197,7 @@ mod native_config_tests {
         REDACTED_VALUE, run_config_with_process_env,
     };
     use cordis_config_core::{ConfigValue, decode_wire};
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
     fn temp_workspace(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -310,8 +311,8 @@ mod native_config_tests {
         let ConfigOutput::Text(json_text) = json_out else {
             panic!("expected text JSON output");
         };
-        let parsed_json: serde_json::Value =
-            serde_json::from_str(&json_text).expect("valid sonic-rs JSON");
+        let parsed_json: sonic_rs::Value =
+            sonic_rs::from_str(&json_text).expect("valid sonic-rs JSON");
         assert_eq!(parsed_json[0]["config"]["host"], "0.0.0.0");
         assert_eq!(parsed_json[0]["config"]["port"], "8443");
         assert_eq!(parsed_json[0]["config"]["mode_tag"], "staging-overlay");
@@ -344,8 +345,8 @@ mod native_config_tests {
         let ConfigOutput::Text(origin_json_text) = origin_out else {
             panic!("expected JSON origin output");
         };
-        let origin_json: serde_json::Value =
-            serde_json::from_str(&origin_json_text).expect("valid origin JSON");
+        let origin_json: sonic_rs::Value =
+            sonic_rs::from_str(&origin_json_text).expect("valid origin JSON");
         let entries = origin_json["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["value"], "8443");
