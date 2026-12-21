@@ -431,7 +431,7 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
-        compiled,
+        compiled.clone(),
         Inject::from(["http", "ssr", "package_manager"]),
         Some(observer.clone()),
     );
@@ -513,6 +513,49 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
         }]
     );
 
+    // Register a second plugin instance on the same SsrBridge to verify multi-plugin
+    // concurrent head hook collection and canonical deduplication of `x-guest-path`.
+    let observer_second = WasmPluginObserver::new();
+    let component_second = loader.into_component_with_observer(
+        compiled.clone(),
+        Inject::from_names([
+            cordis_wasm_host::SERVICE_HTTP,
+            cordis_wasm_host::SERVICE_SSR,
+            cordis_wasm_host::SERVICE_PACKAGE_MANAGER,
+        ]),
+        Some(observer_second.clone()),
+    );
+    let cfg_second = WasmPluginConfig::from_value(&E2eConfig {
+        mount_init_route: false,
+        init_route_path: String::new(),
+        register_ssr_hook: true,
+    })
+    .unwrap();
+    let fiber_second = ctx
+        .components()
+        .use_component_with(
+            component_second,
+            Arc::new(cfg_second),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_second.settle().await, FiberSnapshot::Active);
+    assert_eq!(ssr_bridge.hook_count(), 2);
+
+    let deduped_head_els = ssr_bridge
+        .collect_head_elements(&PageInfo::new("/multi", "Multi"))
+        .await;
+    assert_eq!(
+        deduped_head_els,
+        vec![SsrNativeHeadElement::Meta {
+            name: "x-guest-path".to_owned(),
+            content: "/multi".to_owned(),
+        }]
+    );
+    fiber_second.dispose().await.unwrap();
+    assert!(observer_second.drop_tracker().all_dropped());
+    assert_eq!(ssr_bridge.hook_count(), 1);
+
     // Verify `package_manager` bridge queries.
     let pm_resp: PmQueryResponse = decode_postcard(
         &handle
@@ -537,6 +580,91 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     assert!(observer.drop_tracker().all_dropped());
     assert_eq!(ssr_bridge.hook_count(), 0);
     let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[cfg(feature = "ssr-bridge")]
+#[tokio::test]
+async fn e2e_wasm32_wasip2_ssr_multi_plugin_head_collection_and_dedupe() {
+    use cordis_ssr::{HeadElement as SsrNativeHeadElement, PageInfo};
+    use cordis_wasm_host::{SsrBridge, WasmResourceLimits, ssr_rpc_service};
+
+    let ctx = Context::new();
+    let ssr_bridge = SsrBridge::new();
+    ctx.provide_named("ssr", Arc::new(ssr_rpc_service(ssr_bridge.clone())))
+        .unwrap();
+
+    let wasm_path = compiled_e2e_guest_wasm();
+    let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_events(e2e_allowed_events());
+    let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
+
+    let cfg: Arc<dyn std::any::Any + Send + Sync> = Arc::new(
+        WasmPluginConfig::from_value(&E2eConfig {
+            mount_init_route: false,
+            init_route_path: String::new(),
+            register_ssr_hook: true,
+        })
+        .unwrap(),
+    );
+
+    let observer_a = WasmPluginObserver::new();
+    let component_a = loader.into_component_with_observer(
+        compiled.clone(),
+        Inject::from(["ssr"]),
+        Some(observer_a.clone()),
+    );
+    let fiber_a = ctx
+        .components()
+        .use_component_with(component_a, Arc::clone(&cfg), FiberOptions::default())
+        .unwrap();
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+
+    let observer_b = WasmPluginObserver::new();
+    let component_b = loader.into_component_with_observer(
+        compiled,
+        Inject::from(["ssr"]),
+        Some(observer_b.clone()),
+    );
+    let fiber_b = ctx
+        .components()
+        .use_component_with(component_b, cfg, FiberOptions::default())
+        .unwrap();
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+    assert_eq!(ssr_bridge.hook_count(), 2);
+    assert_eq!(ssr_bridge.hooks().len(), 2);
+
+    let head_els = ssr_bridge
+        .collect_head_elements(&PageInfo::new("/multi", "Multi"))
+        .await;
+    assert_eq!(
+        head_els,
+        vec![SsrNativeHeadElement::Meta {
+            name: "x-guest-path".to_owned(),
+            content: "/multi".to_owned(),
+        }]
+    );
+
+    fiber_b.dispose().await.unwrap();
+    assert!(observer_b.drop_tracker().all_dropped());
+    assert_eq!(ssr_bridge.hook_count(), 1);
+
+    let remaining_els = ssr_bridge
+        .collect_head_elements(&PageInfo::new("/single", "Single"))
+        .await;
+    assert_eq!(
+        remaining_els,
+        vec![SsrNativeHeadElement::Meta {
+            name: "x-guest-path".to_owned(),
+            content: "/single".to_owned(),
+        }]
+    );
+
+    fiber_a.dispose().await.unwrap();
+    assert!(observer_a.drop_tracker().all_dropped());
+    assert_eq!(ssr_bridge.hook_count(), 0);
 }
 
 #[tokio::test]

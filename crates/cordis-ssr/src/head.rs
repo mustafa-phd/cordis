@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::html::{Html, document, h};
+use crate::wasm::HeadElement;
 
 /// Canonical key for O(1) head tag deduplication (zero `regex`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -180,11 +181,67 @@ impl HeadCollector {
     }
 }
 
+/// Computes the canonical deduplication key for a [`HeadElement`] without
+/// regular expressions.
+fn head_element_key(element: &HeadElement) -> Option<HeadKey> {
+    match element {
+        HeadElement::Meta { name, .. } => Some(HeadKey::MetaName(name.to_ascii_lowercase())),
+        HeadElement::Link { rel, href } => {
+            if rel.eq_ignore_ascii_case("canonical") {
+                Some(HeadKey::LinkCanonical)
+            } else if rel.eq_ignore_ascii_case("stylesheet") {
+                Some(HeadKey::LinkStylesheet(href.clone()))
+            } else {
+                None
+            }
+        }
+        HeadElement::Style(_) => None,
+    }
+}
+
 /// Deduplicates a sequence of head [`Html`] nodes in O(1) per node.
-pub(crate) fn dedupe_head_nodes(items: impl IntoIterator<Item = Html>) -> Vec<Html> {
+///
+/// Later singleton metadata tags (`<title>`, `<meta charset>`, `<meta name>`,
+/// `<meta property>`, `<link rel="canonical">`) replace earlier entries in place
+/// while duplicate `<link rel="stylesheet" href="...">` tags are emitted once.
+pub fn dedupe_head_nodes(items: impl IntoIterator<Item = Html>) -> Vec<Html> {
     let mut collector = HeadCollector::new();
     collector.extend(items);
     collector.into_vec()
+}
+
+/// Deduplicates a sequence of [`HeadElement`] values in O(1) per element using
+/// the same canonical [`HeadKey`] rules as [`dedupe_head_nodes`].
+///
+/// Later `<meta name="...">` (ASCII case-insensitive) and `<link rel="canonical">`
+/// entries replace earlier entries in place, duplicate `<link rel="stylesheet" href="...">`
+/// entries are emitted once, and `<style>` blocks are preserved in order.
+pub fn dedupe_head_elements(items: impl IntoIterator<Item = HeadElement>) -> Vec<HeadElement> {
+    let iter = items.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower);
+    let mut index: HashMap<HeadKey, usize> = HashMap::new();
+    for element in iter {
+        if let Some(key) = head_element_key(&element) {
+            if key.is_stylesheet() {
+                if index.contains_key(&key) {
+                    continue;
+                }
+                let idx = out.len();
+                index.insert(key, idx);
+                out.push(element);
+            } else if let Some(&idx) = index.get(&key) {
+                out[idx] = element;
+            } else {
+                let idx = out.len();
+                index.insert(key, idx);
+                out.push(element);
+            }
+        } else {
+            out.push(element);
+        }
+    }
+    out
 }
 
 /// Event name for the `RenderHead` hook.

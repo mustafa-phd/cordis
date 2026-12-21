@@ -27,7 +27,10 @@ pub use escape::{
     VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template, escape_text,
     is_void_tag,
 };
-pub use head::{PageInfo, RENDER_HEAD_EVENT, RenderHead, RenderHeadHook};
+pub use head::{
+    PageInfo, RENDER_HEAD_EVENT, RenderHead, RenderHeadHook, dedupe_head_elements,
+    dedupe_head_nodes,
+};
 pub use html::{
     Element, FALLBACK, Html, SsrError, decode_island_props, document, encode_island_props,
     fragment, h, island, island_raw, raw, script_json, script_json_raw, style, suspense, text,
@@ -1076,5 +1079,79 @@ mod tests {
             decode_island_props::<CounterProps>("not-valid-b64!"),
             Err(SsrError::Codec(_))
         ));
+    }
+
+    #[test]
+    fn public_dedupe_head_elements_and_dedupe_head_nodes_apply_canonical_rules() {
+        let deduped_elements = dedupe_head_elements([
+            HeadElement::Meta {
+                name: "description".to_owned(),
+                content: "first".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/app.css".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "canonical".to_owned(),
+                href: "/v1".to_owned(),
+            },
+            HeadElement::Style("body{color:red}".to_owned()),
+            HeadElement::Meta {
+                name: "DESCRIPTION".to_owned(),
+                content: "second".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "stylesheet".to_owned(),
+                href: "/app.css".to_owned(),
+            },
+            HeadElement::Link {
+                rel: "CANONICAL".to_owned(),
+                href: "/v2".to_owned(),
+            },
+            HeadElement::Style("a{color:blue}".to_owned()),
+            HeadElement::Link {
+                rel: "icon".to_owned(),
+                href: "/favicon.ico".to_owned(),
+            },
+        ]);
+
+        assert_eq!(
+            deduped_elements,
+            vec![
+                HeadElement::Meta {
+                    name: "DESCRIPTION".to_owned(),
+                    content: "second".to_owned(),
+                },
+                HeadElement::Link {
+                    rel: "stylesheet".to_owned(),
+                    href: "/app.css".to_owned(),
+                },
+                HeadElement::Link {
+                    rel: "CANONICAL".to_owned(),
+                    href: "/v2".to_owned(),
+                },
+                HeadElement::Style("body{color:red}".to_owned()),
+                HeadElement::Style("a{color:blue}".to_owned()),
+                HeadElement::Link {
+                    rel: "icon".to_owned(),
+                    href: "/favicon.ico".to_owned(),
+                },
+            ]
+        );
+
+        let deduped_nodes = dedupe_head_nodes([
+            h("meta").attr("name", "robots").attr("content", "index"),
+            h("link").attr("rel", "stylesheet").attr("href", "/a.css"),
+            h("meta").attr("name", "ROBOTS").attr("content", "noindex"),
+            h("link").attr("rel", "stylesheet").attr("href", "/a.css"),
+            h("link").attr("rel", "canonical").attr("href", "/old"),
+            h("link").attr("rel", "canonical").attr("href", "/new"),
+        ]);
+        let rendered = render_sync(fragment(deduped_nodes));
+        assert_eq!(
+            rendered,
+            r#"<meta name="ROBOTS" content="noindex"><link rel="stylesheet" href="/a.css"><link rel="canonical" href="/new">"#
+        );
     }
 }

@@ -1621,12 +1621,44 @@ pub struct RegisteredHeadHook {
 }
 
 #[cfg(feature = "ssr-bridge")]
-#[derive(Default)]
+const DEFAULT_MAX_CONCURRENT_HEAD_HOOKS: usize = 16;
+
+#[cfg(feature = "ssr-bridge")]
+type SortedHeadHooksSnapshot = Arc<[(RegisteredHeadHook, Option<WasmPluginHandleSlot>)]>;
+
+#[cfg(feature = "ssr-bridge")]
 struct SsrHooksInner {
     by_id: HashMap<u64, RegisteredHeadHook>,
     handles: HashMap<u64, WasmPluginHandleSlot>,
     by_owner: HashMap<u64, HashSet<u64>>,
     hooked_owners: HashSet<u64>,
+    sorted_snapshot: SortedHeadHooksSnapshot,
+}
+
+#[cfg(feature = "ssr-bridge")]
+impl Default for SsrHooksInner {
+    fn default() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            handles: HashMap::new(),
+            by_owner: HashMap::new(),
+            hooked_owners: HashSet::new(),
+            sorted_snapshot: Arc::from([]),
+        }
+    }
+}
+
+#[cfg(feature = "ssr-bridge")]
+impl SsrHooksInner {
+    fn rebuild_snapshot(&mut self) {
+        let mut entries: Vec<(RegisteredHeadHook, Option<WasmPluginHandleSlot>)> = self
+            .by_id
+            .values()
+            .map(|hook| (hook.clone(), self.handles.get(&hook.hook_id).cloned()))
+            .collect();
+        entries.sort_by_key(|(h, _)| (h.priority, h.hook_id));
+        self.sorted_snapshot = Arc::from(entries);
+    }
 }
 
 /// Thread-safe SSR fragment and `<head>` hook bridge shared between [`ssr_rpc_service`]
@@ -1753,10 +1785,11 @@ impl SsrBridge {
 
     /// Returns all currently registered `<head>` hooks ordered by `(priority, hook_id)`.
     pub fn hooks(&self) -> Vec<RegisteredHeadHook> {
-        let guard = self.hooks.read().unwrap_or_else(|p| p.into_inner());
-        let mut list: Vec<RegisteredHeadHook> = guard.by_id.values().cloned().collect();
-        list.sort_by_key(|h| (h.priority, h.hook_id));
-        list
+        let snapshot = {
+            let guard = self.hooks.read().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(&guard.sorted_snapshot)
+        };
+        snapshot.iter().map(|(hook, _)| hook.clone()).collect()
     }
 
     /// Returns the number of currently registered `<head>` hooks.
@@ -1778,46 +1811,45 @@ impl SsrBridge {
             .map_or(0, HashSet::len)
     }
 
-    /// Invokes all registered guest `<head>` hooks in priority order for `page` and
-    /// collects their escaped [`cordis_ssr::HeadElement`] contributions.
+    /// Invokes all registered guest `<head>` hooks concurrently (bounded by
+    /// `DEFAULT_MAX_CONCURRENT_HEAD_HOOKS`), collects their escaped
+    /// [`cordis_ssr::HeadElement`] contributions in deterministic `(priority, hook_id)` order,
+    /// and applies canonical O(1) head deduplication via [`cordis_ssr::dedupe_head_elements`].
     pub async fn collect_head_elements(
         &self,
         page: &cordis_ssr::PageInfo,
     ) -> Vec<cordis_ssr::HeadElement> {
-        let snapshot: Vec<(RegisteredHeadHook, Option<WasmPluginHandle>)> = {
+        let snapshot = {
             let guard = self.hooks.read().unwrap_or_else(|p| p.into_inner());
-            let mut entries: Vec<_> = guard
-                .by_id
-                .values()
-                .map(|hook| {
-                    let handle = guard
-                        .handles
-                        .get(&hook.hook_id)
-                        .and_then(WasmPluginHandleSlot::get);
-                    (hook.clone(), handle)
-                })
-                .collect();
-            entries.sort_by_key(|(h, _)| (h.priority, h.hook_id));
-            entries
+            Arc::clone(&guard.sorted_snapshot)
         };
+        if snapshot.is_empty() {
+            return Vec::new();
+        }
 
         let payload = match encode_postcard(&(&page.path, &page.title)) {
             Ok(bytes) => bytes,
             Err(_) => return Vec::new(),
         };
+        let payload_ref = payload.as_slice();
 
-        let mut elements = Vec::new();
-        for (hook, handle) in snapshot {
-            let Some(handle) = handle else {
-                continue;
-            };
-            if let Ok(resp_bytes) = handle.call_event(&hook.event_name, payload.clone()).await
-                && let Ok(wire_elements) = decode_postcard::<Vec<SsrHeadElement>>(&resp_bytes)
-            {
-                elements.extend(wire_elements.iter().map(Self::to_ssr_head_element));
+        let mut per_hook = futures_util::stream::iter(snapshot.iter().map(|(hook, slot)| async {
+            let handle = slot.as_ref().and_then(WasmPluginHandleSlot::get)?;
+            let resp_bytes = handle
+                .call_event_bytes(&hook.event_name, payload_ref)
+                .await
+                .ok()?;
+            decode_postcard::<Vec<SsrHeadElement>>(&resp_bytes).ok()
+        }))
+        .buffered(DEFAULT_MAX_CONCURRENT_HEAD_HOOKS);
+
+        let mut raw_elements = Vec::new();
+        while let Some(maybe_elements) = per_hook.next().await {
+            if let Some(wire_elements) = maybe_elements {
+                raw_elements.extend(wire_elements.iter().map(Self::to_ssr_head_element));
             }
         }
-        elements
+        cordis_ssr::dedupe_head_elements(raw_elements)
     }
 
     fn ensure_owner_teardown(&self, caller: &WasmRpcCallerContext) -> Result<(), String> {
@@ -1901,6 +1933,7 @@ impl SsrBridge {
         if let Some(oid) = owner_id {
             guard.by_owner.entry(oid).or_default().insert(hook_id);
         }
+        guard.rebuild_snapshot();
         Ok(hook_id)
     }
 
@@ -1931,6 +1964,7 @@ impl SsrBridge {
                 guard.by_owner.remove(&oid);
             }
         }
+        guard.rebuild_snapshot();
         Ok(true)
     }
 
@@ -1947,6 +1981,9 @@ impl SsrBridge {
             if guard.by_id.remove(&id).is_some() {
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            guard.rebuild_snapshot();
         }
         removed
     }
@@ -3296,5 +3333,292 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list.keys, vec!["API_URL".to_owned()]);
+    }
+
+    #[cfg(feature = "ssr-bridge")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ssr_bridge_caches_sorted_snapshot_dispatches_concurrently_and_dedupes() {
+        use crate::limits::WasmResourceLimits;
+        use crate::loader::{WasmPluginLoader, WasmPluginObserver};
+        use crate::signature::WasmTrustPolicy;
+        use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+
+        fn escape_wat_bytes(bytes: &[u8]) -> String {
+            let mut out = String::with_capacity(bytes.len() * 3);
+            for &b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "\\{b:02x}");
+            }
+            out
+        }
+
+        /// Builds a WASM plugin whose `on-event` delegates to `service#call(svc, event_name, payload)`.
+        fn head_hook_rpc_plugin_wasm(service_name: &str) -> Vec<u8> {
+            let svc_hex = escape_wat_bytes(service_name.as_bytes());
+            let svc_len = service_name.len();
+            let wat = format!(
+                r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "{svc_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (call $svc_call
+        (i32.const 64) (i32.const {svc_len})
+        (local.get $ev_ptr) (local.get $ev_len)
+        (local.get $payload_ptr) (local.get $payload_len)
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+            );
+            wat::parse_str(&wat).expect("valid head hook rpc plugin WAT")
+        }
+
+        let ctx = Context::new();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        {
+            let barrier = Arc::clone(&barrier);
+            ctx.provide_named(
+                "head_backend",
+                Arc::new(WasmRpcService::new(
+                    "head_backend",
+                    move |method, payload| {
+                        let barrier = Arc::clone(&barrier);
+                        let method = method.to_owned();
+                        Box::pin(async move {
+                            let (path, _title): (String, String) =
+                                decode_postcard(&payload).map_err(|e| e.to_string())?;
+                            // Both plugins MUST reach this barrier concurrently for the test to pass.
+                            barrier.wait().await;
+                            let elements = match method.as_str() {
+                                "head:low" => vec![
+                                    SsrHeadElement::Meta {
+                                        name: "description".to_owned(),
+                                        content: format!("early:{path}"),
+                                    },
+                                    SsrHeadElement::Link {
+                                        rel: "stylesheet".to_owned(),
+                                        href: "/shared.css".to_owned(),
+                                    },
+                                    SsrHeadElement::Link {
+                                        rel: "canonical".to_owned(),
+                                        href: "/early".to_owned(),
+                                    },
+                                ],
+                                "head:high" => vec![
+                                    SsrHeadElement::Meta {
+                                        name: "DESCRIPTION".to_owned(),
+                                        content: format!("late:{path}"),
+                                    },
+                                    SsrHeadElement::Link {
+                                        rel: "stylesheet".to_owned(),
+                                        href: "/shared.css".to_owned(),
+                                    },
+                                    SsrHeadElement::Link {
+                                        rel: "canonical".to_owned(),
+                                        href: "/late".to_owned(),
+                                    },
+                                    SsrHeadElement::Style("body{margin:0}".to_owned()),
+                                ],
+                                other => return Err(format!("unexpected hook event {other}")),
+                            };
+                            encode_postcard(&elements).map_err(|e| e.to_string())
+                        })
+                    },
+                )),
+            )
+            .unwrap();
+        }
+
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let wasm_bytes = head_hook_rpc_plugin_wasm("head_backend");
+        let compiled_a = loader
+            .compile_bytes_async("plugin-a", wasm_bytes.clone())
+            .await
+            .unwrap();
+        let compiled_b = loader
+            .compile_bytes_async("plugin-b", wasm_bytes)
+            .await
+            .unwrap();
+
+        let obs_a = WasmPluginObserver::new();
+        let obs_b = WasmPluginObserver::new();
+        let comp_a = loader.into_component_with_observer(
+            compiled_a,
+            Inject::from_names(["head_backend"]),
+            Some(obs_a.clone()),
+        );
+        let comp_b = loader.into_component_with_observer(
+            compiled_b,
+            Inject::from_names(["head_backend"]),
+            Some(obs_b.clone()),
+        );
+
+        let fiber_a = ctx
+            .components()
+            .use_component_with(comp_a, Arc::new(()), FiberOptions::default())
+            .unwrap();
+        let fiber_b = ctx
+            .components()
+            .use_component_with(comp_b, Arc::new(()), FiberOptions::default())
+            .unwrap();
+        assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+        assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+        let bridge = SsrBridge::new();
+        let slot_a = WasmPluginHandleSlot::new();
+        let slot_b = WasmPluginHandleSlot::new();
+
+        let caller_a = WasmRpcCallerContext::for_plugin(
+            101,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_handle(slot_a.clone());
+        let caller_b = WasmRpcCallerContext::for_plugin(
+            202,
+            Arc::new(HashSet::new()),
+            &WasmResourceLimits::default(),
+        )
+        .with_plugin_handle(slot_b.clone());
+
+        // Register higher priority (20) BEFORE lower priority (5) to verify snapshot sorting.
+        let id_high = bridge
+            .register_head_hook_for_caller(&caller_b, "head:high".to_owned(), 20)
+            .unwrap();
+        let id_low = bridge
+            .register_head_hook_for_caller(&caller_a, "head:low".to_owned(), 5)
+            .unwrap();
+
+        // Populate handles AFTER hook registration (deferred handle resolution).
+        slot_a.set(obs_a.latest_handle().unwrap());
+        slot_b.set(obs_b.latest_handle().unwrap());
+
+        // Snapshot is cached as the exact same Arc across reads without mutations.
+        let snap1 = Arc::clone(&bridge.hooks.read().unwrap().sorted_snapshot);
+        let ordered = bridge.hooks();
+        let snap2 = Arc::clone(&bridge.hooks.read().unwrap().sorted_snapshot);
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+        assert_eq!(
+            ordered.iter().map(|h| h.hook_id).collect::<Vec<_>>(),
+            vec![id_low, id_high]
+        );
+
+        // Concurrent dispatch (proven by 2-party barrier) + priority-ordered deduplication.
+        let collected = tokio::time::timeout(
+            Duration::from_secs(5),
+            bridge.collect_head_elements(&cordis_ssr::PageInfo::new("/docs", "Docs")),
+        )
+        .await
+        .expect("head hooks must execute concurrently to pass 2-party barrier");
+
+        assert_eq!(
+            collected,
+            vec![
+                cordis_ssr::HeadElement::Meta {
+                    name: "DESCRIPTION".to_owned(),
+                    content: "late:/docs".to_owned(),
+                },
+                cordis_ssr::HeadElement::Link {
+                    rel: "stylesheet".to_owned(),
+                    href: "/shared.css".to_owned(),
+                },
+                cordis_ssr::HeadElement::Link {
+                    rel: "canonical".to_owned(),
+                    href: "/late".to_owned(),
+                },
+                cordis_ssr::HeadElement::Style("body{margin:0}".to_owned()),
+            ]
+        );
+
+        // Unregister one hook -> snapshot rebuilt with remaining hook only.
+        assert!(
+            bridge
+                .unregister_head_hook_for_caller(&caller_a, id_low)
+                .unwrap()
+        );
+        let snap3 = Arc::clone(&bridge.hooks.read().unwrap().sorted_snapshot);
+        assert!(!Arc::ptr_eq(&snap2, &snap3));
+        assert_eq!(
+            bridge.hooks().iter().map(|h| h.hook_id).collect::<Vec<_>>(),
+            vec![id_high]
+        );
+
+        // Owner teardown -> snapshot rebuilt empty.
+        assert_eq!(bridge.unregister_owner(202), 1);
+        assert!(bridge.hooks().is_empty());
+        assert!(bridge.hooks.read().unwrap().sorted_snapshot.is_empty());
+
+        fiber_a.dispose().await.unwrap();
+        fiber_b.dispose().await.unwrap();
+        assert!(obs_a.drop_tracker().all_dropped());
+        assert!(obs_b.drop_tracker().all_dropped());
     }
 }
