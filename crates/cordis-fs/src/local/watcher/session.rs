@@ -9,12 +9,13 @@ use notify::{Config, Event, RecommendedWatcher, Watcher as NotifyWatcher};
 
 use crate::{FsResult, WatchDisposer, Watcher};
 
-use super::debounce::run_event_loop;
+use super::super::error::{Operation, to_fs_error};
+use super::debounce::{run_async_event_loop, run_event_loop};
 use super::error::{
     CompiledFilter, WATCH_CHANNEL_CAPACITY, compile_filter, notify_error_to_fs_error,
 };
 use super::processor::{EventProcessor, WatchMsg};
-use super::registry::{WatchRegistry, register_dir_tree};
+use super::registry::{WatchRegistry, register_dir_tree_with_canonical};
 
 /// Active local filesystem watch handle exposing watched directory inspection and disposal.
 pub struct WatchSession {
@@ -64,8 +65,8 @@ pub(super) fn start_watch_with_capacity(
     filename: PathBuf,
     channel_capacity: usize,
 ) -> FsResult<WatchSession> {
-    let keep: Option<CompiledFilter> = match watcher.options().filter.as_ref() {
-        Some(filter) => Some(compile_filter(filter)?),
+    let keep: Option<Arc<CompiledFilter>> = match watcher.options().filter.as_ref() {
+        Some(filter) => Some(Arc::new(compile_filter(filter)?)),
         None => None,
     };
     let debounce = watcher
@@ -74,34 +75,141 @@ pub(super) fn start_watch_with_capacity(
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis);
 
-    let filename = std::fs::canonicalize(&filename).unwrap_or(filename);
-    let is_file = !std::fs::metadata(&filename)
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-    let root = if is_file {
-        filename
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| filename.clone())
-    } else {
-        filename.clone()
-    };
-    // Canonicalize root so notify's event paths match `root` and `filename` on macOS/Linux.
-    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let target_file = if is_file {
-        filename
-            .file_name()
-            .map(|name| canonical_root.join(name))
-            .unwrap_or_else(|| filename.clone())
-    } else {
-        canonical_root.clone()
+    // Canonicalize at most once for existing directories and files so notify's event paths
+    // match `canonical_root` and `target_file` on macOS/Linux without redundant syscalls.
+    let (is_file, canonical_root, target_file) = match std::fs::canonicalize(&filename) {
+        Ok(canonical) => {
+            let is_dir = std::fs::metadata(&canonical)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if is_dir {
+                (false, canonical.clone(), canonical)
+            } else {
+                let root = canonical
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| canonical.clone());
+                (true, root, canonical)
+            }
+        }
+        Err(_) => {
+            let root = filename
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| filename.clone());
+            let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
+            let target_file = filename
+                .file_name()
+                .map(|name| canonical_root.join(name))
+                .unwrap_or_else(|| filename.clone());
+            (true, canonical_root, target_file)
+        }
     };
 
-    let (tx, rx) = mpsc::sync_channel::<WatchMsg>(channel_capacity);
-    let tx_cb = tx.clone();
+    let capacity = channel_capacity.max(1);
     let overflow = Arc::new(AtomicBool::new(false));
-    let overflow_cb = Arc::clone(&overflow);
     let stop_flag = Arc::new(AtomicBool::new(false));
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<WatchMsg>(capacity);
+        let tx_cb = tx.clone();
+        let overflow_cb = Arc::clone(&overflow);
+        let stop_cb = Arc::clone(&stop_flag);
+
+        let notify_watcher = RecommendedWatcher::new(
+            move |res: notify::Result<Event>| {
+                if stop_cb.load(Ordering::Acquire) {
+                    return;
+                }
+                let msg = match res {
+                    Ok(event) => WatchMsg::Event(event),
+                    Err(err) => WatchMsg::Error(err),
+                };
+                match tx_cb.try_send(msg) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        overflow_cb.store(true, Ordering::Release);
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            },
+            Config::default(),
+        )
+        .map_err(|err| notify_error_to_fs_error(err, watcher.url()))?;
+
+        let registry = Arc::new(Mutex::new(WatchRegistry::new(Box::new(notify_watcher))));
+
+        {
+            let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.register_dir(canonical_root.clone(), canonical_root.clone(), None)
+                .map_err(|err| notify_error_to_fs_error(err, watcher.url()))?;
+        }
+
+        let processor = Arc::new(EventProcessor {
+            watcher: Arc::clone(&watcher),
+            registry: Arc::clone(&registry),
+            canonical_root: canonical_root.clone(),
+            target_file,
+            is_file,
+            keep: keep.clone(),
+            stop_flag: Arc::clone(&stop_flag),
+        });
+
+        let stop_worker = Arc::clone(&stop_flag);
+        handle.spawn(run_async_event_loop(
+            processor,
+            rx,
+            debounce,
+            overflow,
+            stop_worker,
+        ));
+
+        if is_file {
+            watcher.emit_ready();
+        } else {
+            let scan_registry = Arc::clone(&registry);
+            let scan_watcher = Arc::clone(&watcher);
+            let scan_stop = Arc::clone(&stop_flag);
+            handle.spawn_blocking(move || {
+                {
+                    let mut reg = scan_registry.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = register_dir_tree_with_canonical(
+                        &mut reg,
+                        &canonical_root,
+                        &canonical_root,
+                        canonical_root.clone(),
+                        None,
+                        keep.as_deref(),
+                        &scan_watcher,
+                        false,
+                        false,
+                        &scan_stop,
+                    );
+                }
+                if !scan_stop.load(Ordering::Acquire) && !scan_watcher.is_closed() {
+                    scan_watcher.emit_ready();
+                }
+            });
+        }
+
+        let registry_dispose = Arc::clone(&registry);
+        let stop_dispose = Arc::clone(&stop_flag);
+        let disposer: WatchDisposer = Box::new(move || {
+            stop_dispose.store(true, Ordering::Release);
+            let _ = tx.try_send(WatchMsg::Dispose);
+            let mut reg = registry_dispose.lock().unwrap_or_else(|e| e.into_inner());
+            reg.dispose();
+        });
+
+        return Ok(WatchSession {
+            registry,
+            disposer: Some(disposer),
+        });
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<WatchMsg>(capacity);
+    let tx_cb = tx.clone();
+    let overflow_cb = Arc::clone(&overflow);
     let stop_cb = Arc::clone(&stop_flag);
 
     let notify_watcher = RecommendedWatcher::new(
@@ -133,12 +241,13 @@ pub(super) fn start_watch_with_capacity(
             reg.register_dir(canonical_root.clone(), canonical_root.clone(), None)
                 .map_err(|err| notify_error_to_fs_error(err, watcher.url()))?;
         } else {
-            register_dir_tree(
+            register_dir_tree_with_canonical(
                 &mut reg,
                 &canonical_root,
                 &canonical_root,
+                canonical_root.clone(),
                 None,
-                keep.as_ref(),
+                keep.as_deref(),
                 &watcher,
                 true,
                 false,
@@ -158,14 +267,15 @@ pub(super) fn start_watch_with_capacity(
     };
 
     let stop_worker = Arc::clone(&stop_flag);
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || {
+    if let Err(err) = std::thread::Builder::new()
+        .name("cordis-fs-watcher".to_owned())
+        .spawn(move || {
             run_event_loop(processor, rx, debounce, overflow, stop_worker);
-        });
-    } else {
-        std::thread::spawn(move || {
-            run_event_loop(processor, rx, debounce, overflow, stop_worker);
-        });
+        })
+    {
+        stop_flag.store(true, Ordering::Release);
+        registry.lock().unwrap_or_else(|e| e.into_inner()).dispose();
+        return Err(to_fs_error(err, watcher.url(), Operation::Stat));
     }
 
     watcher.emit_ready();

@@ -90,6 +90,7 @@ struct WatcherState {
     ready: bool,
     closed: bool,
     disposer: Option<WatchDisposer>,
+    unregister: Option<WatchDisposer>,
 }
 
 /// A watch on a location.
@@ -119,6 +120,7 @@ impl Watcher {
                 ready: false,
                 closed: false,
                 disposer: None,
+                unregister: None,
             }),
         }
     }
@@ -137,6 +139,20 @@ impl Watcher {
     pub(crate) fn set_disposer(&self, disposer: Option<WatchDisposer>) -> Option<WatchDisposer> {
         let mut state = write(&self.state);
         std::mem::replace(&mut state.disposer, disposer)
+    }
+
+    /// Attach or replace the internal registry unregister hook, kept separate from the
+    /// replaceable provider disposer. If the watcher is already closed, returns `unregister`
+    /// immediately so the caller can clean up.
+    pub(crate) fn set_unregister(
+        &self,
+        unregister: Option<WatchDisposer>,
+    ) -> Option<WatchDisposer> {
+        let mut state = write(&self.state);
+        if state.closed {
+            return unregister;
+        }
+        std::mem::replace(&mut state.unregister, unregister)
     }
 
     /// Whether the watch has received `ready`.
@@ -305,16 +321,19 @@ impl Watcher {
 
     /// Dispose the watch and disconnect the provider.
     pub fn dispose(&self) {
-        let disposer = {
+        let (disposer, unregister) = {
             let mut state = write(&self.state);
             if state.closed {
                 return;
             }
             state.closed = true;
-            state.disposer.take()
+            (state.disposer.take(), state.unregister.take())
         };
         if let Some(dispose) = disposer {
             dispose();
+        }
+        if let Some(unreg) = unregister {
+            unreg();
         }
     }
 

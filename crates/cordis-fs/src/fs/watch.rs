@@ -19,7 +19,7 @@ impl Fs {
             let FsState {
                 mounts, watchers, ..
             } = &mut *state;
-            watchers.retain_mut(|entry| {
+            watchers.retain(|_, entry| {
                 let Some(watcher) = entry.watcher.upgrade() else {
                     return false;
                 };
@@ -103,12 +103,33 @@ impl Fs {
         };
         let watcher = Arc::new(Watcher::new(url, options));
         let disposer = mount.provider.watch(Arc::clone(&watcher))?;
+        if watcher.is_closed() {
+            disposer();
+            return Ok(watcher);
+        }
         watcher.set_disposer(Some(disposer));
-        let mut state = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
-        state.watchers.push(WatchEntry {
-            watcher: Arc::downgrade(&watcher),
-            mount_id: Some(mount.id),
-        });
+        let watcher_id = {
+            let mut state = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
+            let id = state.next_watcher_id;
+            state.next_watcher_id = state.next_watcher_id.wrapping_add(1);
+            state.watchers.insert(
+                id,
+                WatchEntry {
+                    watcher: Arc::downgrade(&watcher),
+                    mount_id: Some(mount.id),
+                },
+            );
+            id
+        };
+        let weak_inner = Arc::downgrade(&self.inner);
+        if let Some(unreg) = watcher.set_unregister(Some(Box::new(move || {
+            if let Some(inner) = weak_inner.upgrade() {
+                let mut state = inner.state.write().unwrap_or_else(|e| e.into_inner());
+                state.watchers.remove(&watcher_id);
+            }
+        }))) {
+            unreg();
+        }
         Ok(watcher)
     }
 }
