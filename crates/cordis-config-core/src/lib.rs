@@ -18,7 +18,9 @@ pub use host::{
     ApplySnapshotResult, ConfigEngine, HostError, LoadReconcileError, ModuleHandle,
     SpecHostBoundary,
 };
-pub use interpolate::{interpolate_env, InterpolateEnvResponse, InterpolationIssue};
+pub use interpolate::{
+    interpolate_env, InterpolateEnvResponse, InterpolationIssue, MAX_INTERPOLATION_DEPTH,
+};
 pub use isolate::{
     plan_isolate, IsolateNotification, IsolatePlan, IsolateSnapshot, IsolateTarget, NewGlobalRealm,
     NewLocalRealm, ProviderSnapshot, RealmId, RealmTransfer,

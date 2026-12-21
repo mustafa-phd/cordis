@@ -169,3 +169,72 @@ fn interpolate_env_bytes_postcard_round_trip() {
         Some(&ConfigValue::String("https://api.cordis.io/v1".into()))
     );
 }
+
+#[test]
+fn deeply_nested_fallback_scalar_returns_depth_limit_issue_without_stack_overflow() {
+    let depth = 20_000;
+    let mut payload = String::from("key: \"");
+    for _ in 0..depth {
+        payload.push_str("${A:-");
+    }
+    payload.push('x');
+    for _ in 0..depth {
+        payload.push('}');
+    }
+    payload.push('"');
+
+    let parsed = cordis_config_core::parse_yaml(&payload);
+    assert!(
+        parsed.errors.is_empty(),
+        "unexpected YAML parse errors: {:?}",
+        parsed.errors
+    );
+
+    let env = BTreeMap::from([("SECRET_TOKEN".into(), "do-not-leak-me".into())]);
+    let resp = interpolate_env(&parsed.value, &env, &[PathSegment::Key("root".into())]);
+    assert!(
+        !resp.issues.is_empty(),
+        "expected depth-limit interpolation issue"
+    );
+    assert_eq!(
+        resp.issues[0].path,
+        vec![
+            PathSegment::Key("root".into()),
+            PathSegment::Key("key".into())
+        ]
+    );
+    assert!(resp.issues[0].message.contains("depth limit"));
+    assert!(!resp.issues[0].message.contains("do-not-leak-me"));
+}
+
+#[test]
+fn deeply_nested_unclosed_braces_terminate_in_bounded_time_without_panic() {
+    let depth = 20_000;
+    let mut raw = String::with_capacity(depth * 5);
+    for _ in 0..depth {
+        raw.push_str("${A:-");
+    }
+
+    let config = ConfigValue::Object(vec![("unclosed".into(), ConfigValue::String(raw.clone()))]);
+    let resp = interpolate_env(&config, &BTreeMap::new(), &[]);
+    assert!(resp.issues.is_empty());
+    assert_eq!(resp.value.get("unclosed"), Some(&ConfigValue::String(raw)));
+}
+
+#[test]
+fn deeply_nested_array_returns_depth_limit_issue_without_stack_overflow() {
+    let depth = cordis_config_core::MAX_INTERPOLATION_DEPTH + 16;
+    let mut value = ConfigValue::String("${HOST}".into());
+    for _ in 0..depth {
+        value = ConfigValue::Array(vec![value]);
+    }
+
+    let resp = interpolate_env(&value, &BTreeMap::new(), &[PathSegment::Key("cfg".into())]);
+    assert!(!resp.issues.is_empty());
+    assert!(resp.issues[0].message.contains("depth limit"));
+    assert_eq!(
+        resp.issues[0].path.len(),
+        1 + cordis_config_core::MAX_INTERPOLATION_DEPTH
+    );
+    assert_eq!(resp.issues[0].path[0], PathSegment::Key("cfg".into()));
+}

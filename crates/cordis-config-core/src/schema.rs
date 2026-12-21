@@ -4,12 +4,14 @@
 //! `$.retry.backoffFactor`) and derives [`Serialize`]/[`Deserialize`] for
 //! compact binary `postcard` transport across native and WASM boundaries.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::value::ConfigValue;
+
+const MAX_SUGGESTION_DISTANCE: usize = 2;
 
 /// Declarative description of an accepted [`ConfigValue`] shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +73,11 @@ pub enum SchemaType {
         /// Inner schema validated when the value is not `Null`.
         inner: Box<SchemaType>,
     },
+    /// Accepts a [`ConfigValue::Object`] whose values all satisfy `values`.
+    Map {
+        /// Schema applied to every map value.
+        values: Box<SchemaType>,
+    },
 }
 
 fn default_true() -> bool {
@@ -108,14 +115,33 @@ impl fmt::Display for SchemaError {
 impl std::error::Error for SchemaError {}
 
 impl SchemaType {
-    /// Validates `value` against this schema starting at root path `"$"`.
+    /// Validates `value` against this schema starting at root path `"$"`, returning the first error.
     pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
-        self.check(value, "$")
+        self.validate_at(value, "$")
     }
 
-    /// Validates `value` against this schema starting at a custom JSON path prefix.
+    /// Validates `value` against this schema starting at a custom JSON path prefix, returning the first error.
     pub fn validate_at(&self, value: &ConfigValue, path: &str) -> Result<(), SchemaError> {
-        self.check(value, path)
+        match self.validate_all_at(value, path) {
+            Ok(()) => Ok(()),
+            Err(mut errors) => Err(errors.remove(0)),
+        }
+    }
+
+    /// Validates `value` against this schema starting at root path `"$"`, collecting all errors.
+    pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> {
+        self.validate_all_at(value, "$")
+    }
+
+    /// Validates `value` against this schema starting at a custom JSON path prefix, collecting all errors.
+    pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> {
+        let mut errors = Vec::new();
+        self.check_all(value, path, &mut errors);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     /// Starts building a [`SchemaType::Object`] with `strict = true` by default.
@@ -138,52 +164,52 @@ impl SchemaType {
             SchemaType::Object { .. } => "object",
             SchemaType::Union { .. } => "union",
             SchemaType::Optional { .. } => "optional",
+            SchemaType::Map { .. } => "map",
         }
     }
 
-    fn check(&self, value: &ConfigValue, path: &str) -> Result<(), SchemaError> {
-        let fail = |message: String| {
-            Err(SchemaError {
+    fn check_all(&self, value: &ConfigValue, path: &str, errors: &mut Vec<SchemaError>) {
+        let mut push_err = |message: String| {
+            errors.push(SchemaError {
                 path: path.to_owned(),
                 message,
-            })
+            });
         };
         match (self, value) {
-            (SchemaType::Any, _) => Ok(()),
-            (SchemaType::Null, ConfigValue::Null) => Ok(()),
-            (SchemaType::Boolean, ConfigValue::Bool(_)) => Ok(()),
+            (SchemaType::Any, _) => {}
+            (SchemaType::Null, ConfigValue::Null) => {}
+            (SchemaType::Boolean, ConfigValue::Bool(_)) => {}
             (SchemaType::Number { min, max, .. }, ConfigValue::Int(i)) => {
                 let n = *i as f64;
                 if let Some(min) = min {
                     if n < *min {
-                        return fail(format!("{i} is below the minimum {min}"));
+                        push_err(format!("{i} is below the minimum {min}"));
                     }
                 }
                 if let Some(max) = max {
                     if n > *max {
-                        return fail(format!("{i} is above the maximum {max}"));
+                        push_err(format!("{i} is above the maximum {max}"));
                     }
                 }
-                Ok(())
             }
             (SchemaType::Number { min, max, integer }, ConfigValue::Float(n)) => {
                 if !n.is_finite() {
-                    return fail(format!("expected finite number, got {n}"));
+                    push_err(format!("expected finite number, got {n}"));
+                    return;
                 }
                 if *integer && n.fract() != 0.0 {
-                    return fail(format!("expected integer, got {n}"));
+                    push_err(format!("expected integer, got {n}"));
                 }
                 if let Some(min) = min {
                     if n < min {
-                        return fail(format!("{n} is below the minimum {min}"));
+                        push_err(format!("{n} is below the minimum {min}"));
                     }
                 }
                 if let Some(max) = max {
                     if n > max {
-                        return fail(format!("{n} is above the maximum {max}"));
+                        push_err(format!("{n} is above the maximum {max}"));
                     }
                 }
-                Ok(())
             }
             (
                 SchemaType::String {
@@ -196,63 +222,171 @@ impl SchemaType {
                 let len = s.chars().count();
                 if let Some(min) = min_len {
                     if len < *min {
-                        return fail(format!("string shorter than {min} chars"));
+                        push_err(format!("string shorter than {min} chars"));
                     }
                 }
                 if let Some(max) = max_len {
                     if len > *max {
-                        return fail(format!("string longer than {max} chars"));
+                        push_err(format!("string longer than {max} chars"));
                     }
                 }
                 if let Some(allowed) = one_of {
                     if !allowed.iter().any(|a| a == s) {
-                        return fail(format!("value must be one of {allowed:?}"));
+                        let hint =
+                            format_did_you_mean(s, allowed.iter().map(std::string::String::as_str));
+                        push_err(format!("value must be one of {allowed:?}{hint}"));
                     }
                 }
-                Ok(())
             }
             (SchemaType::Array { items, max_items }, ConfigValue::Array(a)) => {
                 if let Some(max) = max_items {
                     if a.len() > *max {
-                        return fail(format!("more than {max} items"));
+                        push_err(format!("more than {max} items"));
                     }
                 }
                 for (i, v) in a.iter().enumerate() {
-                    items.check(v, &format!("{path}[{i}]"))?;
+                    items.check_all(v, &format!("{path}[{i}]"), errors);
                 }
-                Ok(())
             }
             (SchemaType::Object { fields, strict }, ConfigValue::Object(entries)) => {
+                let mut entry_map: HashMap<&str, &ConfigValue> =
+                    HashMap::with_capacity(entries.len());
+                for (k, v) in entries {
+                    entry_map.entry(k.as_str()).or_insert(v);
+                }
                 for (key, field) in fields {
-                    match entries.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
-                        Some(v) => field.schema.check(v, &format!("{path}.{key}"))?,
+                    match entry_map.get(key.as_str()) {
+                        Some(v) => field.schema.check_all(v, &format!("{path}.{key}"), errors),
                         None if field.required => {
-                            return fail(format!("missing required field \"{key}\""));
+                            errors.push(SchemaError {
+                                path: path.to_owned(),
+                                message: format!("missing required field \"{key}\""),
+                            });
                         }
                         None => {}
                     }
                 }
                 if *strict {
-                    if let Some((unknown, _)) =
-                        entries.iter().find(|(k, _)| !fields.contains_key(k))
-                    {
-                        return fail(format!("unknown field \"{unknown}\""));
+                    for (unknown, _) in entries {
+                        if !fields.contains_key(unknown) {
+                            let hint = format_did_you_mean(
+                                unknown,
+                                fields.keys().map(std::string::String::as_str),
+                            );
+                            errors.push(SchemaError {
+                                path: path.to_owned(),
+                                message: format!("unknown field \"{unknown}\"{hint}"),
+                            });
+                        }
                     }
                 }
-                Ok(())
             }
-            (SchemaType::Union { variants }, v) => {
-                if variants.iter().any(|s| s.check(v, path).is_ok()) {
-                    Ok(())
-                } else {
-                    fail(format!("no union variant matched a {}", v.kind()))
+            (SchemaType::Map { values }, ConfigValue::Object(entries)) => {
+                for (key, v) in entries {
+                    values.check_all(v, &format!("{path}.{key}"), errors);
                 }
             }
-            (SchemaType::Optional { .. }, ConfigValue::Null) => Ok(()),
-            (SchemaType::Optional { inner }, v) => inner.check(v, path),
-            (expected, got) => fail(format!("expected {}, got {}", expected.name(), got.kind())),
+            (SchemaType::Union { variants }, v) => {
+                let mut reasons = Vec::with_capacity(variants.len());
+                for variant in variants {
+                    let mut variant_errors = Vec::new();
+                    variant.check_all(v, path, &mut variant_errors);
+                    if variant_errors.is_empty() {
+                        return;
+                    }
+                    let first = &variant_errors[0];
+                    if first.path == path {
+                        reasons.push(first.message.clone());
+                    } else {
+                        reasons.push(format!("{}: {}", first.path, first.message));
+                    }
+                }
+                if reasons.is_empty() {
+                    push_err(format!("no union variant matched a {}", v.kind()));
+                } else {
+                    push_err(format!(
+                        "no union variant matched a {} ({})",
+                        v.kind(),
+                        reasons.join("; ")
+                    ));
+                }
+            }
+            (SchemaType::Optional { .. }, ConfigValue::Null) => {}
+            (SchemaType::Optional { inner }, v) => inner.check_all(v, path, errors),
+            (expected, got) => {
+                push_err(format!("expected {}, got {}", expected.name(), got.kind()))
+            }
         }
     }
+}
+
+/// Computes bounded Levenshtein edit distance, stopping early once distance exceeds `max_distance`.
+fn levenshtein(a: &str, b: &str, max_distance: usize) -> usize {
+    if a == b {
+        return 0;
+    }
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let m = a_chars.len();
+    let n = b_chars.len();
+    if m.abs_diff(n) > max_distance {
+        return max_distance.saturating_add(1);
+    }
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr: Vec<usize> = vec![0; n + 1];
+
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_distance {
+            return max_distance.saturating_add(1);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[n]
+}
+
+fn format_did_you_mean<'a, I>(target: &str, candidates: I) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let unique: BTreeSet<&'a str> = candidates.into_iter().collect();
+    let mut matches: Vec<(&'a str, usize)> = Vec::new();
+    for candidate in unique {
+        if candidate == target {
+            continue;
+        }
+        let distance = levenshtein(target, candidate, MAX_SUGGESTION_DISTANCE);
+        if distance <= MAX_SUGGESTION_DISTANCE {
+            matches.push((candidate, distance));
+        }
+    }
+    if matches.is_empty() {
+        return String::new();
+    }
+    matches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    let formatted = matches
+        .into_iter()
+        .map(|(name, _)| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    format!(" (did you mean {formatted}?)")
 }
 
 /// Fluent builder for [`SchemaType::Object`].
@@ -391,18 +525,16 @@ impl<T: Schema> Schema for Vec<T> {
 
 impl<T: Schema> Schema for BTreeMap<String, T> {
     fn schema() -> SchemaType {
-        SchemaType::Object {
-            fields: BTreeMap::new(),
-            strict: false,
+        SchemaType::Map {
+            values: Box::new(T::schema()),
         }
     }
 }
 
 impl<T: Schema> Schema for HashMap<String, T> {
     fn schema() -> SchemaType {
-        SchemaType::Object {
-            fields: BTreeMap::new(),
-            strict: false,
+        SchemaType::Map {
+            values: Box::new(T::schema()),
         }
     }
 }
@@ -644,7 +776,9 @@ mod tests {
         assert!(union.validate(&ConfigValue::String("auto".into())).is_ok());
         let err = union.validate(&ConfigValue::Int(42)).unwrap_err();
         assert_eq!(err.path, "$");
-        assert_eq!(err.message, "no union variant matched a number");
+        assert!(err.message.starts_with("no union variant matched a number"));
+        assert!(err.message.contains("expected boolean, got number"));
+        assert!(err.message.contains("expected string, got number"));
 
         let opt = Option::<bool>::schema();
         assert!(opt.validate(&ConfigValue::Null).is_ok());
@@ -701,10 +835,157 @@ mod tests {
                 },
                 false,
             )
+            .field("headers", BTreeMap::<String, String>::schema(), false)
             .build();
 
         let bytes = encode_wire(&schema).expect("encode schema with postcard");
         let decoded: SchemaType = decode_wire(&bytes).expect("decode schema with postcard");
         assert_eq!(decoded, schema);
+    }
+
+    #[test]
+    fn validate_all_collects_multiple_errors_across_objects_arrays_and_maps() {
+        let schema = SchemaType::object()
+            .field("host", String::schema(), true)
+            .field("port", u16::schema(), true)
+            .field(
+                "tags",
+                SchemaType::Array {
+                    items: Box::new(String::schema()),
+                    max_items: Some(2),
+                },
+                false,
+            )
+            .field("headers", HashMap::<String, String>::schema(), false)
+            .build();
+
+        let invalid = ConfigValue::Object(vec![
+            ("port".into(), ConfigValue::Int(-5)),
+            (
+                "tags".into(),
+                ConfigValue::Array(vec![
+                    ConfigValue::String("ok".into()),
+                    ConfigValue::Int(1),
+                    ConfigValue::Bool(false),
+                ]),
+            ),
+            (
+                "headers".into(),
+                ConfigValue::Object(vec![
+                    ("X-Ok".into(), ConfigValue::String("yes".into())),
+                    ("X-Bad".into(), ConfigValue::Int(42)),
+                ]),
+            ),
+            ("hosst".into(), ConfigValue::String("typo".into())),
+            ("unknown_key".into(), ConfigValue::Bool(true)),
+        ]);
+
+        let errs = schema.validate_all(&invalid).unwrap_err();
+        assert!(errs.len() >= 6, "expected all errors, got: {errs:?}");
+        assert!(errs
+            .iter()
+            .any(|e| e.path == "$" && e.message.contains("missing required field \"host\"")));
+        assert!(errs
+            .iter()
+            .any(|e| e.path == "$.port" && e.message.contains("below the minimum")));
+        assert!(errs
+            .iter()
+            .any(|e| e.path == "$.tags" && e.message.contains("more than 2 items")));
+        assert!(errs.iter().any(|e| e.path == "$.tags[1]"));
+        assert!(errs.iter().any(|e| e.path == "$.tags[2]"));
+        assert!(errs
+            .iter()
+            .any(|e| e.path == "$.headers.X-Bad" && e.message == "expected string, got number"));
+        assert!(errs.iter().any(|e| e.path == "$"
+            && e.message.contains("unknown field \"hosst\"")
+            && e.message.contains("did you mean \"host\"?")));
+        assert!(errs
+            .iter()
+            .any(|e| e.path == "$" && e.message == "unknown field \"unknown_key\""));
+
+        // validate() remains backward-compatible and returns the first collected error.
+        let first = schema.validate(&invalid).unwrap_err();
+        assert_eq!(first, errs[0]);
+    }
+
+    #[test]
+    fn suggests_did_you_mean_for_one_of_and_strict_fields() {
+        let env_schema = SchemaType::String {
+            min_len: None,
+            max_len: None,
+            one_of: Some(vec!["development".into(), "production".into()]),
+        };
+        let err = env_schema
+            .validate(&ConfigValue::String("producton".into()))
+            .unwrap_err();
+        assert!(err.message.contains("did you mean \"production\"?"));
+
+        let far = env_schema
+            .validate(&ConfigValue::String("zzzzzz".into()))
+            .unwrap_err();
+        assert!(!far.message.contains("did you mean"));
+    }
+
+    #[test]
+    fn validates_btreemap_and_hashmap_values_with_map_schema() {
+        let port_map = BTreeMap::<String, u16>::schema();
+        assert!(matches!(port_map, SchemaType::Map { .. }));
+        assert!(port_map
+            .validate(&ConfigValue::Object(vec![
+                ("http".into(), ConfigValue::Int(80)),
+                ("https".into(), ConfigValue::Int(443)),
+            ]))
+            .is_ok());
+
+        let errs = port_map
+            .validate_all(&ConfigValue::Object(vec![
+                ("http".into(), ConfigValue::Int(80)),
+                ("bad_str".into(), ConfigValue::String("8080".into())),
+                ("too_big".into(), ConfigValue::Int(70000)),
+            ]))
+            .unwrap_err();
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].path, "$.bad_str");
+        assert_eq!(errs[0].message, "expected number, got string");
+        assert_eq!(errs[1].path, "$.too_big");
+        assert!(errs[1].message.contains("above the maximum"));
+
+        let str_map = HashMap::<String, String>::schema();
+        let err = str_map
+            .validate(&ConfigValue::Object(vec![(
+                "Authorization".into(),
+                ConfigValue::Bool(true),
+            )]))
+            .unwrap_err();
+        assert_eq!(err.path, "$.Authorization");
+        assert_eq!(err.message, "expected string, got boolean");
+
+        let non_obj = str_map.validate(&ConfigValue::Array(vec![])).unwrap_err();
+        assert_eq!(non_obj.path, "$");
+        assert_eq!(non_obj.message, "expected map, got array");
+    }
+
+    #[test]
+    fn union_reports_per_variant_failure_reasons() {
+        let union = SchemaType::Union {
+            variants: vec![
+                SchemaType::object()
+                    .field("url", String::schema(), true)
+                    .build(),
+                SchemaType::Number {
+                    min: Some(1.0),
+                    max: None,
+                    integer: true,
+                },
+            ],
+        };
+        let err = union
+            .validate(&ConfigValue::Object(vec![(
+                "url".into(),
+                ConfigValue::Int(7),
+            )]))
+            .unwrap_err();
+        assert!(err.message.contains("$.url: expected string, got number"));
+        assert!(err.message.contains("expected number, got object"));
     }
 }
