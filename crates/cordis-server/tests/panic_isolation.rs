@@ -1,11 +1,13 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cordis_core::{Context, EventOptions};
 use cordis_server::{
     ErrorFormat, HttpResponseData, InjectRequest, RouteHooks, RouteOptions, Server, ServerConfig,
     ServerErrorEvent, ServerLogger, ServerRequestEvent, ServerRouteRequestEvent,
+    ServerUpgradeEvent, WsMessage,
 };
 use sonic_rs::JsonValueTrait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -894,4 +896,394 @@ async fn inject_isolates_handler_and_on_response_panics_consistently_with_ntex()
     let reqs = logged_requests.lock().unwrap().clone();
     assert!(reqs.contains(&("/inject-handler-panic".to_owned(), 500)));
     assert!(reqs.contains(&("/inject-on-response-panic".to_owned(), 200)));
+}
+
+struct WsTestClient {
+    stream: TcpStream,
+    leftover: Vec<u8>,
+}
+
+impl WsTestClient {
+    async fn connect(port: u16, path: &str) -> Result<Self, RawHttpResponse> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect ws tcp");
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write ws upgrade req");
+        stream.flush().await.expect("flush ws upgrade req");
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.expect("read ws upgrade resp");
+            if n == 0 {
+                break None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos);
+            }
+        };
+
+        let Some(pos) = header_end else {
+            return Err(RawHttpResponse {
+                status: 0,
+                headers: Vec::new(),
+                body: buf,
+            });
+        };
+
+        let parse = |raw: &[u8]| -> RawHttpResponse {
+            let end = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap_or(raw.len());
+            let head = std::str::from_utf8(&raw[..end]).expect("utf8 head");
+            let mut lines = head.split("\r\n");
+            let status_line = lines.next().expect("status line");
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .expect("status code")
+                .parse()
+                .expect("numeric status");
+            let mut headers = Vec::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.push((k.trim().to_owned(), v.trim().to_owned()));
+                }
+            }
+            let body = if end + 4 <= raw.len() {
+                raw[end + 4..].to_vec()
+            } else {
+                Vec::new()
+            };
+            RawHttpResponse {
+                status,
+                headers,
+                body,
+            }
+        };
+
+        let head = parse(&buf[..pos + 4]);
+        if head.status == 101 {
+            Ok(Self {
+                stream,
+                leftover: buf[pos + 4..].to_vec(),
+            })
+        } else {
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest).await;
+            buf.extend_from_slice(&rest);
+            Err(parse(&buf))
+        }
+    }
+
+    async fn send_text(&mut self, text: &str) {
+        let payload = text.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::new();
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.stream.write_all(&frame).await.expect("write ws frame");
+        self.stream.flush().await.expect("flush ws frame");
+    }
+
+    async fn read_exact_bytes(&mut self, n: usize) -> Option<Vec<u8>> {
+        let mut tmp = [0u8; 1024];
+        while self.leftover.len() < n {
+            let read = self.stream.read(&mut tmp).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            self.leftover.extend_from_slice(&tmp[..read]);
+        }
+        Some(self.leftover.drain(..n).collect())
+    }
+
+    async fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        let hdr = self.read_exact_bytes(2).await?;
+        let opcode = hdr[0] & 0x0f;
+        let len_byte = hdr[1] & 0x7f;
+        let payload_len = if len_byte < 126 {
+            len_byte as usize
+        } else if len_byte == 126 {
+            let ext = self.read_exact_bytes(2).await?;
+            u16::from_be_bytes([ext[0], ext[1]]) as usize
+        } else {
+            let ext = self.read_exact_bytes(8).await?;
+            u64::from_be_bytes(ext.try_into().ok()?) as usize
+        };
+        let payload = self.read_exact_bytes(payload_len).await?;
+        Some((opcode, payload))
+    }
+
+    async fn wait_close_code(&mut self) -> Option<u16> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match self.read_frame().await {
+                    None => return None,
+                    Some((0x8, payload)) if payload.len() >= 2 => {
+                        return Some(u16::from_be_bytes([payload[0], payload[1]]));
+                    }
+                    Some((0x8, _)) => return None,
+                    Some(_) => continue,
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+#[tokio::test]
+async fn ws_upgrade_panics_before_and_after_accept_are_isolated_and_clean_up_routes() {
+    let ctx = Context::new();
+    let logged_errors: Arc<Mutex<Vec<(String, u16, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let err_log_ref = Arc::clone(&logged_errors);
+    let logger = ServerLogger::new(|_| {}).with_error_logger(move |entry| {
+        err_log_ref
+            .lock()
+            .unwrap()
+            .push((entry.path.clone(), entry.status, entry.message.clone()));
+    });
+    ctx.provide_named("std:logger", Arc::new(logger)).unwrap();
+
+    let server = Server::start(&ctx, ServerConfig::new(0))
+        .await
+        .expect("start server");
+    let port = server.port();
+
+    // 1. ServerUpgradeEvent listener panicking before route dispatch.
+    ctx.events()
+        .on_cascade_async::<ServerUpgradeEvent, _>(
+            move |payload, next| {
+                Box::pin(async move {
+                    if payload.req.path() == "/ws-event-panic" {
+                        panic!("upgrade-event-secret-boom");
+                    }
+                    next().await
+                })
+            },
+            EventOptions::prepend(),
+        )
+        .unwrap();
+
+    // 2. WsRouteHandler::Simple panicking before accept().
+    let route_before = server
+        .ws(
+            &ctx,
+            "/ws-panic-before",
+            Some(Arc::new(|_req, _accept| {
+                Box::pin(async move {
+                    panic!("ws-before-accept-secret");
+                })
+            })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // 3. WsRouteHandler::WithOptions panicking before accept().
+    let route_before_opts = server
+        .ws_with_options(
+            &ctx,
+            "/ws-panic-before-opts",
+            Arc::new(|_req, _accept| {
+                Box::pin(async move {
+                    panic!("ws-before-accept-opts-secret");
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // 4. WsRouteHandler panicking after accept().
+    let after_closed = Arc::new(Mutex::new(Vec::<(Option<u16>, String)>::new()));
+    let after_closed_cb = Arc::clone(&after_closed);
+    let route_after = server
+        .ws(
+            &ctx,
+            "/ws-panic-after",
+            Some(Arc::new(move |_req, accept| {
+                let closed_ref = Arc::clone(&after_closed_cb);
+                Box::pin(async move {
+                    let ws = accept().await?;
+                    ws.on_close(move |code, reason| {
+                        closed_ref.lock().unwrap().push((code, reason));
+                    });
+                    panic!("ws-after-accept-secret");
+                })
+            })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // All three pre-accept panics return sanitized HTTP 500 responses instead of dropping TCP.
+    for (path, secret) in [
+        ("/ws-event-panic", "upgrade-event-secret-boom"),
+        ("/ws-panic-before", "ws-before-accept-secret"),
+        ("/ws-panic-before-opts", "ws-before-accept-opts-secret"),
+    ] {
+        let resp = WsTestClient::connect(port, path)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected 500 rejection for {path}"));
+        assert_eq!(resp.status, 500, "expected 500 for {path}");
+        assert!(
+            !resp.text().contains(secret),
+            "panic secret leaked in HTTP 500 body for {path}: {}",
+            resp.text()
+        );
+        let json = resp.json();
+        assert_eq!(json["status"], 500);
+        assert_eq!(json["message"], "Internal Server Error");
+    }
+    assert_eq!(route_before.client_count(), 0);
+    assert_eq!(route_before_opts.client_count(), 0);
+
+    // Post-accept panic closes the accepted WebSocket with RFC 6455 1011 and removes client.
+    let mut client = WsTestClient::connect(port, "/ws-panic-after")
+        .await
+        .expect("handshake succeeds before post-accept panic");
+    let close_code = client.wait_close_code().await;
+    assert_eq!(close_code, Some(1011));
+
+    // Wait briefly for route client removal via on_close.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while route_after.client_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(route_after.client_count(), 0);
+    assert!(
+        !after_closed.lock().unwrap().is_empty(),
+        "expected on_close listener to run after post-accept panic"
+    );
+
+    // Structured error logs captured all 4 upgrade panic messages.
+    let errs = logged_errors.lock().unwrap().clone();
+    for (path, secret) in [
+        ("/ws-event-panic", "upgrade-event-secret-boom"),
+        ("/ws-panic-before", "ws-before-accept-secret"),
+        ("/ws-panic-before-opts", "ws-before-accept-opts-secret"),
+        ("/ws-panic-after", "ws-after-accept-secret"),
+    ] {
+        assert!(
+            errs.iter()
+                .any(|(p, s, m)| p == path && *s == 500 && m.contains(secret)),
+            "expected structured error log for {path} ({secret}), got: {errs:?}"
+        );
+    }
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn ws_listener_panics_preserve_siblings_connection_health_and_route_cleanup() {
+    let ctx = Context::new();
+    let cfg = ServerConfig {
+        max_payload: 32,
+        ..ServerConfig::new(0)
+    };
+    let server = Server::start(&ctx, cfg).await.expect("start server");
+    let port = server.port();
+
+    let errors_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let closes_seen = Arc::new(Mutex::new(Vec::<Option<u16>>::new()));
+    let errors_cb = Arc::clone(&errors_seen);
+    let closes_cb = Arc::clone(&closes_seen);
+
+    let route = server
+        .ws(
+            &ctx,
+            "/ws-listener-panic",
+            Some(Arc::new(move |_req, accept| {
+                let err_rec = Arc::clone(&errors_cb);
+                let close_rec = Arc::clone(&closes_cb);
+                Box::pin(async move {
+                    let ws = accept().await?;
+                    // Panicking on_message listener followed by healthy echo sibling.
+                    ws.on_message(|_| panic!("on-message-boom"));
+                    let ws_echo = ws.clone();
+                    ws.on_message(move |msg| {
+                        if let WsMessage::Text(text) = msg {
+                            ws_echo.send_text(format!("echo:{text}"));
+                        }
+                    });
+                    // Panicking on_error listener followed by healthy error sibling.
+                    ws.on_error(|_| panic!("on-error-boom"));
+                    ws.on_error(move |err| {
+                        err_rec.lock().unwrap().push(err);
+                    });
+                    // Panicking on_close listener followed by healthy close sibling.
+                    ws.on_close(|_, _| panic!("on-close-boom"));
+                    ws.on_close(move |code, _| {
+                        close_rec.lock().unwrap().push(code);
+                    });
+                    Ok(None)
+                })
+            })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let mut client = WsTestClient::connect(port, "/ws-listener-panic")
+        .await
+        .expect("ws connect");
+    assert_eq!(route.client_count(), 1);
+
+    // First frame triggers panicking on_message listener; sibling still echoes and connection lives.
+    client.send_text("one").await;
+    let (op1, payload1) = tokio::time::timeout(Duration::from_secs(2), client.read_frame())
+        .await
+        .expect("read frame 1 timeout")
+        .expect("frame 1");
+    assert_eq!(op1, 0x1);
+    assert_eq!(payload1, b"echo:one");
+
+    // Second frame confirms the ntex Dispatcher task survived the panic.
+    client.send_text("two").await;
+    let (op2, payload2) = tokio::time::timeout(Duration::from_secs(2), client.read_frame())
+        .await
+        .expect("read frame 2 timeout")
+        .expect("frame 2");
+    assert_eq!(op2, 0x1);
+    assert_eq!(payload2, b"echo:two");
+
+    // Oversized frame triggers emit_error (panicking + sibling) and emit_close (panicking + sibling + route removal).
+    client.send_text(&"z".repeat(40)).await;
+    let close_code = client.wait_close_code().await;
+    assert_eq!(close_code, Some(1009));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while route.client_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(route.client_count(), 0);
+    assert!(
+        !errors_seen.lock().unwrap().is_empty(),
+        "expected healthy on_error sibling to run after panicking on_error listener"
+    );
+    assert_eq!(*closes_seen.lock().unwrap(), vec![Some(1009)]);
+
+    server.close().await;
 }

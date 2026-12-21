@@ -256,6 +256,46 @@ impl Drop for HeartbeatTaskGuard {
     }
 }
 
+pub(super) struct CloseOnDrop {
+    io: IoRef,
+    codec: WsCodec,
+    inner: Arc<WsInner>,
+    armed: bool,
+}
+
+impl CloseOnDrop {
+    pub(super) fn new(io: IoRef, codec: WsCodec, inner: Arc<WsInner>) -> Self {
+        Self {
+            io,
+            codec,
+            inner,
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.codec.is_closed() {
+            let reason = CloseReason {
+                code: CloseCode::Error,
+                description: Some("Internal server error".to_owned()),
+            };
+            let _ = self.io.encode(Message::Close(Some(reason)), &self.codec);
+        }
+        self.io.close();
+        self.inner
+            .emit_close(Some(1011), "Internal server error".to_owned());
+    }
+}
+
 fn spawn_heartbeat_task(
     ws: ServerWebSocket,
     interval_ms: u64,
@@ -462,16 +502,19 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
         assembler: RefCell::new(WsMessageAssembler::new(config.max_payload)),
     };
     let conn_state = WsConnState {
-        io: io_ref,
+        io: io_ref.clone(),
         codec: ws_codec.clone(),
     };
 
+    let close_guard = CloseOnDrop::new(io_ref, ws_codec.clone(), Arc::clone(&inner));
     let inner_done = Arc::clone(&inner);
     ntex::rt::spawn(async move {
+        let mut guard = close_guard;
         let _ = Dispatcher::new(io, ws_codec, Pipeline::new(conn_state, service))
             .keepalive_timeout(Seconds::ZERO)
             .skip_first_frame_timeout()
             .await;
+        guard.disarm();
         inner_done.emit_close(None, String::new());
     });
 
