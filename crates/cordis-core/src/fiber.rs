@@ -3322,6 +3322,11 @@ impl Fiber {
         drop(dropped_cache);
         drop(dropped_local);
         drop(dropped_data);
+        if let Some(scope) = self.inner.base_scope.get() {
+            self.inner
+                .root
+                .prune_dead_service_epochs(scope.isolate_named());
+        }
     }
 
     /// Unique identifier within the component registry (`0` for the root fiber).
@@ -5213,5 +5218,141 @@ mod tests {
             large_root.fiber().inner.child_count.load(Ordering::Acquire),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_child_disposal_prunes_dead_service_epochs_and_preserves_live_realms() {
+        let root = Context::new();
+        let _root_db = root.provide_named("db", Arc::new(1u32)).unwrap();
+        let root_child = root
+            .use_component(Component::new(|_ctx| Ok(EffectOutput::None)).with_name("root-child"))
+            .unwrap();
+        root_child.await_active().await.unwrap();
+        assert_eq!(*root_child.ctx().service_named::<u32>("db").unwrap(), 1);
+        let root_realm = root.realm_of_or_init("db");
+
+        // Keep one live isolated realm to verify epoch invalidation continues working.
+        let live_iso_ctx = root.isolate_named("db", None);
+        let live_iso_realm = live_iso_ctx.realm_of_or_init("db");
+        let live_child = live_iso_ctx
+            .use_component(Component::new(|_ctx| Ok(EffectOutput::None)).with_name("live-iso"))
+            .unwrap();
+        live_child.await_active().await.unwrap();
+        let live_db_v1 = live_child
+            .ctx()
+            .provide_named("db", Arc::new(10u32))
+            .unwrap();
+        assert_eq!(*live_child.ctx().service_named::<u32>("db").unwrap(), 10);
+
+        // Keep two sibling fibers sharing one isolated realm to verify shared counters stay alive
+        // until the last holder disposes.
+        let shared_iso_ctx = root.isolate_named("db", None);
+        let shared_iso_realm = shared_iso_ctx.realm_of_or_init("db");
+        let shared_a = shared_iso_ctx
+            .use_component(Component::new(|_ctx| Ok(EffectOutput::None)).with_name("shared-a"))
+            .unwrap();
+        let shared_b = shared_iso_ctx
+            .use_component(Component::new(|_ctx| Ok(EffectOutput::None)).with_name("shared-b"))
+            .unwrap();
+        shared_a.await_active().await.unwrap();
+        shared_b.await_active().await.unwrap();
+        let _shared_db = shared_iso_ctx.provide_named("db", Arc::new(20u32)).unwrap();
+        assert_eq!(*shared_a.ctx().service_named::<u32>("db").unwrap(), 20);
+        assert_eq!(*shared_b.ctx().service_named::<u32>("db").unwrap(), 20);
+
+        // Mount and dispose 500 ephemeral isolated child fibers resolving "db".
+        for i in 0..500u32 {
+            let iso = root.isolate_named("db", None);
+            let child = iso
+                .use_component(Component::new(|_ctx| Ok(EffectOutput::None)).with_name("ephemeral"))
+                .unwrap();
+            child.await_active().await.unwrap();
+            let _db = child.ctx().provide_named("db", Arc::new(i + 100)).unwrap();
+            assert_eq!(*child.ctx().service_named::<u32>("db").unwrap(), i + 100);
+            child.dispose().await.unwrap();
+        }
+
+        // Dead isolated realm entries must not be retained in RootState::service_epochs.
+        {
+            let epochs = read(&root.fiber().root_state().service_epochs);
+            let db_realms = epochs.get("db").expect("live db realms must remain");
+            assert_eq!(
+                db_realms.len(),
+                3,
+                "only root, live_iso, and shared_iso realms should remain; got {}",
+                db_realms.len()
+            );
+            assert!(db_realms.contains_key(&root_realm));
+            assert!(db_realms.contains_key(&live_iso_realm));
+            assert!(db_realms.contains_key(&shared_iso_realm));
+        }
+
+        // Disposing one sibling of a shared isolated realm preserves its counter for the other.
+        shared_a.dispose().await.unwrap();
+        {
+            let epochs = read(&root.fiber().root_state().service_epochs);
+            let db_realms = epochs.get("db").expect("db realms must remain");
+            assert_eq!(db_realms.len(), 3);
+            assert!(db_realms.contains_key(&shared_iso_realm));
+        }
+
+        // Disposing the last sibling prunes the shared isolated realm counter.
+        shared_b.dispose().await.unwrap();
+        {
+            let epochs = read(&root.fiber().root_state().service_epochs);
+            let db_realms = epochs.get("db").expect("db realms must remain");
+            assert_eq!(db_realms.len(), 2);
+            assert!(!db_realms.contains_key(&shared_iso_realm));
+        }
+
+        // Epoch invalidation still works for the live isolated realm without affecting root.
+        let root_epoch_before = root
+            .fiber()
+            .service_epoch_counter("db")
+            .load(Ordering::Acquire);
+        let live_sub = live_child
+            .ctx()
+            .use_component(Component::new(|_ctx| Ok(EffectOutput::None)).with_name("live-sub"))
+            .unwrap();
+        live_sub.await_active().await.unwrap();
+        assert_eq!(*live_sub.ctx().service_named::<u32>("db").unwrap(), 10);
+        let live_epoch_before = live_sub.service_epoch_counter("db").load(Ordering::Acquire);
+
+        live_db_v1.dispose().await.unwrap();
+        let _live_db_v2 = live_child
+            .ctx()
+            .provide_named("db", Arc::new(11u32))
+            .unwrap();
+        assert!(live_sub.service_epoch_counter("db").load(Ordering::Acquire) > live_epoch_before);
+        assert_eq!(*live_sub.ctx().service_named::<u32>("db").unwrap(), 11);
+        assert_eq!(*root.service_named::<u32>("db").unwrap(), 1);
+        assert_eq!(
+            root.fiber()
+                .service_epoch_counter("db")
+                .load(Ordering::Acquire),
+            root_epoch_before
+        );
+
+        live_child.dispose().await.unwrap();
+        {
+            let epochs = read(&root.fiber().root_state().service_epochs);
+            let db_realms = epochs.get("db").expect("root db realm must remain");
+            assert_eq!(db_realms.len(), 1);
+            assert!(db_realms.contains_key(&root_realm));
+        }
+
+        // Bumping a dead weak counter prunes both the dead realm and its empty service map.
+        let orphan_realm = RealmId::new();
+        {
+            let _tmp = root
+                .fiber()
+                .root_state()
+                .service_epoch_counter("orphan_svc", orphan_realm);
+        }
+        assert!(read(&root.fiber().root_state().service_epochs).contains_key("orphan_svc"));
+        root.fiber()
+            .root_state()
+            .bump_service_epoch("orphan_svc", orphan_realm);
+        assert!(!read(&root.fiber().root_state().service_epochs).contains_key("orphan_svc"));
     }
 }
