@@ -14,7 +14,7 @@ fn apply_patches_and_route_journal_handle_reindexing_and_ownership() {
         id: Some("g".into()),
         insert: Some(vec![component("inserted", 1)]),
         name: None,
-        overrides: vec![],
+        overrides: Default::default(),
     }];
     let mut journal1 = Journal::new();
     merge_journal(
@@ -66,7 +66,7 @@ fn apply_patches_and_route_journal_handle_reindexing_and_ownership() {
         id: None,
         insert: Some(vec![group("g", vec![component("m", 1)])]),
         name: None,
-        overrides: vec![],
+        overrides: Default::default(),
     }];
     let mut journal3 = Journal::new();
     merge_journal(
@@ -110,7 +110,7 @@ fn apply_patches_and_route_journal_handle_reindexing_and_ownership() {
             id: Some("a".into()),
             insert: None,
             name: None,
-            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
         }],
     );
     assert!(patched.warnings.is_empty());
@@ -129,7 +129,7 @@ fn apply_patches_name_mismatch_reports_expected_before_actual() {
             id: Some("a".into()),
             insert: None,
             name: Some("wrong-name".into()),
-            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
         }],
     );
     assert_eq!(res.warnings.len(), 1);
@@ -153,7 +153,8 @@ fn override_index_preserves_order_and_updates_shifted_slots() {
             ("k1".into(), ConfigValue::Int(1)),
             ("k2".into(), ConfigValue::Int(2)),
             ("k3".into(), ConfigValue::Int(3)),
-        ],
+        ]
+        .into(),
     };
     let mut idx = OverrideIndex::from_patch(&patch);
     assert!(idx.contains_key("k2"));
@@ -192,14 +193,14 @@ fn apply_patches_nested_insert_and_config_override_indexing() {
             id: Some("inner".into()),
             insert: Some(vec![component("added", 2)]),
             name: None,
-            overrides: vec![],
+            overrides: Default::default(),
         },
         // Override the just-inserted entry.
         PatchOptions {
             id: Some("added".into()),
             insert: None,
             name: None,
-            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
         },
         // Replace `inner`'s config with a new embedded member list.
         PatchOptions {
@@ -209,21 +210,22 @@ fn apply_patches_nested_insert_and_config_override_indexing() {
             overrides: vec![(
                 "config".into(),
                 raw(ConfigValue::Array(vec![component("fresh", 10)])),
-            )],
+            )]
+            .into(),
         },
         // Patch the unmounted `old` entry -> should warn not found.
         PatchOptions {
             id: Some("old".into()),
             insert: None,
             name: None,
-            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
         },
         // Patch the newly mounted `fresh` entry -> should succeed.
         PatchOptions {
             id: Some("fresh".into()),
             insert: None,
             name: None,
-            overrides: vec![("disabled".into(), ConfigValue::Bool(false))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(false))].into(),
         },
     ];
 
@@ -266,14 +268,15 @@ fn route_journal_embedded_edits_and_conditional_reindex_triggers() {
             overrides: vec![(
                 "config".into(),
                 raw(ConfigValue::Array(vec![component("emb", 1)])),
-            )],
+            )]
+            .into(),
         },
         // Patch guarded by name "./special" on `plain` (initially skipped because plain has "./config-component").
         PatchOptions {
             id: Some("plain".into()),
             insert: None,
             name: Some("./special".into()),
-            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
         },
     ];
 
@@ -324,7 +327,7 @@ fn route_journal_embedded_edits_and_conditional_reindex_triggers() {
         id: Some("target".into()),
         insert: Some(vec![component("waiting", 1)]),
         name: None,
-        overrides: vec![],
+        overrides: Default::default(),
     }];
     let mut journal2 = Journal::new();
     merge_journal(
@@ -374,7 +377,7 @@ fn route_journal_embedded_edits_and_conditional_reindex_triggers() {
         id: Some("other".into()),
         insert: None,
         name: None,
-        overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+        overrides: vec![("disabled".into(), ConfigValue::Bool(true))].into(),
     }];
     let mut file_journal = Journal::new();
     merge_journal(

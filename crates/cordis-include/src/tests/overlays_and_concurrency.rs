@@ -346,7 +346,8 @@ async fn mode_overlays_merge_in_vite_order_and_programmatic_patches_apply_last()
         overrides: vec![(
             "config".to_owned(),
             ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(99))]),
-        )],
+        )]
+        .into(),
     };
 
     let include = Include::start(
@@ -1018,7 +1019,8 @@ async fn set_patches_and_unchanged_patched_flush_reapply_in_memory_without_repar
                 ("value".to_owned(), ConfigValue::Int(42)),
                 ("from_prog".to_owned(), ConfigValue::Bool(true)),
             ]),
-        )],
+        )]
+        .into(),
     };
     include.set_patches(vec![prog_patch]).unwrap();
     include.settle().await.unwrap();

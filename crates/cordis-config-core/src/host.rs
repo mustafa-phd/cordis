@@ -915,7 +915,8 @@ mod tests {
             overrides: vec![(
                 "config".to_owned(),
                 ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(77))]),
-            )],
+            )]
+            .into(),
         };
         engine.set_patches(vec![patch.clone()]);
         let in_memory = engine
@@ -956,7 +957,8 @@ mod tests {
             overrides: vec![(
                 "config".to_owned(),
                 ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(88))]),
-            )],
+            )]
+            .into(),
         };
         engine.set_patches(vec![patch2.clone()]);
         let res2 = engine
@@ -1010,7 +1012,8 @@ mod tests {
             overrides: vec![(
                 "config".to_owned(),
                 ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(2))]),
-            )],
+            )]
+            .into(),
         };
         engine.set_patches(vec![patch]);
         let reapply_res = engine

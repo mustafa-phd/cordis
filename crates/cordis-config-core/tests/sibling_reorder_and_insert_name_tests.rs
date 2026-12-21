@@ -526,13 +526,14 @@ fn route_journal_persists_same_parent_reorders_in_file_and_embedded_lists() {
                         vec![entry("egn1", "emb", 1), entry("egn2", "emb", 2)],
                     ),
                 ])),
-            )],
+            )]
+            .into(),
         },
         PatchOptions {
             id: Some("g_insert_target".into()),
             insert: Some(vec![entry("ei1", "ins", 1), entry("ei2", "ins", 2)]),
             name: None,
-            overrides: vec![],
+            overrides: Default::default(),
         },
     ];
 
@@ -697,7 +698,7 @@ fn apply_patches_insert_validates_patch_name() {
         id: Some("g1".into()),
         insert: Some(vec![entry("ins_bad", "p", 99)]),
         name: Some("wrong-name".into()),
-        overrides: vec![],
+        overrides: Default::default(),
     };
     let res = apply_patches(&data, &[mismatch_group_patch]);
     assert_eq!(
@@ -716,7 +717,7 @@ fn apply_patches_insert_validates_patch_name() {
         id: Some("reused_id".into()),
         insert: Some(vec![entry("ins_bad2", "p", 100)]),
         name: Some(GROUP_NAME.into()),
-        overrides: vec![],
+        overrides: Default::default(),
     };
     let res = apply_patches(&data, &[mismatch_plugin_patch]);
     assert_eq!(
@@ -738,7 +739,7 @@ fn apply_patches_insert_validates_patch_name() {
         id: Some("g1".into()),
         insert: Some(vec![entry("ins_ok", "p", 10)]),
         name: Some(GROUP_NAME.into()),
-        overrides: vec![],
+        overrides: Default::default(),
     };
     let res = apply_patches(&data, &[matching_patch]);
     assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
@@ -756,7 +757,7 @@ fn apply_patches_insert_validates_patch_name() {
         id: Some("g1".into()),
         insert: Some(vec![entry("ins_none", "p", 11)]),
         name: None,
-        overrides: vec![],
+        overrides: Default::default(),
     };
     let res = apply_patches(&data, &[no_name_patch]);
     assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
