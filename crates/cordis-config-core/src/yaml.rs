@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
@@ -140,10 +141,12 @@ impl MapKeyIndex {
         Self(map)
     }
 
+    #[inline]
     fn get(&self, key: &str) -> Option<usize> {
         self.0.get(key).copied()
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -210,6 +213,7 @@ pub enum YamlNode {
 }
 
 impl YamlNode {
+    #[inline]
     pub fn range(&self) -> Utf16Range {
         match self {
             YamlNode::Scalar { range, .. }
@@ -219,6 +223,7 @@ impl YamlNode {
         }
     }
 
+    #[inline]
     pub fn anchor(&self) -> Option<&str> {
         match self {
             YamlNode::Scalar { anchor, .. }
@@ -246,6 +251,7 @@ impl YamlNode {
 
     /// Compare this node's scalar key representation against `target` without
     /// allocating a `String` on the common paths.
+    #[inline]
     pub fn scalar_key_eq(&self, target: &str) -> bool {
         match self {
             YamlNode::Scalar {
@@ -273,6 +279,7 @@ impl YamlNode {
     }
 }
 
+#[inline]
 fn find_map_entry<'a>(
     entries: &'a [(YamlNode, YamlNode)],
     key_index: &MapKeyIndex,
@@ -294,6 +301,14 @@ pub struct LineCounter {
 impl LineCounter {
     pub fn new(content: &str) -> Self {
         let mut line_starts = vec![0usize];
+        if content.is_ascii() {
+            for (idx, &b) in content.as_bytes().iter().enumerate() {
+                if b == b'\n' {
+                    line_starts.push(idx + 1);
+                }
+            }
+            return Self { line_starts };
+        }
         let mut utf16_offset = 0usize;
         for ch in content.chars() {
             utf16_offset += ch.len_utf16();
@@ -305,7 +320,11 @@ impl LineCounter {
     }
 
     /// Convert a UTF-16 offset into 1-based `(line, column)`.
+    #[inline]
     pub fn line_pos(&self, utf16_offset: usize) -> (usize, usize) {
+        if self.line_starts.is_empty() {
+            return (1, utf16_offset.saturating_add(1));
+        }
         let idx = match self.line_starts.binary_search(&utf16_offset) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
@@ -358,6 +377,7 @@ impl OffsetIndex {
         }
     }
 
+    #[inline]
     fn utf16_len(&self) -> usize {
         match self {
             Self::Ascii { len } => *len,
@@ -365,6 +385,7 @@ impl OffsetIndex {
         }
     }
 
+    #[inline]
     fn utf16_of_char(&self, char_idx: usize) -> usize {
         match self {
             Self::Ascii { len } => char_idx.min(*len),
@@ -375,6 +396,7 @@ impl OffsetIndex {
         }
     }
 
+    #[inline]
     fn byte_of_char(&self, char_idx: usize) -> usize {
         match self {
             Self::Ascii { len } => char_idx.min(*len),
@@ -385,6 +407,7 @@ impl OffsetIndex {
         }
     }
 
+    #[inline]
     fn utf16_of_byte(&self, byte_idx: usize) -> usize {
         match self {
             Self::Ascii { len } => byte_idx.min(*len),
@@ -392,18 +415,22 @@ impl OffsetIndex {
                 char_to_utf16,
                 char_to_byte,
             } => match char_to_byte.binary_search(&byte_idx) {
-                Ok(char_idx) => char_to_utf16[char_idx],
+                Ok(char_idx) => char_to_utf16.get(char_idx).copied().unwrap_or(0),
                 Err(insert_idx) => {
                     if insert_idx >= char_to_utf16.len() {
                         self.utf16_len()
                     } else {
-                        char_to_utf16[insert_idx.saturating_sub(1)]
+                        char_to_utf16
+                            .get(insert_idx.saturating_sub(1))
+                            .copied()
+                            .unwrap_or(0)
                     }
                 }
             },
         }
     }
 
+    #[inline]
     fn byte_of_utf16(&self, utf16_offset: usize) -> usize {
         match self {
             Self::Ascii { len } => utf16_offset.min(*len),
@@ -416,11 +443,12 @@ impl OffsetIndex {
                     Ok(i) => i,
                     Err(i) => i.saturating_sub(1),
                 };
-                char_to_byte[char_idx]
+                char_to_byte.get(char_idx).copied().unwrap_or(0)
             }
         }
     }
 
+    #[inline]
     fn byte_range_of_utf16(&self, range: Utf16Range) -> (usize, usize) {
         match self {
             Self::Ascii { len } => {
@@ -443,19 +471,21 @@ impl OffsetIndex {
                     Ok(i) => i,
                     Err(i) => i.saturating_sub(1),
                 };
-                let byte_start = char_to_byte[start_char];
+                let byte_start = char_to_byte.get(start_char).copied().unwrap_or(0);
                 if start_u >= end_u {
                     return (byte_start, byte_start);
                 }
                 let end_char = match char_to_utf16.binary_search(&end_u) {
                     Ok(i) => i,
-                    Err(i) => i.min(char_to_byte.len() - 1),
+                    Err(i) => i.min(char_to_byte.len().saturating_sub(1)),
                 };
-                (byte_start, char_to_byte[end_char])
+                let byte_end = char_to_byte.get(end_char).copied().unwrap_or(byte_start);
+                (byte_start, byte_end)
             }
         }
     }
 
+    #[inline]
     fn utf16_range(&self, span: Span) -> Utf16Range {
         Utf16Range {
             start: self.utf16_of_char(span.start.index()),
@@ -463,6 +493,7 @@ impl OffsetIndex {
         }
     }
 
+    #[inline]
     fn slice_span<'a>(&self, content: &'a str, span: Span) -> &'a str {
         let start = self.byte_of_char(span.start.index());
         let end = self.byte_of_char(span.end.index()).max(start);
@@ -629,6 +660,7 @@ impl EvalBudget {
         }
     }
 
+    #[inline]
     fn charge(&mut self, nodes: usize, range: Utf16Range) -> Result<(), YamlError> {
         match self.remaining_nodes.checked_sub(nodes) {
             Some(remaining) => {
@@ -642,6 +674,7 @@ impl EvalBudget {
         }
     }
 
+    #[inline]
     fn enter(&mut self, range: Utf16Range) -> Result<(), YamlError> {
         if self.depth >= MAX_EVAL_DEPTH {
             return Err(YamlError::new(
@@ -653,6 +686,7 @@ impl EvalBudget {
         Ok(())
     }
 
+    #[inline]
     fn exit(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
@@ -808,7 +842,7 @@ fn normalize_scalar_range(
         let start_byte = offsets.byte_of_char(span.start.index());
         let tail = &content[start_byte..];
         if let Some(first_q) = tail.find(quote) {
-            let mut chars = tail[first_q..].char_indices();
+            let mut chars = tail[first_q..].char_indices().peekable();
             let _ = chars.next(); // skip opening quote
             let mut end_rel = None;
             while let Some((idx, ch)) = chars.next() {
@@ -817,7 +851,7 @@ fn normalize_scalar_range(
                     continue;
                 }
                 if style == YamlScalarStyle::SingleQuoted && ch == '\'' {
-                    if let Some(&(_, '\'')) = chars.clone().peekable().peek() {
+                    if let Some(&(_, '\'')) = chars.peek() {
                         let _ = chars.next();
                         continue;
                     }
@@ -865,8 +899,9 @@ fn scan_unresolved_aliases_lexically(content: &str) -> Vec<YamlError> {
         }
         if in_single {
             if ch == '\'' {
-                if let Some(&(_, '\'')) = chars.peek() {
-                    let (_, next_c) = chars.next().unwrap();
+                if let Some(&(_, '\'')) = chars.peek()
+                    && let Some((_, next_c)) = chars.next()
+                {
                     utf16_pos += ch_utf16 + next_c.len_utf16();
                     continue;
                 }
@@ -1003,6 +1038,7 @@ pub fn resolve_core_scalar(text: &str) -> ConfigValue {
     ConfigValue::String(text.to_string())
 }
 
+#[inline]
 fn is_yaml12_decimal_int(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -1016,6 +1052,7 @@ fn is_yaml12_decimal_int(s: &str) -> bool {
     start < bytes.len() && bytes[start..].iter().all(|b| b.is_ascii_digit())
 }
 
+#[inline]
 fn is_yaml12_float(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -1077,6 +1114,7 @@ enum TagKind {
     Unknown,
 }
 
+#[inline]
 fn classify_tag(tag: Option<&saphyr_parser::Tag>) -> TagKind {
     let Some(tag) = tag else {
         return TagKind::None;
@@ -1396,8 +1434,8 @@ pub(crate) fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetI
 /// Serialize a `ConfigValue` into YAML with `!!js` and `!!raw` tags and single-quote
 /// preference, matching `dumpYaml()` in `packages/include/src/yaml.ts`.
 pub fn dump_yaml(value: &ConfigValue) -> String {
-    let mut out = String::new();
-    write_yaml_value(value, 0, &mut out);
+    let mut out = String::with_capacity(128);
+    write_yaml_value(value, 0, 0, &mut out);
     if !out.ends_with('\n') {
         out.push('\n');
     }
@@ -1405,7 +1443,8 @@ pub fn dump_yaml(value: &ConfigValue) -> String {
 }
 
 fn needs_quotes(s: &str) -> bool {
-    if s.is_empty() {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
         return true;
     }
     if matches!(
@@ -1439,81 +1478,86 @@ fn needs_quotes(s: &str) -> bool {
     {
         return true;
     }
-    if s.starts_with(' ') || s.ends_with(' ') || s.starts_with('\t') || s.ends_with('\t') {
+    if matches!(bytes[0], b' ' | b'\t') || matches!(bytes[bytes.len() - 1], b' ' | b'\t' | b':') {
         return true;
     }
-    let first = s.chars().next().unwrap_or(' ');
     if matches!(
-        first,
-        '@' | '`'
-            | '!'
-            | '&'
-            | '*'
-            | '?'
-            | ':'
-            | '-'
-            | '['
-            | ']'
-            | '{'
-            | '}'
-            | '#'
-            | ','
-            | '|'
-            | '>'
-            | '\''
-            | '"'
-            | '%'
+        bytes[0],
+        b'@' | b'`'
+            | b'!'
+            | b'&'
+            | b'*'
+            | b'?'
+            | b':'
+            | b'-'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'#'
+            | b','
+            | b'|'
+            | b'>'
+            | b'\''
+            | b'"'
+            | b'%'
     ) {
         return true;
     }
-    s.chars()
-        .any(|c| matches!(c, '\n' | '\r' | '\t' | '\0'..='\x1f') || c == '#')
-        || s.contains(": ")
-        || s.ends_with(':')
+    bytes.iter().any(|&b| b < 0x20 || b == b'#') || s.contains(": ")
 }
 
-fn format_yaml_string(s: &str) -> String {
+fn write_yaml_string(s: &str, out: &mut String) {
     if !needs_quotes(s) {
-        return s.to_string();
+        out.push_str(s);
+        return;
     }
-    let has_control = s.chars().any(|c| matches!(c, '\0'..='\x1f' | '\x7f'));
+    let has_control = s.as_bytes().iter().any(|&b| b < 0x20 || b == 0x7f);
     if !has_control && !s.contains('\'') {
-        return format!("'{s}'");
+        out.push('\'');
+        out.push_str(s);
+        out.push('\'');
+        return;
     }
     if !has_control && !s.contains('"') {
-        return format!("\"{s}\"");
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+        return;
     }
     // Fall back to double-quoted escaped string.
-    let mut escaped = String::with_capacity(s.len() + 2);
-    escaped.push('"');
+    out.reserve(s.len() + 2);
+    out.push('"');
     for ch in s.chars() {
         match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            '\0' => escaped.push_str("\\0"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
             c if (c as u32) < 0x20 => {
-                escaped.push_str(&format!("\\x{:02x}", c as u32));
+                let _ = write!(out, "\\x{:02x}", c as u32);
             }
-            c => escaped.push(c),
+            c => out.push(c),
         }
     }
-    escaped.push('"');
-    escaped
+    out.push('"');
 }
 
-fn format_yaml_key(key: &str) -> String {
-    format_yaml_string(key)
-}
-
-fn write_indent(indent: usize, out: &mut String) {
-    for _ in 0..indent {
-        out.push(' ');
+#[inline]
+fn write_indent(mut indent: usize, out: &mut String) {
+    const SPACES: &str = "                                ";
+    while indent >= SPACES.len() {
+        out.push_str(SPACES);
+        indent -= SPACES.len();
+    }
+    if indent > 0 {
+        out.push_str(&SPACES[..indent]);
     }
 }
 
+#[inline]
 fn is_inline_scalar(value: &ConfigValue) -> bool {
     match value {
         ConfigValue::Null
@@ -1529,11 +1573,17 @@ fn is_inline_scalar(value: &ConfigValue) -> bool {
     }
 }
 
-fn write_yaml_value(value: &ConfigValue, indent: usize, out: &mut String) {
+fn write_yaml_value(value: &ConfigValue, indent: usize, depth: usize, out: &mut String) {
+    if depth >= MAX_EVAL_DEPTH {
+        out.push_str("null");
+        return;
+    }
     match value {
         ConfigValue::Null => out.push_str("null"),
         ConfigValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        ConfigValue::Int(i) => out.push_str(&i.to_string()),
+        ConfigValue::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
         ConfigValue::Float(f) => {
             if f.is_nan() {
                 out.push_str(".nan");
@@ -1544,49 +1594,49 @@ fn write_yaml_value(value: &ConfigValue, indent: usize, out: &mut String) {
                     ".inf"
                 });
             } else {
-                out.push_str(&f.to_string());
+                let _ = write!(out, "{f}");
             }
         }
-        ConfigValue::String(s) => out.push_str(&format_yaml_string(s)),
+        ConfigValue::String(s) => write_yaml_string(s, out),
         ConfigValue::JsExpr(expr) => {
             out.push_str("!!js ");
-            out.push_str(&format_yaml_string(expr));
+            write_yaml_string(expr, out);
         }
         ConfigValue::Opaque(id) => {
-            out.push_str(&format!("'<opaque:{id}>'"));
+            let _ = write!(out, "'<opaque:{id}>'");
         }
         ConfigValue::RawValue(inner) => match inner.as_ref() {
             ConfigValue::Array(items) if !items.is_empty() => {
                 out.push_str("!!raw\n");
-                write_yaml_seq(items, indent, out);
+                write_yaml_seq(items, indent, depth + 1, out);
             }
             ConfigValue::Object(entries) if !entries.is_empty() => {
                 out.push_str("!!raw\n");
-                write_yaml_map(entries, indent, out);
+                write_yaml_map(entries, indent, depth + 1, out);
             }
             other => {
                 out.push_str("!!raw ");
-                write_yaml_value(other, indent, out);
+                write_yaml_value(other, indent, depth + 1, out);
             }
         },
         ConfigValue::Array(items) => {
             if items.is_empty() {
                 out.push_str("[]");
             } else {
-                write_yaml_seq(items, indent, out);
+                write_yaml_seq(items, indent, depth + 1, out);
             }
         }
         ConfigValue::Object(entries) => {
             if entries.is_empty() {
                 out.push_str("{}");
             } else {
-                write_yaml_map(entries, indent, out);
+                write_yaml_map(entries, indent, depth + 1, out);
             }
         }
     }
 }
 
-fn write_yaml_seq(items: &[ConfigValue], indent: usize, out: &mut String) {
+fn write_yaml_seq(items: &[ConfigValue], indent: usize, depth: usize, out: &mut String) {
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -1595,49 +1645,65 @@ fn write_yaml_seq(items: &[ConfigValue], indent: usize, out: &mut String) {
         match item {
             ConfigValue::Object(entries) if !entries.is_empty() => {
                 out.push_str("- ");
-                write_yaml_map_after_dash(entries, indent + 2, out);
+                write_yaml_map_after_dash(entries, indent + 2, depth + 1, out);
             }
             ConfigValue::Array(sub) if !sub.is_empty() => {
                 out.push_str("-\n");
-                write_yaml_seq(sub, indent + 2, out);
+                write_yaml_seq(sub, indent + 2, depth + 1, out);
             }
             ConfigValue::RawValue(inner)
                 if matches!(inner.as_ref(), ConfigValue::Array(a) if !a.is_empty())
                     || matches!(inner.as_ref(), ConfigValue::Object(o) if !o.is_empty()) =>
             {
                 out.push_str("- ");
-                write_yaml_value(item, indent + 2, out);
+                write_yaml_value(item, indent + 2, depth + 1, out);
             }
             _ => {
                 out.push_str("- ");
-                write_yaml_value(item, indent + 2, out);
+                write_yaml_value(item, indent + 2, depth + 1, out);
             }
         }
     }
 }
 
-fn write_yaml_map_after_dash(entries: &[(String, ConfigValue)], indent: usize, out: &mut String) {
+fn write_yaml_map_after_dash(
+    entries: &[(String, ConfigValue)],
+    indent: usize,
+    depth: usize,
+    out: &mut String,
+) {
     for (idx, (key, val)) in entries.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
             write_indent(indent, out);
         }
-        write_yaml_map_entry(key, val, indent, out);
+        write_yaml_map_entry(key, val, indent, depth, out);
     }
 }
 
-fn write_yaml_map(entries: &[(String, ConfigValue)], indent: usize, out: &mut String) {
+fn write_yaml_map(
+    entries: &[(String, ConfigValue)],
+    indent: usize,
+    depth: usize,
+    out: &mut String,
+) {
     for (idx, (key, val)) in entries.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         write_indent(indent, out);
-        write_yaml_map_entry(key, val, indent, out);
+        write_yaml_map_entry(key, val, indent, depth, out);
     }
 }
 
-fn write_yaml_map_entry(key: &str, val: &ConfigValue, indent: usize, out: &mut String) {
-    out.push_str(&format_yaml_key(key));
+fn write_yaml_map_entry(
+    key: &str,
+    val: &ConfigValue,
+    indent: usize,
+    depth: usize,
+    out: &mut String,
+) {
+    write_yaml_string(key, out);
     out.push(':');
     match val {
         ConfigValue::RawValue(inner)
@@ -1645,15 +1711,15 @@ fn write_yaml_map_entry(key: &str, val: &ConfigValue, indent: usize, out: &mut S
                 || matches!(inner.as_ref(), ConfigValue::Object(o) if !o.is_empty()) =>
         {
             out.push(' ');
-            write_yaml_value(val, indent + 2, out);
+            write_yaml_value(val, indent + 2, depth + 1, out);
         }
         _ if is_inline_scalar(val) => {
             out.push(' ');
-            write_yaml_value(val, indent + 2, out);
+            write_yaml_value(val, indent + 2, depth + 1, out);
         }
         _ => {
             out.push('\n');
-            write_yaml_value(val, indent + 2, out);
+            write_yaml_value(val, indent + 2, depth + 1, out);
         }
     }
 }
@@ -1807,9 +1873,18 @@ fn walk<'a>(
 
     for seg in path {
         node = resolve_alias(node, &mut resolver);
-        let key_str = seg.as_str_key();
+        let key_str: Cow<'_, str> = match seg {
+            PathSegment::Key(k) => Cow::Borrowed(k.as_str()),
+            PathSegment::Index(i) => {
+                if matches!(node, YamlNode::Seq { .. }) {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Owned(i.to_string())
+                }
+            }
+        };
         if let YamlNode::Map { entries, .. } = node
-            && key_str != "__rawValue"
+            && key_str.as_ref() != "__rawValue"
             && entries.len() == 1
             && entries[0].0.scalar_key_eq("__rawValue")
         {
@@ -1882,6 +1957,7 @@ pub(crate) fn seek_indexed(
     .anchor
 }
 
+#[inline]
 fn is_blank(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\n' | '\r')
 }
@@ -2006,13 +2082,21 @@ fn scan_scalar_utf16_slice(
             };
             let decoded: Option<char> = if let Some(len) = hex_len {
                 if index + 2 + len <= stop {
-                    let hex_str: String = units_utf16[index + 2..index + 2 + len]
-                        .iter()
-                        .filter_map(|&u| char::from_u32(u as u32))
-                        .collect();
-                    u32::from_str_radix(&hex_str, 16)
-                        .ok()
-                        .and_then(char::from_u32)
+                    let mut val = 0u32;
+                    let mut valid = true;
+                    for &u in &units_utf16[index + 2..index + 2 + len] {
+                        let digit = match u {
+                            0x30..=0x39 => (u - 0x30) as u32,
+                            0x41..=0x46 => (u - 0x41 + 10) as u32,
+                            0x61..=0x66 => (u - 0x61 + 10) as u32,
+                            _ => {
+                                valid = false;
+                                break;
+                            }
+                        };
+                        val = (val << 4) | digit;
+                    }
+                    if valid { char::from_u32(val) } else { None }
                 } else {
                     None
                 }
@@ -2536,5 +2620,25 @@ mod tests {
             idx.byte_range_of_utf16(Utf16Range { start: 3, end: 1 }),
             (6, 6)
         );
+    }
+
+    #[test]
+    fn empty_line_counter_does_not_panic() {
+        let empty = LineCounter {
+            line_starts: Vec::new(),
+        };
+        assert_eq!(empty.line_pos(0), (1, 1));
+        assert_eq!(empty.line_pos(10), (1, 11));
+    }
+
+    #[test]
+    fn dump_yaml_bounds_deeply_nested_values() {
+        let mut val = ConfigValue::Int(1);
+        for _ in 0..(MAX_EVAL_DEPTH + 16) {
+            val = ConfigValue::Array(vec![val]);
+        }
+        let dumped = dump_yaml(&val);
+        assert!(dumped.ends_with('\n'));
+        assert!(dumped.contains("null"));
     }
 }
