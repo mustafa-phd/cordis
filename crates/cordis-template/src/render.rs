@@ -1,0 +1,518 @@
+//! Buffered and in-order `FuturesOrdered` streaming renderer for compiled flat IR templates.
+//!
+//! Automatically applies context-aware escaping via `cordis-ssr` (`escape_text`,
+//! `escape_attr`, `escape_style`, `escape_template`, `escape_script_json`), resolves
+//! props and `<slot>` outlets in O(1) time via dense integer indices, and integrates
+//! with [`cordis_ssr::RenderOptions`], [`cordis_ssr::HtmlStream`], and
+//! [`cordis_ssr::render_stream_with_options`].
+
+use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use cordis_ssr::{
+    ErrorMode, FALLBACK, Html, HtmlStream, RenderOptions, escape_attr, escape_script_json,
+    escape_style, escape_template, escape_text, raw, render_stream_with_options,
+    render_to_string as ssr_render_to_string,
+};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
+
+use crate::error::TemplateError;
+use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, IrOp, PropArg};
+use crate::value::TemplateValue;
+use crate::vm::{HostRegistry, VmLimits, eval_expression, execute_chunk};
+
+/// Default maximum nested component rendering depth to prevent infinite recursion.
+pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
+
+/// Async slot producer callback returning rendered HTML for a named or default slot.
+pub type AsyncSlotProducer =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<String, TemplateError>> + Send + Sync>;
+
+/// Runtime rendering context shared across buffered and streaming template renders.
+#[derive(Clone)]
+pub struct RenderContext {
+    /// O(1) registry of compiled child components.
+    pub components: Arc<ComponentLibrary>,
+    /// Allowlisted host function registry for frontmatter and template expressions.
+    pub hosts: Arc<HostRegistry>,
+    /// Deterministic VM resource limits.
+    pub limits: VmLimits,
+    /// `cordis-ssr` streaming and error-handling options.
+    pub options: RenderOptions,
+    /// Maximum nested component invocation depth.
+    pub max_component_depth: usize,
+    /// Optional O(1) map of async slot producers keyed by slot name (`""` for default slot).
+    pub async_slots: HashMap<String, AsyncSlotProducer>,
+}
+
+impl Default for RenderContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderContext {
+    /// Creates a [`RenderContext`] with empty component/host registries and default options.
+    pub fn new() -> Self {
+        Self {
+            components: Arc::new(ComponentLibrary::new()),
+            hosts: Arc::new(HostRegistry::new()),
+            limits: VmLimits::default(),
+            options: RenderOptions::default(),
+            max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
+            async_slots: HashMap::new(),
+        }
+    }
+
+    /// Sets the [`ComponentLibrary`].
+    pub fn with_components(mut self, components: Arc<ComponentLibrary>) -> Self {
+        self.components = components;
+        self
+    }
+
+    /// Sets the [`HostRegistry`].
+    pub fn with_hosts(mut self, hosts: Arc<HostRegistry>) -> Self {
+        self.hosts = hosts;
+        self
+    }
+
+    /// Sets deterministic [`VmLimits`].
+    pub fn with_limits(mut self, limits: VmLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets [`cordis_ssr::RenderOptions`].
+    pub fn with_options(mut self, options: RenderOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Registers an async slot producer under `slot_name` (`""` for default slot).
+    pub fn with_async_slot<F, Fut>(mut self, slot_name: impl Into<String>, producer: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<String, TemplateError>> + Send + 'static,
+    {
+        self.async_slots
+            .insert(slot_name.into(), Arc::new(move || Box::pin(producer())));
+        self
+    }
+}
+
+/// Ordered output segment produced while evaluating flat template IR.
+enum OutputSegment {
+    Ready(String),
+    Pending(BoxFuture<'static, Result<String, TemplateError>>),
+}
+
+/// Evaluates a [`CompiledTemplate`] into a pre-sized buffered `String` synchronously.
+///
+/// Use [`render_to_string_async`] or [`render_stream`] when [`RenderContext::async_slots`]
+/// contains asynchronous slot producers.
+pub fn render_to_string(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<String, TemplateError> {
+    let mut out = String::with_capacity(template.estimated_size);
+    let mut segments = Vec::new();
+    eval_template_segments(template, props, &HashMap::new(), ctx, 0, &mut segments)?;
+    for seg in segments {
+        match seg {
+            OutputSegment::Ready(s) => out.push_str(&s),
+            OutputSegment::Pending(_) => {
+                return Err(TemplateError::Render(
+                    "template contains async slots; use render_to_string_async or render_stream"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates a [`CompiledTemplate`] (including any async slots) into a single buffered `String`.
+pub async fn render_to_string_async(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<String, TemplateError> {
+    let mut stream = render_stream(template, props, ctx)?;
+    let mut out = String::with_capacity(template.estimated_size);
+    while let Some(chunk) = stream.next().await {
+        out.push_str(&chunk?);
+    }
+    Ok(out)
+}
+
+/// In-order HTML stream backed by [`FuturesOrdered`], compatible with [`cordis_ssr::RenderOptions`].
+pub struct TemplateStream {
+    queue: VecDeque<StreamEntry>,
+    error_mode: ErrorMode,
+    failed: bool,
+}
+
+enum StreamEntry {
+    Ready(String),
+    Batch(FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>),
+}
+
+impl Stream for TemplateStream {
+    type Item = Result<String, TemplateError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        loop {
+            let Some(front) = self.queue.front_mut() else {
+                return Poll::Ready(None);
+            };
+            match front {
+                StreamEntry::Ready(_) => {
+                    if let Some(StreamEntry::Ready(chunk)) = self.queue.pop_front() {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+                }
+                StreamEntry::Batch(ordered) => match ordered.poll_next_unpin(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        self.queue.pop_front();
+                    }
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+                    Poll::Ready(Some(Err(err))) => match self.error_mode {
+                        ErrorMode::Fallback => {
+                            return Poll::Ready(Some(Ok(FALLBACK.to_owned())));
+                        }
+                        ErrorMode::Strict => {
+                            self.failed = true;
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                    },
+                },
+            }
+        }
+    }
+}
+
+/// Compiles runtime segments of a [`CompiledTemplate`] into an in-order [`TemplateStream`]
+/// backed by [`FuturesOrdered`].
+pub fn render_stream(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<TemplateStream, TemplateError> {
+    let mut segments = Vec::new();
+    eval_template_segments(template, props, &HashMap::new(), ctx, 0, &mut segments)?;
+
+    let mut queue = VecDeque::new();
+    let mut current_ready = String::new();
+    let mut current_batch: Option<
+        FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>,
+    > = None;
+
+    for seg in segments {
+        match seg {
+            OutputSegment::Ready(s) => {
+                if let Some(batch) = current_batch.take() {
+                    queue.push_back(StreamEntry::Batch(batch));
+                }
+                current_ready.push_str(&s);
+            }
+            OutputSegment::Pending(fut) => {
+                if !current_ready.is_empty() {
+                    queue.push_back(StreamEntry::Ready(std::mem::take(&mut current_ready)));
+                }
+                current_batch
+                    .get_or_insert_with(FuturesOrdered::new)
+                    .push_back(fut);
+            }
+        }
+    }
+    if let Some(batch) = current_batch {
+        queue.push_back(StreamEntry::Batch(batch));
+    }
+    if !current_ready.is_empty() {
+        queue.push_back(StreamEntry::Ready(current_ready));
+    }
+
+    Ok(TemplateStream {
+        queue,
+        error_mode: ctx.options.error_mode,
+        failed: false,
+    })
+}
+
+/// Converts a synchronously rendered template into a [`cordis_ssr::Html`] node so it can
+/// be composed into larger `cordis-ssr` trees and streamed via [`cordis_ssr::render_stream`].
+pub fn render_to_ssr_html(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<Html, TemplateError> {
+    let rendered = render_to_string(template, props, ctx)?;
+    Ok(raw(rendered))
+}
+
+/// Renders a template through [`cordis_ssr::render_stream_with_options`] returning a native [`HtmlStream`].
+pub fn render_via_ssr_stream(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<HtmlStream, TemplateError> {
+    let html = render_to_ssr_html(template, props, ctx)?;
+    Ok(render_stream_with_options(html, ctx.options.clone()))
+}
+
+/// Renders a template through [`cordis_ssr::render_to_string`].
+pub async fn render_via_ssr_string(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+) -> Result<String, TemplateError> {
+    let html = render_to_ssr_html(template, props, ctx)?;
+    Ok(ssr_render_to_string(html).await)
+}
+
+// ---------------------------------------------------------------------------
+// Internal IR Evaluator
+// ---------------------------------------------------------------------------
+
+fn push_ready(segments: &mut Vec<OutputSegment>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(OutputSegment::Ready(prev)) = segments.last_mut() {
+        prev.push_str(text);
+    } else {
+        segments.push(OutputSegment::Ready(text.to_owned()));
+    }
+}
+
+fn eval_template_segments(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    caller_slots: &HashMap<String, Vec<OutputSegment>>,
+    ctx: &RenderContext,
+    depth: usize,
+    out: &mut Vec<OutputSegment>,
+) -> Result<(), TemplateError> {
+    if depth > ctx.max_component_depth {
+        return Err(TemplateError::Render(format!(
+            "maximum component nesting depth ({}) exceeded",
+            ctx.max_component_depth
+        )));
+    }
+
+    // Build dense O(1) initial local slots: slot 0 = props map, slots 1..=N = declared props
+    let dense_props = template.prop_schema.bind_map(props);
+    let mut initial_locals = Vec::with_capacity(1 + dense_props.len());
+    initial_locals.push(TemplateValue::Map(props.clone()));
+    initial_locals.extend(dense_props);
+
+    let locals = if let Some(fm) = &template.frontmatter {
+        let frame = execute_chunk(fm, initial_locals, &ctx.hosts, &ctx.limits)?;
+        frame.locals
+    } else {
+        initial_locals
+    };
+
+    // Map caller slots into a dense O(1) integer-indexed table aligned with template.slot_schema
+    let mut dense_slots: Vec<Option<Vec<OutputSegment>>> = (0..template.slot_schema.names.len())
+        .map(|_| None)
+        .collect();
+
+    // Note: we clone Ready segments when binding; caller_slots is owned per call site in ComponentCall,
+    // while top-level calls pass an empty map.
+    for (name, segs) in caller_slots {
+        if let Some(idx) = template.slot_schema.index_of(name) {
+            let cloned: Vec<OutputSegment> = segs
+                .iter()
+                .filter_map(|seg| match seg {
+                    OutputSegment::Ready(s) => Some(OutputSegment::Ready(s.clone())),
+                    OutputSegment::Pending(_) => None,
+                })
+                .collect();
+            if !cloned.is_empty() {
+                dense_slots[usize::from(idx)] = Some(cloned);
+            }
+        }
+    }
+
+    eval_ops_into(&template.ops, &locals, &mut dense_slots, ctx, depth, out)
+}
+
+fn eval_ops_into(
+    ops: &[IrOp],
+    locals: &[TemplateValue],
+    dense_slots: &mut [Option<Vec<OutputSegment>>],
+    ctx: &RenderContext,
+    depth: usize,
+    out: &mut Vec<OutputSegment>,
+) -> Result<(), TemplateError> {
+    for op in ops {
+        match op {
+            IrOp::StaticHtml(html) => {
+                push_ready(out, html);
+            }
+            IrOp::TextExpr { expr, in_template } => {
+                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let text = val.to_display_string();
+                let escaped = escape_text(&text);
+                if *in_template {
+                    let safe = escape_template(escaped.as_ref());
+                    push_ready(out, safe.as_ref());
+                } else {
+                    push_ready(out, escaped.as_ref());
+                }
+            }
+            IrOp::AttrExpr {
+                name,
+                expr,
+                standalone,
+            } => {
+                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                if *standalone {
+                    match val {
+                        TemplateValue::Null | TemplateValue::Bool(false) => {}
+                        TemplateValue::Bool(true) => {
+                            push_ready(out, " ");
+                            push_ready(out, name);
+                        }
+                        other => {
+                            let s = other.to_display_string();
+                            let escaped = escape_attr(&s);
+                            push_ready(out, " ");
+                            push_ready(out, name);
+                            push_ready(out, "=\"");
+                            push_ready(out, escaped.as_ref());
+                            push_ready(out, "\"");
+                        }
+                    }
+                } else {
+                    let s = val.to_display_string();
+                    let escaped = escape_attr(&s);
+                    push_ready(out, escaped.as_ref());
+                }
+            }
+            IrOp::StyleExpr(expr) => {
+                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let css = val.to_display_string();
+                let escaped = escape_style(&css);
+                push_ready(out, escaped.as_ref());
+            }
+            IrOp::ScriptJsonExpr(expr) => {
+                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let json = val.to_json_string();
+                let escaped = escape_script_json(&json);
+                push_ready(out, escaped.as_ref());
+            }
+            IrOp::RawExpr { expr, in_template } => {
+                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let raw_html = val.to_display_string();
+                if *in_template {
+                    let safe = escape_template(&raw_html);
+                    push_ready(out, safe.as_ref());
+                } else {
+                    push_ready(out, &raw_html);
+                }
+            }
+            IrOp::SlotOutlet {
+                name,
+                slot_index,
+                fallback,
+            } => {
+                let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
+                if let Some(slot_segs) = dense_slots
+                    .get_mut(usize::from(*slot_index))
+                    .and_then(Option::take)
+                {
+                    for seg in slot_segs {
+                        match seg {
+                            OutputSegment::Ready(s) => push_ready(out, &s),
+                            OutputSegment::Pending(fut) => out.push(OutputSegment::Pending(fut)),
+                        }
+                    }
+                } else if let Some(producer) = ctx.async_slots.get(key) {
+                    out.push(OutputSegment::Pending(producer()));
+                } else {
+                    eval_ops_into(fallback, locals, dense_slots, ctx, depth, out)?;
+                }
+            }
+            IrOp::ComponentCall { name, props, slots } => {
+                let Some(child_template) = ctx.components.get(name) else {
+                    return Err(TemplateError::Render(format!(
+                        "component `<{name}>` is not registered"
+                    )));
+                };
+
+                let mut child_props = HashMap::with_capacity(props.len());
+                for binding in props {
+                    let val = match &binding.arg {
+                        PropArg::Static(v) => v.clone(),
+                        PropArg::Expr(chunk) => {
+                            eval_expression(chunk, locals, &ctx.hosts, &ctx.limits)?
+                        }
+                    };
+                    child_props.insert(binding.name.clone(), val);
+                }
+
+                // Evaluate caller slot IR into dense O(1) slot table for child component
+                let mut child_dense_slots: Vec<Option<Vec<OutputSegment>>> =
+                    (0..child_template.slot_schema.names.len())
+                        .map(|_| None)
+                        .collect();
+                for (slot_name, slot_ops) in slots {
+                    if let Some(idx) = child_template.slot_schema.index_of(slot_name) {
+                        let mut segs = Vec::new();
+                        eval_ops_into(slot_ops, locals, dense_slots, ctx, depth, &mut segs)?;
+                        if !segs.is_empty() {
+                            child_dense_slots[usize::from(idx)] = Some(segs);
+                        }
+                    }
+                }
+
+                // Execute child component frontmatter + IR with its dense slots
+                if depth + 1 > ctx.max_component_depth {
+                    return Err(TemplateError::Render(format!(
+                        "maximum component nesting depth ({}) exceeded",
+                        ctx.max_component_depth
+                    )));
+                }
+                let dense_props = child_template.prop_schema.bind_map(&child_props);
+                let mut initial_locals = Vec::with_capacity(1 + dense_props.len());
+                initial_locals.push(TemplateValue::Map(child_props));
+                initial_locals.extend(dense_props);
+
+                let child_locals = if let Some(fm) = &child_template.frontmatter {
+                    let frame = execute_chunk(fm, initial_locals, &ctx.hosts, &ctx.limits)?;
+                    frame.locals
+                } else {
+                    initial_locals
+                };
+
+                eval_ops_into(
+                    &child_template.ops,
+                    &child_locals,
+                    &mut child_dense_slots,
+                    ctx,
+                    depth + 1,
+                    out,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
