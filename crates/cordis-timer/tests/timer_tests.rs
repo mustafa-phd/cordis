@@ -725,3 +725,89 @@ async fn cancellation_scope_isolates_panics_in_dispose_and_on_dispose() {
     });
     assert_eq!(id, None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn interval_stream_skips_cancelled_waiters_and_delivers_ticks_in_fifo_order() {
+    let scope = CancellationScope::new();
+    let timer = TimerService::new(scope);
+    let stream = timer.interval(Duration::from_millis(100));
+
+    // Enqueue waiters in deterministic FIFO order:
+    // [cancelled_1, cancelled_2, live_1, cancelled_3, live_2]
+    let cancelled_1 = {
+        let s = stream.clone();
+        tokio::spawn(async move { s.next().await })
+    };
+    tokio::task::yield_now().await;
+
+    let cancelled_2 = {
+        let s = stream.clone();
+        tokio::spawn(async move { s.next().await })
+    };
+    tokio::task::yield_now().await;
+
+    let live_1 = {
+        let s = stream.clone();
+        tokio::spawn(async move { s.next().await })
+    };
+    tokio::task::yield_now().await;
+
+    let cancelled_3 = {
+        let s = stream.clone();
+        tokio::spawn(async move { s.next().await })
+    };
+    tokio::task::yield_now().await;
+
+    let live_2 = {
+        let s = stream.clone();
+        tokio::spawn(async move { s.next().await })
+    };
+    tokio::task::yield_now().await;
+
+    // Cancel pending futures before the next tick arrives.
+    cancelled_1.abort();
+    cancelled_2.abort();
+    cancelled_3.abort();
+    let _ = cancelled_1.await;
+    let _ = cancelled_2.await;
+    let _ = cancelled_3.await;
+
+    // First tick must skip cancelled_1 & cancelled_2 and immediately wake live_1.
+    advance(100).await;
+    assert!(
+        live_1.is_finished(),
+        "live_1 must receive the first tick without losing it to cancelled waiters"
+    );
+    assert_eq!(live_1.await.unwrap(), Ok(Some(())));
+    assert!(!live_2.is_finished());
+
+    // Second tick must skip cancelled_3 and immediately wake live_2.
+    advance(100).await;
+    assert!(
+        live_2.is_finished(),
+        "live_2 must receive the second tick without losing it to cancelled_3"
+    );
+    assert_eq!(live_2.await.unwrap(), Ok(Some(())));
+
+    // Cancelling all waiters before a tick leaves the stream healthy for future waiters.
+    let timed_out = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+    assert!(
+        timed_out.is_err(),
+        "outer timeout should cancel stream.next()"
+    );
+
+    let live_3 = {
+        let s = stream.clone();
+        tokio::spawn(async move { s.next().await })
+    };
+    tokio::task::yield_now().await;
+
+    advance(50).await;
+    assert!(
+        live_3.is_finished(),
+        "live_3 must receive the tick after an earlier waiter was cancelled via timeout"
+    );
+    assert_eq!(live_3.await.unwrap(), Ok(Some(())));
+
+    stream.return_stream();
+}

@@ -25,7 +25,7 @@ use lock::lock;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -204,6 +204,19 @@ impl DisposerSlab {
         Some(callback)
     }
 
+    #[cfg(test)]
+    fn occupied_len(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(slot.state, SlotState::Occupied { .. }))
+            .count()
+    }
+
+    #[cfg(test)]
+    fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
     fn run_all_lifo(mut self) {
         let mut cursor = self.tail;
         while let Some(index) = cursor {
@@ -225,6 +238,15 @@ impl DisposerSlab {
 struct ScopeInner {
     disposed: bool,
     callbacks: DisposerSlab,
+    parent: Option<(Weak<Mutex<ScopeInner>>, u64)>,
+}
+
+fn remove_disposer_from_inner(inner: &Mutex<ScopeInner>, id: u64) {
+    let removed = {
+        let mut guard = lock(inner);
+        guard.callbacks.remove(id)
+    };
+    drop(removed);
 }
 
 /// Cancellation scope that tracks and disposes all timers registered within it.
@@ -249,6 +271,7 @@ impl CancellationScope {
             inner: Arc::new(Mutex::new(ScopeInner {
                 disposed: false,
                 callbacks: DisposerSlab::default(),
+                parent: None,
             })),
             #[cfg(not(target_arch = "wasm32"))]
             notify: Arc::new(tokio::sync::Notify::new()),
@@ -259,7 +282,20 @@ impl CancellationScope {
     pub fn child(&self) -> Self {
         let child = Self::new();
         let child_clone = child.clone();
-        self.on_dispose(move || child_clone.dispose());
+        if let Some(parent_id) = self.on_dispose(move || child_clone.dispose()) {
+            let should_unregister = {
+                let mut guard = lock(&child.inner);
+                if guard.disposed {
+                    true
+                } else {
+                    guard.parent = Some((Arc::downgrade(&self.inner), parent_id));
+                    false
+                }
+            };
+            if should_unregister {
+                self.remove_disposer(parent_id);
+            }
+        }
         child
     }
 
@@ -289,27 +325,38 @@ impl CancellationScope {
 
     /// Unregisters a previously registered disposal callback by ID.
     pub fn remove_disposer(&self, id: u64) {
-        let removed = {
-            let mut guard = lock(&self.inner);
-            guard.callbacks.remove(id)
-        };
-        drop(removed);
+        remove_disposer_from_inner(&self.inner, id);
     }
 
     /// Disposes this scope and runs all registered cleanup callbacks in reverse order.
     pub fn dispose(&self) {
-        let callbacks = {
+        let (callbacks, parent) = {
             let mut guard = lock(&self.inner);
             if guard.disposed {
                 return;
             }
             guard.disposed = true;
             self.disposed.store(true, Ordering::Release);
-            std::mem::take(&mut guard.callbacks)
+            (std::mem::take(&mut guard.callbacks), guard.parent.take())
         };
         #[cfg(not(target_arch = "wasm32"))]
         self.notify.notify_waiters();
+        if let Some((parent_inner, parent_id)) = parent
+            && let Some(parent_inner) = parent_inner.upgrade()
+        {
+            remove_disposer_from_inner(&parent_inner, parent_id);
+        }
         callbacks.run_all_lifo();
+    }
+
+    #[cfg(test)]
+    fn disposer_count(&self) -> usize {
+        lock(&self.inner).callbacks.occupied_len()
+    }
+
+    #[cfg(test)]
+    fn slab_slot_count(&self) -> usize {
+        lock(&self.inner).callbacks.slot_count()
     }
 }
 
@@ -359,6 +406,11 @@ mod native {
         }
     }
 
+    struct TimeoutDisposerState {
+        completed: bool,
+        disposer_id: Option<u64>,
+    }
+
     /// Scoped timer service backed by `tokio::time`.
     #[derive(Clone)]
     pub struct TimerService {
@@ -386,13 +438,21 @@ mod native {
             let cb = Arc::new(Mutex::new(Some(callback)));
             let scope = self.scope.clone();
             let cb_task = Arc::clone(&cb);
-            let disposer_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
-            let disposer_id_task = Arc::clone(&disposer_id);
+            let disposer_state = Arc::new(Mutex::new(TimeoutDisposerState {
+                completed: false,
+                disposer_id: None,
+            }));
+            let disposer_state_task = Arc::clone(&disposer_state);
 
             let deadline = Instant::now() + delay;
             let join = tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
-                if let Some(id) = lock(&disposer_id_task).take() {
+                let id = {
+                    let mut state = lock(&disposer_state_task);
+                    state.completed = true;
+                    state.disposer_id.take()
+                };
+                if let Some(id) = id {
                     scope.remove_disposer(id);
                 }
                 if scope.is_disposed() {
@@ -410,14 +470,32 @@ mod native {
                 abort_scope.abort();
                 lock(&cb_scope).take();
             });
-            *lock(&disposer_id) = id;
+            if let Some(id) = id {
+                let already_completed = {
+                    let mut state = lock(&disposer_state);
+                    if state.completed {
+                        true
+                    } else {
+                        state.disposer_id = Some(id);
+                        false
+                    }
+                };
+                if already_completed {
+                    self.scope.remove_disposer(id);
+                }
+            }
 
             let scope_handle = self.scope.clone();
-            let disposer_id_handle = Arc::clone(&disposer_id);
+            let disposer_state_handle = Arc::clone(&disposer_state);
             TimerHandle::new(move || {
                 abort.abort();
                 lock(&cb).take();
-                if let Some(id) = lock(&disposer_id_handle).take() {
+                let id = {
+                    let mut state = lock(&disposer_state_handle);
+                    state.completed = true;
+                    state.disposer_id.take()
+                };
+                if let Some(id) = id {
                     scope_handle.remove_disposer(id);
                 }
             })
@@ -591,15 +669,14 @@ mod native {
                     let mut ticker = tokio::time::interval_at(start, delay);
                     loop {
                         ticker.tick().await;
-                        let waiter = {
-                            let mut guard = lock(&state_task);
-                            if guard.done.is_some() {
+                        let mut guard = lock(&state_task);
+                        if guard.done.is_some() {
+                            break;
+                        }
+                        while let Some(tx) = guard.waiters.pop_front() {
+                            if tx.send(Ok(Some(()))).is_ok() {
                                 break;
                             }
-                            guard.waiters.pop_front()
-                        };
-                        if let Some(tx) = waiter {
-                            let _ = tx.send(Ok(Some(())));
                         }
                     }
                 });
@@ -1212,8 +1289,182 @@ mod native {
             }
             assert!(!lock(&debounced2.inner).worker_started);
         }
+
+        #[tokio::test]
+        async fn zero_delay_timeout_cb_leaves_zero_stale_disposers() {
+            use std::sync::atomic::AtomicUsize;
+
+            const ITERATIONS: usize = 10_000;
+            let scope = CancellationScope::new();
+            let timer = TimerService::new(scope.clone());
+            let fired = Arc::new(AtomicUsize::new(0));
+            let all_done = Arc::new(Notify::new());
+
+            for _ in 0..ITERATIONS {
+                let f = Arc::clone(&fired);
+                let done = Arc::clone(&all_done);
+                timer.timeout_cb(Duration::ZERO, move || {
+                    if f.fetch_add(1, Ordering::AcqRel) + 1 == ITERATIONS {
+                        done.notify_one();
+                    }
+                });
+            }
+
+            while fired.load(Ordering::Acquire) < ITERATIONS {
+                all_done.notified().await;
+            }
+            tokio::task::yield_now().await;
+
+            assert_eq!(fired.load(Ordering::Acquire), ITERATIONS);
+            assert_eq!(scope.disposer_count(), 0);
+        }
+
+        #[tokio::test]
+        async fn concurrent_zero_delay_timeout_cb_completions_leave_zero_stale_disposers() {
+            use std::sync::atomic::AtomicUsize;
+
+            const ITERATIONS: usize = 2_000;
+            let scope = CancellationScope::new();
+            let timer = TimerService::new(scope.clone());
+            let fired = Arc::new(AtomicUsize::new(0));
+            let all_done = Arc::new(Notify::new());
+
+            // Schedule zero-delay timeouts from a separate OS thread while this runtime
+            // thread polls and completes spawned tasks concurrently, exercising the race
+            // between task completion and `on_dispose` registration.
+            let handle = tokio::runtime::Handle::current();
+            let producer_timer = timer.clone();
+            let producer_fired = Arc::clone(&fired);
+            let producer_done = Arc::clone(&all_done);
+            let producer = std::thread::spawn(move || {
+                let _guard = handle.enter();
+                for _ in 0..ITERATIONS {
+                    let f = Arc::clone(&producer_fired);
+                    let done = Arc::clone(&producer_done);
+                    producer_timer.timeout_cb(Duration::ZERO, move || {
+                        if f.fetch_add(1, Ordering::AcqRel) + 1 == ITERATIONS {
+                            done.notify_one();
+                        }
+                    });
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while fired.load(Ordering::Acquire) < ITERATIONS {
+                    all_done.notified().await;
+                }
+            })
+            .await
+            .expect("all concurrent zero-delay timeouts should complete");
+
+            producer.join().unwrap();
+            tokio::task::yield_now().await;
+
+            assert_eq!(fired.load(Ordering::Acquire), ITERATIONS);
+            assert_eq!(scope.disposer_count(), 0);
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{IntervalStream, Scheduled, TimerHandle, TimerService};
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn disposing_short_lived_child_scopes_leaves_zero_leaked_parent_callbacks() {
+        let parent = CancellationScope::new();
+
+        for _ in 0..2_000 {
+            let child = parent.child();
+            assert_eq!(parent.disposer_count(), 1);
+            child.dispose();
+            assert!(child.is_disposed());
+            assert_eq!(parent.disposer_count(), 0);
+        }
+
+        assert_eq!(parent.disposer_count(), 0);
+        assert!(
+            parent.slab_slot_count() <= 1,
+            "parent DisposerSlab should reuse freed slot instead of growing unboundedly (got {})",
+            parent.slab_slot_count()
+        );
+    }
+
+    #[test]
+    fn parent_disposal_cascades_to_live_children_in_lifo_and_child_after_parent_is_noop() {
+        let parent = CancellationScope::new();
+        let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        let c1 = parent.child();
+        let c2 = parent.child();
+        let c3 = parent.child();
+        let c4 = parent.child();
+
+        for (idx, child) in [(1, &c1), (2, &c2), (3, &c3), (4, &c4)] {
+            let ord = Arc::clone(&order);
+            child.on_dispose(move || {
+                lock(&ord).push(idx);
+            });
+        }
+        assert_eq!(parent.disposer_count(), 4);
+
+        // Dispose child #2 early; it unregisters from parent in O(1).
+        c2.dispose();
+        assert_eq!(parent.disposer_count(), 3);
+        assert_eq!(*lock(&order), vec![2]);
+
+        // Parent disposal cascades to live children (#4, #3, #1) in strict LIFO order.
+        parent.dispose();
+        assert!(parent.is_disposed());
+        assert!(c1.is_disposed());
+        assert!(c3.is_disposed());
+        assert!(c4.is_disposed());
+        assert_eq!(parent.disposer_count(), 0);
+        assert_eq!(*lock(&order), vec![2, 4, 3, 1]);
+
+        // Disposing children after their parent is a safe no-op.
+        c1.dispose();
+        c2.dispose();
+        c3.dispose();
+        c4.dispose();
+        assert_eq!(*lock(&order), vec![2, 4, 3, 1]);
+    }
+
+    #[test]
+    fn child_of_already_disposed_parent_is_disposed_without_leaking() {
+        let parent = CancellationScope::new();
+        parent.dispose();
+
+        let child = parent.child();
+        assert!(child.is_disposed());
+        assert_eq!(parent.disposer_count(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_parent_and_child_disposal_never_deadlocks() {
+        for _ in 0..200 {
+            let parent = CancellationScope::new();
+            let child = parent.child();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let b = Arc::clone(&barrier);
+            let p = parent.clone();
+            let t1 = std::thread::spawn(move || {
+                b.wait();
+                p.dispose();
+            });
+
+            barrier.wait();
+            child.dispose();
+            t1.join().unwrap();
+
+            assert!(parent.is_disposed());
+            assert!(child.is_disposed());
+            assert_eq!(parent.disposer_count(), 0);
+        }
+    }
+}
