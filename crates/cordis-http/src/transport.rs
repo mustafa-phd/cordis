@@ -1036,8 +1036,6 @@ mod native {
 
     /// Maximum number of hex digits allowed in an HTTP/1.1 chunk-size line.
     const MAX_HTTP1_CHUNK_HEX_DIGITS: usize = 16;
-    /// Maximum HTTP/1.1 forward proxy response body size (16 MiB).
-    const MAX_HTTP1_BODY_BYTES: usize = 16 * 1024 * 1024;
     /// Fixed scratch slice size used for incremental body reads (16 KiB).
     const HTTP1_READ_SCRATCH_BYTES: usize = 16 * 1024;
 
@@ -1456,12 +1454,6 @@ mod native {
         } else if is_chunked {
             Http1BodyFraming::Chunked
         } else if let Some(len) = content_length {
-            if len > MAX_HTTP1_BODY_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "response Content-Length exceeds maximum size",
-                ));
-            }
             if len == 0 {
                 Http1BodyFraming::Empty
             } else {
@@ -1552,7 +1544,6 @@ mod native {
         };
 
         let mut scratch = [0u8; HTTP1_READ_SCRATCH_BYTES];
-        let mut total_bytes = 0usize;
 
         match framing {
             Http1BodyFraming::Empty => true,
@@ -1653,24 +1644,6 @@ mod native {
                             }
                         }
                     }
-
-                    let Some(next_total) = total_bytes.checked_add(size) else {
-                        send_err(Http1BodyReadErr::Io(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "chunked response body exceeds maximum size",
-                        )))
-                        .await;
-                        return false;
-                    };
-                    if next_total > MAX_HTTP1_BODY_BYTES {
-                        send_err(Http1BodyReadErr::Io(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "chunked response body exceeds maximum size",
-                        )))
-                        .await;
-                        return false;
-                    }
-                    total_bytes = next_total;
 
                     let mut remaining = size;
                     while remaining > 0 {
@@ -1780,15 +1753,6 @@ mod native {
                         return false;
                     }
                 };
-                total_bytes = total_bytes.saturating_add(n);
-                if total_bytes > MAX_HTTP1_BODY_BYTES {
-                    send_err(Http1BodyReadErr::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "close-delimited response body exceeds maximum size",
-                    )))
-                    .await;
-                    return false;
-                }
                 if chunk_tx
                     .send(Ok(Bytes::copy_from_slice(&scratch[..n])))
                     .await

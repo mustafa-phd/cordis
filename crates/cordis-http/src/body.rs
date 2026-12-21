@@ -10,9 +10,10 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::config::HttpHeaders;
+use crate::config::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_SSE_EVENT_BYTES, HttpHeaders};
 use crate::error::HttpError;
-use crate::event_stream::{EventStream, parse_event_stream};
+use crate::event_stream::{EventStream, parse_event_stream_with_limit};
+use crate::multipart::MultipartForm;
 
 /// Boxed `Send` byte stream for streaming request/response bodies.
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
@@ -70,8 +71,12 @@ pub enum RequestBody {
     Text(String),
     /// Pre-serialized external HTTP `application/json` payload bytes (zero DOM allocation).
     Json(Bytes),
-    /// Single-use streaming body (never retried automatically).
-    Stream(Arc<Mutex<Option<BoxByteStream>>>),
+    /// Single-use streaming body (never retried automatically), with optional dynamic content-type
+    /// (e.g. `multipart/form-data; boundary=<token>`).
+    Stream {
+        stream: Arc<Mutex<Option<BoxByteStream>>>,
+        content_type: Option<String>,
+    },
 }
 
 impl Clone for RequestBody {
@@ -84,7 +89,13 @@ impl Clone for RequestBody {
             },
             Self::Text(s) => Self::Text(s.clone()),
             Self::Json(v) => Self::Json(v.clone()),
-            Self::Stream(s) => Self::Stream(Arc::clone(s)),
+            Self::Stream {
+                stream,
+                content_type,
+            } => Self::Stream {
+                stream: Arc::clone(stream),
+                content_type: content_type.clone(),
+            },
         }
     }
 }
@@ -100,7 +111,10 @@ impl fmt::Debug for RequestBody {
                 .finish(),
             Self::Text(s) => f.debug_tuple("RequestBody::Text").field(&s.len()).finish(),
             Self::Json(_) => f.write_str("RequestBody::Json(..)"),
-            Self::Stream(_) => f.write_str("RequestBody::Stream(..)"),
+            Self::Stream { content_type, .. } => f
+                .debug_struct("RequestBody::Stream")
+                .field("content_type", content_type)
+                .finish(),
         }
     }
 }
@@ -130,17 +144,58 @@ impl RequestBody {
         Ok(Self::Json(encode_json_bytes(value)?))
     }
 
+    /// Encodes a `serde::Serialize` struct, map, or sequence of `(key, value)` pairs as
+    /// `application/x-www-form-urlencoded` using `url::form_urlencoded`.
+    pub fn form<T: Serialize + ?Sized>(value: &T) -> Result<Self, HttpError> {
+        let encoded = encode_form_urlencoded(value)?;
+        Ok(Self::Bytes {
+            data: Bytes::from(encoded),
+            content_type: Some("application/x-www-form-urlencoded".to_owned()),
+        })
+    }
+
+    /// Encodes an iterator of `(key, value)` pairs as `application/x-www-form-urlencoded`.
+    pub fn form_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in pairs {
+            ser.append_pair(k.as_ref(), v.as_ref());
+        }
+        Self::Bytes {
+            data: Bytes::from(ser.finish()),
+            content_type: Some("application/x-www-form-urlencoded".to_owned()),
+        }
+    }
+
     /// Creates a single-use streaming body.
     pub fn stream<S>(stream: S) -> Self
     where
         S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
     {
-        Self::Stream(Arc::new(Mutex::new(Some(Box::pin(stream)))))
+        Self::Stream {
+            stream: Arc::new(Mutex::new(Some(Box::pin(stream)))),
+            content_type: None,
+        }
+    }
+
+    /// Creates a single-use streaming body with an associated default `Content-Type` header.
+    pub fn stream_with_content_type<S>(stream: S, content_type: impl Into<String>) -> Self
+    where
+        S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
+    {
+        Self::Stream {
+            stream: Arc::new(Mutex::new(Some(Box::pin(stream)))),
+            content_type: Some(content_type.into()),
+        }
     }
 
     /// Returns true if this body is a single-use stream.
     pub fn is_stream(&self) -> bool {
-        matches!(self, Self::Stream(_))
+        matches!(self, Self::Stream { .. })
     }
 
     /// Returns true if this body is empty.
@@ -156,7 +211,7 @@ impl RequestBody {
             Self::Bytes { data, .. } => Ok((None, data.clone())),
             Self::Text(s) => Ok((None, Bytes::copy_from_slice(s.as_bytes()))),
             Self::Json(bytes) => Ok((Some("application/json"), bytes.clone())),
-            Self::Stream(_) => Err(HttpError::config_error(
+            Self::Stream { .. } => Err(HttpError::config_error(
                 "cannot buffer a streaming RequestBody; consume via take_stream()",
             )),
         }
@@ -167,6 +222,7 @@ impl RequestBody {
         match self {
             Self::Bytes { content_type, .. } => content_type.as_deref(),
             Self::Json(_) => Some("application/json"),
+            Self::Stream { content_type, .. } => content_type.as_deref(),
             _ => None,
         }
     }
@@ -174,9 +230,17 @@ impl RequestBody {
     /// Takes the inner stream if this is a [`RequestBody::Stream`].
     pub fn take_stream(&self) -> Option<BoxByteStream> {
         match self {
-            Self::Stream(cell) => lock(cell).take(),
+            Self::Stream { stream: cell, .. } => lock(cell).take(),
             _ => None,
         }
+    }
+}
+
+impl From<MultipartForm> for RequestBody {
+    fn from(form: MultipartForm) -> Self {
+        let content_type = form.content_type();
+        let stream = form.into_stream();
+        Self::stream_with_content_type(stream, content_type)
     }
 }
 
@@ -219,11 +283,18 @@ enum ResponseBodyInner {
 /// HTTP response body supporting both buffered bytes and live streaming chunks.
 pub struct ResponseBody {
     inner: Mutex<ResponseBodyInner>,
+    /// Optional maximum byte limit enforced by [`Self::read_all`] (`None` = unlimited).
+    max_body_bytes: Option<usize>,
+    /// Optional declared `Content-Length` from response headers for O(1) pre-check in [`Self::read_all`].
+    declared_content_length: Option<u64>,
 }
 
 impl fmt::Debug for ResponseBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ResponseBody(..)")
+        f.debug_struct("ResponseBody")
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("declared_content_length", &self.declared_content_length)
+            .finish()
     }
 }
 
@@ -232,13 +303,19 @@ impl ResponseBody {
     pub fn empty() -> Self {
         Self {
             inner: Mutex::new(ResponseBodyInner::Buffered(Some(Bytes::new()))),
+            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
+            declared_content_length: Some(0),
         }
     }
 
     /// Creates a buffered response body from bytes.
     pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
+        let bytes = bytes.into();
+        let len = bytes.len() as u64;
         Self {
-            inner: Mutex::new(ResponseBodyInner::Buffered(Some(bytes.into()))),
+            inner: Mutex::new(ResponseBodyInner::Buffered(Some(bytes))),
+            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
+            declared_content_length: Some(len),
         }
     }
 
@@ -249,7 +326,32 @@ impl ResponseBody {
     {
         Self {
             inner: Mutex::new(ResponseBodyInner::Stream(Some(Box::pin(stream)))),
+            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
+            declared_content_length: None,
         }
+    }
+
+    /// Configures the maximum byte limit enforced by [`Self::read_all`]
+    /// (`None` or `Some(0)` disables the limit).
+    pub fn with_max_body_bytes(mut self, max_body_bytes: Option<usize>) -> Self {
+        self.max_body_bytes = max_body_bytes.filter(|&n| n > 0);
+        self
+    }
+
+    /// Updates the maximum byte limit enforced by [`Self::read_all`]
+    /// (`None` or `Some(0)` disables the limit).
+    pub fn set_max_body_bytes(&mut self, max_body_bytes: Option<usize>) {
+        self.max_body_bytes = max_body_bytes.filter(|&n| n > 0);
+    }
+
+    /// Updates the declared `Content-Length` hint used for O(1) overflow rejection in [`Self::read_all`].
+    pub(crate) fn set_declared_content_length(&mut self, content_length: Option<u64>) {
+        self.declared_content_length = content_length;
+    }
+
+    /// Returns the active [`Self::read_all`] byte limit, or `None` when disabled.
+    pub fn max_body_bytes(&self) -> Option<usize> {
+        self.max_body_bytes
     }
 
     /// Cancels and drops any unread stream or buffer.
@@ -279,13 +381,31 @@ impl ResponseBody {
         }
     }
 
-    /// Reads the entire response body into memory.
+    /// Reads the entire response body into memory, enforcing [`Self::max_body_bytes`] in O(1)
+    /// upfront (if `Content-Length` is known) and per chunk, cancelling the underlying stream
+    /// immediately on overflow.
     pub async fn read_all(&self) -> Result<Bytes, HttpError> {
+        if let (Some(limit), Some(declared)) = (self.max_body_bytes, self.declared_content_length)
+            && declared > limit as u64
+        {
+            self.cancel();
+            return Err(HttpError::decode_error(format!(
+                "response body exceeds maximum size of {limit} bytes"
+            )));
+        }
         let taken = {
             let mut guard = lock(&self.inner);
             match &mut *guard {
                 ResponseBodyInner::Buffered(b) => {
-                    return Ok(b.take().unwrap_or_default());
+                    let bytes = b.take().unwrap_or_default();
+                    if let Some(limit) = self.max_body_bytes
+                        && bytes.len() > limit
+                    {
+                        return Err(HttpError::decode_error(format!(
+                            "response body exceeds maximum size of {limit} bytes"
+                        )));
+                    }
+                    return Ok(bytes);
                 }
                 ResponseBodyInner::Stream(s) => s.take(),
             }
@@ -296,6 +416,14 @@ impl ResponseBody {
         let mut out = Vec::new();
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
+            if let Some(limit) = self.max_body_bytes
+                && out.len().saturating_add(bytes.len()) > limit
+            {
+                drop(stream);
+                return Err(HttpError::decode_error(format!(
+                    "response body exceeds maximum size of {limit} bytes"
+                )));
+            }
             out.extend_from_slice(&bytes);
         }
         Ok(Bytes::from(out))
@@ -310,6 +438,7 @@ pub struct HttpResponse {
     pub headers: HttpHeaders,
     pub body: ResponseBody,
     pub(crate) meta: Option<HttpRequestMeta>,
+    pub(crate) max_sse_event_bytes: Option<usize>,
 }
 
 impl fmt::Debug for HttpResponse {
@@ -319,6 +448,8 @@ impl fmt::Debug for HttpResponse {
             .field("status", &self.status)
             .field("status_text", &self.status_text)
             .field("headers", &self.headers)
+            .field("max_body_bytes", &self.body.max_body_bytes())
+            .field("max_sse_event_bytes", &self.max_sse_event_bytes)
             .finish()
     }
 }
@@ -333,6 +464,7 @@ impl HttpResponse {
             headers: HttpHeaders::new(),
             body: ResponseBody::from_bytes(body),
             meta: None,
+            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
         }
     }
 
@@ -345,6 +477,7 @@ impl HttpResponse {
             headers: HttpHeaders::new(),
             body: ResponseBody::empty(),
             meta: None,
+            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
         }
     }
 
@@ -358,13 +491,17 @@ impl HttpResponse {
     where
         S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
     {
+        let content_length = parse_content_length_header(&headers);
+        let mut body = ResponseBody::from_stream(stream);
+        body.set_declared_content_length(content_length);
         Self {
             url: String::new(),
             status,
             status_text: status_text.into(),
             headers,
-            body: ResponseBody::from_stream(stream),
+            body,
             meta: None,
+            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
         }
     }
 
@@ -377,13 +514,44 @@ impl HttpResponse {
     /// Sets a response header.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.set(name, value);
+        if let Some(cl) = parse_content_length_header(&self.headers) {
+            self.body.set_declared_content_length(Some(cl));
+        }
         self
     }
 
     /// Sets the full response header map.
     pub fn with_headers(mut self, headers: HttpHeaders) -> Self {
         self.headers = headers;
+        if let Some(cl) = parse_content_length_header(&self.headers) {
+            self.body.set_declared_content_length(Some(cl));
+        }
         self
+    }
+
+    /// Configures the maximum buffered response body size (`None` or `Some(0)` disables).
+    pub fn with_max_body_bytes(mut self, max_body_bytes: Option<usize>) -> Self {
+        self.body.set_max_body_bytes(max_body_bytes);
+        self
+    }
+
+    /// Configures the maximum SSE event/line buffer size (`None` or `Some(0)` disables).
+    pub fn with_max_sse_event_bytes(mut self, max_sse_event_bytes: Option<usize>) -> Self {
+        self.max_sse_event_bytes = max_sse_event_bytes.filter(|&n| n > 0);
+        self
+    }
+
+    /// Propagates resolved consumer-layer body and SSE limits onto this response.
+    pub(crate) fn apply_consumer_limits(
+        &mut self,
+        max_body_bytes: Option<usize>,
+        max_sse_event_bytes: Option<usize>,
+    ) {
+        self.body.set_max_body_bytes(max_body_bytes);
+        if let Some(cl) = parse_content_length_header(&self.headers) {
+            self.body.set_declared_content_length(Some(cl));
+        }
+        self.max_sse_event_bytes = max_sse_event_bytes.filter(|&n| n > 0);
     }
 
     /// Reads the response body as raw bytes.
@@ -418,13 +586,21 @@ impl HttpResponse {
 
     /// Consumes the response body as a parsed WHATWG Server-Sent Events stream.
     pub fn event_stream(&self) -> EventStream {
-        parse_event_stream(self.body.into_stream())
+        parse_event_stream_with_limit(self.body.into_stream(), self.max_sse_event_bytes)
     }
 
     /// Cancels any unread response body stream.
     pub fn cancel(&self) {
         self.body.cancel();
     }
+}
+
+fn parse_content_length_header(headers: &HttpHeaders) -> Option<u64> {
+    let raw = headers.get("content-length")?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
 }
 
 /// Decoded response value produced by shorthand methods when using default or built-in decoders.
@@ -528,6 +704,672 @@ impl DecodedValue {
                 "expected event-stream response, got {other:?}"
             ))),
         }
+    }
+}
+
+#[derive(Debug)]
+struct FormSerError(String);
+
+impl fmt::Display for FormSerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FormSerError {}
+
+impl serde::ser::Error for FormSerError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+/// Encodes a `serde::Serialize` struct, map, or sequence of `(key, value)` pairs into
+/// `application/x-www-form-urlencoded` bytes using `url::form_urlencoded`.
+fn encode_form_urlencoded<T: Serialize + ?Sized>(value: &T) -> Result<String, HttpError> {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    value
+        .serialize(FormTopLevelSerializer { ser: &mut ser })
+        .map_err(|e| HttpError::config_error(format!("form encode failed: {e}")))?;
+    Ok(ser.finish())
+}
+
+struct FormTopLevelSerializer<'a> {
+    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+}
+
+impl<'a> serde::Serializer for FormTopLevelSerializer<'a> {
+    type Ok = ();
+    type Error = FormSerError;
+    type SerializeSeq = FormSeqSerializer<'a>;
+    type SerializeTuple = FormSeqSerializer<'a>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), FormSerError>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), FormSerError>;
+    type SerializeMap = FormMapSerializer<'a>;
+    type SerializeStruct = FormStructSerializer<'a>;
+    type SerializeStructVariant = serde::ser::Impossible<(), FormSerError>;
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Ok(FormSeqSerializer { ser: self.ser })
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Ok(FormSeqSerializer { ser: self.ser })
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Ok(FormMapSerializer {
+            ser: self.ser,
+            pending_key: None,
+        })
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Ok(FormStructSerializer { ser: self.ser })
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(FormSerError(
+            "top-level form value must be a struct, map, or pair sequence".into(),
+        ))
+    }
+}
+
+struct FormStructSerializer<'a> {
+    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+}
+
+impl serde::ser::SerializeStruct for FormStructSerializer<'_> {
+    type Ok = ();
+    type Error = FormSerError;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        if let Some(val) = value.serialize(FormScalarSerializer)? {
+            self.ser.append_pair(key, &val);
+        }
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+struct FormMapSerializer<'a> {
+    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+    pending_key: Option<String>,
+}
+
+impl serde::ser::SerializeMap for FormMapSerializer<'_> {
+    type Ok = ();
+    type Error = FormSerError;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
+        self.pending_key = key.serialize(FormScalarSerializer)?;
+        Ok(())
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        let Some(key) = self.pending_key.take() else {
+            return Err(FormSerError("missing form map key".into()));
+        };
+        if let Some(val) = value.serialize(FormScalarSerializer)? {
+            self.ser.append_pair(&key, &val);
+        }
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+struct FormSeqSerializer<'a> {
+    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+}
+
+impl serde::ser::SerializeSeq for FormSeqSerializer<'_> {
+    type Ok = ();
+    type Error = FormSerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        value.serialize(FormPairSerializer { ser: self.ser })
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTuple for FormSeqSerializer<'_> {
+    type Ok = ();
+    type Error = FormSerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        value.serialize(FormPairSerializer { ser: self.ser })
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+struct FormPairSerializer<'a> {
+    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+}
+
+impl<'a> serde::Serializer for FormPairSerializer<'a> {
+    type Ok = ();
+    type Error = FormSerError;
+    type SerializeSeq = serde::ser::Impossible<(), FormSerError>;
+    type SerializeTuple = FormTuplePairSerializer<'a>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), FormSerError>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), FormSerError>;
+    type SerializeMap = serde::ser::Impossible<(), FormSerError>;
+    type SerializeStruct = serde::ser::Impossible<(), FormSerError>;
+    type SerializeStructVariant = serde::ser::Impossible<(), FormSerError>;
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        if len != 2 {
+            return Err(FormSerError(
+                "form sequence elements must be 2-element (key, value) tuples".into(),
+            ));
+        }
+        Ok(FormTuplePairSerializer {
+            ser: self.ser,
+            key: None,
+            value: None,
+            index: 0,
+        })
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(FormSerError(
+            "form sequence elements must be (key, value) pairs".into(),
+        ))
+    }
+}
+
+struct FormTuplePairSerializer<'a> {
+    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+    key: Option<String>,
+    value: Option<String>,
+    index: usize,
+}
+
+impl serde::ser::SerializeTuple for FormTuplePairSerializer<'_> {
+    type Ok = ();
+    type Error = FormSerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        match self.index {
+            0 => self.key = value.serialize(FormScalarSerializer)?,
+            1 => self.value = value.serialize(FormScalarSerializer)?,
+            _ => {
+                return Err(FormSerError(
+                    "form sequence tuple must have exactly 2 elements".into(),
+                ));
+            }
+        }
+        self.index += 1;
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        if let (Some(k), Some(v)) = (self.key, self.value) {
+            self.ser.append_pair(&k, &v);
+        }
+        Ok(())
+    }
+}
+
+struct FormScalarSerializer;
+
+impl serde::Serializer for FormScalarSerializer {
+    type Ok = Option<String>;
+    type Error = FormSerError;
+    type SerializeSeq = serde::ser::Impossible<Self::Ok, FormSerError>;
+    type SerializeTuple = serde::ser::Impossible<Self::Ok, FormSerError>;
+    type SerializeTupleStruct = serde::ser::Impossible<Self::Ok, FormSerError>;
+    type SerializeTupleVariant = serde::ser::Impossible<Self::Ok, FormSerError>;
+    type SerializeMap = serde::ser::Impossible<Self::Ok, FormSerError>;
+    type SerializeStruct = serde::ser::Impossible<Self::Ok, FormSerError>;
+    type SerializeStructVariant = serde::ser::Impossible<Self::Ok, FormSerError>;
+
+    fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(if v { "true" } else { "false" }.to_owned()))
+    }
+    fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_string()))
+    }
+    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(v.to_owned()))
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+        let s = std::str::from_utf8(v)
+            .map_err(|_| FormSerError("form field bytes must be valid UTF-8".into()))?;
+        Ok(Some(s.to_owned()))
+    }
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        Ok(None)
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        Ok(None)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+        Ok(None)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        Ok(Some(variant.to_owned()))
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(FormSerError(
+            "nested variant values are not supported in form-urlencoded".into(),
+        ))
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Err(FormSerError(
+            "nested sequences are not supported in form-urlencoded".into(),
+        ))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(FormSerError(
+            "nested tuples are not supported in form-urlencoded".into(),
+        ))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(FormSerError(
+            "nested tuple structs are not supported in form-urlencoded".into(),
+        ))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(FormSerError(
+            "nested tuple variants are not supported in form-urlencoded".into(),
+        ))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Err(FormSerError(
+            "nested maps are not supported in form-urlencoded".into(),
+        ))
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Err(FormSerError(
+            "nested structs are not supported in form-urlencoded".into(),
+        ))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(FormSerError(
+            "nested struct variants are not supported in form-urlencoded".into(),
+        ))
     }
 }
 

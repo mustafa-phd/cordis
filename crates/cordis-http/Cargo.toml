@@ -32,14 +32,13 @@ ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 sonic-rs = "0.5"
-tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "sync", "time"] }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]
 serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 
 [lints]

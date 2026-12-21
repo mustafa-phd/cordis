@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 
+use crate::config::DEFAULT_MAX_SSE_EVENT_BYTES;
 use crate::error::HttpError;
 
 /// An event of a `text/event-stream` response.
@@ -35,7 +36,7 @@ pub struct ServerSentEvent {
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<ServerSentEvent, HttpError>> + Send>>;
 
 /// Incremental WHATWG Server-Sent Events parser state machine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SseParser {
     /// Leftover incomplete UTF-8 bytes from the previous chunk (at most 3 bytes).
     utf8_pending: Vec<u8>,
@@ -51,18 +52,62 @@ struct SseParser {
     id: String,
     retry: Option<u64>,
     ready: VecDeque<ServerSentEvent>,
+    /// Optional maximum byte size for buffered lines and events (`None` disables the limit).
+    max_event_bytes: Option<usize>,
+}
+
+impl Default for SseParser {
+    fn default() -> Self {
+        Self::with_limit(Some(DEFAULT_MAX_SSE_EVENT_BYTES))
+    }
 }
 
 impl SseParser {
-    fn feed(&mut self, chunk: &[u8]) {
+    fn with_limit(max_event_bytes: Option<usize>) -> Self {
+        Self {
+            utf8_pending: Vec::new(),
+            bom_checked: false,
+            pending_line: String::new(),
+            skip_lf: false,
+            event: String::new(),
+            data: String::new(),
+            has_data: false,
+            id: String::new(),
+            retry: None,
+            ready: VecDeque::new(),
+            max_event_bytes: max_event_bytes.filter(|&n| n > 0),
+        }
+    }
+
+    #[inline]
+    fn check_limit(&self, projected_bytes: usize) -> Result<(), HttpError> {
+        if let Some(limit) = self.max_event_bytes
+            && projected_bytes > limit
+        {
+            return Err(HttpError::decode_error(format!(
+                "SSE event exceeds maximum size of {limit} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn buffered_event_bytes(&self) -> usize {
+        self.event
+            .len()
+            .saturating_add(self.data.len())
+            .saturating_add(self.id.len())
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
         if chunk.is_empty() {
-            return;
+            return Ok(());
         }
         let decoded = self.decode_utf8_stream(chunk);
         if decoded.is_empty() {
-            return;
+            return Ok(());
         }
-        self.process_str(&decoded);
+        self.process_str(&decoded)
     }
 
     fn decode_utf8_stream(&mut self, chunk: &[u8]) -> String {
@@ -135,7 +180,7 @@ impl SseParser {
         out
     }
 
-    fn process_str(&mut self, mut chunk: &str) {
+    fn process_str(&mut self, mut chunk: &str) -> Result<(), HttpError> {
         if self.skip_lf {
             if let Some(rest) = chunk.strip_prefix('\n') {
                 chunk = rest;
@@ -148,9 +193,11 @@ impl SseParser {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'\r' {
-                self.pending_line.push_str(&chunk[start..i]);
+                let seg = &chunk[start..i];
+                self.check_limit(self.pending_line.len().saturating_add(seg.len()))?;
+                self.pending_line.push_str(seg);
                 let line = std::mem::take(&mut self.pending_line);
-                self.process_line(&line);
+                self.process_line(&line)?;
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                     i += 2;
                 } else {
@@ -161,9 +208,11 @@ impl SseParser {
                 }
                 start = i;
             } else if bytes[i] == b'\n' {
-                self.pending_line.push_str(&chunk[start..i]);
+                let seg = &chunk[start..i];
+                self.check_limit(self.pending_line.len().saturating_add(seg.len()))?;
+                self.pending_line.push_str(seg);
                 let line = std::mem::take(&mut self.pending_line);
-                self.process_line(&line);
+                self.process_line(&line)?;
                 i += 1;
                 start = i;
             } else {
@@ -172,11 +221,14 @@ impl SseParser {
         }
 
         if start < chunk.len() {
-            self.pending_line.push_str(&chunk[start..]);
+            let seg = &chunk[start..];
+            self.check_limit(self.pending_line.len().saturating_add(seg.len()))?;
+            self.pending_line.push_str(seg);
         }
+        Ok(())
     }
 
-    fn process_line(&mut self, line: &str) {
+    fn process_line(&mut self, line: &str) -> Result<(), HttpError> {
         if line.is_empty() {
             if self.has_data {
                 let event = if self.event.is_empty() {
@@ -196,11 +248,11 @@ impl SseParser {
             self.data.clear();
             self.has_data = false;
             self.retry = None;
-            return;
+            return Ok(());
         }
 
         if line.starts_with(':') {
-            return;
+            return Ok(());
         }
 
         let (field, raw_value) = match line.find(':') {
@@ -211,9 +263,17 @@ impl SseParser {
 
         match field {
             "event" => {
+                let projected = value
+                    .len()
+                    .saturating_add(self.data.len())
+                    .saturating_add(self.id.len());
+                self.check_limit(projected)?;
                 self.event = value.to_owned();
             }
             "data" => {
+                let extra = usize::from(self.has_data).saturating_add(value.len());
+                let projected = self.buffered_event_bytes().saturating_add(extra);
+                self.check_limit(projected)?;
                 if self.has_data {
                     self.data.push('\n');
                 }
@@ -222,6 +282,12 @@ impl SseParser {
             }
             "id" => {
                 if !value.contains('\0') {
+                    let projected = self
+                        .event
+                        .len()
+                        .saturating_add(self.data.len())
+                        .saturating_add(value.len());
+                    self.check_limit(projected)?;
                     self.id = value.to_owned();
                 }
             }
@@ -232,12 +298,14 @@ impl SseParser {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
 struct ParsedEventStream<S> {
     inner: Pin<Box<S>>,
     parser: SseParser,
+    pending_error: Option<HttpError>,
     done: bool,
 }
 
@@ -251,6 +319,10 @@ where
         loop {
             if let Some(ev) = self.parser.ready.pop_front() {
                 return Poll::Ready(Some(Ok(ev)));
+            }
+            if let Some(err) = self.pending_error.take() {
+                self.done = true;
+                return Poll::Ready(Some(Err(err)));
             }
             if self.done {
                 return Poll::Ready(None);
@@ -266,23 +338,38 @@ where
                     return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(Some(Ok(bytes))) => {
-                    self.parser.feed(&bytes);
+                    if let Err(err) = self.parser.feed(&bytes) {
+                        self.pending_error = Some(err);
+                    }
                 }
             }
         }
     }
 }
 
-/// Parses a byte stream of a `text/event-stream` body into a stream of [`ServerSentEvent`]s.
+/// Parses a byte stream of a `text/event-stream` body into a stream of [`ServerSentEvent`]s
+/// using the default per-event byte limit ([`DEFAULT_MAX_SSE_EVENT_BYTES`]).
 ///
 /// Dropping the returned stream drops (and cancels) the underlying byte stream.
 pub fn parse_event_stream<S>(body: S) -> EventStream
 where
     S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
 {
+    parse_event_stream_with_limit(body, Some(DEFAULT_MAX_SSE_EVENT_BYTES))
+}
+
+/// Parses a byte stream of a `text/event-stream` body into a stream of [`ServerSentEvent`]s
+/// with an explicit per-line/per-event byte limit (`None` or `Some(0)` disables the limit).
+///
+/// Dropping the returned stream drops (and cancels) the underlying byte stream.
+pub fn parse_event_stream_with_limit<S>(body: S, max_event_bytes: Option<usize>) -> EventStream
+where
+    S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
+{
     Box::pin(ParsedEventStream {
         inner: Box::pin(body),
-        parser: SseParser::default(),
+        parser: SseParser::with_limit(max_event_bytes),
+        pending_error: None,
         done: false,
     })
 }
