@@ -1,7 +1,12 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 
-use cordis_ssr::RenderOptions;
+use cordis_ssr::{
+    ClientDirective, RenderOptions, write_escaped_attr, write_escaped_script_json,
+    write_escaped_style, write_escaped_template, write_escaped_text,
+    write_island_open_with_encoded_props,
+};
 use futures_util::future::BoxFuture;
 
 use crate::error::TemplateError;
@@ -105,6 +110,22 @@ pub(super) enum RenderSink<'a> {
 
 impl RenderSink<'_> {
     #[inline]
+    fn target_buf(&mut self) -> &mut String {
+        match self {
+            Self::Direct(out) => out,
+            Self::Segments(segments) => {
+                if !matches!(segments.last(), Some(OutputSegment::Ready(_))) {
+                    segments.push(OutputSegment::Ready(String::new()));
+                }
+                match segments.last_mut() {
+                    Some(OutputSegment::Ready(buf)) => buf,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub(super) fn push_str(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -113,6 +134,56 @@ impl RenderSink<'_> {
             Self::Direct(out) => out.push_str(text),
             Self::Segments(segments) => push_ready(segments, text),
         }
+    }
+
+    #[inline]
+    pub(super) fn push_escaped_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        write_escaped_text(text, self.target_buf());
+    }
+
+    #[inline]
+    pub(super) fn push_escaped_attr(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        write_escaped_attr(text, self.target_buf());
+    }
+
+    #[inline]
+    pub(super) fn push_escaped_style(&mut self, css: &str) {
+        if css.is_empty() {
+            return;
+        }
+        write_escaped_style(css, self.target_buf());
+    }
+
+    #[inline]
+    pub(super) fn push_escaped_template(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        write_escaped_template(text, self.target_buf());
+    }
+
+    #[inline]
+    pub(super) fn push_escaped_script_json(&mut self, json: &str) {
+        if json.is_empty() {
+            return;
+        }
+        write_escaped_script_json(json, self.target_buf());
+    }
+
+    #[inline]
+    pub(super) fn push_island_open(
+        &mut self,
+        name: &str,
+        encoded_props: &str,
+        directive: Option<&ClientDirective>,
+    ) {
+        write_island_open_with_encoded_props(name, encoded_props, directive, self.target_buf());
     }
 
     pub(super) fn push_pending(
@@ -130,6 +201,14 @@ impl RenderSink<'_> {
                 Ok(())
             }
         }
+    }
+}
+
+impl fmt::Write for RenderSink<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
     }
 }
 
