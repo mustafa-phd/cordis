@@ -21,7 +21,9 @@ use ntex::web::{self, App, HttpRequest, HttpResponse};
 use ntex::SharedCfg;
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use cordis_core::{Context, CoreError, Disposable, EffectOutput, EventOptions, Service};
+use cordis_core::{
+    Context, CoreError, Disposable, EffectOutput, EventOptions, Service, ValidationError,
+};
 
 use crate::body::{
     generate_request_id, BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request,
@@ -30,7 +32,7 @@ use crate::body::{
 use crate::compression::{
     apply_compression_headers, compress_bytes_async, compress_stream, select_compression,
 };
-use crate::error::{HttpError, ServerError};
+use crate::error::{default_status_message, HttpError, ServerError};
 use crate::events::{
     ServerErrorEvent, ServerErrorPayload, ServerRequestEvent, ServerRequestPayload,
     ServerRouteCheckEvent, ServerRouteCheckPayload, ServerRouteRequestEvent,
@@ -38,11 +40,14 @@ use crate::events::{
 };
 use crate::health::{encode_health_report, HealthIndicatorFn, HealthRegistry};
 use crate::listen::{bind_port_range, BindError};
+use crate::openapi::{build_openapi_document_bytes, OpenApiInfo};
 use crate::protocol::{
-    ForceCloseConnections, HealthReport, HealthStatus, RouteDescriptor, RouteKind, RouteOptions,
-    RoutePatternDescriptor, SecurityHeadersConfig, ServerConfig, ServerIntercept, WsAcceptOptions,
+    ErrorFormat, ForceCloseConnections, HealthReport, HealthStatus, ProblemDetails,
+    RouteDescriptor, RouteKind, RouteOptions, RoutePatternDescriptor, SecurityHeadersConfig,
+    ServerConfig, ServerIntercept, WsAcceptOptions,
 };
 use crate::route::{is_encoded, CompiledRoute, RouteIndex, RouteMatch, RouteParams, RoutePath};
+use crate::schema::{CompiledRouteSchema, RouteSchema};
 use crate::wasm::{decode_response_envelope, encode_request_envelope, WasmPluginHandler};
 use crate::websocket::{
     accept_ntex_websocket_with_shutdown, write_upgrade_rejection, ServerWebSocket, WsConfig,
@@ -50,6 +55,7 @@ use crate::websocket::{
 
 static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_FALLBACK_HANDLER_ID: AtomicU64 = AtomicU64::new(1);
 
 const WS_CLIENT_SHARDS: usize = 16;
 
@@ -242,6 +248,183 @@ pub type HttpMiddleware = Arc<
         + 'static,
 >;
 
+/// Custom `404 Not Found` fallback handler callback.
+pub type NotFoundHandler = Arc<
+    dyn Fn(Request, Response) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Custom `405 Method Not Allowed` fallback handler callback receiving the allowed HTTP methods.
+pub type MethodNotAllowedHandler = Arc<
+    dyn Fn(
+            Request,
+            Response,
+            Vec<String>,
+        ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Custom error handler callback registered via [`Server::set_error_handler`].
+pub type ErrorHandler = Arc<
+    dyn Fn(ServerError, Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Scoped `pre_handler` lifecycle hook invoked outer-to-inner after route matching and
+/// `server/route-check`, and before schema validation and the route handler.
+///
+/// Returning `Ok(Some(resp))` or claiming `res` short-circuits the remaining hooks and handler.
+pub type PreHandlerHook = Arc<
+    dyn Fn(Request, Response) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Scoped `on_send` lifecycle hook invoked after the handler produces a response and
+/// before `build_ntex_response` compression and wire finalization.
+pub type OnSendHook = Arc<
+    dyn Fn(Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Metadata passed to scoped `on_response` lifecycle hooks after response finalization.
+#[derive(Debug, Clone)]
+pub struct ResponseHookInfo {
+    pub req_id: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub latency: Duration,
+    pub route: Option<Arc<RouteDescriptor>>,
+}
+
+/// Scoped `on_response` lifecycle hook invoked after response finalization with status and latency.
+pub type OnResponseHook =
+    Arc<dyn Fn(ResponseHookInfo) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
+
+/// Scoped `on_error` lifecycle hook invoked when a route fails with [`ServerError`].
+///
+/// If the hook leaves `res` unclaimed, execution falls through to remaining `on_error` hooks
+/// and then to `ServerErrorEvent`.
+pub type OnErrorHook = Arc<
+    dyn Fn(ServerError, Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Builder collecting scoped lifecycle hooks (`pre_handler`, `on_send`, `on_response`, `on_error`)
+/// for a [`RouteGroup`] or individual route.
+#[derive(Clone, Default)]
+pub struct RouteHooks {
+    pre_handler: Vec<PreHandlerHook>,
+    on_send: Vec<OnSendHook>,
+    on_response: Vec<OnResponseHook>,
+    on_error: Vec<OnErrorHook>,
+}
+
+impl RouteHooks {
+    /// Creates an empty [`RouteHooks`] collection.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a `pre_handler` hook (runs outer-to-inner; can short-circuit).
+    pub fn pre_handler<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(
+                Request,
+                Response,
+            ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.pre_handler.push(Arc::new(hook));
+        self
+    }
+
+    /// Appends an `on_send` hook (runs before compression/finalization).
+    pub fn on_send<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on_send.push(Arc::new(hook));
+        self
+    }
+
+    /// Appends an `on_response` hook (runs after response finalization).
+    pub fn on_response<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(ResponseHookInfo) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    {
+        self.on_response.push(Arc::new(hook));
+        self
+    }
+
+    /// Appends an `on_error` hook (runs on route [`ServerError`] before `ServerErrorEvent`).
+    pub fn on_error<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(ServerError, Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on_error.push(Arc::new(hook));
+        self
+    }
+
+    /// Appends all hooks from `inner` after `self` (preserving outer-to-inner order).
+    pub fn extend_from(&mut self, inner: &RouteHooks) {
+        self.pre_handler.extend(inner.pre_handler.iter().cloned());
+        self.on_send.extend(inner.on_send.iter().cloned());
+        self.on_response.extend(inner.on_response.iter().cloned());
+        self.on_error.extend(inner.on_error.iter().cloned());
+    }
+
+    /// Returns `true` if no lifecycle hooks are registered.
+    pub fn is_empty(&self) -> bool {
+        self.pre_handler.is_empty()
+            && self.on_send.is_empty()
+            && self.on_response.is_empty()
+            && self.on_error.is_empty()
+    }
+
+    /// Precompiles into `Option<Arc<CompiledHooks>>` (`None` when empty for zero runtime overhead).
+    pub fn compile(self) -> Option<Arc<CompiledHooks>> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(Arc::new(CompiledHooks {
+                pre_handler: self.pre_handler,
+                on_send: self.on_send,
+                on_response: self.on_response,
+                on_error: self.on_error,
+            }))
+        }
+    }
+}
+
+/// Immutable precompiled lifecycle hooks stored on [`HttpRoute`] (`O(1)` lookup, zero overhead when `None`).
+pub struct CompiledHooks {
+    pub(crate) pre_handler: Vec<PreHandlerHook>,
+    pub(crate) on_send: Vec<OnSendHook>,
+    pub(crate) on_response: Vec<OnResponseHook>,
+    pub(crate) on_error: Vec<OnErrorHook>,
+}
+
 /// Callback invoked by a WebSocket route handler to accept the upgrade handshake.
 pub type WsAcceptFn = Arc<
     dyn Fn() -> BoxFuture<'static, Result<ServerWebSocket, ServerError>> + Send + Sync + 'static,
@@ -279,6 +462,8 @@ pub struct HttpRoute {
     descriptor: Arc<RouteDescriptor>,
     compiled: CompiledRoute,
     callback: HttpMiddleware,
+    hooks: Option<Arc<CompiledHooks>>,
+    compiled_schema: Option<Arc<CompiledRouteSchema>>,
     disposable: Mutex<Option<Disposable>>,
 }
 
@@ -428,6 +613,9 @@ struct ServerState {
     ws_shutdown: Arc<Notify>,
     active_heartbeats: Arc<AtomicUsize>,
     health_registry: Arc<HealthRegistry>,
+    not_found_handlers: RwLock<Vec<(u64, NotFoundHandler)>>,
+    method_not_allowed_handlers: RwLock<Vec<(u64, MethodNotAllowedHandler)>>,
+    openapi_cache: RwLock<Option<(u64, OpenApiInfo, Vec<u8>)>>,
 }
 
 /// Resolves the `ntex` worker count from [`ServerConfig::workers`]:
@@ -585,7 +773,27 @@ impl ServerState {
         )
     }
 
+    fn active_not_found_handler(&self) -> Option<NotFoundHandler> {
+        self.not_found_handlers
+            .read()
+            .unwrap()
+            .last()
+            .map(|(_, h)| Arc::clone(h))
+    }
+
+    fn active_method_not_allowed_handler(&self) -> Option<MethodNotAllowedHandler> {
+        self.method_not_allowed_handlers
+            .read()
+            .unwrap()
+            .last()
+            .map(|(_, h)| Arc::clone(h))
+    }
+
     fn map_error(&self, req: &Request, error: &ServerError) -> (HttpResponseData, u16, String) {
+        if self.config.error_format == ErrorFormat::ProblemDetails {
+            return self.map_error_problem_details(req, error);
+        }
+
         #[derive(serde::Serialize)]
         struct ValidationErrorBody<'a> {
             issues: &'a [cordis_core::ValidationIssue],
@@ -655,6 +863,80 @@ impl ServerState {
                     },
                 )
                 .unwrap_or_else(|_| HttpResponseData::empty(500));
+                (resp, 1011, "Internal Error".to_owned())
+            }
+        }
+    }
+
+    fn map_error_problem_details(
+        &self,
+        req: &Request,
+        error: &ServerError,
+    ) -> (HttpResponseData, u16, String) {
+        match error {
+            ServerError::Validation(err) => {
+                let problem = ProblemDetails::new(422, default_status_message(422))
+                    .with_detail("Request validation failed")
+                    .with_instance(req.path())
+                    .with_code("VALIDATION_ERROR")
+                    .with_issues(err.issues.clone());
+                let resp = HttpResponseData::problem_json(&problem)
+                    .unwrap_or_else(|_| HttpResponseData::empty(422));
+                (resp, 1008, "Policy Violation".to_owned())
+            }
+            ServerError::Http(err) => {
+                if err.status >= 500 {
+                    self.log_structured_error(&ErrorLogEntry {
+                        req_id: req.id().to_owned(),
+                        method: req.method().to_owned(),
+                        path: req.path().to_owned(),
+                        status: err.status,
+                        message: err.to_string(),
+                    });
+                }
+                let mut problem =
+                    ProblemDetails::new(err.status, default_status_message(err.status))
+                        .with_instance(req.path());
+                // Never leak internal error details on 500 ProblemDetails.
+                if err.status != 500 {
+                    problem = problem.with_detail(err.message.clone());
+                    if let Some(ref code) = err.code {
+                        problem = problem.with_code(code.clone());
+                    }
+                }
+                let mut resp = HttpResponseData::problem_json(&problem)
+                    .unwrap_or_else(|_| HttpResponseData::empty(err.status));
+                if err
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                {
+                    resp.headers.delete("content-type");
+                }
+                for (k, v) in &err.headers {
+                    resp.headers.append(k.clone(), v.clone());
+                }
+                let ws_code = if err.status >= 500 { 1011 } else { 1008 };
+                let ws_reason = if err.status == 500 {
+                    "Internal Error".to_owned()
+                } else {
+                    err.to_string()
+                };
+                (resp, ws_code, ws_reason)
+            }
+            other => {
+                self.log_structured_error(&ErrorLogEntry {
+                    req_id: req.id().to_owned(),
+                    method: req.method().to_owned(),
+                    path: req.path().to_owned(),
+                    status: 500,
+                    message: other.to_string(),
+                });
+                // Never leak internal error details on 500 ProblemDetails.
+                let problem =
+                    ProblemDetails::new(500, "Internal Server Error").with_instance(req.path());
+                let resp = HttpResponseData::problem_json(&problem)
+                    .unwrap_or_else(|_| HttpResponseData::empty(500));
                 (resp, 1011, "Internal Error".to_owned())
             }
         }
@@ -733,6 +1015,9 @@ impl Server {
             ws_shutdown: Arc::new(Notify::new()),
             active_heartbeats: Arc::new(AtomicUsize::new(0)),
             health_registry: Arc::new(HealthRegistry::new()),
+            not_found_handlers: RwLock::new(Vec::new()),
+            method_not_allowed_handlers: RwLock::new(Vec::new()),
+            openapi_cache: RwLock::new(None),
         });
 
         let server = Self {
@@ -833,7 +1118,24 @@ impl Server {
                     }
 
                     if methods.is_empty() && !asterisk {
-                        payload.res.set_status(404);
+                        if let Some(handler) = state.active_not_found_handler() {
+                            match handler(payload.req.clone(), payload.res.clone()).await {
+                                Ok(Some(resp_data)) => payload.res.apply(resp_data),
+                                Ok(None) => {}
+                                Err(err) => return Ok(Err(err)),
+                            }
+                        }
+                        if !payload.res.claimed() {
+                            if state.config.error_format == ErrorFormat::ProblemDetails {
+                                let problem = ProblemDetails::new(404, default_status_message(404))
+                                    .with_instance(payload.req.path());
+                                if payload.res.problem_json(&problem).is_err() {
+                                    payload.res.set_status(404);
+                                }
+                            } else {
+                                payload.res.set_status(404);
+                            }
+                        }
                     } else {
                         let allow = if asterisk {
                             "*".to_owned()
@@ -842,10 +1144,43 @@ impl Server {
                         };
                         if payload.req.method() == "OPTIONS" {
                             payload.res.set_status(204);
+                            payload.res.set_header("allow", allow);
                         } else {
-                            payload.res.set_status(405);
+                            payload.res.set_header("allow", allow.clone());
+                            if let Some(handler) = state.active_method_not_allowed_handler() {
+                                let allowed_list = if asterisk {
+                                    vec!["*".to_owned()]
+                                } else {
+                                    methods
+                                };
+                                match handler(
+                                    payload.req.clone(),
+                                    payload.res.clone(),
+                                    allowed_list,
+                                )
+                                .await
+                                {
+                                    Ok(Some(resp_data)) => payload.res.apply(resp_data),
+                                    Ok(None) => {}
+                                    Err(err) => return Ok(Err(err)),
+                                }
+                            }
+                            if !payload.res.with_headers(|h| h.has("allow")) {
+                                payload.res.set_header("allow", allow);
+                            }
+                            if !payload.res.claimed() {
+                                if state.config.error_format == ErrorFormat::ProblemDetails {
+                                    let problem =
+                                        ProblemDetails::new(405, default_status_message(405))
+                                            .with_instance(payload.req.path());
+                                    if payload.res.problem_json(&problem).is_err() {
+                                        payload.res.set_status(405);
+                                    }
+                                } else {
+                                    payload.res.set_status(405);
+                                }
+                            }
                         }
-                        payload.res.set_header("allow", allow);
                     }
 
                     Ok(Ok(()))
@@ -1124,6 +1459,146 @@ impl Server {
         )
     }
 
+    /// Registers an O(1) fiber-scoped custom `404 Not Found` fallback handler.
+    ///
+    /// If the handler leaves `res` unclaimed, the server falls back to the default `404` response.
+    /// Any [`ServerError`] returned by the handler is forwarded to `ServerErrorEvent`.
+    pub fn set_not_found_handler<F>(
+        &self,
+        ctx: &Context,
+        handler: F,
+    ) -> Result<Disposable, CoreError>
+    where
+        F: Fn(
+                Request,
+                Response,
+            ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let cb: NotFoundHandler = Arc::new(handler);
+        let state_add = Arc::clone(&self.state);
+        ctx.effect(
+            move || {
+                let id = NEXT_FALLBACK_HANDLER_ID.fetch_add(1, Ordering::Relaxed);
+                state_add
+                    .not_found_handlers
+                    .write()
+                    .unwrap()
+                    .push((id, Arc::clone(&cb)));
+                let state_rm = Arc::clone(&state_add);
+                Ok(EffectOutput::sync(move || {
+                    state_rm
+                        .not_found_handlers
+                        .write()
+                        .unwrap()
+                        .retain(|(entry_id, _)| *entry_id != id);
+                    Ok(())
+                }))
+            },
+            Some("ctx.std.server.not_found"),
+        )
+    }
+
+    /// Registers an O(1) fiber-scoped custom `405 Method Not Allowed` fallback handler
+    /// receiving `(req, res, allowed_methods)`.
+    ///
+    /// `OPTIONS` requests continue to return `204` with `Allow`. If the handler leaves `res`
+    /// unclaimed, the server falls back to the default `405` response (preserving `Allow`).
+    /// Any [`ServerError`] returned by the handler is forwarded to `ServerErrorEvent`.
+    pub fn set_method_not_allowed_handler<F>(
+        &self,
+        ctx: &Context,
+        handler: F,
+    ) -> Result<Disposable, CoreError>
+    where
+        F: Fn(
+                Request,
+                Response,
+                Vec<String>,
+            ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let cb: MethodNotAllowedHandler = Arc::new(handler);
+        let state_add = Arc::clone(&self.state);
+        ctx.effect(
+            move || {
+                let id = NEXT_FALLBACK_HANDLER_ID.fetch_add(1, Ordering::Relaxed);
+                state_add
+                    .method_not_allowed_handlers
+                    .write()
+                    .unwrap()
+                    .push((id, Arc::clone(&cb)));
+                let state_rm = Arc::clone(&state_add);
+                Ok(EffectOutput::sync(move || {
+                    state_rm
+                        .method_not_allowed_handlers
+                        .write()
+                        .unwrap()
+                        .retain(|(entry_id, _)| *entry_id != id);
+                    Ok(())
+                }))
+            },
+            Some("ctx.std.server.method_not_allowed"),
+        )
+    }
+
+    /// Registers a fiber-scoped custom error handler wrapping [`ServerErrorEvent`] with
+    /// [`EventOptions::prepend`].
+    ///
+    /// If the handler claims `res`, error handling completes; otherwise execution delegates
+    /// to the next error listener / default error mapper.
+    pub fn set_error_handler<F>(&self, ctx: &Context, handler: F) -> Result<Disposable, CoreError>
+    where
+        F: Fn(ServerError, Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let cb: ErrorHandler = Arc::new(handler);
+        ctx.events().on_cascade_async::<ServerErrorEvent, _>(
+            move |payload, next| {
+                let cb = Arc::clone(&cb);
+                Box::pin(async move {
+                    match cb(
+                        payload.error.clone(),
+                        payload.req.clone(),
+                        payload.res.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            if payload.res.claimed() {
+                                Ok(Ok(()))
+                            } else {
+                                next().await
+                            }
+                        }
+                        Err(err) => Ok(Err(err)),
+                    }
+                })
+            },
+            EventOptions::prepend(),
+        )
+    }
+
+    /// Creates a context-bound [`RouteGroup`] rooted at `prefix`.
+    ///
+    /// Routes registered on the group (or any nested sub-group) inherit the group's prefix,
+    /// [`RouteOptions`], and scoped lifecycle hooks, and automatically dispose with `ctx`.
+    pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup {
+        RouteGroup {
+            server: self.clone(),
+            ctx: ctx.clone(),
+            prefix: normalize_group_prefix(&prefix.into()),
+            options: RouteOptions::new(),
+            hooks: RouteHooks::new(),
+        }
+    }
+
     /// Registers an HTTP route for `method` (`"all"`, `"get"`, `"post"`, etc.) scoped to `ctx`.
     pub fn register_http(
         &self,
@@ -1131,12 +1606,33 @@ impl Server {
         method: &str,
         path: impl Into<RoutePath>,
         callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http_with_hooks(ctx, method, path, callback, options, RouteHooks::new())
+    }
+
+    /// Registers an HTTP route with scoped lifecycle hooks (`pre_handler`, `on_send`,
+    /// `on_response`, `on_error`) precompiled onto [`HttpRoute`].
+    pub fn register_http_with_hooks(
+        &self,
+        ctx: &Context,
+        method: &str,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
         mut options: RouteOptions,
+        hooks: RouteHooks,
     ) -> Result<Arc<HttpRoute>, ServerError> {
         let method_lower = method.to_ascii_lowercase();
         let path = path.into();
         let prefix = self.apply_intercept(ctx, &method_lower, &path, &mut options);
         let compiled = CompiledRoute::compile(&path, &prefix)?;
+        let compiled_schema = options
+            .schema
+            .as_ref()
+            .map(CompiledRouteSchema::compile)
+            .filter(|s| !s.is_empty())
+            .map(Arc::new);
+        let compiled_hooks = hooks.compile();
         let id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
         let descriptor = Arc::new(RouteDescriptor {
             id,
@@ -1150,6 +1646,8 @@ impl Server {
             descriptor,
             compiled,
             callback,
+            hooks: compiled_hooks,
+            compiled_schema,
             disposable: Mutex::new(None),
         });
 
@@ -1405,6 +1903,54 @@ impl Server {
         lines.join("\n")
     }
 
+    /// Generates (or returns cached) OpenAPI 3.1.0 JSON bytes for all active non-hidden HTTP routes.
+    ///
+    /// The serialized document is cached behind `http_index_version` and automatically
+    /// invalidated whenever routes are added or disposed.
+    pub fn openapi_document(&self, info: &OpenApiInfo) -> Result<Vec<u8>, ServerError> {
+        let ver = self.state.http_index_version.load(Ordering::Acquire);
+        {
+            let guard = self.state.openapi_cache.read().unwrap();
+            if let Some((cached_ver, cached_info, cached_bytes)) = guard.as_ref() {
+                if *cached_ver == ver && cached_info == info {
+                    return Ok(cached_bytes.clone());
+                }
+            }
+        }
+        let routes = self.http_routes();
+        let actual_ver = self.state.http_index_version.load(Ordering::Acquire);
+        let bytes = build_openapi_document_bytes(info, &routes)
+            .map_err(|err| ServerError::internal(format!("openapi encode failed: {err}")))?;
+        {
+            let mut guard = self.state.openapi_cache.write().unwrap();
+            *guard = Some((actual_ver, info.clone(), bytes.clone()));
+        }
+        Ok(bytes)
+    }
+
+    /// Mounts a hidden `GET` endpoint at `path` serving the cached OpenAPI 3.1.0 JSON document
+    /// with `content-type: application/json`.
+    pub fn mount_openapi(
+        &self,
+        ctx: &Context,
+        path: impl Into<RoutePath>,
+        info: OpenApiInfo,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        let server = self.clone();
+        let cb: HttpMiddleware = Arc::new(move |_req, _res, _next| {
+            let server = server.clone();
+            let info = info.clone();
+            Box::pin(async move {
+                let bytes = server.openapi_document(&info)?;
+                let mut resp = HttpResponseData::new(200, bytes);
+                resp.headers.set("content-type", "application/json");
+                Ok(Some(resp))
+            })
+        });
+        let options = RouteOptions::new().with_schema(RouteSchema::new().hidden(true));
+        self.get(ctx, path, cb, options)
+    }
+
     /// Registers a WASM-only plugin route communicating exclusively via `postcard`-encoded
     /// [`crate::protocol::HttpRequestEnvelope`] and [`crate::protocol::HttpResponseEnvelope`].
     pub fn register_wasm_route(
@@ -1594,6 +2140,296 @@ impl Server {
     }
 }
 
+/// Context-bound scoped route group supporting nested sub-groups, inherited [`RouteOptions`],
+/// and scoped lifecycle hooks (`pre_handler`, `on_send`, `on_response`, `on_error`).
+#[derive(Clone)]
+pub struct RouteGroup {
+    server: Server,
+    ctx: Context,
+    prefix: String,
+    options: RouteOptions,
+    hooks: RouteHooks,
+}
+
+impl RouteGroup {
+    /// Returns the accumulated path prefix for this group.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Creates a nested child [`RouteGroup`] inheriting this group's prefix, options, and hooks.
+    pub fn group(&self, sub_prefix: impl Into<String>) -> RouteGroup {
+        RouteGroup {
+            server: self.server.clone(),
+            ctx: self.ctx.clone(),
+            prefix: join_route_prefix(&self.prefix, &sub_prefix.into()),
+            options: self.options.clone(),
+            hooks: self.hooks.clone(),
+        }
+    }
+
+    /// Merges inherited [`RouteOptions`] onto this group.
+    pub fn with_options(mut self, options: RouteOptions) -> Self {
+        self.options.merge_overrides(&options);
+        self
+    }
+
+    /// Appends a scoped `pre_handler` hook to this group (runs outer-to-inner; can short-circuit).
+    pub fn pre_handler<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(
+                Request,
+                Response,
+            ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.hooks = self.hooks.pre_handler(hook);
+        self
+    }
+
+    /// Appends a scoped `on_send` hook to this group (runs before compression/finalization).
+    pub fn on_send<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.hooks = self.hooks.on_send(hook);
+        self
+    }
+
+    /// Appends a scoped `on_response` hook to this group (runs after response finalization).
+    pub fn on_response<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(ResponseHookInfo) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    {
+        self.hooks = self.hooks.on_response(hook);
+        self
+    }
+
+    /// Appends a scoped `on_error` hook to this group (runs on [`ServerError`] before `ServerErrorEvent`).
+    pub fn on_error<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(ServerError, Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.hooks = self.hooks.on_error(hook);
+        self
+    }
+
+    /// Appends a [`RouteHooks`] bundle onto this group.
+    pub fn with_hooks(mut self, hooks: RouteHooks) -> Self {
+        self.hooks.extend_from(&hooks);
+        self
+    }
+
+    /// Registers an HTTP route under this group's prefix, inherited options, and lifecycle hooks.
+    pub fn register_http(
+        &self,
+        method: &str,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http_with_hooks(method, path, callback, options, RouteHooks::new())
+    }
+
+    /// Registers an HTTP route under this group with additional per-route [`RouteHooks`].
+    pub fn register_http_with_hooks(
+        &self,
+        method: &str,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+        route_hooks: RouteHooks,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        let path = path.into();
+        let full_path = join_route_prefix(&self.prefix, path.as_str());
+        let mut merged_options = self.options.clone();
+        merged_options.merge_overrides(&options);
+        let mut merged_hooks = self.hooks.clone();
+        merged_hooks.extend_from(&route_hooks);
+        self.server.register_http_with_hooks(
+            &self.ctx,
+            method,
+            full_path,
+            callback,
+            merged_options,
+            merged_hooks,
+        )
+    }
+
+    /// Registers an `"all"` HTTP route in this group.
+    pub fn all(
+        &self,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http("all", path, callback, options)
+    }
+
+    /// Registers a `GET` HTTP route in this group.
+    pub fn get(
+        &self,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http("get", path, callback, options)
+    }
+
+    /// Registers a `POST` HTTP route in this group.
+    pub fn post(
+        &self,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http("post", path, callback, options)
+    }
+
+    /// Registers a `PUT` HTTP route in this group.
+    pub fn put(
+        &self,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http("put", path, callback, options)
+    }
+
+    /// Registers a `PATCH` HTTP route in this group.
+    pub fn patch(
+        &self,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http("patch", path, callback, options)
+    }
+
+    /// Registers a `DELETE` HTTP route in this group.
+    pub fn delete(
+        &self,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http("delete", path, callback, options)
+    }
+
+    /// Registers a `HEAD` HTTP route in this group.
+    pub fn head(
+        &self,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http("head", path, callback, options)
+    }
+
+    /// Registers an `OPTIONS` HTTP route in this group.
+    pub fn options(
+        &self,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http("options", path, callback, options)
+    }
+
+    /// Registers a WASM-only plugin route under this group's prefix, inherited options, and hooks.
+    pub fn register_wasm_route(
+        &self,
+        method: &str,
+        path: impl Into<RoutePath>,
+        handler: WasmPluginHandler,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        let cb: HttpMiddleware = Arc::new(move |req, _res, _next| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let req_bytes = encode_request_envelope(&req).await?;
+                let res_bytes = handler(req_bytes).await?;
+                let resp = decode_response_envelope(&res_bytes)?;
+                Ok(Some(resp))
+            })
+        });
+        self.register_http(method, path, cb, options)
+    }
+
+    /// Registers a WebSocket route under this group's prefix and inherited options.
+    pub fn ws(
+        &self,
+        path: impl Into<RoutePath>,
+        handler: Option<WsHandler>,
+        options: RouteOptions,
+    ) -> Result<Arc<WsRoute>, ServerError> {
+        let path = path.into();
+        let full_path = join_route_prefix(&self.prefix, path.as_str());
+        let mut merged_options = self.options.clone();
+        merged_options.merge_overrides(&options);
+        self.server
+            .ws(&self.ctx, full_path, handler, merged_options)
+    }
+
+    /// Registers a WebSocket route with [`WsAcceptOptions`] under this group's prefix and inherited options.
+    pub fn ws_with_options(
+        &self,
+        path: impl Into<RoutePath>,
+        handler: WsOptionsHandler,
+        options: RouteOptions,
+    ) -> Result<Arc<WsRoute>, ServerError> {
+        let path = path.into();
+        let full_path = join_route_prefix(&self.prefix, path.as_str());
+        let mut merged_options = self.options.clone();
+        merged_options.merge_overrides(&options);
+        self.server
+            .ws_with_options(&self.ctx, full_path, handler, merged_options)
+    }
+}
+
+fn normalize_group_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return String::new();
+    }
+    let without_trailing = trimmed.trim_end_matches('/');
+    if without_trailing.starts_with('/') {
+        without_trailing.to_owned()
+    } else {
+        format!("/{without_trailing}")
+    }
+}
+
+fn join_route_prefix(prefix: &str, path: &str) -> String {
+    let base = normalize_group_prefix(prefix);
+    let trimmed_path = path.trim();
+    if base.is_empty() {
+        return if trimmed_path.is_empty() {
+            "/".to_owned()
+        } else if trimmed_path.starts_with('/') {
+            trimmed_path.to_owned()
+        } else {
+            format!("/{trimmed_path}")
+        };
+    }
+    if trimmed_path.is_empty() || trimmed_path == "/" {
+        return base;
+    }
+    if trimmed_path.starts_with('/') {
+        format!("{base}{trimmed_path}")
+    } else {
+        format!("{base}/{trimmed_path}")
+    }
+}
+
 fn format_host(host: &str) -> String {
     if host.contains(':') {
         format!("[{host}]")
@@ -1653,11 +2489,46 @@ fn run_http_routes(
                 continue;
             }
             let matched = req.with_match(candidate.params.clone(), route.options().body_limit);
-            matched.check_content_length()?;
             if let Some(ref comp) = route.options().compression {
                 res.apply_compression_override(comp);
             }
             res.set_matched_route(Arc::clone(&route.descriptor));
+            res.set_matched_hooks(route.hooks.clone());
+
+            // 1. Scoped `pre_handler` lifecycle hooks (outer-to-inner; can short-circuit).
+            if let Some(ref hooks) = route.hooks {
+                for hook in &hooks.pre_handler {
+                    if let Some(resp_data) = hook(matched.clone(), res.clone()).await? {
+                        return Ok(Some(resp_data));
+                    }
+                    if res.claimed() {
+                        return Ok(None);
+                    }
+                }
+            }
+
+            // 2. Enforce `Content-Length` body limit before schema JSON parsing or handler invocation.
+            matched.check_content_length()?;
+
+            // 3. Pre-handler declarative route schema validation & scalar coercion (zero-regex).
+            if let Some(ref schema) = route.compiled_schema {
+                let mut issues = Vec::new();
+                schema.validate_non_body_into(&matched, &mut issues);
+                if schema.has_body_schema() {
+                    let body_bytes = matched.read_and_cache_bytes().await?;
+                    let body_value: serde_json::Value =
+                        crate::http_util::from_json_slice(&body_bytes)
+                            .map_err(|_| HttpError::invalid_json())?;
+                    schema.validate_body_value_into(&body_value, &mut issues);
+                }
+                if !issues.is_empty() {
+                    return Err(ServerError::Validation(ValidationError::with_prefix(
+                        issues,
+                        "request validation failed",
+                    )));
+                }
+            }
+
             let next_state = Arc::clone(&state);
             let next_dispatch = Arc::clone(&dispatch);
             let next_req = req.clone();
@@ -1835,7 +2706,7 @@ async fn handle_request_error(
 }
 
 async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Response) {
-    let request_result: Result<(), ServerError> = if is_encoded(req.path()) {
+    let mut request_result: Result<(), ServerError> = if is_encoded(req.path()) {
         let payload = Arc::new(ServerRequestPayload {
             req: req.clone(),
             res: res.clone(),
@@ -1854,7 +2725,35 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
         Ok(())
     };
 
-    if let Err(err) = request_result {
+    // Run scoped `on_send` hooks before `build_ntex_response` compression/finalization.
+    if request_result.is_ok() {
+        if let Some(hooks) = res.matched_hooks() {
+            for hook in &hooks.on_send {
+                if let Err(err) = hook(req.clone(), res.clone()).await {
+                    res.reset();
+                    request_result = Err(err);
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Err(mut err) = request_result {
+        if let Some(hooks) = res.matched_hooks() {
+            for hook in &hooks.on_error {
+                match hook(err.clone(), req.clone(), res.clone()).await {
+                    Ok(()) => {
+                        if res.claimed() {
+                            return;
+                        }
+                    }
+                    Err(hook_err) => {
+                        err = hook_err;
+                        break;
+                    }
+                }
+            }
+        }
         handle_request_error(state, req, res, err).await;
     }
 }
@@ -2145,13 +3044,30 @@ async fn handle_ntex_request(
         req_id_header.as_deref().map(|h| (h, req_id.as_str())),
     )
     .await;
+    let status = resp.status().as_u16();
+    let latency = started.elapsed();
     state.log_request(&RequestLogEntry {
-        req_id,
-        method,
-        path,
-        status: resp.status().as_u16(),
-        latency: started.elapsed(),
+        req_id: req_id.clone(),
+        method: method.clone(),
+        path: path.clone(),
+        status,
+        latency,
     });
+    if let Some(hooks) = res.matched_hooks() {
+        if !hooks.on_response.is_empty() {
+            let info = ResponseHookInfo {
+                req_id,
+                method,
+                path,
+                status,
+                latency,
+                route: res.matched_route(),
+            };
+            for hook in &hooks.on_response {
+                hook(info.clone()).await;
+            }
+        }
+    }
     resp
 }
 
