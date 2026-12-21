@@ -7,6 +7,14 @@ use std::collections::{BTreeMap, HashMap};
 /// exhausting heap memory or panicking during expansion.
 pub(super) const MAX_EXPANDED_VALUE_BYTES: usize = 1024 * 1024;
 
+/// Maximum recursion depth allowed while expanding nested fallbacks and
+/// referenced variable chains.
+///
+/// Prevents deeply nested fallback expressions (e.g. `${V0:-${V1:-...}}`) or
+/// long acyclic variable chains (e.g. `V0=$V1`, `V1=$V2`, ...) from
+/// overflowing the thread call stack.
+pub const MAX_EXPANSION_DEPTH: usize = 64;
+
 /// Sentinel stored in [`BraceIndex`] for `${` openers that have no matching `}`.
 const UNMATCHED_BRACE: usize = usize::MAX;
 
@@ -68,6 +76,12 @@ impl BraceIndex {
     }
 }
 
+struct BraceCursor<'a> {
+    index: &'a BraceIndex,
+    cursor: &'a mut usize,
+    base_offset: usize,
+}
+
 enum ExpandState {
     Expanding,
     Expanded(String),
@@ -115,16 +129,7 @@ pub fn expand_env(
         ctx.memo.insert(key_str, ExpandState::Expanding);
         let mut out = String::with_capacity(raw_value.len().min(MAX_EXPANDED_VALUE_BYTES));
         let mut tainted = false;
-        let mut cursor = 0;
-        expand_value_into(
-            raw_value,
-            &mut out,
-            &mut ctx,
-            &mut tainted,
-            None,
-            &mut cursor,
-            0,
-        );
+        expand_value_into(raw_value, &mut out, &mut ctx, &mut tainted, None, 0);
         ctx.memo.insert(key_str, ExpandState::Expanded(out));
     }
 
@@ -161,18 +166,23 @@ fn push_capped(out: &mut String, s: &str) -> bool {
 /// Expands `input` into `out` using a lazily constructed [`BraceIndex`] shared
 /// across recursive fallback slices via a monotonic `cursor` and `base_offset`.
 ///
-/// Note on recursion depth: nested fallback chains (e.g. `${V0:-${V1:-...}}`)
-/// recurse directly through [`resolve_braced_expr`] rather than using a heap
-/// state machine, so nesting depth is bounded by the thread's call stack.
+/// Recursion across nested fallbacks (e.g. `${V0:-${V1:-...}}`) and referenced
+/// variable chains is capped at [`MAX_EXPANSION_DEPTH`]. When the limit is
+/// reached, `*tainted` is set so [`ExpandContext::memo`] never caches a
+/// depth-truncated intermediate value.
 fn expand_value_into(
     input: &str,
     out: &mut String,
     ctx: &mut ExpandContext<'_>,
     tainted: &mut bool,
-    brace_index: Option<&BraceIndex>,
-    cursor: &mut usize,
-    base_offset: usize,
+    mut brace: Option<BraceCursor<'_>>,
+    depth: usize,
 ) -> bool {
+    if depth >= MAX_EXPANSION_DEPTH {
+        *tainted = true;
+        return true;
+    }
+
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -198,7 +208,7 @@ fn expand_value_into(
 
         // Braced form: ${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:+alt}, ${VAR+alt}
         if i + 1 < len && bytes[i + 1] == b'{' {
-            let Some(index) = brace_index else {
+            let Some(ref mut brace) = brace else {
                 if literal_start < i && push_capped(out, &input[literal_start..i]) {
                     return true;
                 }
@@ -209,19 +219,26 @@ fn expand_value_into(
                     out,
                     ctx,
                     tainted,
-                    Some(&index),
-                    &mut local_cursor,
-                    0,
+                    Some(BraceCursor {
+                        index: &index,
+                        cursor: &mut local_cursor,
+                        base_offset: 0,
+                    }),
+                    depth,
                 );
             };
-            if let Some(abs_close) = index.lookup(base_offset + i, cursor) {
-                let close = abs_close - base_offset;
+            if let Some(abs_close) = brace.index.lookup(brace.base_offset + i, brace.cursor) {
+                let close = abs_close - brace.base_offset;
                 if literal_start < i && push_capped(out, &input[literal_start..i]) {
                     return true;
                 }
                 let expr = &input[i + 2..close];
-                if resolve_braced_expr(expr, out, ctx, tainted, index, cursor, base_offset + i + 2)
-                {
+                let expr_brace = BraceCursor {
+                    index: brace.index,
+                    cursor: brace.cursor,
+                    base_offset: brace.base_offset + i + 2,
+                };
+                if resolve_braced_expr(expr, out, ctx, tainted, expr_brace, depth) {
                     return true;
                 }
                 i = close + 1;
@@ -241,7 +258,7 @@ fn expand_value_into(
                 end += 1;
             }
             let var_name = &input[start..end];
-            if let Some(val) = lookup_var(var_name, ctx, tainted)
+            if let Some(val) = lookup_var(var_name, ctx, tainted, depth)
                 && push_capped(out, &val)
             {
                 return true;
@@ -266,9 +283,8 @@ fn resolve_braced_expr(
     out: &mut String,
     ctx: &mut ExpandContext<'_>,
     tainted: &mut bool,
-    brace_index: &BraceIndex,
-    cursor: &mut usize,
-    expr_offset: usize,
+    brace: BraceCursor<'_>,
+    depth: usize,
 ) -> bool {
     // Check for operators: `:-`, `-`, `:+`, `+`
     let mut op_pos: Option<(usize, &str)> = None;
@@ -295,7 +311,7 @@ fn resolve_braced_expr(
         let var_name = &expr[..pos];
         let fallback_start = pos + op.len();
         let fallback_raw = &expr[fallback_start..];
-        let use_fallback = match lookup_var(var_name, ctx, tainted) {
+        let use_fallback = match lookup_var(var_name, ctx, tainted, depth) {
             Some(v) => match op {
                 ":-" => {
                     if !v.is_empty() {
@@ -311,29 +327,39 @@ fn resolve_braced_expr(
             None => matches!(op, ":-" | "-"),
         };
         if use_fallback {
+            let fallback_brace = BraceCursor {
+                index: brace.index,
+                cursor: brace.cursor,
+                base_offset: brace.base_offset + fallback_start,
+            };
             expand_value_into(
                 fallback_raw,
                 out,
                 ctx,
                 tainted,
-                Some(brace_index),
-                cursor,
-                expr_offset + fallback_start,
+                Some(fallback_brace),
+                depth + 1,
             )
         } else {
             false
         }
-    } else if let Some(val) = lookup_var(expr, ctx, tainted) {
+    } else if let Some(val) = lookup_var(expr, ctx, tainted, depth) {
         push_capped(out, &val)
     } else {
         false
     }
 }
 
-/// Ensures `name` is expanded in `ctx.memo` when acyclic, returning an owned
-/// value only for cycle back-edges or cycle-tainted intermediate evaluations
-/// that must not be cached for other entry points.
-fn expand_if_needed(name: &str, ctx: &mut ExpandContext<'_>, tainted: &mut bool) -> Option<String> {
+/// Ensures `name` is expanded in `ctx.memo` when acyclic and within
+/// [`MAX_EXPANSION_DEPTH`], returning an owned value only for cycle back-edges
+/// or cycle-/depth-tainted intermediate evaluations that must not be cached for
+/// other entry points.
+fn expand_if_needed(
+    name: &str,
+    ctx: &mut ExpandContext<'_>,
+    tainted: &mut bool,
+    depth: usize,
+) -> Option<String> {
     match ctx.memo.get(name) {
         Some(ExpandState::Expanded(_)) => return None,
         Some(ExpandState::Expanding) => {
@@ -348,11 +374,15 @@ fn expand_if_needed(name: &str, ctx: &mut ExpandContext<'_>, tainted: &mut bool)
     }
 
     let (&key_ref, &raw) = ctx.raw_map.get_key_value(name)?;
+    if depth >= MAX_EXPANSION_DEPTH {
+        *tainted = true;
+        return Some(String::new());
+    }
+
     ctx.memo.insert(key_ref, ExpandState::Expanding);
     let mut out = String::with_capacity(raw.len().min(MAX_EXPANDED_VALUE_BYTES));
     let mut child_tainted = false;
-    let mut cursor = 0;
-    expand_value_into(raw, &mut out, ctx, &mut child_tainted, None, &mut cursor, 0);
+    expand_value_into(raw, &mut out, ctx, &mut child_tainted, None, depth + 1);
     if child_tainted {
         *tainted = true;
         ctx.memo.remove(key_ref);
@@ -367,8 +397,9 @@ fn lookup_var<'a>(
     name: &str,
     ctx: &'a mut ExpandContext<'_>,
     tainted: &mut bool,
+    depth: usize,
 ) -> Option<Cow<'a, str>> {
-    if let Some(owned) = expand_if_needed(name, ctx, tainted) {
+    if let Some(owned) = expand_if_needed(name, ctx, tainted, depth) {
         return Some(Cow::Owned(owned));
     }
     if let Some(ExpandState::Expanded(val)) = ctx.memo.get(name) {

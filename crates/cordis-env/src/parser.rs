@@ -8,4 +8,4 @@ pub use dotenv::{
     EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedDotenv, ParsedEnvEntry, parse_dotenv,
     parse_dotenv_with_diagnostics,
 };
-pub use expand::expand_env;
+pub use expand::{MAX_EXPANSION_DEPTH, expand_env};

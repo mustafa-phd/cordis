@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::expand::MAX_EXPANDED_VALUE_BYTES;
-use super::expand_env;
+use super::{MAX_EXPANSION_DEPTH, expand_env};
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items
@@ -20,8 +20,20 @@ fn expand_env_linear_forward_chain_500_vars() {
 
     let expanded = expand_env(&entries, &BTreeMap::new());
     assert_eq!(expanded.len(), 500);
-    assert_eq!(expanded.get("V0").map(String::as_str), Some("leaf-value"));
-    assert_eq!(expanded.get("V250").map(String::as_str), Some("leaf-value"));
+
+    let tail_start = 499 - (MAX_EXPANSION_DEPTH - 1);
+    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("V250").map(String::as_str), Some(""));
+    assert_eq!(
+        expanded
+            .get(&format!("V{}", tail_start - 1))
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        expanded.get(&format!("V{tail_start}")).map(String::as_str),
+        Some("leaf-value")
+    );
     assert_eq!(expanded.get("V499").map(String::as_str), Some("leaf-value"));
 }
 
@@ -388,15 +400,7 @@ fn expand_env_escaped_braces_and_backslashes() {
 fn expand_env_deeply_nested_fallbacks() {
     const DEPTH: usize = 1_000;
 
-    let mut nested = String::with_capacity(DEPTH * 10 + 16);
-    for i in 0..DEPTH {
-        nested.push_str(&format!("${{U{i}:-"));
-    }
-    nested.push_str("leaf");
-    for _ in 0..DEPTH {
-        nested.push('}');
-    }
-
+    let nested = build_nested_fallbacks("U", DEPTH, "leaf");
     let untaken_with_tail = format!("${{SET:-{nested}}}${{TAIL}}");
     let entries = pairs(&[
         ("SET", "short_circuit"),
@@ -406,7 +410,7 @@ fn expand_env_deeply_nested_fallbacks() {
     ]);
 
     let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("DEEP").map(String::as_str), Some("leaf"));
+    assert_eq!(expanded.get("DEEP").map(String::as_str), Some(""));
     assert_eq!(
         expanded.get("UNTAKEN_DEEP").map(String::as_str),
         Some("short_circuit_done")
@@ -415,30 +419,89 @@ fn expand_env_deeply_nested_fallbacks() {
 
 #[test]
 fn expand_env_linear_time_large_unmatched_and_nested_inputs() {
-    // Runs on a dedicated thread with an 8 MiB stack so debug-mode frames at
-    // depth 3200 never overflow the 2 MiB default test worker stack.
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            let unmatched = "${A".repeat(16_000);
-            let mut nested = String::with_capacity(3_200 * 10 + 16);
-            for i in 0..3_200 {
-                nested.push_str(&format!("${{N{i}:-"));
-            }
-            nested.push_str("resolved");
-            for _ in 0..3_200 {
-                nested.push('}');
-            }
+    // Runs on the default thread stack now that recursion is bounded by MAX_EXPANSION_DEPTH.
+    let unmatched = "${A".repeat(16_000);
+    let nested = build_nested_fallbacks("N", 3_200, "resolved");
 
-            let entries = pairs(&[("UNMATCHED", &unmatched), ("NESTED", &nested)]);
-            let expanded = expand_env(&entries, &BTreeMap::new());
-            assert_eq!(
-                expanded.get("UNMATCHED").map(String::as_str),
-                Some(unmatched.as_str())
-            );
-            assert_eq!(expanded.get("NESTED").map(String::as_str), Some("resolved"));
-        })
-        .expect("spawn test thread");
+    let entries = pairs(&[("UNMATCHED", &unmatched), ("NESTED", &nested)]);
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(
+        expanded.get("UNMATCHED").map(String::as_str),
+        Some(unmatched.as_str())
+    );
+    assert_eq!(expanded.get("NESTED").map(String::as_str), Some(""));
+}
 
-    handle.join().expect("linear-time test thread panicked");
+fn build_nested_fallbacks(prefix: &str, depth: usize, leaf: &str) -> String {
+    let mut nested = String::with_capacity(depth * (prefix.len() + 6) + leaf.len());
+    for i in 0..depth {
+        nested.push_str(&format!("${{{prefix}{i}:-"));
+    }
+    nested.push_str(leaf);
+    for _ in 0..depth {
+        nested.push('}');
+    }
+    nested
+}
+
+#[test]
+fn expand_env_nested_fallbacks_at_and_above_max_depth() {
+    assert_eq!(crate::MAX_EXPANSION_DEPTH, 64);
+    assert_eq!(crate::parser::MAX_EXPANSION_DEPTH, 64);
+
+    let within_limit = build_nested_fallbacks("W", MAX_EXPANSION_DEPTH - 1, "leaf");
+    let at_limit = build_nested_fallbacks("A", MAX_EXPANSION_DEPTH, "leaf");
+    let above_limit = build_nested_fallbacks("B", MAX_EXPANSION_DEPTH + 10, "leaf");
+    // References TAIL_VAR at depth == MAX_EXPANSION_DEPTH so TAIL_VAR hits the cutoff
+    // during DEEP_REF_TAIL expansion, verifying memoization is not poisoned for TAIL_VAR.
+    let deep_ref_tail = build_nested_fallbacks("T", MAX_EXPANSION_DEPTH - 1, "${TAIL_VAR}");
+
+    let entries = pairs(&[
+        ("WITHIN", &within_limit),
+        ("AT_LIMIT", &at_limit),
+        ("ABOVE_LIMIT", &above_limit),
+        ("DEEP_REF_TAIL", &deep_ref_tail),
+        ("TAIL_VAR", "tail_ok"),
+    ]);
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(expanded.get("WITHIN").map(String::as_str), Some("leaf"));
+    assert_eq!(expanded.get("AT_LIMIT").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("ABOVE_LIMIT").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("DEEP_REF_TAIL").map(String::as_str), Some(""));
+    assert_eq!(
+        expanded.get("TAIL_VAR").map(String::as_str),
+        Some("tail_ok")
+    );
+}
+
+#[test]
+fn expand_env_acyclic_var_chain_at_and_above_max_depth() {
+    let total = MAX_EXPANSION_DEPTH + 11;
+    let mut entries = Vec::with_capacity(total);
+    for i in 0..total - 1 {
+        entries.push((format!("V{i}"), format!("$V{}", i + 1)));
+    }
+    entries.push((format!("V{}", total - 1), "leaf".to_string()));
+
+    let expanded = expand_env(&entries, &BTreeMap::new());
+    assert_eq!(expanded.len(), total);
+
+    // V{tail_start} is MAX_EXPANSION_DEPTH - 1 hops from the leaf (reaches leaf at depth 63).
+    let tail_start = (total - 1) - (MAX_EXPANSION_DEPTH - 1);
+    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
+    assert_eq!(
+        expanded
+            .get(&format!("V{}", tail_start - 1))
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        expanded.get(&format!("V{tail_start}")).map(String::as_str),
+        Some("leaf")
+    );
+    assert_eq!(
+        expanded.get(&format!("V{}", total - 1)).map(String::as_str),
+        Some("leaf")
+    );
 }

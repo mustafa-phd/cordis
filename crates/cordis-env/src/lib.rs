@@ -31,8 +31,8 @@ pub use loader::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use loader::{FsFileReader, load_env};
 pub use parser::{
-    EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedDotenv, ParsedEnvEntry, expand_env,
-    parse_dotenv, parse_dotenv_with_diagnostics,
+    EnvParseDiagnostic, EnvParseDiagnosticKind, MAX_EXPANSION_DEPTH, ParsedDotenv, ParsedEnvEntry,
+    expand_env, parse_dotenv, parse_dotenv_with_diagnostics,
 };
 pub use units::{ByteSize, ParseUnitError, parse_byte_size, parse_duration};
 pub use wire::{
