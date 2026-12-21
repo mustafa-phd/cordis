@@ -86,8 +86,8 @@ pub use diagnostics::{
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use diagnostics::{
-    format_check_report_json, format_doctor_report_json, format_info_json, run_check_file,
-    run_check_file_with_mode, run_doctor_with_env, run_doctor_with_options,
+    format_report_json, run_check_file, run_check_file_with_mode, run_doctor_with_env,
+    run_doctor_with_options,
 };
 #[cfg(feature = "runtime")]
 pub use env_loader::{

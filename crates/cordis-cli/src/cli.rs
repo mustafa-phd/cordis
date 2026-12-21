@@ -284,13 +284,17 @@ fn log_rotate_param_type() -> ParamType {
     )
 }
 
-fn register_log_options(cmd: &CommandHandle) {
+fn register_log_level_option(cmd: &CommandHandle) {
     cmd.option(
         "--log-level [level:log-level]",
         "Set log verbosity level or target filter (e.g. info, http=debug, db::pool=warn)",
         OptionConfig::default(),
     )
     .expect("--log-level option should register");
+}
+
+fn register_log_options(cmd: &CommandHandle) {
+    register_log_level_option(cmd);
     cmd.option(
         "--log-format [format:log-format]",
         "Set log output format (pretty, json, postcard; defaults to CORDIS_LOG_FORMAT or pretty)",
@@ -394,6 +398,8 @@ fn register_env_options(cmd: &CommandHandle) {
     .expect("--no-env option should register");
 }
 
+const ALLOW_UNSIGNED_WASM_RUNTIME_DESC: &str = "Allow unsigned .wasm plugins to load (development opt-out; strict ML-DSA-65 verification is enabled by default)";
+
 fn register_wasm_option(cmd: &CommandHandle) {
     cmd.option(
         "--wasm [...path:string]",
@@ -401,6 +407,69 @@ fn register_wasm_option(cmd: &CommandHandle) {
         OptionConfig::default(),
     )
     .expect("--wasm option should register");
+}
+
+fn register_wasm_runtime_options(cmd: &CommandHandle) {
+    cmd.option(
+        "--wasm-manifest [...path:string]",
+        "Attach a binary postcard (or explicit .json) manifest to a --wasm plugin (repeatable)",
+        OptionConfig::default(),
+    )
+    .expect("--wasm-manifest option should register");
+    cmd.option(
+        "--wasm-inject [...service:string]",
+        "Grant host service capabilities to preloaded --wasm plugins (repeatable)",
+        OptionConfig::default(),
+    )
+    .expect("--wasm-inject option should register");
+    cmd.option(
+        "--env-allow [...key:string]",
+        "Allowlist host environment variable keys for the WASM env RPC bridge (repeatable)",
+        OptionConfig::default(),
+    )
+    .expect("--env-allow option should register");
+}
+
+fn register_allow_unsigned_wasm_option(cmd: &CommandHandle, description: &str) {
+    cmd.option(
+        "--allow-unsigned-wasm",
+        description,
+        OptionConfig::default(),
+    )
+    .expect("--allow-unsigned-wasm option should register");
+}
+
+fn register_trust_key_option(cmd: &CommandHandle) {
+    cmd.option(
+        "--trust-key [...path:string]",
+        "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
+        OptionConfig::default(),
+    )
+    .expect("--trust-key option should register");
+}
+
+fn register_build_target_options(cmd: &CommandHandle) {
+    cmd.option(
+        "--release",
+        "Build WASM plugins in release mode",
+        OptionConfig::default(),
+    )
+    .expect("--release option should register");
+    cmd.option(
+        "--target [target:string]",
+        "Rust compilation target triple for default cargo builds (defaults to wasm32-wasip2)",
+        OptionConfig::default(),
+    )
+    .expect("--target option should register");
+}
+
+fn register_jobs_option(cmd: &CommandHandle, description: &str) {
+    cmd.option(
+        "-j, --jobs [jobs:posint]",
+        description,
+        OptionConfig::default(),
+    )
+    .expect("--jobs option should register");
 }
 
 fn register_json_option(cmd: &CommandHandle) {
@@ -453,22 +522,7 @@ fn extract_env_options(argv: &Argv) -> Result<EnvLoadOptions, String> {
 
     let mut env_files = Vec::new();
     if let Some(opt) = argv.options.get("envFile") {
-        match opt {
-            Value::List(items) => {
-                for item in items {
-                    let Some(path) = item.as_str() else {
-                        return Err("--env-file requires a file path".to_string());
-                    };
-                    env_files.push(path.to_string());
-                }
-            }
-            Value::String(path) => {
-                env_files.push(path.clone());
-            }
-            _ => {
-                return Err("--env-file requires a file path".to_string());
-            }
-        }
+        extract_raw_string_list(opt, "--env-file requires a file path", &mut env_files)?;
     }
 
     let no_env = argv
@@ -559,23 +613,106 @@ fn extract_posint_option(argv: &Argv, key: &str, flag: &str) -> Result<Option<u6
     }
 }
 
-fn extract_wasm_paths(opt: &Value, out: &mut Vec<String>) -> Result<(), String> {
+fn extract_raw_string_list(
+    opt: &Value,
+    error_msg: &str,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
     match opt {
         Value::List(items) => {
             for item in items {
-                let Some(path) = item.as_str() else {
-                    return Err("--wasm requires a .wasm plugin path".to_string());
+                let Some(raw) = item.as_str() else {
+                    return Err(error_msg.to_string());
                 };
-                out.push(path.to_string());
+                out.push(raw.to_string());
             }
             Ok(())
         }
-        Value::String(path) => {
-            out.push(path.clone());
+        Value::String(raw) => {
+            out.push(raw.clone());
             Ok(())
         }
-        _ => Err("--wasm requires a .wasm plugin path".to_string()),
+        _ => Err(error_msg.to_string()),
     }
+}
+
+fn extract_wasm_paths(opt: &Value, out: &mut Vec<String>) -> Result<(), String> {
+    extract_raw_string_list(opt, "--wasm requires a .wasm plugin path", out)
+}
+
+fn extract_build_flags(argv: &Argv) -> Result<(bool, String, Option<usize>), String> {
+    let release = argv
+        .options
+        .get("release")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let target = match argv.options.get("target") {
+        None => DEFAULT_WASM_BUILD_TARGET.to_string(),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(_) => return Err("--target requires a non-empty target triple".to_string()),
+    };
+    let jobs = extract_posint_option(argv, "jobs", "--jobs")?
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    Ok((release, target, jobs))
+}
+
+fn extract_worker_config(
+    argv: &Argv,
+    base_config: &WorkerConfig,
+    daemon_enabled: bool,
+    watch_enabled: bool,
+) -> Result<(WorkerConfig, EnvLoadOptions), String> {
+    let mut worker_config = base_config.clone();
+    worker_config.daemon.enabled = daemon_enabled;
+    worker_config.watch = watch_enabled;
+    apply_log_options(argv, base_config, &mut worker_config)?;
+
+    let env = extract_env_options(argv)?;
+    worker_config.mode = env.mode.clone().or_else(|| base_config.mode.clone());
+
+    if let Some(wasm_opt) = argv.options.get("wasm") {
+        extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;
+    }
+
+    if let Some(manifest_opt) = argv.options.get("wasmManifest") {
+        extract_string_list(
+            manifest_opt,
+            "--wasm-manifest",
+            &mut worker_config.wasm_manifests,
+        )?;
+    }
+
+    if let Some(inject_opt) = argv.options.get("wasmInject") {
+        extract_string_list(inject_opt, "--wasm-inject", &mut worker_config.wasm_inject)?;
+    }
+
+    if let Some(env_allow_opt) = argv.options.get("envAllow") {
+        extract_string_list(env_allow_opt, "--env-allow", &mut worker_config.env_allow)?;
+    }
+
+    if let Some(allow_unsigned) = argv
+        .options
+        .get("allowUnsignedWasm")
+        .and_then(Value::as_bool)
+    {
+        worker_config.allow_unsigned_wasm = allow_unsigned;
+    }
+
+    if let Some(trust_key_opt) = argv.options.get("trustKey") {
+        extract_string_list(trust_key_opt, "--trust-key", &mut worker_config.trust_keys)?;
+    }
+
+    if let Some(path) = argv.args.first().and_then(Value::as_str)
+        && !path.is_empty()
+    {
+        worker_config.path = path.to_string();
+    }
+
+    worker_config
+        .validate_plugins()
+        .map_err(|err| err.to_string())?;
+
+    Ok((worker_config, env))
 }
 
 fn shell_param_type() -> ParamType {
@@ -784,13 +921,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             CommandConfig::default(),
         )
         .expect("info command should register");
-    info_cmd
-        .option(
-            "--log-level [level:log-level]",
-            "Set log verbosity level or target filter (e.g. info, http=debug, db::pool=warn)",
-            OptionConfig::default(),
-        )
-        .expect("--log-level option should register");
+    register_log_level_option(&info_cmd);
     register_env_options(&info_cmd);
     register_json_option(&info_cmd);
     register_graph_option(&info_cmd);
@@ -873,20 +1004,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         )
         .expect("doctor command should register");
     register_wasm_option(&doctor_cmd);
-    doctor_cmd
-        .option(
-            "--allow-unsigned-wasm",
-            "Downgrade missing WASM ML-DSA-65 signatures from FAIL to WARN (dev only)",
-            OptionConfig::default(),
-        )
-        .expect("--allow-unsigned-wasm option should register");
-    doctor_cmd
-        .option(
-            "--trust-key [...path:string]",
-            "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--trust-key option should register");
+    register_allow_unsigned_wasm_option(
+        &doctor_cmd,
+        "Downgrade missing WASM ML-DSA-65 signatures from FAIL to WARN (dev only)",
+    );
+    register_trust_key_option(&doctor_cmd);
     doctor_cmd
         .option(
             "--ledger [...path:string]",
@@ -1079,13 +1201,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--sig option should register");
-    verify_wasm_cmd
-        .option(
-            "--trust-key [...path:string]",
-            "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--trust-key option should register");
+    register_trust_key_option(&verify_wasm_cmd);
     let verify_slot = Arc::clone(&pending_action);
     verify_wasm_cmd.action(move |argv| {
         let wasm_path = argv
@@ -1165,41 +1281,9 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         )
         .expect("--in-process option should register");
     register_wasm_option(&run_cmd);
-    run_cmd
-        .option(
-            "--wasm-manifest [...path:string]",
-            "Attach a binary postcard (or explicit .json) manifest to a --wasm plugin (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--wasm-manifest option should register");
-    run_cmd
-        .option(
-            "--wasm-inject [...service:string]",
-            "Grant host service capabilities to preloaded --wasm plugins (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--wasm-inject option should register");
-    run_cmd
-        .option(
-            "--env-allow [...key:string]",
-            "Allowlist host environment variable keys for the WASM env RPC bridge (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--env-allow option should register");
-    run_cmd
-        .option(
-            "--allow-unsigned-wasm",
-            "Allow unsigned .wasm plugins to load (development opt-out; strict ML-DSA-65 verification is enabled by default)",
-            OptionConfig::default(),
-        )
-        .expect("--allow-unsigned-wasm option should register");
-    run_cmd
-        .option(
-            "--trust-key [...path:string]",
-            "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--trust-key option should register");
+    register_wasm_runtime_options(&run_cmd);
+    register_allow_unsigned_wasm_option(&run_cmd, ALLOW_UNSIGNED_WASM_RUNTIME_DESC);
+    register_trust_key_option(&run_cmd);
     register_env_options(&run_cmd);
 
     let run_slot = Arc::clone(&pending_action);
@@ -1222,55 +1306,8 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .and_then(Value::as_bool)
             .unwrap_or(run_base_config.watch);
 
-        let mut worker_config = run_base_config.clone();
-        worker_config.daemon.enabled = daemon_enabled;
-        worker_config.watch = watch_enabled;
-        apply_log_options(argv, &run_base_config, &mut worker_config)?;
-
-        let env = extract_env_options(argv)?;
-        worker_config.mode = env.mode.clone().or_else(|| run_base_config.mode.clone());
-
-        if let Some(wasm_opt) = argv.options.get("wasm") {
-            extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;
-        }
-
-        if let Some(manifest_opt) = argv.options.get("wasmManifest") {
-            extract_string_list(
-                manifest_opt,
-                "--wasm-manifest",
-                &mut worker_config.wasm_manifests,
-            )?;
-        }
-
-        if let Some(inject_opt) = argv.options.get("wasmInject") {
-            extract_string_list(inject_opt, "--wasm-inject", &mut worker_config.wasm_inject)?;
-        }
-
-        if let Some(env_allow_opt) = argv.options.get("envAllow") {
-            extract_string_list(env_allow_opt, "--env-allow", &mut worker_config.env_allow)?;
-        }
-
-        if let Some(allow_unsigned) = argv
-            .options
-            .get("allowUnsignedWasm")
-            .and_then(Value::as_bool)
-        {
-            worker_config.allow_unsigned_wasm = allow_unsigned;
-        }
-
-        if let Some(trust_key_opt) = argv.options.get("trustKey") {
-            extract_string_list(trust_key_opt, "--trust-key", &mut worker_config.trust_keys)?;
-        }
-
-        if let Some(url) = argv.args.first().and_then(Value::as_str)
-            && !url.is_empty()
-        {
-            worker_config.path = url.to_string();
-        }
-
-        worker_config
-            .validate_plugins()
-            .map_err(|err| err.to_string())?;
+        let (worker_config, env) =
+            extract_worker_config(argv, &run_base_config, daemon_enabled, watch_enabled)?;
 
         *lock(&run_slot) = Some(CliAction::Run(Box::new(RunOptions {
             config: worker_config,
@@ -1288,27 +1325,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             CommandConfig::default(),
         )
         .expect("build command should register");
-    build_cmd
-        .option(
-            "--release",
-            "Build WASM plugins in release mode",
-            OptionConfig::default(),
-        )
-        .expect("--release option should register");
-    build_cmd
-        .option(
-            "--target [target:string]",
-            "Rust compilation target triple for default cargo builds (defaults to wasm32-wasip2)",
-            OptionConfig::default(),
-        )
-        .expect("--target option should register");
-    build_cmd
-        .option(
-            "-j, --jobs [jobs:posint]",
-            "Maximum number of independent plugins to compile in parallel",
-            OptionConfig::default(),
-        )
-        .expect("--jobs option should register");
+    register_build_target_options(&build_cmd);
+    register_jobs_option(
+        &build_cmd,
+        "Maximum number of independent plugins to compile in parallel",
+    );
     build_cmd
         .option(
             "--sign-key [path:string]",
@@ -1328,18 +1349,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| build_default_path.clone());
-        let release = argv
-            .options
-            .get("release")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let target = match argv.options.get("target") {
-            None => DEFAULT_WASM_BUILD_TARGET.to_string(),
-            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-            Some(_) => return Err("--target requires a non-empty target triple".to_string()),
-        };
-        let jobs = extract_posint_option(argv, "jobs", "--jobs")?
-            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let (release, target, jobs) = extract_build_flags(argv)?;
         let sign_key = match argv.options.get("signKey") {
             None => None,
             Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -1366,20 +1376,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             CommandConfig::default(),
         )
         .expect("dev command should register");
-    dev_cmd
-        .option(
-            "--release",
-            "Build WASM plugins in release mode",
-            OptionConfig::default(),
-        )
-        .expect("--release option should register");
-    dev_cmd
-        .option(
-            "--target [target:string]",
-            "Rust compilation target triple for default cargo builds (defaults to wasm32-wasip2)",
-            OptionConfig::default(),
-        )
-        .expect("--target option should register");
+    register_build_target_options(&dev_cmd);
     dev_cmd
         .option(
             "--debounce [ms:posint]",
@@ -1387,56 +1384,15 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--debounce option should register");
-    dev_cmd
-        .option(
-            "-j, --jobs [jobs:posint]",
-            "Maximum number of independent plugins to compile in parallel on startup",
-            OptionConfig::default(),
-        )
-        .expect("--jobs option should register");
+    register_jobs_option(
+        &dev_cmd,
+        "Maximum number of independent plugins to compile in parallel on startup",
+    );
     register_log_options(&dev_cmd);
-    dev_cmd
-        .option(
-            "--wasm [...path:string]",
-            "Preload a WebAssembly (.wasm) plugin module (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--wasm option should register");
-    dev_cmd
-        .option(
-            "--wasm-manifest [...path:string]",
-            "Attach a binary postcard (or explicit .json) manifest to a --wasm plugin (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--wasm-manifest option should register");
-    dev_cmd
-        .option(
-            "--wasm-inject [...service:string]",
-            "Grant host service capabilities to preloaded --wasm plugins (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--wasm-inject option should register");
-    dev_cmd
-        .option(
-            "--env-allow [...key:string]",
-            "Allowlist host environment variable keys for the WASM env RPC bridge (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--env-allow option should register");
-    dev_cmd
-        .option(
-            "--allow-unsigned-wasm",
-            "Allow unsigned .wasm plugins to load (development opt-out; strict ML-DSA-65 verification is enabled by default)",
-            OptionConfig::default(),
-        )
-        .expect("--allow-unsigned-wasm option should register");
-    dev_cmd
-        .option(
-            "--trust-key [...path:string]",
-            "Path to a trusted ML-DSA-65 public key or postcard trust bundle (repeatable)",
-            OptionConfig::default(),
-        )
-        .expect("--trust-key option should register");
+    register_wasm_option(&dev_cmd);
+    register_wasm_runtime_options(&dev_cmd);
+    register_allow_unsigned_wasm_option(&dev_cmd, ALLOW_UNSIGNED_WASM_RUNTIME_DESC);
+    register_trust_key_option(&dev_cmd);
     dev_cmd
         .option(
             "--sign-key [path:string]",
@@ -1463,64 +1419,15 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     let dev_slot = Arc::clone(&pending_action);
     let dev_base_config = base_config;
     dev_cmd.action(move |argv| {
-        let release = argv
-            .options
-            .get("release")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let target = match argv.options.get("target") {
-            None => DEFAULT_WASM_BUILD_TARGET.to_string(),
-            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-            Some(_) => return Err("--target requires a non-empty target triple".to_string()),
-        };
+        let (release, target, jobs) = extract_build_flags(argv)?;
         let debounce_ms = extract_posint_option(argv, "debounce", "--debounce")?
             .unwrap_or(DEFAULT_DEV_DEBOUNCE_MS);
-        let jobs = extract_posint_option(argv, "jobs", "--jobs")?
-            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
         let sign_key = match argv.options.get("signKey") {
             None => None,
             Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
             Some(_) => return Err("--sign-key requires a non-empty secret key path".to_string()),
         };
-        let mut worker_config = dev_base_config.clone();
-        worker_config.daemon.enabled = false;
-        worker_config.watch = true;
-        apply_log_options(argv, &dev_base_config, &mut worker_config)?;
-
-        let env = extract_env_options(argv)?;
-        worker_config.mode = env.mode.clone().or_else(|| dev_base_config.mode.clone());
-
-        if let Some(wasm_opt) = argv.options.get("wasm") {
-            extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;
-        }
-
-        if let Some(manifest_opt) = argv.options.get("wasmManifest") {
-            extract_string_list(
-                manifest_opt,
-                "--wasm-manifest",
-                &mut worker_config.wasm_manifests,
-            )?;
-        }
-
-        if let Some(inject_opt) = argv.options.get("wasmInject") {
-            extract_string_list(inject_opt, "--wasm-inject", &mut worker_config.wasm_inject)?;
-        }
-
-        if let Some(env_allow_opt) = argv.options.get("envAllow") {
-            extract_string_list(env_allow_opt, "--env-allow", &mut worker_config.env_allow)?;
-        }
-
-        if let Some(allow_unsigned) = argv
-            .options
-            .get("allowUnsignedWasm")
-            .and_then(Value::as_bool)
-        {
-            worker_config.allow_unsigned_wasm = allow_unsigned;
-        }
-
-        if let Some(trust_key_opt) = argv.options.get("trustKey") {
-            extract_string_list(trust_key_opt, "--trust-key", &mut worker_config.trust_keys)?;
-        }
+        let (worker_config, env) = extract_worker_config(argv, &dev_base_config, false, true)?;
 
         let mut watch_ignore = Vec::new();
         if let Some(ignore_opt) = argv.options.get("watchIgnore") {
@@ -1531,16 +1438,6 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         if let Some(ext_opt) = argv.options.get("watchExt") {
             extract_string_list(ext_opt, "--watch-ext", &mut watch_extensions)?;
         }
-
-        if let Some(path) = argv.args.first().and_then(Value::as_str)
-            && !path.is_empty()
-        {
-            worker_config.path = path.to_string();
-        }
-
-        worker_config
-            .validate_plugins()
-            .map_err(|err| err.to_string())?;
 
         *lock(&dev_slot) = Some(CliAction::Dev(Box::new(DevOptions {
             config: worker_config,
