@@ -1,55 +1,57 @@
-import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { createRequire } from 'node:module'
+import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const pluginDir = dirname(fileURLToPath(import.meta.url))
-const entryPath = join(pluginDir, 'pkg', 'cordis_example_wasm_plugin.js')
+const manifestPath = join(pluginDir, 'Cargo.toml')
 
-const build = spawnSync(process.execPath, [join(pluginDir, 'build.mjs')], {
-  cwd: pluginDir,
-  stdio: 'inherit',
-})
-if (build.error) throw build.error
-if (build.status !== 0) process.exit(build.status ?? 1)
+function run(command, args) {
+  const result = spawnSync(command, args, {
+    cwd: pluginDir,
+    stdio: 'inherit',
+  })
+  if (result.error) {
+    throw result.error
+  }
+  if (result.status !== 0) {
+    process.exit(result.status ?? 1)
+  }
+}
 
-const require = createRequire(import.meta.url)
-const wasm = require(entryPath)
+function hasRustTarget(target) {
+  const result = spawnSync('rustup', ['target', 'list', '--installed'], {
+    cwd: pluginDir,
+    encoding: 'utf8',
+  })
+  if (result.error || result.status !== 0) {
+    return false
+  }
+  return result.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .includes(target)
+}
 
-// 1. Verify direct serde-wasm-bindgen round-trip (no JSON strings).
-const directResult = wasm.handle_request_wasm({
-  name: 'Cordis',
-  count: 41,
-})
-assert.deepEqual(directResult, {
-  greeting: 'Hello, Cordis!',
-  count: 42,
-  plugin: 'cordis-example-wasm-plugin',
-})
+// 1. Run native Rust unit tests (including cordis_guest::testing::TestHarness lifecycle tests).
+run('cargo', ['test', '--locked', '--manifest-path', manifestPath, '--all-targets'])
 
-// 2. Verify binary postcard wire round-trip (Uint8Array in -> Uint8Array out).
-const requestBytes = wasm.encode_request_bytes_wasm({
-  name: 'postcard',
-  count: 9,
-})
-assert.ok(requestBytes instanceof Uint8Array, 'encoded postcard request should be a Uint8Array')
-assert.ok(requestBytes.byteLength > 0, 'encoded postcard request should be non-empty')
+// 2. Build the WebAssembly component for wasm32-wasip2 when installed (fall back to wasm32-unknown-unknown).
+const target = hasRustTarget('wasm32-wasip2') ? 'wasm32-wasip2' : 'wasm32-unknown-unknown'
+run('cargo', [
+  'build',
+  '--locked',
+  '--manifest-path',
+  manifestPath,
+  '--target',
+  target,
+  '--release',
+])
 
-const responseBytes = wasm.handle_request_bytes_wasm(requestBytes)
-assert.ok(responseBytes instanceof Uint8Array, 'postcard response should be a Uint8Array')
-assert.ok(responseBytes.byteLength > 0, 'postcard response should be non-empty')
+const wasmPath = join(pluginDir, 'target', target, 'release', 'cordis_example_wasm_plugin.wasm')
+if (!existsSync(wasmPath)) {
+  process.stderr.write(`Expected .wasm artifact not found: ${wasmPath}\n`)
+  process.exit(1)
+}
 
-const decoded = wasm.decode_response_bytes_wasm(responseBytes)
-assert.deepEqual(decoded, {
-  greeting: 'Hello, postcard!',
-  count: 10,
-  plugin: 'cordis-example-wasm-plugin',
-})
-
-// 3. Verify malformed binary postcard payload rejects with a JS TypeError.
-assert.throws(() => {
-  wasm.handle_request_bytes_wasm(new Uint8Array([]))
-}, TypeError)
-
-process.stdout.write('examples/wasm-plugin smoke test passed\n')
+process.stdout.write(`examples/wasm-plugin smoke test passed (${target})\n`)

@@ -1,18 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! Minimal WASM-only Cordis plugin example using `serde`, `postcard`, `wasm-bindgen`,
-//! and `serde-wasm-bindgen` with zero JSON wire serialization and zero `regex`.
+//! Minimal WebAssembly Component Model Cordis plugin (`cordis:plugin@0.1.0`)
+//! using `cordis-guest` and binary `postcard` framing (zero JSON, zero `regex`).
 
-use serde::{Deserialize, Serialize};
+use cordis_guest::prelude::*;
 
-/// Typed plugin request payload exchanged over binary `postcard` or `serde-wasm-bindgen`.
+/// Plugin configuration decoded from `postcard` bytes during `lifecycle.init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginConfig {
+    pub greeting: String,
+}
+
+/// Typed plugin request payload exchanged over binary `postcard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginRequest {
     pub name: String,
     pub count: u32,
 }
 
-/// Typed plugin response payload returned over binary `postcard` or `serde-wasm-bindgen`.
+/// Typed plugin response payload returned over binary `postcard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginResponse {
     pub greeting: String,
@@ -20,77 +26,43 @@ pub struct PluginResponse {
     pub plugin: String,
 }
 
-/// Pure Rust request handler runnable on both native and `wasm32-unknown-unknown` targets.
-pub fn handle_request(req: &PluginRequest) -> PluginResponse {
+/// Pure Rust request handler runnable on both native and `wasm32-wasip2` targets.
+pub fn handle_request(greeting: &str, req: &PluginRequest) -> PluginResponse {
     let target = req.name.trim();
     let name = if target.is_empty() { "world" } else { target };
+    let prefix = greeting.trim();
+    let prefix = if prefix.is_empty() { "Hello" } else { prefix };
     PluginResponse {
-        greeting: format!("Hello, {name}!"),
+        greeting: format!("{prefix}, {name}!"),
         count: req.count.saturating_add(1),
         plugin: "cordis-example-wasm-plugin".to_string(),
     }
 }
 
 /// Binary `postcard` round-trip handler (zero JSON wire strings).
-pub fn handle_request_bytes(input: &[u8]) -> Result<Vec<u8>, postcard::Error> {
+pub fn handle_request_bytes(greeting: &str, input: &[u8]) -> Result<Vec<u8>, postcard::Error> {
     let req: PluginRequest = postcard::from_bytes(input)?;
-    let res = handle_request(&req);
+    let res = handle_request(greeting, &req);
     postcard::to_allocvec(&res)
 }
 
-#[cfg(target_arch = "wasm32")]
-mod wasm {
-    use serde::Serialize;
-    use wasm_bindgen::prelude::*;
-
-    use crate::{handle_request, handle_request_bytes, PluginRequest, PluginResponse};
-
-    fn js_type_error(op: &str, err: impl std::fmt::Display) -> JsValue {
-        js_sys::TypeError::new(&format!("{op}: {err}")).into()
-    }
-
-    fn js_error(op: &str, err: impl std::fmt::Display) -> JsValue {
-        js_sys::Error::new(&format!("{op}: {err}")).into()
-    }
-
-    /// Direct `serde-wasm-bindgen` request/response round-trip.
-    #[wasm_bindgen]
-    pub fn handle_request_wasm(request: JsValue) -> Result<JsValue, JsValue> {
-        let req: PluginRequest = serde_wasm_bindgen::from_value(request)
-            .map_err(|err| js_type_error("handle_request_wasm", err))?;
-        let res = handle_request(&req);
-        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
-        res.serialize(&serializer)
-            .map_err(|err| js_error("handle_request_wasm", err))
-    }
-
-    /// Binary `postcard` request/response round-trip across the WASM boundary.
-    #[wasm_bindgen]
-    pub fn handle_request_bytes_wasm(input: &[u8]) -> Result<Vec<u8>, JsValue> {
-        handle_request_bytes(input).map_err(|err| js_type_error("handle_request_bytes_wasm", err))
-    }
-
-    /// Encode a JS request object into compact `postcard` bytes for binary transport.
-    #[wasm_bindgen]
-    pub fn encode_request_bytes_wasm(request: JsValue) -> Result<Vec<u8>, JsValue> {
-        let req: PluginRequest = serde_wasm_bindgen::from_value(request)
-            .map_err(|err| js_type_error("encode_request_bytes_wasm", err))?;
-        postcard::to_allocvec(&req).map_err(|err| js_error("encode_request_bytes_wasm", err))
-    }
-
-    /// Decode compact `postcard` response bytes into a JS object.
-    #[wasm_bindgen]
-    pub fn decode_response_bytes_wasm(bytes: &[u8]) -> Result<JsValue, JsValue> {
-        let res: PluginResponse = postcard::from_bytes(bytes)
-            .map_err(|err| js_type_error("decode_response_bytes_wasm", err))?;
-        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
-        res.serialize(&serializer)
-            .map_err(|err| js_error("decode_response_bytes_wasm", err))
-    }
+fn apply(config: PluginConfig) -> Result<(), String> {
+    let greeting = config.greeting;
+    on_reply("request", move |req: PluginRequest| {
+        Ok(handle_request(&greeting, &req))
+    })?;
+    on_dispose(|| {
+        let _ = emit("lifecycle:disposed", &"cordis-example-wasm-plugin");
+    });
+    Ok(())
 }
+
+plugin!(PluginConfig, apply);
 
 #[cfg(test)]
 mod tests {
+    use cordis_guest::testing::TestHarness;
+
     use super::*;
 
     #[test]
@@ -99,7 +71,7 @@ mod tests {
             name: "  Cordis  ".to_string(),
             count: 41,
         };
-        let res = handle_request(&req);
+        let res = handle_request("Hello", &req);
         assert_eq!(res.greeting, "Hello, Cordis!");
         assert_eq!(res.count, 42);
         assert_eq!(res.plugin, "cordis-example-wasm-plugin");
@@ -111,7 +83,7 @@ mod tests {
             name: "   ".to_string(),
             count: 0,
         };
-        let res = handle_request(&req);
+        let res = handle_request("Hello", &req);
         assert_eq!(res.greeting, "Hello, world!");
         assert_eq!(res.count, 1);
     }
@@ -123,7 +95,7 @@ mod tests {
             count: 7,
         };
         let encoded = postcard::to_allocvec(&req).expect("encode request");
-        let output_bytes = handle_request_bytes(&encoded).expect("handle postcard bytes");
+        let output_bytes = handle_request_bytes("Hello", &encoded).expect("handle postcard bytes");
         let decoded: PluginResponse = postcard::from_bytes(&output_bytes).expect("decode response");
         assert_eq!(
             decoded,
@@ -136,7 +108,35 @@ mod tests {
     }
 
     #[test]
+    fn component_lifecycle_round_trip_with_test_harness() {
+        let harness = TestHarness::new();
+        let cfg = encode(&PluginConfig {
+            greeting: "Welcome".to_string(),
+        })
+        .expect("encode config");
+        __cordis_plugin_native::init(&cfg).expect("init plugin");
+
+        let req = encode(&PluginRequest {
+            name: "Cordis".to_string(),
+            count: 1,
+        })
+        .expect("encode request");
+        let reply_bytes =
+            __cordis_plugin_native::on_event("request", &req).expect("dispatch request");
+        let reply: PluginResponse = decode(&reply_bytes).expect("decode reply");
+        assert_eq!(reply.greeting, "Welcome, Cordis!");
+        assert_eq!(reply.count, 2);
+        assert_eq!(reply.plugin, "cordis-example-wasm-plugin");
+
+        __cordis_plugin_native::dispose().expect("dispose plugin");
+        let disposed: Vec<String> = harness
+            .emitted_events_typed("lifecycle:disposed")
+            .expect("read disposed events");
+        assert_eq!(disposed, vec!["cordis-example-wasm-plugin".to_string()]);
+    }
+
+    #[test]
     fn postcard_rejects_empty_payload() {
-        assert!(handle_request_bytes(&[]).is_err());
+        assert!(handle_request_bytes("Hello", &[]).is_err());
     }
 }
