@@ -304,7 +304,7 @@ impl WasmTrustStore {
     }
 
     /// Loads trusted ML-DSA-65 public key(s) from a single key/bundle file or a directory
-    /// containing `.pub`, `.key`, or `.postcard` files.
+    /// containing `.pk`, `.pub`, or `.trust.postcard` files.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_from_path(path: &Path) -> Result<Self, WasmHostError> {
         let meta = std::fs::metadata(path).map_err(|source| WasmHostError::Io {
@@ -331,14 +331,8 @@ impl WasmTrustStore {
                     source,
                 })?;
                 let child = entry.path();
-                if child.is_file() {
-                    let ext = child
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_ascii_lowercase());
-                    if matches!(ext.as_deref(), Some("pub" | "key" | "postcard" | "pk")) {
-                        paths.push(child);
-                    }
+                if child.is_file() && is_trusted_key_dir_entry(&child) {
+                    paths.push(child);
                 }
             }
             paths.sort();
@@ -362,20 +356,30 @@ impl WasmTrustStore {
 
     /// Verifies `envelope` against `wasm_bytes` using a single BLAKE3 hash pass and
     /// O(1) key lookup.
+    ///
+    /// When `expected_plugin_name` is `Some(expected)`, the envelope's signed `plugin_name`
+    /// must be `Some(expected)`; missing or mismatched plugin names fail with
+    /// [`WasmHostError::PluginNameMismatch`].
     pub fn verify_envelope(
         &self,
         wasm_bytes: &[u8],
         envelope: &WasmSignatureEnvelope,
+        expected_plugin_name: Option<&str>,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
         let actual_digest = blake3_hash(wasm_bytes);
-        self.verify_envelope_with_digest(actual_digest, envelope)
+        self.verify_envelope_with_digest(actual_digest, envelope, expected_plugin_name)
     }
 
     /// Verifies `envelope` against a precomputed `actual_digest` in O(1) key lookup time.
+    ///
+    /// When `expected_plugin_name` is `Some(expected)`, the envelope's signed `plugin_name`
+    /// must be `Some(expected)`; missing or mismatched plugin names fail with
+    /// [`WasmHostError::PluginNameMismatch`].
     pub fn verify_envelope_with_digest(
         &self,
         actual_digest: Blake3Hash,
         envelope: &WasmSignatureEnvelope,
+        expected_plugin_name: Option<&str>,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
         if envelope.version != WASM_SIGNATURE_ENVELOPE_VERSION {
             return Err(WasmHostError::InvalidSignatureEnvelope {
@@ -414,11 +418,31 @@ impl WasmTrustStore {
                 key_id: envelope.key_id,
             });
         }
+        if let Some(expected) = expected_plugin_name {
+            match envelope.plugin_name.as_deref() {
+                Some(actual) if actual == expected => {}
+                actual => {
+                    return Err(WasmHostError::PluginNameMismatch {
+                        expected: expected.to_owned(),
+                        actual: actual.map(ToOwned::to_owned),
+                    });
+                }
+            }
+        }
         Ok(VerifiedWasmArtifact {
             digest: actual_digest,
             signer_key_id: Some(envelope.key_id),
         })
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_trusted_key_dir_entry(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".pk") || lower.ends_with(".pub") || lower.ends_with(".trust.postcard")
 }
 
 /// Builds a [`crate::WasmSignatureVerifier`] backed by FIPS 204 ML-DSA-65 and an O(1)
@@ -458,10 +482,7 @@ pub fn verify_manifest_ml_dsa_65_signature(
     let sig = MlDsa65Signature::try_from_slice(&manifest_sig.signature)
         .map_err(|err| format!("invalid ML-DSA-65 signature: {err}"))?;
     let digest = blake3_hash(wasm_bytes);
-    if pk.verify(digest.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT)
-        || pk.verify(wasm_bytes, &sig, WASM_SIGNATURE_CONTEXT)
-        || pk.verify(wasm_bytes, &sig, b"")
-    {
+    if pk.verify(digest.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
         Ok(())
     } else {
         Err(format!(
@@ -503,18 +524,44 @@ mod tests {
         assert_eq!(decoded, env);
 
         let store = WasmTrustStore::new().with_key(kp.public_key().clone());
-        let verified = store.verify_envelope(wasm, &decoded).unwrap();
+        let verified = store
+            .verify_envelope(wasm, &decoded, Some("demo-plugin"))
+            .unwrap();
         assert_eq!(verified.digest, blake3_hash(wasm));
         assert_eq!(verified.signer_key_id, Some(kp.public_key().key_id()));
 
+        // Expected plugin name mismatch fails with PluginNameMismatch
+        let mismatch = store.verify_envelope(wasm, &decoded, Some("other-plugin"));
+        assert!(matches!(
+            mismatch,
+            Err(WasmHostError::PluginNameMismatch {
+                ref expected,
+                actual: Some(ref actual),
+            }) if expected == "other-plugin" && actual == "demo-plugin"
+        ));
+
+        // Envelope without plugin_name fails when an expected name is enforced
+        let unnamed_env =
+            WasmSignatureEnvelope::sign_deterministic(kp.secret_key(), wasm, None).unwrap();
+        let missing_name = store.verify_envelope(wasm, &unnamed_env, Some("demo-plugin"));
+        assert!(matches!(
+            missing_name,
+            Err(WasmHostError::PluginNameMismatch {
+                ref expected,
+                actual: None,
+            }) if expected == "demo-plugin"
+        ));
+        // Passing None allows inspection without binding check
+        assert!(store.verify_envelope(wasm, &unnamed_env, None).is_ok());
+
         // Tampered WASM bytes fail with DigestMismatch
-        let err = store.verify_envelope(b"\0asm\x01\x00\x00\x00tampered", &decoded);
+        let err = store.verify_envelope(b"\0asm\x01\x00\x00\x00tampered", &decoded, None);
         assert!(matches!(err, Err(WasmHostError::DigestMismatch { .. })));
 
         // Untrusted key fails with UntrustedKey
         let empty_store = WasmTrustStore::new();
         assert!(matches!(
-            empty_store.verify_envelope(wasm, &decoded),
+            empty_store.verify_envelope(wasm, &decoded, Some("demo-plugin")),
             Err(WasmHostError::UntrustedKey { .. })
         ));
 
@@ -526,7 +573,7 @@ mod tests {
             ..decoded.clone()
         };
         assert!(matches!(
-            store.verify_envelope(wasm, &bad_env),
+            store.verify_envelope(wasm, &bad_env, Some("demo-plugin")),
             Err(WasmHostError::InvalidSignature { .. })
         ));
 
@@ -559,5 +606,130 @@ mod tests {
         let single_store = WasmTrustStore::from_postcard(&single_wire).unwrap();
         assert_eq!(single_store.len(), 1);
         assert!(single_store.contains(&kp1.public_key().key_id()));
+    }
+
+    #[test]
+    fn verify_manifest_ml_dsa_65_signature_accepts_only_canonical_blake3_with_context() {
+        let kp = MlDsa65Keypair::from_seed(&[0x44u8; ML_DSA_65_SEED_LEN]);
+        let wasm = b"\0asm\x01\x00\x00\x00canonical-manifest-test";
+        let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+        let pk_bytes = kp.public_key().to_bytes().to_vec();
+
+        // Canonical: BLAKE3 digest with WASM_SIGNATURE_CONTEXT -> succeeds.
+        let digest = blake3_hash(wasm);
+        let canonical_sig = kp
+            .secret_key()
+            .sign_deterministic(digest.as_bytes(), WASM_SIGNATURE_CONTEXT)
+            .unwrap();
+        let canonical_manifest_sig = crate::manifest::WasmManifestSignature {
+            algorithm: "ml-dsa-65".to_owned(),
+            public_key: pk_bytes.clone(),
+            signature: canonical_sig.as_bytes().to_vec(),
+        };
+        assert!(
+            verify_manifest_ml_dsa_65_signature(wasm, &canonical_manifest_sig, Some(&store))
+                .is_ok()
+        );
+
+        // Raw bytes with WASM_SIGNATURE_CONTEXT -> must fail.
+        let raw_ctx_sig = kp
+            .secret_key()
+            .sign_deterministic(wasm, WASM_SIGNATURE_CONTEXT)
+            .unwrap();
+        let raw_ctx_manifest_sig = crate::manifest::WasmManifestSignature {
+            algorithm: "ml-dsa-65".to_owned(),
+            public_key: pk_bytes.clone(),
+            signature: raw_ctx_sig.as_bytes().to_vec(),
+        };
+        assert!(
+            verify_manifest_ml_dsa_65_signature(wasm, &raw_ctx_manifest_sig, Some(&store)).is_err()
+        );
+
+        // Raw bytes with empty context b"" -> must fail.
+        let raw_empty_ctx_sig = kp.secret_key().sign_deterministic(wasm, b"").unwrap();
+        let raw_empty_ctx_manifest_sig = crate::manifest::WasmManifestSignature {
+            algorithm: "ml-dsa-65".to_owned(),
+            public_key: pk_bytes.clone(),
+            signature: raw_empty_ctx_sig.as_bytes().to_vec(),
+        };
+        assert!(
+            verify_manifest_ml_dsa_65_signature(wasm, &raw_empty_ctx_manifest_sig, Some(&store))
+                .is_err()
+        );
+
+        // BLAKE3 digest with empty context b"" -> must fail.
+        let digest_empty_ctx_sig = kp
+            .secret_key()
+            .sign_deterministic(digest.as_bytes(), b"")
+            .unwrap();
+        let digest_empty_ctx_manifest_sig = crate::manifest::WasmManifestSignature {
+            algorithm: "ml-dsa-65".to_owned(),
+            public_key: pk_bytes,
+            signature: digest_empty_ctx_sig.as_bytes().to_vec(),
+        };
+        assert!(
+            verify_manifest_ml_dsa_65_signature(wasm, &digest_empty_ctx_manifest_sig, Some(&store))
+                .is_err()
+        );
+
+        // Empty trust store rejects even a valid canonical signature.
+        let empty_store = WasmTrustStore::new();
+        let err =
+            verify_manifest_ml_dsa_65_signature(wasm, &canonical_manifest_sig, Some(&empty_store))
+                .unwrap_err();
+        assert!(err.contains("untrusted"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn load_from_path_directory_loads_only_typed_trust_extensions_and_preserves_single_file() {
+        let dir =
+            std::env::temp_dir().join(format!("cordis-trust-dir-ext-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kp1 = MlDsa65Keypair::from_seed(&[0x11u8; ML_DSA_65_SEED_LEN]);
+        let kp2 = MlDsa65Keypair::from_seed(&[0x22u8; ML_DSA_65_SEED_LEN]);
+        let kp3 = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
+
+        // Valid trust files: .pk (postcard single key), .pub (raw 1,952-byte key), .trust.postcard (bundle).
+        std::fs::write(
+            dir.join("publisher.pk"),
+            postcard::to_allocvec(kp1.public_key()).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("raw.pub"), kp2.public_key().to_bytes()).unwrap();
+        let bundle = WasmTrustStore::new()
+            .with_key(kp3.public_key().clone())
+            .to_postcard()
+            .unwrap();
+        std::fs::write(dir.join("release.trust.postcard"), &bundle).unwrap();
+
+        // Non-trust files in the same directory MUST be ignored without failing directory load.
+        std::fs::write(dir.join("secret.key"), b"not-a-public-key").unwrap();
+        std::fs::write(dir.join("plugin.wasm.postcard"), b"manifest-bytes").unwrap();
+        std::fs::write(dir.join("plugin.manifest.postcard"), b"manifest-bytes").unwrap();
+        std::fs::write(dir.join("cordis.ledger.postcard"), b"ledger-bytes").unwrap();
+        std::fs::write(dir.join("misc.postcard"), b"other-postcard-bytes").unwrap();
+
+        let loaded = WasmTrustStore::load_from_path(&dir).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert!(loaded.contains(&kp1.public_key().key_id()));
+        assert!(loaded.contains(&kp2.public_key().key_id()));
+        assert!(loaded.contains(&kp3.public_key().key_id()));
+
+        // Single-file loading still accepts any filename for raw 1,952-byte keys, postcard keys, and bundles.
+        let raw_custom = dir.join("custom.key");
+        std::fs::write(&raw_custom, kp2.public_key().to_bytes()).unwrap();
+        let single_raw = WasmTrustStore::load_from_path(&raw_custom).unwrap();
+        assert_eq!(single_raw.len(), 1);
+        assert!(single_raw.contains(&kp2.public_key().key_id()));
+
+        let single_bundle =
+            WasmTrustStore::load_from_path(&dir.join("release.trust.postcard")).unwrap();
+        assert_eq!(single_bundle.len(), 1);
+        assert!(single_bundle.contains(&kp3.public_key().key_id()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

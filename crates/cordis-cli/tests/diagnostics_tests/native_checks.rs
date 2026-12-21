@@ -250,6 +250,8 @@ fn cordis_binary_end_to_end_info_check_doctor_completions() {
             wasm_file.to_str().unwrap(),
             "--key",
             sk_file.to_str().unwrap(),
+            "--plugin-name",
+            "mod",
         ])
         .output()
         .unwrap();

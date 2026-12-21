@@ -65,16 +65,17 @@ impl WasmPluginLoader {
         digest: Blake3Hash,
         envelope: &WasmSignatureEnvelope,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let verified = match self
-            .trust_store
-            .verify_envelope_with_digest(digest, envelope)
-        {
-            Ok(v) => v,
-            Err(err) => {
-                self.record_ledger_event("wasm.rejected", &name, digest, Some(envelope.key_id));
-                return Err(err);
-            }
-        };
+        let verified =
+            match self
+                .trust_store
+                .verify_envelope_with_digest(digest, envelope, Some(&name))
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    self.record_ledger_event("wasm.rejected", &name, digest, Some(envelope.key_id));
+                    return Err(err);
+                }
+            };
         self.compile_verified_bytes_inner(name, bytes, verified.digest, verified.signer_key_id)
     }
 
@@ -90,9 +91,11 @@ impl WasmPluginLoader {
         let name = name.into();
         let trust_store = Arc::clone(&self.trust_store);
         let key_id = envelope.key_id;
+        let expected_name = name.clone();
         let (bytes, digest, verified_res) = tokio::task::spawn_blocking(move || {
             let digest = blake3_hash(&bytes);
-            let res = trust_store.verify_envelope_with_digest(digest, &envelope);
+            let res =
+                trust_store.verify_envelope_with_digest(digest, &envelope, Some(&expected_name));
             (bytes, digest, res)
         })
         .await
@@ -181,8 +184,9 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let trust_store = Arc::clone(&self.trust_store);
         let key_id = envelope.key_id;
+        let expected_name = name.clone();
         let verified_res = tokio::task::spawn_blocking(move || {
-            trust_store.verify_envelope_with_digest(digest, &envelope)
+            trust_store.verify_envelope_with_digest(digest, &envelope, Some(&expected_name))
         })
         .await
         .map_err(|err| {
@@ -408,7 +412,6 @@ impl WasmPluginLoader {
             bytes,
             self.signature_verifier.as_ref(),
             self.trust_store.as_ref(),
-            self.trust_policy,
             self.ledger.as_ref(),
         )
     }
@@ -422,7 +425,6 @@ impl WasmPluginLoader {
         let manifest_owned = manifest.clone();
         let signature_verifier = self.signature_verifier.clone();
         let trust_store = Arc::clone(&self.trust_store);
-        let trust_policy = self.trust_policy;
         let ledger = Arc::clone(&self.ledger);
         let (bytes, verify_res) = tokio::task::spawn_blocking(move || {
             let res = verify_manifest_integrity_with_digest(
@@ -430,7 +432,6 @@ impl WasmPluginLoader {
                 &bytes,
                 signature_verifier.as_ref(),
                 trust_store.as_ref(),
-                trust_policy,
                 ledger.as_ref(),
             );
             (bytes, res)
@@ -681,7 +682,6 @@ impl WasmPluginLoader {
         let manifest_owned = manifest.clone();
         let signature_verifier = self.signature_verifier.clone();
         let trust_store = Arc::clone(&self.trust_store);
-        let trust_policy = self.trust_policy;
         let ledger = Arc::clone(&self.ledger);
         let (bytes, verify_res) = tokio::task::spawn_blocking(move || {
             let res = (|| -> Result<(), WasmHostError> {
@@ -722,15 +722,12 @@ impl WasmPluginLoader {
                             }
                         })?;
                     } else if sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
-                        let store = if trust_store.is_empty()
-                            && trust_policy == WasmTrustPolicy::AllowUnsigned
-                        {
-                            None
-                        } else {
-                            Some(trust_store.as_ref())
-                        };
-                        verify_manifest_ml_dsa_65_signature(&bytes, sig, store).map_err(
-                            |reason| {
+                        verify_manifest_ml_dsa_65_signature(
+                            &bytes,
+                            sig,
+                            Some(trust_store.as_ref()),
+                        )
+                        .map_err(|reason| {
                                 record_wasm_ledger_event(
                                     ledger.as_ref(),
                                     "wasm.rejected",

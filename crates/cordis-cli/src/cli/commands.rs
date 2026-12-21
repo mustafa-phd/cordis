@@ -326,7 +326,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         .expect("--out option should register");
     sign_wasm_cmd
         .option(
-            "--name [name:string]",
+            "--name, --plugin-name [name:string]",
             "Optional logical plugin name embedded in the signature envelope",
             OptionConfig::default(),
         )
@@ -355,7 +355,8 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .map(ToString::to_string);
         let plugin_name = argv
             .options
-            .get("name")
+            .get("pluginName")
+            .or_else(|| argv.options.get("name"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(ToString::to_string);
@@ -383,6 +384,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--sig option should register");
+    verify_wasm_cmd
+        .option(
+            "--plugin-name [name:string]",
+            "Expected logical plugin name bound in the signature envelope",
+            OptionConfig::default(),
+        )
+        .expect("--plugin-name option should register");
     register_trust_key_option(&verify_wasm_cmd);
     let verify_slot = Arc::clone(&pending_action);
     verify_wasm_cmd.action(move |argv| {
@@ -399,6 +407,12 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(ToString::to_string);
+        let plugin_name = argv
+            .options
+            .get("pluginName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
         let mut trust_keys = Vec::new();
         if let Some(opt) = argv.options.get("trustKey") {
             extract_string_list(opt, "--trust-key", &mut trust_keys)?;
@@ -407,6 +421,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             wasm_path,
             sig_path,
             trust_keys,
+            plugin_name,
         }));
         Ok(None)
     });

@@ -66,6 +66,8 @@ fn cli_parses_keygen_sign_verify_and_trust_flags() {
             "./plugins/echo.wasm",
             "--sig",
             "./plugins/echo.wasm.sig",
+            "--plugin-name",
+            "echo",
             "--trust-key",
             "./keys/dev.pk",
             "--trust-key",
@@ -81,6 +83,30 @@ fn cli_parses_keygen_sign_verify_and_trust_flags() {
             wasm_path: "./plugins/echo.wasm".to_string(),
             sig_path: Some("./plugins/echo.wasm.sig".to_string()),
             trust_keys: vec!["./keys/dev.pk".to_string(), "./keys/extra.pk".to_string()],
+            plugin_name: Some("echo".to_string()),
+        })
+    );
+
+    let sign_plugin_name = parse_args(
+        &args(&[
+            "sign-wasm",
+            "./plugins/echo.wasm",
+            "--key",
+            "./keys/dev.sk",
+            "--plugin-name",
+            "echo",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect("parse sign-wasm with --plugin-name");
+    assert_eq!(
+        sign_plugin_name,
+        CliAction::SignWasm(SignWasmOptions {
+            wasm_path: "./plugins/echo.wasm".to_string(),
+            secret_key_path: "./keys/dev.sk".to_string(),
+            out_path: None,
+            plugin_name: Some("echo".to_string()),
         })
     );
 
@@ -290,16 +316,46 @@ mod native {
         );
         assert!(sign_out.signature_path.exists());
 
-        // Verify succeeds with the matching trusted public key.
+        // Verify succeeds with the matching trusted public key and matching --plugin-name.
         let verify_out = run_verify_wasm(&VerifyWasmOptions {
             wasm_path: wasm_path.to_string_lossy().into_owned(),
             sig_path: None,
             trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+            plugin_name: Some("plugin".to_string()),
         })
         .expect("verify-wasm succeeds");
         assert_eq!(verify_out.digest, sign_out.digest);
         assert_eq!(verify_out.signer_key_id, keygen.key_id);
         assert_eq!(verify_out.plugin_name.as_deref(), Some("plugin"));
+
+        // Verify fails when --plugin-name does not match the signed envelope.
+        let wrong_name_err = run_verify_wasm(&VerifyWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            sig_path: None,
+            trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+            plugin_name: Some("other-plugin".to_string()),
+        })
+        .unwrap_err();
+        assert!(wrong_name_err.contains("plugin_name mismatch"));
+        assert!(wrong_name_err.contains("--plugin-name other-plugin"));
+
+        // Verify fails when envelope has plugin_name = None and --plugin-name is required.
+        let unnamed_sig = dir.join("unnamed.wasm.sig");
+        run_sign_wasm(&SignWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: Some(unnamed_sig.to_string_lossy().into_owned()),
+            plugin_name: None,
+        })
+        .unwrap();
+        let missing_name_err = run_verify_wasm(&VerifyWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            sig_path: Some(unnamed_sig.to_string_lossy().into_owned()),
+            trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+            plugin_name: Some("plugin".to_string()),
+        })
+        .unwrap_err();
+        assert!(missing_name_err.contains("missing bound plugin_name"));
 
         // Verify fails with an untrusted key.
         let other_sk = dir.join("other.sk");
@@ -314,6 +370,7 @@ mod native {
             wasm_path: wasm_path.to_string_lossy().into_owned(),
             sig_path: None,
             trust_keys: vec![other_pk.to_string_lossy().into_owned()],
+            plugin_name: None,
         })
         .unwrap_err();
         assert!(untrusted_err.contains("untrusted"));
@@ -327,6 +384,7 @@ mod native {
             wasm_path: wasm_path.to_string_lossy().into_owned(),
             sig_path: None,
             trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+            plugin_name: None,
         })
         .unwrap_err();
         assert!(tamper_err.contains("mismatch") || tamper_err.contains("verification failed"));
@@ -338,6 +396,7 @@ mod native {
             wasm_path: wasm_path.to_string_lossy().into_owned(),
             sig_path: None,
             trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+            plugin_name: None,
         })
         .unwrap_err();
         assert!(corrupt_err.contains("invalid signature sidecar"));
@@ -572,6 +631,111 @@ mod native {
             .expect("ledgers verified after signed v2 reload");
 
         runtime.shutdown(None).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_enforces_plugin_name_binding_and_loads_directory_trust_store_with_sidecars() {
+        let dir = temp_dir("doctor-plugin-binding");
+        let sk_path = dir.join("rel.sk");
+        let pk_path = dir.join("rel.pk");
+        let wasm_path = dir.join("svc.wasm");
+        let cfg_path = dir.join("cordis.yml");
+
+        run_keygen(&KeygenOptions {
+            out_secret: sk_path.to_string_lossy().into_owned(),
+            out_public: pk_path.to_string_lossy().into_owned(),
+            force: false,
+        })
+        .unwrap();
+
+        std::fs::write(&wasm_path, compile_rev_wasm(3)).unwrap();
+        std::fs::write(&cfg_path, "- id: svc\n  name: ./svc.wasm\n").unwrap();
+
+        // Populate directory with non-trust sidecars that previously broke directory --trust-key scans.
+        std::fs::write(dir.join("ignored.key"), b"not-a-public-key").unwrap();
+        std::fs::write(dir.join("other.wasm.postcard"), b"manifest-bytes").unwrap();
+        std::fs::write(dir.join("other.manifest.postcard"), b"manifest-bytes").unwrap();
+        std::fs::write(dir.join("cordis.ledger.postcard"), b"not-a-key").unwrap();
+
+        // 1. Signed for "wrong-plugin" -> doctor fails with PluginNameMismatch and re-sign hint.
+        run_sign_wasm(&SignWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: None,
+            plugin_name: Some("wrong-plugin".to_string()),
+        })
+        .unwrap();
+
+        let mismatch_report = run_doctor_with_options(
+            &cfg_path,
+            &BTreeMap::new(),
+            &[],
+            &dir,
+            false,
+            &[dir.to_string_lossy().into_owned()],
+            &[],
+        );
+        assert!(mismatch_report.has_failures());
+        let formatted_mismatch = format_doctor_report(&mismatch_report);
+        assert!(
+            formatted_mismatch.contains("plugin_name mismatch"),
+            "expected plugin_name mismatch in doctor report:\n{formatted_mismatch}"
+        );
+        assert!(
+            formatted_mismatch.contains("cordis sign-wasm")
+                && formatted_mismatch.contains("--plugin-name svc"),
+            "expected re-sign hint in doctor report:\n{formatted_mismatch}"
+        );
+
+        // 2. Signed with plugin_name = None -> doctor also fails with re-sign hint.
+        run_sign_wasm(&SignWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: None,
+            plugin_name: None,
+        })
+        .unwrap();
+        let missing_name_report = run_doctor_with_options(
+            &cfg_path,
+            &BTreeMap::new(),
+            &[],
+            &dir,
+            false,
+            &[dir.to_string_lossy().into_owned()],
+            &[],
+        );
+        assert!(missing_name_report.has_failures());
+        let formatted_missing = format_doctor_report(&missing_name_report);
+        assert!(
+            formatted_missing.contains("missing bound plugin_name")
+                && formatted_missing.contains("--plugin-name svc"),
+            "expected missing bound plugin_name with re-sign hint:\n{formatted_missing}"
+        );
+
+        // 3. Re-signed with matching plugin_name "svc" -> doctor passes using directory --trust-key!
+        run_sign_wasm(&SignWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: None,
+            plugin_name: Some("svc".to_string()),
+        })
+        .unwrap();
+        let ok_report = run_doctor_with_options(
+            &cfg_path,
+            &BTreeMap::new(),
+            &[],
+            &dir,
+            false,
+            &[dir.to_string_lossy().into_owned()],
+            &[],
+        );
+        assert!(
+            !ok_report.has_failures(),
+            "expected doctor to pass with directory trust store and matching plugin_name:\n{}",
+            format_doctor_report(&ok_report)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

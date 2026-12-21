@@ -190,4 +190,5 @@ pub struct VerifyWasmOptions {
     pub wasm_path: String,
     pub sig_path: Option<String>,
     pub trust_keys: Vec<String>,
+    pub plugin_name: Option<String>,
 }

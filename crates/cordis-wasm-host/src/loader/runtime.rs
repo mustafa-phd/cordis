@@ -272,7 +272,6 @@ impl WasmPluginLoader {
             wasm_bytes,
             self.signature_verifier.as_ref(),
             self.trust_store.as_ref(),
-            self.trust_policy,
             self.ledger.as_ref(),
         )
         .map(|_| ())
