@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 use tokio::sync::Notify;
 
-use crate::files::{CONCURRENCY_LIMIT, Locator, is_missing, posix_join, read_text, resolve_path};
+use crate::files::{
+    CONCURRENCY_LIMIT, Locator, is_missing, is_within, normalize_lexical, posix_join, read_text,
+    realpath, resolve_path,
+};
 use crate::readers::{ReaderError, read_root_dependency_names, resolve_hoisted_dep};
 use crate::state::{InstallGraph, InstallState, PackageState, name_of, split_name};
 use crate::yarn_classic::parse_lock_versions;
@@ -98,10 +101,35 @@ type RawDepsList = Vec<(String, Vec<String>)>;
 
 struct WalkContext {
     root: std::path::PathBuf,
+    real_root: std::path::PathBuf,
     locate: Locator,
     resolved: HashMap<String, HashMap<Option<String>, BTreeSet<String>>>,
     local_names: HashSet<String>,
     collect_deps: bool,
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn sanitize_modules_folder(root: &Path, raw: &str) -> Option<String> {
+    let folder = raw.replace('\\', "/");
+    if folder.is_empty()
+        || folder.starts_with('/')
+        || has_windows_drive_prefix(&folder)
+        || Path::new(&folder).is_absolute()
+    {
+        return None;
+    }
+    if !is_within(&resolve_path(root, &folder), root) {
+        return None;
+    }
+    let normalized = posix_join("", &folder);
+    if normalized.is_empty() || normalized == ".." || normalized.starts_with("../") {
+        return None;
+    }
+    Some(normalized)
 }
 
 enum WorkItem {
@@ -183,15 +211,19 @@ async fn read_yarn_classic_core(
         .modules_folders
         .unwrap_or_else(|| vec!["node_modules".to_string()])
         .into_iter()
-        .map(|f| f.replace('\\', "/"))
+        .filter_map(|f| sanitize_modules_folder(root, &f))
         .collect();
 
     if folders.is_empty() {
         return Ok(Some((InstallState::new(), Vec::new())));
     }
 
+    let root_norm = normalize_lexical(root);
+    let real_root = realpath(&root_norm).await.unwrap_or(root_norm);
+
     let ctx = Arc::new(WalkContext {
         root: root.to_path_buf(),
+        real_root,
         locate,
         resolved,
         local_names,
@@ -381,7 +413,15 @@ async fn process_item(
     match item {
         WorkItem::Folder { folder, bundler } => {
             let dir_path = resolve_path(&ctx.root, &folder);
-            let Some(entries) = read_dir_entries(&dir_path).await? else {
+            let canonical_dir = match realpath(&dir_path).await {
+                Ok(path) => path,
+                Err(err) if is_missing(&err) => return Ok(Vec::new()),
+                Err(err) => return Err(ReaderError::Io(err)),
+            };
+            if !canonical_dir.starts_with(&ctx.real_root) {
+                return Ok(Vec::new());
+            }
+            let Some(entries) = read_dir_entries(&canonical_dir).await? else {
                 return Ok(Vec::new());
             };
             let mut children = Vec::with_capacity(entries.len());
@@ -904,5 +944,182 @@ mod tests {
         assert!(missing_state.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_relative_and_absolute_modules_folders_outside_root() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-containment-{}-{seq}",
+            std::process::id()
+        ));
+        let project_root = base.join("project");
+        let sibling_prefix = base.join("project-evil");
+        let outside_rel = base.join("outside-rel");
+        let outside_abs = base.join("outside-abs");
+
+        std::fs::create_dir_all(project_root.join("node_modules/in-root-pkg")).unwrap();
+        std::fs::create_dir_all(project_root.join("packages/a/node_modules/workspace-pkg"))
+            .unwrap();
+        std::fs::create_dir_all(sibling_prefix.join("canary-prefix-pkg")).unwrap();
+        std::fs::create_dir_all(outside_rel.join("canary-rel-pkg")).unwrap();
+        std::fs::create_dir_all(outside_abs.join("canary-abs-pkg")).unwrap();
+
+        std::fs::write(
+            project_root.join("node_modules/in-root-pkg/package.json"),
+            r#"{"name":"in-root-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join("packages/a/node_modules/workspace-pkg/package.json"),
+            r#"{"name":"workspace-pkg","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sibling_prefix.join("canary-prefix-pkg/package.json"),
+            r#"{"name":"canary-prefix-pkg","version":"9.9.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside_rel.join("canary-rel-pkg/package.json"),
+            r#"{"name":"canary-rel-pkg","version":"9.9.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside_abs.join("canary-abs-pkg/package.json"),
+            r#"{"name":"canary-abs-pkg","version":"9.9.2"}"#,
+        )
+        .unwrap();
+
+        let outside_abs_str = outside_abs.to_string_lossy().replace('\\', "/");
+        let integrity = format!(
+            r#"{{
+              "modulesFolders": [
+                "",
+                ".",
+                "node_modules",
+                "packages/a/../a/node_modules",
+                "../outside-rel",
+                "../project-evil",
+                "packages/a/../../../outside-rel",
+                "{outside_abs_str}",
+                "C:\\outside-win"
+              ],
+              "lockfileEntries": {{}}
+            }}"#
+        );
+        std::fs::write(project_root.join("node_modules/.yarn-integrity"), integrity).unwrap();
+
+        let state = read_yarn_classic_state(&project_root).await.unwrap();
+        assert!(!state.values().any(|p| matches!(
+            p.name.as_str(),
+            "canary-rel-pkg" | "canary-abs-pkg" | "canary-prefix-pkg"
+        )));
+        assert!(state.contains_key("node_modules/in-root-pkg"));
+        assert!(state.contains_key("packages/a/node_modules/workspace-pkg"));
+
+        let graph = read_yarn_classic_graph(&project_root).await.unwrap();
+        assert_eq!(graph.state, state);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_symlinked_modules_folder_outside_root_and_allows_symlinked_root() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "cordis-pm-yarn-classic-symlink-containment-{}-{seq}",
+            std::process::id()
+        ));
+        let real_project_root = base.join("real-project");
+        let symlinked_project_root = base.join("link-project");
+        let outside_dir = base.join("outside-symlink-target");
+        let sibling_prefix_dir = base.join("real-project-evil");
+        let linked_pkg_target = real_project_root.join("packages/linked-pkg");
+
+        std::fs::create_dir_all(real_project_root.join("node_modules/in-root-pkg")).unwrap();
+        std::fs::create_dir_all(real_project_root.join("packages/a/node_modules/workspace-pkg"))
+            .unwrap();
+        std::fs::create_dir_all(&linked_pkg_target).unwrap();
+        std::fs::create_dir_all(outside_dir.join("canary-symlink-pkg")).unwrap();
+        std::fs::create_dir_all(sibling_prefix_dir.join("canary-prefix-symlink-pkg")).unwrap();
+
+        std::fs::write(
+            real_project_root.join("node_modules/in-root-pkg/package.json"),
+            r#"{"name":"in-root-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            real_project_root.join("packages/a/node_modules/workspace-pkg/package.json"),
+            r#"{"name":"workspace-pkg","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            linked_pkg_target.join("package.json"),
+            r#"{"name":"linked-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside_dir.join("canary-symlink-pkg/package.json"),
+            r#"{"name":"canary-symlink-pkg","version":"9.9.3"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sibling_prefix_dir.join("canary-prefix-symlink-pkg/package.json"),
+            r#"{"name":"canary-prefix-symlink-pkg","version":"9.9.4"}"#,
+        )
+        .unwrap();
+
+        // Symlinked modulesFolders pointing outside project root (including sibling prefix).
+        std::os::unix::fs::symlink(&outside_dir, real_project_root.join("escaped_modules"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            &sibling_prefix_dir,
+            real_project_root.join("prefix_escaped_modules"),
+        )
+        .unwrap();
+        // Legitimate symlinked package inside node_modules.
+        std::os::unix::fs::symlink(
+            &linked_pkg_target,
+            real_project_root.join("node_modules/linked-pkg"),
+        )
+        .unwrap();
+        // Symlink pointing to the project root itself (simulates e.g. /var -> /private/var).
+        std::os::unix::fs::symlink(&real_project_root, &symlinked_project_root).unwrap();
+
+        std::fs::write(
+            real_project_root.join("node_modules/.yarn-integrity"),
+            r#"{
+              "modulesFolders": [
+                "node_modules",
+                "packages/a/node_modules",
+                "escaped_modules",
+                "prefix_escaped_modules"
+              ],
+              "lockfileEntries": {}
+            }"#,
+        )
+        .unwrap();
+
+        // Verify both direct root and symlinked project root.
+        for root in [&real_project_root, &symlinked_project_root] {
+            let state = read_yarn_classic_state(root).await.unwrap();
+            assert!(!state.values().any(|p| matches!(
+                p.name.as_str(),
+                "canary-symlink-pkg" | "canary-prefix-symlink-pkg"
+            )));
+            assert!(state.contains_key("node_modules/in-root-pkg"));
+            assert!(state.contains_key("packages/a/node_modules/workspace-pkg"));
+            let linked = &state["node_modules/linked-pkg"];
+            assert_eq!(linked.name, "linked-pkg");
+            assert!(linked.local);
+            assert_eq!(
+                linked.resolution,
+                format!("link:{}", linked_pkg_target.display())
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
