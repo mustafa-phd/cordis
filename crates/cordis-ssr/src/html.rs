@@ -5,8 +5,10 @@ use std::fmt;
 use std::future::Future;
 
 use futures_util::future::BoxFuture;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
-use crate::escape::escape_style;
+use crate::escape::{escape_script_json, escape_style};
 
 /// Default error-boundary fallback markup emitted when a deferred `Suspense`
 /// future fails under [`crate::ErrorMode::Fallback`].
@@ -102,6 +104,15 @@ pub enum Html {
         /// Deferred future producing replacement HTML.
         content: BoxFuture<'static, Result<Html, SsrError>>,
     },
+    /// Client-side WASM island hydration boundary with binary `postcard`-encoded state.
+    Island {
+        /// Island component name emitted in `data-cordis-island`.
+        name: Cow<'static, str>,
+        /// Binary `postcard`-encoded island state (no JSON).
+        props: Vec<u8>,
+        /// Server-rendered initial children inside the island boundary.
+        children: Box<Html>,
+    },
     /// Renders nothing.
     Empty,
 }
@@ -146,6 +157,184 @@ pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
         Cow::Owned(escaped) => Cow::Owned(escaped),
     };
     h("style").child(Html::Raw(safe))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn serialize_json<T: Serialize>(value: &T) -> Result<String, SsrError> {
+    sonic_rs::to_string(value).map_err(|err| SsrError::Codec(err.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn serialize_json<T: Serialize>(value: &T) -> Result<String, SsrError> {
+    serde_json::to_string(value).map_err(|err| SsrError::Codec(err.to_string()))
+}
+
+/// Creates a `<script id="..." type="application/json">` element from a
+/// pre-serialized JSON string, escaping `<`, `>`, `&`, U+2028, and U+2029 via
+/// [`escape_script_json`] to prevent HTML parser breakout.
+#[inline]
+pub fn script_json_raw(id: &'static str, json: impl Into<Cow<'static, str>>) -> Html {
+    let json = json.into();
+    let safe = match escape_script_json(&json) {
+        Cow::Borrowed(_) => json,
+        Cow::Owned(escaped) => Cow::Owned(escaped),
+    };
+    h("script")
+        .attr("id", id)
+        .attr("type", "application/json")
+        .child(Html::Raw(safe))
+}
+
+/// Serializes `value` as JSON (`sonic-rs` on native, `serde_json` on `wasm32`)
+/// and embeds it safely inside `<script id="..." type="application/json">...</script>`.
+#[inline]
+pub fn script_json<T: Serialize>(id: &'static str, value: &T) -> Result<Html, SsrError> {
+    let json = serialize_json(value)?;
+    Ok(script_json_raw(id, json))
+}
+
+/// Creates an [`Html::Island`] hydration boundary with binary `postcard`-encoded
+/// state (no JSON) and server-rendered initial `children`.
+#[inline]
+pub fn island<T: Serialize>(
+    name: impl Into<Cow<'static, str>>,
+    props: &T,
+    children: impl Into<Html>,
+) -> Result<Html, SsrError> {
+    let bytes = postcard::to_allocvec(props).map_err(SsrError::from)?;
+    Ok(island_raw(name, bytes, children))
+}
+
+/// Creates an [`Html::Island`] hydration boundary from pre-encoded binary
+/// `postcard` bytes and server-rendered initial `children`.
+#[inline]
+pub fn island_raw(
+    name: impl Into<Cow<'static, str>>,
+    props: Vec<u8>,
+    children: impl Into<Html>,
+) -> Html {
+    Html::Island {
+        name: name.into(),
+        props,
+        children: Box::new(children.into()),
+    }
+}
+
+/// Serializes island `props` with binary `postcard` and encodes the bytes as
+/// attribute-safe base64 for `data-cordis-props`.
+#[inline]
+pub fn encode_island_props<T: Serialize>(props: &T) -> Result<String, SsrError> {
+    let bytes = postcard::to_allocvec(props).map_err(SsrError::from)?;
+    Ok(encode_base64(&bytes))
+}
+
+/// Decodes a base64 `data-cordis-props` attribute back into `T` via binary `postcard`.
+#[inline]
+pub fn decode_island_props<T: DeserializeOwned>(encoded: &str) -> Result<T, SsrError> {
+    let bytes = decode_base64(encoded)?;
+    postcard::from_bytes(&bytes).map_err(SsrError::from)
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match remainder {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, SsrError> {
+    #[inline]
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err(SsrError::Codec(
+            "invalid base64 island props length".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let last_chunk_idx = bytes.len() / 4 - 1;
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let a = val(chunk[0]).ok_or_else(|| {
+            SsrError::Codec("invalid base64 character in island props".to_owned())
+        })?;
+        let b = val(chunk[1]).ok_or_else(|| {
+            SsrError::Codec("invalid base64 character in island props".to_owned())
+        })?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+        if (pad_c || pad_d) && idx != last_chunk_idx {
+            return Err(SsrError::Codec(
+                "unexpected base64 padding in island props".to_owned(),
+            ));
+        }
+        if pad_c && !pad_d {
+            return Err(SsrError::Codec(
+                "invalid base64 padding in island props".to_owned(),
+            ));
+        }
+        if pad_c {
+            out.push((a << 2) | (b >> 4));
+        } else if pad_d {
+            let c = val(chunk[2]).ok_or_else(|| {
+                SsrError::Codec("invalid base64 character in island props".to_owned())
+            })?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2]).ok_or_else(|| {
+                SsrError::Codec("invalid base64 character in island props".to_owned())
+            })?;
+            let d = val(chunk[3]).ok_or_else(|| {
+                SsrError::Codec("invalid base64 character in island props".to_owned())
+            })?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
 }
 
 /// Groups multiple nodes without adding a wrapper element.

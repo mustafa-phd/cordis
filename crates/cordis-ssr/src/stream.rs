@@ -5,6 +5,7 @@
 //! native runtimes and `wasm32-unknown-unknown`.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 #[cfg(not(target_arch = "wasm32"))]
 use std::future::Future;
@@ -20,7 +21,8 @@ use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 use crate::escape::{
     is_void_tag, valid_name, write_escaped_attr, write_escaped_template, write_escaped_text,
 };
-use crate::html::{FALLBACK, Html, SsrError};
+use crate::head::HeadCollector;
+use crate::html::{FALLBACK, Html, SsrError, encode_base64};
 
 /// Default per-boundary timeout for deferred `Suspense` futures (15 seconds).
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -106,11 +108,13 @@ impl RenderOptions {
     }
 }
 
-/// Inline O(1) swap runtime body that moves deferred `<template>` head and body
-/// chunks into place using `document.getElementById`, in-place `replaceChildren`,
-/// `aria-busy="false"` live-region completion, focus preservation, and
-/// self-removing `<script>` tags.
-const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=function(i){var h=document.getElementById('cordis-head-'+i);if(h&&document.head){document.head.appendChild(h.content);h.remove();}var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var f=s.contains(document.activeElement);s.replaceChildren(t.content.cloneNode(true));t.remove();s.setAttribute('aria-busy','false');if(f){var e=s.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(e&&e.focus){e.focus({preventScroll:true});}else{s.setAttribute('tabindex','-1');s.focus({preventScroll:true});}}}if(document.currentScript)document.currentScript.remove();};if(document.currentScript)document.currentScript.remove();";
+/// Inline O(1) swap runtime body that merges deferred `<template>` head chunks
+/// with O(1) canonical key replacement, locates `<template id="cordis-s-{id}">`
+/// Suspense markers via `document.getElementById`, removes fallback siblings up
+/// to `<!--/cordis-s-{id}-->`, swaps resolved fragments via `s.replaceWith(t.content)`
+/// with zero permanent wrapper elements, preserves keyboard focus, announces
+/// non-alert updates politely, and self-removes `<script>` tags.
+const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';if(r==='stylesheet'){var u=e.getAttribute('href');if(u!==null)return 'ls:'+u;}}return '';}function mh(h){if(!document.head)return;if(!hk){hk=Object.create(null);for(var c=document.head.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,3)==='ls:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}document.head.appendChild(n);}h.remove();}return function(i){var h=document.getElementById('cordis-head-'+i);if(h)mh(h);var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=document.activeElement,f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}if(!al&&document.body){var lr=document.getElementById('cordis-live');if(!lr){lr=document.createElement('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';document.body.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}if(document.currentScript)document.currentScript.remove();};})();if(document.currentScript)document.currentScript.remove();";
 
 const CLOSING_DOCUMENT_TAIL: &str = "</body></html>";
 
@@ -150,7 +154,20 @@ fn estimate_html_size(html: &Html) -> usize {
             size
         }
         Html::Suspense { fallback, .. } => estimate_html_size(fallback) + 96,
+        Html::Island {
+            name,
+            props,
+            children,
+        } => name.len() + props.len().div_ceil(3) * 4 + estimate_html_size(children) + 80,
     }
+}
+
+fn write_island_open(name: &str, props: &[u8], out: &mut String) {
+    out.push_str("<cordis-island data-cordis-island=\"");
+    write_escaped_attr(name, out);
+    out.push_str("\" data-cordis-props=\"");
+    out.push_str(&encode_base64(props));
+    out.push_str("\">");
 }
 
 fn inject_head_markup(html: String, head_markup: &str) -> String {
@@ -287,17 +304,17 @@ struct Pending {
 
 /// Writes an [`Html`] tree for streaming shells or deferred `<template>` chunks.
 ///
-/// Each `Suspense` boundary is wrapped in a persistent polite live-region
-/// `<div id="cordis-s-{id}" data-cordis-s="{id}" aria-busy="true" aria-live="polite">`
-/// container so assistive technologies track pending async regions and announce
-/// in-place swaps cleanly.
+/// Each `Suspense` boundary emits an HTML5-safe empty `<template id="cordis-s-{id}" data-cordis-s="{id}"></template>`
+/// start marker, the un-wrapped fallback nodes directly, and a `<!--/cordis-s-{id}-->`
+/// end comment so tables, lists, paragraphs, and Grid/Flexbox layouts stay valid.
 fn write_stream_node(
     html: Html,
     out: &mut String,
-    mut head_out: Option<&mut String>,
+    mut head_collector: Option<&mut HeadCollector>,
     pending: &mut Vec<Pending>,
     next_id: &mut u64,
     inside_template: bool,
+    collect_head_tag: bool,
 ) {
     match html {
         Html::Empty => {}
@@ -314,17 +331,21 @@ fn write_stream_node(
                 write_stream_node(
                     item,
                     out,
-                    head_out.as_deref_mut(),
+                    head_collector.as_deref_mut(),
                     pending,
                     next_id,
                     inside_template,
+                    collect_head_tag,
                 );
             }
         }
         Html::Head(items) => {
-            let target = head_out.unwrap_or(out);
-            for item in items {
-                write_stream_node(item, target, None, pending, next_id, inside_template);
+            if let Some(hc) = head_collector {
+                hc.extend(items);
+            } else {
+                for item in items {
+                    write_stream_node(item, out, None, pending, next_id, inside_template, false);
+                }
             }
         }
         Html::Element(e) => {
@@ -333,10 +354,11 @@ fn write_stream_node(
                     write_stream_node(
                         child,
                         out,
-                        head_out.as_deref_mut(),
+                        head_collector.as_deref_mut(),
                         pending,
                         next_id,
                         inside_template,
+                        collect_head_tag,
                     );
                 }
                 return;
@@ -359,19 +381,48 @@ fn write_stream_node(
             if is_void_tag(e.tag) {
                 return;
             }
+            if collect_head_tag
+                && !inside_template
+                && e.tag.eq_ignore_ascii_case("head")
+                && let Some(hc) = head_collector
+            {
+                hc.extend(e.children);
+                out.push_str("</");
+                out.push_str(e.tag);
+                out.push('>');
+                return;
+            }
             for child in e.children {
                 write_stream_node(
                     child,
                     out,
-                    head_out.as_deref_mut(),
+                    head_collector.as_deref_mut(),
                     pending,
                     next_id,
                     inside_template,
+                    collect_head_tag,
                 );
             }
             out.push_str("</");
             out.push_str(e.tag);
             out.push('>');
+        }
+        Html::Island {
+            name,
+            props,
+            children,
+        } => {
+            write_island_open(&name, &props, out);
+            write_stream_node(
+                *children,
+                out,
+                head_collector,
+                pending,
+                next_id,
+                inside_template,
+                false,
+            );
+            out.push_str("</cordis-island>");
         }
         Html::Suspense {
             fallback,
@@ -382,10 +433,18 @@ fn write_stream_node(
             *next_id += 1;
             let _ = write!(
                 out,
-                "<div id=\"cordis-s-{id}\" data-cordis-s=\"{id}\" aria-busy=\"true\" aria-live=\"polite\">"
+                "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>"
             );
-            write_stream_node(*fallback, out, head_out, pending, next_id, inside_template);
-            out.push_str("</div>");
+            write_stream_node(
+                *fallback,
+                out,
+                head_collector,
+                pending,
+                next_id,
+                inside_template,
+                false,
+            );
+            let _ = write!(out, "<!--/cordis-s-{id}-->");
             pending.push(Pending {
                 id,
                 error_fallback,
@@ -397,26 +456,33 @@ fn write_stream_node(
 
 /// Writes an [`Html`] node synchronously without spawning any nested `Suspense` futures
 /// (used for terminal fallback cleanup when a stream is shutting down or timed out).
-fn write_static_fallback(html: Html, out: &mut String, mut head_out: Option<&mut String>) {
+fn write_static_fallback(
+    html: Html,
+    out: &mut String,
+    mut head_collector: Option<&mut HeadCollector>,
+) {
     match html {
         Html::Empty => {}
         Html::Text(t) => write_escaped_text(&t, out),
         Html::Raw(r) => write_escaped_template(&r, out),
         Html::Fragment(items) => {
             for item in items {
-                write_static_fallback(item, out, head_out.as_deref_mut());
+                write_static_fallback(item, out, head_collector.as_deref_mut());
             }
         }
         Html::Head(items) => {
-            let target = head_out.unwrap_or(out);
-            for item in items {
-                write_static_fallback(item, target, None);
+            if let Some(hc) = head_collector {
+                hc.extend(items);
+            } else {
+                for item in items {
+                    write_static_fallback(item, out, None);
+                }
             }
         }
         Html::Element(e) => {
             if !valid_name(e.tag) {
                 for child in e.children {
-                    write_static_fallback(child, out, head_out.as_deref_mut());
+                    write_static_fallback(child, out, head_collector.as_deref_mut());
                 }
                 return;
             }
@@ -439,14 +505,23 @@ fn write_static_fallback(html: Html, out: &mut String, mut head_out: Option<&mut
                 return;
             }
             for child in e.children {
-                write_static_fallback(child, out, head_out.as_deref_mut());
+                write_static_fallback(child, out, head_collector.as_deref_mut());
             }
             out.push_str("</");
             out.push_str(e.tag);
             out.push('>');
         }
+        Html::Island {
+            name,
+            props,
+            children,
+        } => {
+            write_island_open(&name, &props, out);
+            write_static_fallback(*children, out, head_collector);
+            out.push_str("</cordis-island>");
+        }
         Html::Suspense { fallback, .. } => {
-            write_static_fallback(*fallback, out, head_out);
+            write_static_fallback(*fallback, out, head_collector);
         }
     }
 }
@@ -468,10 +543,11 @@ struct BufferedPending {
 fn write_buffered(
     html: Html,
     current: &mut String,
-    mut head_out: Option<&mut String>,
+    mut head_collector: Option<&mut HeadCollector>,
     pieces: &mut Vec<BufferedPiece>,
     wave: &mut Vec<BufferedPending>,
     next_id: &mut u64,
+    collect_head_tag: bool,
 ) {
     match html {
         Html::Empty => {}
@@ -482,17 +558,21 @@ fn write_buffered(
                 write_buffered(
                     item,
                     current,
-                    head_out.as_deref_mut(),
+                    head_collector.as_deref_mut(),
                     pieces,
                     wave,
                     next_id,
+                    collect_head_tag,
                 );
             }
         }
         Html::Head(items) => {
-            let target = head_out.unwrap_or(current);
-            for item in items {
-                write_buffered(item, target, None, pieces, wave, next_id);
+            if let Some(hc) = head_collector {
+                hc.extend(items);
+            } else {
+                for item in items {
+                    write_buffered(item, current, None, pieces, wave, next_id, false);
+                }
             }
         }
         Html::Element(e) => {
@@ -501,10 +581,11 @@ fn write_buffered(
                     write_buffered(
                         child,
                         current,
-                        head_out.as_deref_mut(),
+                        head_collector.as_deref_mut(),
                         pieces,
                         wave,
                         next_id,
+                        collect_head_tag,
                     );
                 }
                 return;
@@ -527,19 +608,47 @@ fn write_buffered(
             if is_void_tag(e.tag) {
                 return;
             }
+            if collect_head_tag
+                && e.tag.eq_ignore_ascii_case("head")
+                && let Some(hc) = head_collector
+            {
+                hc.extend(e.children);
+                current.push_str("</");
+                current.push_str(e.tag);
+                current.push('>');
+                return;
+            }
             for child in e.children {
                 write_buffered(
                     child,
                     current,
-                    head_out.as_deref_mut(),
+                    head_collector.as_deref_mut(),
                     pieces,
                     wave,
                     next_id,
+                    collect_head_tag,
                 );
             }
             current.push_str("</");
             current.push_str(e.tag);
             current.push('>');
+        }
+        Html::Island {
+            name,
+            props,
+            children,
+        } => {
+            write_island_open(&name, &props, current);
+            write_buffered(
+                *children,
+                current,
+                head_collector,
+                pieces,
+                wave,
+                next_id,
+                false,
+            );
+            current.push_str("</cordis-island>");
         }
         Html::Suspense {
             error_fallback,
@@ -559,6 +668,30 @@ fn write_buffered(
             });
         }
     }
+}
+
+fn render_head_collector_buffered(head_collector: HeadCollector) -> String {
+    if head_collector.is_empty() {
+        return String::new();
+    }
+    let nodes = head_collector.into_vec();
+    let est: usize = nodes.iter().map(estimate_html_size).sum();
+    let mut head_buf = String::with_capacity(est);
+    let mut dummy_pieces = Vec::new();
+    let mut dummy_wave = Vec::new();
+    let mut dummy_id = 0u64;
+    for node in nodes {
+        write_buffered(
+            node,
+            &mut head_buf,
+            None,
+            &mut dummy_pieces,
+            &mut dummy_wave,
+            &mut dummy_id,
+            false,
+        );
+    }
+    head_buf
 }
 
 /// Renders complete HTML to a `String`, awaiting all nested `Suspense` boundaries.
@@ -583,7 +716,7 @@ pub async fn render_to_string_with_options(
     options: &RenderOptions,
 ) -> Result<String, SsrError> {
     let mut current = String::with_capacity(estimate_html_size(&html));
-    let mut head_buf = String::new();
+    let mut head_collector = HeadCollector::new();
     let mut pieces = Vec::new();
     let mut wave = Vec::new();
     let mut next_id = 0u64;
@@ -591,13 +724,15 @@ pub async fn render_to_string_with_options(
     write_buffered(
         html,
         &mut current,
-        Some(&mut head_buf),
+        Some(&mut head_collector),
         &mut pieces,
         &mut wave,
         &mut next_id,
+        true,
     );
 
     if wave.is_empty() {
+        let head_buf = render_head_collector_buffered(head_collector);
         return Ok(inject_head_markup(current, &head_buf));
     }
 
@@ -640,10 +775,11 @@ pub async fn render_to_string_with_options(
             write_buffered(
                 resolved_html,
                 &mut sub_buf,
-                Some(&mut head_buf),
+                Some(&mut head_collector),
                 &mut sub_pieces,
                 &mut next_wave,
                 &mut next_id,
+                false,
             );
             if !sub_buf.is_empty() {
                 sub_pieces.push(BufferedPiece::Static(sub_buf));
@@ -681,6 +817,7 @@ pub async fn render_to_string_with_options(
         }
     }
 
+    let head_buf = render_head_collector_buffered(head_collector);
     Ok(inject_head_markup(out, &head_buf))
 }
 
@@ -704,7 +841,10 @@ pub struct HtmlStream {
     #[cfg(not(target_arch = "wasm32"))]
     overall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     next_id: u64,
-    active: Vec<(u64, Option<Box<Html>>)>,
+    /// Direct-indexed active Suspense slot table keyed by `id as usize`.
+    /// `Some(error_fallback)` = pending boundary; `None` = resolved.
+    active: Vec<Option<Option<Box<Html>>>>,
+    emitted_stylesheets: HashSet<String>,
     inflight: FuturesUnordered<InFlightFuture>,
     done: bool,
 }
@@ -712,21 +852,36 @@ pub struct HtmlStream {
 impl HtmlStream {
     fn new(html: Html, options: RenderOptions) -> Self {
         let mut shell = String::with_capacity(estimate_html_size(&html));
-        let mut head_buf = String::new();
+        let mut head_collector = HeadCollector::new();
         let mut pending = Vec::new();
         let mut next_id = 0u64;
         write_stream_node(
             html,
             &mut shell,
-            Some(&mut head_buf),
+            Some(&mut head_collector),
             &mut pending,
             &mut next_id,
             false,
+            true,
         );
+        let mut emitted_stylesheets = HashSet::new();
+        head_collector.record_stylesheets(&mut emitted_stylesheets);
+        let mut head_buf = String::new();
+        for node in head_collector.into_vec() {
+            write_stream_node(
+                node,
+                &mut head_buf,
+                None,
+                &mut pending,
+                &mut next_id,
+                false,
+                false,
+            );
+        }
         shell = inject_head_markup(shell, &head_buf);
 
         let inflight = FuturesUnordered::new();
-        let mut active = Vec::new();
+        let mut active: Vec<Option<Option<Box<Html>>>> = Vec::new();
         let deadline = RenderDeadline::new(options.render_timeout);
 
         let (script_open, runtime, closing_tail) = if pending.is_empty() {
@@ -741,11 +896,14 @@ impl HtmlStream {
 
             let remaining = deadline.remaining();
             let limit = effective_timeout(options.boundary_timeout, remaining);
-            active.reserve(pending.len());
+            active.resize_with(next_id as usize, || None);
             for p in pending {
                 let id = p.id;
-                let fallback_for_active = p.error_fallback;
-                active.push((id, fallback_for_active));
+                let idx = id as usize;
+                if idx >= active.len() {
+                    active.resize_with(idx + 1, || None);
+                }
+                active[idx] = Some(p.error_fallback);
                 inflight.push(
                     async move {
                         let res = await_with_timeout(p.content, limit, id).await;
@@ -783,27 +941,28 @@ impl HtmlStream {
             overall_sleep,
             next_id,
             active,
+            emitted_stylesheets,
             inflight,
             done: false,
         }
     }
 
+    #[inline]
     fn take_active_fallback(&mut self, id: u64) -> Option<Box<Html>> {
-        if let Some(pos) = self
-            .active
-            .iter()
-            .position(|(active_id, _)| *active_id == id)
-        {
-            self.active.swap_remove(pos).1
-        } else {
-            None
-        }
+        self.active
+            .get_mut(id as usize)
+            .and_then(Option::take)
+            .flatten()
     }
 
     fn push_pending(&mut self, p: Pending) {
         let id = p.id;
+        let idx = id as usize;
         let limit = effective_timeout(self.boundary_timeout, self.deadline.remaining());
-        self.active.push((id, p.error_fallback));
+        if idx >= self.active.len() {
+            self.active.resize_with(idx + 1, || None);
+        }
+        self.active[idx] = Some(p.error_fallback);
         self.inflight.push(
             async move {
                 let res = await_with_timeout(p.content, limit, id).await;
@@ -816,17 +975,32 @@ impl HtmlStream {
     fn build_deferred_chunk(&mut self, id: u64, island: Html) -> String {
         let est = estimate_html_size(&island);
         let mut body_buf = String::with_capacity(est);
-        let mut head_buf = String::new();
+        let mut head_collector = HeadCollector::new();
         let mut nested = Vec::new();
         let mut next_id = self.next_id;
         write_stream_node(
             island,
             &mut body_buf,
-            Some(&mut head_buf),
+            Some(&mut head_collector),
             &mut nested,
             &mut next_id,
             true,
+            false,
         );
+        let head_nodes =
+            head_collector.into_vec_filtering_stylesheets(&mut self.emitted_stylesheets);
+        let mut head_buf = String::new();
+        for node in head_nodes {
+            write_stream_node(
+                node,
+                &mut head_buf,
+                None,
+                &mut nested,
+                &mut next_id,
+                true,
+                false,
+            );
+        }
         self.next_id = next_id;
 
         for p in nested {
@@ -870,16 +1044,25 @@ impl HtmlStream {
         let remaining = std::mem::take(&mut self.active);
         let tail = self.closing_tail.take();
         let script_open = self.script_open.as_deref().unwrap_or("<script>");
-        let total_slots = remaining.len() + usize::from(failed.is_some());
-        let mut chunk = String::with_capacity(total_slots * 128 + 32);
+        let remaining_slots = remaining
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.map(|fb| (idx as u64, fb)));
+        let mut chunk = String::with_capacity(128);
 
-        for (id, error_fallback) in failed.into_iter().chain(remaining) {
+        for (id, error_fallback) in failed.into_iter().chain(remaining_slots) {
             let fb = error_fallback
                 .map(|b| *b)
                 .unwrap_or_else(|| Html::Raw(Cow::Borrowed(FALLBACK)));
             let mut body_buf = String::with_capacity(estimate_html_size(&fb));
+            let mut head_collector = HeadCollector::new();
+            write_static_fallback(fb, &mut body_buf, Some(&mut head_collector));
+            let head_nodes =
+                head_collector.into_vec_filtering_stylesheets(&mut self.emitted_stylesheets);
             let mut head_buf = String::new();
-            write_static_fallback(fb, &mut body_buf, Some(&mut head_buf));
+            for node in head_nodes {
+                write_static_fallback(node, &mut head_buf, None);
+            }
 
             if !head_buf.is_empty() {
                 let _ = write!(
