@@ -85,8 +85,27 @@ impl FragmentResponse {
         if self.head.is_empty() {
             Ok(body)
         } else {
-            let head_nodes =
-                crate::head::dedupe_head_nodes(self.head.into_iter().map(HeadElement::into_html));
+            let head_nodes = self.head.into_iter().map(HeadElement::into_html).collect();
+            Ok(fragment([Html::Head(head_nodes), body]))
+        }
+    }
+
+    /// Converts the response into an [`Html`] node for deferred `Suspense`
+    /// streaming without pre-escaping [`FragmentBody::Markup`].
+    ///
+    /// [`crate::HtmlStream`] escapes any `</template` sequences in a single pass
+    /// when writing the deferred `<template>` chunk.
+    #[inline]
+    pub fn into_deferred_html(self) -> Result<Html, SsrError> {
+        let body = match self.body {
+            FragmentBody::Text(s) => text(s),
+            FragmentBody::Markup(m) => raw(m),
+            FragmentBody::Error(msg) => return Err(SsrError::Deferred(msg)),
+        };
+        if self.head.is_empty() {
+            Ok(body)
+        } else {
+            let head_nodes = self.head.into_iter().map(HeadElement::into_html).collect();
             Ok(fragment([Html::Head(head_nodes), body]))
         }
     }
