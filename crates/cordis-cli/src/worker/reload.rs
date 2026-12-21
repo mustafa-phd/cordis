@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::{Component, Context, FiberSnapshot};
 use cordis_fs::{PathInput, WatchOptions};
+#[cfg(feature = "hmr")]
+use cordis_hmr::{ReloadEvent, WasmHmr};
 use cordis_logger::Logger;
 use cordis_wasm_host::{
     WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSignatureEnvelope,
@@ -118,8 +120,15 @@ impl NativeRuntime {
             let manifest = Arc::clone(&watched.manifest);
             let loader = self.loader.clone();
             let ctx = self.ctx.clone();
+            #[cfg(feature = "hmr")]
+            let attached_hmr = self.attached_hmr();
             self.in_flight_paths.insert(path.clone());
             self.in_flight_reloads.spawn(async move {
+                #[cfg(feature = "hmr")]
+                if let Some(hmr) = attached_hmr {
+                    let result = execute_wasm_reload_via_hmr(&hmr, &path, &old_component).await;
+                    return WasmReloadOutcome { path, result };
+                }
                 let result =
                     execute_wasm_reload(&ctx, &loader, &path, &old_component, &manifest).await;
                 WasmReloadOutcome { path, result }
@@ -197,15 +206,29 @@ impl NativeRuntime {
         };
         let old_component = watched.component.clone();
         let manifest = Arc::clone(&watched.manifest);
-        match execute_wasm_reload(
+        #[cfg(feature = "hmr")]
+        let reload_result = if let Some(hmr) = self.attached_hmr() {
+            execute_wasm_reload_via_hmr(&hmr, &canonical_path, &old_component).await
+        } else {
+            execute_wasm_reload(
+                &self.ctx,
+                &self.loader,
+                &canonical_path,
+                &old_component,
+                &manifest,
+            )
+            .await
+        };
+        #[cfg(not(feature = "hmr"))]
+        let reload_result = execute_wasm_reload(
             &self.ctx,
             &self.loader,
             &canonical_path,
             &old_component,
             &manifest,
         )
-        .await
-        {
+        .await;
+        match reload_result {
             Ok(success) => {
                 if let Some(slot) = self.watched_plugins.get_mut(&canonical_path) {
                     slot.component = success.new_component;
@@ -359,6 +382,15 @@ impl NativeRuntime {
     ) {
         let canonical = canonical_path.to_path_buf();
         let already_watched = self.watched_plugins.contains_key(&canonical);
+        #[cfg(feature = "hmr")]
+        if let Some(hmr) = self.attached_hmr() {
+            let _ = hmr.register(
+                &canonical,
+                component.clone(),
+                (*manifest).clone(),
+                Some(observer.clone()),
+            );
+        }
         self.watched_plugins.insert(
             canonical.clone(),
             WatchedWasmPlugin {
@@ -455,6 +487,10 @@ impl NativeRuntime {
     fn unwatch_wasm_plugin(&mut self, canonical_path: &Path) {
         self.watched_plugins.remove(canonical_path);
         self.pending_wasm_reloads.remove(canonical_path);
+        #[cfg(feature = "hmr")]
+        if let Some(hmr) = self.attached_hmr() {
+            hmr.unregister(canonical_path);
+        }
 
         let parent_dir = canonical_path
             .parent()
@@ -482,6 +518,37 @@ impl NativeRuntime {
 
         if should_dispose && let Some(mut entry) = self.dir_watchers.remove(parent_dir) {
             entry.dispose();
+        }
+    }
+}
+
+#[cfg(feature = "hmr")]
+async fn execute_wasm_reload_via_hmr(
+    hmr: &WasmHmr,
+    path: &Path,
+    fallback_component: &Component,
+) -> Result<WasmReloadSuccess, String> {
+    match hmr.reload_path(path).await {
+        ReloadEvent::Reloaded {
+            plugin_name,
+            replaced_fibers,
+            ..
+        } => {
+            let new_component = hmr
+                .get_component(path)
+                .unwrap_or_else(|| fallback_component.clone());
+            let new_observer = hmr.latest_observer(path).unwrap_or_default();
+            Ok(WasmReloadSuccess {
+                plugin_name,
+                new_component,
+                new_observer,
+                replaced_fibers,
+            })
+        }
+        ReloadEvent::Failed { error, .. } => Err(error.to_string()),
+        ReloadEvent::Skipped { reason, .. } => Err(format!("wasm reload skipped: {reason}")),
+        ReloadEvent::Connected { .. } | ReloadEvent::FullReload { .. } => {
+            Err("unexpected HMR lifecycle event during wasm reload".to_owned())
         }
     }
 }

@@ -1,7 +1,9 @@
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cordis_core::lock::lock;
 use cordis_hmr::{
     HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HmrEventEnvelope, HmrHttpControl, ReloadError,
     ReloadErrorPhase, ReloadEvent, WasmHmr, loopback_bind_addr,
@@ -67,6 +69,7 @@ pub fn dev_build_event_to_reload_event<'a>(
 pub struct DevHmrServer {
     hmr: WasmHmr,
     owns_hmr: bool,
+    runtime_hmr_slot: Option<Arc<Mutex<Option<WasmHmr>>>>,
     control: HmrHttpControl,
     local_addr: SocketAddr,
     server: ntex::server::Server,
@@ -76,7 +79,8 @@ pub struct DevHmrServer {
 
 impl DevHmrServer {
     /// Starts a loopback-only HMR HTTP control server backed by the runtime's existing
-    /// `"std:hmr"` service when present, or a dedicated [`WasmHmr`] instance otherwise.
+    /// `"std:hmr"` service when present, or a dedicated [`WasmHmr`] instance otherwise,
+    /// and bridges `runtime`'s watched `.wasm` plugins into that shared [`WasmHmr`] instance.
     ///
     /// Pass `port = 0` to bind an OS-assigned ephemeral loopback port.
     pub async fn start_for_runtime(runtime: &NativeRuntime, port: u16) -> Result<Self, BuildError> {
@@ -87,7 +91,9 @@ impl DevHmrServer {
                 true,
             ),
         };
-        Self::start_inner(hmr, owns_hmr, port).await
+        let mut server = Self::start_inner(hmr.clone(), owns_hmr, port).await?;
+        server.runtime_hmr_slot = Some(runtime.attach_hmr(hmr));
+        Ok(server)
     }
 
     /// Starts a loopback-only HMR HTTP control server backed by `hmr` on `127.0.0.1:<port>`.
@@ -186,6 +192,7 @@ impl DevHmrServer {
         Ok(Self {
             hmr,
             owns_hmr,
+            runtime_hmr_slot: None,
             control,
             local_addr,
             server,
@@ -219,20 +226,37 @@ impl DevHmrServer {
         &self.hmr
     }
 
-    /// Forwards a [`DevBuildEvent`] into [`WasmHmr::publish_event`] when applicable
-    /// (`DevBuildEvent::Failed` -> `ReloadEvent::Failed`, `DevBuildEvent::Succeeded` -> `ReloadEvent::Reloaded`).
+    /// Forwards a [`DevBuildEvent`] into [`WasmHmr::publish_event`] when applicable.
+    ///
+    /// - [`DevBuildEvent::Failed`] always publishes [`ReloadEvent::Failed`] (`ReloadErrorPhase::Compile`).
+    /// - [`DevBuildEvent::Succeeded`] is suppressed when the rebuilt `.wasm` plugin is managed by
+    ///   [`NativeRuntime`] / registered in [`WasmHmr`], so SSE clients receive the real runtime
+    ///   [`ReloadEvent::Reloaded`] (with actual `replaced_fibers`) or [`ReloadEvent::Failed`]
+    ///   only after the rebuilt artifact is loaded and initialized.
     pub fn forward_build_event<'a>(
         &self,
         event: &DevBuildEvent,
         plugin_output_path: impl FnOnce(&str) -> Option<&'a Path>,
     ) -> Option<HmrEventEnvelope> {
+        if let DevBuildEvent::Succeeded(success) = event
+            && self.hmr.get_component(&success.output_path).is_some()
+        {
+            return None;
+        }
         let reload_event = dev_build_event_to_reload_event(event, plugin_output_path)?;
         Some(self.hmr.publish_event(reload_event))
+    }
+
+    fn detach_runtime_hmr(&mut self) {
+        if let Some(slot) = self.runtime_hmr_slot.take() {
+            *lock(&slot) = None;
+        }
     }
 
     /// Gracefully stops the loopback `ntex` HTTP server, terminates its `ntex` system thread,
     /// and disposes the backing [`WasmHmr`] instance if owned by this server.
     pub async fn shutdown(mut self) {
+        self.detach_runtime_hmr();
         let _ = tokio::time::timeout(Duration::from_millis(250), self.server.stop(false)).await;
         self.system.stop();
         if let Some(handle) = self.thread.take() {
@@ -249,6 +273,7 @@ impl DevHmrServer {
 
 impl Drop for DevHmrServer {
     fn drop(&mut self) {
+        self.detach_runtime_hmr();
         if let Some(handle) = self.thread.take() {
             self.system.stop();
             if handle.thread().id() != std::thread::current().id() {
