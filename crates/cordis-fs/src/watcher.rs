@@ -135,9 +135,13 @@ impl Watcher {
         &self.options
     }
 
-    /// Attach or replace the provider disposer.
+    /// Attach or replace the provider disposer. If the watcher is already closed, returns
+    /// `disposer` immediately so the caller can clean up outside the lock.
     pub(crate) fn set_disposer(&self, disposer: Option<WatchDisposer>) -> Option<WatchDisposer> {
         let mut state = write(&self.state);
+        if state.closed {
+            return disposer;
+        }
         std::mem::replace(&mut state.disposer, disposer)
     }
 
@@ -517,5 +521,35 @@ mod tests {
         });
         assert_eq!(late_hits.load(Ordering::Relaxed), 1);
         unsub_late();
+    }
+
+    #[test]
+    fn set_disposer_on_closed_watcher_returns_disposer_immediately() {
+        let root = Url::parse("file:///workspace/").unwrap();
+        let watcher = Arc::new(Watcher::new(root, WatchOptions::default()));
+
+        let initial_called = Arc::new(AtomicUsize::new(0));
+        let ic = Arc::clone(&initial_called);
+        assert!(
+            watcher
+                .set_disposer(Some(Box::new(move || {
+                    ic.fetch_add(1, Ordering::Relaxed);
+                })))
+                .is_none()
+        );
+
+        watcher.dispose();
+        assert_eq!(initial_called.load(Ordering::Relaxed), 1);
+        assert!(watcher.is_closed());
+
+        let late_called = Arc::new(AtomicUsize::new(0));
+        let lc = Arc::clone(&late_called);
+        let returned = watcher.set_disposer(Some(Box::new(move || {
+            lc.fetch_add(1, Ordering::Relaxed);
+        })));
+        let disposer = returned.expect("closed watcher must return newly passed disposer");
+        assert_eq!(late_called.load(Ordering::Relaxed), 0);
+        disposer();
+        assert_eq!(late_called.load(Ordering::Relaxed), 1);
     }
 }

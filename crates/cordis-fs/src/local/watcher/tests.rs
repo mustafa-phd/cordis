@@ -372,18 +372,23 @@ fn register_dir_tree_propagates_max_files_watch_error_for_subdir_and_fails_fast_
 
     let mut registry = WatchRegistry::new(Box::new(mock));
     let stop_flag = AtomicBool::new(false);
+    let mut scan_errors = Vec::new();
     register_dir_tree(
         &mut registry,
         &root,
         &root,
         None,
         None,
-        &watcher,
+        watcher.url(),
         true,
         false,
         &stop_flag,
+        &mut scan_errors,
     )
     .unwrap();
+    for err in scan_errors {
+        watcher.emit_error(err);
+    }
 
     let captured = lock(&errors).clone();
     assert_eq!(captured.len(), 1, "expected 1 subdir error: {captured:?}");
@@ -399,16 +404,18 @@ fn register_dir_tree_propagates_max_files_watch_error_for_subdir_and_fails_fast_
     let (mock_root, _w, _u, fail_root) = MockOsWatcher::new();
     lock(&fail_root).insert(root.clone(), notify::ErrorKind::MaxFilesWatch);
     let mut reg_root = WatchRegistry::new(Box::new(mock_root));
+    let mut root_errors = Vec::new();
     let err = register_dir_tree(
         &mut reg_root,
         &root,
         &root,
         None,
         None,
-        &watcher,
+        watcher.url(),
         true,
         false,
         &stop_flag,
+        &mut root_errors,
     )
     .unwrap_err();
     assert_eq!(err.code, FsErrorCode::Busy);
@@ -441,18 +448,23 @@ fn register_dir_tree_propagates_permission_denied_for_unreadable_subdir() {
     let (mock, _w, _u, _f) = MockOsWatcher::new();
     let mut registry = WatchRegistry::new(Box::new(mock));
     let stop_flag = AtomicBool::new(false);
+    let mut scan_errors = Vec::new();
     register_dir_tree(
         &mut registry,
         &root,
         &root,
         None,
         None,
-        &watcher,
+        watcher.url(),
         true,
         false,
         &stop_flag,
+        &mut scan_errors,
     )
     .unwrap();
+    for err in scan_errors {
+        watcher.emit_error(err);
+    }
 
     // Restore permissions before assertions so cleanup always succeeds
     let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755));
@@ -484,7 +496,7 @@ fn overflow_flag_emits_coalesced_busy_error_in_event_loop() {
     let registry = Arc::new(Mutex::new(WatchRegistry::new(Box::new(mock))));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let processor = EventProcessor {
-        watcher: Arc::clone(&watcher),
+        watcher: Arc::downgrade(&watcher),
         registry,
         canonical_root: root.clone(),
         target_file: root.clone(),
@@ -525,7 +537,7 @@ fn event_processor_drops_directory_modify_events_in_dir_and_file_modes() {
 
     // Directory watch mode
     let dir_processor = EventProcessor {
-        watcher: Arc::clone(&watcher),
+        watcher: Arc::downgrade(&watcher),
         registry: Arc::clone(&registry),
         canonical_root: root.clone(),
         target_file: root.clone(),
@@ -544,7 +556,7 @@ fn event_processor_drops_directory_modify_events_in_dir_and_file_modes() {
 
     // Single-file watch mode targeting a path that is a directory
     let file_processor = EventProcessor {
-        watcher,
+        watcher: Arc::downgrade(&watcher),
         registry,
         canonical_root: root.clone(),
         target_file: sub.clone(),
@@ -626,16 +638,18 @@ fn register_dir_tree_terminates_immediately_on_cyclic_symlinks() {
     let mut registry = WatchRegistry::new(Box::new(mock));
     let stop_flag = AtomicBool::new(false);
 
+    let mut scan_errors = Vec::new();
     register_dir_tree(
         &mut registry,
         &root,
         &root,
         None,
         None,
-        &watcher,
+        watcher.url(),
         true,
         false,
         &stop_flag,
+        &mut scan_errors,
     )
     .unwrap();
 
@@ -650,6 +664,110 @@ fn register_dir_tree_terminates_immediately_on_cyclic_symlinks() {
     assert!(unique_watched.contains(&root));
     assert!(unique_watched.contains(&dir_a));
     assert!(unique_watched.contains(&dir_b));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dropping_watcher_exits_event_loop_and_disposes_registry() {
+    let root = make_temp_dir("drop-loop-exit");
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+
+    let (mock, _w, unwatched, _f) = MockOsWatcher::new();
+    let mut reg = WatchRegistry::new(Box::new(mock));
+    reg.register_dir(root.clone(), root.clone(), None).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let processor = EventProcessor {
+        watcher: Arc::downgrade(&watcher),
+        registry: Arc::clone(&registry),
+        canonical_root: root.clone(),
+        target_file: root.clone(),
+        is_file: false,
+        keep: None,
+        stop_flag: Arc::clone(&stop_flag),
+    };
+
+    let (_tx, rx) = mpsc::sync_channel::<WatchMsg>(4);
+    let overflow = Arc::new(AtomicBool::new(false));
+
+    // Drop watcher before running the event loop; loop must exit immediately,
+    // set stop_flag, and dispose registry without requiring Dispose message.
+    drop(watcher);
+
+    run_event_loop(processor, rx, None, overflow, Arc::clone(&stop_flag));
+
+    assert!(stop_flag.load(Ordering::Acquire));
+    assert!(lock(&registry).watched_logical_dirs().is_empty());
+    assert_eq!(lock(&unwatched).as_slice(), std::slice::from_ref(&root));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn on_error_calling_dispose_during_scan_does_not_deadlock() {
+    let root = make_temp_dir("on-error-dispose");
+    let new_dir = root.join("created");
+    let fail_sub = new_dir.join("overflow");
+    std::fs::create_dir_all(&fail_sub).unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+
+    let (mock, _w, _u, fail_watch) = MockOsWatcher::new();
+    lock(&fail_watch).insert(fail_sub.clone(), notify::ErrorKind::MaxFilesWatch);
+
+    let mut reg = WatchRegistry::new(Box::new(mock));
+    reg.register_dir(root.clone(), root.clone(), None).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // Wire a disposer matching session.rs that acquires registry.lock().
+    let reg_dispose = Arc::clone(&registry);
+    let stop_dispose = Arc::clone(&stop_flag);
+    assert!(
+        watcher
+            .set_disposer(Some(Box::new(move || {
+                stop_dispose.store(true, Ordering::Release);
+                let mut reg = reg_dispose.lock().unwrap_or_else(|e| e.into_inner());
+                reg.dispose();
+            })))
+            .is_none()
+    );
+
+    let disposed_in_callback = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&disposed_in_callback);
+    let weak_watcher = Arc::downgrade(&watcher);
+    let _unsub = watcher.on_error(move |_err| {
+        if let Some(w) = weak_watcher.upgrade() {
+            w.dispose();
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let processor = EventProcessor {
+        watcher: Arc::downgrade(&watcher),
+        registry: Arc::clone(&registry),
+        canonical_root: root.clone(),
+        target_file: root.clone(),
+        is_file: false,
+        keep: None,
+        stop_flag: Arc::clone(&stop_flag),
+    };
+
+    // Processing the Create event for `new_dir` scans `new_dir` under registry.lock()
+    // and hits `fail_watch` on `fail_sub`. Emitting the error must happen AFTER
+    // releasing registry.lock() so `w.dispose()` inside on_error does not deadlock.
+    let create_dir_event =
+        Event::new(EventKind::Create(CreateKind::Folder)).add_path(new_dir.clone());
+    let _ = processor.process(create_dir_event);
+
+    assert!(disposed_in_callback.load(Ordering::SeqCst));
+    assert!(watcher.is_closed());
+    assert!(stop_flag.load(Ordering::Acquire));
+    assert!(lock(&registry).watched_logical_dirs().is_empty());
 
     let _ = std::fs::remove_dir_all(&root);
 }

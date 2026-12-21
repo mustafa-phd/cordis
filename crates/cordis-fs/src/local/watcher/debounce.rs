@@ -141,13 +141,24 @@ pub(super) fn run_event_loop(
     let mut expired = Vec::new();
 
     loop {
-        if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+        if stop_flag.load(Ordering::Acquire) {
             queue.clear();
             break;
         }
-
-        if overflow.swap(false, Ordering::AcqRel) {
-            emit_overflow_error(&processor.watcher);
+        {
+            let Some(watcher) = processor.watcher.upgrade() else {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                break;
+            };
+            if watcher.is_closed() {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                break;
+            }
+            if overflow.swap(false, Ordering::AcqRel) {
+                emit_overflow_error(&watcher);
+            }
         }
 
         if let Some(next_deadline) = queue.peek_deadline() {
@@ -155,12 +166,18 @@ pub(super) fn run_event_loop(
             if next_deadline <= now {
                 expired.clear();
                 queue.pop_expired(now, &mut expired);
+                let Some(watcher) = processor.watcher.upgrade() else {
+                    stop_flag.store(true, Ordering::Release);
+                    queue.clear();
+                    break;
+                };
                 for ev in expired.drain(..) {
-                    if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+                    if stop_flag.load(Ordering::Acquire) || watcher.is_closed() {
+                        stop_flag.store(true, Ordering::Release);
                         queue.clear();
                         break;
                     }
-                    processor.watcher.emit_event(ev);
+                    watcher.emit_event(ev);
                 }
                 continue;
             }
@@ -192,6 +209,7 @@ pub(super) fn run_event_loop(
         }
     }
 
+    stop_flag.store(true, Ordering::Release);
     let mut reg = processor.registry.lock().unwrap_or_else(|e| e.into_inner());
     reg.dispose();
 }
@@ -207,13 +225,24 @@ pub(super) async fn run_async_event_loop(
     let mut expired = Vec::new();
 
     loop {
-        if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+        if stop_flag.load(Ordering::Acquire) {
             queue.clear();
             break;
         }
-
-        if overflow.swap(false, Ordering::AcqRel) {
-            emit_overflow_error(&processor.watcher);
+        {
+            let Some(watcher) = processor.watcher.upgrade() else {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                break;
+            };
+            if watcher.is_closed() {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                break;
+            }
+            if overflow.swap(false, Ordering::AcqRel) {
+                emit_overflow_error(&watcher);
+            }
         }
 
         if let Some(next_deadline) = queue.peek_deadline() {
@@ -221,12 +250,18 @@ pub(super) async fn run_async_event_loop(
             if next_deadline <= now {
                 expired.clear();
                 queue.pop_expired(now, &mut expired);
+                let Some(watcher) = processor.watcher.upgrade() else {
+                    stop_flag.store(true, Ordering::Release);
+                    queue.clear();
+                    break;
+                };
                 for ev in expired.drain(..) {
-                    if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+                    if stop_flag.load(Ordering::Acquire) || watcher.is_closed() {
+                        stop_flag.store(true, Ordering::Release);
                         queue.clear();
                         break;
                     }
-                    processor.watcher.emit_event(ev);
+                    watcher.emit_event(ev);
                 }
                 continue;
             }
@@ -265,6 +300,7 @@ pub(super) async fn run_async_event_loop(
         }
     }
 
+    stop_flag.store(true, Ordering::Release);
     let mut reg = processor.registry.lock().unwrap_or_else(|e| e.into_inner());
     reg.dispose();
 }
@@ -278,9 +314,21 @@ async fn handle_msg_async(
 ) -> bool {
     match msg {
         WatchMsg::Event(event) => {
-            if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+            if stop_flag.load(Ordering::Acquire) {
                 queue.clear();
                 return false;
+            }
+            {
+                let Some(watcher) = processor.watcher.upgrade() else {
+                    stop_flag.store(true, Ordering::Release);
+                    queue.clear();
+                    return false;
+                };
+                if watcher.is_closed() {
+                    stop_flag.store(true, Ordering::Release);
+                    queue.clear();
+                    return false;
+                }
             }
             let proc_clone = Arc::clone(processor);
             let Ok(events) = tokio::task::spawn_blocking(move || proc_clone.process(event)).await
@@ -288,23 +336,42 @@ async fn handle_msg_async(
                 queue.clear();
                 return false;
             };
-            if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+            if stop_flag.load(Ordering::Acquire) {
                 queue.clear();
                 return false;
             }
-            dispatch_processed_events(&processor.watcher, events, debounce, queue, stop_flag)
+            let Some(watcher) = processor.watcher.upgrade() else {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                return false;
+            };
+            if watcher.is_closed() {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                return false;
+            }
+            dispatch_processed_events(&watcher, events, debounce, queue, stop_flag)
         }
         WatchMsg::Error(err) => {
-            if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+            if stop_flag.load(Ordering::Acquire) {
                 queue.clear();
                 return false;
             }
-            processor
-                .watcher
-                .emit_error(notify_error_to_fs_error(err, processor.watcher.url()));
+            let Some(watcher) = processor.watcher.upgrade() else {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                return false;
+            };
+            if watcher.is_closed() {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                return false;
+            }
+            watcher.emit_error(notify_error_to_fs_error(err, watcher.url()));
             true
         }
         WatchMsg::Dispose => {
+            stop_flag.store(true, Ordering::Release);
             queue.clear();
             false
         }
@@ -346,24 +413,55 @@ fn handle_msg(
 ) -> bool {
     match msg {
         WatchMsg::Event(event) => {
-            if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+            if stop_flag.load(Ordering::Acquire) {
                 queue.clear();
                 return false;
+            }
+            {
+                let Some(watcher) = processor.watcher.upgrade() else {
+                    stop_flag.store(true, Ordering::Release);
+                    queue.clear();
+                    return false;
+                };
+                if watcher.is_closed() {
+                    stop_flag.store(true, Ordering::Release);
+                    queue.clear();
+                    return false;
+                }
             }
             let events = processor.process(event);
-            dispatch_processed_events(&processor.watcher, events, debounce, queue, stop_flag)
-        }
-        WatchMsg::Error(err) => {
-            if stop_flag.load(Ordering::Acquire) || processor.watcher.is_closed() {
+            let Some(watcher) = processor.watcher.upgrade() else {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                return false;
+            };
+            if watcher.is_closed() {
+                stop_flag.store(true, Ordering::Release);
                 queue.clear();
                 return false;
             }
-            processor
-                .watcher
-                .emit_error(notify_error_to_fs_error(err, processor.watcher.url()));
+            dispatch_processed_events(&watcher, events, debounce, queue, stop_flag)
+        }
+        WatchMsg::Error(err) => {
+            if stop_flag.load(Ordering::Acquire) {
+                queue.clear();
+                return false;
+            }
+            let Some(watcher) = processor.watcher.upgrade() else {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                return false;
+            };
+            if watcher.is_closed() {
+                stop_flag.store(true, Ordering::Release);
+                queue.clear();
+                return false;
+            }
+            watcher.emit_error(notify_error_to_fs_error(err, watcher.url()));
             true
         }
         WatchMsg::Dispose => {
+            stop_flag.store(true, Ordering::Release);
             queue.clear();
             false
         }

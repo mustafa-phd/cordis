@@ -146,7 +146,7 @@ pub(super) fn start_watch_with_capacity(
         }
 
         let processor = Arc::new(EventProcessor {
-            watcher: Arc::clone(&watcher),
+            watcher: Arc::downgrade(&watcher),
             registry: Arc::clone(&registry),
             canonical_root: canonical_root.clone(),
             target_file,
@@ -168,10 +168,25 @@ pub(super) fn start_watch_with_capacity(
             watcher.emit_ready();
         } else {
             let scan_registry = Arc::clone(&registry);
-            let scan_watcher = Arc::clone(&watcher);
+            let scan_watcher = Arc::downgrade(&watcher);
+            let scan_url = watcher.url().clone();
             let scan_stop = Arc::clone(&stop_flag);
             handle.spawn_blocking(move || {
+                let mut scan_errors = Vec::new();
                 {
+                    let Some(w) = scan_watcher.upgrade() else {
+                        scan_stop.store(true, Ordering::Release);
+                        let mut reg = scan_registry.lock().unwrap_or_else(|e| e.into_inner());
+                        reg.dispose();
+                        return;
+                    };
+                    if w.is_closed() {
+                        scan_stop.store(true, Ordering::Release);
+                        let mut reg = scan_registry.lock().unwrap_or_else(|e| e.into_inner());
+                        reg.dispose();
+                        return;
+                    }
+                    drop(w);
                     let mut reg = scan_registry.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = register_dir_tree_with_canonical(
                         &mut reg,
@@ -180,14 +195,27 @@ pub(super) fn start_watch_with_capacity(
                         canonical_root.clone(),
                         None,
                         keep.as_deref(),
-                        &scan_watcher,
+                        &scan_url,
                         false,
                         false,
                         &scan_stop,
+                        &mut scan_errors,
                     );
                 }
-                if !scan_stop.load(Ordering::Acquire) && !scan_watcher.is_closed() {
-                    scan_watcher.emit_ready();
+                let Some(w) = scan_watcher.upgrade() else {
+                    scan_stop.store(true, Ordering::Release);
+                    let mut reg = scan_registry.lock().unwrap_or_else(|e| e.into_inner());
+                    reg.dispose();
+                    return;
+                };
+                for err in scan_errors {
+                    if scan_stop.load(Ordering::Acquire) || w.is_closed() {
+                        break;
+                    }
+                    w.emit_error(err);
+                }
+                if !scan_stop.load(Ordering::Acquire) && !w.is_closed() {
+                    w.emit_ready();
                 }
             });
         }
@@ -235,6 +263,7 @@ pub(super) fn start_watch_with_capacity(
 
     let registry = Arc::new(Mutex::new(WatchRegistry::new(Box::new(notify_watcher))));
 
+    let mut scan_errors = Vec::new();
     {
         let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
         if is_file {
@@ -248,16 +277,23 @@ pub(super) fn start_watch_with_capacity(
                 canonical_root.clone(),
                 None,
                 keep.as_deref(),
-                &watcher,
+                watcher.url(),
                 true,
                 false,
                 &stop_flag,
+                &mut scan_errors,
             )?;
         }
     }
+    for err in scan_errors {
+        if stop_flag.load(Ordering::Acquire) || watcher.is_closed() {
+            break;
+        }
+        watcher.emit_error(err);
+    }
 
     let processor = EventProcessor {
-        watcher: Arc::clone(&watcher),
+        watcher: Arc::downgrade(&watcher),
         registry: Arc::clone(&registry),
         canonical_root,
         target_file,
