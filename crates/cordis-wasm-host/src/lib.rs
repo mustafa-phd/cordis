@@ -1,7 +1,8 @@
 //! Wasmtime Component Model host runtime for Cordis.
 //!
 //! Provides:
-//! - Versioned WIT interfaces (`cordis:plugin@0.1.0`) for `lifecycle`, `service`, `events`, and `fs`.
+//! - Versioned WIT interfaces (`cordis:plugin@0.1.0` and typed `cordis:plugin@0.2.0`) for
+//!   `lifecycle`, `service`, `events`, `fs`, and built-in host capabilities.
 //! - `postcard` binary framing across the entire host/guest boundary (zero JSON).
 //! - Capability-scoped host imports enforcing `cordis-core::Inject` and `cordis-fs` virtual paths.
 //! - Per-store `StoreLimits`, fuel metering, and epoch interruption tied to `Fiber` disposal.
@@ -44,8 +45,9 @@ pub use abi::{
     SsrFragmentRequest, SsrFragmentResponse, SsrHeadElement, UnregisterHeadHookRequest,
     UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse,
     UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, VariableGetRequest,
-    VariableGetResponse, VariableListKeysResponse, WasmEventEnvelope, WasmPluginConfig,
-    decode_postcard, encode_postcard,
+    VariableGetResponse, VariableListKeysResponse, WasmConfigEntry, WasmConfigField,
+    WasmConfigValue, WasmEventEnvelope, WasmPluginAbiVersion, WasmPluginConfig, decode_postcard,
+    encode_postcard,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "package-manager-bridge"))]
 pub use bridges::package_manager_rpc_service;

@@ -9,7 +9,7 @@ use super::helpers::{
 };
 use super::runtime::WasmPluginLoader;
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
-use crate::host::PluginPre;
+use crate::host::{PluginPre, VersionedPluginPre, WasmStoreState, v2};
 use crate::manifest::{
     WasmPluginManifest, constant_time_eq_32, format_sha256_hex, parse_blake3_hex, parse_sha256_hex,
 };
@@ -22,7 +22,24 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
-use wasmtime::component::Component as WasmComponent;
+use wasmtime::component::{Component as WasmComponent, Linker};
+
+fn instantiate_versioned_plugin_pre(
+    linker: &Linker<WasmStoreState>,
+    component: &WasmComponent,
+) -> Result<VersionedPluginPre, wasmtime::Error> {
+    let instance_pre = linker.instantiate_pre(component)?;
+    if component
+        .get_export_index(None, "cordis:plugin/lifecycle@0.2.0")
+        .is_some()
+    {
+        Ok(VersionedPluginPre::V0_2_0(v2::PluginPre::new(
+            instance_pre,
+        )?))
+    } else {
+        Ok(VersionedPluginPre::V0_1_0(PluginPre::new(instance_pre)?))
+    }
+}
 
 impl WasmPluginLoader {
     /// Compiles and pre-links a `.wasm` binary (or `.wat` component text in tests) into a
@@ -138,14 +155,11 @@ impl WasmPluginLoader {
             WasmHostError::from(err)
                 .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
         })?;
-        let instance_pre = self.linker.instantiate_pre(&component).map_err(|err| {
-            WasmHostError::from(err)
-                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-        })?;
-        let plugin_pre = PluginPre::new(instance_pre).map_err(|err| {
-            WasmHostError::from(err)
-                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-        })?;
+        let plugin_pre =
+            instantiate_versioned_plugin_pre(&self.linker, &component).map_err(|err| {
+                WasmHostError::from(err)
+                    .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+            })?;
         let plugin_pre = self.lock_cache().insert(digest, Arc::new(plugin_pre));
         Ok(CompiledWasmPlugin {
             name,
@@ -288,8 +302,7 @@ impl WasmPluginLoader {
             let linker = Arc::clone(&self.linker);
             let compile_result = tokio::task::spawn_blocking(move || {
                 let component = WasmComponent::new(&engine, &bytes)?;
-                let instance_pre = linker.instantiate_pre(&component)?;
-                PluginPre::new(instance_pre)
+                instantiate_versioned_plugin_pre(&linker, &component)
             })
             .await
             .map_err(|err| {

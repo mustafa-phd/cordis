@@ -1,4 +1,4 @@
-use crate::abi::WasmEventEnvelope;
+use crate::abi::{FsWatchEvent, WasmEventEnvelope};
 use crate::loader::WasmPluginObserver;
 use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, SyncMode};
 use std::collections::HashMap;
@@ -23,6 +23,20 @@ pub(crate) struct SharedWasmEvent {
     pub(crate) event_name: Arc<str>,
     pub(crate) payload: Arc<[u8]>,
     pub(crate) hops: u8,
+    /// Present when this delivery originates from a `cordis:plugin@0.2.0` `fs.watch`
+    /// subscription and should be dispatched to `lifecycle.on-fs-watch` without `postcard`.
+    pub(crate) fs_watch_event: Option<FsWatchEvent>,
+}
+
+impl SharedWasmEvent {
+    pub(crate) fn fs_watch(event_name: Arc<str>, event: FsWatchEvent) -> Self {
+        Self {
+            event_name,
+            payload: Arc::from([]),
+            hops: 1,
+            fs_watch_event: Some(event),
+        }
+    }
 }
 
 static ROUTER_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -148,6 +162,7 @@ impl WasmEventRouter {
                 event_name: Arc::clone(topic_key),
                 payload: Arc::from(env.payload.as_slice()),
                 hops: env.hops,
+                fs_watch_event: None,
             };
             topic_for_observers = Arc::clone(topic_key);
             for sub in bucket.subscribers.values() {
@@ -184,6 +199,7 @@ impl WasmEventRouter {
                 event_name: Arc::clone(topic),
                 payload,
                 hops,
+                fs_watch_event: None,
             };
             for sub in bucket.subscribers.values() {
                 match sub.event_tx.try_send(shared.clone()) {

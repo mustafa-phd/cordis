@@ -1,9 +1,10 @@
 use super::handle::{WasmPluginHandleSlot, WasmPluginObserver};
 use super::helpers::contextualize_wasmtime_error;
+use crate::abi::WasmConfigEntry;
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
-    OutboundHostMatcher, Plugin, PluginPre, PluginResourceRegistry, SharedWasmEvent, WasmFsScope,
-    WasmStoreState,
+    OutboundHostMatcher, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin,
+    VersionedPluginPre, WasmFsScope, WasmStoreState, to_wit_config_entries,
 };
 use crate::limits::WasmResourceLimits;
 use cordis_core::{Context, Inject};
@@ -15,7 +16,7 @@ use wasmtime::{Engine, Store, UpdateDeadline};
 
 pub(super) struct LivePluginInstance {
     pub(super) store: Store<WasmStoreState>,
-    pub(super) bindings: Plugin,
+    pub(super) bindings: VersionedPlugin,
     pub(super) limits: WasmResourceLimits,
     pub(super) aborted: Arc<AtomicBool>,
     pub(super) tick_epoch: Arc<AtomicU64>,
@@ -50,7 +51,7 @@ pub(super) fn arm_store_epoch_deadline(
 
 pub(super) struct InstanceFactory {
     pub(super) engine: Engine,
-    pub(super) plugin_pre: Arc<PluginPre<WasmStoreState>>,
+    pub(super) plugin_pre: Arc<VersionedPluginPre>,
     pub(super) plugin_name: Arc<str>,
     pub(super) ctx: Context,
     pub(super) inject: Inject,
@@ -68,6 +69,7 @@ pub(super) struct InstanceFactory {
     pub(super) tick_epoch: Arc<AtomicU64>,
     pub(super) aborted: Arc<AtomicBool>,
     pub(super) config_bytes: Arc<[u8]>,
+    pub(super) config_entries: Arc<[WasmConfigEntry]>,
 }
 
 pub(super) fn effective_fuel_async_yield_interval(limits: &WasmResourceLimits) -> Option<u64> {
@@ -151,24 +153,48 @@ impl InstanceFactory {
             self.limits.epoch_deadline,
         );
 
-        let bindings = self
-            .plugin_pre
-            .instantiate_async(&mut store)
-            .await
-            .map_err(|err| {
-                contextualize_wasmtime_error(
-                    &self.plugin_name,
-                    WasmLifecycleStage::Instantiate,
-                    None,
-                    &self.limits,
-                    err,
-                )
-            })?;
+        let bindings = match self.plugin_pre.as_ref() {
+            VersionedPluginPre::V0_1_0(pre) => {
+                VersionedPlugin::V0_1_0(pre.instantiate_async(&mut store).await.map_err(|err| {
+                    contextualize_wasmtime_error(
+                        &self.plugin_name,
+                        WasmLifecycleStage::Instantiate,
+                        None,
+                        &self.limits,
+                        err,
+                    )
+                })?)
+            }
+            VersionedPluginPre::V0_2_0(pre) => {
+                VersionedPlugin::V0_2_0(pre.instantiate_async(&mut store).await.map_err(|err| {
+                    contextualize_wasmtime_error(
+                        &self.plugin_name,
+                        WasmLifecycleStage::Instantiate,
+                        None,
+                        &self.limits,
+                        err,
+                    )
+                })?)
+            }
+        };
 
-        let init_output = bindings
-            .cordis_plugin_lifecycle()
-            .call_init(&mut store, &self.config_bytes)
-            .await
+        let init_result = match &bindings {
+            VersionedPlugin::V0_1_0(plugin) => {
+                plugin
+                    .cordis_plugin_lifecycle()
+                    .call_init(&mut store, &self.config_bytes)
+                    .await
+            }
+            VersionedPlugin::V0_2_0(plugin) => {
+                let wit_entries = to_wit_config_entries(&self.config_entries);
+                plugin
+                    .cordis_plugin_lifecycle()
+                    .call_init(&mut store, &wit_entries)
+                    .await
+            }
+        };
+
+        let init_output = init_result
             .map_err(|err| {
                 contextualize_wasmtime_error(
                     &self.plugin_name,

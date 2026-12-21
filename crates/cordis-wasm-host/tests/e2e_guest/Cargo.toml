@@ -10,6 +10,10 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = []
+v2 = []
+
 [dependencies]
 cordis-guest = { path = "../../../cordis-guest" }
 serde = { version = "1.0.230", features = ["derive"] }

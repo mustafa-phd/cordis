@@ -4,7 +4,7 @@ use crate::abi::{
     SERVICE_SERVER, UnregisterRouteRequest, UnregisterRouteResponse, decode_postcard,
     encode_postcard,
 };
-use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
+use crate::error::WasmHostError;
 use crate::host::{WasmRpcCallerContext, WasmRpcService};
 use crate::limits::DEFAULT_MAX_GLOBAL_ROUTES;
 use crate::loader::WasmPluginHandle;
@@ -782,14 +782,7 @@ impl ServerRouteRegistry {
         let Some(route) = self.lookup(&request.method, &request.path) else {
             return Ok(HttpResponseEnvelope::new(404, b"route not found".to_vec()));
         };
-        let encoded_req = encode_postcard(request)?;
-        let encoded_res = handle.call_event(&route.event_name, encoded_req).await?;
-        decode_postcard(&encoded_res).map_err(|err| {
-            err.with_context(
-                WasmErrorContext::new(handle.name(), WasmLifecycleStage::Decode)
-                    .with_event(route.event_name),
-            )
-        })
+        handle.call_http_request(&route.event_name, request).await
     }
 }
 

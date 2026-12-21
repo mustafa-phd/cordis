@@ -4,7 +4,7 @@ use super::helpers::{
     verify_manifest_integrity_with_digest,
 };
 use crate::error::WasmHostError;
-use crate::host::{Plugin, WasmFsScope, WasmStoreState};
+use crate::host::{Plugin, WasmFsScope, WasmStoreState, v2};
 use crate::limits::WasmResourceLimits;
 use crate::manifest::WasmPluginManifest;
 use crate::signature::{WasmTrustPolicy, WasmTrustStore};
@@ -77,6 +77,9 @@ impl WasmPluginLoader {
         let mut linker = Linker::<WasmStoreState>::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| state)?;
+        v2::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| {
+            state
+        })?;
 
         let tick_epoch = Arc::new(AtomicU64::new(0));
         if let Some(interval) = limits.epoch_tick_interval {

@@ -1,0 +1,387 @@
+package cordis:plugin@0.2.0;
+
+/// Shared typed records and variants used across core Cordis host and lifecycle interfaces.
+interface types {
+    /// HTTP header name/value pair.
+    record header {
+        name: string,
+        value: string,
+    }
+
+    /// Generic UTF-8 key/value pair (used for query parameters, route parameters, and log fields).
+    record key-value {
+        key: string,
+        value: string,
+    }
+
+    /// Key and flat-table node index inside a nested configuration object.
+    record config-field {
+        key: string,
+        node: u32,
+    }
+
+    /// Flat indexed configuration value node for O(1) tree traversal without recursive WIT types.
+    ///
+    /// Nested `array-val` and `object-val` variants reference 0-based indices in the
+    /// enclosing `config-entry.nodes` table.
+    variant config-value {
+        null-val,
+        bool-val(bool),
+        int-val(s64),
+        float-val(f64),
+        string-val(string),
+        array-val(list<u32>),
+        object-val(list<config-field>),
+    }
+
+    /// Top-level typed configuration entry passed to `lifecycle.init`.
+    record config-entry {
+        key: string,
+        value: config-value,
+        nodes: list<config-value>,
+    }
+
+    /// Typed incoming HTTP request envelope delivered to `lifecycle.on-http-request`.
+    record http-request-envelope {
+        method: string,
+        url: string,
+        path: string,
+        query: list<key-value>,
+        headers: list<header>,
+        params: list<key-value>,
+        body: list<u8>,
+    }
+
+    /// Typed HTTP response envelope returned by `lifecycle.on-http-request`.
+    record http-response-envelope {
+        status: u16,
+        status-text: string,
+        headers: list<header>,
+        body: list<u8>,
+    }
+}
+
+/// Capability-scoped host service invocation over binary `postcard` payloads for
+/// custom extensible plugin services.
+interface service {
+    /// Invoke a method on a host service declared in the plugin's `Inject`.
+    /// Both `payload` and the returned buffer are `postcard`-encoded binary data.
+    call: func(service-name: string, method: string, payload: list<u8>) -> result<list<u8>, string>;
+
+    /// Query whether a service is declared in `Inject` and currently available.
+    has-service: func(service-name: string) -> bool;
+}
+
+/// Binary event bus bridged to `cordis-core::EventEmitter` for custom user-defined events.
+interface events {
+    /// Emit a named event with a `postcard`-encoded binary payload.
+    emit: func(event-name: string, payload: list<u8>) -> result<_, string>;
+
+    /// Subscribe the current plugin fiber to a named event.
+    subscribe: func(event-name: string) -> result<u64, string>;
+
+    /// Remove a previously registered event subscription.
+    unsubscribe: func(subscription-id: u64) -> result<_, string>;
+}
+
+/// Typed virtual filesystem access mediated strictly through `cordis-fs`.
+interface fs {
+    /// Filesystem entry type.
+    enum entry-type {
+        file,
+        directory,
+        symlink,
+        other,
+    }
+
+    /// Entry metadata returned by `stat`.
+    record stats {
+        entry-type: entry-type,
+        size: u64,
+        mtime-ms: s64,
+        mode: option<u32>,
+        ino: option<u64>,
+        dev: option<u64>,
+        version: option<string>,
+    }
+
+    /// Directory entry returned by `read-dir`.
+    record dir-entry {
+        name: string,
+        entry-type: entry-type,
+    }
+
+    /// Filesystem watch notification kind.
+    enum watch-event-kind {
+        create,
+        modify,
+        remove,
+        any,
+        create-dir,
+        remove-dir,
+    }
+
+    /// Typed filesystem watch event delivered to `lifecycle.on-fs-watch`.
+    record watch-event {
+        path: string,
+        kind: watch-event-kind,
+    }
+
+    /// Read a virtual file's raw bytes.
+    read-file: func(virtual-path: string) -> result<list<u8>, string>;
+
+    /// Write raw bytes to a virtual file.
+    write-file: func(virtual-path: string, data: list<u8>) -> result<_, string>;
+
+    /// Return typed metadata for a virtual path.
+    stat: func(virtual-path: string) -> result<stats, string>;
+
+    /// Return typed directory entries for a virtual directory.
+    read-dir: func(virtual-path: string) -> result<list<dir-entry>, string>;
+
+    /// Create a virtual directory (and missing parent directories when `recursive` is true).
+    mkdir: func(virtual-path: string, recursive: bool) -> result<_, string>;
+
+    /// Remove a virtual file or directory.
+    remove: func(virtual-path: string, recursive: bool, force: bool) -> result<_, string>;
+
+    /// Rename or move a virtual file or directory within the sandbox root.
+    rename: func(from-path: string, to-path: string) -> result<_, string>;
+
+    /// Watch a virtual path and deliver typed `watch-event` notifications to
+    /// `lifecycle.on-fs-watch` under `event-name`. Returns a host-assigned watch ID.
+    watch: func(virtual-path: string, event-name: string) -> result<u64, string>;
+
+    /// Stop an active filesystem watch by ID.
+    unwatch: func(watch-id: u64) -> result<_, string>;
+}
+
+/// Typed outbound HTTP client service (requires `"http"` in `Inject`).
+interface http {
+    use types.{header};
+
+    record http-request {
+        method: string,
+        url: string,
+        headers: list<header>,
+        body: list<u8>,
+        timeout-ms: option<u64>,
+    }
+
+    record http-response {
+        status: u16,
+        headers: list<header>,
+        body: list<u8>,
+    }
+
+    /// Execute an outbound HTTP request subject to `allowed_outbound_hosts` and payload limits.
+    request: func(req: http-request) -> result<http-response, string>;
+}
+
+/// Typed fiber-scoped timer service (requires `"timer"` in `Inject`).
+interface timer {
+    record schedule-timer-request {
+        delay-ms: u64,
+        event-name: string,
+        payload: list<u8>,
+        repeat: bool,
+    }
+
+    /// Schedule a one-shot or repeating timer that emits `event-name`. Returns the timer ID.
+    schedule: func(req: schedule-timer-request) -> result<u64, string>;
+
+    /// Cancel a previously scheduled timer by ID. Returns `true` if it existed.
+    cancel: func(timer-id: u64) -> result<bool, string>;
+}
+
+/// Typed structured logger service (requires `"logger"` in `Inject`).
+interface logger {
+    use types.{key-value};
+
+    enum log-level {
+        error,
+        warn,
+        info,
+        debug,
+    }
+
+    record log-entry {
+        level: log-level,
+        target: string,
+        message: string,
+        fields: list<key-value>,
+    }
+
+    /// Emit a structured log entry into the host logger.
+    log: func(entry: log-entry) -> result<_, string>;
+}
+
+/// Typed allowlisted environment variable reader (requires `"env"` in `Inject`).
+interface env {
+    /// Read an allowlisted environment variable by key.
+    get: func(key: string) -> result<option<string>, string>;
+
+    /// List all environment variable keys permitted for this plugin.
+    list-keys: func() -> result<list<string>, string>;
+}
+
+/// Typed HTTP server route registration service (requires `"server"` in `Inject`).
+interface server {
+    /// Register an HTTP `(method, path)` route delivered to `lifecycle.on-http-request`.
+    register-route: func(method: string, path: string, event-name: string) -> result<u64, string>;
+
+    /// Unregister a previously registered HTTP route by ID.
+    unregister-route: func(route-id: u64) -> result<bool, string>;
+}
+
+/// Typed server-side rendering service (requires `"ssr"` in `Inject`).
+interface ssr {
+    record meta-element {
+        name: string,
+        content: string,
+    }
+
+    record link-element {
+        rel: string,
+        href: string,
+    }
+
+    variant head-element {
+        meta(meta-element),
+        link(link-element),
+        style(string),
+    }
+
+    variant fragment-body {
+        text(string),
+        markup(string),
+        error(string),
+    }
+
+    record render-fragment-request {
+        fragment: string,
+        path: string,
+        props: list<u8>,
+    }
+
+    record render-fragment-response {
+        head: list<head-element>,
+        body: fragment-body,
+    }
+
+    record render-template-request {
+        template-id: string,
+        props: list<u8>,
+    }
+
+    record render-template-response {
+        html: string,
+    }
+
+    variant slot-provider-source {
+        text(string),
+        event(string),
+    }
+
+    render-fragment: func(req: render-fragment-request) -> result<render-fragment-response, string>;
+    register-head-hook: func(event-name: string, priority: s32) -> result<u64, string>;
+    unregister-head-hook: func(hook-id: u64) -> result<bool, string>;
+    render-template: func(req: render-template-request) -> result<render-template-response, string>;
+    register-slot-provider: func(slot-name: string, source: slot-provider-source, priority: s32) -> result<u64, string>;
+    unregister-slot-provider: func(slot-id: u64) -> result<bool, string>;
+}
+
+/// Typed read-only workspace package manager query service (requires `"package_manager"` in `Inject`).
+interface package-manager {
+    record package-info {
+        name: string,
+        version: option<string>,
+        resolution: string,
+        local: bool,
+        realpath: string,
+    }
+
+    record agent-info {
+        name: string,
+        version: option<string>,
+    }
+
+    get: func(name: string) -> result<option<package-info>, string>;
+    list-packages: func() -> result<list<package-info>, string>;
+    resolve: func(specifier: string, from-dir: option<string>) -> result<option<string>, string>;
+    agent: func() -> result<agent-info, string>;
+}
+
+/// Typed capability-scoped key-value storage service (requires `"kv"` in `Inject`).
+interface kv {
+    get: func(store: string, key: string) -> result<option<list<u8>>, string>;
+    set: func(store: string, key: string, value: list<u8>) -> result<_, string>;
+    delete: func(store: string, key: string) -> result<bool, string>;
+    exists: func(store: string, key: string) -> result<bool, string>;
+    list-keys: func(store: string) -> result<list<string>, string>;
+    list-keys-prefix: func(store: string, prefix: string) -> result<list<string>, string>;
+}
+
+/// Typed per-plugin runtime variables service (requires `"variables"` in `Inject`).
+interface variables {
+    get: func(key: string) -> result<option<string>, string>;
+    list-keys: func() -> result<list<string>, string>;
+}
+
+/// Guest plugin lifecycle exported by every `cordis:plugin@0.2.0` WebAssembly plugin component.
+interface lifecycle {
+    use types.{config-entry, http-request-envelope, http-response-envelope};
+    use fs.{watch-event};
+
+    /// Initialize the plugin with typed declarative configuration entries.
+    /// Returns optional binary initialization metadata/result bytes.
+    init: func(config: list<config-entry>) -> result<list<u8>, string>;
+
+    /// Handle an incoming custom host event with a `postcard`-encoded binary payload.
+    on-event: func(event-name: string, payload: list<u8>) -> result<list<u8>, string>;
+
+    /// Handle an incoming HTTP request routed to `event-name` with typed envelopes.
+    on-http-request: func(event-name: string, request: http-request-envelope) -> result<http-response-envelope, string>;
+
+    /// Handle an incoming typed filesystem watch event routed to `event-name`.
+    on-fs-watch: func(event-name: string, event: watch-event) -> result<_, string>;
+
+    /// Cleanly dispose plugin state before the Wasmtime store is dropped.
+    dispose: func() -> result<_, string>;
+}
+
+/// Optional guest configuration schema exported by plugins that self-declare config validation.
+interface config-schema {
+    /// Return `postcard`-encoded `ConfigSchema` bytes, or empty bytes when no schema is declared.
+    schema: func() -> result<list<u8>, string>;
+}
+
+/// Complete Component Model world for a typed `cordis:plugin@0.2.0` sandboxed plugin.
+world plugin {
+    import types;
+    import service;
+    import events;
+    import fs;
+    import http;
+    import timer;
+    import logger;
+    import env;
+    import server;
+    import ssr;
+    import package-manager;
+    import kv;
+    import variables;
+    export lifecycle;
+}
+
+/// Extended Component Model world for `0.2.0` plugins that also export `config-schema`.
+world plugin-with-schema {
+    include plugin;
+    export config-schema;
+}
+
+/// Alias of `plugin-with-schema` with a distinct world name for crates that generate both
+/// `0.1.0` and `0.2.0` bindings side by side via `wit-bindgen`.
+world plugin-v2-with-schema {
+    include plugin-with-schema;
+}

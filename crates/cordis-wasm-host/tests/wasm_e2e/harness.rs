@@ -38,6 +38,7 @@ pub(super) struct PmQueryResponse {
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
+static E2E_V2_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SHARED_E2E_LOADER: OnceLock<WasmPluginLoader> = OnceLock::new();
 
 pub(super) fn shared_e2e_loader() -> WasmPluginLoader {
@@ -98,6 +99,58 @@ pub(super) fn compiled_e2e_guest_wasm() -> PathBuf {
     );
 
     let _ = E2E_WASM_PATH.set(wasm_path.clone());
+    wasm_path
+}
+
+pub(super) fn compiled_e2e_guest_v2_wasm() -> PathBuf {
+    if let Some(path) = E2E_V2_WASM_PATH.get() {
+        return path.clone();
+    }
+    let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(path) = E2E_V2_WASM_PATH.get() {
+        return path.clone();
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let guest_dir = manifest_dir.join("tests").join("e2e_guest");
+    let guest_manifest = guest_dir.join("Cargo.toml");
+    let target_dir = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .join("target")
+        .join("e2e-guest-v2-target");
+
+    let status = Command::new("cargo")
+        .arg("build")
+        .arg("--release")
+        .arg("--locked")
+        .arg("--features")
+        .arg("v2")
+        .arg("--manifest-path")
+        .arg(&guest_manifest)
+        .arg("--target")
+        .arg("wasm32-wasip2")
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .status()
+        .expect("spawn cargo build for e2e_guest v2");
+    assert!(
+        status.success(),
+        "failed to build e2e_guest --features v2 for wasm32-wasip2: {status}"
+    );
+
+    let wasm_path = target_dir
+        .join("wasm32-wasip2")
+        .join("release")
+        .join("cordis_wasm_e2e_guest.wasm");
+    assert!(
+        wasm_path.exists(),
+        "expected compiled e2e_guest v2 wasm at {}",
+        wasm_path.display()
+    );
+
+    let _ = E2E_V2_WASM_PATH.set(wasm_path.clone());
     wasm_path
 }
 

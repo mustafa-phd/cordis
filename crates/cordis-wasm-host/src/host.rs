@@ -4,8 +4,13 @@ mod matcher;
 mod resources;
 mod rpc;
 mod state;
+mod state_v2;
 #[cfg(test)]
 mod tests;
+pub(crate) mod v2;
+
+use crate::abi::WasmPluginAbiVersion;
+use wasmtime::component::InstancePre;
 
 wasmtime::component::bindgen!({
     path: "wit/cordis-plugin.wit",
@@ -13,6 +18,36 @@ wasmtime::component::bindgen!({
     imports: { default: async },
     exports: { default: async },
 });
+
+/// Pre-instantiated dual-world plugin component binding detected once at compile time.
+pub(crate) enum VersionedPluginPre {
+    V0_1_0(PluginPre<WasmStoreState>),
+    V0_2_0(v2::PluginPre<WasmStoreState>),
+}
+
+impl VersionedPluginPre {
+    #[inline]
+    pub(crate) fn abi_version(&self) -> WasmPluginAbiVersion {
+        match self {
+            Self::V0_1_0(_) => WasmPluginAbiVersion::V0_1_0,
+            Self::V0_2_0(_) => WasmPluginAbiVersion::V0_2_0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn instance_pre(&self) -> &InstancePre<WasmStoreState> {
+        match self {
+            Self::V0_1_0(pre) => pre.instance_pre(),
+            Self::V0_2_0(pre) => pre.instance_pre(),
+        }
+    }
+}
+
+/// Live instantiated plugin component supporting both `cordis:plugin@0.1.0` and `@0.2.0`.
+pub(crate) enum VersionedPlugin {
+    V0_1_0(Plugin),
+    V0_2_0(v2::Plugin),
+}
 
 pub(crate) use events::SharedWasmEvent;
 pub use events::WasmEvent;
@@ -22,3 +57,6 @@ pub(crate) use resources::PluginResourceRegistry;
 pub(crate) use rpc::WasmRpcOutput;
 pub use rpc::{WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService};
 pub use state::WasmStoreState;
+pub(crate) use state_v2::{
+    from_wit_http_response, to_wit_config_entries, to_wit_http_request, to_wit_watch_event,
+};

@@ -1,7 +1,13 @@
 use super::helpers::{WasmEventDropHook, WasmPluginErrorHook, contextualize_wasmtime_error};
-use super::instance::InstancePool;
-use crate::abi::{decode_postcard, encode_postcard};
+use super::instance::{InstancePool, LivePluginInstance};
+use crate::abi::{
+    FsWatchEvent, HttpRequestEnvelope, HttpResponseEnvelope, WasmPluginAbiVersion, decode_postcard,
+    encode_postcard,
+};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
+use crate::host::{
+    VersionedPlugin, from_wit_http_response, to_wit_http_request, to_wit_watch_event,
+};
 use crate::limits::StoreDropTracker;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -25,6 +31,12 @@ impl WasmPluginHandle {
     /// Returns the plugin name.
     pub fn name(&self) -> &str {
         &self.plugin_name
+    }
+
+    /// Returns the detected WIT ABI version (`0.1.0` or `0.2.0`) of this plugin.
+    #[inline]
+    pub fn abi_version(&self) -> WasmPluginAbiVersion {
+        self.pool.factory.plugin_pre.abi_version()
     }
 
     /// Returns the raw `postcard`-encoded bytes returned by `lifecycle.init`.
@@ -61,12 +73,11 @@ impl WasmPluginHandle {
         self.call_event_with_hops(event_name, payload, 0).await
     }
 
-    pub(super) async fn call_event_with_hops(
+    async fn checkout_instance(
         &self,
         event_name: &str,
-        payload: &[u8],
         hops: u8,
-    ) -> Result<Vec<u8>, WasmHostError> {
+    ) -> Result<(tokio::sync::SemaphorePermit<'_>, LivePluginInstance), WasmHostError> {
         let disposed_err = || {
             WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name))
                 .with_context(
@@ -78,7 +89,7 @@ impl WasmPluginHandle {
             return Err(disposed_err());
         }
 
-        let _permit = self
+        let permit = self
             .pool
             .permits
             .acquire()
@@ -123,24 +134,47 @@ impl WasmPluginHandle {
         }
         live.arm_epoch_deadline();
         live.store.data_mut().set_active_event_hops(hops);
+        Ok((permit, live))
+    }
+
+    fn return_instance(&self, mut live: LivePluginInstance) {
+        live.store.data_mut().set_active_event_hops(0);
+        if !self.pool.disposed.load(Ordering::Acquire)
+            && !self.pool.factory.aborted.load(Ordering::Acquire)
+        {
+            self.pool.lock_idle().push_back(live);
+        } else {
+            drop(live);
+        }
+    }
+
+    pub(super) async fn call_event_with_hops(
+        &self,
+        event_name: &str,
+        payload: &[u8],
+        hops: u8,
+    ) -> Result<Vec<u8>, WasmHostError> {
+        let (_permit, mut live) = self.checkout_instance(event_name, hops).await?;
 
         // Execute guest `on-event` without holding any mutex so pooled instances run in parallel.
-        let result = live
-            .bindings
-            .cordis_plugin_lifecycle()
-            .call_on_event(&mut live.store, event_name, payload)
-            .await;
+        let result = match &live.bindings {
+            VersionedPlugin::V0_1_0(plugin) => {
+                plugin
+                    .cordis_plugin_lifecycle()
+                    .call_on_event(&mut live.store, event_name, payload)
+                    .await
+            }
+            VersionedPlugin::V0_2_0(plugin) => {
+                plugin
+                    .cordis_plugin_lifecycle()
+                    .call_on_event(&mut live.store, event_name, payload)
+                    .await
+            }
+        };
 
         match result {
             Ok(guest_result) => {
-                live.store.data_mut().set_active_event_hops(0);
-                if !self.pool.disposed.load(Ordering::Acquire)
-                    && !self.pool.factory.aborted.load(Ordering::Acquire)
-                {
-                    self.pool.lock_idle().push_back(live);
-                } else {
-                    drop(live);
-                }
+                self.return_instance(live);
                 guest_result.map_err(|msg| {
                     WasmHostError::GuestError(msg).with_context(
                         WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
@@ -150,6 +184,105 @@ impl WasmPluginHandle {
             }
             Err(err) => {
                 // Discard trapped or aborted slots instead of returning them to the idle pool.
+                let limits = live.limits.clone();
+                drop(live);
+                Err(contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Event,
+                    Some(event_name),
+                    &limits,
+                    err,
+                ))
+            }
+        }
+    }
+
+    /// Invokes an HTTP request handler on the plugin, dispatching to typed
+    /// `lifecycle.on-http-request` for `cordis:plugin@0.2.0` plugins and falling back to
+    /// `postcard`-framed `lifecycle.on-event` for `cordis:plugin@0.1.0` plugins.
+    pub async fn call_http_request(
+        &self,
+        event_name: &str,
+        request: &HttpRequestEnvelope,
+    ) -> Result<HttpResponseEnvelope, WasmHostError> {
+        if self.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+            return self.call_event_typed(event_name, request).await;
+        }
+
+        let (_permit, mut live) = self.checkout_instance(event_name, 0).await?;
+        let wit_request = to_wit_http_request(request);
+
+        let result = match &live.bindings {
+            VersionedPlugin::V0_2_0(plugin) => {
+                plugin
+                    .cordis_plugin_lifecycle()
+                    .call_on_http_request(&mut live.store, event_name, &wit_request)
+                    .await
+            }
+            VersionedPlugin::V0_1_0(_) => unreachable!("handled above"),
+        };
+
+        match result {
+            Ok(guest_result) => {
+                self.return_instance(live);
+                guest_result.map(from_wit_http_response).map_err(|msg| {
+                    WasmHostError::GuestError(msg).with_context(
+                        WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
+                            .with_event(event_name),
+                    )
+                })
+            }
+            Err(err) => {
+                let limits = live.limits.clone();
+                drop(live);
+                Err(contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Event,
+                    Some(event_name),
+                    &limits,
+                    err,
+                ))
+            }
+        }
+    }
+
+    /// Invokes guest `lifecycle.on-fs-watch` with a typed [`FsWatchEvent`] for `0.2.0`
+    /// plugins, or falls back to `postcard`-framed `lifecycle.on-event` for `0.1.0` plugins.
+    pub async fn call_fs_watch(
+        &self,
+        event_name: &str,
+        event: &FsWatchEvent,
+    ) -> Result<(), WasmHostError> {
+        if self.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+            let payload = encode_postcard(event)?;
+            let _ = self.call_event_with_hops(event_name, &payload, 1).await?;
+            return Ok(());
+        }
+
+        let (_permit, mut live) = self.checkout_instance(event_name, 1).await?;
+        let wit_event = to_wit_watch_event(event);
+
+        let result = match &live.bindings {
+            VersionedPlugin::V0_2_0(plugin) => {
+                plugin
+                    .cordis_plugin_lifecycle()
+                    .call_on_fs_watch(&mut live.store, event_name, &wit_event)
+                    .await
+            }
+            VersionedPlugin::V0_1_0(_) => unreachable!("handled above"),
+        };
+
+        match result {
+            Ok(guest_result) => {
+                self.return_instance(live);
+                guest_result.map_err(|msg| {
+                    WasmHostError::GuestError(msg).with_context(
+                        WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
+                            .with_event(event_name),
+                    )
+                })
+            }
+            Err(err) => {
                 let limits = live.limits.clone();
                 drop(live);
                 Err(contextualize_wasmtime_error(
