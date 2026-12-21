@@ -4,6 +4,7 @@ use cordis_config_core::{ConfigValue, SchemaType};
 use url::Url;
 
 use super::headers::STACK_HEADER_KEY_LEN;
+use super::url_proxy::NO_PROXY_INDEX_THRESHOLD;
 use super::*;
 
 #[test]
@@ -54,7 +55,329 @@ fn compiled_no_proxy_matches_all_rules() {
     }
 
     let wild = compile_no_proxy(&["*".to_owned()]);
+    assert!(wild.is_wildcard());
     assert!(wild.matches(&Url::parse("https://anything.invalid/").unwrap()));
+}
+
+#[test]
+fn compiled_no_proxy_threshold_switches_to_indexed_and_drops_dot_domain() {
+    // Compile-time and layout verification that `dot_domain` is removed from `CompiledNoProxyRule`.
+    let rule = CompiledNoProxyRule {
+        domain: "example.com".to_owned(),
+        port: Some(443),
+    };
+    assert_eq!(rule.domain, "example.com");
+    assert_eq!(rule.port, Some(443));
+    assert!(
+        std::mem::size_of::<CompiledNoProxyRule>() < std::mem::size_of::<String>() * 2,
+        "CompiledNoProxyRule should not carry an extra dot_domain String field"
+    );
+
+    let empty = CompiledNoProxy::default();
+    assert!(empty.is_linear());
+    assert!(!empty.is_indexed());
+    assert!(!empty.is_wildcard());
+    assert!(!empty.matches(&Url::parse("https://example.com/").unwrap()));
+
+    // Exactly NO_PROXY_INDEX_THRESHOLD valid rules plus malformed entries stays linear.
+    let mut at_threshold: Vec<String> = (0..NO_PROXY_INDEX_THRESHOLD)
+        .map(|i| format!("svc-{i}.internal.local"))
+        .collect();
+    at_threshold.push(String::new());
+    at_threshold.push("bad host:80".to_owned());
+    at_threshold.push("example.com:99999".to_owned());
+    let linear = compile_no_proxy(&at_threshold);
+    assert!(linear.is_linear());
+    assert!(!linear.is_indexed());
+    assert!(linear.matches(&Url::parse("https://api.svc-0.internal.local/").unwrap()));
+    assert!(
+        linear.matches(
+            &Url::parse(&format!(
+                "https://svc-{}.internal.local/",
+                NO_PROXY_INDEX_THRESHOLD - 1
+            ))
+            .unwrap()
+        )
+    );
+    assert!(!linear.matches(&Url::parse("https://other.internal.local/").unwrap()));
+
+    // One additional valid rule switches to the suffix index.
+    let mut above_threshold = at_threshold;
+    above_threshold.push(format!("svc-{NO_PROXY_INDEX_THRESHOLD}.internal.local"));
+    let indexed = compile_no_proxy(&above_threshold);
+    assert!(indexed.is_indexed());
+    assert!(!indexed.is_linear());
+    assert!(indexed.matches(&Url::parse("https://api.svc-0.internal.local/").unwrap()));
+    assert!(
+        indexed.matches(
+            &Url::parse(&format!(
+                "https://sub.svc-{NO_PROXY_INDEX_THRESHOLD}.internal.local/"
+            ))
+            .unwrap()
+        )
+    );
+    assert!(!indexed.matches(&Url::parse("https://other.internal.local/").unwrap()));
+
+    // Wildcard anywhere in a large list selects the wildcard fast path.
+    let mut with_wildcard = above_threshold;
+    with_wildcard.push("*".to_owned());
+    let wildcard = compile_no_proxy(&with_wildcard);
+    assert!(wildcard.is_wildcard());
+    assert!(wildcard.matches(&Url::parse("https://anything.external.test/").unwrap()));
+    assert!(wildcard.matches(&Url::parse("data:text/plain,hello").unwrap()));
+    assert!(bypass_proxy(
+        &Url::parse("data:text/plain,hello").unwrap(),
+        Some(&with_wildcard)
+    ));
+}
+
+#[test]
+fn no_proxy_linear_indexed_and_streaming_parity() {
+    // Small rule set (<= threshold) tested in both linear mode and padded indexed mode.
+    let core_rules = vec![
+        "EXAMPLE.COM".to_owned(),
+        ".corp.local.".to_owned(),
+        "*.wild.internal".to_owned(),
+        "multi.test:8080".to_owned(),
+        "multi.test:9090".to_owned(),
+        "multi.test:8080".to_owned(),
+        "subsumed-a.test:8080".to_owned(),
+        "subsumed-a.test".to_owned(),
+        "subsumed-b.test".to_owned(),
+        "subsumed-b.test:8080".to_owned(),
+        "child.parent.test:8080".to_owned(),
+        "parent.test:9090".to_owned(),
+        "default-http.test:80".to_owned(),
+        "default-https.test:443".to_owned(),
+        "[::1]".to_owned(),
+        "[2001:db8::1]:9443".to_owned(),
+    ];
+    let linear = compile_no_proxy(&core_rules);
+    assert!(linear.is_linear());
+
+    let mut padded_rules = core_rules.clone();
+    padded_rules.extend([
+        "2001:db8::2".to_owned(),
+        "127.0.0.1".to_owned(),
+        "10.0.0.1:8080".to_owned(),
+        "münchen.de".to_owned(),
+        "bücher.example:8443".to_owned(),
+        "xn--caf-dma.test".to_owned(),
+        // Malformed entries must be safely ignored by all matchers.
+        String::new(),
+        ":".to_owned(),
+        ".".to_owned(),
+        "*.".to_owned(),
+        "bad host".to_owned(),
+        "bad.test:abc".to_owned(),
+        "bad.test:99999".to_owned(),
+        "[::1".to_owned(),
+        "[not-ipv6]:80".to_owned(),
+    ]);
+    for i in 0..20 {
+        padded_rules.push(format!("pad-{i}.unused.invalid"));
+    }
+    let indexed = compile_no_proxy(&padded_rules);
+    assert!(indexed.is_indexed());
+
+    // Core cases verified across linear, indexed, streaming, and HttpConfig (cached & uncached).
+    let core_cases = [
+        ("http://example.com/", true),
+        ("https://sub.example.com./path", true),
+        ("https://notexample.com/", false),
+        ("http://corp.local/", true),
+        ("http://a.b.corp.local./", true),
+        ("https://svc.wild.internal/", true),
+        ("https://wild.internal/", true),
+        ("http://multi.test:8080/", true),
+        ("http://sub.multi.test:9090/", true),
+        ("http://multi.test:7070/", false),
+        ("http://multi.test/", false),
+        ("http://subsumed-a.test:1234/", true),
+        ("https://sub.subsumed-a.test/", true),
+        ("http://subsumed-b.test:1234/", true),
+        ("https://sub.subsumed-b.test/", true),
+        // Child port mismatch must still fall through to matching parent domain + port.
+        ("http://child.parent.test:8080/", true),
+        ("http://child.parent.test:9090/", true),
+        ("http://child.parent.test:7070/", false),
+        ("http://default-http.test/", true),
+        ("ws://default-http.test/ws", true),
+        ("https://default-http.test/", false),
+        ("https://default-https.test/", true),
+        ("wss://default-https.test/ws", true),
+        ("http://default-https.test/", false),
+        ("http://[::1]:3000/", true),
+        ("http://[::1]/", true),
+        ("https://[2001:db8::1]:9443/", true),
+        ("https://[2001:db8::1]:443/", false),
+        ("https://unmatched.external.org/", false),
+        ("data:text/plain,hello", false),
+    ];
+
+    let mut cached_linear_cfg = HttpConfig {
+        no_proxy: Some(core_rules.clone()),
+        ..HttpConfig::default()
+    };
+    cached_linear_cfg.precompile_no_proxy();
+    let uncached_linear_cfg = HttpConfig {
+        no_proxy: Some(core_rules.clone()),
+        ..HttpConfig::default()
+    };
+
+    let mut cached_indexed_cfg = HttpConfig {
+        no_proxy: Some(padded_rules.clone()),
+        ..HttpConfig::default()
+    };
+    cached_indexed_cfg.precompile_no_proxy();
+    let uncached_indexed_cfg = HttpConfig {
+        no_proxy: Some(padded_rules.clone()),
+        ..HttpConfig::default()
+    };
+
+    for (raw_url, expected) in core_cases {
+        let url = Url::parse(raw_url).unwrap();
+        assert_eq!(linear.matches(&url), expected, "linear mismatch: {raw_url}");
+        assert_eq!(
+            indexed.matches(&url),
+            expected,
+            "indexed mismatch: {raw_url}"
+        );
+        assert_eq!(
+            bypass_proxy(&url, Some(&core_rules)),
+            expected,
+            "streaming core mismatch: {raw_url}"
+        );
+        assert_eq!(
+            bypass_proxy(&url, Some(&padded_rules)),
+            expected,
+            "streaming padded mismatch: {raw_url}"
+        );
+        assert_eq!(
+            cached_linear_cfg.bypass_proxy(&url),
+            expected,
+            "cached linear HttpConfig mismatch: {raw_url}"
+        );
+        assert_eq!(
+            uncached_linear_cfg.bypass_proxy(&url),
+            expected,
+            "uncached linear HttpConfig mismatch: {raw_url}"
+        );
+        assert_eq!(
+            cached_indexed_cfg.bypass_proxy(&url),
+            expected,
+            "cached indexed HttpConfig mismatch: {raw_url}"
+        );
+        assert_eq!(
+            uncached_indexed_cfg.bypass_proxy(&url),
+            expected,
+            "uncached indexed HttpConfig mismatch: {raw_url}"
+        );
+    }
+
+    // Extended cases (bare IPv6, IPv4, IDNA, malformed rules) verified across linear, indexed, and streaming.
+    let extra_only = vec![
+        "2001:db8::2".to_owned(),
+        "127.0.0.1".to_owned(),
+        "10.0.0.1:8080".to_owned(),
+        "münchen.de".to_owned(),
+        "bücher.example:8443".to_owned(),
+        "xn--caf-dma.test".to_owned(),
+        "bad.test:99999".to_owned(),
+    ];
+    let extra_linear = compile_no_proxy(&extra_only);
+    assert!(extra_linear.is_linear());
+
+    let extra_cases = [
+        ("http://[2001:db8::2]:8080/", true),
+        ("http://127.0.0.1:3000/", true),
+        ("http://10.0.0.1:8080/", true),
+        ("http://10.0.0.1:9090/", false),
+        ("https://münchen.de/", true),
+        ("https://sub.xn--mnchen-3ya.de./", true),
+        ("https://bücher.example:8443/", true),
+        ("https://bücher.example:443/", false),
+        ("https://café.test/", true),
+        ("http://bad.test:9999/", false),
+    ];
+
+    for (raw_url, expected) in extra_cases {
+        let url = Url::parse(raw_url).unwrap();
+        assert_eq!(
+            extra_linear.matches(&url),
+            expected,
+            "extra linear mismatch: {raw_url}"
+        );
+        assert_eq!(
+            indexed.matches(&url),
+            expected,
+            "extra indexed mismatch: {raw_url}"
+        );
+        assert_eq!(
+            bypass_proxy(&url, Some(&padded_rules)),
+            expected,
+            "extra streaming mismatch: {raw_url}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual release benchmark for hybrid no_proxy scaling"]
+fn bench_no_proxy_hybrid_and_streaming() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let miss_url = Url::parse("https://api.v2.external-service.example.org/items").unwrap();
+    for &r in &[10usize, 50, 200, 1000] {
+        let rules: Vec<String> = (0..r)
+            .map(|i| format!(".svc-{i}.internal.corp.local"))
+            .collect();
+        let compiled = compile_no_proxy(&rules);
+        let early_hit_url = Url::parse("https://api.svc-0.internal.corp.local/items").unwrap();
+        let tail_hit_url = Url::parse(&format!(
+            "https://api.svc-{}.internal.corp.local/items",
+            r - 1
+        ))
+        .unwrap();
+
+        let iters = 100_000u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(compiled.matches(black_box(&miss_url)));
+        }
+        let miss_ns = t0.elapsed().as_nanos() as f64 / f64::from(iters);
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(compiled.matches(black_box(&tail_hit_url)));
+        }
+        let tail_ns = t1.elapsed().as_nanos() as f64 / f64::from(iters);
+
+        let stream_iters = if r <= 200 { 10_000u32 } else { 2_000u32 };
+        let t2 = Instant::now();
+        for _ in 0..stream_iters {
+            black_box(bypass_proxy(black_box(&miss_url), Some(black_box(&rules))));
+        }
+        let stream_miss_ns = t2.elapsed().as_nanos() as f64 / f64::from(stream_iters);
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            black_box(bypass_proxy(
+                black_box(&early_hit_url),
+                Some(black_box(&rules)),
+            ));
+        }
+        let stream_early_ns = t3.elapsed().as_nanos() as f64 / f64::from(iters);
+
+        println!(
+            "R={r:>4} | mode={:<7} | compiled_miss={miss_ns:>6.1} ns | compiled_tail_hit={tail_ns:>6.1} ns | stream_miss={stream_miss_ns:>7.1} ns | stream_early_hit={stream_early_ns:>5.1} ns",
+            if compiled.is_indexed() {
+                "indexed"
+            } else {
+                "linear"
+            }
+        );
+    }
 }
 
 #[test]
