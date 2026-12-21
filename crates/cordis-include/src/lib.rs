@@ -1090,7 +1090,7 @@ mod tests {
             name: None,
             overrides: vec![(
                 "config".to_owned(),
-                ConfigValue::Object(vec![("value".to_owned(), ConfigValue::Int(10))]),
+                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(10))]),
             )],
         };
 
@@ -1122,7 +1122,7 @@ mod tests {
                 "a",
                 vec![(
                     "config".to_owned(),
-                    ChangeValue::Set(ConfigValue::Object(vec![(
+                    ChangeValue::Set(ConfigValue::object(vec![(
                         "value".to_owned(),
                         ConfigValue::Int(50),
                     )])),
@@ -1187,7 +1187,7 @@ mod tests {
                 "b",
                 vec![(
                     "config".to_owned(),
-                    ChangeValue::Set(ConfigValue::Object(vec![(
+                    ChangeValue::Set(ConfigValue::object(vec![(
                         "value".to_owned(),
                         ConfigValue::Int(200),
                     )])),
@@ -1422,7 +1422,7 @@ mod tests {
                 "b",
                 vec![(
                     "config".to_owned(),
-                    ChangeValue::Set(ConfigValue::Object(vec![(
+                    ChangeValue::Set(ConfigValue::object(vec![(
                         "value".to_owned(),
                         ConfigValue::Int(88),
                     )])),
@@ -1483,7 +1483,7 @@ mod tests {
                 "ordered",
                 vec![(
                     "config".to_owned(),
-                    ChangeValue::Set(ConfigValue::Object(vec![
+                    ChangeValue::Set(ConfigValue::object(vec![
                         ("zebra".to_owned(), ConfigValue::Int(1)),
                         ("alpha".to_owned(), ConfigValue::Int(2)),
                         ("value".to_owned(), ConfigValue::Int(20)),

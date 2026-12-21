@@ -1215,7 +1215,7 @@ fn eval_node(
                 }
             }
             budget.exit();
-            let map = ConfigValue::Object(evaluated);
+            let map = ConfigValue::object(evaluated);
             let val = if *raw {
                 ConfigValue::RawValue(Box::new(map))
             } else {

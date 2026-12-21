@@ -37,7 +37,8 @@ pub use patch::{
 };
 pub use schema::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
 pub use value::{
-    deep_equal, ConfigValue, DiagnosticWarning, PathSegment, SourceLocation, GROUP_NAME,
+    deep_equal, ConfigObject, ConfigValue, DiagnosticWarning, PathSegment, SourceLocation,
+    GROUP_NAME,
 };
 pub use yaml::{
     dump_yaml, parse_yaml, resolve_core_scalar, scan_scalar_utf16, seek, seek_expr,

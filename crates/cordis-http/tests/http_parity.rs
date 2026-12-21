@@ -928,21 +928,21 @@ fn config_validation_and_postcard_round_trips() {
     // Invalid raw ConfigValue configs
     use cordis_config_core::ConfigValue;
     let err = validate_raw_config_json(
-        &ConfigValue::Object(vec![("timeout".into(), ConfigValue::Int(-1))]),
+        &ConfigValue::object(vec![("timeout".into(), ConfigValue::Int(-1))]),
         true,
     )
     .unwrap_err();
     assert_eq!(err.field, "timeout");
 
     let err = validate_raw_config_json(
-        &ConfigValue::Object(vec![("timeout".into(), ConfigValue::String("fast".into()))]),
+        &ConfigValue::object(vec![("timeout".into(), ConfigValue::String("fast".into()))]),
         true,
     )
     .unwrap_err();
     assert_eq!(err.field, "timeout");
 
     let err = validate_raw_config_json(
-        &ConfigValue::Object(vec![(
+        &ConfigValue::object(vec![(
             "noProxy".into(),
             ConfigValue::Array(vec![ConfigValue::Int(123)]),
         )]),
@@ -952,9 +952,9 @@ fn config_validation_and_postcard_round_trips() {
     assert_eq!(err.field, "noProxy[0]");
 
     let err = validate_raw_config_json(
-        &ConfigValue::Object(vec![(
+        &ConfigValue::object(vec![(
             "retry".into(),
-            ConfigValue::Object(vec![("backoffFactor".into(), ConfigValue::Float(0.5))]),
+            ConfigValue::object(vec![("backoffFactor".into(), ConfigValue::Float(0.5))]),
         )]),
         true,
     )
@@ -962,9 +962,9 @@ fn config_validation_and_postcard_round_trips() {
     assert_eq!(err.field, "retry.backoffFactor");
 
     let err = validate_raw_config_json(
-        &ConfigValue::Object(vec![(
+        &ConfigValue::object(vec![(
             "headers".into(),
-            ConfigValue::Object(vec![("x-count".into(), ConfigValue::Int(1))]),
+            ConfigValue::object(vec![("x-count".into(), ConfigValue::Int(1))]),
         )]),
         true,
     )
@@ -972,14 +972,14 @@ fn config_validation_and_postcard_round_trips() {
     assert_eq!(err.field, "headers.x-count");
 
     // Valid raw ConfigValue config (and allow_base_url = false ignores baseUrl)
-    let raw_valid = ConfigValue::Object(vec![
+    let raw_valid = ConfigValue::object(vec![
         (
             "baseUrl".into(),
             ConfigValue::String("https://api.example.com".into()),
         ),
         (
             "headers".into(),
-            ConfigValue::Object(vec![("x-token".into(), ConfigValue::String("abc".into()))]),
+            ConfigValue::object(vec![("x-token".into(), ConfigValue::String("abc".into()))]),
         ),
         ("timeout".into(), ConfigValue::Int(3000)),
         ("keepAlive".into(), ConfigValue::Bool(true)),
@@ -989,7 +989,7 @@ fn config_validation_and_postcard_round_trips() {
         ),
         (
             "retry".into(),
-            ConfigValue::Object(vec![
+            ConfigValue::object(vec![
                 ("maxRetries".into(), ConfigValue::Int(2)),
                 ("delay".into(), ConfigValue::Int(100)),
                 ("maxDelay".into(), ConfigValue::Int(1000)),

@@ -90,7 +90,7 @@ fn interpolate_node(
                 path.pop();
                 out.push((k.clone(), interpolated));
             }
-            ConfigValue::Object(out)
+            ConfigValue::object(out)
         }
         // RawValue is explicitly skipped (no interpolation on any nested strings).
         ConfigValue::RawValue(_) => value.clone(),

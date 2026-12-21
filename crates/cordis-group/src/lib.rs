@@ -601,12 +601,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_decl(id: &str, name: &str, value: i64) -> ConfigValue {
-        ConfigValue::Object(vec![
+        ConfigValue::object(vec![
             ("id".to_owned(), ConfigValue::String(id.to_owned())),
             ("name".to_owned(), ConfigValue::String(name.to_owned())),
             (
                 "config".to_owned(),
-                ConfigValue::Object(vec![("value".to_owned(), ConfigValue::Int(value))]),
+                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(value))]),
             ),
         ])
     }
@@ -618,7 +618,7 @@ mod tests {
 
         let bad = vec![
             ConfigValue::Int(42),
-            ConfigValue::Object(vec![(
+            ConfigValue::object(vec![(
                 "name".to_owned(),
                 ConfigValue::String("x".to_owned()),
             )]),
@@ -941,7 +941,7 @@ mod tests {
 
         // Missing ID
         let err = group
-            .reconcile(vec![ConfigValue::Object(vec![(
+            .reconcile(vec![ConfigValue::object(vec![(
                 "name".to_owned(),
                 ConfigValue::String("x".to_owned()),
             )])])

@@ -30,7 +30,7 @@ fn obj(entries: Vec<(&str, ConfigValue)>) -> ConfigValue {
 
 #[test]
 fn postcard_roundtrip_all_config_value_variants() {
-    let val = ConfigValue::Object(vec![
+    let val = ConfigValue::object(vec![
         ("null".into(), ConfigValue::Null),
         ("bool_t".into(), ConfigValue::Bool(true)),
         ("bool_f".into(), ConfigValue::Bool(false)),
