@@ -21,7 +21,7 @@ use crate::protocol::{
     HmrErrorEnvelope, HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE,
     ReloadEvent, SSE_CONTENT_TYPE, decode_postcard, encode_postcard, encode_postcard_frame,
 };
-use crate::watcher::WasmHmr;
+use crate::watcher::{SharedHmrEvent, WasmHmr};
 
 /// Route path for triggering manual or supervisor-driven `.wasm` hot reloads.
 pub const HMR_RELOAD_ROUTE: &str = "/hmr/reload";
@@ -210,16 +210,21 @@ impl HmrHttpControl {
         let last_event_id = parse_last_event_id(req);
 
         let (missed, needs_full_reload, latest_seq, rx) =
-            self.hmr.subscribe_with_replay(last_event_id);
+            self.hmr.subscribe_shared_with_replay(last_event_id);
+
+        enum InitialEvent {
+            Owned(HmrEventEnvelope),
+            Shared(Arc<SharedHmrEvent>),
+        }
 
         let mut initial = VecDeque::with_capacity(missed.len() + 2);
-        initial.push_back(HmrEventEnvelope {
+        initial.push_back(InitialEvent::Owned(HmrEventEnvelope {
             seq: latest_seq,
             timestamp_ms: now_epoch_ms(),
             event: ReloadEvent::Connected { latest_seq },
-        });
+        }));
         if needs_full_reload {
-            initial.push_back(HmrEventEnvelope {
+            initial.push_back(InitialEvent::Owned(HmrEventEnvelope {
                 seq: latest_seq,
                 timestamp_ms: now_epoch_ms(),
                 event: ReloadEvent::FullReload {
@@ -228,17 +233,17 @@ impl HmrHttpControl {
                         last_event_id.unwrap_or(0)
                     ),
                 },
-            });
+            }));
         } else {
-            for env in missed {
-                initial.push_back(env);
+            for shared in missed {
+                initial.push_back(InitialEvent::Shared(shared));
             }
         }
 
         struct StreamState {
             format: EventWireFormat,
-            initial: VecDeque<HmrEventEnvelope>,
-            rx: broadcast::Receiver<HmrEventEnvelope>,
+            initial: VecDeque<InitialEvent>,
+            rx: broadcast::Receiver<Arc<SharedHmrEvent>>,
             last_seq: u64,
         }
 
@@ -250,14 +255,17 @@ impl HmrHttpControl {
         };
 
         let body_stream = stream::unfold(state, |mut st| async move {
-            if let Some(env) = st.initial.pop_front() {
-                let bytes = encode_event_chunk(st.format, &env);
+            if let Some(item) = st.initial.pop_front() {
+                let bytes = match item {
+                    InitialEvent::Owned(env) => encode_event_chunk(st.format, &env),
+                    InitialEvent::Shared(shared) => encode_shared_event_chunk(st.format, &shared),
+                };
                 return Some((Ok::<Bytes, std::io::Error>(bytes), st));
             }
             match st.rx.recv().await {
-                Ok(env) => {
-                    st.last_seq = env.seq;
-                    let bytes = encode_event_chunk(st.format, &env);
+                Ok(shared) => {
+                    st.last_seq = shared.envelope().seq;
+                    let bytes = encode_shared_event_chunk(st.format, &shared);
                     Some((Ok::<Bytes, std::io::Error>(bytes), st))
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -352,20 +360,33 @@ fn parse_last_event_id(req: &web::HttpRequest) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
+fn encode_shared_event_chunk(format: EventWireFormat, shared: &SharedHmrEvent) -> Bytes {
+    match format {
+        EventWireFormat::Sse => shared.sse_frame(encode_sse_chunk),
+        EventWireFormat::Postcard => shared.postcard_frame(encode_postcard_chunk),
+    }
+}
+
 fn encode_event_chunk(format: EventWireFormat, env: &HmrEventEnvelope) -> Bytes {
     match format {
-        EventWireFormat::Sse => {
-            let json = format_envelope_json(env);
-            let event_type = env.event.event_type();
-            let frame = SseEvent::with_capacity(json.len() + 48)
-                .id(env.seq.to_string())
-                .and_then(|ev| ev.event(event_type))
-                .map(|ev| ev.data(json).into_bytes())
-                .unwrap_or_default();
-            Bytes::from(Vec::from(frame))
-        }
-        EventWireFormat::Postcard => Bytes::from(encode_postcard_frame(env).unwrap_or_default()),
+        EventWireFormat::Sse => encode_sse_chunk(env),
+        EventWireFormat::Postcard => encode_postcard_chunk(env),
     }
+}
+
+fn encode_sse_chunk(env: &HmrEventEnvelope) -> Bytes {
+    let json = format_envelope_json(env);
+    let event_type = env.event.event_type();
+    let frame = SseEvent::with_capacity(json.len() + 48)
+        .id(env.seq.to_string())
+        .and_then(|ev| ev.event(event_type))
+        .map(|ev| ev.data(json).into_bytes())
+        .unwrap_or_default();
+    Bytes::from(Vec::from(frame))
+}
+
+fn encode_postcard_chunk(env: &HmrEventEnvelope) -> Bytes {
+    Bytes::from(encode_postcard_frame(env).unwrap_or_default())
 }
 
 fn format_envelope_json(env: &HmrEventEnvelope) -> String {
@@ -766,5 +787,31 @@ mod tests {
             text,
             format!("id: 7\nevent: reloaded\ndata: {expected_json}\n\n")
         );
+    }
+
+    #[test]
+    fn encode_shared_event_chunk_populates_only_requested_format() {
+        let shared = SharedHmrEvent::new(HmrEventEnvelope {
+            seq: 9,
+            timestamp_ms: 1_700_000_000_000,
+            event: ReloadEvent::Reloaded {
+                path: "/plugins/demo.wasm".to_owned(),
+                plugin_name: "demo".to_owned(),
+                replaced_fibers: 1,
+            },
+        });
+        assert!(!shared.has_cached_sse());
+        assert!(!shared.has_cached_postcard());
+
+        let sse_a = encode_shared_event_chunk(EventWireFormat::Sse, &shared);
+        let sse_b = encode_shared_event_chunk(EventWireFormat::Sse, &shared);
+        assert_eq!(sse_a, sse_b);
+        assert!(shared.has_cached_sse());
+        assert!(!shared.has_cached_postcard());
+
+        let bin_a = encode_shared_event_chunk(EventWireFormat::Postcard, &shared);
+        let bin_b = encode_shared_event_chunk(EventWireFormat::Postcard, &shared);
+        assert_eq!(bin_a, bin_b);
+        assert!(shared.has_cached_postcard());
     }
 }

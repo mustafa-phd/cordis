@@ -668,3 +668,178 @@ async fn ntex_http_control_enforces_bearer_auth_loopback_headers_and_mandatory_c
 
     fiber.dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hmr_events_concurrent_sse_and_postcard_subscribers_receive_byte_identical_frames() {
+    async fn next_stream_chunk(body: &mut ResponseBody<Body>) -> Bytes {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            futures_util::future::poll_fn(|cx| body.poll_next_chunk(cx)),
+        )
+        .await
+        .expect("timed out waiting for stream chunk")
+        .expect("stream ended unexpectedly")
+        .expect("stream chunk error")
+    }
+
+    let temp = TempDir::new("hmr-events-fanout-cache");
+    let plugin_path = temp.path().join("fanout.wasm");
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(
+        &plugin_path,
+        build_static_plugin_wasm(&v1_payload, &v1_payload),
+    )
+    .unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let obs = WasmPluginObserver::new();
+    let comp = loader
+        .into_component_with_manifest(
+            loader.compile_file(&plugin_path).unwrap(),
+            &WasmPluginManifest::new("fanout"),
+            Some(obs.clone()),
+        )
+        .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let canonical = hmr
+        .register(
+            &plugin_path,
+            comp,
+            WasmPluginManifest::new("fanout"),
+            Some(obs),
+        )
+        .unwrap();
+    let control = HmrHttpControl::new(hmr.clone());
+    let auth_header = format!("Bearer {}", control.auth_token());
+
+    // Emit 2 replayable events (seq 1, 2) before subscribers connect.
+    let _ = hmr.reload_path(&canonical).await;
+    let _ = hmr.reload_path(&canonical).await;
+    assert_eq!(hmr.status().latest_seq, 2);
+
+    // Connect 4 concurrent SSE subscribers and 4 concurrent postcard subscribers requesting replay.
+    let mut sse_bodies = Vec::with_capacity(4);
+    let mut postcard_bodies = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let sse_req = TestRequest::get()
+            .uri(HMR_EVENTS_ROUTE)
+            .header("host", "127.0.0.1:8080")
+            .header("authorization", auth_header.as_str())
+            .header("accept", SSE_CONTENT_TYPE)
+            .header("last-event-id", "0")
+            .to_http_request();
+        sse_bodies.push(
+            control
+                .handle_ntex_request(&sse_req, Bytes::new())
+                .await
+                .take_body(),
+        );
+
+        let bin_req = TestRequest::get()
+            .uri(HMR_EVENTS_ROUTE)
+            .header("host", "127.0.0.1:8080")
+            .header("authorization", auth_header.as_str())
+            .header("accept", POSTCARD_CONTENT_TYPE)
+            .header("last-event-id", "0")
+            .to_http_request();
+        postcard_bodies.push(
+            control
+                .handle_ntex_request(&bin_req, Bytes::new())
+                .await
+                .take_body(),
+        );
+    }
+
+    // Drain initial Connected frames.
+    for body in &mut sse_bodies {
+        let connected = next_stream_chunk(body).await;
+        assert!(
+            std::str::from_utf8(&connected)
+                .unwrap()
+                .contains("event: connected\n")
+        );
+    }
+    for body in &mut postcard_bodies {
+        let connected = next_stream_chunk(body).await;
+        let (env, _): (HmrEventEnvelope, usize) = decode_postcard_frame(&connected).unwrap();
+        assert!(matches!(
+            env.event,
+            ReloadEvent::Connected { latest_seq: 2 }
+        ));
+    }
+
+    // Verify replayed seq 1 and seq 2 are byte-identical across all subscribers of each format.
+    for expected_seq in [1u64, 2u64] {
+        let mut sse_frames = Vec::with_capacity(4);
+        for body in &mut sse_bodies {
+            sse_frames.push(next_stream_chunk(body).await);
+        }
+        assert!(
+            std::str::from_utf8(&sse_frames[0])
+                .unwrap()
+                .contains(&format!("id: {expected_seq}\n"))
+        );
+        for frame in &sse_frames[1..] {
+            assert_eq!(frame, &sse_frames[0]);
+        }
+
+        let mut bin_frames = Vec::with_capacity(4);
+        for body in &mut postcard_bodies {
+            bin_frames.push(next_stream_chunk(body).await);
+        }
+        let (decoded, _): (HmrEventEnvelope, usize) =
+            decode_postcard_frame(&bin_frames[0]).unwrap();
+        assert_eq!(decoded.seq, expected_seq);
+        for frame in &bin_frames[1..] {
+            assert_eq!(frame, &bin_frames[0]);
+        }
+    }
+
+    // Emit 2 live events (seq 3, 4) and verify byte-identical live frames per format.
+    for expected_seq in [3u64, 4u64] {
+        let _ = hmr.reload_path(&canonical).await;
+
+        let mut sse_frames = Vec::with_capacity(4);
+        for body in &mut sse_bodies {
+            sse_frames.push(next_stream_chunk(body).await);
+        }
+        assert!(
+            std::str::from_utf8(&sse_frames[0])
+                .unwrap()
+                .contains(&format!("id: {expected_seq}\n"))
+        );
+        for frame in &sse_frames[1..] {
+            assert_eq!(frame, &sse_frames[0]);
+        }
+
+        let mut bin_frames = Vec::with_capacity(4);
+        for body in &mut postcard_bodies {
+            bin_frames.push(next_stream_chunk(body).await);
+        }
+        let (decoded, _): (HmrEventEnvelope, usize) =
+            decode_postcard_frame(&bin_frames[0]).unwrap();
+        assert_eq!(decoded.seq, expected_seq);
+        for frame in &bin_frames[1..] {
+            assert_eq!(frame, &bin_frames[0]);
+        }
+    }
+
+    fiber.dispose().await.unwrap();
+}
