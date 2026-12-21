@@ -6,7 +6,7 @@
 
 use cordis_ssr::is_void_tag;
 
-use crate::error::{SourceSpan, TemplateError};
+use crate::error::{LineIndex, SourceSpan, TemplateError};
 
 /// Result of splitting an Astro-style template into optional `--- ... ---` frontmatter
 /// and the HTML/component body.
@@ -195,6 +195,9 @@ pub enum RawTextPart {
 /// Default maximum nesting depth for HTML elements and control-flow blocks in template markup.
 pub const DEFAULT_MAX_PARSE_DEPTH: usize = 64;
 
+/// Default maximum HTML element nesting depth (alias for [`DEFAULT_MAX_PARSE_DEPTH`]).
+pub const DEFAULT_MAX_HTML_DEPTH: usize = DEFAULT_MAX_PARSE_DEPTH;
+
 /// A single condition branch (`{#if cond}` or `{:else if cond}`) in [`TemplateNode::If`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IfBranch {
@@ -256,12 +259,23 @@ pub enum TemplateNode {
     },
 }
 
-/// Parses an HTML/component template body into a tree of [`TemplateNode`]s.
+/// Parses an HTML/component template body into a tree of [`TemplateNode`]s using
+/// [`DEFAULT_MAX_HTML_DEPTH`].
 pub fn parse_template_body(
     full_source: &str,
     body_offset: usize,
 ) -> Result<Vec<TemplateNode>, TemplateError> {
-    let mut parser = HtmlParser::new(full_source, body_offset);
+    parse_template_body_with_limit(full_source, body_offset, DEFAULT_MAX_HTML_DEPTH)
+}
+
+/// Parses an HTML/component template body into a tree of [`TemplateNode`]s with an
+/// explicit maximum nesting depth bound.
+pub fn parse_template_body_with_limit(
+    full_source: &str,
+    body_offset: usize,
+    max_depth: usize,
+) -> Result<Vec<TemplateNode>, TemplateError> {
+    let mut parser = HtmlParser::new(full_source, body_offset, max_depth);
     let (nodes, _) = parser.parse_nodes(BlockStop::Root)?;
     Ok(nodes)
 }
@@ -288,28 +302,35 @@ enum StopReason {
 struct HtmlParser<'a> {
     source: &'a str,
     bytes: &'a [u8],
+    line_index: LineIndex,
     pos: usize,
     depth: usize,
+    max_depth: usize,
 }
 
 impl<'a> HtmlParser<'a> {
-    fn new(source: &'a str, start_offset: usize) -> Self {
+    fn new(source: &'a str, start_offset: usize, max_depth: usize) -> Self {
         Self {
             source,
             bytes: source.as_bytes(),
+            line_index: LineIndex::new(source),
             pos: start_offset.min(source.len()),
             depth: 0,
+            max_depth,
         }
     }
 
     fn enter_depth(&mut self, span: SourceSpan) -> Result<(), TemplateError> {
-        self.depth += 1;
-        if self.depth > DEFAULT_MAX_PARSE_DEPTH {
+        if self.depth >= self.max_depth {
             return Err(TemplateError::parse(
-                format!("maximum template nesting depth ({DEFAULT_MAX_PARSE_DEPTH}) exceeded"),
+                format!(
+                    "maximum template nesting depth ({}) exceeded",
+                    self.max_depth
+                ),
                 span,
             ));
         }
+        self.depth += 1;
         Ok(())
     }
 
@@ -317,8 +338,9 @@ impl<'a> HtmlParser<'a> {
         self.depth = self.depth.saturating_sub(1);
     }
 
+    #[inline]
     fn span_at(&self, offset: usize) -> SourceSpan {
-        SourceSpan::from_offset(self.source, offset)
+        self.line_index.span_at(offset)
     }
 
     fn peek(&self) -> Option<u8> {
@@ -835,7 +857,6 @@ impl<'a> HtmlParser<'a> {
 
     fn scan_braced_expr(&mut self) -> Result<(&'a str, SourceSpan), TemplateError> {
         let start = self.pos;
-        let open_span = self.span_at(start);
         self.pos += 1; // '{'
         let content_start = self.pos;
         let mut depth = 1usize;
@@ -881,7 +902,7 @@ impl<'a> HtmlParser<'a> {
 
         Err(TemplateError::parse(
             "unclosed expression delimiter `{`",
-            open_span,
+            self.span_at(start),
         ))
     }
 
@@ -1103,7 +1124,7 @@ impl<'a> HtmlParser<'a> {
     }
 
     fn parse_quoted_attr_value(&mut self, quote: u8) -> Result<Vec<AttrPart>, TemplateError> {
-        let quote_span = self.span_at(self.pos);
+        let quote_start = self.pos;
         self.pos += 1; // opening quote
         let mut parts = Vec::new();
         let mut static_start = self.pos;
@@ -1145,7 +1166,7 @@ impl<'a> HtmlParser<'a> {
 
         Err(TemplateError::parse(
             "unclosed quoted attribute value",
-            quote_span,
+            self.span_at(quote_start),
         ))
     }
 

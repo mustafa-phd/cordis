@@ -22,7 +22,7 @@ use crate::escape::{
     is_void_tag, valid_name, write_escaped_attr, write_escaped_template, write_escaped_text,
 };
 use crate::head::HeadCollector;
-use crate::html::{FALLBACK, Html, SsrError, encode_base64};
+use crate::html::{ClientDirective, FALLBACK, Html, SsrError, encode_base64};
 
 /// Default per-boundary timeout for deferred `Suspense` futures (15 seconds).
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -157,17 +157,73 @@ fn estimate_html_size(html: &Html) -> usize {
         Html::Island {
             name,
             props,
+            directive,
             children,
-        } => name.len() + props.len().div_ceil(3) * 4 + estimate_html_size(children) + 80,
+        } => {
+            let directive_extra = match directive {
+                None => 0,
+                Some(ClientDirective::Load | ClientDirective::Idle | ClientDirective::Visible) => {
+                    32
+                }
+                Some(ClientDirective::Media(q)) => 56 + q.len(),
+                Some(ClientDirective::Only(hint)) => 48 + hint.as_ref().map_or(0, |h| h.len()),
+            };
+            name.len()
+                + props.len().div_ceil(3) * 4
+                + directive_extra
+                + estimate_html_size(children)
+                + 80
+        }
     }
 }
 
-fn write_island_open(name: &str, props: &[u8], out: &mut String) {
+/// Writes the canonical `<cordis-island ...>` opening tag using pre-encoded base64
+/// `postcard` props and an optional [`ClientDirective`].
+pub fn write_island_open_with_encoded_props(
+    name: &str,
+    encoded_props: &str,
+    directive: Option<&ClientDirective>,
+    out: &mut String,
+) {
     out.push_str("<cordis-island data-cordis-island=\"");
     write_escaped_attr(name, out);
-    out.push_str("\" data-cordis-props=\"");
-    out.push_str(&encode_base64(props));
+    out.push('"');
+    if let Some(dir) = directive {
+        out.push_str(" data-cordis-client=\"");
+        out.push_str(dir.as_str());
+        out.push('"');
+        match dir {
+            ClientDirective::Media(query) => {
+                out.push_str(" data-cordis-media=\"");
+                write_escaped_attr(query, out);
+                out.push('"');
+            }
+            ClientDirective::Only(Some(hint)) => {
+                out.push_str(" data-cordis-only=\"");
+                write_escaped_attr(hint, out);
+                out.push('"');
+            }
+            ClientDirective::Load
+            | ClientDirective::Idle
+            | ClientDirective::Visible
+            | ClientDirective::Only(None) => {}
+        }
+    }
+    out.push_str(" data-cordis-props=\"");
+    out.push_str(encoded_props);
     out.push_str("\">");
+}
+
+/// Writes the canonical `<cordis-island ...>` opening tag from raw binary `postcard`
+/// `props` bytes and an optional [`ClientDirective`].
+pub fn write_island_open(
+    name: &str,
+    props: &[u8],
+    directive: Option<&ClientDirective>,
+    out: &mut String,
+) {
+    let encoded = encode_base64(props);
+    write_island_open_with_encoded_props(name, &encoded, directive, out);
 }
 
 fn inject_head_markup(html: String, head_markup: &str) -> String {
@@ -410,9 +466,10 @@ fn write_stream_node(
         Html::Island {
             name,
             props,
+            directive,
             children,
         } => {
-            write_island_open(&name, &props, out);
+            write_island_open(&name, &props, directive.as_ref(), out);
             write_stream_node(
                 *children,
                 out,
@@ -514,9 +571,10 @@ fn write_static_fallback(
         Html::Island {
             name,
             props,
+            directive,
             children,
         } => {
-            write_island_open(&name, &props, out);
+            write_island_open(&name, &props, directive.as_ref(), out);
             write_static_fallback(*children, out, head_collector);
             out.push_str("</cordis-island>");
         }
@@ -636,9 +694,10 @@ fn write_buffered(
         Html::Island {
             name,
             props,
+            directive,
             children,
         } => {
-            write_island_open(&name, &props, current);
+            write_island_open(&name, &props, directive.as_ref(), current);
             write_buffered(
                 *children,
                 current,

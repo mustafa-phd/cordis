@@ -13,9 +13,11 @@ use std::task::{Context, Poll};
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_ssr::{
-    ErrorMode, FALLBACK, Html, HtmlStream, RenderOptions, escape_attr, escape_script_json,
-    escape_style, escape_template, escape_text, raw, render_stream_with_options,
-    render_to_string as ssr_render_to_string,
+    ClientDirective, ErrorMode, FALLBACK, Html, HtmlStream, RenderOptions, SsrError,
+    encode_island_props, escape_attr, escape_script_json, escape_style, escape_template,
+    escape_text, fragment, raw, render_stream_with_options,
+    render_to_string_with_options as ssr_render_to_string_with_options, try_suspense,
+    write_island_open_with_encoded_props,
 };
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
@@ -23,7 +25,7 @@ use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
 use crate::error::{TemplateError, VmErrorKind};
 use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, IrOp, PropArg};
 use crate::value::TemplateValue;
-use crate::vm::{HostRegistry, VmLimits, eval_expression, execute_chunk};
+use crate::vm::{HostRegistry, VmLimits, VmStack, eval_expression_with_stack, execute_chunk};
 
 /// Default maximum nested component rendering depth to prevent infinite recursion.
 pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
@@ -110,6 +112,42 @@ enum OutputSegment {
     Pending(BoxFuture<'static, Result<String, TemplateError>>),
 }
 
+/// Output sink for IR evaluation: writes directly into a pre-sized `String` for synchronous
+/// renders, or collects ready/pending segments for streaming renders.
+enum RenderSink<'a> {
+    Direct(&'a mut String),
+    Segments(&'a mut Vec<OutputSegment>),
+}
+
+impl RenderSink<'_> {
+    #[inline]
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self {
+            Self::Direct(out) => out.push_str(text),
+            Self::Segments(segments) => push_ready(segments, text),
+        }
+    }
+
+    fn push_pending(
+        &mut self,
+        fut: BoxFuture<'static, Result<String, TemplateError>>,
+    ) -> Result<(), TemplateError> {
+        match self {
+            Self::Direct(_) => Err(TemplateError::Render(
+                "template contains async slots; use render_to_string_async or render_stream"
+                    .to_owned(),
+            )),
+            Self::Segments(segments) => {
+                segments.push(OutputSegment::Pending(fut));
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Evaluates a [`CompiledTemplate`] into a pre-sized buffered `String` synchronously.
 ///
 /// Use [`render_to_string_async`] or [`render_stream`] when [`RenderContext::async_slots`]
@@ -120,10 +158,11 @@ pub fn render_to_string(
     ctx: &RenderContext,
 ) -> Result<String, TemplateError> {
     let mut out = String::with_capacity(template.estimated_size);
-    let mut segments = Vec::new();
     let mut emitted_styles = HashSet::new();
     let mut loop_iterations = 0usize;
-    eval_template_segments(
+    let mut stack = VmStack::with_capacity(16);
+    let mut sink = RenderSink::Direct(&mut out);
+    eval_template_into(
         template,
         props,
         &HashMap::new(),
@@ -131,19 +170,9 @@ pub fn render_to_string(
         &mut loop_iterations,
         ctx,
         0,
-        &mut segments,
+        &mut stack,
+        &mut sink,
     )?;
-    for seg in segments {
-        match seg {
-            OutputSegment::Ready(s) => out.push_str(&s),
-            OutputSegment::Pending(_) => {
-                return Err(TemplateError::Render(
-                    "template contains async slots; use render_to_string_async or render_stream"
-                        .to_owned(),
-                ));
-            }
-        }
-    }
     Ok(out)
 }
 
@@ -229,7 +258,9 @@ pub fn render_stream(
     let mut segments = Vec::new();
     let mut emitted_styles = HashSet::new();
     let mut loop_iterations = 0usize;
-    eval_template_segments(
+    let mut stack = VmStack::with_capacity(16);
+    let mut sink = RenderSink::Segments(&mut segments);
+    eval_template_into(
         template,
         props,
         &HashMap::new(),
@@ -237,7 +268,8 @@ pub fn render_stream(
         &mut loop_iterations,
         ctx,
         0,
-        &mut segments,
+        &mut stack,
+        &mut sink,
     )?;
 
     let mut queue = VecDeque::new();
@@ -278,15 +310,59 @@ pub fn render_stream(
     })
 }
 
-/// Converts a synchronously rendered template into a [`cordis_ssr::Html`] node so it can
-/// be composed into larger `cordis-ssr` trees and streamed via [`cordis_ssr::render_stream`].
+/// Converts a [`CompiledTemplate`] into a streaming-capable [`cordis_ssr::Html`] tree,
+/// mapping ready chunks to [`cordis_ssr::raw`] and async slots to [`cordis_ssr::try_suspense`]
+/// boundaries so ready HTML flushes immediately via [`cordis_ssr::render_stream_with_options`].
 pub fn render_to_ssr_html(
     template: &CompiledTemplate,
     props: &HashMap<String, TemplateValue>,
     ctx: &RenderContext,
 ) -> Result<Html, TemplateError> {
-    let rendered = render_to_string(template, props, ctx)?;
-    Ok(raw(rendered))
+    let mut segments = Vec::new();
+    let mut emitted_styles = HashSet::new();
+    let mut loop_iterations = 0usize;
+    let mut stack = VmStack::with_capacity(16);
+    let mut sink = RenderSink::Segments(&mut segments);
+    eval_template_into(
+        template,
+        props,
+        &HashMap::new(),
+        &mut emitted_styles,
+        &mut loop_iterations,
+        ctx,
+        0,
+        &mut stack,
+        &mut sink,
+    )?;
+
+    if segments.is_empty() {
+        return Ok(raw(String::new()));
+    }
+    if segments.len() == 1
+        && matches!(segments[0], OutputSegment::Ready(_))
+        && let Some(OutputSegment::Ready(s)) = segments.pop()
+    {
+        return Ok(raw(s));
+    }
+
+    let mut nodes = Vec::with_capacity(segments.len());
+    for seg in segments {
+        match seg {
+            OutputSegment::Ready(s) => {
+                if !s.is_empty() {
+                    nodes.push(raw(s));
+                }
+            }
+            OutputSegment::Pending(fut) => {
+                nodes.push(try_suspense(Html::Empty, async move {
+                    fut.await
+                        .map(raw)
+                        .map_err(|e| SsrError::Deferred(e.to_string()))
+                }));
+            }
+        }
+    }
+    Ok(fragment(nodes))
 }
 
 /// Renders a template through [`cordis_ssr::render_stream_with_options`] returning a native [`HtmlStream`].
@@ -299,14 +375,16 @@ pub fn render_via_ssr_stream(
     Ok(render_stream_with_options(html, ctx.options.clone()))
 }
 
-/// Renders a template through [`cordis_ssr::render_to_string`].
+/// Renders a template through [`cordis_ssr::render_to_string_with_options`].
 pub async fn render_via_ssr_string(
     template: &CompiledTemplate,
     props: &HashMap<String, TemplateValue>,
     ctx: &RenderContext,
 ) -> Result<String, TemplateError> {
     let html = render_to_ssr_html(template, props, ctx)?;
-    Ok(ssr_render_to_string(html).await)
+    ssr_render_to_string_with_options(html, &ctx.options)
+        .await
+        .map_err(|e| TemplateError::Render(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +403,7 @@ fn push_ready(segments: &mut Vec<OutputSegment>, text: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_template_segments(
+fn eval_template_into(
     template: &CompiledTemplate,
     props: &HashMap<String, TemplateValue>,
     caller_slots: &HashMap<String, Vec<OutputSegment>>,
@@ -333,7 +411,8 @@ fn eval_template_segments(
     loop_iterations: &mut usize,
     ctx: &RenderContext,
     depth: usize,
-    out: &mut Vec<OutputSegment>,
+    stack: &mut VmStack,
+    sink: &mut RenderSink<'_>,
 ) -> Result<(), TemplateError> {
     if depth > ctx.max_component_depth {
         return Err(TemplateError::Render(format!(
@@ -390,7 +469,8 @@ fn eval_template_segments(
         loop_iterations,
         ctx,
         depth,
-        out,
+        stack,
+        sink,
     )
 }
 
@@ -403,22 +483,23 @@ fn eval_ops_into(
     loop_iterations: &mut usize,
     ctx: &RenderContext,
     depth: usize,
-    out: &mut Vec<OutputSegment>,
+    stack: &mut VmStack,
+    sink: &mut RenderSink<'_>,
 ) -> Result<(), TemplateError> {
     for op in ops {
         match op {
             IrOp::StaticHtml(html) => {
-                push_ready(out, html);
+                sink.push_str(html);
             }
             IrOp::TextExpr { expr, in_template } => {
-                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
                 let text = val.to_display_string();
                 let escaped = escape_text(&text);
                 if *in_template {
                     let safe = escape_template(escaped.as_ref());
-                    push_ready(out, safe.as_ref());
+                    sink.push_str(safe.as_ref());
                 } else {
-                    push_ready(out, escaped.as_ref());
+                    sink.push_str(escaped.as_ref());
                 }
             }
             IrOp::AttrExpr {
@@ -426,35 +507,35 @@ fn eval_ops_into(
                 expr,
                 standalone,
             } => {
-                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
                 if *standalone {
                     match val {
                         TemplateValue::Null | TemplateValue::Bool(false) => {}
                         TemplateValue::Bool(true) => {
-                            push_ready(out, " ");
-                            push_ready(out, name);
+                            sink.push_str(" ");
+                            sink.push_str(name);
                         }
                         other => {
                             let s = other.to_display_string();
                             let escaped = escape_attr(&s);
-                            push_ready(out, " ");
-                            push_ready(out, name);
-                            push_ready(out, "=\"");
-                            push_ready(out, escaped.as_ref());
-                            push_ready(out, "\"");
+                            sink.push_str(" ");
+                            sink.push_str(name);
+                            sink.push_str("=\"");
+                            sink.push_str(escaped.as_ref());
+                            sink.push_str("\"");
                         }
                     }
                 } else {
                     let s = val.to_display_string();
                     let escaped = escape_attr(&s);
-                    push_ready(out, escaped.as_ref());
+                    sink.push_str(escaped.as_ref());
                 }
             }
             IrOp::StyleExpr(expr) => {
-                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
                 let css = val.to_display_string();
                 let escaped = escape_style(&css);
-                push_ready(out, escaped.as_ref());
+                sink.push_str(escaped.as_ref());
             }
             IrOp::StyleBlock { id, ops } => {
                 if emitted_styles.insert(*id) {
@@ -466,30 +547,37 @@ fn eval_ops_into(
                         loop_iterations,
                         ctx,
                         depth,
-                        out,
+                        stack,
+                        sink,
                     )?;
                 }
             }
             IrOp::ScriptJsonExpr(expr) => {
-                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
                 let json = val.to_json_string();
                 let escaped = escape_script_json(&json);
-                push_ready(out, escaped.as_ref());
+                sink.push_str(escaped.as_ref());
             }
             IrOp::RawExpr { expr, in_template } => {
-                let val = eval_expression(expr, locals, &ctx.hosts, &ctx.limits)?;
+                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
                 let raw_html = val.to_display_string();
                 if *in_template {
                     let safe = escape_template(&raw_html);
-                    push_ready(out, safe.as_ref());
+                    sink.push_str(safe.as_ref());
                 } else {
-                    push_ready(out, &raw_html);
+                    sink.push_str(&raw_html);
                 }
             }
             IrOp::Conditional { branches, else_ops } => {
                 let mut matched = false;
                 for branch in branches {
-                    let cond = eval_expression(&branch.condition, locals, &ctx.hosts, &ctx.limits)?;
+                    let cond = eval_expression_with_stack(
+                        &branch.condition,
+                        locals,
+                        &ctx.hosts,
+                        &ctx.limits,
+                        stack,
+                    )?;
                     if cond.is_truthy() {
                         eval_ops_into(
                             &branch.ops,
@@ -499,7 +587,8 @@ fn eval_ops_into(
                             loop_iterations,
                             ctx,
                             depth,
-                            out,
+                            stack,
+                            sink,
                         )?;
                         matched = true;
                         break;
@@ -514,7 +603,8 @@ fn eval_ops_into(
                         loop_iterations,
                         ctx,
                         depth,
-                        out,
+                        stack,
+                        sink,
                     )?;
                 }
             }
@@ -526,7 +616,8 @@ fn eval_ops_into(
                 body,
                 else_ops,
             } => {
-                let iter_val = eval_expression(iterable, locals, &ctx.hosts, &ctx.limits)?;
+                let iter_val =
+                    eval_expression_with_stack(iterable, locals, &ctx.hosts, &ctx.limits, stack)?;
                 let items: Vec<TemplateValue> = match iter_val {
                     TemplateValue::List(items) => items,
                     TemplateValue::Map(map) => {
@@ -555,7 +646,8 @@ fn eval_ops_into(
                             loop_iterations,
                             ctx,
                             depth,
-                            out,
+                            stack,
+                            sink,
                         )?;
                     }
                 } else {
@@ -586,7 +678,8 @@ fn eval_ops_into(
                             loop_iterations,
                             ctx,
                             depth,
-                            out,
+                            stack,
+                            sink,
                         )?;
                     }
                 }
@@ -603,13 +696,19 @@ fn eval_ops_into(
                 {
                     for seg in slot_segs {
                         match seg {
-                            OutputSegment::Ready(s) => push_ready(out, &s),
-                            OutputSegment::Pending(fut) => out.push(OutputSegment::Pending(fut)),
+                            OutputSegment::Ready(s) => sink.push_str(&s),
+                            OutputSegment::Pending(fut) => sink.push_pending(fut)?,
                         }
                     }
                 } else if let Some(producer) = ctx.async_slots.get(key) {
-                    out.push(OutputSegment::Pending(producer()));
-                } else {
+                    sink.push_pending(producer())?;
+                } else if !fallback.is_empty() {
+                    if depth + 1 > ctx.max_component_depth {
+                        return Err(TemplateError::Render(format!(
+                            "maximum component nesting depth ({}) exceeded",
+                            ctx.max_component_depth
+                        )));
+                    }
                     eval_ops_into(
                         fallback,
                         locals,
@@ -617,27 +716,62 @@ fn eval_ops_into(
                         emitted_styles,
                         loop_iterations,
                         ctx,
-                        depth,
-                        out,
+                        depth + 1,
+                        stack,
+                        sink,
                     )?;
                 }
             }
-            IrOp::ComponentCall { name, props, slots } => {
+            IrOp::ComponentCall {
+                name,
+                props,
+                slots,
+                client,
+            } => {
+                let mut child_props = HashMap::with_capacity(props.len());
+                for binding in props {
+                    let val = match &binding.arg {
+                        PropArg::Static(v) => v.clone(),
+                        PropArg::Expr(chunk) => eval_expression_with_stack(
+                            chunk,
+                            locals,
+                            &ctx.hosts,
+                            &ctx.limits,
+                            stack,
+                        )?,
+                    };
+                    child_props.insert(binding.name.clone(), val);
+                }
+
+                if let Some(directive) = client {
+                    let encoded_props = encode_island_props(&child_props)
+                        .map_err(|e| TemplateError::Codec(e.to_string()))?;
+                    let mut open_tag = String::with_capacity(name.len() + encoded_props.len() + 64);
+                    write_island_open_with_encoded_props(
+                        name,
+                        &encoded_props,
+                        Some(directive),
+                        &mut open_tag,
+                    );
+                    sink.push_str(&open_tag);
+
+                    if matches!(directive, ClientDirective::Only(_)) {
+                        sink.push_str("</cordis-island>");
+                        continue;
+                    }
+                }
+
                 let Some(child_template) = ctx.components.get(name) else {
                     return Err(TemplateError::Render(format!(
                         "component `<{name}>` is not registered"
                     )));
                 };
 
-                let mut child_props = HashMap::with_capacity(props.len());
-                for binding in props {
-                    let val = match &binding.arg {
-                        PropArg::Static(v) => v.clone(),
-                        PropArg::Expr(chunk) => {
-                            eval_expression(chunk, locals, &ctx.hosts, &ctx.limits)?
-                        }
-                    };
-                    child_props.insert(binding.name.clone(), val);
+                if depth + 1 > ctx.max_component_depth {
+                    return Err(TemplateError::Render(format!(
+                        "maximum component nesting depth ({}) exceeded",
+                        ctx.max_component_depth
+                    )));
                 }
 
                 // Evaluate caller slot IR into dense O(1) slot table for child component
@@ -648,6 +782,7 @@ fn eval_ops_into(
                 for (slot_name, slot_ops) in slots {
                     if let Some(idx) = child_template.slot_schema.index_of(slot_name) {
                         let mut segs = Vec::new();
+                        let mut slot_sink = RenderSink::Segments(&mut segs);
                         eval_ops_into(
                             slot_ops,
                             locals,
@@ -655,8 +790,9 @@ fn eval_ops_into(
                             emitted_styles,
                             loop_iterations,
                             ctx,
-                            depth,
-                            &mut segs,
+                            depth + 1,
+                            stack,
+                            &mut slot_sink,
                         )?;
                         if !segs.is_empty() {
                             child_dense_slots[usize::from(idx)] = Some(segs);
@@ -665,12 +801,6 @@ fn eval_ops_into(
                 }
 
                 // Execute child component frontmatter + IR with its dense slots
-                if depth + 1 > ctx.max_component_depth {
-                    return Err(TemplateError::Render(format!(
-                        "maximum component nesting depth ({}) exceeded",
-                        ctx.max_component_depth
-                    )));
-                }
                 let dense_props = child_template.prop_schema.bind_map(&child_props);
                 let mut initial_locals = Vec::with_capacity(
                     usize::from(child_template.local_count).max(1 + dense_props.len()),
@@ -697,8 +827,13 @@ fn eval_ops_into(
                     loop_iterations,
                     ctx,
                     depth + 1,
-                    out,
+                    stack,
+                    sink,
                 )?;
+
+                if client.is_some() {
+                    sink.push_str("</cordis-island>");
+                }
             }
         }
     }

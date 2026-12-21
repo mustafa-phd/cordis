@@ -142,15 +142,74 @@ impl TemplateValue {
         }
     }
 
-    /// Estimates the allocation weight (number of elements/bytes) of this value
-    /// for VM allocation budget enforcement.
-    pub fn alloc_weight(&self) -> usize {
+    /// Computes the deep allocation weight (node overhead, string bytes, and map key bytes)
+    /// of this value using a non-recursive iterative walk, stopping early if the running total
+    /// exceeds `limit`.
+    ///
+    /// Returns `Ok(weight)` when `weight <= limit`, or `Err(total)` as soon as `total > limit`.
+    pub fn alloc_weight_bounded(&self, limit: usize) -> Result<usize, usize> {
+        // O(1) zero-allocation fast path for scalar and string values.
         match self {
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => 1,
-            Self::String(s) => s.len().max(1),
-            Self::List(items) => 1 + items.len(),
-            Self::Map(entries) => 1 + entries.len() * 2,
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {
+                return if 1 > limit { Err(1) } else { Ok(1) };
+            }
+            Self::String(s) => {
+                let w = s.len().max(1);
+                return if w > limit { Err(w) } else { Ok(w) };
+            }
+            Self::List(_) | Self::Map(_) => {}
         }
+
+        let mut total = 0usize;
+        let mut stack: Vec<&Self> = Vec::with_capacity(8);
+        stack.push(self);
+
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {
+                    total = total.saturating_add(1);
+                    if total > limit {
+                        return Err(total);
+                    }
+                }
+                Self::String(s) => {
+                    total = total.saturating_add(s.len().max(1));
+                    if total > limit {
+                        return Err(total);
+                    }
+                }
+                Self::List(items) => {
+                    total = total.saturating_add(1);
+                    if total > limit {
+                        return Err(total);
+                    }
+                    for item in items {
+                        stack.push(item);
+                    }
+                }
+                Self::Map(entries) => {
+                    total = total.saturating_add(1);
+                    if total > limit {
+                        return Err(total);
+                    }
+                    for (k, v) in entries {
+                        total = total.saturating_add(k.len().max(1));
+                        if total > limit {
+                            return Err(total);
+                        }
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+
+        Ok(total)
+    }
+
+    /// Estimates the deep allocation weight (number of nested elements and string/key bytes)
+    /// of this value for VM allocation budget enforcement.
+    pub fn alloc_weight(&self) -> usize {
+        self.alloc_weight_bounded(usize::MAX).unwrap_or(usize::MAX)
     }
 }
 
