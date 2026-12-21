@@ -96,7 +96,23 @@ pub fn load_secret_key(path: &Path) -> Result<MlDsa65SecretKey, String> {
             path.display()
         )
     })?;
-    if let Ok((env, trailing)) = postcard::take_from_bytes::<SecretKeyFileEnvelope>(&bytes)
+    decode_secret_key_bytes(path, &bytes)
+}
+
+/// Asynchronously reads and decodes a `postcard`-encoded (or raw 4,032-byte FIPS 204)
+/// [`MlDsa65SecretKey`] from disk without blocking Tokio worker threads.
+pub(crate) async fn load_secret_key_async(path: &Path) -> Result<MlDsa65SecretKey, String> {
+    let bytes = tokio::fs::read(path).await.map_err(|err| {
+        format!(
+            "failed to read ML-DSA-65 secret key {}: {err}",
+            path.display()
+        )
+    })?;
+    decode_secret_key_bytes(path, &bytes)
+}
+
+fn decode_secret_key_bytes(path: &Path, bytes: &[u8]) -> Result<MlDsa65SecretKey, String> {
+    if let Ok((env, trailing)) = postcard::take_from_bytes::<SecretKeyFileEnvelope>(bytes)
         && trailing.is_empty()
         && env.version == SECRET_KEY_FILE_VERSION
     {
@@ -107,7 +123,7 @@ pub fn load_secret_key(path: &Path) -> Result<MlDsa65SecretKey, String> {
             )
         });
     }
-    MlDsa65SecretKey::try_from_slice(&bytes).map_err(|err| {
+    MlDsa65SecretKey::try_from_slice(bytes).map_err(|err| {
         format!(
             "failed to decode ML-DSA-65 secret key {}: {err}",
             path.display()

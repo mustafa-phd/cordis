@@ -342,24 +342,32 @@ impl WasmHmr {
             });
         }
 
-        let canonical = tokio::fs::canonicalize(&raw_path)
-            .await
-            .unwrap_or_else(|_| raw_path.clone());
-        let canonical_str = canonical.to_string_lossy().into_owned();
-
-        let existing = {
+        let direct = {
             let plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
-            plugins
-                .get(&canonical)
-                .or_else(|| plugins.get(&raw_path))
-                .cloned()
+            plugins.get(&raw_path).cloned()
         };
 
-        let Some(entry) = existing else {
-            return PreparedReload::Immediate(ReloadEvent::Skipped {
-                path: canonical_str,
-                reason: "plugin path is not registered".to_owned(),
-            });
+        let (entry, canonical_str) = if let Some(entry) = direct {
+            let canonical_str = entry.path.to_string_lossy().into_owned();
+            (entry, canonical_str)
+        } else {
+            let canonical = tokio::fs::canonicalize(&raw_path)
+                .await
+                .unwrap_or_else(|_| raw_path.clone());
+            let canonical_str = canonical.to_string_lossy().into_owned();
+
+            let existing = {
+                let plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
+                plugins.get(&canonical).cloned()
+            };
+
+            let Some(entry) = existing else {
+                return PreparedReload::Immediate(ReloadEvent::Skipped {
+                    path: canonical_str,
+                    reason: "plugin path is not registered".to_owned(),
+                });
+            };
+            (entry, canonical_str)
         };
 
         let plugin_name = if entry.manifest.name.trim().is_empty() {
@@ -639,6 +647,123 @@ mod tests {
         for fiber in fibers {
             fiber.dispose().await.unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepare_reload_handles_canonical_hit_symlink_alias_unregistered_and_reregister() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("cordis-hmr-lookup-first-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kp = MlDsa65Keypair::generate().unwrap();
+        let mut store = WasmTrustStore::new();
+        store.insert(kp.public_key().clone());
+        let loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_store(store);
+        let ctx = Context::new();
+        let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+
+        let write_signed = |path: &Path, bytes: &[u8], name: &str| {
+            let env =
+                WasmSignatureEnvelope::sign(kp.secret_key(), bytes, Some(name.to_owned())).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            std::fs::write(
+                WasmSignatureEnvelope::sidecar_path_for(path),
+                env.to_postcard().unwrap(),
+            )
+            .unwrap();
+        };
+
+        let plugin_path = dir.join("lookup.wasm");
+        let bytes_v1 = minimal_component_wasm(1);
+        let digest_v1 = blake3_hash(&bytes_v1);
+        write_signed(&plugin_path, &bytes_v1, "lookup");
+
+        let compiled = loader.compile_file(&plugin_path).unwrap();
+        let comp = loader.into_component_with_observer(compiled, Inject::empty(), None);
+        let fiber = ctx
+            .components()
+            .use_component_with(
+                comp.clone(),
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+        let canonical = hmr
+            .register_with_digest(
+                &plugin_path,
+                comp.clone(),
+                WasmPluginManifest::new("lookup"),
+                None,
+                digest_v1,
+            )
+            .unwrap();
+
+        // Re-registering an already-registered canonical key updates in place in O(1).
+        let reregistered = hmr
+            .register_with_digest(
+                &canonical,
+                comp,
+                WasmPluginManifest::new("lookup-v2"),
+                None,
+                digest_v1,
+            )
+            .unwrap();
+        assert_eq!(reregistered, canonical);
+        assert_eq!(hmr.get_manifest(&canonical).unwrap().name, "lookup-v2");
+
+        // 1. Canonical hit: direct lookup succeeds without canonicalization.
+        let bytes_v2 = minimal_component_wasm(2);
+        write_signed(&canonical, &bytes_v2, "lookup-v2");
+        let ev = hmr.reload_path(&canonical).await;
+        assert!(matches!(
+            ev,
+            ReloadEvent::Reloaded {
+                ref path,
+                ref plugin_name,
+                replaced_fibers: 1,
+            } if path == &canonical.to_string_lossy() && plugin_name == "lookup-v2"
+        ));
+
+        // 2. Unregistered path: falls back to canonicalize and returns Skipped.
+        let unregistered = dir.join("missing.wasm");
+        std::fs::write(&unregistered, &bytes_v1).unwrap();
+        let skipped = hmr.reload_path(&unregistered).await;
+        let canonical_unregistered = std::fs::canonicalize(&unregistered).unwrap();
+        assert_eq!(
+            skipped,
+            ReloadEvent::Skipped {
+                path: canonical_unregistered.to_string_lossy().into_owned(),
+                reason: "plugin path is not registered".to_owned(),
+            }
+        );
+
+        // 3. Symlink alias fallback (Unix): misses direct lookup, resolves via async canonicalize,
+        //    and reloads the registered canonical plugin.
+        #[cfg(unix)]
+        {
+            let alias_path = dir.join("alias.wasm");
+            std::os::unix::fs::symlink(&canonical, &alias_path).unwrap();
+            let bytes_v3 = minimal_component_wasm(3);
+            write_signed(&canonical, &bytes_v3, "lookup-v2");
+            let alias_ev = hmr.reload_path(&alias_path).await;
+            assert!(matches!(
+                alias_ev,
+                ReloadEvent::Reloaded {
+                    ref path,
+                    ref plugin_name,
+                    replaced_fibers: 1,
+                } if path == &canonical.to_string_lossy() && plugin_name == "lookup-v2"
+            ));
+        }
+
+        hmr.dispose();
+        fiber.dispose().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

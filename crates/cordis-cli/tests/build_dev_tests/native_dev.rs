@@ -596,3 +596,362 @@ fn invalid_watch_ignore_glob_reports_config_error_before_starting_watchers() {
         "expected BuildError::Config from DevWatchCoordinator::start_with_signing, got: {err:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_coordinator_enforces_jobs_semaphore_for_shared_edits_and_rebuild_all() {
+    let tmp = TempDir::new("dev-jobs-semaphore");
+    let shared_dir = tmp.path().join("shared");
+    let active_dir = tmp.path().join("active");
+    let peak_file = tmp.path().join("peak.txt");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::create_dir_all(&active_dir).unwrap();
+    std::fs::write(shared_dir.join("common.rs"), "pub const V: u32 = 1;\n").unwrap();
+    std::fs::write(&peak_file, "0\n").unwrap();
+
+    let wasm_ok = build_static_component_wasm(&encode_postcard(&RevPayload { rev: 1 }).unwrap());
+
+    // Script atomically records active process count using `mkdir` lock directory.
+    let lock_dir = tmp.path().join("count.lock");
+    let builder_script = tmp.path().join("bounded-build.sh");
+    write_executable_script(
+        &builder_script,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+PLUGIN_ID="$1"
+ACTIVE_DIR="{active}"
+LOCK_DIR="{lock}"
+PEAK_FILE="{peak}"
+
+acquire_lock() {{
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do :; done
+}}
+release_lock() {{
+  rmdir "$LOCK_DIR" 2>/dev/null || true
+}}
+
+acquire_lock
+touch "$ACTIVE_DIR/$PLUGIN_ID.$$"
+CUR=$(ls -1 "$ACTIVE_DIR" | wc -l | tr -d ' ')
+PEAK=$(cat "$PEAK_FILE" 2>/dev/null || echo 0)
+if [ "$CUR" -gt "$PEAK" ]; then
+  printf '%s\n' "$CUR" > "$PEAK_FILE"
+fi
+release_lock
+
+sleep 0.12
+cp ok.wasm staged.wasm
+
+acquire_lock
+rm -f "$ACTIVE_DIR/$PLUGIN_ID.$$"
+release_lock
+"#,
+            active = active_dir.display(),
+            lock = lock_dir.display(),
+            peak = peak_file.display(),
+        ),
+    );
+
+    const PLUGIN_COUNT: usize = 8;
+    let mut configs = Vec::with_capacity(PLUGIN_COUNT);
+    for idx in 0..PLUGIN_COUNT {
+        let plugin_id = format!("p{idx}");
+        let plugin_dir = tmp.path().join(&plugin_id);
+        std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
+        std::fs::write(plugin_dir.join("ok.wasm"), &wasm_ok).unwrap();
+        std::fs::write(plugin_dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+        configs.push(PluginBuildConfig {
+            id: Some(plugin_id.clone()),
+            source: format!("./{plugin_id}"),
+            toolchain: None,
+            sign_key: None,
+            watch: vec!["../shared/common.rs".to_string()],
+            watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
+            watch_extensions: Vec::new(),
+            build: vec![builder_script.to_string_lossy().into_owned(), plugin_id],
+            output: format!("./dist/p{idx}.wasm"),
+            artifact: Some("./staged.wasm".to_string()),
+        });
+    }
+
+    let specs = resolve_plugin_builds(&configs, tmp.path(), &BuildRunOptions::default()).unwrap();
+    let fs =
+        cordis_fs::Fs::with_base_url(url::Url::from_directory_path(tmp.path()).unwrap()).unwrap();
+    let _mount = fs
+        .mount(
+            "file:///",
+            std::sync::Arc::new(cordis_fs::local::LocalFs::new()),
+        )
+        .unwrap();
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test-jobs-semaphore");
+
+    let mut coordinator = DevWatchCoordinator::start_with_signing_and_jobs(
+        &fs,
+        specs,
+        Duration::from_millis(20),
+        None,
+        Some(2),
+    )
+    .expect("start bounded coordinator");
+
+    // 1. Shared-edit flush affecting all 8 plugins must cap concurrency at 2.
+    let shared_file = std::fs::canonicalize(shared_dir.join("common.rs")).unwrap();
+    coordinator.notify_path(shared_file);
+
+    let mut succeeded = HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && succeeded.len() < PLUGIN_COUNT {
+        let ev = tokio::time::timeout(Duration::from_secs(5), coordinator.next_event(&logger))
+            .await
+            .expect("shared-edit event");
+        if let DevBuildEvent::Succeeded(ok) = ev {
+            succeeded.insert(ok.plugin_id);
+        }
+    }
+    assert_eq!(succeeded.len(), PLUGIN_COUNT);
+    let shared_peak: usize = std::fs::read_to_string(&peak_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        (1..=2).contains(&shared_peak),
+        "shared-edit peak concurrency must be bounded by jobs=2, got {shared_peak}"
+    );
+
+    // 2. Manual `rebuild_all` across all 8 plugins must also cap concurrency at 2.
+    std::fs::write(&peak_file, "0\n").unwrap();
+    assert_eq!(coordinator.rebuild_all(&logger), PLUGIN_COUNT);
+    succeeded.clear();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && succeeded.len() < PLUGIN_COUNT {
+        let ev = tokio::time::timeout(Duration::from_secs(5), coordinator.next_event(&logger))
+            .await
+            .expect("rebuild_all event");
+        if let DevBuildEvent::Succeeded(ok) = ev {
+            succeeded.insert(ok.plugin_id);
+        }
+    }
+    assert_eq!(succeeded.len(), PLUGIN_COUNT);
+    let rebuild_peak: usize = std::fs::read_to_string(&peak_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        (1..=2).contains(&rebuild_peak),
+        "rebuild_all peak concurrency must be bounded by jobs=2, got {rebuild_peak}"
+    );
+
+    coordinator.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_coordinator_aborting_permit_waiting_task_never_spawns_stale_process_or_leaks_permits()
+{
+    let tmp = TempDir::new("dev-permit-cancel");
+    let wasm_ok = build_static_component_wasm(&encode_postcard(&RevPayload { rev: 1 }).unwrap());
+
+    let p0_dir = tmp.path().join("p0");
+    let p1_dir = tmp.path().join("p1");
+    let p2_dir = tmp.path().join("p2");
+    for d in [&p0_dir, &p1_dir, &p2_dir] {
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("ok.wasm"), &wasm_ok).unwrap();
+    }
+    std::fs::write(p0_dir.join("src/lib.rs"), "V1").unwrap();
+    std::fs::write(p1_dir.join("src/lib.rs"), "STALE").unwrap();
+    std::fs::write(p2_dir.join("src/lib.rs"), "V1").unwrap();
+
+    let p0_started = tmp.path().join("p0.started");
+    let p0_release = tmp.path().join("p0.release");
+    let p1_stale_marker = tmp.path().join("p1.stale.ran");
+
+    let p0_script = p0_dir.join("build.sh");
+    write_executable_script(
+        &p0_script,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+touch "{started}"
+while [ ! -f "{release}" ]; do
+  sleep 0.02
+done
+cp ok.wasm staged.wasm
+"#,
+            started = p0_started.display(),
+            release = p0_release.display(),
+        ),
+    );
+
+    let p1_script = p1_dir.join("build.sh");
+    write_executable_script(
+        &p1_script,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+if grep -q "STALE" src/lib.rs; then
+  touch "{stale}"
+fi
+cp ok.wasm staged.wasm
+"#,
+            stale = p1_stale_marker.display(),
+        ),
+    );
+
+    let p2_script = p2_dir.join("build.sh");
+    write_executable_script(
+        &p2_script,
+        r#"#!/bin/sh
+set -eu
+cp ok.wasm staged.wasm
+"#,
+    );
+
+    let configs = vec![
+        PluginBuildConfig {
+            id: Some("p0".to_string()),
+            source: "./p0".to_string(),
+            toolchain: None,
+            sign_key: None,
+            watch: Vec::new(),
+            watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
+            watch_extensions: Vec::new(),
+            build: vec![p0_script.to_string_lossy().into_owned()],
+            output: "./dist/p0.wasm".to_string(),
+            artifact: Some("./staged.wasm".to_string()),
+        },
+        PluginBuildConfig {
+            id: Some("p1".to_string()),
+            source: "./p1".to_string(),
+            toolchain: None,
+            sign_key: None,
+            watch: Vec::new(),
+            watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
+            watch_extensions: Vec::new(),
+            build: vec![p1_script.to_string_lossy().into_owned()],
+            output: "./dist/p1.wasm".to_string(),
+            artifact: Some("./staged.wasm".to_string()),
+        },
+        PluginBuildConfig {
+            id: Some("p2".to_string()),
+            source: "./p2".to_string(),
+            toolchain: None,
+            sign_key: None,
+            watch: Vec::new(),
+            watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
+            watch_extensions: Vec::new(),
+            build: vec![p2_script.to_string_lossy().into_owned()],
+            output: "./dist/p2.wasm".to_string(),
+            artifact: Some("./staged.wasm".to_string()),
+        },
+    ];
+    let specs = resolve_plugin_builds(&configs, tmp.path(), &BuildRunOptions::default()).unwrap();
+    let fs =
+        cordis_fs::Fs::with_base_url(url::Url::from_directory_path(tmp.path()).unwrap()).unwrap();
+    let _mount = fs
+        .mount(
+            "file:///",
+            std::sync::Arc::new(cordis_fs::local::LocalFs::new()),
+        )
+        .unwrap();
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test-permit-cancel");
+
+    // jobs=1: p0 holds the sole permit while p1 and p2 wait on the semaphore.
+    let mut coordinator = DevWatchCoordinator::start_with_signing_and_jobs(
+        &fs,
+        specs,
+        Duration::from_millis(20),
+        None,
+        Some(1),
+    )
+    .expect("start single-job coordinator");
+
+    // 1. Trigger p0 first and wait until its subprocess is running (holding the sole permit).
+    let p0_lib = std::fs::canonicalize(p0_dir.join("src/lib.rs")).unwrap();
+    let p1_lib = std::fs::canonicalize(p1_dir.join("src/lib.rs")).unwrap();
+    let p2_lib = std::fs::canonicalize(p2_dir.join("src/lib.rs")).unwrap();
+
+    coordinator.notify_path(p0_lib);
+    let p0_start_ev = tokio::time::timeout(Duration::from_secs(2), coordinator.next_event(&logger))
+        .await
+        .expect("p0 started event");
+    assert_eq!(
+        p0_start_ev,
+        DevBuildEvent::Started {
+            plugin_id: "p0".to_string()
+        }
+    );
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !p0_started.exists() && tokio::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        p0_started.exists(),
+        "p0 should have acquired the sole permit"
+    );
+
+    // 2. Schedule p1 and p2; both tasks must wait on the semaphore while p0 holds the permit.
+    coordinator.notify_path(p1_lib.clone());
+    coordinator.notify_path(p2_lib);
+    for expected in ["p1", "p2"] {
+        let ev = tokio::time::timeout(Duration::from_secs(2), coordinator.next_event(&logger))
+            .await
+            .expect("queued started event");
+        assert_eq!(
+            ev,
+            DevBuildEvent::Started {
+                plugin_id: expected.to_string()
+            }
+        );
+    }
+
+    // 3. Edit p1 while its task is still waiting on the semaphore -> aborts the waiting task.
+    std::fs::write(&p1_lib, "FRESH").unwrap();
+    coordinator.notify_path(p1_lib);
+
+    let cancel_ev = tokio::time::timeout(Duration::from_secs(2), coordinator.next_event(&logger))
+        .await
+        .expect("cancelled event");
+    assert_eq!(
+        cancel_ev,
+        DevBuildEvent::Cancelled {
+            plugin_id: "p1".to_string()
+        }
+    );
+
+    // Release p0 so remaining builds (p2 and fresh p1) proceed; if a permit leaked, they would deadlock.
+    std::fs::write(&p0_release, "go").unwrap();
+
+    let mut succeeded = HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && succeeded.len() < 3 {
+        let ev = tokio::time::timeout(Duration::from_secs(3), coordinator.next_event(&logger))
+            .await
+            .expect("completion event");
+        if let DevBuildEvent::Succeeded(ok) = ev {
+            succeeded.insert(ok.plugin_id);
+        }
+    }
+    assert_eq!(
+        succeeded.len(),
+        3,
+        "all 3 plugins should complete without leaked permits"
+    );
+    assert!(
+        !p1_stale_marker.exists(),
+        "aborted permit-waiting task must never spawn a stale compiler process"
+    );
+
+    coordinator.shutdown().await;
+}

@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cordis_core::integrity::blake3_hash;
-use cordis_server::sse::SseEvent;
 use futures_util::stream;
 use ntex::http::StatusCode;
 use ntex::util::Bytes;
@@ -459,15 +458,67 @@ fn encode_event_chunk(format: EventWireFormat, env: &HmrEventEnvelope) -> Bytes 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseFormatError {
+    InvalidEventName,
+    InvalidEventId,
+}
+
+/// Formats a single Server-Sent Event frame in a single pass with zero regular expressions.
+///
+/// Rejects `\r` and `\n` in `event`, rejects `\r`, `\n`, and `\0` in `id`, splits `data`
+/// on `\r\n`, `\r`, and `\n` into `data:` lines, and terminates the frame with a blank line.
+fn format_sse_event(id: &str, event: &str, data: &str) -> Result<Vec<u8>, SseFormatError> {
+    let id_bytes = id.as_bytes();
+    if id_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(SseFormatError::InvalidEventId);
+    }
+    let event_bytes = event.as_bytes();
+    if event_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n')) {
+        return Err(SseFormatError::InvalidEventName);
+    }
+
+    let data_bytes = data.as_bytes();
+    let mut out = Vec::with_capacity(id_bytes.len() + event_bytes.len() + data_bytes.len() + 32);
+    out.extend_from_slice(b"id: ");
+    out.extend_from_slice(id_bytes);
+    out.push(b'\n');
+
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(event_bytes);
+    out.push(b'\n');
+
+    let mut i = 0usize;
+    let mut line_start = 0usize;
+    while i < data_bytes.len() {
+        let b = data_bytes[i];
+        if b == b'\r' || b == b'\n' {
+            out.extend_from_slice(b"data: ");
+            out.extend_from_slice(&data_bytes[line_start..i]);
+            out.push(b'\n');
+            if b == b'\r' && data_bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(&data_bytes[line_start..]);
+    out.push(b'\n');
+    out.push(b'\n');
+    Ok(out)
+}
+
 fn encode_sse_chunk(env: &HmrEventEnvelope) -> Bytes {
     let json = format_envelope_json(env);
+    let id = env.seq.to_string();
     let event_type = env.event.event_type();
-    let frame = SseEvent::with_capacity(json.len() + 48)
-        .id(env.seq.to_string())
-        .and_then(|ev| ev.event(event_type))
-        .map(|ev| ev.data(json).into_bytes())
-        .unwrap_or_default();
-    Bytes::from(Vec::from(frame))
+    let frame = format_sse_event(&id, event_type, &json).unwrap_or_default();
+    Bytes::from(frame)
 }
 
 fn encode_postcard_chunk(env: &HmrEventEnvelope) -> Bytes {
@@ -574,7 +625,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_event_chunk_formats_sse_frames_via_cordis_server_sse_event() {
+    fn encode_event_chunk_formats_sse_frames_with_local_formatter() {
         let env = HmrEventEnvelope {
             seq: 7,
             timestamp_ms: 1_700_000_000_000,
@@ -591,6 +642,38 @@ mod tests {
             text,
             format!("id: 7\nevent: reloaded\ndata: {expected_json}\n\n")
         );
+    }
+
+    #[test]
+    fn format_sse_event_splits_multiline_data_and_rejects_control_bytes() {
+        let multi = format_sse_event("42", "update", "line1\nline2\r\nline3\rline4")
+            .expect("valid multiline event");
+        assert_eq!(
+            multi,
+            b"id: 42\nevent: update\ndata: line1\ndata: line2\ndata: line3\ndata: line4\n\n"
+        );
+
+        assert_eq!(
+            format_sse_event("1", "ping", "").expect("empty data"),
+            b"id: 1\nevent: ping\ndata: \n\n"
+        );
+        assert_eq!(
+            format_sse_event("1", "ping", "a\n").expect("trailing newline"),
+            b"id: 1\nevent: ping\ndata: a\ndata: \n\n"
+        );
+
+        for bad_event in ["bad\rname", "bad\nname", "bad\r\nname", "\r", "\n"] {
+            assert_eq!(
+                format_sse_event("1", bad_event, "ok"),
+                Err(SseFormatError::InvalidEventName)
+            );
+        }
+        for bad_id in ["bad\rid", "bad\nid", "bad\0id", "a\r\nb", "\0"] {
+            assert_eq!(
+                format_sse_event(bad_id, "ok", "ok"),
+                Err(SseFormatError::InvalidEventId)
+            );
+        }
     }
 
     #[test]

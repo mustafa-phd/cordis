@@ -41,12 +41,25 @@ impl WasmHmr {
         validate_wasm_path(path)?;
         self.validate_manifest(&manifest)?;
         let inject = manifest.to_inject();
+        let manifest_arc = Arc::new(manifest);
+        {
+            let mut plugins = self.inner.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = plugins.get_mut(path) {
+                let canonical = slot.path.clone();
+                slot.component = component;
+                slot.inject = inject;
+                slot.manifest = manifest_arc;
+                slot.observer = observer;
+                slot.digest = digest;
+                return Ok(canonical);
+            }
+        }
         let canonical = canonicalize_best_effort(path);
         let entry = WatchedPlugin {
             path: canonical.clone(),
             component,
             inject,
-            manifest: Arc::new(manifest),
+            manifest: manifest_arc,
             observer,
             digest,
         };

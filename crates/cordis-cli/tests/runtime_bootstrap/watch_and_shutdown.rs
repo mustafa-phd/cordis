@@ -258,3 +258,68 @@ async fn native_runtime_shutdown_delivers_sigterm_and_orders_two_phase_hooks() {
         vec!["before:SIGTERM".to_owned(), "on:SIGTERM".to_owned()]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unchanged_config_reload_preserves_declarative_wasm_watches() {
+    let ws = TempWorkspace::new("unchanged-config-reload");
+    let plugins_dir = ws.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let plugin_a = plugins_dir.join("alpha.wasm");
+    let plugin_b = plugins_dir.join("beta.wasm");
+    std::fs::write(
+        &plugin_a,
+        build_static_wasm(
+            &encode_postcard(&BuildMeta {
+                tag: "alpha".to_owned(),
+                rev: 1,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &plugin_b,
+        build_static_wasm(
+            &encode_postcard(&BuildMeta {
+                tag: "beta".to_owned(),
+                rev: 1,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(
+        &config_path,
+        "- id: alpha\n  name: ./plugins/alpha.wasm\n- id: beta\n  name: ./plugins/beta.wasm\n",
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("unchanged-reload");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot runtime");
+    assert_eq!(runtime.watched_wasm_count(), 2);
+    assert_eq!(runtime.watched_dir_count(), 1);
+
+    // Reloading an unchanged config must keep all declarative watches intact via O(1) lookup.
+    assert!(runtime.reload_config(&logger).await);
+    assert_eq!(runtime.watched_wasm_count(), 2);
+    assert_eq!(runtime.watched_dir_count(), 1);
+
+    let canon_a = std::fs::canonicalize(&plugin_a).unwrap();
+    assert!(runtime.latest_wasm_observer(&canon_a).is_some());
+
+    runtime.shutdown(None).await;
+}

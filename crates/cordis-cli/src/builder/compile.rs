@@ -12,13 +12,13 @@ use tokio::process::Command;
 use super::toolchain::missing_toolchain_hint;
 use super::types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
-    ResolvedPluginBuild, canonicalize_best_effort, default_build_concurrency,
-    load_plugin_builds_from_file, next_cordis_tmp_name,
+    ResolvedPluginBuild, default_build_concurrency, load_plugin_builds_from_file,
+    next_cordis_tmp_name,
 };
 use crate::cli::BuildOptions;
 use crate::config::validate_wasm_plugin_path;
 use crate::diagnostics::WASM_MAGIC_HEADER;
-use crate::integrity_cli::load_secret_key;
+use crate::integrity_cli::load_secret_key_async;
 
 /// Validates and atomically writes `bytes` to `dest` (`.wasm` only, `\0asm` header required).
 ///
@@ -85,19 +85,29 @@ pub async fn atomic_write_wasm_signature(
     secret_key: &MlDsa65SecretKey,
     plugin_name: Option<String>,
 ) -> Result<PathBuf, BuildError> {
-    let envelope =
-        WasmSignatureEnvelope::sign(secret_key, wasm_bytes, plugin_name).map_err(|err| {
+    let secret_key = secret_key.clone();
+    let wasm_bytes = wasm_bytes.to_vec();
+    let display_path = wasm_path.display().to_string();
+    let sig_bytes = tokio::task::spawn_blocking(move || {
+        let envelope =
+            WasmSignatureEnvelope::sign(&secret_key, &wasm_bytes, plugin_name).map_err(|err| {
+                BuildError::Io(format!(
+                    "failed to sign WASM artifact {display_path}: {err}"
+                ))
+            })?;
+        envelope.to_postcard().map_err(|err| {
             BuildError::Io(format!(
-                "failed to sign WASM artifact {}: {err}",
-                wasm_path.display()
+                "failed to encode ML-DSA-65 signature envelope for {display_path}: {err}"
             ))
-        })?;
-    let sig_bytes = envelope.to_postcard().map_err(|err| {
+        })
+    })
+    .await
+    .map_err(|err| {
         BuildError::Io(format!(
-            "failed to encode ML-DSA-65 signature envelope for {}: {err}",
+            "WASM signature task panicked for {}: {err}",
             wasm_path.display()
         ))
-    })?;
+    })??;
     let sig_path = WasmSignatureEnvelope::sidecar_path_for(wasm_path);
     atomic_write_bytes(&sig_path, &sig_bytes, "WASM signature sidecar").await?;
     Ok(sig_path)
@@ -167,7 +177,11 @@ pub async fn build_single_plugin_with_signing(
 
     let loaded_plugin_key = if signing_key.is_none() {
         match spec.sign_key_path.as_deref() {
-            Some(key_path) => Some(load_secret_key(key_path).map_err(BuildError::Config)?),
+            Some(key_path) => Some(
+                load_secret_key_async(key_path)
+                    .await
+                    .map_err(BuildError::Config)?,
+            ),
             None => None,
         }
     } else {
@@ -225,8 +239,17 @@ async fn finalize_wasm_artifact(
             .await?;
     }
 
-    let same_file =
-        canonicalize_best_effort(&produced_path) == canonicalize_best_effort(&spec.output_path);
+    let same_file = if produced_path == spec.output_path {
+        true
+    } else {
+        let produced_canon = tokio::fs::canonicalize(&produced_path)
+            .await
+            .unwrap_or_else(|_| produced_path.clone());
+        let output_canon = tokio::fs::canonicalize(&spec.output_path)
+            .await
+            .unwrap_or_else(|_| spec.output_path.clone());
+        produced_canon == output_canon
+    };
     if !same_file {
         atomic_write_wasm(&spec.output_path, &bytes).await?;
     }
@@ -242,7 +265,9 @@ async fn discover_cargo_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<Path
         .join(&spec.target)
         .join(profile);
 
-    if let Some(crate_name) = read_cargo_lib_or_package_name(&spec.source_dir.join("Cargo.toml")) {
+    if let Some(crate_name) =
+        read_cargo_lib_or_package_name(&spec.source_dir.join("Cargo.toml")).await
+    {
         let candidate = target_dir.join(format!("{}.wasm", crate_name.replace('-', "_")));
         if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
             return Ok(candidate);
@@ -282,8 +307,8 @@ async fn discover_cargo_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<Path
 }
 
 /// Zero-regex parser for `[lib] name = "..."` or `[package] name = "..."` in `Cargo.toml`.
-fn read_cargo_lib_or_package_name(manifest_path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(manifest_path).ok()?;
+async fn read_cargo_lib_or_package_name(manifest_path: &Path) -> Option<String> {
+    let content = tokio::fs::read_to_string(manifest_path).await.ok()?;
     let mut section = "";
     let mut package_name: Option<String> = None;
     let mut lib_name: Option<String> = None;
@@ -372,7 +397,9 @@ pub async fn run_build(
 ) -> Result<i32, BuildError> {
     let signing_key = match options.sign_key.as_deref() {
         Some(key_path) => {
-            let sk = load_secret_key(Path::new(key_path)).map_err(BuildError::Config)?;
+            let sk = load_secret_key_async(Path::new(key_path))
+                .await
+                .map_err(BuildError::Config)?;
             Some(Arc::new(sk))
         }
         None => None,

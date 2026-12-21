@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cordis_core::integrity::blake3_hash;
-use cordis_server::cookie::{CookieError, CookieOptions, SameSite, format_set_cookie};
 use cordis_wasm_host::manifest::constant_time_eq_32;
 use ntex::web;
 
@@ -65,14 +64,33 @@ fn encode_hex_32(bytes: &[u8; 32]) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HmrCookieError {
+    InvalidValue,
+}
+
+/// Returns `true` if `b` is an RFC 6265 `cookie-octet`.
+#[inline]
+const fn is_cookie_octet(b: u8) -> bool {
+    matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E)
+}
+
 /// Formats the `SameSite=Strict`, `HttpOnly`, `Path=/hmr/events` session cookie carrying
-/// the ephemeral HMR token using `cordis-server`'s RFC 6265 cookie formatter.
-pub(super) fn format_hmr_session_cookie(token: &str) -> Result<String, CookieError> {
-    let options = CookieOptions::new()
-        .with_path(HMR_EVENTS_ROUTE)
-        .with_http_only(true)
-        .with_same_site(SameSite::Strict);
-    format_set_cookie(HMR_SESSION_COOKIE_NAME, token, &options)
+/// the ephemeral HMR token after single-pass RFC 6265 `cookie-octet` validation.
+pub(super) fn format_hmr_session_cookie(token: &str) -> Result<String, HmrCookieError> {
+    if !token.bytes().all(is_cookie_octet) {
+        return Err(HmrCookieError::InvalidValue);
+    }
+    let mut out = String::with_capacity(
+        HMR_SESSION_COOKIE_NAME.len() + token.len() + HMR_EVENTS_ROUTE.len() + 36,
+    );
+    out.push_str(HMR_SESSION_COOKIE_NAME);
+    out.push('=');
+    out.push_str(token);
+    out.push_str("; Path=");
+    out.push_str(HMR_EVENTS_ROUTE);
+    out.push_str("; HttpOnly; SameSite=Strict");
+    Ok(out)
 }
 
 /// Constant-time token verification using BLAKE3 digests.
@@ -543,6 +561,36 @@ mod tests {
             header,
             "cordis_hmr_session=abc123; Path=/hmr/events; HttpOnly; SameSite=Strict"
         );
+
+        let token = generate_ephemeral_token();
+        let ephemeral_header = format_hmr_session_cookie(&token).expect("valid ephemeral token");
+        assert_eq!(
+            ephemeral_header,
+            format!("cordis_hmr_session={token}; Path=/hmr/events; HttpOnly; SameSite=Strict")
+        );
+
+        for invalid in [
+            "tok\r\nX-Injected: 1",
+            "tok\nval",
+            "tok\rval",
+            "tok\0val",
+            "tok\x1fval",
+            "tok\x7fval",
+            "tok with space",
+            "tok\twith\ttab",
+            "\"quoted\"",
+            "tok\"quote",
+            "tok; Evil=1",
+            "tok,comma",
+            "tok\\slash",
+            "tok\u{00e9}",
+        ] {
+            assert_eq!(
+                format_hmr_session_cookie(invalid),
+                Err(HmrCookieError::InvalidValue),
+                "expected invalid RFC 6265 token to be rejected: {invalid:?}"
+            );
+        }
     }
 
     #[test]
