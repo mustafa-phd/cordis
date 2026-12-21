@@ -341,12 +341,17 @@ fn dir_matches_any_prefix(dir_rel: &str, prefixes: &[Vec<String>]) -> bool {
     false
 }
 
+struct PrefixJump {
+    root_url: Url,
+    segments: Vec<String>,
+}
+
 struct PendingDir {
     url: Url,
     rel_prefix: String,
     /// 1-based depth of the direct children yielded by this directory.
     child_depth: usize,
-    is_prefix_jump: bool,
+    prefix_jump: Option<PrefixJump>,
 }
 
 struct ActiveDir {
@@ -423,41 +428,56 @@ impl WalkState {
             let ops = provider.supported_ops();
 
             // When jumping straight to a static prefix with follow_symlinks=false,
-            // refuse to follow a symlink prefix directory.
-            if next.is_prefix_jump && !self.follow_symlinks && ops.stat {
-                let check_url = if next.url.path().ends_with('/') && next.url.path().len() > 1 {
-                    let mut trimmed = next.url.clone();
-                    let p = trimmed.path().trim_end_matches('/').to_owned();
-                    trimmed.set_path(&p);
-                    trimmed
-                } else {
-                    next.url.clone()
-                };
-                match provider.stat(check_url, false).await {
-                    Ok(stats) if stats.entry_type == EntryType::Symlink => continue,
-                    Ok(_) => {}
-                    Err(err)
-                        if matches!(
-                            err.code,
-                            FsErrorCode::NotFound | FsErrorCode::NotADirectory
-                        ) =>
-                    {
-                        continue;
+            // refuse to follow any symlink segment below `root_url`.
+            let mut skip_prefix = false;
+            if let Some(ref jump) = next.prefix_jump
+                && !self.follow_symlinks
+                && ops.stat
+            {
+                let mut current_dir = jump.root_url.clone();
+                for segment in &jump.segments {
+                    let seg_url = resolve_path(vec![segment.clone()], Some(&current_dir))?;
+                    match provider.stat(seg_url.clone(), false).await {
+                        Ok(stats) if stats.entry_type == EntryType::Symlink => {
+                            skip_prefix = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            current_dir = ensure_dir_url(seg_url);
+                        }
+                        Err(err)
+                            if matches!(
+                                err.code,
+                                FsErrorCode::NotFound | FsErrorCode::NotADirectory
+                            ) =>
+                        {
+                            skip_prefix = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) => return Err(err),
                 }
             }
+            if skip_prefix {
+                continue;
+            }
 
-            let canonical = self
-                .fs
-                .resolve_policy_url(
-                    &self.mount,
-                    &next.url,
-                    FsPermissionSet::READ,
-                    self.op_name,
-                    true,
-                )
-                .await?;
+            let canonical = if next.prefix_jump.is_some() && ops.realpath {
+                let resolved = canonicalize_for_policy(provider, &next.url).await?;
+                self.fs
+                    .check_policy(&resolved, FsPermissionSet::READ, self.op_name)?;
+                resolved
+            } else {
+                self.fs
+                    .resolve_policy_url(
+                        &self.mount,
+                        &next.url,
+                        FsPermissionSet::READ,
+                        self.op_name,
+                        true,
+                    )
+                    .await?
+            };
             self.check_mount_boundary(&canonical, &next.url)?;
 
             if self.follow_symlinks && !self.root_recorded {
@@ -475,7 +495,7 @@ impl WalkState {
                     }));
                 }
                 Err(err)
-                    if next.is_prefix_jump
+                    if next.prefix_jump.is_some()
                         && matches!(
                             err.code,
                             FsErrorCode::NotFound | FsErrorCode::NotADirectory
@@ -666,7 +686,7 @@ impl WalkState {
                         url: child_url.clone(),
                         rel_prefix: rel_path.clone(),
                         child_depth: child_depth + 1,
-                        is_prefix_jump: false,
+                        prefix_jump: None,
                     });
                 }
 
@@ -712,7 +732,7 @@ pub(crate) fn start_walk(fs: &Fs, root_url: Url, options: WalkOptions) -> FsResu
             url: root_url,
             rel_prefix: String::new(),
             child_depth: 1,
-            is_prefix_jump: false,
+            prefix_jump: None,
         }],
         active: None,
         include: None,
@@ -786,13 +806,21 @@ pub(crate) fn start_glob(fs: &Fs, root_url: Url, options: GlobOptions) -> FsResu
         .collect();
     let jump_prefix = common_prefix(&static_prefixes);
 
-    let (start_url, rel_prefix, child_depth, is_prefix_jump) = if jump_prefix.is_empty() {
-        (root_url, String::new(), 1, false)
+    let (start_url, rel_prefix, child_depth, prefix_jump) = if jump_prefix.is_empty() {
+        (root_url, String::new(), 1, None)
     } else {
         let jumped = ensure_dir_url(resolve_path(jump_prefix.clone(), Some(&root_url))?);
         let rel = jump_prefix.join("/");
         let depth = jump_prefix.len() + 1;
-        (jumped, rel, depth, true)
+        (
+            jumped,
+            rel,
+            depth,
+            Some(PrefixJump {
+                root_url,
+                segments: jump_prefix,
+            }),
+        )
     };
 
     if exclude_matcher
@@ -810,7 +838,7 @@ pub(crate) fn start_glob(fs: &Fs, root_url: Url, options: GlobOptions) -> FsResu
             url: start_url,
             rel_prefix,
             child_depth,
-            is_prefix_jump,
+            prefix_jump,
         }],
         active: None,
         include: Some(include_matcher),

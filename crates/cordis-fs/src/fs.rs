@@ -4742,4 +4742,166 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[cfg(all(feature = "local", unix))]
+    #[tokio::test]
+    async fn glob_prefix_jump_enforces_symlink_and_mount_boundaries() {
+        use std::os::unix::fs::symlink;
+
+        let unique = format!(
+            "cordis-fs-glob-prefix-jump-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let raw_root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(raw_root.join("allowed/real_dir/sub")).unwrap();
+        std::fs::create_dir_all(raw_root.join("secret/sub")).unwrap();
+        let root = std::fs::canonicalize(&raw_root).unwrap();
+        let allowed_dir = root.join("allowed");
+        let secret_dir = root.join("secret");
+
+        std::fs::write(allowed_dir.join("real_dir/sub/ok.txt"), "inside").unwrap();
+        std::fs::write(secret_dir.join("top.txt"), "secret-top").unwrap();
+        std::fs::write(secret_dir.join("sub/leak.txt"), "secret-sub").unwrap();
+
+        symlink("../secret", allowed_dir.join("escape_link")).unwrap();
+        symlink("real_dir", allowed_dir.join("internal_link")).unwrap();
+
+        let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+
+        // Mount scoped directly to allowed_url (no FsIntercept policy).
+        let mounted_fs = Fs::new();
+        let _mount_guard = mounted_fs
+            .mount(allowed_url.as_str(), Arc::new(crate::LocalFs::new()))
+            .unwrap();
+
+        // Mount at file: with FsIntercept restricted to allowed_url.
+        let policy_base = Fs::new();
+        let _file_guard = policy_base
+            .mount("file:", Arc::new(crate::LocalFs::new()))
+            .unwrap();
+        let scoped_fs = policy_base
+            .with_intercept(FsIntercept::allow(
+                allowed_url.as_str(),
+                FsPermissionSet::ALL,
+            ))
+            .unwrap();
+
+        // 1. Multi-segment external symlink prefix with follow_symlinks=false must not leak
+        //    either without FsIntercept or with FsIntercept.
+        for (label, fs_inst) in [
+            ("without intercept", &mounted_fs),
+            ("with intercept", &scoped_fs),
+        ] {
+            let items: Vec<_> = fs_inst
+                .glob(
+                    allowed_url.clone(),
+                    GlobOptions {
+                        follow_symlinks: false,
+                        ..GlobOptions::pattern("escape_link/sub/*.txt")
+                    },
+                )
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                items.is_empty(),
+                "expected empty result for escape_link/sub/*.txt ({label}), got {items:?}"
+            );
+        }
+
+        // 2. Multi-segment internal symlink prefix with follow_symlinks=false must not traverse
+        //    the intermediate symlink either without FsIntercept or with FsIntercept.
+        for (label, fs_inst) in [
+            ("without intercept", &mounted_fs),
+            ("with intercept", &scoped_fs),
+        ] {
+            let items: Vec<_> = fs_inst
+                .glob(
+                    allowed_url.clone(),
+                    GlobOptions {
+                        follow_symlinks: false,
+                        ..GlobOptions::pattern("internal_link/sub/*.txt")
+                    },
+                )
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                items.is_empty(),
+                "expected empty result for internal_link/sub/*.txt ({label}), got {items:?}"
+            );
+        }
+
+        // 3. Single-segment external symlink prefix with follow_symlinks=true must enforce
+        //    mount boundary even without FsIntercept (InvalidPath) and policy with FsIntercept (InterceptDenied).
+        let items_mount_escape: Vec<_> = mounted_fs
+            .glob(
+                allowed_url.clone(),
+                GlobOptions {
+                    follow_symlinks: true,
+                    ..GlobOptions::pattern("escape_link/*.txt")
+                },
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            items_mount_escape
+                .iter()
+                .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::InvalidPath)),
+            "expected InvalidPath on cross-mount symlink prefix jump without intercept, got {items_mount_escape:?}"
+        );
+
+        let items_policy_escape: Vec<_> = scoped_fs
+            .glob(
+                allowed_url.clone(),
+                GlobOptions {
+                    follow_symlinks: true,
+                    ..GlobOptions::pattern("escape_link/*.txt")
+                },
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            items_policy_escape
+                .iter()
+                .any(|r| matches!(r, Err(e) if e.code == FsErrorCode::InterceptDenied)),
+            "expected InterceptDenied on policy-escaping symlink prefix jump, got {items_policy_escape:?}"
+        );
+
+        // 4. Valid internal static multi-segment prefix continues to match expected files.
+        for follow in [false, true] {
+            for (label, fs_inst) in [
+                ("without intercept", &mounted_fs),
+                ("with intercept", &scoped_fs),
+            ] {
+                let entries: Vec<_> = fs_inst
+                    .glob(
+                        allowed_url.clone(),
+                        GlobOptions {
+                            follow_symlinks: follow,
+                            ..GlobOptions::pattern("real_dir/sub/*.txt")
+                        },
+                    )
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .map(|r| r.expect("valid static prefix should succeed").relative_path)
+                    .collect();
+                assert_eq!(
+                    entries,
+                    vec!["real_dir/sub/ok.txt"],
+                    "expected match for real_dir/sub/*.txt (follow={follow}, {label})"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
