@@ -6,7 +6,7 @@ use std::time::Duration;
 use cordis_core::integrity::{MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey};
 use cordis_fs::{Fs, PathInput, WatchOptions, Watcher};
 use cordis_logger::Logger;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -15,11 +15,11 @@ use super::compile::{build_all_plugins_with_signing, build_single_plugin_with_si
 use super::hmr::DevHmrServer;
 use super::types::{
     BuildError, BuildRunOptions, PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild,
-    canonicalize_best_effort, load_plugin_builds_from_file,
+    default_build_concurrency, load_plugin_builds_from_file,
 };
 use super::watch::{SourceWatchIndex, try_source_watch_filter_for_preset};
 use crate::cli::DevOptions;
-use crate::integrity_cli::load_secret_key;
+use crate::integrity_cli::{load_secret_key, load_secret_key_async};
 use crate::runtime::build_logger;
 use crate::worker::{
     NativeRuntime, SHORTCUT_HELP_HINT, ShortcutCommand, clear_terminal, format_shortcut_help,
@@ -68,6 +68,7 @@ pub struct DevWatchCoordinator {
     index: SourceWatchIndex,
     debounce: Duration,
     signing_key: Option<Arc<MlDsa65SecretKey>>,
+    build_semaphore: Arc<Semaphore>,
     watches: Vec<ActiveSourceWatch>,
     change_rx: mpsc::UnboundedReceiver<PathBuf>,
     change_tx: mpsc::UnboundedSender<PathBuf>,
@@ -88,7 +89,7 @@ impl DevWatchCoordinator {
         specs: Vec<ResolvedPluginBuild>,
         debounce: Duration,
     ) -> Result<Self, BuildError> {
-        Self::start_with_signing(fs, specs, debounce, None)
+        Self::start_with_signing_and_jobs(fs, specs, debounce, None, None)
     }
 
     /// Attaches source watchers and signs every rebuilt `.wasm` artifact atomically when
@@ -99,6 +100,21 @@ impl DevWatchCoordinator {
         debounce: Duration,
         signing_key: Option<Arc<MlDsa65SecretKey>>,
     ) -> Result<Self, BuildError> {
+        Self::start_with_signing_and_jobs(fs, specs, debounce, signing_key, None)
+    }
+
+    /// Attaches source watchers, signs every rebuilt `.wasm` artifact atomically when
+    /// `signing_key` is provided, and bounds concurrent compiler subprocesses to `jobs`
+    /// (defaulting to `default_build_concurrency().max(1)`).
+    pub fn start_with_signing_and_jobs(
+        fs: &Fs,
+        specs: Vec<ResolvedPluginBuild>,
+        debounce: Duration,
+        signing_key: Option<Arc<MlDsa65SecretKey>>,
+        jobs: Option<usize>,
+    ) -> Result<Self, BuildError> {
+        let concurrency = jobs.unwrap_or_else(default_build_concurrency).max(1);
+        let build_semaphore = Arc::new(Semaphore::new(concurrency));
         let index = SourceWatchIndex::from_specs(&specs);
         let (change_tx, change_rx) = mpsc::unbounded_channel();
         let (build_done_tx, build_done_rx) = mpsc::unbounded_channel();
@@ -198,6 +214,7 @@ impl DevWatchCoordinator {
             index,
             debounce,
             signing_key,
+            build_semaphore,
             watches,
             change_rx,
             change_tx,
@@ -280,7 +297,7 @@ impl DevWatchCoordinator {
             tokio::select! {
                 maybe_path = self.change_rx.recv() => {
                     if let Some(raw_path) = maybe_path {
-                        self.handle_changed_path(raw_path, logger);
+                        self.handle_changed_path(raw_path, logger).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
@@ -303,10 +320,12 @@ impl DevWatchCoordinator {
         }
     }
 
-    fn handle_changed_path(&mut self, raw_path: PathBuf, logger: &Logger) {
+    async fn handle_changed_path(&mut self, raw_path: PathBuf, logger: &Logger) {
         let mut plugin_indices = self.index.resolve_plugins(&raw_path);
         if plugin_indices.is_empty() {
-            let canonical = canonicalize_best_effort(&raw_path);
+            let canonical = tokio::fs::canonicalize(&raw_path)
+                .await
+                .unwrap_or_else(|_| raw_path.clone());
             if canonical != raw_path {
                 plugin_indices = self.index.resolve_plugins(&canonical);
             }
@@ -382,7 +401,11 @@ impl DevWatchCoordinator {
 
         let done_tx = self.build_done_tx.clone();
         let signing_key = self.signing_key.clone();
+        let semaphore = Arc::clone(&self.build_semaphore);
         let handle = tokio::spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
             let outcome = build_single_plugin_with_signing(&spec, signing_key.as_deref()).await;
             let _ = done_tx.send((plugin_idx, generation, outcome));
         });
@@ -498,6 +521,43 @@ pub fn resolve_dev_signing_session(
     Ok((None, Vec::new()))
 }
 
+async fn resolve_dev_signing_session_async(
+    options: &DevOptions,
+    logger: &Logger,
+) -> Result<(Option<Arc<MlDsa65SecretKey>>, Vec<MlDsa65PublicKey>), BuildError> {
+    if let Some(ref key_path) = options.sign_key {
+        let sk = load_secret_key_async(Path::new(key_path))
+            .await
+            .map_err(BuildError::Config)?;
+        return Ok((Some(Arc::new(sk)), Vec::new()));
+    }
+    if !options.config.allow_unsigned_wasm && options.config.trust_keys.is_empty() {
+        let keypair = tokio::task::spawn_blocking(MlDsa65Keypair::generate)
+            .await
+            .map_err(|err| {
+                BuildError::Io(format!(
+                    "ephemeral ML-DSA-65 dev keypair generation task panicked: {err}"
+                ))
+            })?
+            .map_err(|err| {
+                BuildError::Io(format!(
+                    "failed to generate ephemeral ML-DSA-65 dev keypair: {err}"
+                ))
+            })?;
+        logger.info(vec![
+            format!(
+                "ephemeral ML-DSA-65 dev signing enabled for this session (key_id: {}, in-memory only; production runs require `cordis keygen`, `cordis build --sign-key`, and `cordis run --trust-key`)",
+                keypair.public_key().key_id()
+            )
+            .into(),
+        ]);
+        let pk = keypair.public_key().clone();
+        let sk = keypair.secret_key().clone();
+        return Ok((Some(Arc::new(sk)), vec![pk]));
+    }
+    Ok((None, Vec::new()))
+}
+
 /// Executes `cordis dev [path]`:
 /// 1. Loads and validates declared plugin builds and initializes ephemeral/explicit ML-DSA-65 signing.
 /// 2. Compiles (and signs) all declared source plugins initially.
@@ -511,7 +571,8 @@ pub async fn run_dev(
         build_logger(&options.config, true).map_err(|err| BuildError::Io(err.to_string()))?;
     let logger = logger_service.logger("dev");
 
-    let (signing_key, extra_trust_keys) = resolve_dev_signing_session(&options, &logger)?;
+    let (signing_key, extra_trust_keys) =
+        resolve_dev_signing_session_async(&options, &logger).await?;
 
     let run_opts = BuildRunOptions {
         release: options.release,
@@ -577,11 +638,12 @@ pub async fn run_dev(
             .await
             .map_err(|err| BuildError::Io(err.to_string()))?;
 
-    let mut coordinator = match DevWatchCoordinator::start_with_signing(
+    let mut coordinator = match DevWatchCoordinator::start_with_signing_and_jobs(
         runtime.fs(),
         specs,
         Duration::from_millis(options.debounce_ms),
         signing_key,
+        options.jobs,
     ) {
         Ok(coordinator) => coordinator,
         Err(err) => {

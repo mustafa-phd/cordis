@@ -469,7 +469,6 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "cordis-fs",
- "cordis-server",
  "cordis-wasm-host",
  "futures-util",
  "ntex",

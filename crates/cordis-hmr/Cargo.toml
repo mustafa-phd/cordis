@@ -18,10 +18,9 @@ cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cordis-server = { path = "../cordis-server", default-features = false }
 futures-util = { workspace = true }
 ntex = { workspace = true, features = ["tokio"], optional = true }
-tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

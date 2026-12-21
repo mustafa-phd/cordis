@@ -14,7 +14,7 @@ use cordis_wasm_host::{
 use futures_util::future::join_all;
 use url::Url;
 
-use super::helpers::{boot_concurrency, canonicalize_best_effort};
+use super::helpers::boot_concurrency;
 use super::runtime::{
     DirWatchEntry, NativeRuntime, WATCH_DEBOUNCE, WasmReloadOutcome, WasmReloadSuccess,
     WatchedWasmPlugin,
@@ -285,7 +285,7 @@ impl NativeRuntime {
         logger.info(vec![
             format!("reloaded config {}", self.include.url()).into(),
         ]);
-        self.sync_declarative_wasm_watches(logger);
+        self.sync_declarative_wasm_watches(logger).await;
         true
     }
 
@@ -334,14 +334,32 @@ impl NativeRuntime {
         }
     }
 
-    pub(super) fn sync_declarative_wasm_watches(&mut self, logger: &Logger) {
+    pub(super) async fn sync_declarative_wasm_watches(&mut self, logger: &Logger) {
         let active = self.include.wasm_plugins().all();
         let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(active.len());
 
         for plugin in active {
-            let canonical = canonicalize_best_effort(&plugin.path);
-            active_paths.insert(canonical.clone());
             let comp_id = plugin.component.id();
+            if let Some(&prev_id) = self.synced_include_components.get(&plugin.path) {
+                let canonical = plugin.path;
+                active_paths.insert(canonical.clone());
+                if prev_id != comp_id {
+                    self.watch_wasm_plugin(
+                        &canonical,
+                        plugin.component,
+                        plugin.manifest,
+                        plugin.observer,
+                        logger,
+                    );
+                    self.synced_include_components.insert(canonical, comp_id);
+                }
+                continue;
+            }
+
+            let canonical = tokio::fs::canonicalize(&plugin.path)
+                .await
+                .unwrap_or_else(|_| plugin.path.clone());
+            active_paths.insert(canonical.clone());
             let needs_update = self
                 .synced_include_components
                 .get(&canonical)

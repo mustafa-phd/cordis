@@ -529,7 +529,7 @@ impl NativeRuntime {
             runtime.wasm_change_rx = Some(wasm_change_rx);
 
             runtime.register_preloaded_wasm_watches(logger);
-            runtime.sync_declarative_wasm_watches(logger);
+            runtime.sync_declarative_wasm_watches(logger).await;
         }
 
         Ok(runtime)
