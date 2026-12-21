@@ -1,8 +1,8 @@
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
 use cordis_core::lock::lock;
 use cordis_core::{Context, CoreError, EventKey, EventOptions, ValidationError};
@@ -30,17 +30,15 @@ pub(super) fn register_default_dispatcher(
             let state = Arc::clone(&state);
             Box::pin(async move {
                 let (snapshot_version, dispatch) = state.http_dispatch_candidates(&payload.req);
-                let response = match run_http_routes(
-                    Arc::clone(&state),
-                    Arc::clone(&dispatch),
-                    0,
-                    false,
-                    payload.req.clone(),
-                    payload.res.clone(),
-                    next,
-                )
-                .await
-                {
+                let dispatch_ctx = Arc::new(RouteDispatchCtx {
+                    state: Arc::clone(&state),
+                    dispatch: Arc::clone(&dispatch),
+                    req: payload.req.clone(),
+                    res: payload.res.clone(),
+                    outer_next: next,
+                    terminal_next: OnceLock::new(),
+                });
+                let response = match run_http_routes_inner(dispatch_ctx, 0, false).await {
                     Ok(r) => r,
                     Err(err) => return Ok(Err(err)),
                 };
@@ -177,33 +175,93 @@ pub(super) fn register_default_dispatcher(
     Ok(())
 }
 
-fn run_http_routes(
+struct RouteDispatchCtx {
     state: Arc<ServerState>,
     dispatch: Arc<HttpDispatchCandidates>,
-    index: usize,
-    head_fallback: bool,
     req: Request,
     res: Response,
     outer_next: RequestCascadeNext,
+    terminal_next: OnceLock<RouteNext>,
+}
+
+impl RouteDispatchCtx {
+    fn terminal_next(&self) -> RouteNext {
+        Arc::clone(self.terminal_next.get_or_init(|| {
+            let outer = Arc::clone(&self.outer_next);
+            Arc::new(move || {
+                let outer = Arc::clone(&outer);
+                Box::pin(async move {
+                    let inner_res = outer().await.map_err(ServerError::from)?;
+                    inner_res?;
+                    Ok(None)
+                })
+            })
+        }))
+    }
+}
+
+fn has_remaining_route_candidate(
+    dispatch: &HttpDispatchCandidates,
+    req_method: &str,
+    start_index: usize,
+    head_fallback: bool,
+    is_head: bool,
+) -> bool {
+    let candidates = &dispatch.candidates;
+    for candidate in &candidates[start_index..] {
+        let method = candidate.route.method();
+        let method_matches = if head_fallback {
+            method == "get"
+        } else {
+            method == "all" || req_method.eq_ignore_ascii_case(method)
+        };
+        if method_matches {
+            return true;
+        }
+    }
+    if !head_fallback && is_head {
+        for candidate in candidates {
+            if candidate.route.method() == "get" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn run_http_routes(
+    ctx: Arc<RouteDispatchCtx>,
+    index: usize,
+    head_fallback: bool,
 ) -> BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>> {
-    Box::pin(async move {
-        for i in index..dispatch.candidates.len() {
-            let candidate = &dispatch.candidates[i];
-            let route = Arc::clone(&candidate.route);
+    Box::pin(run_http_routes_inner(ctx, index, head_fallback))
+}
+
+async fn run_http_routes_inner(
+    ctx: Arc<RouteDispatchCtx>,
+    mut index: usize,
+    mut head_fallback: bool,
+) -> Result<Option<HttpResponseData>, ServerError> {
+    let is_head = ctx.req.method().eq_ignore_ascii_case("HEAD");
+    loop {
+        let len = ctx.dispatch.candidates.len();
+        for i in index..len {
+            let candidate = &ctx.dispatch.candidates[i];
+            let route = &candidate.route;
             let method = route.method();
             let method_matches = if head_fallback {
                 method == "get"
             } else {
-                method == "all" || req.method().eq_ignore_ascii_case(method)
+                method == "all" || ctx.req.method().eq_ignore_ascii_case(method)
             };
             if !method_matches {
                 continue;
             }
-            let accepted = match dispatch.checked.get(i) {
+            let accepted = match ctx.dispatch.checked.get(i) {
                 Some(cached) => cached,
                 None => {
-                    let ok = state.check_dispatch_candidate(&req, candidate);
-                    dispatch.checked.record(i, ok);
+                    let ok = ctx.state.check_dispatch_candidate(&ctx.req, candidate);
+                    ctx.dispatch.checked.record(i, ok);
                     ok
                 }
             };
@@ -211,20 +269,20 @@ fn run_http_routes(
                 continue;
             }
             let params = lock(&candidate.params).take().unwrap_or_default();
-            let matched = req.with_match(params, route.options().body_limit);
+            let matched = ctx.req.with_match(params, route.options().body_limit);
             if let Some(ref comp) = route.options().compression {
-                res.apply_compression_override(comp);
+                ctx.res.apply_compression_override(comp);
             }
-            res.set_matched_route(Arc::clone(&route.descriptor));
-            res.set_matched_hooks(route.hooks.clone());
+            ctx.res.set_matched_route(Arc::clone(&route.descriptor));
+            ctx.res.set_matched_hooks(route.hooks.clone());
 
             // 1. Scoped `pre_handler` lifecycle hooks (outer-to-inner; can short-circuit).
             if let Some(ref hooks) = route.hooks {
                 for hook in &hooks.pre_handler {
-                    if let Some(resp_data) = hook(matched.clone(), res.clone()).await? {
+                    if let Some(resp_data) = hook(matched.clone(), ctx.res.clone()).await? {
                         return Ok(Some(resp_data));
                     }
-                    if res.claimed() {
+                    if ctx.res.claimed() {
                         return Ok(None);
                     }
                 }
@@ -251,35 +309,37 @@ fn run_http_routes(
                 }
             }
 
-            let next_state = Arc::clone(&state);
-            let next_dispatch = Arc::clone(&dispatch);
-            let next_req = req.clone();
-            let next_res = res.clone();
-            let next_outer = Arc::clone(&outer_next);
-            let route_next: RouteNext = Arc::new(move || {
-                run_http_routes(
-                    Arc::clone(&next_state),
-                    Arc::clone(&next_dispatch),
-                    i + 1,
-                    head_fallback,
-                    next_req.clone(),
-                    next_res.clone(),
-                    Arc::clone(&next_outer),
-                )
-            });
+            let route_next: RouteNext = if has_remaining_route_candidate(
+                &ctx.dispatch,
+                ctx.req.method(),
+                i + 1,
+                head_fallback,
+                is_head,
+            ) {
+                let next_ctx = Arc::clone(&ctx);
+                Arc::new(move || run_http_routes(Arc::clone(&next_ctx), i + 1, head_fallback))
+            } else {
+                ctx.terminal_next()
+            };
 
-            if !state.ctx.events().has_hooks(ServerRouteRequestEvent::NAME) {
-                return (route.callback)(matched, res, route_next).await;
+            if !ctx
+                .state
+                .ctx
+                .events()
+                .has_hooks(ServerRouteRequestEvent::NAME)
+            {
+                return (route.callback)(matched, ctx.res.clone(), route_next).await;
             }
 
             let rr_payload = Arc::new(ServerRouteRequestPayload {
                 req: matched.clone(),
-                res: res.clone(),
+                res: ctx.res.clone(),
                 route: Arc::clone(&route.descriptor),
             });
             let callback = Arc::clone(&route.callback);
-            let res_for_cb = res.clone();
-            let result = state
+            let res_for_cb = ctx.res.clone();
+            let result = ctx
+                .state
                 .ctx
                 .events()
                 .cascade_async::<ServerRouteRequestEvent, _>(rr_payload, move || {
@@ -293,14 +353,16 @@ fn run_http_routes(
             return result;
         }
 
-        if !head_fallback && req.method().eq_ignore_ascii_case("HEAD") {
-            return run_http_routes(state, dispatch, 0, true, req, res, outer_next).await;
+        if !head_fallback && is_head {
+            index = 0;
+            head_fallback = true;
+            continue;
         }
 
-        let inner_res = outer_next().await.map_err(ServerError::from)?;
+        let inner_res = (ctx.outer_next)().await.map_err(ServerError::from)?;
         inner_res?;
-        Ok(None)
-    })
+        return Ok(None);
+    }
 }
 
 pub(super) fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {

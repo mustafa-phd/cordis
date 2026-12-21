@@ -70,12 +70,88 @@ impl QueryIndexEntry {
     }
 }
 
+/// Maximum upfront buffer capacity pre-allocated from a client-supplied `Content-Length` header
+/// when accumulating multi-chunk request streams (1 MiB).
+const MAX_BODY_PREALLOC_BYTES: usize = 1024 * 1024;
+
+pub(super) fn bytes_to_utf8_lossy_owned(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+async fn collect_byte_stream_shared(
+    mut stream: BoxByteStream,
+    prealloc_hint: usize,
+) -> Result<Bytes, ServerError> {
+    let mut first: Option<Bytes> = None;
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        if chunk.is_empty() {
+            continue;
+        }
+        match first {
+            None => {
+                first = Some(chunk);
+            }
+            Some(first_chunk) => {
+                let cap = prealloc_hint.max(first_chunk.len().saturating_add(chunk.len()));
+                let mut out = Vec::with_capacity(cap);
+                out.extend_from_slice(&first_chunk);
+                out.extend_from_slice(&chunk);
+                while let Some(next_res) = stream.next().await {
+                    let next_chunk = next_res?;
+                    if !next_chunk.is_empty() {
+                        out.extend_from_slice(&next_chunk);
+                    }
+                }
+                return Ok(Bytes::from(out));
+            }
+        }
+    }
+    Ok(first.unwrap_or_default())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn collect_chunk_stream_shared(
+    mut stream: BoxChunkStream,
+    prealloc_hint: usize,
+) -> Result<Bytes, ServerError> {
+    let mut first: Option<BodyChunk> = None;
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        if chunk.is_empty() {
+            continue;
+        }
+        match first {
+            None => {
+                first = Some(chunk);
+            }
+            Some(first_chunk) => {
+                let cap = prealloc_hint.max(first_chunk.len().saturating_add(chunk.len()));
+                let mut out = Vec::with_capacity(cap);
+                out.extend_from_slice(first_chunk.as_slice());
+                out.extend_from_slice(chunk.as_slice());
+                while let Some(next_res) = stream.next().await {
+                    let next_chunk = next_res?;
+                    if !next_chunk.is_empty() {
+                        out.extend_from_slice(next_chunk.as_slice());
+                    }
+                }
+                return Ok(Bytes::from(out));
+            }
+        }
+    }
+    Ok(first.map_or_else(Bytes::new, BodyChunk::into_bytes))
+}
+
 struct RequestInner {
     id: String,
     remote_addr: Option<String>,
     url: String,
     method: String,
-    path: String,
+    path_len: usize,
     query: OnceLock<Vec<(String, String)>>,
     query_index: OnceLock<HashMap<String, QueryIndexEntry>>,
     headers: RwLock<Headers>,
@@ -180,17 +256,14 @@ impl Request {
         body_limit: BodyLimit,
     ) -> Self {
         let url = url.into();
-        let path = match url.split_once('?') {
-            Some((p, _)) => p.to_owned(),
-            None => url.clone(),
-        };
+        let path_len = url.find('?').unwrap_or(url.len());
         Self {
             inner: Arc::new(RequestInner {
                 id: generate_request_id(),
                 remote_addr: None,
                 url,
                 method: method.into().to_ascii_uppercase(),
-                path,
+                path_len,
                 query: OnceLock::new(),
                 query_index: OnceLock::new(),
                 headers: RwLock::new(headers),
@@ -271,14 +344,15 @@ impl Request {
     }
 
     /// Request pathname without query string.
+    #[inline]
     pub fn path(&self) -> &str {
-        &self.inner.path
+        &self.inner.url[..self.inner.path_len]
     }
 
     /// Returns the raw, unparsed query string without the leading `'?'` (empty if absent).
     #[inline]
     pub fn raw_query(&self) -> &str {
-        let prefix_len = self.inner.path.len();
+        let prefix_len = self.inner.path_len;
         if self.inner.url.as_bytes().get(prefix_len) == Some(&b'?') {
             &self.inner.url[prefix_len + 1..]
         } else {
@@ -617,25 +691,29 @@ impl Request {
         }
     }
 
+    fn body_prealloc_hint(&self, limit: Option<usize>) -> usize {
+        let content_length = self.with_headers(|h| {
+            h.get_cow("content-length")
+                .and_then(|cl| cl.trim().parse::<usize>().ok())
+        });
+        let Some(cl) = content_length else {
+            return 0;
+        };
+        let capped = match limit {
+            Some(max_bytes) => cl.min(max_bytes),
+            None => cl,
+        };
+        capped.min(MAX_BODY_PREALLOC_BYTES)
+    }
+
     /// Reads the entire request body as raw bytes while enforcing [`BodyLimit`] via both
     /// `Content-Length` pre-check and streaming byte counting.
     pub async fn bytes(&self) -> Result<Vec<u8>, ServerError> {
-        match self.take_body().await? {
-            IncomingBody::Empty => Ok(Vec::new()),
-            IncomingBody::Buffered(bytes) => Ok(bytes),
-            IncomingBody::Stream(mut stream) => {
-                let mut out = Vec::new();
-                while let Some(chunk_res) = stream.next().await {
-                    let chunk = chunk_res?;
-                    out.extend_from_slice(&chunk);
-                }
-                Ok(out)
-            }
-        }
+        self.take_bytes_shared().await.map(Vec::from)
     }
 
     /// Consumes the incoming request body as shared [`Bytes`], avoiding buffer copies when
-    /// the body is already cached in memory.
+    /// the body is already cached in memory or delivered as a single streamed chunk.
     async fn take_bytes_shared(&self) -> Result<Bytes, ServerError> {
         let limit = self.body_limit().effective_bytes();
 
@@ -661,32 +739,17 @@ impl Request {
                 Ok(bytes)
             }
             RequestBodyState::Stream(stream) => {
-                let mut limited = limit_byte_stream(stream, limit);
-                let mut out = Vec::new();
-                while let Some(chunk_res) = limited.next().await {
-                    let chunk = chunk_res?;
-                    out.extend_from_slice(&chunk);
-                }
-                Ok(Bytes::from(out))
+                let prealloc_hint = self.body_prealloc_hint(limit);
+                collect_byte_stream_shared(limit_byte_stream(stream, limit), prealloc_hint).await
             }
             RequestBodyState::Lazy(init) => {
-                let mut limited = limit_byte_stream(init(), limit);
-                let mut out = Vec::new();
-                while let Some(chunk_res) = limited.next().await {
-                    let chunk = chunk_res?;
-                    out.extend_from_slice(&chunk);
-                }
-                Ok(Bytes::from(out))
+                let prealloc_hint = self.body_prealloc_hint(limit);
+                collect_byte_stream_shared(limit_byte_stream(init(), limit), prealloc_hint).await
             }
             #[cfg(not(target_arch = "wasm32"))]
             RequestBodyState::NativeLazy(init) => {
-                let mut limited = limit_chunk_stream(init(), limit);
-                let mut out = Vec::new();
-                while let Some(chunk_res) = limited.next().await {
-                    let chunk = chunk_res?;
-                    out.extend_from_slice(chunk.as_slice());
-                }
-                Ok(Bytes::from(out))
+                let prealloc_hint = self.body_prealloc_hint(limit);
+                collect_chunk_stream_shared(limit_chunk_stream(init(), limit), prealloc_hint).await
             }
         }
     }
@@ -709,7 +772,7 @@ impl Request {
     /// Reads the request body as UTF-8 text, enforcing [`BodyLimit`].
     pub async fn text(&self) -> Result<String, ServerError> {
         let bytes = self.take_bytes_shared().await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes_to_utf8_lossy_owned(Vec::from(bytes)))
     }
 
     /// Reads and parses the request body as JSON ([`crate::http_util::JsonValue`]), enforcing

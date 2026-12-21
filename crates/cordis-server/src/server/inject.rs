@@ -336,7 +336,7 @@ async fn build_inject_response(
                     apply_compression_headers(&mut headers, encoding);
                     FinalizedBody::Bytes(compressed)
                 }
-                Err(_) => FinalizedBody::Bytes(raw_bytes.to_vec()),
+                Err(_) => FinalizedBody::Bytes(Vec::from(raw_bytes)),
             }
         }
         (FinalizedBody::Stream(stream), Some(encoding)) => {

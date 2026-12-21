@@ -69,6 +69,13 @@ impl Headers {
         Self::default()
     }
 
+    /// Creates an empty [`Headers`] map with at least the specified capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity),
+        }
+    }
+
     /// Creates a [`Headers`] map from an iterator of `(name, value)` pairs.
     pub fn from_pairs<I, K, V>(iter: I) -> Self
     where
@@ -76,7 +83,8 @@ impl Headers {
         K: Into<String>,
         V: Into<String>,
     {
-        let mut h = Self::new();
+        let iter = iter.into_iter();
+        let mut h = Self::with_capacity(iter.size_hint().0);
         for (k, v) in iter {
             h.append(k, v);
         }
@@ -99,6 +107,26 @@ impl Headers {
             Some(existing) => existing.push(value),
             None => {
                 self.entries.insert(lower, HeaderValues::One(value));
+            }
+        }
+    }
+
+    /// Appends a `(name, value)` entry where `lower_name` is already ASCII-lowercase
+    /// (for example `ntex::http::header::HeaderName::as_str()`).
+    ///
+    /// Avoids allocating a duplicate key `String` when appending to an existing header entry.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn append_lowercase(&mut self, lower_name: &str, value: impl Into<String>) {
+        debug_assert!(
+            !lower_name.bytes().any(|b| b.is_ascii_uppercase()),
+            "append_lowercase requires an already ASCII-lowercase header name"
+        );
+        let value = value.into();
+        match self.entries.get_mut(lower_name) {
+            Some(existing) => existing.push(value),
+            None => {
+                self.entries
+                    .insert(lower_name.to_owned(), HeaderValues::One(value));
             }
         }
     }
