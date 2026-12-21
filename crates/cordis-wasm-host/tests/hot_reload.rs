@@ -435,10 +435,11 @@ async fn cycle_safe_reload_rejects_circular_dependencies_and_preserves_live_fibe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compile_file_with_manifest_if_changed_async_prechecks_digest_before_sig_and_compile() {
+async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_skipping_compile() {
     use cordis_core::integrity::{Blake3Hash, MlDsa65Keypair, blake3_hash};
     use cordis_wasm_host::{
         WasmHostError, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustStore,
+        sign_manifest_ml_dsa_65_signature,
     };
 
     let pid = std::process::id();
@@ -480,22 +481,60 @@ async fn compile_file_with_manifest_if_changed_async_prechecks_digest_before_sig
     assert_eq!(initial.digest(), v1_digest);
     assert_eq!(loader.cached_component_count(), 1);
 
-    // 2. Evict cache AND delete .wasm.sig -> matching non-zero digest must return Ok(None)
-    //    without reading .wasm.sig, running ML-DSA-65, or invoking Cranelift JIT.
+    // 2. Evict cache while keeping valid .wasm.sig -> matching non-zero digest verifies trust
+    //    and returns Ok(None) WITHOUT invoking Cranelift JIT compilation.
     loader.clear_component_cache();
     assert_eq!(loader.cached_component_count(), 0);
-    std::fs::remove_file(&sig_path).unwrap();
     let ledger_before = loader.ledger_len();
 
     let skipped = loader
         .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
         .await
-        .expect("unchanged digest must skip before reading .wasm.sig");
+        .expect("unchanged verified digest must skip Cranelift JIT compilation");
     assert!(skipped.is_none());
     assert_eq!(loader.cached_component_count(), 0);
     assert_eq!(loader.ledger_len(), ledger_before);
 
-    // 3. Forced compile (skip_if_digest = None) must fail closed on missing .wasm.sig.
+    // 3. Revoked signing key with unchanged .wasm digest MUST fail closed with UntrustedKey
+    //    instead of returning Ok(None).
+    let revoked_loader = WasmPluginLoader::with_defaults().unwrap();
+    let revoked_err = revoked_loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+        .await
+        .err()
+        .expect("revoked key must fail closed even when digest is unchanged");
+    assert!(matches!(revoked_err, WasmHostError::UntrustedKey { .. }));
+    assert_eq!(revoked_loader.cached_component_count(), 0);
+
+    // 4. Revoked inline manifest signature key with unchanged digest MUST also fail closed.
+    let inline_base = WasmPluginManifest::new("precheck");
+    let inline_sig =
+        sign_manifest_ml_dsa_65_signature(kp.secret_key(), &v1_bytes, &inline_base).unwrap();
+    let inline_manifest = inline_base.with_signature(inline_sig);
+    let inline_revoked_err = revoked_loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &inline_manifest, Some(v1_digest))
+        .await
+        .err()
+        .expect("revoked inline manifest key must fail closed even when digest is unchanged");
+    assert!(matches!(
+        inline_revoked_err,
+        WasmHostError::IntegrityMismatch { .. }
+    ));
+
+    // 5. Deleted .wasm.sig with unchanged .wasm digest MUST fail closed with MissingSignature.
+    std::fs::remove_file(&sig_path).unwrap();
+    let missing_unchanged_err = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+        .await
+        .err()
+        .expect("missing .wasm.sig must fail closed even when digest is unchanged");
+    assert!(matches!(
+        missing_unchanged_err,
+        WasmHostError::MissingSignature { .. }
+    ));
+    assert_eq!(loader.cached_component_count(), 0);
+
+    // 6. Forced compile (skip_if_digest = None) also fails closed on missing .wasm.sig.
     let missing_err = loader
         .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, None)
         .await
@@ -517,7 +556,7 @@ async fn compile_file_with_manifest_if_changed_async_prechecks_digest_before_sig
     assert_eq!(forced.digest(), v1_digest);
     assert_eq!(loader.cached_component_count(), 1);
 
-    // 4. Changed .wasm fails closed when .wasm.sig is stale/invalid or missing under Strict.
+    // 7. Changed .wasm fails closed when .wasm.sig is stale/invalid or missing under Strict.
     let v2_payload = encode_postcard(&PluginVersion {
         version: "v2".to_owned(),
         build: 2,

@@ -392,12 +392,11 @@ async fn strict_debounced_reload_skips_unchanged_without_sig_or_compile_and_enfo
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // 1. Evict cache and delete `.wasm.sig`, then rewrite identical v1 bytes to trigger
-    //    debounced `flush_pending` (`skip_unchanged = true`). Must skip without reading
-    //    `.wasm.sig`, running ML-DSA-65, or compiling.
+    // 1. Evict cache while keeping valid `.wasm.sig`, then rewrite identical v1 bytes to trigger
+    //    debounced `flush_pending` (`skip_unchanged = true`). Must verify ML-DSA-65 trust and
+    //    skip Cranelift JIT compilation (`cached_component_count() == 0`).
     loader.clear_component_cache();
     assert_eq!(loader.cached_component_count(), 0);
-    std::fs::remove_file(&sig_path).unwrap();
     std::fs::write(&wasm_path, &v1_bytes).unwrap();
 
     let skipped_ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
@@ -412,6 +411,26 @@ async fn strict_debounced_reload_skips_unchanged_without_sig_or_compile_and_enfo
         }
         other => panic!("expected ReloadEvent::Skipped for unchanged artifact, got: {other:?}"),
     }
+    assert_eq!(loader.cached_component_count(), 0);
+    assert_eq!(hmr.reloaded_count(), 0);
+
+    // 1b. Deleting `.wasm.sig` with unchanged v1 bytes MUST fail closed on debounced reload
+    //     rather than skipping trust verification.
+    std::fs::remove_file(&sig_path).unwrap();
+    std::fs::write(&wasm_path, &v1_bytes).unwrap();
+
+    let missing_sig_ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for missing-sidecar debounced reload failure")
+        .expect("event channel closed")
+        .event;
+    assert!(
+        matches!(
+            &missing_sig_ev,
+            ReloadEvent::Failed { error, .. } if error.phase == ReloadErrorPhase::Compile
+        ),
+        "expected Compile failure when .wasm.sig is missing on unchanged bytes, got: {missing_sig_ev:?}"
+    );
     assert_eq!(loader.cached_component_count(), 0);
     assert_eq!(hmr.reloaded_count(), 0);
 

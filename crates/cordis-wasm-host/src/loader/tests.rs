@@ -2,7 +2,7 @@ use super::cache::InFlightCompileGuard;
 use super::*;
 use crate::error::WasmHostError;
 use crate::limits::WasmResourceLimits;
-use crate::manifest::{WasmManifestSignature, WasmPluginManifest};
+use crate::manifest::WasmPluginManifest;
 use crate::signature::WasmTrustPolicy;
 use cordis_core::{Context, Inject, blake3_hash};
 use std::sync::atomic::Ordering;
@@ -89,22 +89,17 @@ fn component_lru_cache_evicts_least_recently_used_and_supports_remove_and_clear(
 
 #[test]
 fn default_loader_verifies_inline_ml_dsa_65_manifest_signature_without_custom_verifier() {
-    use crate::signature::WASM_SIGNATURE_CONTEXT;
+    use crate::signature::sign_manifest_ml_dsa_65_signature;
     use cordis_core::integrity::MlDsa65Keypair;
 
     let kp = MlDsa65Keypair::generate().unwrap();
     let wasm_bytes = minimal_component_bytes(7);
-    let digest = blake3_hash(&wasm_bytes);
-    let sig = kp
-        .secret_key()
-        .sign(digest.as_bytes(), WASM_SIGNATURE_CONTEXT)
-        .unwrap();
-    let manifest =
-        WasmPluginManifest::new("inline-signed-plugin").with_signature(WasmManifestSignature {
-            algorithm: "ml-dsa-65".to_owned(),
-            public_key: kp.public_key().to_bytes().to_vec(),
-            signature: sig.as_bytes().to_vec(),
-        });
+    let base_manifest = WasmPluginManifest::new("inline-signed-plugin")
+        .with_inject(["logger"])
+        .with_allowed_events(["ping"]);
+    let sig =
+        sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_bytes, &base_manifest).unwrap();
+    let manifest = base_manifest.with_signature(sig);
 
     // Loader constructed via `WasmPluginLoader::new` with a trusted key (NO `with_signature_verifier`).
     let loader = WasmPluginLoader::new(WasmResourceLimits::default())
@@ -124,6 +119,21 @@ fn default_loader_verifies_inline_ml_dsa_65_manifest_signature_without_custom_ve
         .err()
         .expect("tampered bytes must fail inline ml-dsa-65 verification");
     assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
+
+    // Replaying the same signature under a different name or escalated capability must fail.
+    let mut renamed_manifest = manifest.clone();
+    renamed_manifest.name = "replayed-plugin".to_owned();
+    assert!(matches!(
+        loader.compile_bytes_with_manifest(&renamed_manifest, &wasm_bytes),
+        Err(WasmHostError::IntegrityMismatch { .. })
+    ));
+
+    let mut escalated_manifest = manifest.clone();
+    escalated_manifest.inject.insert("http".to_owned());
+    assert!(matches!(
+        loader.compile_bytes_with_manifest(&escalated_manifest, &wasm_bytes),
+        Err(WasmHostError::IntegrityMismatch { .. })
+    ));
 
     // Untrusted key under Strict policy must be rejected.
     let untrusted_loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap();
@@ -835,6 +845,166 @@ async fn loader_module_root_enforces_canonical_containment_in_sync_and_async_com
             ),
             "symlink inside module_root pointing to .so must be rejected as NativeAddonForbidden"
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature() {
+    use crate::signature::WasmSignatureEnvelope;
+    use cordis_core::integrity::MlDsa65Keypair;
+
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("cordis-wasm-sidecar-root-{pid}"));
+    let _ = std::fs::remove_dir_all(&base);
+    let root_dir = base.join("workspace");
+    let outside_dir = base.join("outside");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let wasm_bytes = minimal_component_bytes(19);
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trusted_key(kp.public_key().clone())
+        .with_module_root(&root_dir);
+
+    // 1. Missing .wasm.sig inside module_root must still return MissingSignature (sync & async).
+    let missing_wasm = root_dir.join("missing.wasm");
+    std::fs::write(&missing_wasm, &wasm_bytes).unwrap();
+    let missing_manifest = WasmPluginManifest::new("missing");
+    assert!(matches!(
+        loader.compile_file(&missing_wasm),
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+    assert!(matches!(
+        loader.compile_file_async(&missing_wasm).await,
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+    assert!(matches!(
+        loader.compile_file_with_manifest(&missing_wasm, &missing_manifest),
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&missing_wasm, &missing_manifest)
+            .await,
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+
+    // 2. Valid in-root .wasm.sig succeeds (sync & async).
+    let valid_wasm = root_dir.join("valid.wasm");
+    let valid_sig = WasmSignatureEnvelope::sidecar_path_for(&valid_wasm);
+    std::fs::write(&valid_wasm, &wasm_bytes).unwrap();
+    let valid_env =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("valid".to_owned()))
+            .unwrap();
+    std::fs::write(&valid_sig, valid_env.to_postcard().unwrap()).unwrap();
+    loader
+        .compile_file(&valid_wasm)
+        .expect("in-root signed wasm must succeed sync");
+    loader
+        .compile_file_async(&valid_wasm)
+        .await
+        .expect("in-root signed wasm must succeed async");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // 3. Symlinked .wasm.sig escaping module_root -> CapabilityDenied (sync & async).
+        let escaped_wasm = root_dir.join("escaped.wasm");
+        std::fs::write(&escaped_wasm, &wasm_bytes).unwrap();
+        let outside_sig = outside_dir.join("escaped.wasm.sig");
+        let escaped_env =
+            WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("escaped".to_owned()))
+                .unwrap();
+        std::fs::write(&outside_sig, escaped_env.to_postcard().unwrap()).unwrap();
+        symlink(
+            &outside_sig,
+            WasmSignatureEnvelope::sidecar_path_for(&escaped_wasm),
+        )
+        .unwrap();
+
+        let escaped_manifest = WasmPluginManifest::new("escaped");
+        assert!(matches!(
+            loader.compile_file(&escaped_wasm),
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            loader.compile_file_async(&escaped_wasm).await,
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            loader.compile_file_with_manifest(&escaped_wasm, &escaped_manifest),
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            loader
+                .compile_file_with_manifest_async(&escaped_wasm, &escaped_manifest)
+                .await,
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+
+        // 4. Symlinked .wasm.sig inside module_root pointing to non-.wasm.sig target -> CapabilityDenied.
+        let bad_suffix_wasm = root_dir.join("bad-suffix.wasm");
+        std::fs::write(&bad_suffix_wasm, &wasm_bytes).unwrap();
+        let raw_target = root_dir.join("disguised.txt");
+        let bad_suffix_env = WasmSignatureEnvelope::sign(
+            kp.secret_key(),
+            &wasm_bytes,
+            Some("bad-suffix".to_owned()),
+        )
+        .unwrap();
+        std::fs::write(&raw_target, bad_suffix_env.to_postcard().unwrap()).unwrap();
+        symlink(
+            &raw_target,
+            WasmSignatureEnvelope::sidecar_path_for(&bad_suffix_wasm),
+        )
+        .unwrap();
+        assert!(matches!(
+            loader.compile_file(&bad_suffix_wasm),
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            loader.compile_file_async(&bad_suffix_wasm).await,
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+
+        // 5. Symlinked .wasm.sig pointing to module_root itself -> CapabilityDenied.
+        let root_link_wasm = root_dir.join("root-link.wasm");
+        std::fs::write(&root_link_wasm, &wasm_bytes).unwrap();
+        symlink(
+            &root_dir,
+            WasmSignatureEnvelope::sidecar_path_for(&root_link_wasm),
+        )
+        .unwrap();
+        assert!(matches!(
+            loader.compile_file(&root_link_wasm),
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            loader.compile_file_async(&root_link_wasm).await,
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+
+        // 6. Broken symlink .wasm.sig -> CapabilityDenied.
+        let broken_link_wasm = root_dir.join("broken-link.wasm");
+        std::fs::write(&broken_link_wasm, &wasm_bytes).unwrap();
+        symlink(
+            outside_dir.join("nonexistent.wasm.sig"),
+            WasmSignatureEnvelope::sidecar_path_for(&broken_link_wasm),
+        )
+        .unwrap();
+        assert!(matches!(
+            loader.compile_file(&broken_link_wasm),
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            loader.compile_file_async(&broken_link_wasm).await,
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
     }
 
     let _ = std::fs::remove_dir_all(&base);

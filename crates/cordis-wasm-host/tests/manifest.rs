@@ -49,7 +49,9 @@ fn make_sig_verifier(
     accept: bool,
 ) -> WasmSignatureVerifier {
     Arc::new(
-        move |_wasm_bytes: &[u8], signature: &WasmManifestSignature| {
+        move |_wasm_bytes: &[u8],
+              _manifest: &WasmPluginManifest,
+              signature: &WasmManifestSignature| {
             calls.fetch_add(1, Ordering::SeqCst);
             if !accept {
                 return Err("signature rejected by test verifier".to_owned());
