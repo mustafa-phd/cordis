@@ -1699,6 +1699,133 @@ pub fn build_event_forwarding_plugin_wasm(service_name: &str) -> Vec<u8> {
     wat::parse_str(&wat).expect("valid event-forwarding component WAT")
 }
 
+/// Builds a Component Model `.wasm` binary that subscribes to `topic` during `init`.
+/// In `on-event`:
+/// - If `payload.len() > 0 && payload[0] == 1`: executes `unreachable` (Wasmtime trap).
+/// - If `payload.len() > 0 && payload[0] == 2`: loops infinitely (OutOfFuel trap).
+/// - Otherwise: invokes `service::call(recorder_service, "record", payload)` and returns its result
+///   (allowing the host service to return `Ok` or `Err` for `GuestError` testing).
+pub fn build_subscribed_conditional_trap_plugin_wasm(
+    topic: &str,
+    recorder_service: &str,
+) -> Vec<u8> {
+    let topic_hex = escape_wat_bytes(topic.as_bytes());
+    let topic_len = topic.len();
+    let svc_hex = escape_wat_bytes(recorder_service.as_bytes());
+    let svc_len = recorder_service.len();
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/events@0.1.0" (instance $ev
+    (export "emit" (func (param "event-name" string) (param "payload" (list u8)) (result (result (error string)))))
+    (export "subscribe" (func (param "event-name" string) (result (result u64 (error string)))))
+    (export "unsubscribe" (func (param "subscription-id" u64) (result (result (error string)))))
+  ))
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+    (export "has-service" (func (param "service-name" string) (result bool)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $ev "subscribe" (func $ev_sub))
+  (core func $core_ev_sub (canon lower (func $ev_sub) (memory $memory) (realloc $realloc)))
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "ev_sub" (func $ev_sub (param i32 i32 i32)))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 64) "{topic_hex}")
+    (data (i32.const 192) "{svc_hex}")
+    (data (i32.const 320) "record")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (call $ev_sub (i32.const 64) (i32.const {topic_len}) (i32.const 512))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (if (i32.gt_u (local.get $payload_len) (i32.const 0))
+        (then
+          (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 1))
+            (then (unreachable))
+          )
+          (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 2))
+            (then
+              (loop $spin
+                (br $spin)
+              )
+            )
+          )
+        )
+      )
+      (call $svc_call
+        (i32.const 192) (i32.const {svc_len})
+        (i32.const 320) (i32.const 6)
+        (local.get $payload_ptr) (local.get $payload_len)
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "ev_sub" (func $core_ev_sub))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid subscribed conditional trap component WAT")
+}
+
 fn escape_wat_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for &b in bytes {

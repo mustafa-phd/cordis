@@ -1,15 +1,20 @@
 use crate::abi::{encode_postcard, WasmEventEnvelope};
 use crate::error::WasmHostError;
 use crate::limits::{StoreDropGuard, StoreDropTracker, WasmResourceLimits};
-use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, Inject, SyncMode};
+use crate::loader::WasmPluginObserver;
+use cordis_core::{
+    Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Inject, SyncMode,
+};
 use cordis_fs::{
     assert_location, resolve_path, DirEntry, Fs, StatOptions, WriteOptions, WriteSource,
 };
 use futures_util::future::BoxFuture;
+use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, OnceCell};
 use url::Url;
 use wasmtime::StoreLimits;
 
@@ -29,6 +34,215 @@ impl EventKey for WasmEvent {
     type Mode = SyncMode;
     type Payload = WasmEventEnvelope;
     type Output = ();
+}
+
+/// Internal shared event delivery envelope avoiding per-subscriber payload deep-copies.
+#[derive(Clone)]
+pub(crate) struct SharedWasmEvent {
+    pub(crate) event_name: Arc<str>,
+    pub(crate) payload: Arc<[u8]>,
+    pub(crate) hops: u8,
+}
+
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+static ROUTER_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const WASM_EVENT_ROUTER_SERVICE: &str = "__cordis_wasm_host::event_router";
+
+fn router_init_lock() -> &'static Mutex<()> {
+    ROUTER_INIT_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct TopicSubscriber {
+    ref_count: usize,
+    event_tx: mpsc::Sender<SharedWasmEvent>,
+    observer: Option<WasmPluginObserver>,
+}
+
+/// Per-root-context topic-indexed O(1) router for [`WasmEvent`] deliveries.
+///
+/// Attaches a single shared `"wasm:event"` listener on the root context, indexes
+/// subscribers by topic name in a `HashMap`, deduplicates duplicate topic
+/// subscriptions per plugin store, shares one `Arc<str>` + `Arc<[u8]>` event
+/// envelope across all matching subscribers, and prunes empty topic buckets on
+/// unsubscribe or fiber disposal.
+pub(crate) struct WasmEventRouter {
+    topics: RwLock<HashMap<String, HashMap<u64, TopicSubscriber>>>,
+    shared_listener: Mutex<Option<Disposable>>,
+}
+
+impl WasmEventRouter {
+    pub(crate) fn for_context(ctx: &Context) -> Result<Arc<Self>, String> {
+        let root = ctx.root();
+        if let Some(existing) = root.get_named::<Self>(WASM_EVENT_ROUTER_SERVICE) {
+            return Ok(existing.into_inner());
+        }
+
+        let _init_guard = router_init_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = root.get_named::<Self>(WASM_EVENT_ROUTER_SERVICE) {
+            return Ok(existing.into_inner());
+        }
+
+        let router = Arc::new(Self {
+            topics: RwLock::new(HashMap::new()),
+            shared_listener: Mutex::new(None),
+        });
+        let _ = root
+            .provide_named(WASM_EVENT_ROUTER_SERVICE, Arc::clone(&router))
+            .map_err(|err| err.to_string())?;
+        Ok(router)
+    }
+
+    fn ensure_listener(self: &Arc<Self>, root: &Context) -> Result<(), String> {
+        let mut slot = self
+            .shared_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            return Ok(());
+        }
+        let router_weak = Arc::downgrade(self);
+        let disposable = root
+            .events()
+            .on::<WasmEvent, _>(
+                move |env| {
+                    if let Some(router) = router_weak.upgrade() {
+                        router.dispatch(env);
+                    }
+                    Ok::<(), CoreError>(())
+                },
+                EventOptions::default(),
+            )
+            .map_err(|err| err.to_string())?;
+        *slot = Some(disposable);
+        Ok(())
+    }
+
+    fn dispatch(&self, env: &WasmEventEnvelope) {
+        let mut dropped_observers: Vec<WasmPluginObserver> = Vec::new();
+        {
+            let topics = self
+                .topics
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(bucket) = topics.get(&env.event_name) else {
+                return;
+            };
+            if bucket.is_empty() {
+                return;
+            }
+            let shared = SharedWasmEvent {
+                event_name: Arc::from(env.event_name.as_str()),
+                payload: Arc::from(env.payload.as_slice()),
+                hops: env.hops,
+            };
+            for sub in bucket.values() {
+                match sub.event_tx.try_send(shared.clone()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
+                        if let Some(observer) = &sub.observer {
+                            dropped_observers.push(observer.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Invoke observer drop callbacks outside the router lock to prevent deadlocks.
+        for observer in dropped_observers {
+            observer.record_dropped_event(&env.event_name);
+        }
+    }
+
+    fn subscribe(
+        self: &Arc<Self>,
+        root: &Context,
+        store_id: u64,
+        topic: &str,
+        event_tx: mpsc::Sender<SharedWasmEvent>,
+        observer: Option<WasmPluginObserver>,
+    ) -> Result<(), String> {
+        let mut topics = self
+            .topics
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_listener(root)?;
+        let bucket = topics.entry(topic.to_owned()).or_default();
+        match bucket.get_mut(&store_id) {
+            Some(existing) => {
+                existing.ref_count += 1;
+            }
+            None => {
+                bucket.insert(
+                    store_id,
+                    TopicSubscriber {
+                        ref_count: 1,
+                        event_tx,
+                        observer,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn unsubscribe(&self, store_id: u64, topic: &str) {
+        let detach_listener = {
+            let mut topics = self
+                .topics
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let remove_bucket = if let Some(bucket) = topics.get_mut(topic) {
+                let remove_sub = if let Some(sub) = bucket.get_mut(&store_id) {
+                    sub.ref_count = sub.ref_count.saturating_sub(1);
+                    sub.ref_count == 0
+                } else {
+                    false
+                };
+                if remove_sub {
+                    bucket.remove(&store_id);
+                }
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                topics.remove(topic);
+            }
+            if topics.is_empty() {
+                self.shared_listener
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+            } else {
+                None
+            }
+        };
+        if let Some(disposable) = detach_listener {
+            let _ = disposable.dispose_sync();
+        }
+    }
+
+    #[cfg(test)]
+    fn topic_count(&self) -> usize {
+        self.topics
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+impl Drop for WasmEventRouter {
+    fn drop(&mut self) {
+        if let Some(disposable) = self
+            .shared_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = disposable.dispose_sync();
+        }
+    }
 }
 
 /// Async handler callback for a binary RPC host service exposed to WASM plugins.
@@ -93,6 +307,7 @@ impl WasmRpcService {
 pub struct WasmFsScope {
     fs: Fs,
     root_url: Url,
+    canonical_root: Arc<OnceCell<Url>>,
 }
 
 impl WasmFsScope {
@@ -106,7 +321,11 @@ impl WasmFsScope {
         }
         let root_url = Url::parse(&normalized)
             .map_err(|err| WasmHostError::CapabilityDenied(err.to_string()))?;
-        Ok(Self { fs, root_url })
+        Ok(Self {
+            fs,
+            root_url,
+            canonical_root: Arc::new(OnceCell::new()),
+        })
     }
 
     /// Resolves a guest-supplied virtual path against `root_url` and rejects escapes.
@@ -129,9 +348,14 @@ impl WasmFsScope {
     /// outside the canonical sandbox root.
     pub async fn resolve_canonical(&self, virtual_path: &str) -> Result<Url, String> {
         let lexical_target = self.resolve_sandboxed(virtual_path)?;
-        let canonical_root = self.fs.realpath(self.root_url.clone()).await.map_err(|_| {
-            format!("access denied: virtual path {virtual_path:?} escapes sandbox root")
-        })?;
+        let canonical_root = self
+            .canonical_root
+            .get_or_try_init(|| async {
+                self.fs.realpath(self.root_url.clone()).await.map_err(|_| {
+                    format!("access denied: virtual path {virtual_path:?} escapes sandbox root")
+                })
+            })
+            .await?;
         let canonical_target = self.fs.realpath(lexical_target).await.map_err(|err| {
             format!(
                 "access denied: failed to resolve virtual path {virtual_path:?}: {}",
@@ -180,6 +404,7 @@ impl WasmFsScope {
 /// - Deterministic drop tracking via [`StoreDropGuard`]
 pub struct WasmStoreState {
     pub(crate) limits: StoreLimits,
+    store_id: u64,
     ctx: Context,
     inject: Inject,
     fs_scope: Option<WasmFsScope>,
@@ -188,25 +413,29 @@ pub struct WasmStoreState {
     max_subscriptions: usize,
     max_event_hops: u8,
     active_event_hops: u8,
-    event_tx: mpsc::Sender<WasmEventEnvelope>,
+    event_tx: mpsc::Sender<SharedWasmEvent>,
+    observer: Option<WasmPluginObserver>,
     next_sub_id: AtomicU64,
-    subscriptions: Mutex<HashMap<u64, (String, Disposable)>>,
+    subscriptions: Mutex<HashMap<u64, Disposable>>,
     _drop_guard: Option<StoreDropGuard>,
 }
 
 impl WasmStoreState {
     /// Creates a new [`WasmStoreState`] bound to a plugin's `Context` and `Inject`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ctx: Context,
         inject: Inject,
         limits: &WasmResourceLimits,
         fs_scope: Option<WasmFsScope>,
         allowed_events: Arc<HashSet<String>>,
-        event_tx: mpsc::Sender<WasmEventEnvelope>,
+        event_tx: mpsc::Sender<SharedWasmEvent>,
+        observer: Option<WasmPluginObserver>,
         drop_tracker: Option<&Arc<StoreDropTracker>>,
     ) -> Self {
         Self {
             limits: limits.build_store_limits(),
+            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             ctx,
             inject,
             fs_scope,
@@ -216,6 +445,7 @@ impl WasmStoreState {
             max_event_hops: limits.max_event_hops,
             active_event_hops: 0,
             event_tx,
+            observer,
             next_sub_id: AtomicU64::new(1),
             subscriptions: Mutex::new(HashMap::new()),
             _drop_guard: drop_tracker.map(StoreDropTracker::guard),
@@ -226,7 +456,7 @@ impl WasmStoreState {
         self.active_event_hops = hops;
     }
 
-    fn lock_subscriptions(&self) -> MutexGuard<'_, HashMap<u64, (String, Disposable)>> {
+    fn lock_subscriptions(&self) -> MutexGuard<'_, HashMap<u64, Disposable>> {
         self.subscriptions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -327,32 +557,67 @@ impl cordis::plugin::events::Host for WasmStoreState {
                 self.max_subscriptions
             ));
         }
+        let root = self.ctx.root();
+        let router = WasmEventRouter::for_context(&root)?;
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
-        let filter_name = event_name.clone();
-        let event_tx = self.event_tx.clone();
-        let disposable = self
-            .ctx
-            .events()
-            .on::<WasmEvent, _>(
-                move |env| {
-                    if env.event_name == filter_name {
-                        let _ = event_tx.try_send(env.clone());
+        let store_id = self.store_id;
+        router.subscribe(
+            &root,
+            store_id,
+            &event_name,
+            self.event_tx.clone(),
+            self.observer.clone(),
+        )?;
+
+        let topic = event_name;
+        let removed = Arc::new(AtomicBool::new(false));
+        let router_for_dispose = Arc::clone(&router);
+        let topic_for_dispose = topic.clone();
+        let removed_for_dispose = Arc::clone(&removed);
+        let disposable = match self.ctx.effect(
+            move || {
+                let router_for_dispose = Arc::clone(&router_for_dispose);
+                let topic_for_dispose = topic_for_dispose.clone();
+                let removed_for_dispose = Arc::clone(&removed_for_dispose);
+                Ok(EffectOutput::sync(move || {
+                    if !removed_for_dispose.swap(true, Ordering::AcqRel) {
+                        router_for_dispose.unsubscribe(store_id, &topic_for_dispose);
                     }
-                    Ok::<(), CoreError>(())
-                },
-                EventOptions::default(),
-            )
-            .map_err(|err| err.to_string())?;
-        self.lock_subscriptions()
-            .insert(id, (event_name, disposable));
+                    Ok(())
+                }))
+            },
+            Some("wasm:event:subscribe"),
+        ) {
+            Ok(disposable) => disposable,
+            Err(err) => {
+                if !removed.swap(true, Ordering::AcqRel) {
+                    router.unsubscribe(store_id, &topic);
+                }
+                return Err(err.to_string());
+            }
+        };
+
+        self.lock_subscriptions().insert(id, disposable);
         Ok(id)
     }
 
     async fn unsubscribe(&mut self, subscription_id: u64) -> Result<(), String> {
         let entry = self.lock_subscriptions().remove(&subscription_id);
         match entry {
-            Some((_, disposable)) => disposable.dispose_sync().map_err(|err| err.to_string()),
+            Some(disposable) => disposable.dispose_sync().map_err(|err| err.to_string()),
             None => Err(format!("unknown subscription id {subscription_id}")),
+        }
+    }
+}
+
+impl Drop for WasmStoreState {
+    fn drop(&mut self) {
+        let disposables: Vec<Disposable> = {
+            let mut subs = self.lock_subscriptions();
+            subs.drain().map(|(_, d)| d).collect()
+        };
+        for disposable in disposables {
+            let _ = disposable.dispose_sync();
         }
     }
 }
@@ -364,8 +629,34 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             .as_ref()
             .ok_or_else(|| "capability denied: virtual filesystem not granted".to_owned())?;
         let url = scope.resolve_canonical(&virtual_path).await?;
+        let stats = scope
+            .fs()
+            .stat(url.clone(), StatOptions::default())
+            .await
+            .map_err(|err| err.to_string())?;
+        let size_hint = usize::try_from(stats.size).map_err(|_| {
+            format!(
+                "payload size {} exceeds maximum allowed {} bytes",
+                stats.size, self.max_payload_bytes
+            )
+        })?;
+        self.check_payload_size(size_hint)?;
+
         let file = scope.fs().file(url).map_err(|err| err.to_string())?;
-        file.bytes(None).await.map_err(|err| err.to_string())
+        let mut stream = file.stream(None).map_err(|err| err.to_string())?;
+        let mut buf = Vec::with_capacity(size_hint.min(self.max_payload_bytes));
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| err.to_string())?;
+            let next_len = buf.len().checked_add(chunk.len()).ok_or_else(|| {
+                format!(
+                    "payload size exceeds maximum allowed {} bytes",
+                    self.max_payload_bytes
+                )
+            })?;
+            self.check_payload_size(next_len)?;
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
     }
 
     async fn write_file(&mut self, virtual_path: String, data: Vec<u8>) -> Result<(), String> {
@@ -415,5 +706,146 @@ impl cordis::plugin::fs::Host for WasmStoreState {
             })
             .collect();
         encode_postcard(&raw_entries).map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cordis_fs::{FsError, FsErrorCode, FsProvider, FsResult, RealpathResult, SupportedOps};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingRealpathFs {
+        realpath_calls: Arc<AtomicUsize>,
+        fail_root: Arc<AtomicBool>,
+    }
+
+    impl FsProvider for CountingRealpathFs {
+        fn supported_ops(&self) -> SupportedOps {
+            SupportedOps {
+                realpath: true,
+                ..SupportedOps::default()
+            }
+        }
+
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+            let calls = Arc::clone(&self.realpath_calls);
+            let fail_root = Arc::clone(&self.fail_root);
+            Box::pin(async move {
+                if url.as_str() == "counting:///sandbox/" {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if fail_root.load(Ordering::SeqCst) {
+                        return Err(FsError::new(
+                            FsErrorCode::NotFound,
+                            Some(url),
+                            "transient mount error",
+                        ));
+                    }
+                }
+                Ok(RealpathResult { url })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn wasm_fs_scope_caches_canonical_root_only_after_success() {
+        let root_realpath_calls = Arc::new(AtomicUsize::new(0));
+        let fail_root = Arc::new(AtomicBool::new(true));
+        let fs = Fs::new();
+        let _guard = fs
+            .mount(
+                "counting:",
+                Arc::new(CountingRealpathFs {
+                    realpath_calls: Arc::clone(&root_realpath_calls),
+                    fail_root: Arc::clone(&fail_root),
+                }),
+            )
+            .unwrap();
+
+        let scope = WasmFsScope::new(fs, Url::parse("counting:///sandbox/").unwrap()).unwrap();
+
+        // Transient failure must not poison the cache.
+        assert!(scope.resolve_canonical("a.txt").await.is_err());
+        assert_eq!(root_realpath_calls.load(Ordering::SeqCst), 1);
+
+        // Once the mount succeeds, subsequent calls reuse the cached canonical root.
+        fail_root.store(false, Ordering::SeqCst);
+        assert!(scope.resolve_canonical("a.txt").await.is_ok());
+        assert!(scope.resolve_canonical("b.txt").await.is_ok());
+        assert!(scope.resolve_canonical("nested/c.txt").await.is_ok());
+        assert_eq!(
+            root_realpath_calls.load(Ordering::SeqCst),
+            2,
+            "root realpath should be called once on transient error and once on first success"
+        );
+    }
+
+    #[test]
+    fn wasm_event_router_indexes_by_topic_dedups_shares_arc_and_prunes_buckets() {
+        let ctx = Context::new();
+        let router = WasmEventRouter::for_context(&ctx).unwrap();
+        assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 0);
+
+        let (tx1, mut rx1) = mpsc::channel(8);
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let (tx_other, mut rx_other) = mpsc::channel(8);
+
+        // Store 1 subscribes twice to "topic:a" (must deduplicate to 1 delivery per emit).
+        router
+            .subscribe(&ctx, 1, "topic:a", tx1.clone(), None)
+            .unwrap();
+        router.subscribe(&ctx, 1, "topic:a", tx1, None).unwrap();
+        // Store 2 subscribes once to "topic:a".
+        router.subscribe(&ctx, 2, "topic:a", tx2, None).unwrap();
+        // Store 3 subscribes to "topic:b".
+        router
+            .subscribe(&ctx, 3, "topic:b", tx_other, None)
+            .unwrap();
+        assert_eq!(router.topic_count(), 2);
+        assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 1);
+
+        ctx.events()
+            .emit::<WasmEvent>(&WasmEventEnvelope {
+                event_name: "topic:a".to_owned(),
+                payload: vec![7u8; 4096],
+                hops: 1,
+            })
+            .unwrap();
+
+        let ev1 = rx1.try_recv().expect("store 1 receives topic:a");
+        assert!(
+            rx1.try_recv().is_err(),
+            "duplicate subscription on same store must deliver only once per emission"
+        );
+        let ev2 = rx2.try_recv().expect("store 2 receives topic:a");
+        assert!(
+            rx_other.try_recv().is_err(),
+            "unrelated topic:b subscriber must not receive topic:a"
+        );
+        assert!(
+            Arc::ptr_eq(&ev1.payload, &ev2.payload),
+            "matching subscribers must share the same Arc<[u8]> payload buffer"
+        );
+        assert!(
+            Arc::ptr_eq(&ev1.event_name, &ev2.event_name),
+            "matching subscribers must share the same Arc<str> event name"
+        );
+
+        // First unsubscribe on store 1 leaves ref_count == 1.
+        router.unsubscribe(1, "topic:a");
+        assert_eq!(router.topic_count(), 2);
+        // Second unsubscribe on store 1 + store 2 prunes "topic:a" bucket.
+        router.unsubscribe(1, "topic:a");
+        router.unsubscribe(2, "topic:a");
+        assert_eq!(router.topic_count(), 1);
+        router.unsubscribe(3, "topic:b");
+        assert_eq!(router.topic_count(), 0);
+
+        drop(router);
+        assert_eq!(
+            ctx.events().listener_count(WasmEvent::NAME),
+            0,
+            "dropping router must dispose the shared wasm:event listener"
+        );
     }
 }

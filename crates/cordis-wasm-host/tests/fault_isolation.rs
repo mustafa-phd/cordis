@@ -830,3 +830,237 @@ async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
     fiber.dispose().await.unwrap();
     assert!(observer.drop_tracker().all_dropped());
 }
+
+#[tokio::test]
+async fn tracks_event_queue_overflow_drops_via_observer_counter_and_callback() {
+    use cordis_wasm_host::{WasmEvent, WasmEventEnvelope, WasmRpcService};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let ctx = Context::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let entered_clone = Arc::clone(&entered);
+    let release_clone = Arc::clone(&release);
+    ctx.provide_named(
+        "blocker",
+        Arc::new(WasmRpcService::new("blocker", move |_method, _payload| {
+            let entered = Arc::clone(&entered_clone);
+            let release = Arc::clone(&release_clone);
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(Vec::new())
+            })
+        })),
+    )
+    .unwrap();
+
+    let limits = WasmResourceLimits {
+        event_queue_capacity: 2,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_allowed_events(["topic:burst"]);
+
+    let dropped_topics: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let dropped_topics_clone = Arc::clone(&dropped_topics);
+    let observer = WasmPluginObserver::new().with_on_event_dropped(move |topic| {
+        dropped_topics_clone.lock().unwrap().push(topic.to_owned());
+    });
+
+    let wasm = common::build_event_pubsub_plugin_wasm("topic:burst", "blocker");
+    let comp = loader.into_component_with_observer(
+        loader.compile_bytes("burst-sub", &wasm).unwrap(),
+        Inject::from(["blocker"]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    // Emit 1st event and wait until delivery_task is blocked inside `blocker`.
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:burst".to_owned(),
+            payload: vec![0],
+            hops: 0,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("delivery task must enter blocker service");
+
+    // Emit 8 more events while capacity is 2 -> at least 6 must be dropped without blocking emitter.
+    for i in 1..=8u8 {
+        ctx.events()
+            .emit::<WasmEvent>(&WasmEventEnvelope {
+                event_name: "topic:burst".to_owned(),
+                payload: vec![i],
+                hops: 0,
+            })
+            .unwrap();
+    }
+
+    assert!(
+        observer.dropped_event_count() >= 6,
+        "expected at least 6 dropped events, got {}",
+        observer.dropped_event_count()
+    );
+    let recorded = dropped_topics.lock().unwrap().clone();
+    assert_eq!(recorded.len() as u64, observer.dropped_event_count());
+    assert!(recorded.iter().all(|t| t == "topic:burst"));
+
+    release.notify_waiters();
+    fiber.dispose().await.unwrap();
+    assert!(observer.drop_tracker().all_dropped());
+}
+
+#[tokio::test]
+async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_responsive() {
+    use cordis_wasm_host::{WasmEvent, WasmEventEnvelope, WasmRpcService, WasmTrapKind};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let ctx = Context::new();
+    let ok_deliveries = Arc::new(AtomicUsize::new(0));
+    let ok_deliveries_clone = Arc::clone(&ok_deliveries);
+
+    ctx.provide_named(
+        "delivery_rec",
+        Arc::new(WasmRpcService::new_sync(
+            "delivery_rec",
+            move |_method, payload| {
+                if payload.first() == Some(&3) {
+                    return Err("guest-app-error".to_owned());
+                }
+                ok_deliveries_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(payload)
+            },
+        )),
+    )
+    .unwrap();
+
+    let host_error_reports: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let host_error_reports_clone = Arc::clone(&host_error_reports);
+    let _err_sub = ctx
+        .components()
+        .on_error(move |report| {
+            host_error_reports_clone
+                .lock()
+                .unwrap()
+                .push(report.error.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+    type ObservedErrors = Arc<Mutex<Vec<(String, Option<WasmTrapKind>)>>>;
+    let observer_errors: ObservedErrors = Arc::new(Mutex::new(Vec::new()));
+    let observer_errors_clone = Arc::clone(&observer_errors);
+    let observer = WasmPluginObserver::new().with_on_error(move |err| {
+        observer_errors_clone
+            .lock()
+            .unwrap()
+            .push((err.to_string(), err.trap_kind().cloned()));
+    });
+
+    let limits = WasmResourceLimits {
+        initial_fuel: Some(50_000),
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_allowed_events(["topic:test"]);
+
+    let wasm = common::build_subscribed_conditional_trap_plugin_wasm("topic:test", "delivery_rec");
+    let comp = loader.into_component_with_observer(
+        loader.compile_bytes("faulty-delivery", &wasm).unwrap(),
+        Inject::from(["delivery_rec"]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    // 1. GuestError (`payload[0] == 3`)
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:test".to_owned(),
+            payload: vec![3],
+            hops: 0,
+        })
+        .unwrap();
+    // 2. Unreachable trap (`payload[0] == 1`)
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:test".to_owned(),
+            payload: vec![1],
+            hops: 0,
+        })
+        .unwrap();
+    // 3. OutOfFuel trap (`payload[0] == 2`)
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:test".to_owned(),
+            payload: vec![2],
+            hops: 0,
+        })
+        .unwrap();
+    // 4. Subsequent valid event (`payload[0] == 0`) must still be delivered cleanly!
+    ctx.events()
+        .emit::<WasmEvent>(&WasmEventEnvelope {
+            event_name: "topic:test".to_owned(),
+            payload: vec![0],
+            hops: 0,
+        })
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (observer.error_count() < 3 || ok_deliveries.load(Ordering::SeqCst) < 1)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(observer.error_count(), 3);
+    assert_eq!(
+        ok_deliveries.load(Ordering::SeqCst),
+        1,
+        "plugin must remain responsive for valid events after GuestError, Unreachable, and OutOfFuel"
+    );
+
+    let obs_errs = observer_errors.lock().unwrap().clone();
+    assert!(obs_errs
+        .iter()
+        .any(|(msg, _)| msg.contains("guest-app-error")));
+    assert!(obs_errs
+        .iter()
+        .any(|(_, trap)| matches!(trap, Some(WasmTrapKind::Unreachable))));
+    assert!(obs_errs
+        .iter()
+        .any(|(_, trap)| matches!(trap, Some(WasmTrapKind::OutOfFuel { .. }))));
+
+    let host_errs = host_error_reports.lock().unwrap().clone();
+    assert!(
+        host_errs.len() >= 3,
+        "expected ErrorEvent to receive all 3 delivery failures, got: {host_errs:?}"
+    );
+
+    fiber.dispose().await.unwrap();
+    assert!(observer.drop_tracker().all_dropped());
+}
