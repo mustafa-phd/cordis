@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use cordis_config_core::journal::{
-    ChangeValue, Journal, JournalRecord, ParentTarget, diff_options, merge_records,
+    ChangeValue, Journal, JournalRecord, ParentTarget, apply_journal, diff_options, merge_records,
 };
 use cordis_config_core::patch::{PatchOptions, RouteResult, route_journal};
 use cordis_config_core::schema::{Schema, SchemaType};
@@ -502,4 +502,341 @@ fn incremental_route_journal_matches_step_by_step_rebuild_across_complex_operati
     assert_eq!(incremental.patches, reference.patches);
     assert_eq!(incremental.patched, reference.patched);
     assert_eq!(incremental.warnings, reference.warnings);
+}
+
+#[test]
+fn overlaid_batch_name_change_upserts_match_step_by_step_and_scale() {
+    // 1. Correctness oracle across name-guarded and unguarded overlay patches,
+    //    including flipping match -> mismatch and mismatch -> match.
+    let count = 60usize;
+    let mut data = Vec::with_capacity(count);
+    let mut patches = Vec::with_capacity(count);
+    for i in 0..count {
+        let id = format!("e{i}");
+        let initial_name = if i % 2 == 0 { "plugin-v1" } else { "plugin-v2" };
+        data.push(make_plugin(
+            &id,
+            initial_name,
+            vec![("disabled", ConfigValue::Bool(false))],
+        ));
+        patches.push(PatchOptions {
+            id: Some(id),
+            insert: None,
+            name: if i % 3 == 0 {
+                Some("plugin-v1".into())
+            } else {
+                None
+            },
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+        });
+    }
+
+    let mut journal = Journal::new();
+    for i in 0..count {
+        let id = format!("e{i}");
+        // Flip names so guarded patches change match status, then verify follow-up key edits.
+        let next_name = if i % 2 == 0 { "plugin-v2" } else { "plugin-v1" };
+        journal.set(
+            id,
+            JournalRecord::Upsert {
+                created: false,
+                parent: ParentTarget::Unchanged,
+                position: None,
+                changes: vec![
+                    (
+                        "name".into(),
+                        ChangeValue::Set(ConfigValue::String(next_name.into())),
+                    ),
+                    (
+                        "disabled".into(),
+                        ChangeValue::Set(ConfigValue::Bool(false)),
+                    ),
+                ],
+            },
+        );
+    }
+
+    let incremental = route_journal(&journal, &data, &patches);
+    let reference = route_journal_step_by_step(&journal, &data, &patches);
+    assert_eq!(incremental.data, reference.data);
+    assert_eq!(incremental.patches, reference.patches);
+    assert_eq!(incremental.patched, reference.patched);
+    assert_eq!(incremental.warnings, reference.warnings);
+
+    // 2. Batch of 1,000 overlaid name-change upserts should complete linearly and accurately.
+    let large_n = 1_000usize;
+    let mut large_data = Vec::with_capacity(large_n);
+    let mut large_patches = Vec::with_capacity(large_n);
+    let mut large_journal = Journal::new();
+    for i in 0..large_n {
+        let id = format!("item_{i}");
+        large_data.push(make_plugin(
+            &id,
+            "plugin-old",
+            vec![("port", ConfigValue::Int(i as i64))],
+        ));
+        large_patches.push(PatchOptions {
+            id: Some(id.clone()),
+            insert: None,
+            name: Some("plugin-old".into()),
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+        });
+        large_journal.set(
+            id,
+            JournalRecord::Upsert {
+                created: false,
+                parent: ParentTarget::Unchanged,
+                position: None,
+                changes: vec![(
+                    "name".into(),
+                    ChangeValue::Set(ConfigValue::String("plugin-new".into())),
+                )],
+            },
+        );
+    }
+
+    let res = route_journal(&large_journal, &large_data, &large_patches);
+    assert_eq!(res.data.len(), large_n);
+    assert!(res.warnings.is_empty());
+    for (i, item) in res.data.iter().enumerate() {
+        assert_eq!(item.spec_id(), Some(format!("item_{i}").as_str()));
+        assert_eq!(item.spec_name(), Some("plugin-new"));
+    }
+}
+
+#[test]
+fn overlaid_batch_removals_and_patch_target_upserts_match_step_by_step() {
+    let mut data = Vec::new();
+    let mut patches = Vec::new();
+    for i in 0..40 {
+        let id = format!("f{i}");
+        data.push(make_plugin(&id, "plugin-a", vec![]));
+        patches.push(PatchOptions {
+            id: Some(id),
+            insert: None,
+            name: if i % 2 == 0 {
+                Some("plugin-a".into())
+            } else {
+                None
+            },
+            overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+        });
+    }
+    // Add an embedded insert patch with 20 entries and a patch targeting a not-yet-created entry.
+    let emb_items: Vec<ConfigValue> = (0..20)
+        .map(|i| make_plugin(&format!("emb_{i}"), "plugin-emb", vec![]))
+        .collect();
+    patches.push(PatchOptions {
+        id: None,
+        insert: Some(emb_items),
+        name: None,
+        overrides: vec![],
+    });
+    patches.push(PatchOptions {
+        id: Some("future_target".into()),
+        insert: None,
+        name: Some("plugin-future".into()),
+        overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+    });
+
+    let mut journal = Journal::new();
+    // Front-to-back removals of file-owned overlaid entries and embedded entries.
+    for i in 0..30 {
+        journal.set(format!("f{i}"), JournalRecord::Remove);
+    }
+    for i in 0..15 {
+        journal.set(format!("emb_{i}"), JournalRecord::Remove);
+    }
+    // Insert a new entry targeted by a non-structural patch, then mutate its overridden key.
+    journal.set(
+        "future_target",
+        JournalRecord::Upsert {
+            created: true,
+            parent: ParentTarget::Root,
+            position: None,
+            changes: vec![(
+                "name".into(),
+                ChangeValue::Set(ConfigValue::String("plugin-future".into())),
+            )],
+        },
+    );
+    journal.set(
+        "f35",
+        JournalRecord::Upsert {
+            created: false,
+            parent: ParentTarget::Unchanged,
+            position: None,
+            changes: vec![(
+                "disabled".into(),
+                ChangeValue::Set(ConfigValue::Bool(false)),
+            )],
+        },
+    );
+
+    let incremental = route_journal(&journal, &data, &patches);
+    let reference = route_journal_step_by_step(&journal, &data, &patches);
+    assert_eq!(incremental.data, reference.data);
+    assert_eq!(incremental.patches, reference.patches);
+    assert_eq!(incremental.patched, reference.patched);
+    assert_eq!(incremental.warnings, reference.warnings);
+
+    // 1,000 overlaid front-to-back removals scale linearly and preserve remaining order.
+    let large_n = 1_000usize;
+    let mut large_data = Vec::with_capacity(large_n + 10);
+    let mut large_patches = Vec::with_capacity(large_n);
+    let mut large_journal = Journal::new();
+    for i in 0..(large_n + 10) {
+        let id = format!("rm_{i}");
+        large_data.push(make_plugin(&id, "plugin-a", vec![]));
+        if i < large_n {
+            large_patches.push(PatchOptions {
+                id: Some(id.clone()),
+                insert: None,
+                name: None,
+                overrides: vec![("disabled".into(), ConfigValue::Bool(true))],
+            });
+            large_journal.set(id, JournalRecord::Remove);
+        }
+    }
+    let res = route_journal(&large_journal, &large_data, &large_patches);
+    assert_eq!(res.data.len(), 10);
+    for (offset, item) in res.data.iter().enumerate() {
+        assert_eq!(
+            item.spec_id(),
+            Some(format!("rm_{}", large_n + offset).as_str())
+        );
+    }
+}
+
+#[test]
+fn deferred_structural_patch_config_change_matches_step_by_step() {
+    let data = vec![
+        make_group("g_cfg", vec![make_plugin("file_old", "plugin-old", vec![])]),
+        make_plugin("unrelated_1", "plugin-u", vec![("v", ConfigValue::Int(1))]),
+        make_plugin("unrelated_2", "plugin-u", vec![("v", ConfigValue::Int(2))]),
+    ];
+    let patches = vec![PatchOptions {
+        id: Some("g_cfg".into()),
+        insert: None,
+        name: None,
+        overrides: vec![(
+            "config".into(),
+            ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![make_plugin(
+                "emb_old",
+                "plugin-e",
+                vec![],
+            )]))),
+        )],
+    }];
+
+    let mut journal = Journal::new();
+    // 1. Structural change: replace RawValue config array on patched group g_cfg.
+    journal.set(
+        "g_cfg",
+        JournalRecord::Upsert {
+            created: false,
+            parent: ParentTarget::Unchanged,
+            position: None,
+            changes: vec![(
+                "config".into(),
+                ChangeValue::Set(ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![
+                    make_plugin("emb_new", "plugin-e2", vec![]),
+                ])))),
+            )],
+        },
+    );
+    // 2. Unrelated edits while structural rebuild is deferred.
+    journal.set(
+        "unrelated_1",
+        JournalRecord::Upsert {
+            created: false,
+            parent: ParentTarget::Unchanged,
+            position: None,
+            changes: vec![("v".into(), ChangeValue::Set(ConfigValue::Int(10)))],
+        },
+    );
+    journal.set("unrelated_2", JournalRecord::Remove);
+    // 3. Edit touching the newly-mounted embedded entry (triggers deferred rebuild).
+    journal.set(
+        "emb_new",
+        JournalRecord::Upsert {
+            created: false,
+            parent: ParentTarget::Unchanged,
+            position: None,
+            changes: vec![("disabled".into(), ChangeValue::Set(ConfigValue::Bool(true)))],
+        },
+    );
+
+    let incremental = route_journal(&journal, &data, &patches);
+    let reference = route_journal_step_by_step(&journal, &data, &patches);
+    assert_eq!(incremental.data, reference.data);
+    assert_eq!(incremental.patches, reference.patches);
+    assert_eq!(incremental.patched, reference.patched);
+    assert_eq!(incremental.warnings, reference.warnings);
+}
+
+#[test]
+fn apply_journal_front_to_back_batch_removals_preserve_order_and_nested_groups() {
+    // 4,000 front-to-back removals in root + nested group removals and interleaved ops.
+    let total = 4_020usize;
+    let remove_count = 4_000usize;
+    let mut data: Vec<ConfigValue> = (0..total)
+        .map(|i| {
+            make_plugin(
+                &format!("n_{i}"),
+                "plugin-a",
+                vec![("v", ConfigValue::Int(i as i64))],
+            )
+        })
+        .collect();
+    data.push(make_group(
+        "grp",
+        (0..200)
+            .map(|i| make_plugin(&format!("c_{i}"), "plugin-c", vec![]))
+            .collect(),
+    ));
+
+    let mut journal = Journal::new();
+    for i in 0..remove_count {
+        journal.set(format!("n_{i}"), JournalRecord::Remove);
+    }
+    for i in 0..150 {
+        journal.set(format!("c_{i}"), JournalRecord::Remove);
+    }
+    // Interleaved update, append, and reorder after deferred removals.
+    journal.set(
+        "n_4005",
+        JournalRecord::Upsert {
+            created: false,
+            parent: ParentTarget::Unchanged,
+            position: Some(0),
+            changes: vec![("v".into(), ChangeValue::Set(ConfigValue::Int(99_999)))],
+        },
+    );
+    journal.set(
+        "appended",
+        JournalRecord::Upsert {
+            created: true,
+            parent: ParentTarget::Group("grp".into()),
+            position: None,
+            changes: vec![(
+                "name".into(),
+                ChangeValue::Set(ConfigValue::String("p".into())),
+            )],
+        },
+    );
+
+    let warnings = apply_journal(&mut data, &journal, |_, _| true);
+    assert!(warnings.is_empty());
+    // 20 surviving root plugins + 1 group = 21 root entries.
+    assert_eq!(data.len(), 21);
+    assert_eq!(data[0].spec_id(), Some("n_4005"));
+    assert_eq!(data[0].get("v"), Some(&ConfigValue::Int(99_999)));
+    assert_eq!(data[1].spec_id(), Some("n_4000"));
+    assert_eq!(data[20].spec_id(), Some("grp"));
+    let grp_members = data[20].group_members().expect("group members");
+    assert_eq!(grp_members.len(), 51);
+    assert_eq!(grp_members[0].spec_id(), Some("c_150"));
+    assert_eq!(grp_members[49].spec_id(), Some("c_199"));
+    assert_eq!(grp_members[50].spec_id(), Some("appended"));
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use cordis_config_core::group::GroupAction;
 use cordis_config_core::isolate::{IsolatePlan, IsolateSnapshot, IsolateTarget, ProviderSnapshot};
@@ -222,7 +222,7 @@ fn postcard_journal_and_patch_wire_operations() {
     assert!(patch_res.warnings.is_empty());
 
     // Verify PatchIndex round-trip including all EntryOwner & EmbeddedKey variants
-    let mut owners = BTreeMap::new();
+    let mut owners = HashMap::new();
     owners.insert("a".into(), EntryOwner::File);
     owners.insert("b".into(), EntryOwner::Patch { index: 0 });
     owners.insert(
@@ -239,8 +239,8 @@ fn postcard_journal_and_patch_wire_operations() {
             key: EmbeddedKey::Config,
         },
     );
-    let mut keys = BTreeMap::new();
-    let mut inner = BTreeMap::new();
+    let mut keys = HashMap::new();
+    let mut inner = HashMap::new();
     inner.insert("disabled".into(), 0usize);
     keys.insert("a".into(), inner);
     let index = PatchIndex { owners, keys };
