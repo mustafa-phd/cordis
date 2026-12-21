@@ -49,7 +49,8 @@ pub use css::{derive_scope_attr, scope_css};
 pub use error::{SourceSpan, TemplateError, VmErrorKind};
 pub use ir::{
     CompiledTemplate, ComponentLibrary, ConditionalBranch, DEFAULT_SLOT, IrOp, PropArg,
-    PropBinding, PropSchema, SlotSchema, TemplateCompiler,
+    PropBinding, PropSchema, SlotSchema, TEMPLATE_HASH_DOMAIN, TemplateCompiler,
+    compute_template_hash,
 };
 pub use parser::{
     AttrPart, DEFAULT_MAX_HTML_DEPTH, DEFAULT_MAX_PARSE_DEPTH, FrontmatterSplit, IfBranch,
@@ -72,9 +73,10 @@ pub use service::{
 };
 pub use value::TemplateValue;
 pub use vm::{
-    BytecodeCache, BytecodeChunk, HostFn, HostRegistry, Op, TemplateImport, VmFrame, VmLimits,
-    compile_expression, compile_frontmatter, compile_frontmatter_with_prebound, eval_expression,
-    execute_chunk, hash_frontmatter, normalize_frontmatter,
+    BytecodeCache, BytecodeChunk, HostFn, HostRegistry, Op, TemplateImport, VmBudget, VmFrame,
+    VmLimits, compile_expression, compile_frontmatter, compile_frontmatter_with_prebound,
+    eval_expression, eval_expression_with_budget, execute_chunk, execute_chunk_with_budget,
+    hash_frontmatter, normalize_frontmatter,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use watcher::{

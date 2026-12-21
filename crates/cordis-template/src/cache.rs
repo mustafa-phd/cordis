@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use cordis_core::integrity::{
     Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65Keypair, MlDsa65PublicKey,
-    MlDsa65Signature, blake3_hash,
+    MlDsa65Signature,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::TemplateError;
-use crate::ir::{CompiledTemplate, PropSchema, TemplateCompiler};
+use crate::ir::{CompiledTemplate, PropSchema, TemplateCompiler, compute_template_hash};
+use crate::service::ComponentRegistryLink;
 
 /// Domain-separation context string for FIPS 204 ML-DSA-65 template bundle signatures.
 pub const TEMPLATE_BUNDLE_CONTEXT: &[u8] = b"cordis-template-bundle-v1";
@@ -157,16 +158,26 @@ impl SignedTemplateBundle {
 pub struct TemplateCache {
     /// O(1) content-addressed artifact table (`Blake3Hash -> Arc<CompiledTemplate>`).
     artifacts: HashMap<Blake3Hash, Arc<CompiledTemplate>>,
+    /// O(1) inverse reference map (`Blake3Hash -> {TemplateId}`) for immediate zero-refcount eviction.
+    hash_to_ids: HashMap<Blake3Hash, HashSet<TemplateId>>,
+    /// FIFO insertion order of artifact hashes for O(1) amortized capacity-bound eviction.
+    insertion_order: VecDeque<Blake3Hash>,
+    /// Optional maximum number of cached compiled artifacts.
+    max_artifacts: Option<usize>,
     /// O(1) path -> `TemplateId` index.
     path_to_id: HashMap<PathBuf, TemplateId>,
     /// O(1) `TemplateId` -> path index.
     id_to_path: HashMap<TemplateId, PathBuf>,
     /// O(1) `TemplateId` -> active `Blake3Hash` index (absent when invalidated).
     id_to_hash: HashMap<TemplateId, Blake3Hash>,
+    /// O(1) `TemplateId` -> registered `PropSchema` persisted across hot reloads.
+    id_to_props: HashMap<TemplateId, PropSchema>,
     /// Forward dependency edges (`parent -> {imported deps}`).
     forward_deps: HashMap<TemplateId, HashSet<TemplateId>>,
     /// Reverse dependency edges (`dep -> {parents that import dep}`).
     reverse_deps: HashMap<TemplateId, HashSet<TemplateId>>,
+    /// Optional link to a parent [`crate::service::TemplateService`]'s component library snapshot.
+    component_link: Option<Arc<ComponentRegistryLink>>,
     /// Tamper-evident BLAKE3 hash chain of compile, reload, invalidation, and verification events.
     ledger: IntegrityLedger,
     /// Optional FIPS 204 ML-DSA-65 public key for production bundle verification.
@@ -192,11 +203,16 @@ impl TemplateCache {
     pub fn new() -> Self {
         Self {
             artifacts: HashMap::new(),
+            hash_to_ids: HashMap::new(),
+            insertion_order: VecDeque::new(),
+            max_artifacts: None,
             path_to_id: HashMap::new(),
             id_to_path: HashMap::new(),
             id_to_hash: HashMap::new(),
+            id_to_props: HashMap::new(),
             forward_deps: HashMap::new(),
             reverse_deps: HashMap::new(),
+            component_link: None,
             ledger: IntegrityLedger::new(),
             public_key: None,
             compiler: TemplateCompiler::new(),
@@ -218,9 +234,98 @@ impl TemplateCache {
         self
     }
 
+    /// Configures an optional upper bound on the number of cached compiled artifacts.
+    ///
+    /// Values less than `1` are clamped to `1` so the newly compiled artifact can be stored.
+    pub fn with_max_artifacts(mut self, max_artifacts: usize) -> Self {
+        self.max_artifacts = Some(max_artifacts.max(1));
+        self
+    }
+
+    /// Sets or clears the optional artifact capacity bound.
+    pub fn set_max_artifacts(&mut self, max_artifacts: Option<usize>) {
+        self.max_artifacts = max_artifacts.map(|cap| cap.max(1));
+        if let Some(cap) = self.max_artifacts {
+            self.evict_to_capacity(cap);
+        }
+    }
+
+    /// Returns the configured artifact capacity bound, if any.
+    #[inline]
+    pub const fn max_artifacts(&self) -> Option<usize> {
+        self.max_artifacts
+    }
+
+    /// Attaches a [`ComponentRegistryLink`] so native watchers refresh component snapshots.
+    pub(crate) fn with_component_link(mut self, link: Arc<ComponentRegistryLink>) -> Self {
+        self.component_link = Some(link);
+        self
+    }
+
+    /// Returns the attached [`ComponentRegistryLink`], if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn component_link(&self) -> Option<Arc<ComponentRegistryLink>> {
+        self.component_link.as_ref().map(Arc::clone)
+    }
+
     /// Sets or replaces the ML-DSA-65 public key.
     pub fn set_public_key(&mut self, public_key: MlDsa65PublicKey) {
         self.public_key = Some(public_key);
+    }
+
+    fn evict_to_capacity(&mut self, target_len: usize) {
+        while self.artifacts.len() > target_len {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if self.artifacts.remove(&oldest).is_some()
+                && let Some(ids) = self.hash_to_ids.remove(&oldest)
+            {
+                for tid in ids {
+                    if self.id_to_hash.get(&tid) == Some(&oldest) {
+                        self.id_to_hash.remove(&tid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_artifact(&mut self, hash: Blake3Hash, template: Arc<CompiledTemplate>) {
+        if self.artifacts.contains_key(&hash) {
+            return;
+        }
+        if let Some(cap) = self.max_artifacts {
+            self.evict_to_capacity(cap.saturating_sub(1));
+        }
+        self.artifacts.insert(hash, template);
+        self.insertion_order.push_back(hash);
+    }
+
+    fn release_artifact_ref(&mut self, id: TemplateId, hash: Blake3Hash) {
+        if let Some(ids) = self.hash_to_ids.get_mut(&hash) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.hash_to_ids.remove(&hash);
+                self.artifacts.remove(&hash);
+            }
+        }
+    }
+
+    fn set_id_hash(&mut self, id: TemplateId, new_hash: Blake3Hash) {
+        if self.id_to_hash.get(&id) == Some(&new_hash) {
+            return;
+        }
+        if let Some(old_hash) = self.id_to_hash.insert(id, new_hash) {
+            self.release_artifact_ref(id, old_hash);
+        }
+        self.hash_to_ids.entry(new_hash).or_default().insert(id);
+    }
+
+    fn clear_id_hash(&mut self, id: TemplateId) -> Option<Blake3Hash> {
+        let old_hash = self.id_to_hash.remove(&id)?;
+        self.release_artifact_ref(id, old_hash);
+        Some(old_hash)
     }
 
     /// Allocates or retrieves the [`TemplateId`] for `path` in O(1) time.
@@ -253,12 +358,13 @@ impl TemplateCache {
         prop_schema: PropSchema,
     ) -> Result<CacheUpdateOutcome, TemplateError> {
         let id = self.intern_path(path);
-        let hash = blake3_hash(source.as_bytes());
+        let hash = compute_template_hash(source, &prop_schema);
 
         // Fast no-op skip if this path already maps to the exact same Blake3Hash.
         if self.id_to_hash.get(&id) == Some(&hash)
             && let Some(existing) = self.artifacts.get(&hash)
         {
+            self.id_to_props.insert(id, prop_schema);
             self.skip_count += 1;
             return Ok(CacheUpdateOutcome::Unchanged {
                 id,
@@ -267,18 +373,22 @@ impl TemplateCache {
             });
         }
 
-        // O(1) content deduplication when another path already compiled identical source.
+        // O(1) content deduplication when another path already compiled identical (source, prop_schema).
         if let Some(existing) = self.artifacts.get(&hash) {
             let template = Arc::clone(existing);
-            self.id_to_hash.insert(id, hash);
+            self.id_to_props.insert(id, prop_schema);
+            self.set_id_hash(id, hash);
             self.ledger.append("template.deduplicate", hash);
             return Ok(CacheUpdateOutcome::Deduplicated { id, hash, template });
         }
 
-        let compiled = self.compiler.compile_with_props(source, prop_schema)?;
+        let compiled = self
+            .compiler
+            .compile_with_props(source, prop_schema.clone())?;
         let template = Arc::new(compiled);
-        self.artifacts.insert(hash, Arc::clone(&template));
-        self.id_to_hash.insert(id, hash);
+        self.insert_artifact(hash, Arc::clone(&template));
+        self.id_to_props.insert(id, prop_schema);
+        self.set_id_hash(id, hash);
         self.compile_count += 1;
         self.ledger.append("template.compile", hash);
 
@@ -286,16 +396,18 @@ impl TemplateCache {
     }
 
     /// Reloads a template at `path` with `new_source`:
+    /// - Reuses the [`PropSchema`] previously registered for `path` (if any).
     /// - If `Blake3Hash` is unchanged, skips recompilation and invalidation.
-    /// - Otherwise invalidates `path` and its transitive reverse dependents, compiles/deduplicates,
-    ///   and records the reload in [`IntegrityLedger`].
+    /// - Otherwise invalidates `path` and its transitive reverse dependents (evicting
+    ///   unreferenced artifacts), compiles/deduplicates, and records the reload in [`IntegrityLedger`].
     pub fn reload_source(
         &mut self,
         path: impl AsRef<Path>,
         new_source: &str,
     ) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
         let id = self.intern_path(path.as_ref());
-        let new_hash = blake3_hash(new_source.as_bytes());
+        let prop_schema = self.id_to_props.get(&id).cloned().unwrap_or_default();
+        let new_hash = compute_template_hash(new_source, &prop_schema);
 
         if self.id_to_hash.get(&id) == Some(&new_hash)
             && let Some(existing) = self.artifacts.get(&new_hash)
@@ -315,7 +427,7 @@ impl TemplateCache {
 
         let outcome = if let Some(existing) = self.artifacts.get(&new_hash) {
             let template = Arc::clone(existing);
-            self.id_to_hash.insert(id, new_hash);
+            self.set_id_hash(id, new_hash);
             self.ledger.append("template.reload", new_hash);
             CacheUpdateOutcome::Deduplicated {
                 id,
@@ -323,10 +435,10 @@ impl TemplateCache {
                 template,
             }
         } else {
-            let compiled = self.compiler.compile(new_source)?;
+            let compiled = self.compiler.compile_with_props(new_source, prop_schema)?;
             let template = Arc::new(compiled);
-            self.artifacts.insert(new_hash, Arc::clone(&template));
-            self.id_to_hash.insert(id, new_hash);
+            self.insert_artifact(new_hash, Arc::clone(&template));
+            self.set_id_hash(id, new_hash);
             self.compile_count += 1;
             self.ledger.append("template.reload", new_hash);
             CacheUpdateOutcome::Compiled {
@@ -352,15 +464,17 @@ impl TemplateCache {
         };
         let compiled = bundle.verify(pk)?;
         let hash = compiled.hash;
+        let prop_schema = compiled.prop_schema.clone();
         let id = self.intern_path(&bundle.path);
         let template = if let Some(existing) = self.artifacts.get(&hash) {
             Arc::clone(existing)
         } else {
             let arc = Arc::new(compiled);
-            self.artifacts.insert(hash, Arc::clone(&arc));
+            self.insert_artifact(hash, Arc::clone(&arc));
             arc
         };
-        self.id_to_hash.insert(id, hash);
+        self.id_to_props.insert(id, prop_schema);
+        self.set_id_hash(id, hash);
         self.ledger
             .append("template.bundle_verified", bundle.digest);
         Ok((id, template))
@@ -405,7 +519,7 @@ impl TemplateCache {
         queue.push_back(root);
 
         while let Some(current) = queue.pop_front() {
-            let prev_hash = self.id_to_hash.remove(&current).unwrap_or(Blake3Hash::ZERO);
+            let prev_hash = self.clear_id_hash(current).unwrap_or(Blake3Hash::ZERO);
             evicted.push(current);
             self.ledger.append("template.invalidate", prev_hash);
 
@@ -436,6 +550,7 @@ impl TemplateCache {
         };
         let evicted = self.invalidate(id);
         self.id_to_path.remove(&id);
+        self.id_to_props.remove(&id);
         self.set_dependencies(id, HashSet::new());
         evicted
     }
@@ -476,6 +591,12 @@ impl TemplateCache {
     #[inline]
     pub fn artifact_count(&self) -> usize {
         self.artifacts.len()
+    }
+
+    /// Number of active [`TemplateId`]s currently referencing `hash` in O(1) time.
+    #[inline]
+    pub fn artifact_ref_count(&self, hash: &Blake3Hash) -> usize {
+        self.hash_to_ids.get(hash).map_or(0, HashSet::len)
     }
 
     /// Number of currently warm (non-invalidated) template IDs.

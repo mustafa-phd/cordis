@@ -387,6 +387,110 @@ pub fn compile_expression(
     Ok(compiler.finish(blake3_hash(source.as_bytes())))
 }
 
+/// Cumulative deterministic resource budget shared across frontmatter execution,
+/// template expression evaluation, `{#each}` loops, and nested component renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmBudget {
+    limits: VmLimits,
+    fuel_remaining: u64,
+    loop_iterations: usize,
+    allocations: usize,
+}
+
+impl VmBudget {
+    /// Creates a fresh [`VmBudget`] initialized from `limits`.
+    #[inline]
+    pub const fn new(limits: VmLimits) -> Self {
+        Self {
+            limits,
+            fuel_remaining: limits.max_fuel,
+            loop_iterations: 0,
+            allocations: 0,
+        }
+    }
+
+    /// Returns the underlying [`VmLimits`].
+    #[inline]
+    pub const fn limits(&self) -> VmLimits {
+        self.limits
+    }
+
+    /// Returns remaining instruction fuel.
+    #[inline]
+    pub const fn fuel_remaining(&self) -> u64 {
+        self.fuel_remaining
+    }
+
+    /// Returns total instruction fuel consumed so far.
+    #[inline]
+    pub const fn fuel_used(&self) -> u64 {
+        self.limits.max_fuel.saturating_sub(self.fuel_remaining)
+    }
+
+    /// Returns total loop iterations consumed so far.
+    #[inline]
+    pub const fn loop_iterations(&self) -> usize {
+        self.loop_iterations
+    }
+
+    /// Returns total allocation units charged so far.
+    #[inline]
+    pub const fn allocations(&self) -> usize {
+        self.allocations
+    }
+
+    /// Returns remaining allocation units before tripping `AllocationLimitExceeded`.
+    #[inline]
+    pub const fn remaining_allocations(&self) -> usize {
+        self.limits.max_allocations.saturating_sub(self.allocations)
+    }
+
+    /// Consumes one instruction fuel unit, failing with [`VmErrorKind::FuelExhausted`] when empty.
+    #[inline]
+    pub fn consume_fuel(&mut self, span: SourceSpan) -> Result<(), TemplateError> {
+        if self.fuel_remaining == 0 {
+            return Err(TemplateError::vm(
+                VmErrorKind::FuelExhausted {
+                    limit: self.limits.max_fuel,
+                },
+                span,
+            ));
+        }
+        self.fuel_remaining -= 1;
+        Ok(())
+    }
+
+    /// Charges one loop iteration, failing with [`VmErrorKind::LoopLimitExceeded`] if over cap.
+    #[inline]
+    pub fn charge_loop_iteration(&mut self, span: SourceSpan) -> Result<(), TemplateError> {
+        self.loop_iterations = self.loop_iterations.saturating_add(1);
+        if self.loop_iterations > self.limits.max_loop_iterations {
+            return Err(TemplateError::vm(
+                VmErrorKind::LoopLimitExceeded {
+                    limit: self.limits.max_loop_iterations,
+                },
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Charges `units` against the cumulative allocation budget.
+    #[inline]
+    pub fn charge_alloc(&mut self, units: usize, span: SourceSpan) -> Result<(), TemplateError> {
+        self.allocations = self.allocations.saturating_add(units);
+        if self.allocations > self.limits.max_allocations {
+            return Err(TemplateError::vm(
+                VmErrorKind::AllocationLimitExceeded {
+                    limit: self.limits.max_allocations,
+                },
+                span,
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Reusable operand stack buffer for zero-allocation expression evaluation across template ops.
 #[derive(Debug, Default)]
 pub(crate) struct VmStack(Vec<TrackedValue>);
@@ -403,62 +507,85 @@ impl VmStack {
     }
 }
 
-/// Executes a compiled frontmatter [`BytecodeChunk`] with initial local slot values.
+/// Executes a compiled frontmatter [`BytecodeChunk`] with initial local slot values
+/// using a fresh [`VmBudget`] constructed from `limits`.
 pub fn execute_chunk(
     chunk: &BytecodeChunk,
     initial_locals: Vec<TemplateValue>,
     hosts: &HostRegistry,
     limits: &VmLimits,
 ) -> Result<VmFrame, TemplateError> {
+    let mut budget = VmBudget::new(*limits);
+    execute_chunk_with_budget(chunk, initial_locals, hosts, &mut budget)
+}
+
+/// Executes a compiled frontmatter [`BytecodeChunk`] against a shared cumulative [`VmBudget`].
+pub fn execute_chunk_with_budget(
+    chunk: &BytecodeChunk,
+    initial_locals: Vec<TemplateValue>,
+    hosts: &HostRegistry,
+    budget: &mut VmBudget,
+) -> Result<VmFrame, TemplateError> {
     let needed = usize::from(chunk.local_count).max(initial_locals.len());
     let mut tracked_locals = Vec::with_capacity(needed);
-    let weight_cap = limits.max_allocations;
+    let weight_cap = budget.limits().max_allocations;
     for value in initial_locals {
-        let weight = value
-            .alloc_weight_bounded(weight_cap)
-            .unwrap_or_else(|over| over);
+        let weight = value.alloc_weight_capped(weight_cap);
         tracked_locals.push(TrackedValue { value, weight });
     }
     while tracked_locals.len() < needed {
         tracked_locals.push(TrackedValue::scalar(TemplateValue::Null));
     }
+    let fuel_before = budget.fuel_remaining();
     let mut stack = VmStack::with_capacity(16);
     let mut vm = Vm::new(
         chunk,
         VmLocals::Owned(tracked_locals),
         &mut stack.0,
         hosts,
-        *limits,
+        budget,
     );
     vm.run()?;
-    let fuel_used = limits.max_fuel.saturating_sub(vm.fuel);
+    let fuel_used = fuel_before.saturating_sub(vm.budget.fuel_remaining());
     let locals = match vm.locals {
         VmLocals::Owned(tracked) => tracked.into_iter().map(|t| t.value).collect(),
-        VmLocals::Borrowed(_) => unreachable!("execute_chunk always uses owned locals"),
+        VmLocals::Borrowed(_) => unreachable!("execute_chunk_with_budget always uses owned locals"),
     };
     Ok(VmFrame { locals, fuel_used })
 }
 
 /// Evaluates a compiled expression [`BytecodeChunk`] against an active [`VmFrame`]'s locals
-/// without cloning the locals table.
+/// without cloning the locals table, using a fresh [`VmBudget`] constructed from `limits`.
 pub fn eval_expression(
     chunk: &BytecodeChunk,
     locals: &[TemplateValue],
     hosts: &HostRegistry,
     limits: &VmLimits,
 ) -> Result<TemplateValue, TemplateError> {
-    let mut stack = VmStack::with_capacity(16);
-    eval_expression_with_stack(chunk, locals, hosts, limits, &mut stack)
+    let mut budget = VmBudget::new(*limits);
+    eval_expression_with_budget(chunk, locals, hosts, &mut budget)
 }
 
-/// Evaluates a compiled expression [`BytecodeChunk`] against read-only borrowed locals,
-/// reusing the caller-owned [`VmStack`] operand buffer across expressions.
-pub(crate) fn eval_expression_with_stack(
+/// Evaluates a compiled expression [`BytecodeChunk`] against read-only borrowed locals
+/// and a shared cumulative [`VmBudget`].
+pub fn eval_expression_with_budget(
     chunk: &BytecodeChunk,
     locals: &[TemplateValue],
     hosts: &HostRegistry,
-    limits: &VmLimits,
+    budget: &mut VmBudget,
+) -> Result<TemplateValue, TemplateError> {
+    let mut stack = VmStack::with_capacity(16);
+    eval_expression_with_stack_and_budget(chunk, locals, hosts, &mut stack, budget)
+}
+
+/// Evaluates a compiled expression [`BytecodeChunk`] against read-only borrowed locals,
+/// reusing the caller-owned [`VmStack`] operand buffer and a shared [`VmBudget`].
+pub(crate) fn eval_expression_with_stack_and_budget(
+    chunk: &BytecodeChunk,
+    locals: &[TemplateValue],
+    hosts: &HostRegistry,
     stack: &mut VmStack,
+    budget: &mut VmBudget,
 ) -> Result<TemplateValue, TemplateError> {
     stack.clear();
     let mut vm = Vm::new(
@@ -466,7 +593,7 @@ pub(crate) fn eval_expression_with_stack(
         VmLocals::Borrowed(locals),
         &mut stack.0,
         hosts,
-        *limits,
+        budget,
     );
     vm.run()?;
     let result = stack
@@ -475,6 +602,20 @@ pub(crate) fn eval_expression_with_stack(
         .map_or(TemplateValue::Null, |tracked| tracked.value);
     stack.clear();
     Ok(result)
+}
+
+/// Evaluates a compiled expression [`BytecodeChunk`] against read-only borrowed locals,
+/// reusing the caller-owned [`VmStack`] operand buffer with a fresh [`VmBudget`].
+#[cfg(test)]
+pub(crate) fn eval_expression_with_stack(
+    chunk: &BytecodeChunk,
+    locals: &[TemplateValue],
+    hosts: &HostRegistry,
+    limits: &VmLimits,
+    stack: &mut VmStack,
+) -> Result<TemplateValue, TemplateError> {
+    let mut budget = VmBudget::new(*limits);
+    eval_expression_with_stack_and_budget(chunk, locals, hosts, stack, &mut budget)
 }
 
 // ---------------------------------------------------------------------------
@@ -1611,54 +1752,39 @@ impl<'a> VmLocals<'a> {
     }
 }
 
-struct Vm<'a, 's> {
+struct Vm<'a, 's, 'b> {
     chunk: &'a BytecodeChunk,
     locals: VmLocals<'a>,
     stack: &'s mut Vec<TrackedValue>,
     hosts: &'a HostRegistry,
-    limits: VmLimits,
-    fuel: u64,
-    loop_iterations: usize,
-    allocations: usize,
+    budget: &'b mut VmBudget,
 }
 
-impl<'a, 's> Vm<'a, 's> {
+impl<'a, 's, 'b> Vm<'a, 's, 'b> {
     fn new(
         chunk: &'a BytecodeChunk,
         locals: VmLocals<'a>,
         stack: &'s mut Vec<TrackedValue>,
         hosts: &'a HostRegistry,
-        limits: VmLimits,
+        budget: &'b mut VmBudget,
     ) -> Self {
         Self {
             chunk,
             locals,
             stack,
             hosts,
-            limits,
-            fuel: limits.max_fuel,
-            loop_iterations: 0,
-            allocations: 0,
+            budget,
         }
     }
 
     #[inline]
     fn remaining_alloc_budget(&self) -> usize {
-        self.limits.max_allocations.saturating_sub(self.allocations)
+        self.budget.remaining_allocations()
     }
 
     #[inline]
     fn charge_alloc(&mut self, units: usize, span: SourceSpan) -> Result<(), TemplateError> {
-        self.allocations = self.allocations.saturating_add(units);
-        if self.allocations > self.limits.max_allocations {
-            return Err(TemplateError::vm(
-                VmErrorKind::AllocationLimitExceeded {
-                    limit: self.limits.max_allocations,
-                },
-                span,
-            ));
-        }
-        Ok(())
+        self.budget.charge_alloc(units, span)
     }
 
     #[inline]
@@ -1668,25 +1794,17 @@ impl<'a, 's> Vm<'a, 's> {
         span: SourceSpan,
     ) -> Result<usize, TemplateError> {
         let remaining = self.remaining_alloc_budget();
-        let weight = val.alloc_weight_bounded(remaining).map_err(|_| {
-            TemplateError::vm(
-                VmErrorKind::AllocationLimitExceeded {
-                    limit: self.limits.max_allocations,
-                },
-                span,
-            )
-        })?;
+        let weight = val.alloc_weight_capped(remaining);
         self.charge_alloc(weight, span)?;
         Ok(weight)
     }
 
     #[inline]
     fn push(&mut self, val: TrackedValue, span: SourceSpan) -> Result<(), TemplateError> {
-        if self.stack.len() >= self.limits.max_depth {
+        let max_depth = self.budget.limits().max_depth;
+        if self.stack.len() >= max_depth {
             return Err(TemplateError::vm(
-                VmErrorKind::DepthExceeded {
-                    limit: self.limits.max_depth,
-                },
+                VmErrorKind::DepthExceeded { limit: max_depth },
                 span,
             ));
         }
@@ -1708,15 +1826,7 @@ impl<'a, 's> Vm<'a, 's> {
         let mut pc = 0usize;
         while pc < self.chunk.ops.len() {
             let span = self.chunk.spans.get(pc).copied().unwrap_or_default();
-            if self.fuel == 0 {
-                return Err(TemplateError::vm(
-                    VmErrorKind::FuelExhausted {
-                        limit: self.limits.max_fuel,
-                    },
-                    span,
-                ));
-            }
-            self.fuel -= 1;
+            self.budget.consume_fuel(span)?;
 
             let op = &self.chunk.ops[pc];
             pc += 1;
@@ -1744,7 +1854,7 @@ impl<'a, 's> Vm<'a, 's> {
                 Op::LoadLocal(slot) => {
                     let idx = usize::from(slot);
                     let remaining = self.remaining_alloc_budget();
-                    let (value, weight) = match &self.locals {
+                    let weight = match &self.locals {
                         VmLocals::Owned(locals) => {
                             let entry = locals.get(idx).ok_or_else(|| {
                                 TemplateError::vm(
@@ -1754,16 +1864,7 @@ impl<'a, 's> Vm<'a, 's> {
                                     span,
                                 )
                             })?;
-                            let weight = entry.weight;
-                            if weight > remaining {
-                                return Err(TemplateError::vm(
-                                    VmErrorKind::AllocationLimitExceeded {
-                                        limit: self.limits.max_allocations,
-                                    },
-                                    span,
-                                ));
-                            }
-                            (entry.value.clone(), weight)
+                            entry.weight
                         }
                         VmLocals::Borrowed(locals) => {
                             let val_ref = locals.get(idx).ok_or_else(|| {
@@ -1774,18 +1875,15 @@ impl<'a, 's> Vm<'a, 's> {
                                     span,
                                 )
                             })?;
-                            let weight = val_ref.alloc_weight_bounded(remaining).map_err(|_| {
-                                TemplateError::vm(
-                                    VmErrorKind::AllocationLimitExceeded {
-                                        limit: self.limits.max_allocations,
-                                    },
-                                    span,
-                                )
-                            })?;
-                            (val_ref.clone(), weight)
+                            val_ref.alloc_weight_capped(remaining)
                         }
                     };
                     self.charge_alloc(weight, span)?;
+                    let value = self
+                        .locals
+                        .get_value(idx)
+                        .expect("slot verified above")
+                        .clone();
                     self.push(TrackedValue { value, weight }, span)?;
                 }
                 Op::LoadLocalField { slot, name_const } => {
@@ -1810,15 +1908,15 @@ impl<'a, 's> Vm<'a, 's> {
                     let tracked = match target {
                         TemplateValue::Map(map) => {
                             if let Some(val_ref) = map.get(field) {
-                                let weight =
-                                    val_ref.alloc_weight_bounded(remaining).map_err(|_| {
-                                        TemplateError::vm(
-                                            VmErrorKind::AllocationLimitExceeded {
-                                                limit: self.limits.max_allocations,
-                                            },
-                                            span,
-                                        )
-                                    })?;
+                                let weight = val_ref.alloc_weight_capped(remaining);
+                                if weight > remaining {
+                                    return Err(TemplateError::vm(
+                                        VmErrorKind::AllocationLimitExceeded {
+                                            limit: self.budget.limits().max_allocations,
+                                        },
+                                        span,
+                                    ));
+                                }
                                 let cloned = val_ref.clone();
                                 self.charge_alloc(weight, span)?;
                                 TrackedValue {
@@ -1952,31 +2050,23 @@ impl<'a, 's> Vm<'a, 's> {
                             ));
                         }
                     };
+                    let weight_cap = self.budget.limits().max_allocations;
                     let tracked = match target.value {
-                        TemplateValue::Map(ref map) => {
-                            if let Some(val_ref) = map.get(field) {
-                                let weight = self.charge_value_weight(val_ref, span)?;
-                                TrackedValue {
-                                    value: val_ref.clone(),
-                                    weight,
-                                }
+                        TemplateValue::Map(mut map) => {
+                            if let Some(val) = map.remove(field) {
+                                let weight = val.alloc_weight_capped(weight_cap);
+                                TrackedValue { value: val, weight }
                             } else {
-                                self.charge_alloc(1, span)?;
                                 TrackedValue::scalar(TemplateValue::Null)
                             }
                         }
-                        TemplateValue::List(ref list) if field == "length" => {
-                            self.charge_alloc(1, span)?;
+                        TemplateValue::List(list) if field == "length" => {
                             TrackedValue::scalar(TemplateValue::Int(list.len() as i64))
                         }
-                        TemplateValue::String(ref s) if field == "length" => {
-                            self.charge_alloc(1, span)?;
+                        TemplateValue::String(s) if field == "length" => {
                             TrackedValue::scalar(TemplateValue::Int(s.len() as i64))
                         }
-                        TemplateValue::Null => {
-                            self.charge_alloc(1, span)?;
-                            TrackedValue::scalar(TemplateValue::Null)
-                        }
+                        TemplateValue::Null => TrackedValue::scalar(TemplateValue::Null),
                         other => {
                             return Err(TemplateError::vm(
                                 VmErrorKind::TypeMismatch(format!(
@@ -1992,38 +2082,26 @@ impl<'a, 's> Vm<'a, 's> {
                 Op::GetIndex => {
                     let index = self.pop(span)?;
                     let target = self.pop(span)?;
+                    let weight_cap = self.budget.limits().max_allocations;
                     let tracked = match (target.value, index.value) {
-                        (TemplateValue::List(list), TemplateValue::Int(i)) => {
-                            if i < 0 {
-                                self.charge_alloc(1, span)?;
-                                TrackedValue::scalar(TemplateValue::Null)
-                            } else if let Some(val_ref) = list.get(i as usize) {
-                                let weight = self.charge_value_weight(val_ref, span)?;
-                                TrackedValue {
-                                    value: val_ref.clone(),
-                                    weight,
-                                }
+                        (TemplateValue::List(mut list), TemplateValue::Int(i)) => {
+                            if i >= 0 && (i as usize) < list.len() {
+                                let val = list.swap_remove(i as usize);
+                                let weight = val.alloc_weight_capped(weight_cap);
+                                TrackedValue { value: val, weight }
                             } else {
-                                self.charge_alloc(1, span)?;
                                 TrackedValue::scalar(TemplateValue::Null)
                             }
                         }
-                        (TemplateValue::Map(map), TemplateValue::String(key)) => {
-                            if let Some(val_ref) = map.get(&key) {
-                                let weight = self.charge_value_weight(val_ref, span)?;
-                                TrackedValue {
-                                    value: val_ref.clone(),
-                                    weight,
-                                }
+                        (TemplateValue::Map(mut map), TemplateValue::String(key)) => {
+                            if let Some(val) = map.remove(&key) {
+                                let weight = val.alloc_weight_capped(weight_cap);
+                                TrackedValue { value: val, weight }
                             } else {
-                                self.charge_alloc(1, span)?;
                                 TrackedValue::scalar(TemplateValue::Null)
                             }
                         }
-                        (TemplateValue::Null, _) => {
-                            self.charge_alloc(1, span)?;
-                            TrackedValue::scalar(TemplateValue::Null)
-                        }
+                        (TemplateValue::Null, _) => TrackedValue::scalar(TemplateValue::Null),
                         (t, idx) => {
                             return Err(TemplateError::vm(
                                 VmErrorKind::TypeMismatch(format!(
@@ -2286,13 +2364,34 @@ impl<'a, 's> Vm<'a, 's> {
                     idx_slot,
                 } => {
                     let iterable = self.pop(span)?;
-                    if matches!(self.locals, VmLocals::Borrowed(_)) {
-                        return Err(TemplateError::vm(
-                            VmErrorKind::InvalidBytecode(
-                                "IterInit is not allowed on read-only borrowed locals".to_owned(),
-                            ),
-                            span,
-                        ));
+                    match &self.locals {
+                        VmLocals::Borrowed(_) => {
+                            return Err(TemplateError::vm(
+                                VmErrorKind::InvalidBytecode(
+                                    "IterInit is not allowed on read-only borrowed locals"
+                                        .to_owned(),
+                                ),
+                                span,
+                            ));
+                        }
+                        VmLocals::Owned(locals) => {
+                            if locals.get(usize::from(iter_slot)).is_none() {
+                                return Err(TemplateError::vm(
+                                    VmErrorKind::InvalidBytecode(format!(
+                                        "IterInit iter_slot {iter_slot} out of bounds"
+                                    )),
+                                    span,
+                                ));
+                            }
+                            if locals.get(usize::from(idx_slot)).is_none() {
+                                return Err(TemplateError::vm(
+                                    VmErrorKind::InvalidBytecode(format!(
+                                        "IterInit idx_slot {idx_slot} out of bounds"
+                                    )),
+                                    span,
+                                ));
+                            }
+                        }
                     }
                     let (items, iter_weight) = match iterable.value {
                         TemplateValue::List(items) => (items, iterable.weight),
@@ -2319,11 +2418,15 @@ impl<'a, 's> Vm<'a, 's> {
                     let VmLocals::Owned(locals) = &mut self.locals else {
                         unreachable!()
                     };
-                    locals[usize::from(iter_slot)] = TrackedValue {
-                        value: TemplateValue::List(items),
-                        weight: iter_weight,
-                    };
-                    locals[usize::from(idx_slot)] = TrackedValue::scalar(TemplateValue::Int(0));
+                    if let Some(slot) = locals.get_mut(usize::from(iter_slot)) {
+                        *slot = TrackedValue {
+                            value: TemplateValue::List(items),
+                            weight: iter_weight,
+                        };
+                    }
+                    if let Some(slot) = locals.get_mut(usize::from(idx_slot)) {
+                        *slot = TrackedValue::scalar(TemplateValue::Int(0));
+                    }
                 }
                 Op::IterNext {
                     iter_slot,
@@ -2331,20 +2434,42 @@ impl<'a, 's> Vm<'a, 's> {
                     item_slot,
                     jump_end,
                 } => {
-                    if matches!(self.locals, VmLocals::Borrowed(_)) {
-                        return Err(TemplateError::vm(
-                            VmErrorKind::InvalidBytecode(
-                                "IterNext is not allowed on read-only borrowed locals".to_owned(),
-                            ),
-                            span,
-                        ));
-                    }
                     let remaining = self.remaining_alloc_budget();
                     let (idx, next_item) = {
                         let VmLocals::Owned(locals) = &self.locals else {
-                            unreachable!()
+                            return Err(TemplateError::vm(
+                                VmErrorKind::InvalidBytecode(
+                                    "IterNext is not allowed on read-only borrowed locals"
+                                        .to_owned(),
+                                ),
+                                span,
+                            ));
                         };
-                        let idx = match locals[usize::from(idx_slot)].value {
+                        let idx_entry = locals.get(usize::from(idx_slot)).ok_or_else(|| {
+                            TemplateError::vm(
+                                VmErrorKind::InvalidBytecode(format!(
+                                    "IterNext idx_slot {idx_slot} out of bounds"
+                                )),
+                                span,
+                            )
+                        })?;
+                        let iter_entry = locals.get(usize::from(iter_slot)).ok_or_else(|| {
+                            TemplateError::vm(
+                                VmErrorKind::InvalidBytecode(format!(
+                                    "IterNext iter_slot {iter_slot} out of bounds"
+                                )),
+                                span,
+                            )
+                        })?;
+                        if locals.get(usize::from(item_slot)).is_none() {
+                            return Err(TemplateError::vm(
+                                VmErrorKind::InvalidBytecode(format!(
+                                    "IterNext item_slot {item_slot} out of bounds"
+                                )),
+                                span,
+                            ));
+                        }
+                        let idx = match idx_entry.value {
                             TemplateValue::Int(n) if n >= 0 => n as usize,
                             _ => {
                                 return Err(TemplateError::vm(
@@ -2353,18 +2478,18 @@ impl<'a, 's> Vm<'a, 's> {
                                 ));
                             }
                         };
-                        let next = match &locals[usize::from(iter_slot)].value {
+                        let next = match &iter_entry.value {
                             TemplateValue::List(items) => match items.get(idx) {
                                 Some(item_ref) => {
-                                    let weight =
-                                        item_ref.alloc_weight_bounded(remaining).map_err(|_| {
-                                            TemplateError::vm(
-                                                VmErrorKind::AllocationLimitExceeded {
-                                                    limit: self.limits.max_allocations,
-                                                },
-                                                span,
-                                            )
-                                        })?;
+                                    let weight = item_ref.alloc_weight_capped(remaining);
+                                    if weight > remaining {
+                                        return Err(TemplateError::vm(
+                                            VmErrorKind::AllocationLimitExceeded {
+                                                limit: self.budget.limits().max_allocations,
+                                            },
+                                            span,
+                                        ));
+                                    }
                                     Some((item_ref.clone(), weight))
                                 }
                                 None => None,
@@ -2381,25 +2506,20 @@ impl<'a, 's> Vm<'a, 's> {
                         (idx, next)
                     };
                     if let Some((item, weight)) = next_item {
-                        self.loop_iterations += 1;
-                        if self.loop_iterations > self.limits.max_loop_iterations {
-                            return Err(TemplateError::vm(
-                                VmErrorKind::LoopLimitExceeded {
-                                    limit: self.limits.max_loop_iterations,
-                                },
-                                span,
-                            ));
-                        }
+                        self.budget.charge_loop_iteration(span)?;
                         self.charge_alloc(weight, span)?;
                         let VmLocals::Owned(locals) = &mut self.locals else {
                             unreachable!()
                         };
-                        locals[usize::from(item_slot)] = TrackedValue {
-                            value: item,
-                            weight,
-                        };
-                        locals[usize::from(idx_slot)] =
-                            TrackedValue::scalar(TemplateValue::Int((idx + 1) as i64));
+                        if let Some(slot) = locals.get_mut(usize::from(item_slot)) {
+                            *slot = TrackedValue {
+                                value: item,
+                                weight,
+                            };
+                        }
+                        if let Some(slot) = locals.get_mut(usize::from(idx_slot)) {
+                            *slot = TrackedValue::scalar(TemplateValue::Int((idx + 1) as i64));
+                        }
                     } else {
                         pc = jump_end as usize;
                     }

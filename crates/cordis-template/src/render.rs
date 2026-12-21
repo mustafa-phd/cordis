@@ -25,7 +25,10 @@ use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
 use crate::error::{TemplateError, VmErrorKind};
 use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, IrOp, PropArg};
 use crate::value::TemplateValue;
-use crate::vm::{HostRegistry, VmLimits, VmStack, eval_expression_with_stack, execute_chunk};
+use crate::vm::{
+    HostRegistry, VmBudget, VmLimits, VmStack, eval_expression_with_stack_and_budget,
+    execute_chunk_with_budget,
+};
 
 /// Default maximum nested component rendering depth to prevent infinite recursion.
 pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
@@ -163,7 +166,7 @@ pub fn render_to_string(
 ) -> Result<String, TemplateError> {
     let mut out = String::with_capacity(template.estimated_size);
     let mut emitted_styles = HashSet::new();
-    let mut loop_iterations = 0usize;
+    let mut budget = VmBudget::new(ctx.limits);
     let mut stack = VmStack::with_capacity(16);
     let mut sink = RenderSink::Direct(&mut out);
     eval_template_into(
@@ -171,7 +174,7 @@ pub fn render_to_string(
         props,
         &HashMap::new(),
         &mut emitted_styles,
-        &mut loop_iterations,
+        &mut budget,
         ctx,
         0,
         &mut stack,
@@ -261,7 +264,7 @@ pub fn render_stream(
 ) -> Result<TemplateStream, TemplateError> {
     let mut segments = Vec::new();
     let mut emitted_styles = HashSet::new();
-    let mut loop_iterations = 0usize;
+    let mut budget = VmBudget::new(ctx.limits);
     let mut stack = VmStack::with_capacity(16);
     let mut sink = RenderSink::Segments(&mut segments);
     eval_template_into(
@@ -269,7 +272,7 @@ pub fn render_stream(
         props,
         &HashMap::new(),
         &mut emitted_styles,
-        &mut loop_iterations,
+        &mut budget,
         ctx,
         0,
         &mut stack,
@@ -324,7 +327,7 @@ pub fn render_to_ssr_html(
 ) -> Result<Html, TemplateError> {
     let mut segments = Vec::new();
     let mut emitted_styles = HashSet::new();
-    let mut loop_iterations = 0usize;
+    let mut budget = VmBudget::new(ctx.limits);
     let mut stack = VmStack::with_capacity(16);
     let mut sink = RenderSink::Segments(&mut segments);
     eval_template_into(
@@ -332,7 +335,7 @@ pub fn render_to_ssr_html(
         props,
         &HashMap::new(),
         &mut emitted_styles,
-        &mut loop_iterations,
+        &mut budget,
         ctx,
         0,
         &mut stack,
@@ -468,7 +471,7 @@ fn eval_template_into(
     props: &HashMap<String, TemplateValue>,
     caller_slots: &HashMap<String, Vec<OutputSegment>>,
     emitted_styles: &mut HashSet<Blake3Hash>,
-    loop_iterations: &mut usize,
+    budget: &mut VmBudget,
     ctx: &RenderContext,
     depth: usize,
     stack: &mut VmStack,
@@ -489,7 +492,7 @@ fn eval_template_into(
     initial_locals.extend(dense_props);
 
     let mut locals = if let Some(fm) = &template.frontmatter {
-        let frame = execute_chunk(fm, initial_locals, &ctx.hosts, &ctx.limits)?;
+        let frame = execute_chunk_with_budget(fm, initial_locals, &ctx.hosts, budget)?;
         frame.locals
     } else {
         initial_locals
@@ -526,7 +529,7 @@ fn eval_template_into(
         &mut locals,
         &mut dense_slots,
         emitted_styles,
-        loop_iterations,
+        budget,
         ctx,
         depth,
         stack,
@@ -540,7 +543,7 @@ fn eval_ops_into(
     locals: &mut Vec<TemplateValue>,
     dense_slots: &mut [Option<Vec<OutputSegment>>],
     emitted_styles: &mut HashSet<Blake3Hash>,
-    loop_iterations: &mut usize,
+    budget: &mut VmBudget,
     ctx: &RenderContext,
     depth: usize,
     stack: &mut VmStack,
@@ -552,7 +555,8 @@ fn eval_ops_into(
                 sink.push_str(html);
             }
             IrOp::TextExpr { expr, in_template } => {
-                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
+                let val =
+                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
                 let text = val.to_display_string();
                 let escaped = escape_text(&text);
                 if *in_template {
@@ -567,7 +571,8 @@ fn eval_ops_into(
                 expr,
                 standalone,
             } => {
-                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
+                let val =
+                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
                 if *standalone {
                     match val {
                         TemplateValue::Null | TemplateValue::Bool(false) => {}
@@ -592,7 +597,8 @@ fn eval_ops_into(
                 }
             }
             IrOp::StyleExpr(expr) => {
-                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
+                let val =
+                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
                 let css = val.to_display_string();
                 let escaped = escape_style(&css);
                 sink.push_str(escaped.as_ref());
@@ -604,7 +610,7 @@ fn eval_ops_into(
                         locals,
                         dense_slots,
                         emitted_styles,
-                        loop_iterations,
+                        budget,
                         ctx,
                         depth,
                         stack,
@@ -613,13 +619,15 @@ fn eval_ops_into(
                 }
             }
             IrOp::ScriptJsonExpr(expr) => {
-                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
+                let val =
+                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
                 let json = val.to_json_string();
                 let escaped = escape_script_json(&json);
                 sink.push_str(escaped.as_ref());
             }
             IrOp::RawExpr { expr, in_template } => {
-                let val = eval_expression_with_stack(expr, locals, &ctx.hosts, &ctx.limits, stack)?;
+                let val =
+                    eval_expression_with_stack_and_budget(expr, locals, &ctx.hosts, stack, budget)?;
                 let raw_html = val.to_display_string();
                 if *in_template {
                     let safe = escape_template(&raw_html);
@@ -631,12 +639,12 @@ fn eval_ops_into(
             IrOp::Conditional { branches, else_ops } => {
                 let mut matched = false;
                 for branch in branches {
-                    let cond = eval_expression_with_stack(
+                    let cond = eval_expression_with_stack_and_budget(
                         &branch.condition,
                         locals,
                         &ctx.hosts,
-                        &ctx.limits,
                         stack,
+                        budget,
                     )?;
                     if cond.is_truthy() {
                         eval_ops_into(
@@ -644,7 +652,7 @@ fn eval_ops_into(
                             locals,
                             dense_slots,
                             emitted_styles,
-                            loop_iterations,
+                            budget,
                             ctx,
                             depth,
                             stack,
@@ -660,7 +668,7 @@ fn eval_ops_into(
                         locals,
                         dense_slots,
                         emitted_styles,
-                        loop_iterations,
+                        budget,
                         ctx,
                         depth,
                         stack,
@@ -676,8 +684,9 @@ fn eval_ops_into(
                 body,
                 else_ops,
             } => {
-                let iter_val =
-                    eval_expression_with_stack(iterable, locals, &ctx.hosts, &ctx.limits, stack)?;
+                let iter_val = eval_expression_with_stack_and_budget(
+                    iterable, locals, &ctx.hosts, stack, budget,
+                )?;
                 let items: Vec<TemplateValue> = match iter_val {
                     TemplateValue::List(items) => items,
                     TemplateValue::Map(map) => {
@@ -703,7 +712,7 @@ fn eval_ops_into(
                             locals,
                             dense_slots,
                             emitted_styles,
-                            loop_iterations,
+                            budget,
                             ctx,
                             depth,
                             stack,
@@ -717,15 +726,7 @@ fn eval_ops_into(
                         locals.resize(needed, TemplateValue::Null);
                     }
                     for (i, item) in items.into_iter().enumerate() {
-                        *loop_iterations += 1;
-                        if *loop_iterations > ctx.limits.max_loop_iterations {
-                            return Err(TemplateError::vm(
-                                VmErrorKind::LoopLimitExceeded {
-                                    limit: ctx.limits.max_loop_iterations,
-                                },
-                                *span,
-                            ));
-                        }
+                        budget.charge_loop_iteration(*span)?;
                         locals[usize::from(*item_slot)] = item;
                         if let Some(idx_slot) = *index_slot {
                             locals[usize::from(idx_slot)] = TemplateValue::Int(i as i64);
@@ -735,7 +736,7 @@ fn eval_ops_into(
                             locals,
                             dense_slots,
                             emitted_styles,
-                            loop_iterations,
+                            budget,
                             ctx,
                             depth,
                             stack,
@@ -774,7 +775,7 @@ fn eval_ops_into(
                             locals,
                             dense_slots,
                             emitted_styles,
-                            loop_iterations,
+                            budget,
                             ctx,
                             depth + 1,
                             stack,
@@ -799,7 +800,7 @@ fn eval_ops_into(
                         locals,
                         dense_slots,
                         emitted_styles,
-                        loop_iterations,
+                        budget,
                         ctx,
                         depth + 1,
                         stack,
@@ -817,12 +818,8 @@ fn eval_ops_into(
                 for binding in props {
                     let val = match &binding.arg {
                         PropArg::Static(v) => v.clone(),
-                        PropArg::Expr(chunk) => eval_expression_with_stack(
-                            chunk,
-                            locals,
-                            &ctx.hosts,
-                            &ctx.limits,
-                            stack,
+                        PropArg::Expr(chunk) => eval_expression_with_stack_and_budget(
+                            chunk, locals, &ctx.hosts, stack, budget,
                         )?,
                     };
                     child_props.insert(binding.name.clone(), val);
@@ -873,7 +870,7 @@ fn eval_ops_into(
                             locals,
                             dense_slots,
                             emitted_styles,
-                            loop_iterations,
+                            budget,
                             ctx,
                             depth + 1,
                             stack,
@@ -894,7 +891,7 @@ fn eval_ops_into(
                 initial_locals.extend(dense_props);
 
                 let mut child_locals = if let Some(fm) = &child_template.frontmatter {
-                    let frame = execute_chunk(fm, initial_locals, &ctx.hosts, &ctx.limits)?;
+                    let frame = execute_chunk_with_budget(fm, initial_locals, &ctx.hosts, budget)?;
                     frame.locals
                 } else {
                     initial_locals
@@ -909,7 +906,7 @@ fn eval_ops_into(
                     &mut child_locals,
                     &mut child_dense_slots,
                     emitted_styles,
-                    loop_iterations,
+                    budget,
                     ctx,
                     depth + 1,
                     stack,
