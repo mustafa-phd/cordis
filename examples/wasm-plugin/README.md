@@ -1,37 +1,45 @@
-# Rust WASM-Only Plugin Example
+# Rust WebAssembly Component Model Plugin Example (`cordis-guest`)
 
-A minimal, standalone Rust `1.99.1` WebAssembly plugin targeting `wasm32-unknown-unknown` with `serde`, compact binary `postcard`, `wasm-bindgen`, and `serde-wasm-bindgen`.
+A minimal, standalone Rust `1.99.1` WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-guest`, `serde`, and compact binary `postcard` (zero JSON wire serialization, zero `regex`).
 
-Cordis enforces a **WASM-only plugin policy**: native `.node` addons and JSON wire strings across the Rust/WASM boundary are avoided in favor of `wasm32-unknown-unknown` binaries and binary `postcard` / `serde-wasm-bindgen` serialization.
+Cordis enforces a **WASM-only plugin policy**: plugins compile to WebAssembly Component Model (`.wasm`) artifacts loaded by `cordis-wasm-host` (Wasmtime) and exchange typed binary `postcard` payloads.
 
 ## Prerequisites
 
-- Rust `1.99.1` (pinned in repository `rust-toolchain.toml`) with the `wasm32-unknown-unknown` target
-- `wasm-bindgen-cli` matching the `wasm-bindgen` version pinned in `Cargo.lock` (`0.2.130`)
-- Node.js `>=22`
+- Rust `1.99.1` (pinned in repository `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`)
 
 ## Build and Test
 
-Run Rust unit tests:
+Run native Rust unit tests (including `cordis_guest::testing::TestHarness` lifecycle round-trip tests):
 
 ```bash
-cargo test --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
+cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
 ```
 
-Compile to `wasm32-unknown-unknown` and generate Node.js bindings in `examples/wasm-plugin/pkg/`:
+Compile the WebAssembly Component Model `.wasm` artifact for `wasm32-wasip2`:
 
 ```bash
-node examples/wasm-plugin/build.mjs
+cargo build --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
 ```
 
-Run the Node.js smoke test (verifies both `serde-wasm-bindgen` and binary `postcard` `Uint8Array` round-trips, plus malformed-payload error handling):
+Run Clippy checks:
+
+```bash
+cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
+```
+
+Run the example smoke script (runs `cargo test` and builds the WASM artifact):
 
 ```bash
 node examples/wasm-plugin/smoke.mjs
 ```
 
-Or run all repository example smoke tests from the root:
+Validate or run with the Cordis CLI using `examples/wasm-plugin/cordis.yml`:
 
 ```bash
-yarn examples:smoke
+cd examples/wasm-plugin
+cordis check
+cordis doctor
+cordis run
 ```
