@@ -6,7 +6,6 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -15,10 +14,44 @@ use futures_util::Stream;
 use crate::body::BoxByteStream;
 use crate::error::HttpError;
 
-static NEXT_BOUNDARY_ID: AtomicU64 = AtomicU64::new(1);
-
 #[cfg(not(target_arch = "wasm32"))]
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+fn generate_boundary() -> String {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).expect("OS CSPRNG failed while generating multipart boundary");
+    let value = u128::from_be_bytes(random);
+    format!("----cordis-formdata-{value:032x}")
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+fn generate_boundary() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WASM_BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let seq = WASM_BOUNDARY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    let a = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let b = h2.finish();
+
+    let mut seed = [0u8; 24];
+    seed[..8].copy_from_slice(&seq.to_le_bytes());
+    seed[8..16].copy_from_slice(&a.to_le_bytes());
+    seed[16..24].copy_from_slice(&b.to_le_bytes());
+
+    let digest = cordis_core::integrity::blake3_hash(&seed);
+    let mut random = [0u8; 16];
+    random.copy_from_slice(&digest.as_bytes()[..16]);
+    let value = u128::from_be_bytes(random);
+    format!("----cordis-formdata-{value:032x}")
+}
 
 enum PartBody {
     Text(String),
@@ -180,12 +213,15 @@ impl Default for MultipartForm {
 }
 
 impl MultipartForm {
-    /// Creates a new [`MultipartForm`] with a unique generated boundary token.
+    /// Creates a new [`MultipartForm`] with a randomly generated 128-bit boundary token.
+    ///
+    /// On native and WASI targets, the boundary is populated directly from the OS CSPRNG
+    /// (`getrandom`) and fails closed if entropy is unavailable. On bare `wasm32-unknown-unknown`,
+    /// callers requiring cryptographic boundaries should supply an explicit random token via
+    /// [`Self::with_boundary`].
     pub fn new() -> Self {
-        let id = NEXT_BOUNDARY_ID.fetch_add(1, Ordering::Relaxed);
-        let boundary = format!("----cordis-formdata-{id:016x}");
         Self {
-            boundary,
+            boundary: generate_boundary(),
             parts: Vec::new(),
         }
     }
@@ -510,5 +546,53 @@ mod tests {
             "--test-boundary-123--\r\n",
         );
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn generated_boundaries_are_random_rfc2046_and_unique() {
+        use std::collections::HashSet;
+
+        const PREFIX: &str = "----cordis-formdata-";
+        const SAMPLE_COUNT: usize = 64;
+
+        let mut seen = HashSet::with_capacity(SAMPLE_COUNT);
+        let mut parsed_values = Vec::with_capacity(SAMPLE_COUNT);
+
+        for _ in 0..SAMPLE_COUNT {
+            let form = MultipartForm::new();
+            let boundary = form.boundary();
+
+            // 20-byte prefix + 32 lowercase hex characters = 52 ASCII bytes (<= 70 RFC 2046 limit).
+            assert_eq!(boundary.len(), 52);
+            assert!(boundary.starts_with(PREFIX));
+            assert!(boundary.bytes().all(is_valid_boundary_byte));
+            assert!(MultipartForm::with_boundary(boundary).is_ok());
+
+            let suffix = &boundary[PREFIX.len()..];
+            assert_eq!(suffix.len(), 32);
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "expected lowercase hex suffix, got: {suffix}"
+            );
+
+            let val = u128::from_str_radix(suffix, 16).expect("valid 128-bit hex suffix");
+            assert!(
+                seen.insert(boundary.to_owned()),
+                "duplicate boundary generated: {boundary}"
+            );
+            parsed_values.push(val);
+        }
+
+        // Verify consecutive boundaries are not sequential (+1) counter increments.
+        let sequential_pairs = parsed_values
+            .windows(2)
+            .filter(|pair| pair[1] == pair[0].wrapping_add(1))
+            .count();
+        assert_eq!(
+            sequential_pairs, 0,
+            "generated multipart boundaries must not be sequential"
+        );
     }
 }

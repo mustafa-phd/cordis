@@ -609,6 +609,31 @@ impl ResponseBody {
         self.max_body_bytes
     }
 
+    /// Returns `true` if this body is a buffered buffer known to be empty (0 bytes).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_known_empty(&self) -> bool {
+        let guard = lock(&self.inner);
+        match &*guard {
+            ResponseBodyInner::Buffered(b) => b.as_ref().is_none_or(Bytes::is_empty),
+            ResponseBodyInner::NtexBuffered(b) => b.as_ref().is_none_or(|v| v.is_empty()),
+            ResponseBodyInner::Stream(s) => s.is_none(),
+            ResponseBodyInner::NtexStream(s) => s.is_none(),
+        }
+    }
+
+    /// Replaces the inner body with a wrapped streaming body (e.g. streaming decompression)
+    /// and clears `declared_content_length`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn replace_with_stream(
+        &mut self,
+        stream: BoxByteStream,
+        max_body_bytes: Option<usize>,
+    ) {
+        *lock(&self.inner) = ResponseBodyInner::Stream(Some(stream));
+        self.max_body_bytes = max_body_bytes.filter(|&n| n > 0);
+        self.declared_content_length = None;
+    }
+
     /// Cancels and drops any unread stream or buffer.
     pub fn cancel(&self) {
         let mut guard = lock(&self.inner);

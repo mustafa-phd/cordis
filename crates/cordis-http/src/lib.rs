@@ -18,6 +18,8 @@
 pub mod body;
 pub mod config;
 pub mod cookie;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod decompress;
 pub mod error;
 pub mod event_stream;
 pub mod events;
@@ -38,12 +40,13 @@ pub use body::{
 };
 pub use config::{
     CompiledNoProxy, CompiledNoProxyRule, ConfigValidationError, DEFAULT_MAX_BODY_BYTES,
-    DEFAULT_MAX_SSE_EVENT_BYTES, HeaderPatch, HeaderPatchOp, HttpConfig, HttpHeaders,
-    HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RedirectMode, RequestConfig,
-    ResponseType, RetryConfig, SocksDnsMode, SocksProxyDescriptor, SocksVersion, StatusValidator,
-    bypass_proxy, compile_no_proxy, default_port, default_validate_status, from_postcard_bytes,
-    http_config_schema, merge_headers, normalize_method, resolve_url, sanitize_parsed_url,
-    sanitize_url, to_postcard_bytes, validate_http_config, validate_raw_config_json,
+    DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_MAX_SSE_EVENT_BYTES, HeaderPatch, HeaderPatchOp,
+    HttpConfig, HttpHeaders, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
+    RedirectMode, RequestConfig, ResponseType, RetryConfig, SocksDnsMode, SocksProxyDescriptor,
+    SocksVersion, StatusValidator, bypass_proxy, compile_no_proxy, default_port,
+    default_validate_status, from_postcard_bytes, http_config_schema, merge_headers,
+    normalize_method, resolve_url, sanitize_parsed_url, sanitize_url, to_postcard_bytes,
+    validate_http_config, validate_raw_config_json,
 };
 pub use cookie::{
     CookieStore, DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_DOMAIN, MemoryCookieJar, SameSite,
