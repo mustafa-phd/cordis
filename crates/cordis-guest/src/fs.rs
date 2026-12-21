@@ -1,9 +1,11 @@
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{decode, GuestError};
 use crate::host;
+use crate::runtime::call_service;
+use crate::services::SERVICE_FS_EXT;
 
 /// Entry type mirroring `cordis_fs::EntryType` with identical `postcard` wire layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,4 +69,70 @@ pub fn stat(virtual_path: &str) -> Result<Stats, GuestError> {
 pub fn read_dir(virtual_path: &str) -> Result<Vec<DirEntry>, GuestError> {
     let bytes = host::fs_read_dir(virtual_path).map_err(GuestError::Host)?;
     decode(&bytes)
+}
+
+/// Request payload for creating a virtual directory over the `fs_ext` host RPC service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MkdirRequest {
+    /// Virtual directory path to create.
+    pub path: String,
+    /// When `true`, creates missing parent directories and succeeds if the directory exists.
+    pub recursive: bool,
+}
+
+/// Request payload for removing a virtual file or directory over the `fs_ext` host RPC service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveRequest {
+    /// Virtual path to remove.
+    pub path: String,
+    /// When `true`, recursively removes directory contents.
+    pub recursive: bool,
+    /// When `true`, ignores missing paths without returning an error.
+    pub force: bool,
+}
+
+/// Request payload for renaming or moving a virtual entry over the `fs_ext` host RPC service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameRequest {
+    /// Source virtual path.
+    pub from: String,
+    /// Destination virtual path.
+    pub to: String,
+}
+
+/// Creates a virtual directory through the `fs_ext` host RPC service (`fs_ext::mkdir`).
+pub fn mkdir(virtual_path: &str, recursive: bool) -> Result<(), GuestError> {
+    call_service(
+        SERVICE_FS_EXT,
+        "mkdir",
+        &MkdirRequest {
+            path: virtual_path.to_string(),
+            recursive,
+        },
+    )
+}
+
+/// Removes a virtual file or directory through the `fs_ext` host RPC service (`fs_ext::remove`).
+pub fn remove(virtual_path: &str, recursive: bool, force: bool) -> Result<(), GuestError> {
+    call_service(
+        SERVICE_FS_EXT,
+        "remove",
+        &RemoveRequest {
+            path: virtual_path.to_string(),
+            recursive,
+            force,
+        },
+    )
+}
+
+/// Renames or moves a virtual file or directory through the `fs_ext` host RPC service (`fs_ext::rename`).
+pub fn rename(from_virtual_path: &str, to_virtual_path: &str) -> Result<(), GuestError> {
+    call_service(
+        SERVICE_FS_EXT,
+        "rename",
+        &RenameRequest {
+            from: from_virtual_path.to_string(),
+            to: to_virtual_path.to_string(),
+        },
+    )
 }

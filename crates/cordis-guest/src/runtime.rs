@@ -10,25 +10,104 @@ use crate::host;
 type EventHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
 
+struct EventList {
+    head: u64,
+    tail: u64,
+}
+
+struct HandlerNode {
+    event_name: String,
+    handler: Option<EventHandler>,
+    prev: Option<u64>,
+    next: Option<u64>,
+}
+
 struct RuntimeState {
-    handlers_by_id: HashMap<u64, EventHandler>,
-    event_to_ids: HashMap<String, Vec<u64>>,
-    id_to_event: HashMap<u64, String>,
+    nodes: HashMap<u64, HandlerNode>,
+    event_lists: HashMap<String, EventList>,
     disposers: Vec<DisposeCallback>,
 }
 
 impl RuntimeState {
     fn new() -> Self {
         Self {
-            handlers_by_id: HashMap::new(),
-            event_to_ids: HashMap::new(),
-            id_to_event: HashMap::new(),
+            nodes: HashMap::new(),
+            event_lists: HashMap::new(),
             disposers: Vec::new(),
         }
     }
+
+    fn unlink(&mut self, subscription_id: u64) -> bool {
+        let Some(node) = self.nodes.remove(&subscription_id) else {
+            return false;
+        };
+
+        if let Some(prev_id) = node.prev {
+            if let Some(prev_node) = self.nodes.get_mut(&prev_id) {
+                prev_node.next = node.next;
+            }
+        } else if let Some(next_id) = node.next {
+            if let Some(list) = self.event_lists.get_mut(&node.event_name) {
+                list.head = next_id;
+            }
+        } else {
+            self.event_lists.remove(&node.event_name);
+        }
+
+        if let Some(next_id) = node.next {
+            if let Some(next_node) = self.nodes.get_mut(&next_id) {
+                next_node.prev = node.prev;
+            }
+        } else if let Some(prev_id) = node.prev {
+            if let Some(list) = self.event_lists.get_mut(&node.event_name) {
+                list.tail = prev_id;
+            }
+        }
+
+        true
+    }
+
+    fn insert_handler(&mut self, id: u64, event_name: &str, handler: EventHandler) {
+        if self.nodes.contains_key(&id) {
+            self.unlink(id);
+        }
+
+        let key = event_name.to_string();
+        let prev = if let Some(list) = self.event_lists.get_mut(&key) {
+            let old_tail = list.tail;
+            if let Some(tail_node) = self.nodes.get_mut(&old_tail) {
+                tail_node.next = Some(id);
+            }
+            list.tail = id;
+            Some(old_tail)
+        } else {
+            self.event_lists
+                .insert(key.clone(), EventList { head: id, tail: id });
+            None
+        };
+
+        self.nodes.insert(
+            id,
+            HandlerNode {
+                event_name: key,
+                handler: Some(handler),
+                prev,
+                next: None,
+            },
+        );
+    }
+
+    fn event_ids(&self, event_name: &str) -> Vec<u64> {
+        let mut ids = Vec::new();
+        let mut cursor = self.event_lists.get(event_name).map(|list| list.head);
+        while let Some(id) = cursor {
+            ids.push(id);
+            cursor = self.nodes.get(&id).and_then(|node| node.next);
+        }
+        ids
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 mod state_cell {
     extern crate std;
 
@@ -41,49 +120,6 @@ mod state_cell {
 
     pub(super) fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
         RUNTIME.with(|cell| f(&mut cell.borrow_mut()))
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-#[allow(unsafe_code)]
-mod state_cell {
-    use super::RuntimeState;
-    use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, Ordering};
-
-    struct WasmLock {
-        locked: AtomicBool,
-        value: UnsafeCell<Option<RuntimeState>>,
-    }
-
-    // SAFETY: `wasm32` component guests execute on a single thread; the atomic
-    // lock additionally guards against accidental re-entrant mutable aliasing.
-    unsafe impl Sync for WasmLock {}
-
-    static RUNTIME: WasmLock = WasmLock {
-        locked: AtomicBool::new(false),
-        value: UnsafeCell::new(None),
-    };
-
-    pub(super) fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
-        if RUNTIME
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            panic!("re-entrant access to cordis-guest runtime state");
-        }
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                RUNTIME.locked.store(false, Ordering::Release);
-            }
-        }
-        let _guard = Reset;
-        // SAFETY: Exclusive access is guaranteed by the `AtomicBool` lock above.
-        let slot = unsafe { &mut *RUNTIME.value.get() };
-        let state = slot.get_or_insert_with(RuntimeState::new);
-        f(state)
     }
 }
 
@@ -133,25 +169,14 @@ where
 
 fn register_handler(id: u64, event_name: &str, handler: EventHandler) {
     state_cell::with_state(|state| {
-        let key = event_name.to_string();
-        state.handlers_by_id.insert(id, handler);
-        state.event_to_ids.entry(key.clone()).or_default().push(id);
-        state.id_to_event.insert(id, key);
+        state.insert_handler(id, event_name, handler);
     });
 }
 
 /// Removes a previously registered event subscription in O(1) time.
 pub fn unsubscribe(subscription_id: u64) -> Result<(), GuestError> {
     state_cell::with_state(|state| {
-        state.handlers_by_id.remove(&subscription_id);
-        if let Some(event_name) = state.id_to_event.remove(&subscription_id) {
-            if let Some(ids) = state.event_to_ids.get_mut(&event_name) {
-                ids.retain(|&id| id != subscription_id);
-                if ids.is_empty() {
-                    state.event_to_ids.remove(&event_name);
-                }
-            }
-        }
+        state.unlink(subscription_id);
     });
     host::event_unsubscribe(subscription_id).map_err(GuestError::Host)
 }
@@ -202,24 +227,26 @@ where
 }
 
 /// Dispatches an incoming host event to all handlers registered for `event_name` in O(1) lookup time.
+///
+/// Returns [`GuestError::HandlerNotFound`] (formatted as `Err(String)`) when no handler is
+/// registered for `event_name`.
 #[doc(hidden)]
 pub fn dispatch_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let ids: Vec<u64> = state_cell::with_state(|state| {
-        state
-            .event_to_ids
-            .get(event_name)
-            .cloned()
-            .unwrap_or_default()
-    });
+    let ids = state_cell::with_state(|state| state.event_ids(event_name));
 
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Err(GuestError::HandlerNotFound(event_name.to_string()).into());
     }
 
     let mut last_output = Vec::new();
     for id in ids {
         // Extract handler before invoking so callbacks may re-entrantly call `on` or `unsubscribe`.
-        let maybe_handler = state_cell::with_state(|state| state.handlers_by_id.remove(&id));
+        let maybe_handler = state_cell::with_state(|state| {
+            state
+                .nodes
+                .get_mut(&id)
+                .and_then(|node| node.handler.take())
+        });
         let Some(mut handler) = maybe_handler else {
             continue;
         };
@@ -228,8 +255,8 @@ pub fn dispatch_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, Strin
 
         // Restore handler only if it was not unsubscribed during its own execution.
         state_cell::with_state(|state| {
-            if state.id_to_event.contains_key(&id) {
-                state.handlers_by_id.insert(id, handler);
+            if let Some(node) = state.nodes.get_mut(&id) {
+                node.handler = Some(handler);
             }
         });
 
@@ -239,13 +266,18 @@ pub fn dispatch_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, Strin
     Ok(last_output)
 }
 
-/// Clears all registered event handlers and executes `on_dispose` callbacks in LIFO order.
+/// Unsubscribes all active host subscriptions, clears local event tables, and executes
+/// `on_dispose` callbacks in LIFO order.
 #[doc(hidden)]
 pub fn run_disposers() -> Result<(), String> {
+    let active_ids: Vec<u64> =
+        state_cell::with_state(|state| state.nodes.keys().copied().collect());
+    for id in active_ids {
+        let _ = host::event_unsubscribe(id);
+    }
     let disposers = state_cell::with_state(|state| {
-        state.handlers_by_id.clear();
-        state.event_to_ids.clear();
-        state.id_to_event.clear();
+        state.nodes.clear();
+        state.event_lists.clear();
         core::mem::take(&mut state.disposers)
     });
     for cleanup in disposers.into_iter().rev() {

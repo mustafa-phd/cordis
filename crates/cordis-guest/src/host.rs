@@ -59,14 +59,17 @@ mod imp {
     use alloc::format;
     use alloc::string::ToString;
     use core::cell::RefCell;
-    use hashbrown::HashMap;
+    use hashbrown::{HashMap, HashSet};
     use serde::{de::DeserializeOwned, Serialize};
     use std::rc::Rc;
 
     pub(crate) type MockServiceFn = Rc<dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String>>;
+    pub(crate) type MockMethodFn = Rc<dyn Fn(&[u8]) -> Result<Vec<u8>, String>>;
 
     struct MockHostState {
         services: HashMap<String, MockServiceFn>,
+        service_methods: HashMap<(String, String), MockMethodFn>,
+        registered_services: HashSet<String>,
         emitted: Vec<(String, Vec<u8>)>,
         next_sub_id: u64,
         subscriptions: HashMap<u64, String>,
@@ -79,6 +82,8 @@ mod imp {
         fn new() -> Self {
             Self {
                 services: HashMap::new(),
+                service_methods: HashMap::new(),
+                registered_services: HashSet::new(),
                 emitted: Vec::new(),
                 next_sub_id: 1,
                 subscriptions: HashMap::new(),
@@ -98,17 +103,34 @@ mod imp {
         method: &str,
         payload: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let handler = MOCK_HOST.with(|cell| cell.borrow().services.get(service_name).cloned());
-        match handler {
-            Some(f) => f(method, payload),
-            None => Err(format!(
+        let method_key = (service_name.to_string(), method.to_string());
+        let (method_handler, service_handler, is_registered) = MOCK_HOST.with(|cell| {
+            let state = cell.borrow();
+            (
+                state.service_methods.get(&method_key).cloned(),
+                state.services.get(service_name).cloned(),
+                state.registered_services.contains(service_name),
+            )
+        });
+        if let Some(f) = method_handler {
+            return f(payload);
+        }
+        if let Some(f) = service_handler {
+            return f(method, payload);
+        }
+        if is_registered {
+            Err(format!(
+                "unknown method \"{method}\" on service \"{service_name}\""
+            ))
+        } else {
+            Err(format!(
                 "capability denied: mock service \"{service_name}\" is not registered"
-            )),
+            ))
         }
     }
 
     pub(crate) fn has_service(service_name: &str) -> bool {
-        MOCK_HOST.with(|cell| cell.borrow().services.contains_key(service_name))
+        MOCK_HOST.with(|cell| cell.borrow().registered_services.contains(service_name))
     }
 
     pub(crate) fn event_emit(event_name: &str, payload: &[u8]) -> Result<(), String> {
@@ -233,21 +255,27 @@ mod imp {
             runtime::reset();
         }
 
-        /// Registers a raw `postcard` mock host service handler.
+        /// Registers a raw `postcard` mock host service handler (used as a fallback when no
+        /// per-method handler was registered via [`Self::mock_service_typed`]).
         pub fn mock_service<F>(&self, service_name: &str, handler: F) -> &Self
         where
             F: Fn(&str, &[u8]) -> Result<Vec<u8>, String> + 'static,
         {
             MOCK_HOST.with(|cell| {
-                cell.borrow_mut()
+                let mut state = cell.borrow_mut();
+                state.registered_services.insert(service_name.to_string());
+                state
                     .services
                     .insert(service_name.to_string(), Rc::new(handler));
             });
             self
         }
 
-        /// Registers a typed single-method mock host service that decodes `Req` with strict
+        /// Registers a typed per-method mock host service handler that decodes `Req` with strict
         /// trailing-byte checking and encodes `Res` with `postcard`.
+        ///
+        /// Multiple calls for different methods on the same `service_name` compose cleanly
+        /// without overwriting previously registered methods.
         pub fn mock_service_typed<Req, Res, F>(
             &self,
             service_name: &str,
@@ -259,16 +287,21 @@ mod imp {
             Res: Serialize + 'static,
             F: Fn(Req) -> Result<Res, String> + 'static,
         {
-            let expected = expected_method.to_string();
             let handler = Box::new(handler);
-            self.mock_service(service_name, move |method, payload| {
-                if method != expected {
-                    return Err(format!("unknown method \"{method}\""));
-                }
+            let method_fn: MockMethodFn = Rc::new(move |payload| {
                 let req: Req = decode(payload).map_err(String::from)?;
                 let res = handler(req)?;
                 encode(&res).map_err(String::from)
-            })
+            });
+            MOCK_HOST.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.registered_services.insert(service_name.to_string());
+                state.service_methods.insert(
+                    (service_name.to_string(), expected_method.to_string()),
+                    method_fn,
+                );
+            });
+            self
         }
 
         /// Seeds a virtual file in the mock filesystem.
