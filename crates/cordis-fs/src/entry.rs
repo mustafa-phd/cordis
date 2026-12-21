@@ -91,6 +91,15 @@ pub struct RealpathResult {
     pub url: Url,
 }
 
+/// The result of `FsProvider::resolve_and_stat` / `Fs::resolve_and_stat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveAndStatResult {
+    /// Canonical location with every symbolic link resolved (or the resolved URL if `realpath` is unsupported).
+    pub url: Url,
+    /// Metadata of the resolved entry.
+    pub stats: Stats,
+}
+
 /// Options for [`crate::Fs::copy`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyOptions {

@@ -11,10 +11,12 @@ use cordis_core::{
     IntegrityLedger, MlDsa65PublicKey, blake3_hash,
 };
 use std::any::Any;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 use wasmtime::{Engine, Trap};
 
 /// File extensions forbidden across all Cordis plugin loaders (native addons).
@@ -112,6 +114,96 @@ pub(super) fn map_sidecar_read_error(sig_path: PathBuf, err: std::io::Error) -> 
             source: err,
         }
     }
+}
+
+/// Reads at most `max_bytes` from `path`, pre-checking file metadata length and capping the
+/// reader with `Read::take(max_bytes + 1)` to prevent TOCTOU file growth.
+pub(super) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
+    let file = std::fs::File::open(path).map_err(|source| WasmHostError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let meta_len = file
+        .metadata()
+        .map_err(|source| WasmHostError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if meta_len > max_bytes as u64 {
+        return Err(WasmHostError::FileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: meta_len,
+            max_bytes,
+        });
+    }
+    let take_limit = (max_bytes as u64).saturating_add(1);
+    let capacity = usize::try_from(meta_len)
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(capacity);
+    file.take(take_limit)
+        .read_to_end(&mut buf)
+        .map_err(|source| WasmHostError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() > max_bytes {
+        return Err(WasmHostError::FileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: buf.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(buf)
+}
+
+/// Async version of [`read_file_bounded`] using `tokio::fs::File` and `AsyncReadExt::take`.
+pub(super) async fn read_file_bounded_async(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, WasmHostError> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|source| WasmHostError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let meta_len = file
+        .metadata()
+        .await
+        .map_err(|source| WasmHostError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if meta_len > max_bytes as u64 {
+        return Err(WasmHostError::FileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: meta_len,
+            max_bytes,
+        });
+    }
+    let take_limit = (max_bytes as u64).saturating_add(1);
+    let capacity = usize::try_from(meta_len)
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(capacity);
+    file.take(take_limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|source| WasmHostError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() > max_bytes {
+        return Err(WasmHostError::FileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: buf.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(buf)
 }
 
 const WASM_LEDGER_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:ledger:v1\0";

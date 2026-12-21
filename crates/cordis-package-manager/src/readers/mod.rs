@@ -121,15 +121,46 @@ pub(crate) fn resolve_hoisted_dep(
     dep_name: &str,
     state: &InstallState,
 ) -> Option<String> {
+    let dep = dep_name.trim_matches('/');
+    let needs_norm = parent_loc.starts_with('/')
+        || parent_loc.contains("//")
+        || parent_loc.contains("/.")
+        || parent_loc == "."
+        || parent_loc == ".."
+        || parent_loc.starts_with("./")
+        || parent_loc.starts_with("../")
+        || dep.contains("//")
+        || dep.contains("/.")
+        || dep == "."
+        || dep == ".."
+        || dep.starts_with("./")
+        || dep.starts_with("../");
+
+    let mut buf = String::with_capacity(parent_loc.len() + "/node_modules/".len() + dep.len());
     let mut current = parent_loc;
     loop {
-        let candidate = if current.is_empty() {
-            posix_join("node_modules", dep_name)
+        buf.clear();
+        if needs_norm {
+            let joined = if current.is_empty() {
+                posix_join("node_modules", dep_name)
+            } else {
+                posix_join(&posix_join(current, "node_modules"), dep_name)
+            };
+            buf.push_str(&joined);
         } else {
-            posix_join(&posix_join(current, "node_modules"), dep_name)
-        };
-        if state.contains_key(&candidate) {
-            return Some(candidate);
+            let cur = current.trim_end_matches('/');
+            if !cur.is_empty() {
+                buf.push_str(cur);
+                buf.push('/');
+            }
+            buf.push_str("node_modules");
+            if !dep.is_empty() {
+                buf.push('/');
+                buf.push_str(dep);
+            }
+        }
+        if state.contains_key(buf.as_str()) {
+            return Some(buf);
         }
         if current.is_empty() {
             return None;
@@ -152,3 +183,63 @@ pub use yarn_berry::{
     read_yarn_berry_isolated_graph, read_yarn_berry_isolated_state,
 };
 pub use yarn_classic::{read_yarn_classic_graph, read_yarn_classic_state};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PackageState;
+
+    fn dummy_pkg(name: &str) -> PackageState {
+        PackageState {
+            name: name.to_string(),
+            version: Some("1.0.0".to_string()),
+            resolution: format!("{name}@1.0.0"),
+            local: false,
+            realpath: format!("/tmp/{name}"),
+        }
+    }
+
+    #[test]
+    fn resolve_hoisted_dep_probes_nested_ancestor_and_root_locations() {
+        let mut state = InstallState::new();
+        for loc in [
+            "node_modules/a",
+            "node_modules/a/node_modules/b",
+            "node_modules/a/node_modules/b/node_modules/direct",
+            "node_modules/a/node_modules/mid",
+            "node_modules/mid",
+            "node_modules/root-only",
+            "node_modules/@scope/pkg",
+        ] {
+            state.insert(loc.to_string(), dummy_pkg(loc));
+        }
+
+        let deep = "node_modules/a/node_modules/b";
+        assert_eq!(
+            resolve_hoisted_dep(deep, "direct", &state).as_deref(),
+            Some("node_modules/a/node_modules/b/node_modules/direct")
+        );
+        // Closer ancestor shadows root package.
+        assert_eq!(
+            resolve_hoisted_dep(deep, "mid", &state).as_deref(),
+            Some("node_modules/a/node_modules/mid")
+        );
+        // Falls back all the way to root node_modules.
+        assert_eq!(
+            resolve_hoisted_dep(deep, "root-only", &state).as_deref(),
+            Some("node_modules/root-only")
+        );
+        // Scoped package resolution.
+        assert_eq!(
+            resolve_hoisted_dep(deep, "@scope/pkg", &state).as_deref(),
+            Some("node_modules/@scope/pkg")
+        );
+        // Empty parent resolves directly under root node_modules.
+        assert_eq!(
+            resolve_hoisted_dep("", "root-only", &state).as_deref(),
+            Some("node_modules/root-only")
+        );
+        // Missing dependency returns None.
+        assert_eq!(resolve_hoisted_dep(deep, "missing", &state), None);
+    }
+}

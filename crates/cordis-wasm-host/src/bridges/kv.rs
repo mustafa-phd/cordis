@@ -1,3 +1,4 @@
+use super::kv_snapshot::decode_bounded_snapshot;
 use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest,
@@ -10,9 +11,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use url::Url;
 
-/// Resource quotas enforced per named KV store by [`KvStore`].
+/// Default maximum number of distinct named KV stores allowed in a [`KvStore`].
+pub const DEFAULT_MAX_KV_STORES: usize = 256;
+/// Default maximum byte length accepted when streaming a `postcard` KV snapshot (64 MiB).
+pub const DEFAULT_MAX_KV_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Resource quotas enforced across and per named KV store by [`KvStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvStoreLimits {
+    /// Maximum number of distinct named stores allowed concurrently (default: 256).
+    pub max_stores: usize,
     /// Maximum number of keys allowed per named store (default: 10,000).
     pub max_entries_per_store: usize,
     /// Maximum UTF-8 byte length of a single key (default: 1 KiB).
@@ -21,24 +29,28 @@ pub struct KvStoreLimits {
     pub max_value_bytes: usize,
     /// Maximum aggregate key + value bytes per named store (default: 16 MiB).
     pub max_total_bytes_per_store: usize,
+    /// Maximum raw byte length accepted when streaming a `postcard` snapshot (default: 64 MiB).
+    pub max_snapshot_bytes: usize,
 }
 
 impl Default for KvStoreLimits {
     fn default() -> Self {
         Self {
+            max_stores: DEFAULT_MAX_KV_STORES,
             max_entries_per_store: 10_000,
             max_key_bytes: 1024,
             max_value_bytes: 1024 * 1024,
             max_total_bytes_per_store: 16 * 1024 * 1024,
+            max_snapshot_bytes: DEFAULT_MAX_KV_SNAPSHOT_BYTES,
         }
     }
 }
 
 #[derive(Default)]
-struct KvBucket {
-    entries: HashMap<String, Vec<u8>>,
-    total_bytes: usize,
-    removed: bool,
+pub(super) struct KvBucket {
+    pub(super) entries: HashMap<String, Vec<u8>>,
+    pub(super) total_bytes: usize,
+    pub(super) removed: bool,
 }
 
 /// Thread-safe, O(1) bounded in-memory key-value store with named store isolation and
@@ -82,17 +94,23 @@ impl KvStore {
             .cloned()
     }
 
-    fn get_or_create_bucket(&self, store: &str) -> Arc<RwLock<KvBucket>> {
+    fn get_or_create_bucket(&self, store: &str) -> Result<Arc<RwLock<KvBucket>>, String> {
         if let Some(bucket) = self.get_bucket(store) {
-            return bucket;
+            return Ok(bucket);
         }
         let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
         if let Some(bucket) = outer.get(store) {
-            return Arc::clone(bucket);
+            return Ok(Arc::clone(bucket));
+        }
+        if outer.len() >= self.limits.max_stores {
+            return Err(format!(
+                "kv store quota exceeded: max {} stores allowed",
+                self.limits.max_stores
+            ));
         }
         let bucket = Arc::new(RwLock::new(KvBucket::default()));
         outer.insert(store.to_owned(), Arc::clone(&bucket));
-        bucket
+        Ok(bucket)
     }
 
     /// Gets a value by `(store, key)` in O(1) time.
@@ -127,7 +145,7 @@ impl KvStore {
 
         let new_entry_bytes = key.len().saturating_add(value.len());
         loop {
-            let bucket_arc = self.get_or_create_bucket(store);
+            let bucket_arc = self.get_or_create_bucket(store)?;
             let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
             if bucket.removed {
                 drop(bucket);
@@ -292,43 +310,21 @@ impl KvStore {
         while let Some(chunk) = stream.next().await {
             let chunk =
                 chunk.map_err(|err| format!("failed to read kv snapshot from {url}: {err}"))?;
-            bytes.extend_from_slice(&chunk);
-        }
-        let snapshot: BTreeMap<String, BTreeMap<String, Vec<u8>>> =
-            decode_postcard(&bytes).map_err(|err| err.to_string())?;
-
-        let mut loaded: HashMap<String, Arc<RwLock<KvBucket>>> =
-            HashMap::with_capacity(snapshot.len());
-        for (store_name, entries) in snapshot {
-            if entries.len() > self.limits.max_entries_per_store {
+            let next_len = bytes.len().checked_add(chunk.len()).ok_or_else(|| {
+                format!(
+                    "kv snapshot at {url} exceeds max_snapshot_bytes ({})",
+                    self.limits.max_snapshot_bytes
+                )
+            })?;
+            if next_len > self.limits.max_snapshot_bytes {
                 return Err(format!(
-                    "kv snapshot store \"{store_name}\" exceeds max_entries_per_store ({})",
-                    self.limits.max_entries_per_store
+                    "kv snapshot at {url} exceeds max_snapshot_bytes ({})",
+                    self.limits.max_snapshot_bytes
                 ));
             }
-            let mut bucket = KvBucket::default();
-            for (k, v) in entries {
-                if k.len() > self.limits.max_key_bytes || v.len() > self.limits.max_value_bytes {
-                    return Err(format!(
-                        "kv snapshot entry \"{k}\" in store \"{store_name}\" exceeds key/value limits"
-                    ));
-                }
-                bucket.total_bytes = bucket
-                    .total_bytes
-                    .saturating_add(k.len())
-                    .saturating_add(v.len());
-                if bucket.total_bytes > self.limits.max_total_bytes_per_store {
-                    return Err(format!(
-                        "kv snapshot store \"{store_name}\" exceeds max_total_bytes_per_store ({})",
-                        self.limits.max_total_bytes_per_store
-                    ));
-                }
-                bucket.entries.insert(k, v);
-            }
-            if !bucket.entries.is_empty() {
-                loaded.insert(store_name, Arc::new(RwLock::new(bucket)));
-            }
+            bytes.extend_from_slice(&chunk);
         }
+        let loaded = decode_bounded_snapshot(&bytes, &self.limits)?;
 
         let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
         for old_bucket in outer.values() {
@@ -438,6 +434,7 @@ mod tests {
             max_key_bytes: 16,
             max_value_bytes: 32,
             max_total_bytes_per_store: 40,
+            ..KvStoreLimits::default()
         });
         let svc = kv_rpc_service(kv.clone());
 

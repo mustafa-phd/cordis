@@ -7,7 +7,7 @@ use crate::parser::{parse_template_body_with_limit, split_frontmatter};
 use crate::vm::{BytecodeCache, VmLimits, compile_frontmatter_with_prebound};
 
 use super::builder::IrBuilder;
-use super::helpers::{estimate_ir_size, has_scoped_style};
+use super::helpers::{estimate_ir_size, has_scoped_style, template_uses_slot};
 use super::types::{CompiledTemplate, PropSchema, SlotSchema, compute_template_hash};
 
 /// Compiles Astro-style `.cordis` / `.astro` source templates into flat [`CompiledTemplate`] IR.
@@ -132,11 +132,13 @@ impl TemplateCompiler {
         builder.lower_nodes(&nodes, &mut ops)?;
         let local_count = builder.next_slot;
         let estimated_size = estimate_ir_size(&ops);
+        let uses_props_map = template_uses_slot(frontmatter.as_ref(), &ops, 0);
 
         Ok(CompiledTemplate {
             hash,
             frontmatter,
             props_slot: 0,
+            uses_props_map,
             local_count,
             prop_schema,
             slot_schema,

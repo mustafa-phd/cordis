@@ -235,7 +235,10 @@ async fn reads_yarn_berry_hoisted_dependency_graph() {
     )
     .unwrap();
 
+    let state = read_yarn_berry_hoisted_state(&dir).await.unwrap();
     let graph = read_yarn_berry_hoisted_graph(&dir).await.unwrap();
+    assert_eq!(state, graph.state);
+
     let index = crate::state::PackageIndex::from_graph(graph);
     let why = index.why("beta");
     assert_eq!(why.paths.len(), 1);
@@ -416,15 +419,114 @@ async fn reads_yarn_berry_isolated_dependency_graph() {
     gz.write_all(&buf).unwrap();
     std::fs::write(&state_path, gz.finish().unwrap()).unwrap();
 
+    let state = read_yarn_berry_isolated_state(&dir, &state_path)
+        .await
+        .unwrap();
     let graph = read_yarn_berry_isolated_graph(&dir, &state_path)
         .await
         .unwrap();
+    assert_eq!(state, graph.state);
+
     let index = crate::state::PackageIndex::from_graph(graph);
     let why = index.why("beta");
     assert_eq!(why.paths.len(), 1);
     assert!(why.paths[0].reaches_root);
     let names: Vec<&str> = why.paths[0].nodes.iter().map(|n| n.name.as_str()).collect();
     assert_eq!(names, vec!["beta", "alpha"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn yarn_berry_hoisted_state_skips_yarn_lock_and_root_package_json() {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-pm-yarn-berry-state-only-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    std::fs::write(
+        dir.join("node_modules/.yarn-state.yml"),
+        "__metadata:\n  version: 2\n'alpha@npm:1.2.3':\n  locations:\n    - 'node_modules/alpha'\n",
+    )
+    .unwrap();
+
+    // Works with neither yarn.lock nor root package.json present.
+    let state_missing = read_yarn_berry_hoisted_state(&dir).await.unwrap();
+    assert_eq!(state_missing.len(), 1);
+    assert_eq!(state_missing["node_modules/alpha"].name, "alpha");
+
+    // Replacing yarn.lock with a directory (EISDIR) and writing invalid root package.json
+    // must still succeed for state-only reads, while graph reading fails.
+    std::fs::create_dir_all(dir.join("yarn.lock")).unwrap();
+    std::fs::write(dir.join("package.json"), "{invalid json").unwrap();
+
+    let state_unreadable_graph_files = read_yarn_berry_hoisted_state(&dir).await.unwrap();
+    assert_eq!(state_unreadable_graph_files, state_missing);
+    assert!(read_yarn_berry_hoisted_graph(&dir).await.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn yarn_berry_hoisted_graph_concurrent_fallback_without_lockfile_is_deterministic() {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-pm-yarn-berry-fallback-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","dependencies":{"pkg-00":"^1.0.0"}}"#,
+    )
+    .unwrap();
+
+    // Create 48 packages (> CONCURRENCY_LIMIT = 32) without yarn.lock so every
+    // package falls back to concurrent package.json manifest reads.
+    let count = 48usize;
+    let mut yarn_state = String::from("__metadata:\n  version: 2\n");
+    for i in 0..count {
+        let name = format!("pkg-{i:02}");
+        yarn_state.push_str(&format!(
+            "'{name}@npm:1.0.0':\n  locations:\n    - 'node_modules/{name}'\n"
+        ));
+        let pkg_dir = dir.join("node_modules").join(&name);
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let manifest = if i + 1 < count {
+            let next = format!("pkg-{:02}", i + 1);
+            format!(r#"{{"name":"{name}","version":"1.0.0","dependencies":{{"{next}":"^1.0.0"}}}}"#)
+        } else {
+            format!(r#"{{"name":"{name}","version":"1.0.0"}}"#)
+        };
+        std::fs::write(pkg_dir.join("package.json"), manifest).unwrap();
+    }
+    std::fs::write(dir.join("node_modules/.yarn-state.yml"), yarn_state).unwrap();
+
+    let state = read_yarn_berry_hoisted_state(&dir).await.unwrap();
+    let graph1 = read_yarn_berry_hoisted_graph(&dir).await.unwrap();
+    let graph2 = read_yarn_berry_hoisted_graph(&dir).await.unwrap();
+
+    assert_eq!(state, graph1.state);
+    assert_eq!(graph1.edges, graph2.edges);
+    assert_eq!(graph1.root_dependencies, vec!["node_modules/pkg-00"]);
+    assert_eq!(graph1.edges.len(), count - 1);
+
+    let expected_edges: Vec<(String, String)> = (0..count - 1)
+        .map(|i| {
+            (
+                format!("node_modules/pkg-{i:02}"),
+                format!("node_modules/pkg-{:02}", i + 1),
+            )
+        })
+        .collect();
+    assert_eq!(graph1.edges, expected_edges);
+
+    let index = crate::state::PackageIndex::from_graph(graph1);
+    let why = index.why(&format!("pkg-{:02}", count - 1));
+    assert_eq!(why.paths.len(), 1);
+    assert!(why.paths[0].reaches_root);
+    assert_eq!(why.paths[0].nodes.len(), count);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

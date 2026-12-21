@@ -189,6 +189,26 @@ fn render_head_collector_buffered(head_collector: HeadCollector) -> String {
     head_buf
 }
 
+fn assemble_with_head(current: String, head_buf: &str, head_close_offset: Option<usize>) -> String {
+    if head_buf.is_empty() {
+        return current;
+    }
+    let pos = head_close_offset.or_else(|| current.find("</head>"));
+    let mut out = String::with_capacity(current.len() + head_buf.len());
+    match pos {
+        Some(pos) => {
+            out.push_str(&current[..pos]);
+            out.push_str(head_buf);
+            out.push_str(&current[pos..]);
+        }
+        None => {
+            out.push_str(head_buf);
+            out.push_str(&current);
+        }
+    }
+    out
+}
+
 /// Renders complete HTML to a `String`, awaiting all nested `Suspense` boundaries.
 ///
 /// Uses [`ErrorMode::Fallback`] so any failed or timed-out boundary renders its
@@ -237,7 +257,7 @@ pub async fn render_to_string_with_options(
             HeadInsertion::OffsetInFirstStatic(offset) => Some(offset),
             HeadInsertion::None | HeadInsertion::Slot => None,
         };
-        return Ok(splice_head_markup(current, &head_buf, head_close_offset));
+        return Ok(assemble_with_head(current, &head_buf, head_close_offset));
     }
 
     if !current.is_empty() {

@@ -1,8 +1,6 @@
 //! Typed `postcard` client for the `ssr` host service.
 
 use alloc::string::String;
-#[cfg(feature = "runtime")]
-use alloc::string::ToString;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +119,21 @@ pub struct UnregisterHeadHookResponse {
     pub removed: bool,
 }
 
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct RenderFragmentRequestRef<'a> {
+    fragment: &'a str,
+    path: &'a str,
+    props: &'a [u8],
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct RegisterHeadHookRequestRef<'a> {
+    event_name: &'a str,
+    priority: i32,
+}
+
 /// Renders a named SSR fragment with typed `postcard`-encoded `props`.
 #[cfg(feature = "runtime")]
 pub fn render_fragment<P: Serialize + ?Sized>(
@@ -132,10 +145,10 @@ pub fn render_fragment<P: Serialize + ?Sized>(
     call_service(
         SERVICE_SSR,
         "render_fragment",
-        &RenderFragmentRequest {
-            fragment: fragment.to_string(),
-            path: path.to_string(),
-            props: props_bytes,
+        &RenderFragmentRequestRef {
+            fragment,
+            path,
+            props: &props_bytes,
         },
     )
 }
@@ -146,8 +159,8 @@ pub fn register_head_hook(event_name: &str, priority: i32) -> Result<u64, GuestE
     let resp: RegisterHeadHookResponse = call_service(
         SERVICE_SSR,
         "register_head_hook",
-        &RegisterHeadHookRequest {
-            event_name: event_name.to_string(),
+        &RegisterHeadHookRequestRef {
+            event_name,
             priority,
         },
     )?;
@@ -225,6 +238,46 @@ pub struct UnregisterSlotProviderResponse {
     pub removed: bool,
 }
 
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct RenderTemplateRequestRef<'a> {
+    template_id: &'a str,
+    props: &'a [u8],
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+enum SlotProviderSourceRef<'a> {
+    Text(&'a str),
+    Event(&'a str),
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Serialize)]
+struct RegisterSlotProviderRequestRef<'a> {
+    slot_name: &'a str,
+    source: SlotProviderSourceRef<'a>,
+    priority: i32,
+}
+
+#[cfg(feature = "runtime")]
+fn register_slot_provider_ref(
+    slot_name: &str,
+    source: SlotProviderSourceRef<'_>,
+    priority: i32,
+) -> Result<u64, GuestError> {
+    let resp: RegisterSlotProviderResponse = call_service(
+        SERVICE_SSR,
+        "register_slot_provider",
+        &RegisterSlotProviderRequestRef {
+            slot_name,
+            source,
+            priority,
+        },
+    )?;
+    Ok(resp.slot_id)
+}
+
 /// Renders a host-registered template with typed `postcard`-encoded `props`.
 #[cfg(feature = "runtime")]
 pub fn render_template<P: Serialize + ?Sized>(
@@ -235,9 +288,9 @@ pub fn render_template<P: Serialize + ?Sized>(
     call_service(
         SERVICE_SSR,
         "render_template",
-        &RenderTemplateRequest {
-            template_id: template_id.to_string(),
-            props: props_bytes,
+        &RenderTemplateRequestRef {
+            template_id,
+            props: &props_bytes,
         },
     )
 }
@@ -249,26 +302,17 @@ pub fn register_slot_provider(
     source: SlotProviderSource,
     priority: i32,
 ) -> Result<u64, GuestError> {
-    let resp: RegisterSlotProviderResponse = call_service(
-        SERVICE_SSR,
-        "register_slot_provider",
-        &RegisterSlotProviderRequest {
-            slot_name: slot_name.to_string(),
-            source,
-            priority,
-        },
-    )?;
-    Ok(resp.slot_id)
+    let source_ref = match &source {
+        SlotProviderSource::Text(text) => SlotProviderSourceRef::Text(text),
+        SlotProviderSource::Event(event_name) => SlotProviderSourceRef::Event(event_name),
+    };
+    register_slot_provider_ref(slot_name, source_ref, priority)
 }
 
 /// Convenience helper registering a static text layout slot contribution (escaped on host).
 #[cfg(feature = "runtime")]
 pub fn register_slot_text(slot_name: &str, text: &str, priority: i32) -> Result<u64, GuestError> {
-    register_slot_provider(
-        slot_name,
-        SlotProviderSource::Text(text.to_string()),
-        priority,
-    )
+    register_slot_provider_ref(slot_name, SlotProviderSourceRef::Text(text), priority)
 }
 
 /// Convenience helper registering a dynamic event-backed layout slot provider (output escaped on host).
@@ -278,9 +322,9 @@ pub fn register_slot_event(
     event_name: &str,
     priority: i32,
 ) -> Result<u64, GuestError> {
-    register_slot_provider(
+    register_slot_provider_ref(
         slot_name,
-        SlotProviderSource::Event(event_name.to_string()),
+        SlotProviderSourceRef::Event(event_name),
         priority,
     )
 }
@@ -294,4 +338,86 @@ pub fn unregister_slot_provider(slot_id: u64) -> Result<bool, GuestError> {
         &UnregisterSlotProviderRequest { slot_id },
     )?;
     Ok(resp.removed)
+}
+
+#[cfg(all(test, feature = "runtime"))]
+mod tests {
+    use super::*;
+    use crate::codec::encode;
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    #[test]
+    fn borrowed_ssr_requests_match_owned_postcard_bytes() {
+        assert_eq!(
+            encode(&RenderFragmentRequest {
+                fragment: "hero".to_string(),
+                path: "/docs/intro".to_string(),
+                props: vec![10, 20, 30],
+            })
+            .unwrap(),
+            encode(&RenderFragmentRequestRef {
+                fragment: "hero",
+                path: "/docs/intro",
+                props: &[10, 20, 30],
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&RegisterHeadHookRequest {
+                event_name: "ssr:head".to_string(),
+                priority: -5,
+            })
+            .unwrap(),
+            encode(&RegisterHeadHookRequestRef {
+                event_name: "ssr:head",
+                priority: -5,
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&RenderTemplateRequest {
+                template_id: "layout/main".to_string(),
+                props: vec![0, 1, 2, 3],
+            })
+            .unwrap(),
+            encode(&RenderTemplateRequestRef {
+                template_id: "layout/main",
+                props: &[0, 1, 2, 3],
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&RegisterSlotProviderRequest {
+                slot_name: "sidebar".to_string(),
+                source: SlotProviderSource::Text("Hello <world>".to_string()),
+                priority: 10,
+            })
+            .unwrap(),
+            encode(&RegisterSlotProviderRequestRef {
+                slot_name: "sidebar",
+                source: SlotProviderSourceRef::Text("Hello <world>"),
+                priority: 10,
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(
+            encode(&RegisterSlotProviderRequest {
+                slot_name: "footer".to_string(),
+                source: SlotProviderSource::Event("slot:footer".to_string()),
+                priority: 25,
+            })
+            .unwrap(),
+            encode(&RegisterSlotProviderRequestRef {
+                slot_name: "footer",
+                source: SlotProviderSourceRef::Event("slot:footer"),
+                priority: 25,
+            })
+            .unwrap(),
+        );
+    }
 }

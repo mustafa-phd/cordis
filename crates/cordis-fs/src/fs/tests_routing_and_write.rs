@@ -585,3 +585,86 @@ async fn write_source_bytes_non_staged_and_staged_atomic_fallback() {
     );
     assert_eq!(lock(&staged.files).get("/out.bin"), Some(&payload));
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_providers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. MemoryFs (realpath: false) uses default fallback calling stat() directly.
+    let mem = Arc::new(crate::MemoryFs::new());
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    let _g = fs
+        .mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>)
+        .unwrap();
+    fs.file("memory:///hello.txt")
+        .unwrap()
+        .write("hello", WriteOptions::default())
+        .await
+        .unwrap();
+
+    let res = fs
+        .resolve_and_stat("memory:///hello.txt", StatOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res.url.as_str(), "memory:///hello.txt");
+    assert_eq!(res.stats.entry_type, EntryType::File);
+    assert_eq!(res.stats.size, 5);
+
+    // 2. Custom provider with realpath: true uses default fallback calling realpath() then stat().
+    struct AliasProvider {
+        inner: Arc<crate::MemoryFs>,
+        realpath_calls: Arc<AtomicUsize>,
+        stat_calls: Arc<AtomicUsize>,
+    }
+    impl FsProvider for AliasProvider {
+        fn capabilities(&self) -> crate::Capabilities {
+            self.inner.capabilities()
+        }
+        fn supported_ops(&self) -> SupportedOps {
+            let mut ops = self.inner.supported_ops();
+            ops.realpath = true;
+            ops
+        }
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::RealpathResult>> {
+            self.realpath_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if url.path() == "/alias.txt" {
+                    return Ok(crate::RealpathResult {
+                        url: Url::parse("custom:///real.txt").unwrap(),
+                    });
+                }
+                Ok(crate::RealpathResult { url })
+            })
+        }
+        fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+            self.stat_calls.fetch_add(1, Ordering::SeqCst);
+            let mapped = Url::parse(&format!("memory://{}", url.path())).unwrap();
+            let inner = Arc::clone(&self.inner);
+            Box::pin(async move { inner.stat(mapped, follow).await })
+        }
+    }
+
+    fs.file("memory:///real.txt")
+        .unwrap()
+        .write("canonical", WriteOptions::default())
+        .await
+        .unwrap();
+    let rp_calls = Arc::new(AtomicUsize::new(0));
+    let st_calls = Arc::new(AtomicUsize::new(0));
+    let custom = Arc::new(AliasProvider {
+        inner: mem,
+        realpath_calls: Arc::clone(&rp_calls),
+        stat_calls: Arc::clone(&st_calls),
+    });
+    let _g2 = fs.mount("custom:", custom).unwrap();
+
+    let res = fs
+        .resolve_and_stat("custom:///alias.txt", StatOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res.url.as_str(), "custom:///real.txt");
+    assert_eq!(res.stats.size, 9);
+    assert_eq!(rp_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(st_calls.load(Ordering::SeqCst), 1);
+}

@@ -773,6 +773,7 @@ mod tests {
             hash: blake3_hash(b"unit-test-style"),
             frontmatter: None,
             props_slot: 0,
+            uses_props_map: false,
             local_count: builder.next_slot,
             prop_schema,
             slot_schema,

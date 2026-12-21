@@ -377,18 +377,28 @@ impl PropSchema {
         self.index_by_name.get(name).copied()
     }
 
+    /// Appends dense O(1) prop values from a caller's name-to-value map directly into `out`.
+    pub fn bind_map_into(
+        &self,
+        provided: &HashMap<String, TemplateValue>,
+        out: &mut Vec<TemplateValue>,
+    ) {
+        out.reserve(self.names.len());
+        for (i, name) in self.names.iter().enumerate() {
+            if let Some(val) = provided.get(name) {
+                out.push(val.clone());
+            } else if let Some(Some(default)) = self.defaults.get(i) {
+                out.push(default.clone());
+            } else {
+                out.push(TemplateValue::Null);
+            }
+        }
+    }
+
     /// Builds a dense O(1) prop value vector from a caller's name-to-value map.
     pub fn bind_map(&self, provided: &HashMap<String, TemplateValue>) -> Vec<TemplateValue> {
         let mut dense = Vec::with_capacity(self.names.len());
-        for (i, name) in self.names.iter().enumerate() {
-            if let Some(val) = provided.get(name) {
-                dense.push(val.clone());
-            } else if let Some(Some(default)) = self.defaults.get(i) {
-                dense.push(default.clone());
-            } else {
-                dense.push(TemplateValue::Null);
-            }
-        }
+        self.bind_map_into(provided, &mut dense);
         dense
     }
 
@@ -566,6 +576,8 @@ pub struct CompiledTemplate {
     pub frontmatter: Option<BytecodeChunk>,
     /// Local variable slot index reserved for the `props` map (`0`).
     pub props_slot: u16,
+    /// Compile-time flag indicating whether frontmatter or template expressions read `props_slot`.
+    pub uses_props_map: bool,
     /// Total dense local slot count across props, frontmatter, and markup loop bindings.
     pub local_count: u16,
     /// Dense O(1) prop schema (declared props occupy slots `1..=prop_schema.len()`).

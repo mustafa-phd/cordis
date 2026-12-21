@@ -153,15 +153,20 @@ async fn deferred_streaming_head_dedupes_stylesheets_and_emits_keyed_overrides()
     while let Some(item) = stream.next().await {
         chunks.push(item.expect("chunk"));
     }
-    assert_eq!(chunks.len(), 3);
-    assert!(chunks[0].contains("<title>Shell Title</title>"));
-    assert!(chunks[0].contains("<link rel=\"stylesheet\" href=\"/app.css\">"));
+    assert_eq!(chunks.len(), 5);
+    assert_eq!(chunks[0], "<!doctype html><html lang=\"en\"><head>");
+    assert_eq!(
+        chunks[1],
+        "<title>Shell Title</title><link rel=\"stylesheet\" href=\"/app.css\">"
+    );
+    assert!(chunks[2].starts_with("</head><body>"));
+    assert!(chunks[3].starts_with("<script>window.$cordisRC="));
     // Deferred head template includes the updated title and new widget.css once,
     // while skipping /app.css which was already emitted in the shell.
-    assert!(chunks[2].contains(
+    assert!(chunks[4].contains(
         "<template id=\"cordis-head-0\"><title>Deferred Title</title><link rel=\"stylesheet\" href=\"/widget.css\"></template>"
     ));
-    assert!(!chunks[2].contains("/app.css"));
+    assert!(!chunks[4].contains("/app.css"));
 }
 
 #[tokio::test]
@@ -216,9 +221,12 @@ async fn raw_html_head_close_fallback_injection_in_sync_async_and_stream() {
     while let Some(item) = stream.next().await {
         chunks.push(item.expect("chunk"));
     }
-    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[0], "<!doctype html><html><head><title>Raw</title>");
+    assert_eq!(chunks[1], "<link rel=\"stylesheet\" href=\"/raw.css\">");
+    assert_eq!(chunks[2], "</head><body><p>stream-body</p></body></html>");
     assert_eq!(
-        chunks[0],
+        chunks.concat(),
         "<!doctype html><html><head><title>Raw</title><link rel=\"stylesheet\" href=\"/raw.css\"></head><body><p>stream-body</p></body></html>"
     );
 
@@ -303,8 +311,13 @@ async fn deferred_head_template_swapping_in_single_buffer_chunks() {
     while let Some(item) = stream.next().await {
         chunks.push(item.expect("chunk"));
     }
-    assert_eq!(chunks.len(), 3);
-    let deferred = &chunks[2];
+    assert_eq!(chunks.len(), 5);
+    assert_eq!(chunks[0], "<!doctype html><html lang=\"en\"><head>");
+    assert_eq!(chunks[1], "<title>Shell</title>");
+    assert!(chunks[2].starts_with("</head><body>"));
+    assert!(!chunks[2].ends_with("</body></html>"));
+    assert!(chunks[3].starts_with("<script>window.$cordisRC="));
+    let deferred = &chunks[4];
     let pos_body = deferred
         .find(
             "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><article>content</article></template>",
@@ -431,4 +444,212 @@ async fn template_breakout_neutralization_for_into_html_and_into_deferred_html()
         err_res.into_deferred_html().err(),
         Some(SsrError::Deferred("guest err".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn split_head_chunks_and_buffered_assembly_byte_for_byte_equivalence() {
+    let make_doc = || {
+        document(
+            "en",
+            h("head")
+                .child(h("title").text("Initial"))
+                .child(h("meta").attr("name", "description").attr("content", "v1"))
+                .child(
+                    h("link")
+                        .attr("rel", "stylesheet")
+                        .attr("href", "/base.css"),
+                ),
+            h("body").child(fragment([
+                Html::Head(vec![
+                    h("title").text("Hoisted"),
+                    h("meta").attr("name", "DESCRIPTION").attr("content", "v2"),
+                    h("link")
+                        .attr("rel", "stylesheet")
+                        .attr("href", "/base.css"),
+                    h("link")
+                        .attr("rel", "stylesheet")
+                        .attr("href", "/page.css"),
+                ]),
+                h("main").child(h("h1").text("Hello")),
+            ])),
+        )
+    };
+
+    let expected = "<!doctype html><html lang=\"en\"><head><title>Hoisted</title><meta name=\"DESCRIPTION\" content=\"v2\"><link rel=\"stylesheet\" href=\"/base.css\"><link rel=\"stylesheet\" href=\"/page.css\"></head><body><main><h1>Hello</h1></main></body></html>";
+
+    // Synchronous buffered fast path (wave.is_empty()).
+    let buffered = render_sync(make_doc());
+    assert_eq!(buffered, expected);
+
+    // String stream emits 3 non-empty split shell chunks: prefix, head, suffix.
+    let mut str_chunks = Vec::new();
+    let mut str_stream = render_stream(make_doc());
+    while let Some(item) = str_stream.next().await {
+        let chunk = item.expect("str chunk");
+        assert!(!chunk.is_empty(), "stream must not yield empty chunks");
+        str_chunks.push(chunk);
+    }
+    assert_eq!(str_chunks.len(), 3);
+    assert_eq!(str_chunks[0], "<!doctype html><html lang=\"en\"><head>");
+    assert_eq!(
+        str_chunks[1],
+        "<title>Hoisted</title><meta name=\"DESCRIPTION\" content=\"v2\"><link rel=\"stylesheet\" href=\"/base.css\"><link rel=\"stylesheet\" href=\"/page.css\">"
+    );
+    assert_eq!(
+        str_chunks[2],
+        "</head><body><main><h1>Hello</h1></main></body></html>"
+    );
+    assert_eq!(str_chunks.concat(), expected);
+
+    // Byte stream emits the exact same 3 non-empty zero-copy Bytes chunks.
+    let mut byte_chunks = Vec::new();
+    let mut byte_stream = render_byte_stream(make_doc());
+    while let Some(item) = byte_stream.next().await {
+        let chunk = item.expect("byte chunk");
+        assert!(!chunk.is_empty(), "byte stream must not yield empty chunks");
+        byte_chunks.push(chunk);
+    }
+    assert_eq!(byte_chunks.len(), 3);
+    let byte_joined =
+        String::from_utf8(byte_chunks.iter().flat_map(|b| b.iter().copied()).collect())
+            .expect("valid utf8");
+    assert_eq!(byte_joined, expected);
+}
+
+#[tokio::test]
+async fn missing_head_close_emits_head_before_shell_in_buffered_and_streaming() {
+    let make_tree = || {
+        fragment([
+            h("div").text("body-only"),
+            Html::Head(vec![
+                h("meta").attr("name", "robots").attr("content", "noindex"),
+            ]),
+        ])
+    };
+    let expected = "<meta name=\"robots\" content=\"noindex\"><div>body-only</div>";
+
+    // Buffered fast path.
+    assert_eq!(render_sync(make_tree()), expected);
+
+    // Streaming path: head chunk first, then full shell chunk (no empty prefix).
+    let mut chunks = Vec::new();
+    let mut stream = render_stream(make_tree());
+    while let Some(item) = stream.next().await {
+        let chunk = item.expect("chunk");
+        assert!(!chunk.is_empty());
+        chunks.push(chunk);
+    }
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0], "<meta name=\"robots\" content=\"noindex\">");
+    assert_eq!(chunks[1], "<div>body-only</div>");
+    assert_eq!(chunks.concat(), expected);
+
+    // Byte stream matches identically.
+    let mut byte_chunks = Vec::new();
+    let mut byte_stream = render_byte_stream(make_tree());
+    while let Some(item) = byte_stream.next().await {
+        let chunk = item.expect("byte chunk");
+        assert!(!chunk.is_empty());
+        byte_chunks.push(chunk);
+    }
+    assert_eq!(byte_chunks.len(), 2);
+    assert_eq!(
+        byte_chunks[0].as_ref(),
+        b"<meta name=\"robots\" content=\"noindex\">"
+    );
+    assert_eq!(byte_chunks[1].as_ref(), b"<div>body-only</div>");
+
+    // Raw </head> at offset 0 omits empty prefix chunk.
+    let at_zero = fragment([
+        raw("</head><body>hi</body>"),
+        Html::Head(vec![h("title").text("Zero")]),
+    ]);
+    let mut zero_chunks = Vec::new();
+    let mut zero_stream = render_stream(at_zero);
+    while let Some(item) = zero_stream.next().await {
+        let chunk = item.expect("chunk");
+        assert!(!chunk.is_empty());
+        zero_chunks.push(chunk);
+    }
+    assert_eq!(
+        zero_chunks,
+        vec!["<title>Zero</title>", "</head><body>hi</body>"]
+    );
+}
+
+#[tokio::test]
+async fn empty_head_buf_and_empty_html_fast_paths() {
+    // Empty head_buf returns single shell chunk in streams and returns current directly in buffered.
+    let make_doc = || document("en", h("head"), h("body").child(h("p").text("plain")));
+    let expected = "<!doctype html><html lang=\"en\"><head></head><body><p>plain</p></body></html>";
+
+    assert_eq!(render_sync(make_doc()), expected);
+
+    let mut chunks = Vec::new();
+    let mut stream = render_stream(make_doc());
+    while let Some(item) = stream.next().await {
+        let chunk = item.expect("chunk");
+        assert!(!chunk.is_empty());
+        chunks.push(chunk);
+    }
+    assert_eq!(chunks, vec![expected]);
+
+    let mut byte_chunks = Vec::new();
+    let mut byte_stream = render_byte_stream(make_doc());
+    while let Some(item) = byte_stream.next().await {
+        let chunk = item.expect("byte chunk");
+        assert!(!chunk.is_empty());
+        byte_chunks.push(chunk);
+    }
+    assert_eq!(byte_chunks.len(), 1);
+    assert_eq!(byte_chunks[0].as_ref(), expected.as_bytes());
+
+    // Html::Empty yields zero chunks (never an empty chunk).
+    let mut empty_stream = render_byte_stream(Html::Empty);
+    assert!(empty_stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn pending_suspense_with_hoisted_head_preserves_closing_tail_truncation_and_order() {
+    let page = document(
+        "en",
+        h("head").child(h("title").text("Streaming App")),
+        h("body")
+            .child(Html::Head(vec![
+                h("link").attr("rel", "stylesheet").attr("href", "/app.css"),
+            ]))
+            .child(suspense(h("span").text("loading"), async {
+                h("section").text("loaded")
+            })),
+    );
+
+    let mut chunks = Vec::new();
+    let mut byte_stream = render_byte_stream(page);
+    while let Some(item) = byte_stream.next().await {
+        let chunk = item.expect("byte chunk");
+        assert!(!chunk.is_empty(), "must not emit empty Bytes chunks");
+        chunks.push(String::from_utf8(chunk.to_vec()).expect("valid utf8"));
+    }
+
+    // 0: shell_prefix, 1: shell_head, 2: shell_suffix (truncated), 3: swap runtime, 4: deferred + tail
+    assert_eq!(chunks.len(), 5);
+    assert_eq!(chunks[0], "<!doctype html><html lang=\"en\"><head>");
+    assert_eq!(
+        chunks[1],
+        "<title>Streaming App</title><link rel=\"stylesheet\" href=\"/app.css\">"
+    );
+    assert!(chunks[2].starts_with("</head><body>"));
+    assert!(chunks[2].contains(
+        "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><span>loading</span><!--/cordis-s-0-->"
+    ));
+    assert!(
+        !chunks[2].ends_with("</body></html>"),
+        "closing document tail must be truncated before slicing"
+    );
+    assert!(chunks[3].starts_with("<script>window.$cordisRC="));
+    assert!(chunks[3].ends_with("</script>"));
+    assert!(chunks[4].contains(
+        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><section>loaded</section></template>"
+    ));
+    assert!(chunks[4].contains("<script>$cordisRC(0)</script></body></html>"));
 }

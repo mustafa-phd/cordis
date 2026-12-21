@@ -132,6 +132,12 @@ pub enum WasmHostError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// A `.wasm` module or detached `.wasm.sig` sidecar exceeded its configured byte limit.
+    FileTooLarge {
+        path: PathBuf,
+        actual_bytes: u64,
+        max_bytes: usize,
+    },
     /// Postcard binary serialization or deserialization failed.
     Postcard(postcard::Error),
     /// Wasmtime engine, compilation, linking, or execution failure (including traps,
@@ -232,6 +238,15 @@ impl fmt::Display for WasmHostError {
                     path.display()
                 )
             }
+            Self::FileTooLarge {
+                path,
+                actual_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "wasm artifact {} ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display()
+            ),
             Self::Postcard(err) => write!(f, "postcard codec error: {err}"),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Wasmtime(err) => write!(f, "wasmtime runtime error: {err}"),

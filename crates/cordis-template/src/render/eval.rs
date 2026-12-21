@@ -1,14 +1,11 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use cordis_core::integrity::Blake3Hash;
-use cordis_ssr::{
-    ClientDirective, encode_island_props, escape_attr, escape_script_json, escape_style,
-    escape_template, escape_text, sanitize_url_attr, write_island_open_with_encoded_props,
-};
+use cordis_ssr::{ClientDirective, encode_island_props, sanitize_url_attr};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{CompiledTemplate, DEFAULT_SLOT, IrOp, PropArg};
+use crate::ir::{CompiledTemplate, DEFAULT_SLOT, IrOp, PropArg, PropBinding};
 use crate::value::TemplateValue;
 use crate::vm::{
     BytecodeChunk, EvalValue, LocalEnv, VmBudget, eval_expression_borrowed_with_budget,
@@ -37,16 +34,216 @@ fn charge_borrowed_for_render(
 }
 
 #[inline]
-fn display_cow(val: &TemplateValue) -> Cow<'_, str> {
+fn write_text_value(val: &TemplateValue, sink: &mut RenderSink<'_>) {
     match val {
-        TemplateValue::Null => Cow::Borrowed(""),
-        TemplateValue::Bool(true) => Cow::Borrowed("true"),
-        TemplateValue::Bool(false) => Cow::Borrowed("false"),
-        TemplateValue::String(s) => Cow::Borrowed(s.as_str()),
-        TemplateValue::Int(n) => Cow::Owned(n.to_string()),
-        TemplateValue::Float(f) => Cow::Owned(f.to_string()),
-        TemplateValue::List(_) | TemplateValue::Map(_) => Cow::Owned(val.to_json_string()),
+        TemplateValue::Null => {}
+        TemplateValue::Bool(true) => sink.push_str("true"),
+        TemplateValue::Bool(false) => sink.push_str("false"),
+        TemplateValue::Int(n) => {
+            let _ = write!(sink, "{n}");
+        }
+        TemplateValue::Float(f) => {
+            let _ = write!(sink, "{f}");
+        }
+        TemplateValue::String(s) => sink.push_escaped_text(s),
+        TemplateValue::List(_) | TemplateValue::Map(_) => {
+            let json = val.to_json_string();
+            sink.push_escaped_text(&json);
+        }
     }
+}
+
+#[inline]
+fn write_attr_value(val: &TemplateValue, is_url: bool, sink: &mut RenderSink<'_>) {
+    match val {
+        TemplateValue::Null => {}
+        TemplateValue::Bool(true) => sink.push_str("true"),
+        TemplateValue::Bool(false) => sink.push_str("false"),
+        TemplateValue::Int(n) => {
+            let _ = write!(sink, "{n}");
+        }
+        TemplateValue::Float(f) => {
+            let _ = write!(sink, "{f}");
+        }
+        TemplateValue::String(s) => {
+            if is_url {
+                let sanitized = sanitize_url_attr(s);
+                sink.push_escaped_attr(sanitized.as_ref());
+            } else {
+                sink.push_escaped_attr(s);
+            }
+        }
+        TemplateValue::List(_) | TemplateValue::Map(_) => {
+            let json = val.to_json_string();
+            if is_url {
+                let sanitized = sanitize_url_attr(&json);
+                sink.push_escaped_attr(sanitized.as_ref());
+            } else {
+                sink.push_escaped_attr(&json);
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_style_value(val: &TemplateValue, sink: &mut RenderSink<'_>) {
+    match val {
+        TemplateValue::Null => {}
+        TemplateValue::Bool(true) => sink.push_str("true"),
+        TemplateValue::Bool(false) => sink.push_str("false"),
+        TemplateValue::Int(n) => {
+            let _ = write!(sink, "{n}");
+        }
+        TemplateValue::Float(f) => {
+            let _ = write!(sink, "{f}");
+        }
+        TemplateValue::String(s) => sink.push_escaped_style(s),
+        TemplateValue::List(_) | TemplateValue::Map(_) => {
+            let json = val.to_json_string();
+            sink.push_escaped_style(&json);
+        }
+    }
+}
+
+#[inline]
+fn write_script_json_value(val: &TemplateValue, sink: &mut RenderSink<'_>) {
+    match val {
+        TemplateValue::Null => sink.push_str("null"),
+        TemplateValue::Bool(true) => sink.push_str("true"),
+        TemplateValue::Bool(false) => sink.push_str("false"),
+        TemplateValue::Int(n) => {
+            let _ = write!(sink, "{n}");
+        }
+        TemplateValue::Float(f) => {
+            if f.is_finite() {
+                let _ = write!(sink, "{f}");
+            } else {
+                sink.push_str("null");
+            }
+        }
+        TemplateValue::String(_) | TemplateValue::List(_) | TemplateValue::Map(_) => {
+            let json = val.to_json_string();
+            sink.push_escaped_script_json(&json);
+        }
+    }
+}
+
+#[inline]
+fn write_raw_value(val: &TemplateValue, in_template: bool, sink: &mut RenderSink<'_>) {
+    match val {
+        TemplateValue::Null => {}
+        TemplateValue::Bool(true) => sink.push_str("true"),
+        TemplateValue::Bool(false) => sink.push_str("false"),
+        TemplateValue::Int(n) => {
+            let _ = write!(sink, "{n}");
+        }
+        TemplateValue::Float(f) => {
+            let _ = write!(sink, "{f}");
+        }
+        TemplateValue::String(s) => {
+            if in_template {
+                sink.push_escaped_template(s);
+            } else {
+                sink.push_str(s);
+            }
+        }
+        TemplateValue::List(_) | TemplateValue::Map(_) => {
+            let json = val.to_json_string();
+            if in_template {
+                sink.push_escaped_template(&json);
+            } else {
+                sink.push_str(&json);
+            }
+        }
+    }
+}
+
+fn eval_child_props_map(
+    props: &[PropBinding],
+    env: &LocalEnv<'_>,
+    budget: &mut VmBudget,
+    ctx: &RenderContext,
+) -> Result<HashMap<String, TemplateValue>, TemplateError> {
+    let mut child_props = HashMap::with_capacity(props.len());
+    for binding in props {
+        let val = match &binding.arg {
+            PropArg::Static(v) => v.clone(),
+            PropArg::Expr(chunk) => {
+                eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?
+                    .into_owned(budget, expr_span(chunk))?
+            }
+        };
+        child_props.insert(binding.name.clone(), val);
+    }
+    Ok(child_props)
+}
+
+fn bind_direct_component_locals(
+    child_template: &CompiledTemplate,
+    props: &[PropBinding],
+    env: &LocalEnv<'_>,
+    budget: &mut VmBudget,
+    ctx: &RenderContext,
+) -> Result<Vec<TemplateValue>, TemplateError> {
+    let prop_count = child_template.prop_schema.len();
+    let mut initial_locals =
+        Vec::with_capacity(usize::from(child_template.local_count).max(1 + prop_count));
+    initial_locals.resize(1 + prop_count, TemplateValue::Null);
+
+    if prop_count <= 64 {
+        let mut provided_mask: u64 = 0;
+        for binding in props {
+            if let Some(idx) = child_template.prop_schema.index_of(&binding.name) {
+                let val = match &binding.arg {
+                    PropArg::Static(v) => v.clone(),
+                    PropArg::Expr(chunk) => {
+                        eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?
+                            .into_owned(budget, expr_span(chunk))?
+                    }
+                };
+                initial_locals[1 + usize::from(idx)] = val;
+                provided_mask |= 1u64 << idx;
+            } else if let PropArg::Expr(chunk) = &binding.arg {
+                let val = eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?;
+                charge_borrowed_for_render(&val, budget, expr_span(chunk))?;
+            }
+        }
+        for (i, default) in child_template.prop_schema.defaults.iter().enumerate() {
+            if let Some(default_val) = default
+                && (provided_mask & (1u64 << i)) == 0
+            {
+                initial_locals[1 + i] = default_val.clone();
+            }
+        }
+    } else {
+        let mut provided = vec![false; prop_count];
+        for binding in props {
+            if let Some(idx) = child_template.prop_schema.index_of(&binding.name) {
+                let val = match &binding.arg {
+                    PropArg::Static(v) => v.clone(),
+                    PropArg::Expr(chunk) => {
+                        eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?
+                            .into_owned(budget, expr_span(chunk))?
+                    }
+                };
+                let slot_idx = usize::from(idx);
+                initial_locals[1 + slot_idx] = val;
+                provided[slot_idx] = true;
+            } else if let PropArg::Expr(chunk) = &binding.arg {
+                let val = eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?;
+                charge_borrowed_for_render(&val, budget, expr_span(chunk))?;
+            }
+        }
+        for (i, default) in child_template.prop_schema.defaults.iter().enumerate() {
+            if let Some(default_val) = default
+                && !provided[i]
+            {
+                initial_locals[1 + i] = default_val.clone();
+            }
+        }
+    }
+
+    Ok(initial_locals)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,12 +264,17 @@ pub(super) fn eval_template_into(
         )));
     }
 
-    // Build dense O(1) initial local slots: slot 0 = props map, slots 1..=N = declared props
-    let dense_props = template.prop_schema.bind_map(props);
+    // Build dense O(1) initial local slots: slot 0 = props map (only when read), slots 1..=N = declared props
     let mut initial_locals =
-        Vec::with_capacity(usize::from(template.local_count).max(1 + dense_props.len()));
-    initial_locals.push(TemplateValue::Map(props.clone()));
-    initial_locals.extend(dense_props);
+        Vec::with_capacity(usize::from(template.local_count).max(1 + template.prop_schema.len()));
+    initial_locals.push(if template.uses_props_map {
+        TemplateValue::Map(props.clone())
+    } else {
+        TemplateValue::Null
+    });
+    template
+        .prop_schema
+        .bind_map_into(props, &mut initial_locals);
 
     let mut locals = if let Some(fm) = &template.frontmatter {
         let frame = execute_chunk_with_budget(fm, initial_locals, &ctx.hosts, budget)?;
@@ -136,17 +338,15 @@ fn eval_ops_into(
             IrOp::StaticHtml(html) => {
                 sink.push_str(html);
             }
-            IrOp::TextExpr { expr, in_template } => {
+            IrOp::TextExpr {
+                expr,
+                in_template: _,
+            } => {
                 let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
                 charge_borrowed_for_render(&val, budget, expr_span(expr))?;
-                let text = display_cow(val.as_ref());
-                let escaped = escape_text(text.as_ref());
-                if *in_template {
-                    let safe = escape_template(escaped.as_ref());
-                    sink.push_str(safe.as_ref());
-                } else {
-                    sink.push_str(escaped.as_ref());
-                }
+                // `write_escaped_text` replaces every `<` with `&lt;`, so the emitted bytes
+                // can never contain `</template` regardless of `in_template`.
+                write_text_value(val.as_ref(), sink);
             }
             IrOp::AttrExpr {
                 name,
@@ -164,37 +364,21 @@ fn eval_ops_into(
                             sink.push_str(name);
                         }
                         other => {
-                            let s = display_cow(other);
-                            let sanitized = if *is_url {
-                                sanitize_url_attr(s.as_ref())
-                            } else {
-                                Cow::Borrowed(s.as_ref())
-                            };
-                            let escaped = escape_attr(sanitized.as_ref());
                             sink.push_str(" ");
                             sink.push_str(name);
                             sink.push_str("=\"");
-                            sink.push_str(escaped.as_ref());
+                            write_attr_value(other, *is_url, sink);
                             sink.push_str("\"");
                         }
                     }
                 } else {
-                    let s = display_cow(val.as_ref());
-                    let sanitized = if *is_url {
-                        sanitize_url_attr(s.as_ref())
-                    } else {
-                        Cow::Borrowed(s.as_ref())
-                    };
-                    let escaped = escape_attr(sanitized.as_ref());
-                    sink.push_str(escaped.as_ref());
+                    write_attr_value(val.as_ref(), *is_url, sink);
                 }
             }
             IrOp::StyleExpr(expr) => {
                 let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
                 charge_borrowed_for_render(&val, budget, expr_span(expr))?;
-                let css = display_cow(val.as_ref());
-                let escaped = escape_style(css.as_ref());
-                sink.push_str(escaped.as_ref());
+                write_style_value(val.as_ref(), sink);
             }
             IrOp::StyleBlock { dedup_id, ops } => {
                 if dedup_id.is_none_or(|id| emitted_styles.insert(id)) {
@@ -213,20 +397,12 @@ fn eval_ops_into(
             IrOp::ScriptJsonExpr(expr) => {
                 let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
                 charge_borrowed_for_render(&val, budget, expr_span(expr))?;
-                let json = val.as_ref().to_json_string();
-                let escaped = escape_script_json(&json);
-                sink.push_str(escaped.as_ref());
+                write_script_json_value(val.as_ref(), sink);
             }
             IrOp::RawExpr { expr, in_template } => {
                 let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
                 charge_borrowed_for_render(&val, budget, expr_span(expr))?;
-                let raw_html = display_cow(val.as_ref());
-                if *in_template {
-                    let safe = escape_template(raw_html.as_ref());
-                    sink.push_str(safe.as_ref());
-                } else {
-                    sink.push_str(raw_html.as_ref());
-                }
+                write_raw_value(val.as_ref(), *in_template, sink);
             }
             IrOp::Conditional { branches, else_ops } => {
                 let mut matched = false;
@@ -431,35 +607,20 @@ fn eval_ops_into(
                 slots,
                 client,
             } => {
-                let mut child_props = HashMap::with_capacity(props.len());
-                for binding in props {
-                    let val = match &binding.arg {
-                        PropArg::Static(v) => v.clone(),
-                        PropArg::Expr(chunk) => {
-                            eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?
-                                .into_owned(budget, expr_span(chunk))?
-                        }
-                    };
-                    child_props.insert(binding.name.clone(), val);
-                }
-
-                if let Some(directive) = client {
+                let mut island_props = if let Some(directive) = client {
+                    let child_props = eval_child_props_map(props, env, budget, ctx)?;
                     let encoded_props = encode_island_props(&child_props)
                         .map_err(|e| TemplateError::Codec(e.to_string()))?;
-                    let mut open_tag = String::with_capacity(name.len() + encoded_props.len() + 64);
-                    write_island_open_with_encoded_props(
-                        name,
-                        &encoded_props,
-                        Some(directive),
-                        &mut open_tag,
-                    );
-                    sink.push_str(&open_tag);
+                    sink.push_island_open(name, &encoded_props, Some(directive));
 
                     if matches!(directive, ClientDirective::Only(_)) {
                         sink.push_str("</cordis-island>");
                         continue;
                     }
-                }
+                    Some(child_props)
+                } else {
+                    None
+                };
 
                 let Some(child_template) = ctx.components.get(name) else {
                     return Err(TemplateError::Render(format!(
@@ -473,6 +634,49 @@ fn eval_ops_into(
                         ctx.max_component_depth
                     )));
                 }
+
+                // Bind child component locals in one pass; avoid HashMap allocation and
+                // second-pass prop deep clones when neither `client:*` nor slot-0 `props` need it.
+                let initial_locals = if let Some(mut child_props) = island_props.take() {
+                    let mut locals = Vec::with_capacity(
+                        usize::from(child_template.local_count)
+                            .max(1 + child_template.prop_schema.len()),
+                    );
+                    locals.push(TemplateValue::Null);
+                    if child_template.uses_props_map {
+                        child_template
+                            .prop_schema
+                            .bind_map_into(&child_props, &mut locals);
+                        locals[0] = TemplateValue::Map(child_props);
+                    } else {
+                        for (i, prop_name) in child_template.prop_schema.names.iter().enumerate() {
+                            if let Some(val) = child_props.remove(prop_name) {
+                                locals.push(val);
+                            } else if let Some(Some(default)) =
+                                child_template.prop_schema.defaults.get(i)
+                            {
+                                locals.push(default.clone());
+                            } else {
+                                locals.push(TemplateValue::Null);
+                            }
+                        }
+                    }
+                    locals
+                } else if child_template.uses_props_map {
+                    let child_props = eval_child_props_map(props, env, budget, ctx)?;
+                    let mut locals = Vec::with_capacity(
+                        usize::from(child_template.local_count)
+                            .max(1 + child_template.prop_schema.len()),
+                    );
+                    locals.push(TemplateValue::Null);
+                    child_template
+                        .prop_schema
+                        .bind_map_into(&child_props, &mut locals);
+                    locals[0] = TemplateValue::Map(child_props);
+                    locals
+                } else {
+                    bind_direct_component_locals(child_template, props, env, budget, ctx)?
+                };
 
                 // Evaluate caller slot IR into dense O(1) slot table for child component
                 let mut child_dense_slots: Vec<Option<Vec<OutputSegment>>> =
@@ -500,13 +704,6 @@ fn eval_ops_into(
                 }
 
                 // Execute child component frontmatter + IR with its dense slots
-                let dense_props = child_template.prop_schema.bind_map(&child_props);
-                let mut initial_locals = Vec::with_capacity(
-                    usize::from(child_template.local_count).max(1 + dense_props.len()),
-                );
-                initial_locals.push(TemplateValue::Map(child_props));
-                initial_locals.extend(dense_props);
-
                 let mut child_locals = if let Some(fm) = &child_template.frontmatter {
                     let frame = execute_chunk_with_budget(fm, initial_locals, &ctx.hosts, budget)?;
                     frame.locals
@@ -569,14 +766,43 @@ fn eval_style_ops_into(
             IrOp::StyleExpr(expr) => {
                 let val = eval_expression_borrowed_with_budget(expr, env, &ctx.hosts, budget)?;
                 charge_borrowed_for_render(&val, budget, expr_span(expr))?;
-                let css = display_cow(val.as_ref());
-                if !css.is_empty() {
-                    if trailing_lt && css.starts_with('/') {
-                        sink.push_str("\\");
+                match val.as_ref() {
+                    TemplateValue::Null => {}
+                    TemplateValue::Bool(true) => {
+                        sink.push_str("true");
+                        trailing_lt = false;
                     }
-                    let escaped = escape_style(css.as_ref());
-                    sink.push_str(escaped.as_ref());
-                    trailing_lt = css.ends_with('<');
+                    TemplateValue::Bool(false) => {
+                        sink.push_str("false");
+                        trailing_lt = false;
+                    }
+                    TemplateValue::Int(n) => {
+                        let _ = write!(sink, "{n}");
+                        trailing_lt = false;
+                    }
+                    TemplateValue::Float(f) => {
+                        let _ = write!(sink, "{f}");
+                        trailing_lt = false;
+                    }
+                    TemplateValue::String(css) => {
+                        if !css.is_empty() {
+                            if trailing_lt && css.starts_with('/') {
+                                sink.push_str("\\");
+                            }
+                            sink.push_escaped_style(css);
+                            trailing_lt = css.ends_with('<');
+                        }
+                    }
+                    TemplateValue::List(_) | TemplateValue::Map(_) => {
+                        let css = val.as_ref().to_json_string();
+                        if !css.is_empty() {
+                            if trailing_lt && css.starts_with('/') {
+                                sink.push_str("\\");
+                            }
+                            sink.push_escaped_style(&css);
+                            trailing_lt = css.ends_with('<');
+                        }
+                    }
                 }
             }
             other => {
@@ -595,4 +821,313 @@ fn eval_style_ops_into(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cordis_ssr::decode_island_props;
+
+    use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler};
+    use crate::render::{RenderContext, render_to_string, render_to_string_async};
+    use crate::value::TemplateValue;
+    use crate::vm::HostRegistry;
+
+    #[test]
+    fn uses_props_map_flag_tracks_slot_zero_access_across_frontmatter_and_ir() {
+        let compiler = TemplateCompiler::new();
+
+        let mut schema = PropSchema::new();
+        schema.define("title");
+
+        let unused = compiler
+            .compile_with_props("<p>{title}</p>", schema.clone())
+            .expect("compile unused");
+        assert!(!unused.uses_props_map);
+
+        let unused_roundtrip =
+            CompiledTemplate::from_postcard(&unused.to_postcard().unwrap()).expect("decode unused");
+        assert!(!unused_roundtrip.uses_props_map);
+
+        let cases = [
+            "---\nlet t = props.title;\n---\n<p>{t}</p>",
+            "<p>{props.title}</p>",
+            "<div data-x={props.title}></div>",
+            "{#if props.title}<p>yes</p>{/if}",
+            "{#each props.items as item}<li>{item}</li>{/each}",
+            "<Child val={props.title} />",
+            "<Child><span slot=\"hdr\">{props.title}</span></Child>",
+        ];
+
+        for src in cases {
+            let compiled = compiler
+                .compile_with_props(src, schema.clone())
+                .unwrap_or_else(|e| panic!("failed to compile {src}: {e}"));
+            assert!(
+                compiled.uses_props_map,
+                "expected uses_props_map == true for: {src}"
+            );
+            let decoded = CompiledTemplate::from_postcard(&compiled.to_postcard().unwrap())
+                .expect("decode used");
+            assert!(decoded.uses_props_map);
+        }
+    }
+
+    #[test]
+    fn component_call_direct_dense_slot_binding_handles_defaults_null_duplicates_undeclared_and_over_64_props()
+     {
+        let compiler = TemplateCompiler::new();
+
+        // Child without slot-0 access, with defaults
+        let mut child_schema = PropSchema::new();
+        child_schema.define_with_default("a", Some(TemplateValue::from("def_a")));
+        child_schema.define_with_default("b", Some(TemplateValue::from("def_b")));
+        child_schema.define("c");
+        let child = Arc::new(
+            compiler
+                .compile_with_props("<span>{a}|{b}|{c}</span>", child_schema)
+                .expect("compile child"),
+        );
+        assert!(!child.uses_props_map);
+
+        // Child with slot-0 access
+        let mut map_child_schema = PropSchema::new();
+        map_child_schema.define("a");
+        let map_child = Arc::new(
+            compiler
+                .compile_with_props("<b>{a}:{props.extra}</b>", map_child_schema)
+                .expect("compile map_child"),
+        );
+        assert!(map_child.uses_props_map);
+
+        // Child with >64 declared props (tests Vec<bool> fallback path)
+        let mut big_schema = PropSchema::new();
+        for i in 0..70 {
+            big_schema.define_with_default(format!("p{i}"), Some(TemplateValue::Int(i as i64)));
+        }
+        let big_child = Arc::new(
+            compiler
+                .compile_with_props("<i>{p0},{p65},{p69}</i>", big_schema)
+                .expect("compile big_child"),
+        );
+        assert!(!big_child.uses_props_map);
+
+        let mut lib = ComponentLibrary::new();
+        lib.register("Child", child)
+            .register("MapChild", map_child)
+            .register("BigChild", big_child);
+
+        let host_calls = Arc::new(AtomicUsize::new(0));
+        let host_calls_clone = Arc::clone(&host_calls);
+        let mut hosts = HostRegistry::new();
+        hosts.register("touch", move |_args| {
+            host_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(TemplateValue::from("touched"))
+        });
+
+        let mut page_schema = PropSchema::new();
+        page_schema.define("null_val");
+        let page = compiler
+            .compile_with_props(
+                concat!(
+                    "<Child b={null_val} c=\"first\" c=\"second\" extra={touch()} />",
+                    "<MapChild a=\"ok\" extra=\"from_map\" />",
+                    "<BigChild p0={100} p65={null_val} />"
+                ),
+                page_schema,
+            )
+            .expect("compile page");
+        assert!(!page.uses_props_map);
+
+        let mut props = HashMap::new();
+        props.insert("null_val".to_owned(), TemplateValue::Null);
+
+        let ctx = RenderContext::new()
+            .with_components(Arc::new(lib))
+            .with_hosts(Arc::new(hosts));
+
+        let html = render_to_string(&page, &props, &ctx).expect("render");
+        assert_eq!(
+            html,
+            "<span>def_a||second</span><b>ok:from_map</b><i>100,,69</i>"
+        );
+        // Undeclared prop expression `extra={touch()}` was still evaluated.
+        assert_eq!(host_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn island_client_directives_preserve_postcard_prop_encoding_with_and_without_slot_zero() {
+        let compiler = TemplateCompiler::new();
+
+        let mut schema_direct = PropSchema::new();
+        schema_direct.define("label");
+        schema_direct.define_with_default("count", Some(TemplateValue::Int(7)));
+        let direct_comp = Arc::new(
+            compiler
+                .compile_with_props("<em>{label}:{count}</em>", schema_direct)
+                .expect("compile direct_comp"),
+        );
+        assert!(!direct_comp.uses_props_map);
+
+        let mut schema_map = PropSchema::new();
+        schema_map.define("label");
+        let map_comp = Arc::new(
+            compiler
+                .compile_with_props("<strong>{label}:{props.extra}</strong>", schema_map)
+                .expect("compile map_comp"),
+        );
+        assert!(map_comp.uses_props_map);
+
+        let mut lib = ComponentLibrary::new();
+        lib.register("DirectIsland", direct_comp)
+            .register("MapIsland", map_comp);
+
+        let page = compiler
+            .compile(concat!(
+                "<DirectIsland client:load label=\"hi\" extra={42} />",
+                "<MapIsland client:visible label=\"yo\" extra={99} />",
+                "<OnlyIsland client:only=\"react\" flag={true} />"
+            ))
+            .expect("compile page");
+
+        let ctx = RenderContext::new().with_components(Arc::new(lib));
+        let html = render_to_string(&page, &HashMap::new(), &ctx).expect("render islands");
+
+        assert!(html.contains("<em>hi:7</em></cordis-island>"));
+        assert!(html.contains("<strong>yo:99</strong></cordis-island>"));
+        assert!(html.contains("client=\"only\""));
+
+        // Extract and verify every `data-cordis-props="..."` postcard payload.
+        let mut decoded_payloads: Vec<HashMap<String, TemplateValue>> = Vec::new();
+        let mut rest = html.as_str();
+        while let Some(pos) = rest.find("data-cordis-props=\"") {
+            let after = &rest[pos + "data-cordis-props=\"".len()..];
+            let end = after.find('"').expect("closing quote");
+            let encoded = &after[..end];
+            let decoded: HashMap<String, TemplateValue> =
+                decode_island_props(encoded).expect("decode postcard island props");
+            decoded_payloads.push(decoded);
+            rest = &after[end + 1..];
+        }
+
+        assert_eq!(decoded_payloads.len(), 3);
+        assert_eq!(
+            decoded_payloads[0].get("label"),
+            Some(&TemplateValue::from("hi"))
+        );
+        assert_eq!(
+            decoded_payloads[0].get("extra"),
+            Some(&TemplateValue::Int(42))
+        );
+        assert_eq!(
+            decoded_payloads[1].get("label"),
+            Some(&TemplateValue::from("yo"))
+        );
+        assert_eq!(
+            decoded_payloads[1].get("extra"),
+            Some(&TemplateValue::Int(99))
+        );
+        assert_eq!(
+            decoded_payloads[2].get("flag"),
+            Some(&TemplateValue::Bool(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_and_buffered_numeric_and_escaped_interpolations_match_across_all_contexts() {
+        let compiler = TemplateCompiler::new();
+
+        let slot_child = Arc::new(
+            compiler
+                .compile("<div><slot>FALLBACK</slot></div>")
+                .expect("compile slot_child"),
+        );
+        let mut lib = ComponentLibrary::new();
+        lib.register("SlotChild", slot_child);
+
+        let mut schema = PropSchema::new();
+        for name in [
+            "n", "f", "nan_f", "b", "empty", "txt", "attr", "bad_url", "good_url", "css_val",
+            "raw_tpl", "json_str",
+        ] {
+            schema.define(name);
+        }
+
+        let src = concat!(
+            "<p>{n}|{f}|{b}|{empty}|{txt}</p>",
+            "<a href={bad_url} data-n={n} data-f={f} title=\"pre-{attr}-{n}\">",
+            "<a href={good_url}>ok</a>",
+            "</a>",
+            "<style is:global set:text={css_val}></style>",
+            "<style is:global set:text={n}></style>",
+            "<style is:global set:text={f}></style>",
+            "<template>{txt}{@html raw_tpl}</template>",
+            "<script type=\"application/json\" set:json={json_str}></script>",
+            "<script type=\"application/json\" set:json={nan_f}></script>",
+            "<script type=\"application/json\" set:json={n}></script>",
+            "<SlotChild>{empty}</SlotChild>"
+        );
+        let page = compiler
+            .compile_with_props(src, schema)
+            .expect("compile page");
+
+        let mut props = HashMap::new();
+        props.insert("n".to_owned(), TemplateValue::Int(-42));
+        props.insert("f".to_owned(), TemplateValue::Float(3.5));
+        props.insert("nan_f".to_owned(), TemplateValue::Float(f64::NAN));
+        props.insert("b".to_owned(), TemplateValue::Bool(true));
+        props.insert("empty".to_owned(), TemplateValue::Null);
+        props.insert("txt".to_owned(), TemplateValue::from("<b>&</template></b>"));
+        props.insert("attr".to_owned(), TemplateValue::from("\"a'&<>"));
+        props.insert(
+            "bad_url".to_owned(),
+            TemplateValue::from("javascript:alert(1)"),
+        );
+        props.insert(
+            "good_url".to_owned(),
+            TemplateValue::from("https://example.com/?a=1&b=2"),
+        );
+        props.insert(
+            "css_val".to_owned(),
+            TemplateValue::from("body{} </style></STYLE>"),
+        );
+        props.insert(
+            "raw_tpl".to_owned(),
+            TemplateValue::from("<span></TeMpLaTe></span>"),
+        );
+        props.insert(
+            "json_str".to_owned(),
+            TemplateValue::from("</script>&\u{2028}\u{2029}"),
+        );
+
+        let ctx = RenderContext::new().with_components(Arc::new(lib));
+        let buffered = render_to_string(&page, &props, &ctx).expect("buffered render");
+        let streamed = render_to_string_async(&page, &props, &ctx)
+            .await
+            .expect("streamed render");
+
+        assert_eq!(buffered, streamed);
+        assert!(
+            buffered.contains("<p>-42|3.5|true||&lt;b&gt;&amp;&lt;/template&gt;&lt;/b&gt;</p>")
+        );
+        assert!(buffered.contains(
+            "href=\"about:blank\" data-n=\"-42\" data-f=\"3.5\" title=\"pre-&quot;a&#39;&amp;&lt;&gt;--42\""
+        ));
+        assert!(buffered.contains("href=\"https://example.com/?a=1&amp;b=2\""));
+        assert!(buffered.contains("<style>body{} <\\/style><\\/STYLE></style>"));
+        assert!(buffered.contains("<style>-42</style><style>3.5</style>"));
+        assert!(buffered.contains(
+            "<template>&lt;b&gt;&amp;&lt;/template&gt;&lt;/b&gt;<span>&lt;/TeMpLaTe></span></template>"
+        ));
+        assert!(buffered.contains(
+            "<script type=\"application/json\">\"\\u003c/script\\u003e\\u0026\\u2028\\u2029\"</script>"
+        ));
+        assert!(buffered.contains("<script type=\"application/json\">null</script>"));
+        assert!(buffered.contains("<script type=\"application/json\">-42</script>"));
+        // Empty `{empty}` slot must not suppress fallback in `RenderSink::Segments`
+        assert!(buffered.contains("<div>FALLBACK</div>"));
+    }
 }

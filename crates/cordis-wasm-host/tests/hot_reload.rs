@@ -433,3 +433,125 @@ async fn cycle_safe_reload_rejects_circular_dependencies_and_preserves_live_fibe
     assert!(obs_a2.drop_tracker().all_dropped());
     assert!(obs_b2.drop_tracker().all_dropped());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compile_file_with_manifest_if_changed_async_prechecks_digest_before_sig_and_compile() {
+    use cordis_core::integrity::{Blake3Hash, MlDsa65Keypair, blake3_hash};
+    use cordis_wasm_host::{
+        WasmHostError, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustStore,
+    };
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("cordis-wasm-precheck-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let wasm_path = dir.join("precheck.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let mut store = WasmTrustStore::new();
+    store.insert(kp.public_key().clone());
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_bytes = common::build_static_plugin_wasm(&v1_payload, &v1_payload);
+    let v1_digest = blake3_hash(&v1_bytes);
+    let v1_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, None).unwrap();
+    std::fs::write(&wasm_path, &v1_bytes).unwrap();
+    std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(store);
+    let manifest = WasmPluginManifest::new("precheck");
+
+    // 1. Blake3Hash::ZERO must NOT skip verification or compilation.
+    let initial = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(Blake3Hash::ZERO))
+        .await
+        .expect("zero digest must verify and compile")
+        .expect("zero digest must return Some(CompiledWasmPlugin)");
+    assert_eq!(initial.digest(), v1_digest);
+    assert_eq!(loader.cached_component_count(), 1);
+
+    // 2. Evict cache AND delete .wasm.sig -> matching non-zero digest must return Ok(None)
+    //    without reading .wasm.sig, running ML-DSA-65, or invoking Cranelift JIT.
+    loader.clear_component_cache();
+    assert_eq!(loader.cached_component_count(), 0);
+    std::fs::remove_file(&sig_path).unwrap();
+    let ledger_before = loader.ledger_len();
+
+    let skipped = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+        .await
+        .expect("unchanged digest must skip before reading .wasm.sig");
+    assert!(skipped.is_none());
+    assert_eq!(loader.cached_component_count(), 0);
+    assert_eq!(loader.ledger_len(), ledger_before);
+
+    // 3. Forced compile (skip_if_digest = None) must fail closed on missing .wasm.sig.
+    let missing_err = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, None)
+        .await
+        .err()
+        .expect("forced compile must fail closed when .wasm.sig is missing");
+    assert!(matches!(
+        missing_err,
+        WasmHostError::MissingSignature { .. }
+    ));
+    assert_eq!(loader.cached_component_count(), 0);
+
+    // Restoring valid .wasm.sig allows forced compile to succeed and populate cache.
+    std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
+    let forced = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, None)
+        .await
+        .expect("forced compile with valid signature must succeed")
+        .expect("forced compile must return Some(CompiledWasmPlugin)");
+    assert_eq!(forced.digest(), v1_digest);
+    assert_eq!(loader.cached_component_count(), 1);
+
+    // 4. Changed .wasm fails closed when .wasm.sig is stale/invalid or missing under Strict.
+    let v2_payload = encode_postcard(&PluginVersion {
+        version: "v2".to_owned(),
+        build: 2,
+    })
+    .unwrap();
+    let v2_bytes = common::build_static_plugin_wasm(&v2_payload, &v2_payload);
+    let v2_digest = blake3_hash(&v2_bytes);
+    std::fs::write(&wasm_path, &v2_bytes).unwrap();
+
+    let stale_err = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+        .await
+        .err()
+        .expect("changed .wasm with stale v1 signature must fail closed");
+    assert!(matches!(stale_err, WasmHostError::DigestMismatch { .. }));
+
+    std::fs::remove_file(&sig_path).unwrap();
+    let missing_v2_err = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+        .await
+        .err()
+        .expect("changed .wasm with missing signature must fail closed");
+    assert!(matches!(
+        missing_v2_err,
+        WasmHostError::MissingSignature { .. }
+    ));
+
+    // Writing valid v2 .wasm.sig succeeds and compiles v2.
+    let v2_env = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, None).unwrap();
+    std::fs::write(&sig_path, v2_env.to_postcard().unwrap()).unwrap();
+    let compiled_v2 = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+        .await
+        .expect("changed .wasm with valid v2 signature must succeed")
+        .expect("changed .wasm must return Some(CompiledWasmPlugin)");
+    assert_eq!(compiled_v2.digest(), v2_digest);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

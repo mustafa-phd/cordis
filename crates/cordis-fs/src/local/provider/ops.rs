@@ -1,17 +1,17 @@
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures_util::{StreamExt, stream};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use crate::{
     AccessMode, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry,
     DirEntryStream, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability, ReadOptions,
-    ReadResult, ReadlinkResult, RealpathResult, Stats, SupportedOps, TransferOptions,
-    WatchDisposer, Watcher, WriteResult,
+    ReadResult, ReadlinkResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps,
+    TransferOptions, WatchDisposer, Watcher, WriteResult,
 };
 
 use super::super::error::{Operation, to_fs_error};
@@ -77,6 +77,161 @@ fn read_dir_batch(
     (Some(dir), batch)
 }
 
+enum ReadInit {
+    Empty,
+    Single(Vec<u8>),
+    Stream {
+        file: std::fs::File,
+        first_chunk: Option<Vec<u8>>,
+        offset: u64,
+        known_end: Option<u64>,
+    },
+}
+
+struct ReadStreamState {
+    file: Option<std::fs::File>,
+    first_chunk: Option<Vec<u8>>,
+    offset: u64,
+    start: u64,
+    end: Option<u64>,
+    known_end: Option<u64>,
+    url: Url,
+}
+
+enum NextChunk {
+    Data {
+        chunk: Vec<u8>,
+        file: Option<std::fs::File>,
+        offset: u64,
+    },
+    Eof,
+    Err(FsError),
+}
+
+fn read_regular_chunk(file: &mut std::fs::File, to_read: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(to_read);
+    file.take(to_read as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_next_chunk(
+    mut file: std::fs::File,
+    mut offset: u64,
+    start: u64,
+    end: Option<u64>,
+    known_end: Option<u64>,
+    url: &Url,
+) -> NextChunk {
+    if let Some(effective_end) = known_end {
+        if offset >= effective_end {
+            return NextChunk::Eof;
+        }
+        let to_read = (effective_end - offset).min(CHUNK_SIZE as u64) as usize;
+        return match read_regular_chunk(&mut file, to_read) {
+            Ok(buf) if buf.is_empty() => NextChunk::Eof,
+            Ok(buf) => {
+                let n = buf.len();
+                offset += n as u64;
+                let next_file = if offset >= effective_end || n < to_read {
+                    None
+                } else {
+                    Some(file)
+                };
+                NextChunk::Data {
+                    chunk: buf,
+                    file: next_file,
+                    offset,
+                }
+            }
+            Err(err) => NextChunk::Err(to_fs_error(err, url, Operation::Read)),
+        };
+    }
+
+    loop {
+        let remaining = match end {
+            Some(e) if offset >= e => return NextChunk::Eof,
+            Some(e) => (e - offset).min(CHUNK_SIZE as u64) as usize,
+            None => CHUNK_SIZE,
+        };
+        let mut buf = vec![0u8; remaining];
+        match file.read(&mut buf) {
+            Ok(0) => return NextChunk::Eof,
+            Ok(n) => {
+                let skip = start.saturating_sub(offset) as usize;
+                offset += n as u64;
+                if skip < n {
+                    let chunk = if skip == 0 {
+                        buf.truncate(n);
+                        buf
+                    } else {
+                        buf[skip..n].to_vec()
+                    };
+                    let next_file = if end.is_some_and(|e| offset >= e) {
+                        None
+                    } else {
+                        Some(file)
+                    };
+                    return NextChunk::Data {
+                        chunk,
+                        file: next_file,
+                        offset,
+                    };
+                }
+                // Skipped entire chunk (sequential skip on FIFO); keep reading.
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return NextChunk::Err(to_fs_error(err, url, Operation::Read)),
+        }
+    }
+}
+
+fn resolve_missing_canonical_url(
+    path: &std::path::Path,
+    trailing_sep: bool,
+    url: &Url,
+) -> Option<Url> {
+    let mut entry = to_entry(path);
+    let mut directory = trailing_sep;
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut links = 0usize;
+
+    loop {
+        match std::fs::symlink_metadata(&entry) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if links >= MAX_LINKS {
+                    return None;
+                }
+                links += 1;
+                let raw_target = std::fs::read_link(&entry).ok()?;
+                let target = decode_os_str(raw_target.as_os_str(), url).ok()?;
+                if suffix.is_empty() && has_trailing_sep_str(&target) {
+                    directory = true;
+                }
+                let mut next = to_entry(&link_target(&entry, &target));
+                for seg in suffix.drain(..).rev() {
+                    next.push(seg);
+                }
+                entry = next;
+            }
+            Ok(_) => {
+                let mut canon = std::fs::canonicalize(&entry).ok()?;
+                for seg in suffix.iter().rev() {
+                    let s = decode_os_str(seg, url).ok()?;
+                    canon.push(s);
+                }
+                return decode_path_to_url(&canon, directory, url).ok();
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let leaf = entry.file_name()?.to_os_string();
+                let parent = entry.parent()?.to_path_buf();
+                suffix.push(leaf);
+                entry = parent;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Pure-Rust local OS filesystem provider on `tokio::fs` and `notify`.
 #[derive(Debug, Default, Clone)]
 pub struct LocalFs;
@@ -115,121 +270,161 @@ impl FsProvider for LocalFs {
             let start = options.start.unwrap_or(0).max(0) as u64;
             let end = options.end.map(|e| e.max(0) as u64);
 
-            let open_path = resolved.path.clone();
-            let nonblock = options.if_match.is_some();
-            let mut file = tokio::task::spawn_blocking(move || {
+            let open_path = resolved.path;
+            let open_url = url.clone();
+            let if_match = options.if_match;
+            let init = tokio::task::spawn_blocking(move || -> FsResult<ReadInit> {
                 let mut opts = std::fs::OpenOptions::new();
                 opts.read(true);
                 #[cfg(unix)]
-                if nonblock {
+                if if_match.is_some() {
                     opts.custom_flags(libc::O_NONBLOCK);
                 }
-                opts.open(&open_path)
+                let mut file = opts.open(&open_path).map_err(|err| {
+                    if let Some(ref expected) = if_match {
+                        #[cfg(unix)]
+                        if err.raw_os_error() == Some(libc::EISDIR) {
+                            return mismatch(&open_url, expected, "a directory").with_cause(err);
+                        }
+                        if err.kind() == io::ErrorKind::IsADirectory {
+                            return mismatch(&open_url, expected, "a directory").with_cause(err);
+                        }
+                    }
+                    to_fs_error(err, &open_url, Operation::Read)
+                })?;
+
+                let meta = file
+                    .metadata()
+                    .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
+
+                if let Some(ref expected) = if_match {
+                    match_file(&open_url, &meta, expected)?;
+                } else if meta.is_dir() {
+                    return Err(FsError::new(
+                        FsErrorCode::IsADirectory,
+                        Some(open_url.clone()),
+                        format!("is a directory: {open_url}"),
+                    ));
+                }
+
+                if let Some(e) = end
+                    && e <= start
+                {
+                    return Ok(ReadInit::Empty);
+                }
+
+                if meta.is_file() {
+                    let file_len = meta.len();
+                    if start >= file_len {
+                        return Ok(ReadInit::Empty);
+                    }
+                    if start > 0 {
+                        file.seek(io::SeekFrom::Start(start))
+                            .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
+                    }
+                    let effective_end = match end {
+                        Some(e) => e.min(file_len),
+                        None => file_len,
+                    };
+                    let to_read = (effective_end - start).min(CHUNK_SIZE as u64) as usize;
+                    let buf = read_regular_chunk(&mut file, to_read)
+                        .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
+                    let n = buf.len();
+                    if n == 0 {
+                        return Ok(ReadInit::Empty);
+                    }
+                    let offset = start + n as u64;
+                    if offset >= effective_end || n < to_read {
+                        return Ok(ReadInit::Single(buf));
+                    }
+                    return Ok(ReadInit::Stream {
+                        file,
+                        first_chunk: Some(buf),
+                        offset,
+                        known_end: Some(effective_end),
+                    });
+                }
+
+                Ok(ReadInit::Stream {
+                    file,
+                    first_chunk: None,
+                    offset: 0,
+                    known_end: None,
+                })
             })
             .await
-            .map_err(|err| FsError::new(FsErrorCode::Unknown, Some(url.clone()), err.to_string()))?
             .map_err(|err| {
-                if let Some(ref expected) = options.if_match {
-                    #[cfg(unix)]
-                    if err.raw_os_error() == Some(libc::EISDIR) {
-                        return mismatch(&url, expected, "a directory").with_cause(err);
-                    }
-                    if err.kind() == io::ErrorKind::IsADirectory {
-                        return mismatch(&url, expected, "a directory").with_cause(err);
-                    }
-                }
-                to_fs_error(err, &url, Operation::Read)
-            })
-            .map(tokio::fs::File::from_std)?;
+                FsError::new(FsErrorCode::Unknown, Some(url.clone()), err.to_string())
+            })??;
 
-            let meta = file
-                .metadata()
-                .await
-                .map_err(|err| to_fs_error(err, &url, Operation::Read))?;
-
-            if let Some(ref if_match) = options.if_match {
-                match_file(&url, &meta, if_match)?;
-            } else if meta.is_dir() {
-                return Err(FsError::new(
-                    FsErrorCode::IsADirectory,
-                    Some(url.clone()),
-                    format!("is a directory: {url}"),
-                ));
-            }
-
-            if let Some(e) = end
-                && e <= start
-            {
-                return Ok(ReadResult {
+            match init {
+                ReadInit::Empty => Ok(ReadResult {
                     stream: crate::empty_stream(),
                     version: None,
-                });
-            }
-
-            if meta.is_file() && start >= meta.len() {
-                return Ok(ReadResult {
-                    stream: crate::empty_stream(),
+                }),
+                ReadInit::Single(buf) => Ok(ReadResult {
+                    stream: crate::bytes_stream(buf),
                     version: None,
-                });
-            }
-
-            let mut offset: u64 = 0;
-            if start > 0 && meta.is_file() {
-                file.seek(io::SeekFrom::Start(start))
-                    .await
-                    .map_err(|err| to_fs_error(err, &url, Operation::Read))?;
-                offset = start;
-            }
-
-            let read_url = url.clone();
-            let s = stream::unfold(
-                (file, offset, false),
-                move |(mut file, mut offset, done)| {
-                    let read_url = read_url.clone();
-                    async move {
-                        if done {
-                            return None;
+                }),
+                ReadInit::Stream {
+                    file,
+                    first_chunk,
+                    offset,
+                    known_end,
+                } => {
+                    let state = ReadStreamState {
+                        file: Some(file),
+                        first_chunk,
+                        offset,
+                        start,
+                        end,
+                        known_end,
+                        url,
+                    };
+                    let s = stream::unfold(state, |mut state| async move {
+                        if let Some(chunk) = state.first_chunk.take() {
+                            return Some((Ok(chunk), state));
                         }
-                        loop {
-                            let remaining = match end {
-                                Some(e) if offset >= e => return None,
-                                Some(e) => (e - offset).min(CHUNK_SIZE as u64) as usize,
-                                None => CHUNK_SIZE,
-                            };
-                            let mut buf = vec![0u8; remaining];
-                            match file.read(&mut buf).await {
-                                Ok(0) => return None,
-                                Ok(n) => {
-                                    let skip = start.saturating_sub(offset) as usize;
-                                    offset += n as u64;
-                                    if skip < n {
-                                        let chunk = if skip == 0 {
-                                            buf.truncate(n);
-                                            buf
-                                        } else {
-                                            buf[skip..n].to_vec()
-                                        };
-                                        let finished = end.is_some_and(|e| offset >= e);
-                                        return Some((Ok(chunk), (file, offset, finished)));
-                                    }
-                                    // Skipped entire chunk (sequential skip on FIFO); keep reading.
-                                }
-                                Err(err) => {
-                                    return Some((
-                                        Err(to_fs_error(err, &read_url, Operation::Read)),
-                                        (file, offset, true),
-                                    ));
-                                }
+                        let file = state.file.take()?;
+                        let read_url = state.url.clone();
+                        let offset = state.offset;
+                        let start = state.start;
+                        let end = state.end;
+                        let known_end = state.known_end;
+
+                        match tokio::task::spawn_blocking(move || {
+                            read_next_chunk(file, offset, start, end, known_end, &read_url)
+                        })
+                        .await
+                        {
+                            Ok(NextChunk::Data {
+                                chunk,
+                                file,
+                                offset,
+                            }) => {
+                                state.file = file;
+                                state.offset = offset;
+                                Some((Ok(chunk), state))
+                            }
+                            Ok(NextChunk::Eof) => None,
+                            Ok(NextChunk::Err(err)) => Some((Err(err), state)),
+                            Err(err) => {
+                                let fs_err = FsError::new(
+                                    FsErrorCode::Unknown,
+                                    Some(state.url.clone()),
+                                    err.to_string(),
+                                );
+                                Some((Err(fs_err), state))
                             }
                         }
-                    }
-                },
-            );
+                    });
 
-            Ok(ReadResult {
-                stream: Box::pin(s),
-                version: None,
-            })
+                    Ok(ReadResult {
+                        stream: Box::pin(s),
+                        version: None,
+                    })
+                }
+            }
         })
     }
 
@@ -686,23 +881,37 @@ impl FsProvider for LocalFs {
     fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
         Box::pin(async move {
             let resolved = to_path(&url)?;
-            match tokio::fs::metadata(&resolved.path).await {
-                Ok(meta) => {
-                    if resolved.trailing_sep && !meta.is_dir() {
-                        return Err(FsError::new(
-                            FsErrorCode::NotADirectory,
-                            Some(url.clone()),
-                            format!("expected a directory at {url}"),
-                        ));
+            let fast_path = resolved.path.clone();
+            let trailing_sep = resolved.trailing_sep;
+            let fast_url = url.clone();
+            let canonical = tokio::task::spawn_blocking(move || -> FsResult<Option<PathBuf>> {
+                match std::fs::canonicalize(&fast_path) {
+                    Ok(canon) => {
+                        if trailing_sep {
+                            let meta = std::fs::metadata(&canon)
+                                .map_err(|err| to_fs_error(err, &fast_url, Operation::Realpath))?;
+                            if !meta.is_dir() {
+                                return Err(FsError::new(
+                                    FsErrorCode::NotADirectory,
+                                    Some(fast_url.clone()),
+                                    format!("expected a directory at {fast_url}"),
+                                ));
+                            }
+                        }
+                        Ok(Some(canon))
                     }
-                    let canon = tokio::fs::canonicalize(&resolved.path)
-                        .await
-                        .map_err(|err| to_fs_error(err, &url, Operation::Realpath))?;
-                    let result_url = decode_path_to_url(&canon, false, &url)?;
-                    return Ok(RealpathResult { url: result_url });
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(to_fs_error(err, &fast_url, Operation::Realpath)),
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(to_fs_error(err, &url, Operation::Realpath)),
+            })
+            .await
+            .map_err(|err| {
+                FsError::new(FsErrorCode::Unknown, Some(url.clone()), err.to_string())
+            })??;
+
+            if let Some(canon) = canonical {
+                let result_url = decode_path_to_url(&canon, false, &url)?;
+                return Ok(RealpathResult { url: result_url });
             }
 
             let mut entry = to_entry(&resolved.path);
@@ -778,6 +987,51 @@ impl FsProvider for LocalFs {
         let resolved = to_path(watcher.url())?;
         let entry = to_entry(&resolved.path);
         watch_path(watcher, entry)
+    }
+
+    fn resolve_and_stat(
+        &self,
+        url: Url,
+        follow: bool,
+    ) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+        Box::pin(async move {
+            let resolved = to_path(&url)?;
+            let fast_path = resolved.path;
+            let trailing_sep = resolved.trailing_sep;
+            let fast_url = url.clone();
+            tokio::task::spawn_blocking(move || -> FsResult<ResolveAndStatResult> {
+                let canon = match std::fs::canonicalize(&fast_path) {
+                    Ok(canon) => canon,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        let err_url =
+                            resolve_missing_canonical_url(&fast_path, trailing_sep, &fast_url)
+                                .unwrap_or(fast_url);
+                        return Err(to_fs_error(err, &err_url, Operation::Stat));
+                    }
+                    Err(err) => return Err(to_fs_error(err, &fast_url, Operation::Stat)),
+                };
+                let meta = if follow || trailing_sep {
+                    std::fs::metadata(&canon)
+                } else {
+                    std::fs::symlink_metadata(&canon)
+                }
+                .map_err(|err| to_fs_error(err, &fast_url, Operation::Stat))?;
+                if trailing_sep && !meta.is_dir() {
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(fast_url.clone()),
+                        format!("expected a directory at {fast_url}"),
+                    ));
+                }
+                let result_url = decode_path_to_url(&canon, false, &fast_url)?;
+                Ok(ResolveAndStatResult {
+                    url: result_url,
+                    stats: to_stats(&meta),
+                })
+            })
+            .await
+            .map_err(|err| FsError::new(FsErrorCode::Unknown, Some(url), err.to_string()))?
+        })
     }
 }
 
@@ -867,6 +1121,217 @@ mod tests {
         for item in batch {
             let entry = item.expect("all entries preceding the error must be Ok");
             assert!(entry.name.starts_with("good-"));
+        }
+    }
+
+    #[test]
+    fn read_regular_chunk_reads_exact_limit_without_overallocating() {
+        let dir = UnitTempDir::new("regular-chunk");
+        let path = dir.0.join("data.bin");
+        let payload: Vec<u8> = (0..(CHUNK_SIZE + 4096)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let mut file = std::fs::File::open(&path).unwrap();
+        let first = read_regular_chunk(&mut file, CHUNK_SIZE).unwrap();
+        assert_eq!(first.len(), CHUNK_SIZE);
+        assert_eq!(first.capacity(), CHUNK_SIZE);
+        assert_eq!(first, &payload[..CHUNK_SIZE]);
+
+        let second = read_regular_chunk(&mut file, 4096).unwrap();
+        assert_eq!(second.len(), 4096);
+        assert_eq!(second.capacity(), 4096);
+        assert_eq!(second, &payload[CHUNK_SIZE..]);
+
+        let eof = read_regular_chunk(&mut file, 4096).unwrap();
+        assert!(eof.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_small_exact_and_multi_chunk_files_with_ranges() {
+        let dir = UnitTempDir::new("read-chunks");
+        let fs = LocalFs::new();
+
+        // 1. Small file (<= CHUNK_SIZE) yields a single chunk with exact length.
+        let small_path = dir.0.join("small.bin");
+        let small_data: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&small_path, &small_data).unwrap();
+        let small_url = Url::from_file_path(&small_path).unwrap();
+
+        let res = fs
+            .read(small_url.clone(), ReadOptions::default())
+            .await
+            .unwrap();
+        let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0], small_data);
+
+        // 2. Exact CHUNK_SIZE file yields a single 256 KiB chunk.
+        let exact_path = dir.0.join("exact.bin");
+        let exact_data: Vec<u8> = (0..CHUNK_SIZE).map(|i| (i % 241) as u8).collect();
+        std::fs::write(&exact_path, &exact_data).unwrap();
+        let exact_url = Url::from_file_path(&exact_path).unwrap();
+
+        let res = fs.read(exact_url, ReadOptions::default()).await.unwrap();
+        let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), CHUNK_SIZE);
+        assert_eq!(chunks[0], exact_data);
+
+        // 3. Multi-chunk file (> 2 * CHUNK_SIZE) streams in 256 KiB chunks with exact final tail.
+        let large_len = CHUNK_SIZE * 2 + 12_345;
+        let large_path = dir.0.join("large.bin");
+        let large_data: Vec<u8> = (0..large_len).map(|i| (i % 239) as u8).collect();
+        std::fs::write(&large_path, &large_data).unwrap();
+        let large_url = Url::from_file_path(&large_path).unwrap();
+
+        let res = fs
+            .read(large_url.clone(), ReadOptions::default())
+            .await
+            .unwrap();
+        let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), CHUNK_SIZE);
+        assert_eq!(chunks[1].len(), CHUNK_SIZE);
+        assert_eq!(chunks[2].len(), 12_345);
+        let combined: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(combined, large_data);
+
+        // 4. Range read fitting in one chunk on a large file yields a single chunk.
+        let res = fs
+            .read(
+                large_url.clone(),
+                ReadOptions {
+                    start: Some(100),
+                    end: Some(100 + 8192),
+                    if_match: None,
+                },
+            )
+            .await
+            .unwrap();
+        let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0], large_data[100..8292]);
+
+        // 5. Range read spanning multiple chunks on a large file.
+        let res = fs
+            .read(
+                large_url,
+                ReadOptions {
+                    start: Some(1000),
+                    end: Some((CHUNK_SIZE + 5000) as i64),
+                    if_match: None,
+                },
+            )
+            .await
+            .unwrap();
+        let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), CHUNK_SIZE);
+        assert_eq!(chunks[1].len(), 4000);
+        let combined: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(combined, large_data[1000..CHUNK_SIZE + 5000]);
+    }
+
+    #[tokio::test]
+    async fn realpath_existing_file_dir_and_trailing_sep() {
+        let dir = UnitTempDir::new("realpath-unit");
+        let sub_dir = dir.0.join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let file_path = sub_dir.join("hello.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let fs = LocalFs::new();
+        let file_url = Url::from_file_path(&file_path).unwrap();
+        let res = fs.realpath(file_url).await.unwrap();
+        assert_eq!(
+            res.url.to_file_path().unwrap(),
+            std::fs::canonicalize(&file_path).unwrap()
+        );
+
+        let dir_url = Url::from_directory_path(&sub_dir).unwrap();
+        let res = fs.realpath(dir_url).await.unwrap();
+        assert_eq!(
+            res.url.to_file_path().unwrap(),
+            std::fs::canonicalize(&sub_dir).unwrap()
+        );
+
+        let file_with_slash =
+            Url::parse(&format!("{}/", Url::from_file_path(&file_path).unwrap())).unwrap();
+        let err = fs.realpath(file_with_slash).await.unwrap_err();
+        assert_eq!(err.code, FsErrorCode::NotADirectory);
+    }
+
+    #[tokio::test]
+    async fn resolve_and_stat_fuses_canonicalize_and_metadata() {
+        let dir = UnitTempDir::new("resolve-and-stat");
+        let sub_dir = dir.0.join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let file_path = sub_dir.join("hello.txt");
+        std::fs::write(&file_path, b"hello world").unwrap();
+
+        let fs = LocalFs::new();
+        let file_url = Url::from_file_path(&file_path).unwrap();
+        let res = fs.resolve_and_stat(file_url.clone(), true).await.unwrap();
+        assert_eq!(
+            res.url.to_file_path().unwrap(),
+            std::fs::canonicalize(&file_path).unwrap()
+        );
+        assert_eq!(res.stats.entry_type, crate::EntryType::File);
+        assert_eq!(res.stats.size, 11);
+        assert!(res.stats.version.is_some());
+
+        // Directory with trailing slash succeeds
+        let dir_url = Url::from_directory_path(&sub_dir).unwrap();
+        let dir_res = fs.resolve_and_stat(dir_url, true).await.unwrap();
+        assert_eq!(
+            dir_res.url.to_file_path().unwrap(),
+            std::fs::canonicalize(&sub_dir).unwrap()
+        );
+        assert_eq!(dir_res.stats.entry_type, crate::EntryType::Directory);
+
+        // File with trailing slash fails with NotADirectory
+        let file_with_slash = Url::parse(&format!("{file_url}/")).unwrap();
+        let err = fs
+            .resolve_and_stat(file_with_slash, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, FsErrorCode::NotADirectory);
+
+        // Missing file returns NotFound with canonical parent in error URL
+        let missing_path = sub_dir.join("missing.txt");
+        let missing_url = Url::from_file_path(&missing_path).unwrap();
+        let err = fs.resolve_and_stat(missing_url, true).await.unwrap_err();
+        assert_eq!(err.code, FsErrorCode::NotFound);
+        assert_eq!(
+            err.url.unwrap().to_file_path().unwrap(),
+            std::fs::canonicalize(&sub_dir).unwrap().join("missing.txt")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = dir.0.join("alias.txt");
+            symlink("sub/hello.txt", &link_path).unwrap();
+            let link_url = Url::from_file_path(&link_path).unwrap();
+            let link_res = fs.resolve_and_stat(link_url, true).await.unwrap();
+            assert_eq!(
+                link_res.url.to_file_path().unwrap(),
+                std::fs::canonicalize(&file_path).unwrap()
+            );
+            assert_eq!(link_res.stats.size, 11);
+
+            let dir_link = dir.0.join("sub-link");
+            symlink("sub", &dir_link).unwrap();
+            let missing_in_link = Url::from_file_path(dir_link.join("nope.txt")).unwrap();
+            let err = fs
+                .resolve_and_stat(missing_in_link, true)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, FsErrorCode::NotFound);
+            assert_eq!(
+                err.url.unwrap().to_file_path().unwrap(),
+                std::fs::canonicalize(&sub_dir).unwrap().join("nope.txt")
+            );
         }
     }
 }

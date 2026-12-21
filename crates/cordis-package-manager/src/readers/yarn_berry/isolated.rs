@@ -20,22 +20,18 @@ use super::v8_state::{
 /// Supported Yarn Berry version range `[min, max)` for the pnpm linker.
 pub const YARN_PNPM_LINKER_VERSIONS: (&str, &str) = ("3.2.0", "5.0.0");
 
-/// Read the install state of Yarn Berry's `pnpm` linker from `.yarn/install-state.gz`.
-pub async fn read_yarn_berry_isolated_state(
-    root: &Path,
-    install_state_path: &Path,
-) -> Result<InstallState, ReaderError> {
-    Ok(read_yarn_berry_isolated_graph(root, install_state_path)
-        .await?
-        .state)
+struct YarnBerryIsolatedCore {
+    state: InstallState,
+    canonical_loc_by_hash: HashMap<String, String>,
+    raw_root_deps: Vec<(String, String)>,
+    raw_edges: Vec<(String, String, String)>,
 }
 
-/// Read the install state and dependency graph of Yarn Berry's `pnpm` linker from
-/// `.yarn/install-state.gz` and root `package.json`.
-pub async fn read_yarn_berry_isolated_graph(
+async fn read_yarn_berry_isolated_core(
     root: &Path,
     install_state_path: &Path,
-) -> Result<InstallGraph, ReaderError> {
+    collect_graph: bool,
+) -> Result<Option<YarnBerryIsolatedCore>, ReaderError> {
     let real_root = realpath(root)
         .await
         .unwrap_or_else(|_| normalize_lexical(root));
@@ -43,7 +39,7 @@ pub async fn read_yarn_berry_isolated_graph(
 
     let bytes = match tokio::fs::read(install_state_path).await {
         Ok(b) => b,
-        Err(err) if is_missing(&err) => return Ok(InstallGraph::default()),
+        Err(err) if is_missing(&err) => return Ok(None),
         Err(err) => return Err(ReaderError::Io(err)),
     };
 
@@ -166,11 +162,13 @@ pub async fn read_yarn_berry_isolated_graph(
                 links_itself = true;
             }
             let link_loc = folder.join(desc.stringify_ident());
-            let link_rel = relative_posix(&real_root, &link_loc);
-            if is_workspace {
-                raw_root_deps.push((dep.locator_hash.clone(), link_rel));
-            } else if dep.locator_hash != pkg.locator_hash {
-                raw_edges.push((pkg.locator_hash.clone(), dep.locator_hash.clone(), link_rel));
+            if collect_graph {
+                let link_rel = relative_posix(&real_root, &link_loc);
+                if is_workspace {
+                    raw_root_deps.push((dep.locator_hash.clone(), link_rel));
+                } else if dep.locator_hash != pkg.locator_hash {
+                    raw_edges.push((pkg.locator_hash.clone(), dep.locator_hash.clone(), link_rel));
+                }
             }
             pending.push((
                 link_loc,
@@ -185,22 +183,26 @@ pub async fn read_yarn_berry_isolated_graph(
         if links_store_entries {
             if !links_itself {
                 let self_link = folder.join(pkg.stringify_ident());
-                canonical_loc_by_hash.insert(
-                    pkg.locator_hash.clone(),
-                    relative_posix(&real_root, &self_link),
-                );
+                if collect_graph {
+                    canonical_loc_by_hash.insert(
+                        pkg.locator_hash.clone(),
+                        relative_posix(&real_root, &self_link),
+                    );
+                }
                 pending.push((self_link, pkg.clone(), pkg_loc));
-            } else {
+            } else if collect_graph {
                 canonical_loc_by_hash.insert(
                     pkg.locator_hash.clone(),
                     relative_posix(&real_root, &folder.join(pkg.stringify_ident())),
                 );
             }
         } else if !pkg.soft {
-            canonical_loc_by_hash.insert(
-                pkg.locator_hash.clone(),
-                relative_posix(&real_root, &pkg_loc),
-            );
+            if collect_graph {
+                canonical_loc_by_hash.insert(
+                    pkg.locator_hash.clone(),
+                    relative_posix(&real_root, &pkg_loc),
+                );
+            }
             direct_hard.push((pkg.clone(), pkg_loc));
         }
     }
@@ -226,6 +228,43 @@ pub async fn read_yarn_berry_isolated_graph(
         let path = PathBuf::from(&target.realpath);
         insert_isolated_target(&mut state, &real_root, &path, target);
     }
+
+    Ok(Some(YarnBerryIsolatedCore {
+        state,
+        canonical_loc_by_hash,
+        raw_root_deps,
+        raw_edges,
+    }))
+}
+
+/// Read the install state of Yarn Berry's `pnpm` linker from `.yarn/install-state.gz`.
+pub async fn read_yarn_berry_isolated_state(
+    root: &Path,
+    install_state_path: &Path,
+) -> Result<InstallState, ReaderError> {
+    Ok(
+        read_yarn_berry_isolated_core(root, install_state_path, false)
+            .await?
+            .map(|core| core.state)
+            .unwrap_or_default(),
+    )
+}
+
+/// Read the install state and dependency graph of Yarn Berry's `pnpm` linker from
+/// `.yarn/install-state.gz` and root `package.json`.
+pub async fn read_yarn_berry_isolated_graph(
+    root: &Path,
+    install_state_path: &Path,
+) -> Result<InstallGraph, ReaderError> {
+    let Some(YarnBerryIsolatedCore {
+        state,
+        canonical_loc_by_hash,
+        raw_root_deps,
+        raw_edges,
+    }) = read_yarn_berry_isolated_core(root, install_state_path, true).await?
+    else {
+        return Ok(InstallGraph::default());
+    };
 
     let resolve_loc = |hash: &str, fallback: &str| -> String {
         if let Some(canon) = canonical_loc_by_hash.get(hash)

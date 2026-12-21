@@ -4,8 +4,9 @@ use cordis_ssr::ClientDirective;
 
 use crate::error::TemplateError;
 use crate::parser::{AttrPart, ParsedAttr, RawTextPart, TemplateNode};
+use crate::vm::{BytecodeChunk, Op};
 
-use super::types::IrOp;
+use super::types::{IrOp, PropArg};
 
 pub(super) fn extract_static_attr(attrs: &[ParsedAttr], target: &str) -> Option<String> {
     for attr in attrs {
@@ -308,4 +309,93 @@ pub(super) fn estimate_ir_size(ops: &[IrOp]) -> usize {
         }
     }
     size
+}
+
+#[inline]
+pub(super) fn chunk_reads_slot(chunk: &BytecodeChunk, target_slot: u16) -> bool {
+    chunk.ops.iter().any(|op| match *op {
+        Op::LoadLocal(slot) | Op::LoadLocalField { slot, .. } => slot == target_slot,
+        _ => false,
+    })
+}
+
+pub(super) fn template_uses_slot(
+    frontmatter: Option<&BytecodeChunk>,
+    ops: &[IrOp],
+    target_slot: u16,
+) -> bool {
+    if frontmatter.is_some_and(|fm| chunk_reads_slot(fm, target_slot)) {
+        return true;
+    }
+    let mut worklist: Vec<&[IrOp]> = vec![ops];
+    while let Some(slice) = worklist.pop() {
+        for op in slice {
+            match op {
+                IrOp::StaticHtml(_) => {}
+                IrOp::TextExpr { expr, .. }
+                | IrOp::AttrExpr { expr, .. }
+                | IrOp::StyleExpr(expr)
+                | IrOp::ScriptJsonExpr(expr)
+                | IrOp::RawExpr { expr, .. } => {
+                    if chunk_reads_slot(expr, target_slot) {
+                        return true;
+                    }
+                }
+                IrOp::StyleBlock { ops, .. } => {
+                    if !ops.is_empty() {
+                        worklist.push(ops);
+                    }
+                }
+                IrOp::ComponentCall { props, slots, .. } => {
+                    for binding in props {
+                        if let PropArg::Expr(chunk) = &binding.arg
+                            && chunk_reads_slot(chunk, target_slot)
+                        {
+                            return true;
+                        }
+                    }
+                    for slot_ops in slots.values() {
+                        if !slot_ops.is_empty() {
+                            worklist.push(slot_ops);
+                        }
+                    }
+                }
+                IrOp::SlotOutlet { fallback, .. } => {
+                    if !fallback.is_empty() {
+                        worklist.push(fallback);
+                    }
+                }
+                IrOp::Conditional { branches, else_ops } => {
+                    for branch in branches {
+                        if chunk_reads_slot(&branch.condition, target_slot) {
+                            return true;
+                        }
+                        if !branch.ops.is_empty() {
+                            worklist.push(&branch.ops);
+                        }
+                    }
+                    if !else_ops.is_empty() {
+                        worklist.push(else_ops);
+                    }
+                }
+                IrOp::Loop {
+                    iterable,
+                    body,
+                    else_ops,
+                    ..
+                } => {
+                    if chunk_reads_slot(iterable, target_slot) {
+                        return true;
+                    }
+                    if !body.is_empty() {
+                        worklist.push(body);
+                    }
+                    if !else_ops.is_empty() {
+                        worklist.push(else_ops);
+                    }
+                }
+            }
+        }
+    }
+    false
 }
