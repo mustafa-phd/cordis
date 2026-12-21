@@ -40,6 +40,7 @@ pub(crate) fn resolve_env_log_format() -> Option<OutputFormat> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_env_log_format_from<F>(get_var: F) -> Option<OutputFormat>
 where
     F: Fn(&str) -> Option<String>,
