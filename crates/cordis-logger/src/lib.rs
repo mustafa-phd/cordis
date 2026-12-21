@@ -48,7 +48,8 @@ pub use console::{
     detect_stream_color_depths_from, format_duration_ms, format_timestamp_template,
 };
 pub use exporter::{
-    EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta, FormatterFn, OutputFormat,
+    EncodedRecord, ExportOutcome, Exporter, ExporterConfig, ExporterMeta, FormatterFn,
+    OutputFormat, SamplingPolicy,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use file::{DEFAULT_FILE_CHANNEL_CAPACITY, FileExporter, FileExporterConfig, RotationPolicy};

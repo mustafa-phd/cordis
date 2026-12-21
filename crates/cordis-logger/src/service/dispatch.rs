@@ -78,15 +78,20 @@ impl LoggerService {
 
         let mut sn: Option<u64> = None;
         let mut ts: Option<u64> = None;
+        let mut sample_now_ms: Option<u64> = None;
         let mut errors: Vec<LogError> = Vec::new();
         let mut raw_args = Some(args);
         let mut base_message: Option<LazyMessage> = None;
 
-        let alloc_sn_ts = |sn: &mut Option<u64>, ts: &mut Option<u64>| {
+        let alloc_sn_ts = |sn: &mut Option<u64>, ts: &mut Option<u64>, cached_now: Option<u64>| {
             if sn.is_none() {
                 let next_sn = self.state.sn_message.fetch_add(1, Ordering::AcqRel) + 1;
                 *sn = Some(next_sn);
-                *ts = Some(ts_override.unwrap_or_else(|| (self.state.clock)()));
+                *ts = Some(
+                    ts_override
+                        .or(cached_now)
+                        .unwrap_or_else(|| (self.state.clock)()),
+                );
             }
         };
 
@@ -100,7 +105,7 @@ impl LoggerService {
                         dynamic_cfg.as_ref()
                     }
                     Err(err) => {
-                        alloc_sn_ts(&mut sn, &mut ts);
+                        alloc_sn_ts(&mut sn, &mut ts, sample_now_ms);
                         let cur_sn = sn.unwrap();
                         if !is_report && reject_entry(entry, cur_sn) {
                             errors.push(err);
@@ -123,7 +128,23 @@ impl LoggerService {
                 continue;
             }
 
-            alloc_sn_ts(&mut sn, &mut ts);
+            if !is_report
+                && let Some(policy) = cfg.meta.sampling
+                && policy.tick_ms > 0
+                && policy.min_level.is_none_or(|min| level >= min)
+            {
+                let now_ms = *sample_now_ms.get_or_insert_with(|| {
+                    ts_override.or(ts).unwrap_or_else(|| (self.state.clock)())
+                });
+                if let Some(sampler) = &entry.sampler
+                    && !sampler.allow(name, level, now_ms, policy)
+                {
+                    entry.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+
+            alloc_sn_ts(&mut sn, &mut ts, sample_now_ms);
             let cur_sn = sn.unwrap();
 
             let base_msg = base_message.get_or_insert_with(|| {
