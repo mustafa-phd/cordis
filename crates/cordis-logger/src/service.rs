@@ -12,7 +12,7 @@ use crate::level::{
     LogLevelFilter, LoggerLevel, resolve_env_log_filter, resolve_env_log_filter_from,
 };
 use crate::lock::{lock, read, write};
-use crate::redact::{CompiledRedact, RedactConfig, redact_error_cow};
+use crate::redact::{ActiveNodes, CompiledRedact, RedactConfig, redact_error_cow};
 use crate::value::{LogError, LogValue, LoggerType, Message, TraceContext};
 
 use dispatch::{push_ring_buffer, reject_entry};
@@ -518,11 +518,11 @@ impl LoggerService {
             let service_redact = read(&self.state.registry).redact.clone();
             let effective_err = match &service_redact {
                 Some(compiled) => {
-                    let refs = compiled.pattern_refs();
+                    let root = ActiveNodes::single(compiled.root());
                     let mut ancestors = Vec::new();
                     redact_error_cow(
                         err,
-                        &refs,
+                        &root,
                         &compiled.source.censor,
                         compiled.source.remove,
                         0,

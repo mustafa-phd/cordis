@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::exporter::{ExportOutcome, ExporterConfig};
 use crate::level::{LoggerLevel, resolve_levels_map};
 use crate::lock::{lock, read};
-use crate::redact::{redact_map_cow, redact_message_compiled, redact_value_cow};
+use crate::redact::{ActiveNodes, redact_map_cow, redact_message_compiled, redact_value_cow};
 use crate::value::{LogError, LogValue, LoggerType, Message, TraceContext, current_trace_context};
 
 use super::{DYNAMIC_MAX_LEVEL, LoggerService, RegisteredExporter, RingBuffer};
@@ -133,7 +133,7 @@ impl LoggerService {
                 let owned_args = raw_args.take().unwrap_or_default();
                 let (final_args, final_bindings) = match &service_redact {
                     Some(compiled) => {
-                        let refs = compiled.pattern_refs();
+                        let root = ActiveNodes::single(compiled.root());
                         let censor = &compiled.source.censor;
                         let remove = compiled.source.remove;
                         let mut ancestors = Vec::new();
@@ -143,7 +143,7 @@ impl LoggerService {
                                 ancestors.clear();
                                 match redact_value_cow(
                                     &arg,
-                                    &refs,
+                                    &root,
                                     censor,
                                     remove,
                                     0,
@@ -157,7 +157,7 @@ impl LoggerService {
                         ancestors.clear();
                         let redacted_bindings = match redact_map_cow(
                             bindings,
-                            &refs,
+                            &root,
                             censor,
                             remove,
                             0,
