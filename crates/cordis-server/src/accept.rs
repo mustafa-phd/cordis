@@ -1,7 +1,9 @@
 //! Header-only `Accept` content negotiation matching `packages/server/core/src/accept.ts`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 fn extension_mime_type(ext: &str) -> Option<&'static str> {
     match ext {
@@ -53,13 +55,42 @@ fn extension_mime_type(ext: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AsciiCaseInsensitive<'a>(&'a str);
+
+impl PartialEq for AsciiCaseInsensitive<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiCaseInsensitive<'_> {}
+
+impl Hash for AsciiCaseInsensitive<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for &b in self.0.as_bytes() {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+        state.write_u8(0xff);
+    }
+}
+
 #[derive(Debug, Clone)]
-struct MediaSpec {
-    media_type: String,
-    subtype: String,
-    params: BTreeMap<String, String>,
+struct MediaSpec<'a> {
+    media_type: &'a str,
+    subtype: &'a str,
+    params: Vec<(&'a str, &'a str)>,
     q: f64,
     i: usize,
+}
+
+impl<'a> MediaSpec<'a> {
+    fn param_get(&self, key: &str) -> Option<&'a str> {
+        self.params
+            .iter()
+            .find(|&&(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|&(_, v)| v)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,34 +101,50 @@ struct Priority {
     s: u8,
 }
 
-fn quote_count(s: &str) -> usize {
-    s.bytes().filter(|&b| b == b'"').count()
+struct SplitRespectingQuotes<'a> {
+    input: &'a str,
+    sep: u8,
+    pos: usize,
+    done: bool,
 }
 
-fn split_respecting_quotes(input: &str, sep: char) -> Vec<String> {
-    let raw: Vec<&str> = input.split(sep).collect();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let mut parts = Vec::with_capacity(raw.len());
-    parts.push(raw[0].to_owned());
-    for part in raw.into_iter().skip(1) {
-        if quote_count(parts.last().unwrap()).is_multiple_of(2) {
-            parts.push(part.to_owned());
-        } else {
-            let last = parts.last_mut().unwrap();
-            last.push(sep);
-            last.push_str(part);
+impl<'a> Iterator for SplitRespectingQuotes<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
         }
+        let bytes = self.input.as_bytes();
+        let start = self.pos;
+        let mut in_quotes = false;
+        let mut idx = start;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if b == self.sep && !in_quotes {
+                self.pos = idx + 1;
+                return Some(&self.input[start..idx]);
+            }
+            idx += 1;
+        }
+        self.done = true;
+        Some(&self.input[start..])
     }
-    parts
 }
 
-fn split_parameters(s: &str) -> Vec<String> {
-    split_respecting_quotes(s, ';')
-        .into_iter()
-        .map(|p| p.trim().to_owned())
-        .collect()
+fn split_respecting_quotes(input: &str, sep: u8) -> SplitRespectingQuotes<'_> {
+    SplitRespectingQuotes {
+        input,
+        sep,
+        pos: 0,
+        done: false,
+    }
+}
+
+fn split_parameters(s: &str) -> impl Iterator<Item = &str> {
+    split_respecting_quotes(s, b';').map(str::trim)
 }
 
 fn split_key_value_pair(s: &str) -> (&str, Option<&str>) {
@@ -107,7 +154,7 @@ fn split_key_value_pair(s: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn parse_media_type(input: &str, i: usize) -> Option<MediaSpec> {
+fn parse_media_type(input: &str, i: usize) -> Option<MediaSpec<'_>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -130,13 +177,13 @@ fn parse_media_type(input: &str, i: usize) -> Option<MediaSpec> {
         return None;
     }
 
-    let mut params = BTreeMap::new();
+    let mut params: Vec<(&str, &str)> = Vec::new();
+    let mut param_index: Option<HashMap<AsciiCaseInsensitive<'_>, usize>> = None;
     let mut q = 1.0_f64;
 
     if let Some(raw_params) = rest_params {
         for kvp in split_parameters(raw_params) {
-            let (raw_key, raw_val) = split_key_value_pair(&kvp);
-            let key = raw_key.to_ascii_lowercase();
+            let (raw_key, raw_val) = split_key_value_pair(kvp);
             let value = raw_val.map(|v| {
                 if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
                     &v[1..v.len() - 1]
@@ -144,57 +191,172 @@ fn parse_media_type(input: &str, i: usize) -> Option<MediaSpec> {
                     v
                 }
             });
-            if key == "q" {
+            if raw_key.eq_ignore_ascii_case("q") {
                 q = value
                     .and_then(|v| v.parse::<f64>().ok())
                     .unwrap_or(f64::NAN);
                 break;
             }
             if let Some(val) = value {
-                params.insert(key, val.to_owned());
+                if let Some(ref mut index) = param_index {
+                    if let Some(&pos) = index.get(&AsciiCaseInsensitive(raw_key)) {
+                        params[pos] = (raw_key, val);
+                    } else {
+                        let pos = params.len();
+                        params.push((raw_key, val));
+                        index.insert(AsciiCaseInsensitive(raw_key), pos);
+                    }
+                } else if let Some(existing) = params
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(raw_key))
+                {
+                    *existing = (raw_key, val);
+                } else {
+                    params.push((raw_key, val));
+                    if params.len() > 16 {
+                        let mut index = HashMap::with_capacity(params.len() * 2);
+                        for (pos, &(k, _)) in params.iter().enumerate() {
+                            index.insert(AsciiCaseInsensitive(k), pos);
+                        }
+                        param_index = Some(index);
+                    }
+                }
             }
         }
     }
 
     Some(MediaSpec {
-        media_type: media_type.to_owned(),
-        subtype: subtype.to_owned(),
+        media_type,
+        subtype,
         params,
         q,
         i,
     })
 }
 
-fn parse_accept(accept: &str) -> Vec<MediaSpec> {
-    split_respecting_quotes(accept, ',')
-        .into_iter()
+fn parse_accept(accept: &str) -> Vec<MediaSpec<'_>> {
+    split_respecting_quotes(accept, b',')
         .enumerate()
         .filter_map(|(i, part)| parse_media_type(part.trim(), i))
         .collect()
 }
 
-fn specify(candidate: &str, spec: &MediaSpec, index: usize) -> Option<Priority> {
-    let parsed = parse_media_type(candidate, 0)?;
+struct AcceptIndex<'a> {
+    exact: HashMap<(AsciiCaseInsensitive<'a>, AsciiCaseInsensitive<'a>), Vec<MediaSpec<'a>>>,
+    type_wild: HashMap<AsciiCaseInsensitive<'a>, Vec<MediaSpec<'a>>>,
+    subtype_wild: HashMap<AsciiCaseInsensitive<'a>, Vec<MediaSpec<'a>>>,
+    full_wild: Vec<MediaSpec<'a>>,
+}
 
+impl<'a> AcceptIndex<'a> {
+    fn from_header(accept: &'a str) -> Self {
+        let mut exact: HashMap<
+            (AsciiCaseInsensitive<'a>, AsciiCaseInsensitive<'a>),
+            Vec<MediaSpec<'a>>,
+        > = HashMap::new();
+        let mut type_wild: HashMap<AsciiCaseInsensitive<'a>, Vec<MediaSpec<'a>>> = HashMap::new();
+        let mut subtype_wild: HashMap<AsciiCaseInsensitive<'a>, Vec<MediaSpec<'a>>> =
+            HashMap::new();
+        let mut full_wild: Vec<MediaSpec<'a>> = Vec::new();
+
+        for (i, part) in split_respecting_quotes(accept, b',').enumerate() {
+            let Some(spec) = parse_media_type(part.trim(), i) else {
+                continue;
+            };
+            match (spec.media_type == "*", spec.subtype == "*") {
+                (true, true) => full_wild.push(spec),
+                (false, true) => type_wild
+                    .entry(AsciiCaseInsensitive(spec.media_type))
+                    .or_default()
+                    .push(spec),
+                (true, false) => subtype_wild
+                    .entry(AsciiCaseInsensitive(spec.subtype))
+                    .or_default()
+                    .push(spec),
+                (false, false) => exact
+                    .entry((
+                        AsciiCaseInsensitive(spec.media_type),
+                        AsciiCaseInsensitive(spec.subtype),
+                    ))
+                    .or_default()
+                    .push(spec),
+            }
+        }
+
+        Self {
+            exact,
+            type_wild,
+            subtype_wild,
+            full_wild,
+        }
+    }
+
+    fn get_media_type_priority(&self, parsed: &MediaSpec<'_>, index: usize) -> Priority {
+        let mut priority = Priority {
+            o: -1,
+            q: 0.0,
+            s: 0,
+            i: index,
+        };
+
+        let mut check_bucket = |specs: &[MediaSpec<'_>]| {
+            for spec in specs {
+                if let Some(matched) = specify(parsed, spec, index) {
+                    let s_diff = (priority.s as i16) - (matched.s as i16);
+                    let better = if s_diff != 0 {
+                        s_diff < 0
+                    } else {
+                        let q_diff = priority.q - matched.q;
+                        if q_diff != 0.0 && !q_diff.is_nan() {
+                            q_diff < 0.0
+                        } else {
+                            priority.o - matched.o < 0
+                        }
+                    };
+                    if better {
+                        priority = matched;
+                    }
+                }
+            }
+        };
+
+        if let Some(specs) = self.exact.get(&(
+            AsciiCaseInsensitive(parsed.media_type),
+            AsciiCaseInsensitive(parsed.subtype),
+        )) {
+            check_bucket(specs);
+        }
+        if let Some(specs) = self.type_wild.get(&AsciiCaseInsensitive(parsed.media_type)) {
+            check_bucket(specs);
+        }
+        if let Some(specs) = self.subtype_wild.get(&AsciiCaseInsensitive(parsed.subtype)) {
+            check_bucket(specs);
+        }
+        check_bucket(&self.full_wild);
+
+        priority
+    }
+}
+
+fn specify(parsed: &MediaSpec<'_>, spec: &MediaSpec<'_>, index: usize) -> Option<Priority> {
     let mut s = 0u8;
-    if spec.media_type.eq_ignore_ascii_case(&parsed.media_type) {
+    if spec.media_type.eq_ignore_ascii_case(parsed.media_type) {
         s |= 4;
     } else if spec.media_type != "*" {
         return None;
     }
 
-    if spec.subtype.eq_ignore_ascii_case(&parsed.subtype) {
+    if spec.subtype.eq_ignore_ascii_case(parsed.subtype) {
         s |= 2;
     } else if spec.subtype != "*" {
         return None;
     }
 
     if !spec.params.is_empty() {
-        let all_match = spec.params.iter().all(|(k, v)| {
+        let all_match = spec.params.iter().all(|&(k, v)| {
             v == "*"
                 || parsed
-                    .params
-                    .get(k)
+                    .param_get(k)
                     .map(|pv| pv.eq_ignore_ascii_case(v))
                     .unwrap_or_else(|| v.is_empty())
         });
@@ -213,34 +375,6 @@ fn specify(candidate: &str, spec: &MediaSpec, index: usize) -> Option<Priority> 
     })
 }
 
-fn get_media_type_priority(candidate: &str, accepted: &[MediaSpec], index: usize) -> Priority {
-    let mut priority = Priority {
-        o: -1,
-        q: 0.0,
-        s: 0,
-        i: index,
-    };
-    for spec in accepted {
-        if let Some(matched) = specify(candidate, spec, index) {
-            let s_diff = (priority.s as i16) - (matched.s as i16);
-            let better = if s_diff != 0 {
-                s_diff < 0
-            } else {
-                let q_diff = priority.q - matched.q;
-                if q_diff != 0.0 && !q_diff.is_nan() {
-                    q_diff < 0.0
-                } else {
-                    priority.o - matched.o < 0
-                }
-            };
-            if better {
-                priority = matched;
-            }
-        }
-    }
-    priority
-}
-
 fn compare_priorities(a: &Priority, b: &Priority) -> Ordering {
     b.q.partial_cmp(&a.q)
         .unwrap_or(Ordering::Equal)
@@ -249,13 +383,17 @@ fn compare_priorities(a: &Priority, b: &Priority) -> Ordering {
         .then_with(|| a.i.cmp(&b.i))
 }
 
-fn ext_to_mime(candidate: &str) -> Option<String> {
+fn ext_to_mime(candidate: &str) -> Option<&str> {
     if candidate.contains('/') {
-        return Some(candidate.to_owned());
+        return Some(candidate);
     }
     let ext = candidate.strip_prefix('.').unwrap_or(candidate);
-    let lower = ext.to_ascii_lowercase();
-    extension_mime_type(&lower).map(str::to_owned)
+    if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = ext.to_ascii_lowercase();
+        extension_mime_type(&lower)
+    } else {
+        extension_mime_type(ext)
+    }
 }
 
 /// Returns all media types accepted by the `Accept` header, ordered by preference.
@@ -288,23 +426,31 @@ pub fn negotiate_accept<'a>(accept_header: Option<&str>, types: &'a [&'a str]) -
         return Some(types[0]);
     }
 
-    let accepts = parse_accept(accept);
-    let mimes: Vec<Option<String>> = types.iter().map(|t| ext_to_mime(t)).collect();
-    let valid_mimes: Vec<String> = mimes.iter().filter_map(Clone::clone).collect();
+    let index = AcceptIndex::from_header(accept);
+    let mut best: Option<(Priority, &'a str)> = None;
 
-    let mut priorities: Vec<Priority> = valid_mimes
-        .iter()
-        .enumerate()
-        .map(|(idx, mime)| get_media_type_priority(mime, &accepts, idx))
-        .filter(|p| p.q > 0.0)
-        .collect();
-    priorities.sort_by(compare_priorities);
+    for (idx, &candidate) in types.iter().enumerate() {
+        let Some(mime) = ext_to_mime(candidate) else {
+            continue;
+        };
+        let Some(parsed) = parse_media_type(mime, 0) else {
+            continue;
+        };
+        let priority = index.get_media_type_priority(&parsed, idx);
+        if priority.q > 0.0 {
+            match best {
+                None => best = Some((priority, candidate)),
+                Some((best_priority, _))
+                    if compare_priorities(&priority, &best_priority) == Ordering::Less =>
+                {
+                    best = Some((priority, candidate));
+                }
+                _ => {}
+            }
+        }
+    }
 
-    let best_mime = priorities.first().map(|p| &valid_mimes[p.i])?;
-    let pos = mimes
-        .iter()
-        .position(|m| m.as_deref() == Some(best_mime.as_str()))?;
-    Some(types[pos])
+    best.map(|(_, candidate)| candidate)
 }
 
 /// Parses an RFC 9110 quality value (`0.0..=1.0`, at most 5 ASCII characters).
@@ -320,17 +466,20 @@ pub(crate) fn parse_qvalue(raw: &str) -> Option<f32> {
     }
 }
 
-fn canonical_encoding_name(token: &str) -> String {
-    let lower = token.to_ascii_lowercase();
-    if lower == "x-gzip" {
-        "gzip".to_owned()
+fn canonical_encoding_name(token: &str) -> Cow<'_, str> {
+    if token.eq_ignore_ascii_case("x-gzip") {
+        Cow::Borrowed("gzip")
+    } else if token.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(token.to_ascii_lowercase())
     } else {
-        lower
+        Cow::Borrowed(token)
     }
 }
 
-pub(crate) fn parse_accept_encoding(header: &str) -> (Vec<(String, f32, usize)>, Option<f32>) {
-    let mut explicit: Vec<(String, f32, usize)> = Vec::new();
+pub(crate) type ExplicitEncodings<'a> = HashMap<Cow<'a, str>, (f32, usize)>;
+
+pub(crate) fn parse_accept_encoding(header: &str) -> (ExplicitEncodings<'_>, Option<f32>) {
+    let mut explicit: ExplicitEncodings<'_> = HashMap::new();
     let mut wildcard_q: Option<f32> = None;
 
     for (idx, raw_item) in header.split(',').enumerate() {
@@ -368,13 +517,14 @@ pub(crate) fn parse_accept_encoding(header: &str) -> (Vec<(String, f32, usize)>,
             wildcard_q = Some(wildcard_q.map_or(q, |prev| prev.max(q)));
         } else {
             let canonical = canonical_encoding_name(coding);
-            if let Some(entry) = explicit.iter_mut().find(|(name, _, _)| *name == canonical) {
-                if q > entry.1 {
-                    entry.1 = q;
-                }
-            } else {
-                explicit.push((canonical, q, idx));
-            }
+            explicit
+                .entry(canonical)
+                .and_modify(|(existing_q, _)| {
+                    if q > *existing_q {
+                        *existing_q = q;
+                    }
+                })
+                .or_insert((q, idx));
         }
     }
 
@@ -390,9 +540,12 @@ pub fn negotiate_encodings_all(accept_encoding: Option<&str>) -> Vec<String> {
         return vec!["identity".to_owned()];
     };
 
-    let (mut explicit, wildcard_q) = parse_accept_encoding(header);
-    let mut result: Vec<(String, f32, usize)> =
-        explicit.drain(..).filter(|(_, q, _)| *q > 0.0).collect();
+    let (explicit, wildcard_q) = parse_accept_encoding(header);
+    let mut result: Vec<(String, f32, usize)> = explicit
+        .into_iter()
+        .filter(|(_, (q, _))| *q > 0.0)
+        .map(|(name, (q, idx))| (name.into_owned(), q, idx))
+        .collect();
     if let Some(wq) = wildcard_q
         && wq > 0.0
     {
@@ -431,9 +584,7 @@ pub fn negotiate_encodings<'a>(
     let mut best: Option<(&'a str, f32)> = None;
     for &candidate in encodings {
         let canonical = canonical_encoding_name(candidate);
-        let explicit_q = explicit
-            .iter()
-            .find_map(|(name, q, _)| (*name == canonical).then_some(*q));
+        let explicit_q = explicit.get(canonical.as_ref()).map(|&(q, _)| q);
         let q = match explicit_q {
             Some(q) => q,
             None => match wildcard_q {
@@ -453,4 +604,227 @@ pub fn negotiate_encodings<'a>(
     }
 
     best.map(|(enc, _)| enc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_respecting_quotes_handles_quoted_separators_and_unclosed_quotes() {
+        let parts: Vec<&str> =
+            split_respecting_quotes(r#"text/html;foo="a,b", application/json"#, b',').collect();
+        assert_eq!(parts, vec![r#"text/html;foo="a,b""#, " application/json"]);
+
+        let unclosed: Vec<&str> =
+            split_respecting_quotes(r#"text/html, text/plain;foo="a,b,c"#, b',').collect();
+        assert_eq!(unclosed, vec!["text/html", r#" text/plain;foo="a,b,c"#]);
+
+        let params: Vec<&str> = split_parameters(r#"a="1;2"; b=3; c="unclosed;4;5"#).collect();
+        assert_eq!(params, vec![r#"a="1;2""#, "b=3", r#"c="unclosed;4;5"#]);
+    }
+
+    #[test]
+    fn negotiate_accept_preserves_rfc9110_tie_breaking_and_specificity() {
+        // Higher q wins over higher specificity
+        assert_eq!(
+            negotiate_accept(
+                Some("text/html;q=0.5, */*;q=0.9"),
+                &["text/html", "application/json"]
+            ),
+            Some("application/json")
+        );
+
+        // Equal q: higher specificity wins (exact > type/* > */subtype > */*)
+        assert_eq!(
+            negotiate_accept(
+                Some("*/*;q=0.8, text/*;q=0.8, text/html;q=0.8"),
+                &["application/json", "text/plain", "text/html"]
+            ),
+            Some("text/html")
+        );
+        assert_eq!(
+            negotiate_accept(
+                Some("*/*;q=0.8, */json;q=0.8"),
+                &["text/plain", "application/json"]
+            ),
+            Some("application/json")
+        );
+
+        // Equal q and equal specificity: earlier header order (o) wins
+        assert_eq!(
+            negotiate_accept(
+                Some("application/json;q=0.8, text/html;q=0.8"),
+                &["text/html", "application/json"]
+            ),
+            Some("application/json")
+        );
+
+        // Equal q, s, o: earlier candidate index (i) wins
+        assert_eq!(
+            negotiate_accept(Some("text/*"), &["text/plain", "text/html"]),
+            Some("text/plain")
+        );
+
+        // Parameter specificity beats bare exact type on equal q
+        assert_eq!(
+            negotiate_accept(
+                Some("text/html, text/html;level=1"),
+                &["text/html", "text/html;level=1"]
+            ),
+            Some("text/html;level=1")
+        );
+
+        // Case-insensitive media type, subtype, parameter name/value, and extensions
+        assert_eq!(
+            negotiate_accept(
+                Some("TEXT/HTML;LEVEL=1;q=0.9, application/json;q=0.5"),
+                &["json", "text/html;level=1"]
+            ),
+            Some("text/html;level=1")
+        );
+        assert_eq!(
+            negotiate_accept(Some("application/json"), &[".JSON", "html"]),
+            Some(".JSON")
+        );
+    }
+
+    #[test]
+    fn negotiate_accept_handles_q_zero_and_malformed_q() {
+        // q=0 excludes explicit type even when */* is present
+        assert_eq!(
+            negotiate_accept(
+                Some("text/html;q=0, */*;q=0.5"),
+                &["text/html", "application/json"]
+            ),
+            Some("application/json")
+        );
+        assert_eq!(
+            negotiate_accept(Some("text/html;q=0"), &["text/html"]),
+            None
+        );
+
+        // Malformed q parses as NaN and is rejected
+        assert_eq!(
+            negotiate_accept(Some("text/html;q=notanumber"), &["text/html"]),
+            None
+        );
+        assert_eq!(
+            negotiate_accept(
+                Some("text/html;q=NaN, application/json;q=0.5"),
+                &["text/html", "application/json"]
+            ),
+            Some("application/json")
+        );
+        assert_eq!(
+            negotiate_accept_all(Some("text/html;q=invalid, application/json;q=0.8")),
+            vec!["application/json"]
+        );
+    }
+
+    #[test]
+    fn negotiate_accept_handles_duplicate_params_and_wildcards() {
+        // Duplicate parameter keys: last value wins (matches BTreeMap::insert)
+        assert_eq!(
+            negotiate_accept(
+                Some("text/html;level=1;LEVEL=2"),
+                &["text/html;level=1", "text/html;level=2"]
+            ),
+            Some("text/html;level=2")
+        );
+
+        // Wildcard parameter value matches any candidate value (or absent)
+        assert_eq!(
+            negotiate_accept(Some("text/html;level=*"), &["text/html;level=3"]),
+            Some("text/html;level=3")
+        );
+    }
+
+    #[test]
+    fn negotiate_encodings_preserves_aliasing_wildcards_and_implicit_identity() {
+        // x-gzip aliases to gzip (case-insensitive)
+        assert_eq!(
+            negotiate_encodings(Some("X-GZIP;q=0.9, br;q=0.5"), &["br", "gzip"]),
+            Some("gzip")
+        );
+        assert_eq!(
+            negotiate_encodings(Some("gzip;q=0.4, x-gzip;q=0.9"), &["br", "gzip"]),
+            Some("gzip")
+        );
+        assert_eq!(
+            negotiate_encodings_all(Some("x-gzip;q=0.4, br;q=0.8, gzip;q=0.9")),
+            vec!["gzip", "br"]
+        );
+
+        // Implicit identity fallback (q=0.0001) when identity and * are absent
+        assert_eq!(
+            negotiate_encodings(Some("br"), &["gzip", "identity"]),
+            Some("identity")
+        );
+        // Explicit identity;q=0 disables implicit identity
+        assert_eq!(
+            negotiate_encodings(Some("br, identity;q=0"), &["gzip", "identity"]),
+            None
+        );
+        // Explicit *;q=0 disables implicit identity
+        assert_eq!(
+            negotiate_encodings(Some("br, *;q=0"), &["gzip", "identity"]),
+            None
+        );
+        // Explicit *;q=0.5 accepts unlisted encodings at 0.5
+        assert_eq!(
+            negotiate_encodings(Some("br;q=0.2, *;q=0.5"), &["br", "gzip"]),
+            Some("gzip")
+        );
+        // Server preference order on ties
+        assert_eq!(
+            negotiate_encodings(Some("gzip, br"), &["br", "gzip"]),
+            Some("br")
+        );
+        // Malformed q values are ignored
+        assert_eq!(
+            negotiate_encodings(Some("br;q=NaN, br;q=1.5, gzip;q=0.7"), &["br", "gzip"]),
+            Some("gzip")
+        );
+    }
+
+    #[test]
+    fn large_headers_and_unclosed_quotes_scale_linearly() {
+        // 16 KB unclosed quote header (previously O(L^2))
+        let mut unclosed_header = String::from("text/html;foo=\"");
+        for _ in 0..8_192 {
+            unclosed_header.push_str("a,");
+        }
+        assert_eq!(
+            negotiate_accept(Some(&unclosed_header), &["text/html", "application/json"]),
+            None
+        );
+
+        // Many accepted types x many candidates (previously O(M*N) repeated parse_media_type)
+        let accepted_types: Vec<String> = (0..512)
+            .map(|i| format!("application/vnd.test-{i}+json;q=0.5"))
+            .collect();
+        let mut accept_header = accepted_types.join(", ");
+        accept_header.push_str(", application/json;q=0.9");
+
+        let candidate_storage: Vec<String> = (0..512)
+            .map(|i| format!("application/vnd.test-{i}+json"))
+            .chain(std::iter::once("application/json".to_owned()))
+            .collect();
+        let candidates: Vec<&str> = candidate_storage.iter().map(String::as_str).collect();
+
+        assert_eq!(
+            negotiate_accept(Some(&accept_header), &candidates),
+            Some("application/json")
+        );
+
+        // Many Accept-Encoding tokens (previously O(N^2) duplicate scans)
+        let enc_tokens: Vec<String> = (0..1024).map(|i| format!("enc-{i};q=0.1")).collect();
+        let mut enc_header = enc_tokens.join(", ");
+        enc_header.push_str(", x-gzip;q=0.8, br;q=0.9");
+        assert_eq!(
+            negotiate_encodings(Some(&enc_header), &["gzip", "br", "identity"]),
+            Some("br")
+        );
+    }
 }

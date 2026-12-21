@@ -329,12 +329,8 @@ impl PrecompressedEncoding {
 /// on equal weights and rejecting `q=0`.
 pub fn parse_accept_encoding(header: &str) -> Vec<PrecompressedEncoding> {
     let (explicit, wildcard_q) = crate::accept::parse_accept_encoding(header);
-    let br_q = explicit
-        .iter()
-        .find_map(|(name, q, _)| (name == "br").then_some(*q));
-    let gzip_q = explicit
-        .iter()
-        .find_map(|(name, q, _)| (name == "gzip").then_some(*q));
+    let br_q = explicit.get("br").map(|&(q, _)| q);
+    let gzip_q = explicit.get("gzip").map(|&(q, _)| q);
 
     let effective_br = br_q.or(wildcard_q).unwrap_or(0.0);
     let effective_gzip = gzip_q.or(wildcard_q).unwrap_or(0.0);
