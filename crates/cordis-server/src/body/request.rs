@@ -1,8 +1,6 @@
 use cordis_core::lock::{lock, read, write};
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -45,7 +43,8 @@ struct RequestInner {
     url: String,
     method: String,
     path: String,
-    query: Vec<(String, String)>,
+    query: OnceLock<Vec<(String, String)>>,
+    query_index: OnceLock<HashMap<String, usize>>,
     headers: RwLock<Headers>,
     cookies: RwLock<Option<Option<HashMap<String, String>>>>,
     body: futures_util::lock::Mutex<RequestBodyState>,
@@ -148,11 +147,10 @@ impl Request {
         body_limit: BodyLimit,
     ) -> Self {
         let url = url.into();
-        let (path, raw_query) = match url.split_once('?') {
-            Some((p, q)) => (p.to_owned(), q),
-            None => (url.clone(), ""),
+        let path = match url.split_once('?') {
+            Some((p, _)) => p.to_owned(),
+            None => url.clone(),
         };
-        let query = parse_query_string(raw_query);
         Self {
             inner: Arc::new(RequestInner {
                 id: generate_request_id(),
@@ -160,7 +158,8 @@ impl Request {
                 url,
                 method: method.into().to_ascii_uppercase(),
                 path,
-                query,
+                query: OnceLock::new(),
+                query_index: OnceLock::new(),
                 headers: RwLock::new(headers),
                 cookies: RwLock::new(None),
                 body: futures_util::lock::Mutex::new(body_state),
@@ -243,18 +242,42 @@ impl Request {
         &self.inner.path
     }
 
-    /// Parsed query parameters.
-    pub fn query(&self) -> &[(String, String)] {
-        &self.inner.query
+    #[inline]
+    fn raw_query(&self) -> &str {
+        let prefix_len = self.inner.path.len();
+        if self.inner.url.as_bytes().get(prefix_len) == Some(&b'?') {
+            &self.inner.url[prefix_len + 1..]
+        } else {
+            ""
+        }
     }
 
-    /// Looks up the first query parameter value matching `key`.
-    pub fn query_get(&self, key: &str) -> Option<&str> {
+    /// Parsed query parameters (lazily parsed on first access).
+    pub fn query(&self) -> &[(String, String)] {
+        let raw = self.raw_query();
+        if raw.is_empty() {
+            return &[];
+        }
         self.inner
             .query
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
+            .get_or_init(|| parse_query_string(raw))
+            .as_slice()
+    }
+
+    /// Looks up the first query parameter value matching `key` in O(1) average time.
+    pub fn query_get(&self, key: &str) -> Option<&str> {
+        let pairs = self.query();
+        if pairs.is_empty() {
+            return None;
+        }
+        let index = self.inner.query_index.get_or_init(|| {
+            let mut map = HashMap::with_capacity(pairs.len());
+            for (i, (k, _)) in pairs.iter().enumerate() {
+                map.entry(k.clone()).or_insert(i);
+            }
+            map
+        });
+        index.get(key).map(|&i| pairs[i].1.as_str())
     }
 
     /// Returns a snapshot of the request [`Headers`].
@@ -753,3 +776,6 @@ fn parse_query_string(raw: &str) -> Vec<(String, String)> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;
