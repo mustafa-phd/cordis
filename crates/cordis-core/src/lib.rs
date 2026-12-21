@@ -33,7 +33,10 @@ pub use component::{
 pub use context::{
     Context, ContextFilter, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId,
 };
-pub use diagnostics::{PendingDiagnostic, Place, Timestamp, format_pending_details, format_utc};
+pub use diagnostics::{
+    DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot, PendingDiagnostic, Place,
+    Timestamp, format_pending_details, format_utc,
+};
 pub use error::{
     AccessError, AccessErrorKind, AggregateError, CoreError, ErrorOrigin, FiberError,
     FiberErrorCode, FiberErrorDetails, FiberTimeoutDetails, UpdateSupersededError, ValidationError,

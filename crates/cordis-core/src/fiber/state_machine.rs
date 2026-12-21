@@ -138,6 +138,11 @@ impl Fiber {
             return;
         }
 
+        self.inner
+            .root
+            .components
+            .update_fiber_state(self.id(), new_state);
+
         self.emit_status_event(old_state);
 
         if was_ready == is_ready {

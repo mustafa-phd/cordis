@@ -74,6 +74,44 @@ pub struct DevOptions {
     pub env: EnvLoadOptions,
 }
 
+/// Output format for `--graph [format:string]` on `cordis info` and `cordis check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphFormat {
+    /// Graphviz DOT format (`dot`).
+    Dot,
+    /// Mermaid flowchart format (`mermaid`).
+    Mermaid,
+    /// JSON format serialized via `sonic-rs` (`json`).
+    Json,
+    /// Binary `postcard` format encoded via `cordis_core::encode_postcard` (`postcard`).
+    Postcard,
+}
+
+impl GraphFormat {
+    /// Parses a `--graph` format string (`dot`, `mermaid`, `json`, or `postcard`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dot" => Ok(Self::Dot),
+            "mermaid" => Ok(Self::Mermaid),
+            "json" => Ok(Self::Json),
+            "postcard" => Ok(Self::Postcard),
+            other => Err(format!(
+                "unsupported --graph format \"{other}\" (expected one of: dot, mermaid, json, postcard)"
+            )),
+        }
+    }
+
+    /// Returns the canonical lowercase CLI name for this graph format.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dot => "dot",
+            Self::Mermaid => "mermaid",
+            Self::Json => "json",
+            Self::Postcard => "postcard",
+        }
+    }
+}
+
 /// Resolved options for the `cordis info [path]` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InfoOptions {
@@ -81,6 +119,7 @@ pub struct InfoOptions {
     pub log_level: Option<String>,
     pub env: EnvLoadOptions,
     pub json: bool,
+    pub graph: Option<GraphFormat>,
 }
 
 /// Resolved options for the `cordis check [path]` command.
@@ -90,6 +129,7 @@ pub struct CheckOptions {
     pub extra_plugins: Vec<String>,
     pub env: EnvLoadOptions,
     pub json: bool,
+    pub graph: Option<GraphFormat>,
 }
 
 /// Resolved options for the `cordis doctor [path]` command.
@@ -209,6 +249,25 @@ fn extract_json_option(argv: &Argv) -> bool {
         .get("json")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn register_graph_option(cmd: &CommandHandle) {
+    cmd.option(
+        "--graph [format:string]",
+        "Export the dependency graph (dot, mermaid, json, postcard)",
+        OptionConfig::default(),
+    )
+    .expect("--graph option should register");
+}
+
+fn extract_graph_option(argv: &Argv) -> Result<Option<GraphFormat>, String> {
+    match argv.options.get("graph") {
+        None => Ok(None),
+        Some(Value::String(raw)) => GraphFormat::parse(raw).map(Some),
+        Some(_) => Err(
+            "--graph requires a format (expected one of: dot, mermaid, json, postcard)".to_string(),
+        ),
+    }
 }
 
 fn extract_env_options(argv: &Argv) -> Result<EnvLoadOptions, String> {
@@ -394,6 +453,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         .expect("--log-level option should register");
     register_env_options(&info_cmd);
     register_json_option(&info_cmd);
+    register_graph_option(&info_cmd);
     let info_slot = Arc::clone(&pending_action);
     let info_config_path = base_config.path.clone();
     let info_log_level = base_config.log_level.clone();
@@ -413,11 +473,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .or_else(|| info_log_level.clone());
         let env = extract_env_options(argv)?;
         let json = extract_json_option(argv);
+        let graph = extract_graph_option(argv)?;
         *lock(&info_slot) = Some(CliAction::Info(InfoOptions {
             config_path,
             log_level,
             env,
             json,
+            graph,
         }));
         Ok(None)
     });
@@ -433,6 +495,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     register_wasm_option(&check_cmd);
     register_env_options(&check_cmd);
     register_json_option(&check_cmd);
+    register_graph_option(&check_cmd);
     let check_slot = Arc::clone(&pending_action);
     let check_default_path = base_config.path.clone();
     let check_extra_plugins = base_config.wasm_plugins.clone();
@@ -450,11 +513,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         }
         let env = extract_env_options(argv)?;
         let json = extract_json_option(argv);
+        let graph = extract_graph_option(argv)?;
         *lock(&check_slot) = Some(CliAction::Check(CheckOptions {
             path,
             extra_plugins,
             env,
             json,
+            graph,
         }));
         Ok(None)
     });

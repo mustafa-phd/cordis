@@ -13,12 +13,13 @@ fn build_tokio_runtime() -> tokio::runtime::Runtime {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    use std::io::IsTerminal;
+    use std::io::{IsTerminal, Write};
     use std::path::PathBuf;
 
     use cordis_cli::{
-        Cli, CliAction, CliError, Supervisor, WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec,
-        build_cli, collect_info, extra_env_pairs, format_check_report, format_check_report_json,
+        Cli, CliAction, CliError, GraphOutput, Supervisor, WORKER_IPC_FLAG, WorkerConfig,
+        WorkerLaunchSpec, build_cli, build_dependency_graph_for_config, collect_info,
+        extra_env_pairs, format_check_report, format_check_report_json, format_dependency_graph,
         format_doctor_report, format_doctor_report_json, format_error, format_info,
         format_info_json, format_keygen_output, format_sign_wasm_output, format_startup_error,
         format_verify_wasm_output, load_cli_env_for_config, parse_args, render_completions,
@@ -62,22 +63,101 @@ fn main() {
             println!("{text}");
         }
         Ok(CliAction::Info(options)) => {
-            let report = collect_info(&options);
-            if options.json {
-                match format_info_json(&report) {
-                    Ok(json) => println!("{json}"),
+            if let Some(graph_format) = options.graph {
+                let snapshot = match build_dependency_graph_for_config(
+                    &options.config_path,
+                    &options.env,
+                    &[],
+                    false,
+                ) {
+                    Ok(snap) => snap,
                     Err(err) => {
-                        eprintln!("cordis info error: failed to serialize JSON: {err}");
+                        eprintln!("cordis info error: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                match format_dependency_graph(&snapshot, graph_format) {
+                    Ok(GraphOutput::Text(text)) => {
+                        if text.ends_with('\n') {
+                            print!("{text}");
+                        } else {
+                            println!("{text}");
+                        }
+                    }
+                    Ok(GraphOutput::Binary(bytes)) => {
+                        if let Err(err) = std::io::stdout().write_all(&bytes) {
+                            eprintln!("cordis info error: failed to write postcard graph: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("cordis info error: {err}");
                         std::process::exit(1);
                     }
                 }
             } else {
-                println!("{}", format_info(&report));
+                let report = collect_info(&options);
+                if options.json {
+                    match format_info_json(&report) {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => {
+                            eprintln!("cordis info error: failed to serialize JSON: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    println!("{}", format_info(&report));
+                }
             }
         }
         Ok(CliAction::Check(options)) => {
             let report = run_check(&options);
-            if options.json {
+            if !report.is_ok() {
+                if options.json {
+                    match format_check_report_json(&report) {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => {
+                            eprintln!("cordis check error: failed to serialize JSON: {err}");
+                        }
+                    }
+                } else {
+                    eprintln!("{}", format_check_report(&report));
+                }
+                std::process::exit(1);
+            }
+            if let Some(graph_format) = options.graph {
+                let snapshot = match build_dependency_graph_for_config(
+                    &options.path,
+                    &options.env,
+                    &options.extra_plugins,
+                    true,
+                ) {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        eprintln!("cordis check error: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                match format_dependency_graph(&snapshot, graph_format) {
+                    Ok(GraphOutput::Text(text)) => {
+                        if text.ends_with('\n') {
+                            print!("{text}");
+                        } else {
+                            println!("{text}");
+                        }
+                    }
+                    Ok(GraphOutput::Binary(bytes)) => {
+                        if let Err(err) = std::io::stdout().write_all(&bytes) {
+                            eprintln!("cordis check error: failed to write postcard graph: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("cordis check error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            } else if options.json {
                 match format_check_report_json(&report) {
                     Ok(json) => println!("{json}"),
                     Err(err) => {
@@ -85,17 +165,8 @@ fn main() {
                         std::process::exit(1);
                     }
                 }
-                if !report.is_ok() {
-                    std::process::exit(1);
-                }
             } else {
-                let rendered = format_check_report(&report);
-                if report.is_ok() {
-                    println!("{rendered}");
-                } else {
-                    eprintln!("{rendered}");
-                    std::process::exit(1);
-                }
+                println!("{}", format_check_report(&report));
             }
         }
         Ok(CliAction::Doctor(options)) => {

@@ -57,9 +57,9 @@ pub use builder::{
 };
 #[cfg(feature = "runtime")]
 pub use cli::{
-    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, DevOptions, DoctorOptions, InfoOptions,
-    KeygenOptions, RunOptions, SignWasmOptions, VerifyWasmOptions, build_cli, parse_args,
-    parse_input, render_completions,
+    BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, DevOptions, DoctorOptions, GraphFormat,
+    InfoOptions, KeygenOptions, RunOptions, SignWasmOptions, VerifyWasmOptions, build_cli,
+    parse_args, parse_input, render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
@@ -78,8 +78,9 @@ pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
     CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, DoctorCheck, DoctorReport,
-    InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS, build_env_doctor_check,
-    builtin_plugin_schema, check_yaml_content, collect_info, format_check_report,
+    GraphOutput, InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+    build_dependency_graph_for_config, build_env_doctor_check, builtin_plugin_schema,
+    check_yaml_content, collect_info, format_check_report, format_dependency_graph,
     format_doctor_report, format_info, format_log_level, run_check, run_doctor,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
