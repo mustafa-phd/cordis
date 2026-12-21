@@ -300,7 +300,8 @@ pub struct LineCounter {
 
 impl LineCounter {
     pub fn new(content: &str) -> Self {
-        let mut line_starts = vec![0usize];
+        let mut line_starts = Vec::with_capacity((content.len() / 24) + 2);
+        line_starts.push(0);
         if content.is_ascii() {
             for (idx, &b) in content.as_bytes().iter().enumerate() {
                 if b == b'\n' {
@@ -357,9 +358,24 @@ pub enum OffsetIndex {
 }
 
 impl OffsetIndex {
+    #[cfg(test)]
     fn new(content: &str) -> Self {
+        Self::build_with_lines(content).1
+    }
+
+    fn build_with_lines(content: &str) -> (LineCounter, Self) {
+        let mut line_starts = Vec::with_capacity((content.len() / 24) + 2);
+        line_starts.push(0);
         if content.is_ascii() {
-            return Self::Ascii { len: content.len() };
+            for (idx, &b) in content.as_bytes().iter().enumerate() {
+                if b == b'\n' {
+                    line_starts.push(idx + 1);
+                }
+            }
+            return (
+                LineCounter { line_starts },
+                Self::Ascii { len: content.len() },
+            );
         }
         let mut char_to_utf16 = Vec::with_capacity(content.len() + 1);
         let mut char_to_byte = Vec::with_capacity(content.len() + 1);
@@ -368,13 +384,19 @@ impl OffsetIndex {
             char_to_utf16.push(utf16);
             char_to_byte.push(byte_idx);
             utf16 += ch.len_utf16();
+            if ch == '\n' {
+                line_starts.push(utf16);
+            }
         }
         char_to_utf16.push(utf16);
         char_to_byte.push(content.len());
-        Self::Utf8 {
-            char_to_utf16,
-            char_to_byte,
-        }
+        (
+            LineCounter { line_starts },
+            Self::Utf8 {
+                char_to_utf16,
+                char_to_byte,
+            },
+        )
     }
 
     #[inline]
@@ -692,6 +714,71 @@ impl EvalBudget {
     }
 }
 
+fn eval_node_no_anchors(
+    node: &YamlNode,
+    budget: &mut EvalBudget,
+) -> Result<ConfigValue, YamlError> {
+    match node {
+        YamlNode::Scalar { value, range, .. } => {
+            budget.charge(1, *range)?;
+            Ok(value.clone())
+        }
+        YamlNode::Seq {
+            items, raw, range, ..
+        } => {
+            budget.charge(1, *range)?;
+            budget.enter(*range)?;
+            let mut evaluated = Vec::with_capacity(items.len());
+            for item in items {
+                match eval_node_no_anchors(item, budget) {
+                    Ok(val) => evaluated.push(val),
+                    Err(err) => {
+                        budget.exit();
+                        return Err(err);
+                    }
+                }
+            }
+            budget.exit();
+            let seq = ConfigValue::Array(evaluated);
+            Ok(if *raw {
+                ConfigValue::RawValue(Box::new(seq))
+            } else {
+                seq
+            })
+        }
+        YamlNode::Map {
+            entries,
+            raw,
+            range,
+            ..
+        } => {
+            budget.charge(1, *range)?;
+            budget.enter(*range)?;
+            let mut evaluated = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                match eval_node_no_anchors(v, budget) {
+                    Ok(val) => evaluated.push((k.scalar_key_string(), val)),
+                    Err(err) => {
+                        budget.exit();
+                        return Err(err);
+                    }
+                }
+            }
+            budget.exit();
+            let map = ConfigValue::object(evaluated);
+            Ok(if *raw {
+                ConfigValue::RawValue(Box::new(map))
+            } else {
+                map
+            })
+        }
+        YamlNode::Alias { range, .. } => {
+            budget.charge(1, *range)?;
+            Ok(ConfigValue::Null)
+        }
+    }
+}
+
 fn eval_node(
     node: &YamlNode,
     anchors: &mut HashMap<String, (ConfigValue, usize)>,
@@ -995,10 +1082,35 @@ fn format_unresolved_aliases(
 
 /// Resolve a plain scalar using YAML 1.2 core schema (ignoring YAML 1.1 extensions).
 pub fn resolve_core_scalar(text: &str) -> ConfigValue {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return ConfigValue::Null;
+    }
+
+    match bytes[0] {
+        b'n' | b'N' | b'~' => {
+            if matches!(text, "null" | "Null" | "NULL" | "~") {
+                return ConfigValue::Null;
+            }
+            return ConfigValue::String(text.to_string());
+        }
+        b't' | b'T' => {
+            if matches!(text, "true" | "True" | "TRUE") {
+                return ConfigValue::Bool(true);
+            }
+            return ConfigValue::String(text.to_string());
+        }
+        b'f' | b'F' => {
+            if matches!(text, "false" | "False" | "FALSE") {
+                return ConfigValue::Bool(false);
+            }
+            return ConfigValue::String(text.to_string());
+        }
+        b'0'..=b'9' | b'+' | b'-' | b'.' => {}
+        _ => return ConfigValue::String(text.to_string()),
+    }
+
     match text {
-        "" | "null" | "Null" | "NULL" | "~" => return ConfigValue::Null,
-        "true" | "True" | "TRUE" => return ConfigValue::Bool(true),
-        "false" | "False" | "FALSE" => return ConfigValue::Bool(false),
         ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => {
             return ConfigValue::Float(f64::INFINITY);
         }
@@ -1010,14 +1122,14 @@ pub fn resolve_core_scalar(text: &str) -> ConfigValue {
     // YAML 1.2 core schema integers: decimal, 0o octal, 0x hex (no 0b binary, no leading-0 octal).
     if let Some(oct) = text.strip_prefix("0o") {
         if !oct.is_empty()
-            && oct.chars().all(|c| ('0'..='7').contains(&c))
+            && oct.bytes().all(|b| (b'0'..=b'7').contains(&b))
             && let Ok(v) = i64::from_str_radix(oct, 8)
         {
             return ConfigValue::Int(v);
         }
     } else if let Some(hex) = text.strip_prefix("0x") {
         if !hex.is_empty()
-            && hex.chars().all(|c| c.is_ascii_hexdigit())
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
             && let Ok(v) = i64::from_str_radix(hex, 16)
         {
             return ConfigValue::Int(v);
@@ -1162,12 +1274,12 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
 /// Parse YAML (or JSON as YAML 1.2) into a `ParsedDocument` alongside a precomputed
 /// UTF-16 [`OffsetIndex`] for source-location and expression-seeking operations.
 pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
-    let lines = LineCounter::new(content);
-    let offsets = OffsetIndex::new(content);
+    let (lines, offsets) = OffsetIndex::build_with_lines(content);
     let mut errors: Vec<YamlError> = Vec::new();
-    let mut stack: Vec<ContainerFrame> = Vec::new();
+    let mut stack: Vec<ContainerFrame> = Vec::with_capacity(8);
     let mut root: Option<YamlNode> = None;
     let mut anchor_id_to_name: HashMap<usize, String> = HashMap::new();
+    let mut has_aliases = false;
 
     let push_node =
         |node: YamlNode, stack: &mut Vec<ContainerFrame>, root: &mut Option<YamlNode>| {
@@ -1243,7 +1355,6 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
             }
         };
 
-        let range = offsets.utf16_range(span);
         match event {
             Event::Nothing
             | Event::StreamStart
@@ -1251,6 +1362,8 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
             | Event::DocumentStart(_)
             | Event::DocumentEnd => {}
             Event::Alias(anchor_id) => {
+                has_aliases = true;
+                let range = offsets.utf16_range(span);
                 let name = extract_sigil_name(offsets.slice_span(content, span), '*')
                     .or_else(|| anchor_id_to_name.get(&anchor_id).cloned())
                     .unwrap_or_else(|| format!("anchor_{anchor_id}"));
@@ -1258,18 +1371,36 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
             }
             Event::Scalar(text, style, anchor_id, tag) => {
                 let yaml_style: YamlScalarStyle = style.into();
-                let range = normalize_scalar_range(content, &offsets, span, yaml_style);
-                let (anchor, tag_kind) = resolve_anchor_and_tag(
-                    anchor_id,
-                    tag.as_deref(),
-                    span,
-                    range,
-                    &mut anchor_id_to_name,
-                    &mut errors,
-                );
+                let range = if matches!(
+                    yaml_style,
+                    YamlScalarStyle::DoubleQuoted | YamlScalarStyle::SingleQuoted
+                ) {
+                    normalize_scalar_range(content, &offsets, span, yaml_style)
+                } else {
+                    offsets.utf16_range(span)
+                };
+                let (anchor, tag_kind) = if anchor_id == 0 && tag.is_none() {
+                    (None, TagKind::None)
+                } else {
+                    resolve_anchor_and_tag(
+                        anchor_id,
+                        tag.as_deref(),
+                        span,
+                        range,
+                        &mut anchor_id_to_name,
+                        &mut errors,
+                    )
+                };
 
                 let raw_text = text.into_owned();
                 let value = match tag_kind {
+                    TagKind::None => {
+                        if style == ScalarStyle::Plain {
+                            resolve_core_scalar(&raw_text)
+                        } else {
+                            ConfigValue::String(raw_text.clone())
+                        }
+                    }
                     TagKind::Js => ConfigValue::JsExpr(raw_text.clone()),
                     TagKind::Raw => {
                         ConfigValue::RawValue(Box::new(ConfigValue::String(raw_text.clone())))
@@ -1282,13 +1413,6 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
                         _ => ConfigValue::String(raw_text.clone()),
                     },
                     TagKind::Int | TagKind::Float => resolve_core_scalar(&raw_text),
-                    TagKind::None => {
-                        if style == ScalarStyle::Plain {
-                            resolve_core_scalar(&raw_text)
-                        } else {
-                            ConfigValue::String(raw_text.clone())
-                        }
-                    }
                     TagKind::Seq | TagKind::Map | TagKind::Unknown => {
                         ConfigValue::String(raw_text.clone())
                     }
@@ -1298,7 +1422,7 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
                     YamlNode::Scalar {
                         value,
                         raw_text,
-                        style: style.into(),
+                        style: yaml_style,
                         anchor,
                         range,
                     },
@@ -1307,6 +1431,7 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
                 );
             }
             Event::SequenceStart(anchor_id, tag) => {
+                let range = offsets.utf16_range(span);
                 if stack.len() >= MAX_EVAL_DEPTH {
                     errors.push(YamlError::new(
                         format!("YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"),
@@ -1314,14 +1439,18 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
                     ));
                     break;
                 }
-                let (anchor, tag_kind) = resolve_anchor_and_tag(
-                    anchor_id,
-                    tag.as_deref(),
-                    span,
-                    range,
-                    &mut anchor_id_to_name,
-                    &mut errors,
-                );
+                let (anchor, tag_kind) = if anchor_id == 0 && tag.is_none() {
+                    (None, TagKind::None)
+                } else {
+                    resolve_anchor_and_tag(
+                        anchor_id,
+                        tag.as_deref(),
+                        span,
+                        range,
+                        &mut anchor_id_to_name,
+                        &mut errors,
+                    )
+                };
                 stack.push(ContainerFrame::Seq {
                     items: Vec::new(),
                     raw: tag_kind == TagKind::Raw,
@@ -1330,6 +1459,7 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
                 });
             }
             Event::SequenceEnd => {
+                let range = offsets.utf16_range(span);
                 if let Some(ContainerFrame::Seq {
                     items,
                     raw,
@@ -1350,6 +1480,7 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
                 }
             }
             Event::MappingStart(anchor_id, tag) => {
+                let range = offsets.utf16_range(span);
                 if stack.len() >= MAX_EVAL_DEPTH {
                     errors.push(YamlError::new(
                         format!("YAML evaluation nesting depth exceeded (limit: {MAX_EVAL_DEPTH})"),
@@ -1357,14 +1488,18 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
                     ));
                     break;
                 }
-                let (anchor, tag_kind) = resolve_anchor_and_tag(
-                    anchor_id,
-                    tag.as_deref(),
-                    span,
-                    range,
-                    &mut anchor_id_to_name,
-                    &mut errors,
-                );
+                let (anchor, tag_kind) = if anchor_id == 0 && tag.is_none() {
+                    (None, TagKind::None)
+                } else {
+                    resolve_anchor_and_tag(
+                        anchor_id,
+                        tag.as_deref(),
+                        span,
+                        range,
+                        &mut anchor_id_to_name,
+                        &mut errors,
+                    )
+                };
                 stack.push(ContainerFrame::Map {
                     entries: Vec::new(),
                     pending_key: None,
@@ -1374,6 +1509,7 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
                 });
             }
             Event::MappingEnd => {
+                let range = offsets.utf16_range(span);
                 if let Some(ContainerFrame::Map {
                     entries,
                     raw,
@@ -1399,16 +1535,21 @@ pub fn parse_yaml_with_offsets(content: &str) -> (ParsedDocument, OffsetIndex) {
         }
     }
 
-    if let Some(ref root_node) = root {
+    if has_aliases && let Some(ref root_node) = root {
         errors.extend(unresolved_aliases(root_node));
     }
 
     let value = match &root {
         Some(node) if errors.is_empty() => {
-            let mut anchors = HashMap::new();
             let mut budget = EvalBudget::new();
-            match eval_node(node, &mut anchors, &mut budget) {
-                Ok((value, _)) => value,
+            let eval_result = if anchor_id_to_name.is_empty() && !has_aliases {
+                eval_node_no_anchors(node, &mut budget)
+            } else {
+                let mut anchors = HashMap::with_capacity(anchor_id_to_name.len());
+                eval_node(node, &mut anchors, &mut budget).map(|(value, _)| value)
+            };
+            match eval_result {
+                Ok(value) => value,
                 Err(err) => {
                     errors.push(err);
                     ConfigValue::Null
