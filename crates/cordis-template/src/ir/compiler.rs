@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::css::derive_scope_attr;
-use crate::error::TemplateError;
+use crate::error::{SourceSpan, TemplateError};
 use crate::parser::{parse_template_body_with_limit, split_frontmatter};
 use crate::vm::{BytecodeCache, VmLimits, compile_frontmatter_with_prebound};
 
@@ -57,6 +57,10 @@ impl TemplateCompiler {
         source: &str,
         prop_schema: PropSchema,
     ) -> Result<CompiledTemplate, TemplateError> {
+        prop_schema
+            .validate()
+            .map_err(|msg| TemplateError::compile(msg, SourceSpan::default()))?;
+
         let hash = compute_template_hash(source, &prop_schema);
         let split = split_frontmatter(source)?;
 
@@ -79,7 +83,13 @@ impl TemplateCompiler {
         } else {
             let mut slots = HashMap::with_capacity(prebound.len());
             for (idx, name) in prebound.iter().enumerate() {
-                slots.insert(name.clone(), idx as u16);
+                let slot = u16::try_from(idx).map_err(|_| {
+                    TemplateError::compile(
+                        "template exceeded maximum local variable slots (65535)",
+                        SourceSpan::default(),
+                    )
+                })?;
+                slots.insert(name.clone(), slot);
             }
             (None, slots, Vec::new())
         };
@@ -87,16 +97,25 @@ impl TemplateCompiler {
         let nodes =
             parse_template_body_with_limit(source, split.body_offset, self.limits.max_depth)?;
         let scope_attr = has_scoped_style(&nodes).then(|| derive_scope_attr(&hash));
+        let prebound_len = u16::try_from(prebound.len()).map_err(|_| {
+            TemplateError::compile(
+                "template exceeded maximum local variable slots (65535)",
+                SourceSpan::default(),
+            )
+        })?;
+        let max_slot_plus_one = match slot_map.values().copied().max() {
+            Some(m) => m.checked_add(1).ok_or_else(|| {
+                TemplateError::compile(
+                    "template exceeded maximum local variable slots (65535)",
+                    SourceSpan::default(),
+                )
+            })?,
+            None => 0,
+        };
         let initial_next_slot = frontmatter
             .as_ref()
-            .map_or(prebound.len() as u16, |fm| fm.local_count)
-            .max(
-                slot_map
-                    .values()
-                    .copied()
-                    .max()
-                    .map_or(0, |m| m.saturating_add(1)),
-            );
+            .map_or(prebound_len, |fm| fm.local_count)
+            .max(max_slot_plus_one);
 
         let mut slot_schema = SlotSchema::default();
         let mut builder = IrBuilder {

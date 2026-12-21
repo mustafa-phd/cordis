@@ -416,7 +416,12 @@ impl<'a> IrBuilder<'a> {
                 if *is_slot {
                     let slot_name = extract_static_attr(attrs, "name");
                     let key = slot_name.as_deref().unwrap_or(DEFAULT_SLOT);
-                    let slot_index = self.slot_schema.register(key);
+                    let slot_index = self.slot_schema.register(key).map_err(|err| match err {
+                        TemplateError::Compile { message, .. } => {
+                            TemplateError::compile(message, *span)
+                        }
+                        other => other,
+                    })?;
                     let mut fallback = Vec::new();
                     if !children.is_empty() {
                         self.enter_depth(*span)?;

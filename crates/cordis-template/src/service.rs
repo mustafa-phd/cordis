@@ -11,6 +11,7 @@ use cordis_ssr::{Html, HtmlStream, PageInfo, RenderHead, RenderOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{CacheUpdateOutcome, SignedTemplateBundle, TemplateCache, TemplateId};
+use crate::codec::from_postcard_bounded;
 use crate::error::TemplateError;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler};
 use crate::render::{
@@ -57,9 +58,9 @@ impl TemplateRequest {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Decodes a [`TemplateRequest`] from binary `postcard` bytes.
+    /// Decodes a [`TemplateRequest`] from binary `postcard` bytes with bounded nesting depth.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-        postcard::from_bytes(bytes).map_err(TemplateError::from)
+        from_postcard_bounded(bytes)
     }
 }
 

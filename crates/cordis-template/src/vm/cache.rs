@@ -223,7 +223,7 @@ pub fn compile_frontmatter_with_prebound(
     limits: &VmLimits,
 ) -> Result<BytecodeChunk, TemplateError> {
     let tokens = Lexer::new(source).tokenize()?;
-    let mut compiler = Compiler::new(source, tokens, prebound_locals, *limits);
+    let mut compiler = Compiler::new(source, tokens, prebound_locals, *limits)?;
     compiler.compile_program()?;
     Ok(compiler.finish(compute_frontmatter_cache_key(source, prebound_locals)))
 }
@@ -236,7 +236,7 @@ pub fn compile_expression(
     limits: &VmLimits,
 ) -> Result<BytecodeChunk, TemplateError> {
     let tokens = Lexer::new_with_base(source, base_span).tokenize()?;
-    let mut compiler = Compiler::from_slot_map(source, tokens, slot_map, *limits);
+    let mut compiler = Compiler::from_slot_map(source, tokens, slot_map, base_span, *limits)?;
     compiler.compile_standalone_expr()?;
     Ok(compiler.finish(blake3_hash(source.as_bytes())))
 }

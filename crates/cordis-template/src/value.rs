@@ -5,6 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::codec::from_postcard_bounded;
 use crate::error::TemplateError;
 
 /// Dynamic template value shared between the frontmatter bytecode VM,
@@ -36,9 +37,9 @@ impl TemplateValue {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Decodes a [`TemplateValue`] from binary `postcard` bytes.
+    /// Decodes a [`TemplateValue`] from binary `postcard` bytes with bounded nesting depth.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-        postcard::from_bytes(bytes).map_err(TemplateError::from)
+        from_postcard_bounded(bytes)
     }
 
     /// Returns whether this value is truthy in conditional expressions.
@@ -84,46 +85,85 @@ impl TemplateValue {
         out
     }
 
-    /// Appends the compact RFC 8259 JSON encoding of this value into `out`.
+    /// Appends the compact RFC 8259 JSON encoding of this value into `out`
+    /// using an explicit heap stack to avoid call-stack overflow on deeply nested trees.
     pub fn write_json(&self, out: &mut String) {
+        enum WriteFrame<'a> {
+            List {
+                iter: std::slice::Iter<'a, TemplateValue>,
+                first: bool,
+            },
+            Map {
+                iter: std::collections::hash_map::Iter<'a, String, TemplateValue>,
+                first: bool,
+            },
+        }
+
+        // Fast path for scalars to avoid allocating a traversal stack.
         match self {
-            Self::Null => out.push_str("null"),
-            Self::Bool(true) => out.push_str("true"),
-            Self::Bool(false) => out.push_str("false"),
-            Self::Int(n) => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "{n}");
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) => {
+                write_json_scalar(self, out);
+                return;
             }
-            Self::Float(f) => {
-                if f.is_finite() {
-                    use std::fmt::Write as _;
-                    let _ = write!(out, "{f}");
-                } else {
-                    out.push_str("null");
+            Self::List(_) | Self::Map(_) => {}
+        }
+
+        let mut stack: Vec<WriteFrame<'_>> = Vec::with_capacity(8);
+        let mut current = self;
+
+        loop {
+            match current {
+                Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) => {
+                    write_json_scalar(current, out);
+                }
+                Self::List(items) => {
+                    out.push('[');
+                    stack.push(WriteFrame::List {
+                        iter: items.iter(),
+                        first: true,
+                    });
+                }
+                Self::Map(entries) => {
+                    out.push('{');
+                    stack.push(WriteFrame::Map {
+                        iter: entries.iter(),
+                        first: true,
+                    });
                 }
             }
-            Self::String(s) => write_json_string(s, out),
-            Self::List(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
+
+            loop {
+                match stack.last_mut() {
+                    None => return,
+                    Some(WriteFrame::List { iter, first }) => {
+                        if let Some(item) = iter.next() {
+                            if *first {
+                                *first = false;
+                            } else {
+                                out.push(',');
+                            }
+                            current = item;
+                            break;
+                        }
+                        out.push(']');
+                        stack.pop();
                     }
-                    item.write_json(out);
-                }
-                out.push(']');
-            }
-            Self::Map(entries) => {
-                out.push('{');
-                for (i, (k, v)) in entries.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
+                    Some(WriteFrame::Map { iter, first }) => {
+                        if let Some((k, v)) = iter.next() {
+                            if *first {
+                                *first = false;
+                            } else {
+                                out.push(',');
+                            }
+                            write_json_string(k, out);
+                            out.push(':');
+                            current = v;
+                            break;
+                        }
+                        out.push('}');
+                        stack.pop();
                     }
-                    write_json_string(k, out);
-                    out.push(':');
-                    v.write_json(out);
                 }
-                out.push('}');
             }
         }
     }
@@ -219,6 +259,28 @@ impl TemplateValue {
     /// of this value for VM allocation budget enforcement.
     pub fn alloc_weight(&self) -> usize {
         self.alloc_weight_capped(usize::MAX)
+    }
+}
+
+fn write_json_scalar(val: &TemplateValue, out: &mut String) {
+    match val {
+        TemplateValue::Null => out.push_str("null"),
+        TemplateValue::Bool(true) => out.push_str("true"),
+        TemplateValue::Bool(false) => out.push_str("false"),
+        TemplateValue::Int(n) => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{n}");
+        }
+        TemplateValue::Float(f) => {
+            if f.is_finite() {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{f}");
+            } else {
+                out.push_str("null");
+            }
+        }
+        TemplateValue::String(s) => write_json_string(s, out),
+        TemplateValue::List(_) | TemplateValue::Map(_) => {}
     }
 }
 

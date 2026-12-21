@@ -29,18 +29,21 @@ impl<'a> Compiler<'a> {
         tokens: Vec<Token>,
         prebound_locals: &[String],
         limits: VmLimits,
-    ) -> Self {
+    ) -> Result<Self, TemplateError> {
         let mut slot_map = HashMap::with_capacity(prebound_locals.len());
         let mut const_flags = Vec::with_capacity(prebound_locals.len());
         let mut local_count = 0u16;
         for name in prebound_locals {
             if !slot_map.contains_key(name) {
+                let next_count = local_count.checked_add(1).ok_or_else(|| {
+                    TemplateError::compile("local variable slot overflow", SourceSpan::default())
+                })?;
                 slot_map.insert(name.clone(), local_count);
                 const_flags.push(true);
-                local_count += 1;
+                local_count = next_count;
             }
         }
-        Self {
+        Ok(Self {
             _source: source,
             tokens,
             pos: 0,
@@ -53,18 +56,24 @@ impl<'a> Compiler<'a> {
             imports: Vec::new(),
             limits,
             depth: 0,
-        }
+        })
     }
 
     pub(super) fn from_slot_map(
         source: &'a str,
         tokens: Vec<Token>,
         slot_map: &HashMap<String, u16>,
+        base_span: SourceSpan,
         limits: VmLimits,
-    ) -> Self {
-        let local_count = slot_map.values().copied().max().map_or(0, |m| m + 1);
+    ) -> Result<Self, TemplateError> {
+        let local_count = match slot_map.values().copied().max() {
+            Some(m) => m
+                .checked_add(1)
+                .ok_or_else(|| TemplateError::compile("local variable slot overflow", base_span))?,
+            None => 0,
+        };
         let const_flags = vec![true; usize::from(local_count)];
-        Self {
+        Ok(Self {
             _source: source,
             tokens,
             pos: 0,
@@ -77,7 +86,7 @@ impl<'a> Compiler<'a> {
             imports: Vec::new(),
             limits,
             depth: 0,
-        }
+        })
     }
 
     pub(super) fn finish(self, hash: Blake3Hash) -> BytecodeChunk {
@@ -530,21 +539,33 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_unary(&mut self) -> Result<(), TemplateError> {
-        match self.peek().kind {
-            TokenKind::Bang => {
-                let span = self.bump().span;
-                self.compile_unary()?;
-                self.emit(Op::Not, span);
-                Ok(())
+        let mut unary_ops: Vec<(Op, SourceSpan)> = Vec::new();
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Bang => Op::Not,
+                TokenKind::Minus => Op::Neg,
+                _ => break,
+            };
+            let span = self.bump().span;
+            unary_ops.push((op, span));
+            if self.depth.saturating_add(unary_ops.len()) > self.limits.max_depth {
+                return Err(TemplateError::vm(
+                    VmErrorKind::DepthExceeded {
+                        limit: self.limits.max_depth,
+                    },
+                    span,
+                ));
             }
-            TokenKind::Minus => {
-                let span = self.bump().span;
-                self.compile_unary()?;
-                self.emit(Op::Neg, span);
-                Ok(())
-            }
-            _ => self.compile_postfix(),
         }
+        let unary_depth = unary_ops.len();
+        self.depth = self.depth.saturating_add(unary_depth);
+        let res = self.compile_postfix();
+        self.depth = self.depth.saturating_sub(unary_depth);
+        res?;
+        for (op, span) in unary_ops.into_iter().rev() {
+            self.emit(op, span);
+        }
+        Ok(())
     }
 
     fn compile_postfix(&mut self) -> Result<(), TemplateError> {

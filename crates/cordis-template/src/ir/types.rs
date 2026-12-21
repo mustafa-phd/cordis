@@ -5,6 +5,7 @@ use cordis_core::integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
 use cordis_ssr::ClientDirective;
 use serde::{Deserialize, Serialize};
 
+use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded};
 use crate::error::{SourceSpan, TemplateError};
 use crate::value::TemplateValue;
 use crate::vm::{BytecodeChunk, TemplateImport};
@@ -29,33 +30,203 @@ enum CanonicalTemplateValue<'a> {
 }
 
 impl<'a> CanonicalTemplateValue<'a> {
-    fn from_value(value: &'a TemplateValue) -> Self {
-        match value {
-            TemplateValue::Null => Self::Null,
-            TemplateValue::Bool(b) => Self::Bool(*b),
-            TemplateValue::Int(n) => Self::Int(*n),
-            TemplateValue::Float(f) => Self::Float(f.to_bits()),
-            TemplateValue::String(s) => Self::String(s.as_str()),
-            TemplateValue::List(items) => Self::List(items.iter().map(Self::from_value).collect()),
-            TemplateValue::Map(map) => {
-                let mut entries: Vec<(&'a str, Self)> = map
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), Self::from_value(v)))
-                    .collect();
-                entries.sort_unstable_by_key(|(a, _)| *a);
-                Self::Map(entries)
+    fn from_value(root: &'a TemplateValue) -> Self {
+        enum BuildFrame<'a> {
+            List {
+                iter: std::slice::Iter<'a, TemplateValue>,
+                out: Vec<CanonicalTemplateValue<'a>>,
+            },
+            Map {
+                entries: std::vec::IntoIter<(&'a str, &'a TemplateValue)>,
+                current_key: Option<&'a str>,
+                out: Vec<(&'a str, CanonicalTemplateValue<'a>)>,
+            },
+        }
+
+        let mut stack: Vec<BuildFrame<'a>> = Vec::new();
+        let mut current = root;
+
+        loop {
+            let mut produced = match current {
+                TemplateValue::Null => Self::Null,
+                TemplateValue::Bool(b) => Self::Bool(*b),
+                TemplateValue::Int(n) => Self::Int(*n),
+                TemplateValue::Float(f) => Self::Float(f.to_bits()),
+                TemplateValue::String(s) => Self::String(s.as_str()),
+                TemplateValue::List(items) => {
+                    let mut iter = items.iter();
+                    if let Some(first) = iter.next() {
+                        stack.push(BuildFrame::List {
+                            iter,
+                            out: Vec::with_capacity(items.len()),
+                        });
+                        current = first;
+                        continue;
+                    }
+                    Self::List(Vec::new())
+                }
+                TemplateValue::Map(map) => {
+                    if map.is_empty() {
+                        Self::Map(Vec::new())
+                    } else {
+                        let mut sorted: Vec<(&'a str, &'a TemplateValue)> =
+                            map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                        sorted.sort_unstable_by_key(|(a, _)| *a);
+                        let len = sorted.len();
+                        let mut entries = sorted.into_iter();
+                        if let Some((first_k, first_v)) = entries.next() {
+                            stack.push(BuildFrame::Map {
+                                entries,
+                                current_key: Some(first_k),
+                                out: Vec::with_capacity(len),
+                            });
+                            current = first_v;
+                            continue;
+                        }
+                        Self::Map(Vec::new())
+                    }
+                }
+            };
+
+            loop {
+                match stack.last_mut() {
+                    None => return produced,
+                    Some(BuildFrame::List { iter, out }) => {
+                        out.push(produced);
+                        if let Some(next) = iter.next() {
+                            current = next;
+                            break;
+                        }
+                        let Some(BuildFrame::List { out, .. }) = stack.pop() else {
+                            unreachable!();
+                        };
+                        produced = Self::List(out);
+                    }
+                    Some(BuildFrame::Map {
+                        entries,
+                        current_key,
+                        out,
+                    }) => {
+                        if let Some(k) = current_key.take() {
+                            out.push((k, produced));
+                        }
+                        if let Some((next_k, next_v)) = entries.next() {
+                            *current_key = Some(next_k);
+                            current = next_v;
+                            break;
+                        }
+                        let Some(BuildFrame::Map { out, .. }) = stack.pop() else {
+                            unreachable!();
+                        };
+                        produced = Self::Map(out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Encodes this canonical value in the exact `postcard` wire format using an explicit
+    /// heap stack so arbitrarily deep values never overflow the call stack.
+    fn encode_postcard_iterative(&self, out: &mut Vec<u8>) {
+        struct VecExtend<'a>(&'a mut Vec<u8>);
+        impl Extend<u8> for VecExtend<'_> {
+            fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+                self.0.extend(iter);
+            }
+        }
+
+        enum EncodeTask<'b, 'a> {
+            Value(&'b CanonicalTemplateValue<'a>),
+            Key(&'a str),
+        }
+
+        let mut stack: Vec<EncodeTask<'_, 'a>> = Vec::with_capacity(8);
+        stack.push(EncodeTask::Value(self));
+
+        while let Some(task) = stack.pop() {
+            match task {
+                EncodeTask::Key(k) => {
+                    let _ = postcard::to_extend(k, VecExtend(out));
+                }
+                EncodeTask::Value(val) => match val {
+                    Self::Null => {
+                        let _ = postcard::to_extend(&0u32, VecExtend(out));
+                    }
+                    Self::Bool(b) => {
+                        let _ = postcard::to_extend(&1u32, VecExtend(out));
+                        let _ = postcard::to_extend(b, VecExtend(out));
+                    }
+                    Self::Int(n) => {
+                        let _ = postcard::to_extend(&2u32, VecExtend(out));
+                        let _ = postcard::to_extend(n, VecExtend(out));
+                    }
+                    Self::Float(bits) => {
+                        let _ = postcard::to_extend(&3u32, VecExtend(out));
+                        let _ = postcard::to_extend(bits, VecExtend(out));
+                    }
+                    Self::String(s) => {
+                        let _ = postcard::to_extend(&4u32, VecExtend(out));
+                        let _ = postcard::to_extend(s, VecExtend(out));
+                    }
+                    Self::List(items) => {
+                        let _ = postcard::to_extend(&5u32, VecExtend(out));
+                        let _ = postcard::to_extend(&items.len(), VecExtend(out));
+                        for item in items.iter().rev() {
+                            stack.push(EncodeTask::Value(item));
+                        }
+                    }
+                    Self::Map(entries) => {
+                        let _ = postcard::to_extend(&6u32, VecExtend(out));
+                        let _ = postcard::to_extend(&entries.len(), VecExtend(out));
+                        for (k, v) in entries.iter().rev() {
+                            stack.push(EncodeTask::Value(v));
+                            stack.push(EncodeTask::Key(k));
+                        }
+                    }
+                },
             }
         }
     }
 }
 
 fn encode_canonical_prop_schema(prop_schema: &PropSchema) -> Vec<u8> {
-    let canonical_defaults: Vec<Option<CanonicalTemplateValue<'_>>> = prop_schema
-        .defaults
-        .iter()
-        .map(|opt| opt.as_ref().map(CanonicalTemplateValue::from_value))
-        .collect();
-    postcard::to_allocvec(&(&prop_schema.names, &canonical_defaults)).unwrap_or_default()
+    let mut out = postcard::to_allocvec(&prop_schema.names).unwrap_or_default();
+    if let Ok(next) = postcard::to_extend(&prop_schema.defaults.len(), out) {
+        out = next;
+    } else {
+        return Vec::new();
+    }
+    for opt in &prop_schema.defaults {
+        match opt {
+            None => out.push(0u8),
+            Some(val) => {
+                out.push(1u8);
+                let canonical = CanonicalTemplateValue::from_value(val);
+                canonical.encode_postcard_iterative(&mut out);
+                drop_canonical_iteratively(canonical);
+            }
+        }
+    }
+    out
+}
+
+fn drop_canonical_iteratively(root: CanonicalTemplateValue<'_>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            CanonicalTemplateValue::List(items) => stack.extend(items),
+            CanonicalTemplateValue::Map(entries) => {
+                for (_, v) in entries {
+                    stack.push(v);
+                }
+            }
+            CanonicalTemplateValue::Null
+            | CanonicalTemplateValue::Bool(_)
+            | CanonicalTemplateValue::Int(_)
+            | CanonicalTemplateValue::Float(_)
+            | CanonicalTemplateValue::String(_) => {}
+        }
+    }
 }
 
 /// Computes the canonical content-addressed BLAKE3 digest for `(source, prop_schema)`.
@@ -95,26 +266,109 @@ impl PropSchema {
     }
 
     /// Declares a required prop and returns its dense integer index.
+    ///
+    /// Panics if `name` is the reserved `"props"` binding or the schema exceeds
+    /// `u16::MAX - 1` props; prefer [`Self::try_define`] for untrusted schemas.
     pub fn define(&mut self, name: impl Into<String>) -> u16 {
         self.define_with_default(name, None)
     }
 
+    /// Fallibly declares a required prop and returns its dense integer index.
+    pub fn try_define(&mut self, name: impl Into<String>) -> Result<u16, TemplateError> {
+        self.try_define_with_default(name, None)
+    }
+
     /// Declares a prop with an optional default value and returns its dense integer index.
+    ///
+    /// Panics if `name` is the reserved `"props"` binding or the schema exceeds
+    /// `u16::MAX - 1` props; prefer [`Self::try_define_with_default`] for untrusted schemas.
     pub fn define_with_default(
         &mut self,
         name: impl Into<String>,
         default: Option<TemplateValue>,
     ) -> u16 {
+        self.try_define_with_default(name, default)
+            .expect("invalid prop definition in PropSchema")
+    }
+
+    /// Fallibly declares a prop with an optional default value and returns its dense integer index.
+    ///
+    /// Rejects the reserved `"props"` binding and schemas with `len() >= usize::from(u16::MAX)`.
+    pub fn try_define_with_default(
+        &mut self,
+        name: impl Into<String>,
+        default: Option<TemplateValue>,
+    ) -> Result<u16, TemplateError> {
         let name = name.into();
-        if let Some(&idx) = self.index_by_name.get(&name) {
-            self.defaults[usize::from(idx)] = default;
-            return idx;
+        if name == "props" {
+            return Err(TemplateError::compile(
+                "prop name `props` is reserved",
+                SourceSpan::default(),
+            ));
         }
-        let idx = u16::try_from(self.names.len()).expect("prop schema exceeded u16::MAX");
+        if let Some(&idx) = self.index_by_name.get(&name) {
+            if let Some(slot) = self.defaults.get_mut(usize::from(idx)) {
+                *slot = default;
+            }
+            return Ok(idx);
+        }
+        if self.names.len() >= usize::from(u16::MAX) {
+            return Err(TemplateError::compile(
+                "prop schema exceeded maximum props (65534)",
+                SourceSpan::default(),
+            ));
+        }
+        let idx = u16::try_from(self.names.len()).map_err(|_| {
+            TemplateError::compile(
+                "prop schema exceeded maximum props (65534)",
+                SourceSpan::default(),
+            )
+        })?;
         self.names.push(name.clone());
         self.index_by_name.insert(name, idx);
         self.defaults.push(default);
-        idx
+        Ok(idx)
+    }
+
+    /// Validates all internal [`PropSchema`] invariants:
+    /// - `names`, `defaults`, and `index_by_name` have equal lengths `< usize::from(u16::MAX)`
+    /// - `index_by_name` is a strict bijection with `names`
+    /// - the reserved `"props"` name is absent
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.names.len() >= usize::from(u16::MAX) {
+            return Err(format!(
+                "prop schema length {} exceeds maximum ({})",
+                self.names.len(),
+                usize::from(u16::MAX) - 1
+            ));
+        }
+        if self.names.len() != self.defaults.len() {
+            return Err(format!(
+                "prop schema mismatch: names length {} != defaults length {}",
+                self.names.len(),
+                self.defaults.len()
+            ));
+        }
+        if self.names.len() != self.index_by_name.len() {
+            return Err(format!(
+                "prop schema mismatch: names length {} != index_by_name length {}",
+                self.names.len(),
+                self.index_by_name.len()
+            ));
+        }
+        for (i, name) in self.names.iter().enumerate() {
+            if name == "props" {
+                return Err("prop name `props` is reserved".to_owned());
+            }
+            let expected_idx =
+                u16::try_from(i).map_err(|_| "prop schema index exceeded u16::MAX".to_owned())?;
+            if self.index_by_name.get(name) != Some(&expected_idx) {
+                return Err(format!(
+                    "prop schema index_by_name is not bijective for prop `{name}` at index {i}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Resolves a prop name to its dense integer slot index in O(1) time.
@@ -129,7 +383,7 @@ impl PropSchema {
         for (i, name) in self.names.iter().enumerate() {
             if let Some(val) = provided.get(name) {
                 dense.push(val.clone());
-            } else if let Some(default) = &self.defaults[i] {
+            } else if let Some(Some(default)) = self.defaults.get(i) {
                 dense.push(default.clone());
             } else {
                 dense.push(TemplateValue::Null);
@@ -162,14 +416,42 @@ pub struct SlotSchema {
 
 impl SlotSchema {
     /// Registers a slot name (or returns its existing index) in O(1) time.
-    pub fn register(&mut self, name: &str) -> u16 {
+    ///
+    /// Returns [`TemplateError::Compile`] if the schema already holds `u16::MAX` + 1 slots.
+    pub fn register(&mut self, name: &str) -> Result<u16, TemplateError> {
         if let Some(&idx) = self.index_by_name.get(name) {
-            return idx;
+            return Ok(idx);
         }
-        let idx = u16::try_from(self.names.len()).expect("slot schema exceeded u16::MAX");
+        let idx = u16::try_from(self.names.len()).map_err(|_| {
+            TemplateError::compile(
+                "slot schema exceeded maximum slots (65536)",
+                SourceSpan::default(),
+            )
+        })?;
         self.names.push(name.to_owned());
         self.index_by_name.insert(name.to_owned(), idx);
-        idx
+        Ok(idx)
+    }
+
+    /// Validates that `names` and `index_by_name` form a strict `u16`-indexed bijection.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.names.len() != self.index_by_name.len() {
+            return Err(format!(
+                "slot schema mismatch: names length {} != index_by_name length {}",
+                self.names.len(),
+                self.index_by_name.len()
+            ));
+        }
+        for (i, name) in self.names.iter().enumerate() {
+            let expected_idx =
+                u16::try_from(i).map_err(|_| "slot schema index exceeded u16::MAX".to_owned())?;
+            if self.index_by_name.get(name) != Some(&expected_idx) {
+                return Err(format!(
+                    "slot schema index_by_name is not bijective for slot `{name}` at index {i}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Looks up a slot's dense integer index in O(1) time.
@@ -299,9 +581,119 @@ impl CompiledTemplate {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Deserializes a compiled template from binary `postcard` bytes.
+    /// Deserializes a compiled template from binary `postcard` bytes with bounded nesting depth
+    /// and validates all schema, local slot, and IR invariants.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-        postcard::from_bytes(bytes).map_err(TemplateError::from)
+        let template: Self = from_postcard_bounded(bytes)?;
+        template.validate_decoded()?;
+        Ok(template)
+    }
+
+    fn validate_decoded(&self) -> Result<(), TemplateError> {
+        self.prop_schema.validate().map_err(TemplateError::Codec)?;
+        self.slot_schema.validate().map_err(TemplateError::Codec)?;
+
+        let min_locals = 1usize.saturating_add(self.prop_schema.len());
+        if usize::from(self.local_count) < min_locals {
+            return Err(TemplateError::Codec(format!(
+                "local_count {} is smaller than required minimum {} (1 + prop_schema.len())",
+                self.local_count, min_locals
+            )));
+        }
+        if usize::from(self.props_slot) >= usize::from(self.local_count) {
+            return Err(TemplateError::Codec(format!(
+                "props_slot {} out of bounds for local_count {}",
+                self.props_slot, self.local_count
+            )));
+        }
+        if let Some(fm) = &self.frontmatter
+            && fm.local_count > self.local_count
+        {
+            return Err(TemplateError::Codec(format!(
+                "frontmatter local_count {} exceeds template local_count {}",
+                fm.local_count, self.local_count
+            )));
+        }
+
+        // Iteratively verify IrOp nesting depth and slot indices without call-stack recursion.
+        let mut stack: Vec<(&[IrOp], usize)> = Vec::with_capacity(16);
+        stack.push((&self.ops, 0));
+        while let Some((ops, depth)) = stack.pop() {
+            if depth > DEFAULT_MAX_POSTCARD_DEPTH {
+                return Err(TemplateError::Codec(format!(
+                    "decoded IR nesting depth exceeded limit ({DEFAULT_MAX_POSTCARD_DEPTH})"
+                )));
+            }
+            for op in ops {
+                match op {
+                    IrOp::StaticHtml(_)
+                    | IrOp::TextExpr { .. }
+                    | IrOp::AttrExpr { .. }
+                    | IrOp::StyleExpr(_)
+                    | IrOp::ScriptJsonExpr(_)
+                    | IrOp::RawExpr { .. } => {}
+                    IrOp::StyleBlock { ops: nested, .. } => {
+                        stack.push((nested, depth + 1));
+                    }
+                    IrOp::ComponentCall { slots, .. } => {
+                        for slot_ops in slots.values() {
+                            stack.push((slot_ops, depth + 1));
+                        }
+                    }
+                    IrOp::SlotOutlet {
+                        slot_index,
+                        fallback,
+                        ..
+                    } => {
+                        if usize::from(*slot_index) >= self.slot_schema.names.len() {
+                            return Err(TemplateError::Codec(format!(
+                                "SlotOutlet slot_index {} out of bounds for slot_schema length {}",
+                                slot_index,
+                                self.slot_schema.names.len()
+                            )));
+                        }
+                        if !fallback.is_empty() {
+                            stack.push((fallback, depth + 1));
+                        }
+                    }
+                    IrOp::Conditional { branches, else_ops } => {
+                        for branch in branches {
+                            stack.push((&branch.ops, depth + 1));
+                        }
+                        if !else_ops.is_empty() {
+                            stack.push((else_ops, depth + 1));
+                        }
+                    }
+                    IrOp::Loop {
+                        item_slot,
+                        index_slot,
+                        body,
+                        else_ops,
+                        ..
+                    } => {
+                        if *item_slot >= self.local_count {
+                            return Err(TemplateError::Codec(format!(
+                                "Loop item_slot {} out of bounds for local_count {}",
+                                item_slot, self.local_count
+                            )));
+                        }
+                        if let Some(idx_slot) = index_slot
+                            && *idx_slot >= self.local_count
+                        {
+                            return Err(TemplateError::Codec(format!(
+                                "Loop index_slot {} out of bounds for local_count {}",
+                                idx_slot, self.local_count
+                            )));
+                        }
+                        stack.push((body, depth + 1));
+                        if !else_ops.is_empty() {
+                            stack.push((else_ops, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -348,5 +740,40 @@ impl ComponentLibrary {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.components.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iterative_canonical_prop_schema_encoding_matches_serde_postcard_bytes() {
+        let mut inner_map = HashMap::new();
+        inner_map.insert("z".to_owned(), TemplateValue::Float(3.25));
+        inner_map.insert("a".to_owned(), TemplateValue::Int(-42));
+        inner_map.insert(
+            "m".to_owned(),
+            TemplateValue::List(vec![
+                TemplateValue::Null,
+                TemplateValue::Bool(true),
+                TemplateValue::Bool(false),
+                TemplateValue::String("hello".to_owned()),
+            ]),
+        );
+
+        let mut schema = PropSchema::new();
+        schema.define("required_prop");
+        schema.define_with_default("nested", Some(TemplateValue::Map(inner_map)));
+
+        let canonical_defaults: Vec<Option<CanonicalTemplateValue<'_>>> = schema
+            .defaults
+            .iter()
+            .map(|opt| opt.as_ref().map(CanonicalTemplateValue::from_value))
+            .collect();
+        let expected = postcard::to_allocvec(&(&schema.names, &canonical_defaults))
+            .expect("serde postcard encode");
+        let actual = encode_canonical_prop_schema(&schema);
+        assert_eq!(actual, expected);
     }
 }
