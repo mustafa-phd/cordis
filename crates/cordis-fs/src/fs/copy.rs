@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures_util::{StreamExt, stream};
@@ -18,6 +19,36 @@ use super::service::Fs;
 
 /// Maximum number of concurrent child operations during a recursive directory copy.
 pub(super) const COPY_DIRECTORY_CONCURRENCY: usize = 16;
+
+/// Maximum directory nesting depth allowed during a recursive copy.
+pub(super) const MAX_COPY_DEPTH: usize = 64;
+
+#[derive(Clone, Default)]
+struct CopyAncestors {
+    inodes: HashSet<(u64, u64)>,
+    urls: HashSet<Url>,
+}
+
+impl CopyAncestors {
+    fn insert_inode(&mut self, dev: u64, ino: u64) -> bool {
+        self.inodes.insert((dev, ino))
+    }
+
+    fn insert_url(&mut self, url: Url) -> bool {
+        self.urls.insert(normalize_dir_url(url))
+    }
+}
+
+fn normalize_dir_url(mut url: Url) -> Url {
+    url.set_query(None);
+    url.set_fragment(None);
+    if is_hierarchical(&url) && !url.path().ends_with('/') {
+        let mut path = url.path().to_owned();
+        path.push('/');
+        url.set_path(&path);
+    }
+    url
+}
 
 fn to_key(url: &Url) -> &str {
     let mut s = url.as_str();
@@ -81,10 +112,20 @@ impl Fs {
                 },
             )
             .await?;
-        self.copy_entry(from, to, stats.entry_type, options, Some(stats), None)
-            .await
+        self.copy_entry(
+            from,
+            to,
+            stats.entry_type,
+            options,
+            Some(stats),
+            None,
+            0,
+            CopyAncestors::default(),
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_entry<'a>(
         &'a self,
         from: Url,
@@ -93,30 +134,77 @@ impl Fs {
         options: CopyOptions,
         stats: Option<Stats>,
         limiter: Option<Arc<CopyLimiter>>,
+        depth: usize,
+        ancestors: CopyAncestors,
     ) -> BoxFuture<'a, FsResult<()>> {
-        Box::pin(async move {
-            if options.atomic && entry_type != EntryType::File {
-                return Err(FsError::new(
-                    FsErrorCode::NotSupported,
-                    Some(from.clone()),
-                    format!("cannot atomically copy a {entry_type:?} at {from}"),
-                ));
+        if options.atomic && entry_type != EntryType::File {
+            let err = FsError::new(
+                FsErrorCode::NotSupported,
+                Some(from.clone()),
+                format!("cannot atomically copy a {entry_type:?} at {from}"),
+            );
+            return Box::pin(async move { Err(err) });
+        }
+        match entry_type {
+            EntryType::Symlink => Box::pin(self.copy_link(from, to, options)),
+            EntryType::Directory => {
+                let limiter =
+                    limiter.unwrap_or_else(|| CopyLimiter::new(COPY_DIRECTORY_CONCURRENCY));
+                Box::pin(self.copy_directory(from, to, options, stats, limiter, depth, ancestors))
             }
-            match entry_type {
-                EntryType::Symlink => self.copy_link(from, to, options).await,
-                EntryType::Directory => {
-                    let limiter =
-                        limiter.unwrap_or_else(|| CopyLimiter::new(COPY_DIRECTORY_CONCURRENCY));
-                    self.copy_directory(from, to, options, limiter).await
-                }
-                EntryType::Other => Err(FsError::new(
+            EntryType::Other => {
+                let err = FsError::new(
                     FsErrorCode::NotSupported,
                     Some(from.clone()),
                     format!("cannot copy {from}, which is neither a file, a directory nor a link"),
-                )),
-                EntryType::File => self.copy_file(from, to, options, stats).await,
+                );
+                Box::pin(async move { Err(err) })
             }
-        })
+            EntryType::File => Box::pin(self.copy_file(from, to, options, stats)),
+        }
+    }
+
+    async fn record_copy_ancestor(
+        &self,
+        from: &Url,
+        stats: Option<&Stats>,
+        ancestors: &mut CopyAncestors,
+    ) -> FsResult<()> {
+        if let Some(s) = stats
+            && let (Some(dev), Some(ino)) = (s.dev, s.ino)
+        {
+            if !ancestors.insert_inode(dev, ino) {
+                return Err(FsError::invalid_path(
+                    Some(from.clone()),
+                    format!("symbolic link loop detected at {from}"),
+                ));
+            }
+            return Ok(());
+        }
+
+        let mount = self.route(from)?;
+        let ops = mount.provider.supported_ops();
+        if stats.is_none() && ops.stat {
+            let resolved_stats = self.stat(from.clone(), StatOptions::default()).await?;
+            if let (Some(dev), Some(ino)) = (resolved_stats.dev, resolved_stats.ino) {
+                if !ancestors.insert_inode(dev, ino) {
+                    return Err(FsError::invalid_path(
+                        Some(from.clone()),
+                        format!("symbolic link loop detected at {from}"),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+
+        let canonical = self.realpath(from.clone()).await?;
+        if !ancestors.insert_url(canonical.clone()) {
+            return Err(FsError::invalid_path(
+                Some(from.clone()),
+                format!("symbolic link loop detected at {canonical}"),
+            ));
+        }
+        Ok(())
     }
 
     async fn copy_file(
@@ -192,12 +280,16 @@ impl Fs {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn copy_directory(
         &self,
         from: Url,
         to: Url,
         options: CopyOptions,
+        stats: Option<Stats>,
         limiter: Arc<CopyLimiter>,
+        depth: usize,
+        mut ancestors: CopyAncestors,
     ) -> FsResult<()> {
         if !options.recursive {
             return Err(FsError::new(
@@ -206,8 +298,18 @@ impl Fs {
                 format!("cannot copy the directory {from} without `recursive`"),
             ));
         }
+        if depth > MAX_COPY_DEPTH {
+            return Err(FsError::invalid_path(
+                Some(from.clone()),
+                format!("maximum copy depth ({MAX_COPY_DEPTH}) exceeded at {from}"),
+            ));
+        }
         let entries = {
             let _permit = limiter.acquire().await;
+            if options.dereference {
+                self.record_copy_ancestor(&from, stats.as_ref(), &mut ancestors)
+                    .await?;
+            }
             let entries = self.list_dir(&from).await?;
             let existing = self.stat_if_exists(&to, true).await?;
             match existing {
@@ -224,10 +326,12 @@ impl Fs {
             entries
         };
 
+        let next_depth = depth + 1;
         let mut copies = stream::iter(entries)
             .map(|entry| {
                 let to = to.clone();
                 let limiter = Arc::clone(&limiter);
+                let child_ancestors = ancestors.clone();
                 async move {
                     let child_name = entry.name();
                     let child_url = entry.url().clone();
@@ -250,6 +354,8 @@ impl Fs {
                             options,
                             target_stats,
                             Some(limiter),
+                            next_depth,
+                            child_ancestors,
                         )
                         .await
                     } else {
@@ -261,6 +367,8 @@ impl Fs {
                             options,
                             target_stats,
                             None,
+                            next_depth,
+                            CopyAncestors::default(),
                         )
                         .await
                     }

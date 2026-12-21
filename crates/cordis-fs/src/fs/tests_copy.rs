@@ -10,12 +10,14 @@ use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::provider::{BoxFuture, FsProvider, SupportedOps};
 
 use super::Fs;
-use super::copy::COPY_DIRECTORY_CONCURRENCY;
+use super::copy::{COPY_DIRECTORY_CONCURRENCY, MAX_COPY_DEPTH};
 
 struct ConcurrentCopyProvider {
     state: Mutex<ConcurrentCopyState>,
     delay_ms: u64,
     fail_on: Option<String>,
+    use_inodes: bool,
+    use_realpath: bool,
     in_flight: std::sync::atomic::AtomicUsize,
     peak_in_flight: std::sync::atomic::AtomicUsize,
     started_copies: std::sync::atomic::AtomicUsize,
@@ -33,14 +35,36 @@ impl ConcurrentCopyProvider {
         delay_ms: u64,
         fail_on: Option<String>,
     ) -> Arc<Self> {
+        Self::with_identity(entries, links, delay_ms, fail_on, false, false)
+    }
+
+    fn with_identity(
+        entries: HashMap<String, Option<String>>,
+        links: HashMap<String, String>,
+        delay_ms: u64,
+        fail_on: Option<String>,
+        use_inodes: bool,
+        use_realpath: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ConcurrentCopyState { entries, links }),
             delay_ms,
             fail_on,
+            use_inodes,
+            use_realpath,
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
             started_copies: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    fn path_inode(path: &str) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in path.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
     }
 
     fn norm(url: &Url) -> String {
@@ -53,15 +77,25 @@ impl ConcurrentCopyProvider {
     }
 
     fn resolve_link_path(state: &ConcurrentCopyState, path: &str) -> String {
-        if let Some(target) = state.links.get(path) {
-            return target.clone();
-        }
-        for (link, target) in &state.links {
-            if let Some(rest) = path.strip_prefix(&format!("{link}/")) {
-                return format!("{target}/{rest}");
+        let mut current = path.to_owned();
+        for _ in 0..(MAX_COPY_DEPTH + 16) {
+            if let Some(target) = state.links.get(&current) {
+                current = target.clone();
+                continue;
+            }
+            let mut replaced = false;
+            for (link, target) in &state.links {
+                if let Some(rest) = current.strip_prefix(&format!("{link}/")) {
+                    current = format!("{target}/{rest}");
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced {
+                break;
             }
         }
-        path.to_owned()
+        current
     }
 
     fn peak(&self) -> usize {
@@ -85,6 +119,7 @@ impl FsProvider for ConcurrentCopyProvider {
             readlink: true,
             symlink: true,
             remove: true,
+            realpath: self.use_realpath,
             ..SupportedOps::default()
         }
     }
@@ -100,28 +135,33 @@ impl FsProvider for ConcurrentCopyProvider {
         Box::pin(async move {
             let mut key = Self::norm(&url);
             let state = lock(&self.state);
-            if let Some(target) = state.links.get(&key) {
-                if !follow {
-                    return Ok(Stats {
-                        entry_type: EntryType::Symlink,
-                        size: 0,
-                        mtime_ms: 0,
-                        mode: None,
-                        ino: None,
-                        dev: None,
-                        version: None,
-                    });
-                }
-                key = target.clone();
+            if !follow && state.links.contains_key(&key) {
+                return Ok(Stats {
+                    entry_type: EntryType::Symlink,
+                    size: 0,
+                    mtime_ms: 0,
+                    mode: None,
+                    ino: None,
+                    dev: None,
+                    version: None,
+                });
             }
+            if follow {
+                key = Self::resolve_link_path(&state, &key);
+            }
+            let (dev, ino) = if self.use_inodes {
+                (Some(1), Some(Self::path_inode(&key)))
+            } else {
+                (None, None)
+            };
             match state.entries.get(&key) {
                 Some(None) => Ok(Stats {
                     entry_type: EntryType::Directory,
                     size: 0,
                     mtime_ms: 0,
                     mode: None,
-                    ino: None,
-                    dev: None,
+                    ino,
+                    dev,
                     version: None,
                 }),
                 Some(Some(content)) => Ok(Stats {
@@ -129,8 +169,8 @@ impl FsProvider for ConcurrentCopyProvider {
                     size: content.len() as u64,
                     mtime_ms: 0,
                     mode: None,
-                    ino: None,
-                    dev: None,
+                    ino,
+                    dev,
                     version: None,
                 }),
                 None => Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found")),
@@ -258,6 +298,23 @@ impl FsProvider for ConcurrentCopyProvider {
             let key = Self::norm(&url);
             lock(&self.state).links.insert(key, target);
             Ok(())
+        })
+    }
+
+    fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::RealpathResult>> {
+        Box::pin(async move {
+            if !self.use_realpath {
+                return Err(FsError::not_supported(
+                    Some(url),
+                    "provider does not support realpath()",
+                ));
+            }
+            let raw = Self::norm(&url);
+            let state = lock(&self.state);
+            let resolved = Self::resolve_link_path(&state, &raw);
+            let mut out = url;
+            out.set_path(&resolved);
+            Ok(crate::entry::RealpathResult { url: out })
         })
     }
 }
@@ -465,4 +522,242 @@ async fn copy_directory_fails_fast_and_stops_starting_remaining_entries() {
         0,
         "in-flight count must return to 0 after fail-fast drop"
     );
+}
+
+#[tokio::test]
+async fn copy_directory_dereference_rejects_direct_self_loop_symlink() {
+    for (label, use_inodes, use_realpath) in [("inodes", true, false), ("realpath", false, true)] {
+        let mut entries = HashMap::new();
+        entries.insert("/src".to_owned(), None);
+        entries.insert("/src/file.txt".to_owned(), Some("ok".to_owned()));
+
+        let mut links = HashMap::new();
+        links.insert("/src/self_loop".to_owned(), "/src".to_owned());
+
+        let provider = ConcurrentCopyProvider::with_identity(
+            entries,
+            links,
+            0,
+            None,
+            use_inodes,
+            use_realpath,
+        );
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("loop:", Arc::clone(&provider) as Arc<dyn FsProvider>)
+            .unwrap();
+
+        let err = fs
+            .copy(
+                "loop:///src",
+                "loop:///dest",
+                CopyOptions {
+                    recursive: true,
+                    dereference: true,
+                    ..CopyOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            FsErrorCode::InvalidPath,
+            "expected InvalidPath for direct self-loop ({label}), got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_directory_dereference_rejects_mutual_symlink_cycle() {
+    for (label, use_inodes, use_realpath) in [("inodes", true, false), ("realpath", false, true)] {
+        let mut entries = HashMap::new();
+        entries.insert("/src".to_owned(), None);
+        entries.insert("/src/a".to_owned(), None);
+        entries.insert("/src/b".to_owned(), None);
+        entries.insert("/src/a/a.txt".to_owned(), Some("a".to_owned()));
+        entries.insert("/src/b/b.txt".to_owned(), Some("b".to_owned()));
+
+        let mut links = HashMap::new();
+        links.insert("/src/a/to_b".to_owned(), "/src/b".to_owned());
+        links.insert("/src/b/to_a".to_owned(), "/src/a".to_owned());
+
+        let provider = ConcurrentCopyProvider::with_identity(
+            entries,
+            links,
+            0,
+            None,
+            use_inodes,
+            use_realpath,
+        );
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("mut:", Arc::clone(&provider) as Arc<dyn FsProvider>)
+            .unwrap();
+
+        let err = fs
+            .copy(
+                "mut:///src",
+                "mut:///dest",
+                CopyOptions {
+                    recursive: true,
+                    dereference: true,
+                    ..CopyOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            FsErrorCode::InvalidPath,
+            "expected InvalidPath for mutual symlink cycle ({label}), got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_directory_dereference_allows_acyclic_diamond_symlinks() {
+    for (use_inodes, use_realpath) in [(true, false), (false, true), (true, true)] {
+        let mut entries = HashMap::new();
+        entries.insert("/shared".to_owned(), None);
+        entries.insert("/shared/sub".to_owned(), None);
+        entries.insert(
+            "/shared/sub/data.txt".to_owned(),
+            Some("diamond".to_owned()),
+        );
+        entries.insert("/src".to_owned(), None);
+
+        let mut links = HashMap::new();
+        links.insert("/src/left".to_owned(), "/shared".to_owned());
+        links.insert("/src/right".to_owned(), "/shared".to_owned());
+
+        let provider = ConcurrentCopyProvider::with_identity(
+            entries,
+            links,
+            2,
+            None,
+            use_inodes,
+            use_realpath,
+        );
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("dia:", Arc::clone(&provider) as Arc<dyn FsProvider>)
+            .unwrap();
+
+        fs.copy(
+            "dia:///src",
+            "dia:///dest",
+            CopyOptions {
+                recursive: true,
+                dereference: true,
+                ..CopyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let state = lock(&provider.state);
+        assert_eq!(
+            state.entries.get("/dest/left/sub/data.txt"),
+            Some(&Some("diamond".to_owned()))
+        );
+        assert_eq!(
+            state.entries.get("/dest/right/sub/data.txt"),
+            Some(&Some("diamond".to_owned()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_directory_enforces_max_copy_depth() {
+    // Depth exactly at MAX_COPY_DEPTH succeeds.
+    let mut ok_entries = HashMap::new();
+    let mut path = "/src".to_owned();
+    ok_entries.insert(path.clone(), None);
+    for i in 0..MAX_COPY_DEPTH {
+        path.push_str(&format!("/d{i}"));
+        ok_entries.insert(path.clone(), None);
+    }
+    let leaf_file = format!("{path}/leaf.txt");
+    ok_entries.insert(leaf_file, Some("deep".to_owned()));
+
+    let ok_provider = ConcurrentCopyProvider::new(ok_entries, HashMap::new(), 0, None);
+    let fs_ok = Fs::new();
+    let _guard_ok = fs_ok
+        .mount("okdepth:", Arc::clone(&ok_provider) as Arc<dyn FsProvider>)
+        .unwrap();
+
+    fs_ok
+        .copy(
+            "okdepth:///src",
+            "okdepth:///dest",
+            CopyOptions {
+                recursive: true,
+                ..CopyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Depth MAX_COPY_DEPTH + 1 fails with InvalidPath.
+    let mut deep_entries = HashMap::new();
+    let mut deep_path = "/src".to_owned();
+    deep_entries.insert(deep_path.clone(), None);
+    for i in 0..=MAX_COPY_DEPTH {
+        deep_path.push_str(&format!("/d{i}"));
+        deep_entries.insert(deep_path.clone(), None);
+    }
+    let deep_provider = ConcurrentCopyProvider::new(deep_entries, HashMap::new(), 0, None);
+    let fs_deep = Fs::new();
+    let _guard_deep = fs_deep
+        .mount("deep:", Arc::clone(&deep_provider) as Arc<dyn FsProvider>)
+        .unwrap();
+
+    let err = fs_deep
+        .copy(
+            "deep:///src",
+            "deep:///dest",
+            CopyOptions {
+                recursive: true,
+                ..CopyOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InvalidPath);
+
+    // Provider without (dev, ino) or realpath still terminates safely on a symlink loop at MAX_COPY_DEPTH.
+    let mut fallback_entries = HashMap::new();
+    fallback_entries.insert("/src".to_owned(), None);
+    let mut fallback_links = HashMap::new();
+    fallback_links.insert("/src/loop".to_owned(), "/src".to_owned());
+
+    let fallback_provider = ConcurrentCopyProvider::with_identity(
+        fallback_entries,
+        fallback_links,
+        0,
+        None,
+        false,
+        false,
+    );
+    let fs_fallback = Fs::new();
+    let _guard_fallback = fs_fallback
+        .mount(
+            "fallback:",
+            Arc::clone(&fallback_provider) as Arc<dyn FsProvider>,
+        )
+        .unwrap();
+
+    let err = fs_fallback
+        .copy(
+            "fallback:///src",
+            "fallback:///dest",
+            CopyOptions {
+                recursive: true,
+                dereference: true,
+                ..CopyOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InvalidPath);
 }
