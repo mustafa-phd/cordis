@@ -77,9 +77,12 @@ pub struct StaticConfig {
     /// Custom error pages relative to `root`, keyed by HTTP status code.
     #[serde(default)]
     pub error_pages: BTreeMap<u16, String>,
-    /// Emit weak `ETag` headers and evaluate `If-None-Match` conditional requests.
+    /// Emit `ETag` headers and evaluate `If-None-Match` and `If-Range` conditional requests.
     #[serde(default = "default_true")]
     pub etag: bool,
+    /// Emit strong `"..."` `ETag` values (default `true`); set to `false` for weak `W/"..."` tags.
+    #[serde(default = "default_true")]
+    pub strong_etag: bool,
     /// Emit `Last-Modified` headers and evaluate `If-Modified-Since` conditional requests.
     #[serde(default = "default_true")]
     pub last_modified: bool,
@@ -127,6 +130,7 @@ impl StaticConfig {
             extensions: Vec::new(),
             error_pages: BTreeMap::new(),
             etag: true,
+            strong_etag: true,
             last_modified: true,
             cache_control: true,
             max_age: 0,
