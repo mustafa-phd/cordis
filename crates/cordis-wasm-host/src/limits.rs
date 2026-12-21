@@ -45,6 +45,8 @@ pub const DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
 pub const DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(50);
 /// Default epoch deadline in ticks before interrupting a runaway plugin (100 ticks = 5 s at 50 ms/tick).
 pub const DEFAULT_EPOCH_DEADLINE: u64 = 100;
+/// Default fuel consumption interval between cooperative async yields when fuel-based yielding is active.
+pub const DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000;
 
 /// Per-store resource budget enforced on every sandboxed WASM plugin instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +103,11 @@ pub struct WasmResourceLimits {
     /// When `Some`, `WasmPluginLoader::new` spawns a weak-referenced background ticker that
     /// advances engine epochs. Set to `None` to opt out for manual epoch control.
     pub epoch_tick_interval: Option<Duration>,
+    /// Optional fuel consumption interval between cooperative async yields to the Tokio scheduler
+    /// (default: `None`). When `Some`, Wasmtime yields every `N` fuel units (`Some(0)` is normalized
+    /// to `Some(1)`). When `None` and `epoch_tick_interval` is also `None`, the loader falls back to
+    /// `Some(DEFAULT_FUEL_ASYNC_YIELD_INTERVAL)`.
+    pub fuel_async_yield_interval: Option<u64>,
 }
 
 impl Default for WasmResourceLimits {
@@ -130,6 +137,7 @@ impl Default for WasmResourceLimits {
             dispose_fuel: Some(1_000_000),
             epoch_deadline: Some(DEFAULT_EPOCH_DEADLINE),
             epoch_tick_interval: Some(DEFAULT_EPOCH_TICK_INTERVAL),
+            fuel_async_yield_interval: None,
         }
     }
 }
@@ -187,6 +195,10 @@ impl WasmResourceLimits {
             dispose_fuel: clamp_optional_budget(self.dispose_fuel, ceiling.dispose_fuel),
             epoch_deadline: clamp_optional_budget(self.epoch_deadline, ceiling.epoch_deadline),
             epoch_tick_interval: ceiling.epoch_tick_interval,
+            fuel_async_yield_interval: clamp_optional_budget(
+                self.fuel_async_yield_interval,
+                ceiling.fuel_async_yield_interval,
+            ),
         }
     }
 

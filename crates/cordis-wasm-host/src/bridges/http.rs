@@ -587,7 +587,6 @@ pub fn http_client_rpc_service_with_policy(
         Arc::new(move |caller, payload| {
             let http = Arc::clone(&http);
             let policy = Arc::clone(&policy);
-            let caller = caller.clone();
             let max_payload_bytes = caller.max_payload_bytes();
             Box::pin(async move {
                 let req: HttpRpcRequest =

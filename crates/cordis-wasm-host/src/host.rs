@@ -10,7 +10,7 @@ use cordis_fs::{
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OnceCell, mpsc};
@@ -933,7 +933,7 @@ pub struct WasmRpcCallerContext {
     allowed_kv_stores: Option<Arc<HashSet<String>>>,
     allowed_variables: Option<Arc<HashSet<String>>>,
     max_payload_bytes: usize,
-    active_event_hops: u8,
+    active_event_hops: Arc<AtomicU8>,
     max_event_hops: u8,
     max_routes_per_plugin: usize,
     max_head_hooks_per_plugin: usize,
@@ -955,7 +955,7 @@ impl WasmRpcCallerContext {
             allowed_kv_stores: None,
             allowed_variables: None,
             max_payload_bytes: crate::limits::DEFAULT_MAX_PAYLOAD_BYTES,
-            active_event_hops: 0,
+            active_event_hops: Arc::new(AtomicU8::new(0)),
             max_event_hops: crate::limits::DEFAULT_MAX_EVENT_HOPS,
             max_routes_per_plugin: crate::limits::DEFAULT_MAX_ROUTES_PER_PLUGIN,
             max_head_hooks_per_plugin: crate::limits::DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
@@ -982,7 +982,7 @@ impl WasmRpcCallerContext {
             allowed_kv_stores: Some(Arc::new(HashSet::new())),
             allowed_variables: Some(Arc::new(HashSet::new())),
             max_payload_bytes: limits.max_payload_bytes,
-            active_event_hops: 0,
+            active_event_hops: Arc::new(AtomicU8::new(0)),
             max_event_hops: limits.max_event_hops,
             max_routes_per_plugin: limits.max_routes_per_plugin,
             max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
@@ -1035,8 +1035,12 @@ impl WasmRpcCallerContext {
 
     /// Sets the current event propagation hop depth for this RPC invocation.
     pub fn with_active_event_hops(mut self, hops: u8) -> Self {
-        self.active_event_hops = hops;
+        self.active_event_hops = Arc::new(AtomicU8::new(hops));
         self
+    }
+
+    pub(crate) fn set_active_event_hops(&self, hops: u8) {
+        self.active_event_hops.store(hops, Ordering::Release);
     }
 
     /// Returns the owning plugin fiber ID, or `None` for trusted direct host calls.
@@ -1071,7 +1075,7 @@ impl WasmRpcCallerContext {
 
     /// Returns the current event propagation hop depth of the active invocation.
     pub fn active_event_hops(&self) -> u8 {
-        self.active_event_hops
+        self.active_event_hops.load(Ordering::Acquire)
     }
 
     /// Returns the maximum permitted event propagation hop depth.
@@ -1201,7 +1205,7 @@ impl WasmRpcCallerContext {
     /// Computes the next event hop count (`active_event_hops + 1`) and rejects if it exceeds
     /// `max_event_hops`.
     pub fn next_event_hops(&self, event_name: &str) -> Result<u8, String> {
-        self.active_event_hops
+        self.active_event_hops()
             .checked_add(1)
             .filter(|&hops| hops <= self.max_event_hops)
             .ok_or_else(|| {
@@ -1213,12 +1217,43 @@ impl WasmRpcCallerContext {
     }
 }
 
+pub(crate) enum WasmRpcOutput {
+    Ready(Result<Vec<u8>, String>),
+    Future(BoxFuture<'static, Result<Vec<u8>, String>>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WasmRpcCallerRef<'a> {
+    Borrowed(&'a WasmRpcCallerContext),
+    Shared(&'a Arc<WasmRpcCallerContext>),
+}
+
+impl<'a> WasmRpcCallerRef<'a> {
+    pub(crate) fn as_ref(self) -> &'a WasmRpcCallerContext {
+        match self {
+            Self::Borrowed(caller) => caller,
+            Self::Shared(caller) => caller.as_ref(),
+        }
+    }
+
+    #[cfg(any(feature = "http-bridge", feature = "ssr-bridge"))]
+    pub(crate) fn to_arc(self) -> Arc<WasmRpcCallerContext> {
+        match self {
+            Self::Borrowed(caller) => Arc::new(caller.clone()),
+            Self::Shared(caller) => Arc::clone(caller),
+        }
+    }
+}
+
+type WasmRpcDispatchHandler =
+    Arc<dyn Fn(WasmRpcCallerRef<'_>, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>;
+
 /// A host service registered in `cordis-core::ServiceRegistry` via `ctx.provide_named`
 /// that handles capability-scoped binary `postcard` RPC calls from WASM plugins.
 #[derive(Clone)]
 pub struct WasmRpcService {
     name: String,
-    handler: WasmRpcContextHandler,
+    handler: WasmRpcDispatchHandler,
 }
 
 impl WasmRpcService {
@@ -1230,7 +1265,9 @@ impl WasmRpcService {
         let handler = Arc::new(handler);
         Self {
             name: name.into(),
-            handler: Arc::new(move |_caller, method, payload| handler(method, payload)),
+            handler: Arc::new(move |_caller, method, payload| {
+                WasmRpcOutput::Future(handler(method, payload))
+            }),
         }
     }
 
@@ -1242,9 +1279,12 @@ impl WasmRpcService {
             + Sync
             + 'static,
     {
+        let handler = Arc::new(handler);
         Self {
             name: name.into(),
-            handler: Arc::new(handler),
+            handler: Arc::new(move |caller, method, payload| {
+                WasmRpcOutput::Future(handler(caller.as_ref(), method, payload))
+            }),
         }
     }
 
@@ -1257,10 +1297,35 @@ impl WasmRpcService {
         Self {
             name: name.into(),
             handler: Arc::new(move |_caller, method, payload| {
-                let handler = Arc::clone(&handler);
-                let method = method.to_owned();
-                Box::pin(async move { handler(&method, payload) })
+                WasmRpcOutput::Ready(handler(method, payload))
             }),
+        }
+    }
+
+    /// Creates a new [`WasmRpcService`] backed by a context-aware synchronous handler closure.
+    pub fn new_sync_with_context<F>(name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> Result<Vec<u8>, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let handler = Arc::new(handler);
+        Self {
+            name: name.into(),
+            handler: Arc::new(move |caller, method, payload| {
+                WasmRpcOutput::Ready(handler(caller.as_ref(), method, payload))
+            }),
+        }
+    }
+
+    pub(crate) fn new_dispatch<F>(name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(WasmRpcCallerRef<'_>, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static,
+    {
+        Self {
+            name: name.into(),
+            handler: Arc::new(handler),
         }
     }
 
@@ -1272,8 +1337,9 @@ impl WasmRpcService {
     /// Invokes a method on this host service with `postcard`-encoded bytes using a
     /// trusted host [`WasmRpcCallerContext`].
     pub async fn call(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
-        self.call_with_context(&WasmRpcCallerContext::host(), method, payload)
-            .await
+        static HOST_CALLER: OnceLock<Arc<WasmRpcCallerContext>> = OnceLock::new();
+        let host = HOST_CALLER.get_or_init(|| Arc::new(WasmRpcCallerContext::host()));
+        self.call_with_arc_context(host, method, payload).await
     }
 
     /// Invokes a method on this host service with an explicit [`WasmRpcCallerContext`].
@@ -1283,7 +1349,22 @@ impl WasmRpcService {
         method: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
-        (self.handler)(caller, method, payload).await
+        match (self.handler)(WasmRpcCallerRef::Borrowed(caller), method, payload) {
+            WasmRpcOutput::Ready(res) => res,
+            WasmRpcOutput::Future(fut) => fut.await,
+        }
+    }
+
+    pub(crate) async fn call_with_arc_context(
+        &self,
+        caller: &Arc<WasmRpcCallerContext>,
+        method: &str,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        match (self.handler)(WasmRpcCallerRef::Shared(caller), method, payload) {
+            WasmRpcOutput::Ready(res) => res,
+            WasmRpcOutput::Future(fut) => fut.await,
+        }
     }
 }
 
@@ -1496,20 +1577,11 @@ pub struct WasmStoreState {
     inject: Inject,
     fs_scope: Option<WasmFsScope>,
     allowed_events: Arc<HashSet<String>>,
-    allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
-    allowed_env: Option<Arc<HashSet<String>>>,
-    allowed_kv_stores: Option<Arc<HashSet<String>>>,
-    allowed_variables: Option<Arc<HashSet<String>>>,
     max_payload_bytes: usize,
     max_event_hops: u8,
-    active_event_hops: u8,
-    max_routes_per_plugin: usize,
-    max_head_hooks_per_plugin: usize,
-    max_active_timers: usize,
-    min_timer_interval_ms: u64,
+    caller_context: Arc<WasmRpcCallerContext>,
     event_tx: mpsc::Sender<SharedWasmEvent>,
     observer: Option<WasmPluginObserver>,
-    handle_slot: Option<WasmPluginHandleSlot>,
     slot_id: u64,
     resources: Arc<PluginResourceRegistry>,
     _drop_guard: Option<StoreDropGuard>,
@@ -1545,6 +1617,24 @@ impl WasmStoreState {
         drop_tracker: Option<&Arc<StoreDropTracker>>,
     ) -> Self {
         let slot_id = resources.alloc_slot_id();
+        let caller_context = Arc::new(WasmRpcCallerContext {
+            owner_id: Some(ctx.fiber().id()),
+            plugin_name: Some(Arc::clone(&plugin_name)),
+            ctx: Some(ctx.clone()),
+            plugin_handle: handle_slot,
+            allowed_events: Some(Arc::clone(&allowed_events)),
+            allowed_outbound_hosts,
+            allowed_env,
+            allowed_kv_stores,
+            allowed_variables,
+            max_payload_bytes: limits.max_payload_bytes,
+            active_event_hops: Arc::new(AtomicU8::new(0)),
+            max_event_hops: limits.max_event_hops,
+            max_routes_per_plugin: limits.max_routes_per_plugin,
+            max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
+            max_active_timers: limits.max_active_timers,
+            min_timer_interval_ms: limits.min_timer_interval_ms,
+        });
         Self {
             limits: limits.build_store_limits(),
             wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
@@ -1554,20 +1644,11 @@ impl WasmStoreState {
             inject,
             fs_scope,
             allowed_events,
-            allowed_outbound_hosts,
-            allowed_env,
-            allowed_kv_stores,
-            allowed_variables,
             max_payload_bytes: limits.max_payload_bytes,
             max_event_hops: limits.max_event_hops,
-            active_event_hops: 0,
-            max_routes_per_plugin: limits.max_routes_per_plugin,
-            max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
-            max_active_timers: limits.max_active_timers,
-            min_timer_interval_ms: limits.min_timer_interval_ms,
+            caller_context,
             event_tx,
             observer,
-            handle_slot,
             slot_id,
             resources,
             _drop_guard: drop_tracker.map(StoreDropTracker::guard),
@@ -1575,7 +1656,7 @@ impl WasmStoreState {
     }
 
     pub(crate) fn set_active_event_hops(&mut self, hops: u8) {
-        self.active_event_hops = hops;
+        self.caller_context.set_active_event_hops(hops);
     }
 
     fn check_payload_size(&self, len: usize) -> Result<(), String> {
@@ -1611,27 +1692,6 @@ impl WasmStoreState {
         })
     }
 
-    fn rpc_caller_context(&self) -> WasmRpcCallerContext {
-        WasmRpcCallerContext {
-            owner_id: Some(self.ctx.fiber().id()),
-            plugin_name: Some(Arc::clone(&self.plugin_name)),
-            ctx: Some(self.ctx.clone()),
-            plugin_handle: self.handle_slot.clone(),
-            allowed_events: Some(Arc::clone(&self.allowed_events)),
-            allowed_outbound_hosts: self.allowed_outbound_hosts.clone(),
-            allowed_env: self.allowed_env.clone(),
-            allowed_kv_stores: self.allowed_kv_stores.clone(),
-            allowed_variables: self.allowed_variables.clone(),
-            max_payload_bytes: self.max_payload_bytes,
-            active_event_hops: self.active_event_hops,
-            max_event_hops: self.max_event_hops,
-            max_routes_per_plugin: self.max_routes_per_plugin,
-            max_head_hooks_per_plugin: self.max_head_hooks_per_plugin,
-            max_active_timers: self.max_active_timers,
-            min_timer_interval_ms: self.min_timer_interval_ms,
-        }
-    }
-
     /// Returns the plugin's `cordis-core` [`Context`].
     pub fn ctx(&self) -> &Context {
         &self.ctx
@@ -1665,8 +1725,9 @@ impl cordis::plugin::service::Host for WasmStoreState {
             .service_named::<WasmRpcService>(&service_name)
             .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
 
-        let caller = self.rpc_caller_context();
-        let response = scoped.call_with_context(&caller, &method, payload).await?;
+        let response = scoped
+            .call_with_arc_context(&self.caller_context, &method, payload)
+            .await?;
         self.check_payload_size(response.len())?;
         Ok(response)
     }
@@ -1686,7 +1747,8 @@ impl cordis::plugin::events::Host for WasmStoreState {
         self.check_event_capability(&event_name)?;
         self.check_payload_size(payload.len())?;
         let next_hops = self
-            .active_event_hops
+            .caller_context
+            .active_event_hops()
             .checked_add(1)
             .filter(|&hops| hops <= self.max_event_hops)
             .ok_or_else(|| {
@@ -2119,5 +2181,55 @@ mod tests {
         assert!(msg.contains("demo-plugin"));
         assert!(msg.contains("evil.example.com"));
         assert!(msg.contains("allowed_outbound_hosts"));
+    }
+
+    #[tokio::test]
+    async fn cached_caller_context_updates_active_event_hops_in_place() {
+        let ctx = Context::new();
+        let limits = WasmResourceLimits::default();
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let resources = PluginResourceRegistry::new(ctx.fiber().id(), limits.max_subscriptions);
+
+        let mut state = WasmStoreState::new(
+            Arc::from("hop-plugin"),
+            ctx,
+            Inject::empty(),
+            &limits,
+            None,
+            Arc::new(HashSet::new()),
+            None,
+            None,
+            None,
+            None,
+            event_tx,
+            None,
+            None,
+            resources,
+            None,
+        );
+
+        let initial_ptr = Arc::as_ptr(&state.caller_context);
+        assert_eq!(state.caller_context.active_event_hops(), 0);
+
+        let svc = WasmRpcService::new_sync_with_context("hops", |caller, _method, _payload| {
+            Ok(vec![caller.active_event_hops()])
+        });
+
+        state.set_active_event_hops(5);
+        assert_eq!(Arc::as_ptr(&state.caller_context), initial_ptr);
+        assert_eq!(state.caller_context.active_event_hops(), 5);
+        let res = svc
+            .call_with_arc_context(&state.caller_context, "read", Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(res, vec![5]);
+
+        // Builder `with_active_event_hops` on a clone does not mutate the original.
+        let cloned = (*state.caller_context).clone().with_active_event_hops(2);
+        assert_eq!(cloned.active_event_hops(), 2);
+        assert_eq!(state.caller_context.active_event_hops(), 5);
+
+        state.set_active_event_hops(0);
+        assert_eq!(state.caller_context.active_event_hops(), 0);
     }
 }

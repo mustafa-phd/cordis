@@ -1590,5 +1590,142 @@ async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resol
         "expected traversal rejection, got: {traversal_err}"
     );
 
+    // 4. Reject absolute paths inside pm.root(), absolute paths outside pm.root(),
+    //    backslash-prefixed paths, NUL-containing specifiers, and CurDir components.
+    let canary_path = tmp.join("canary-outside-node-modules.txt");
+    std::fs::write(&canary_path, "canary").unwrap();
+    let canary_abs = canary_path
+        .canonicalize()
+        .expect("canonicalize canary file");
+    let bypass_inside = svc
+        .call(
+            "resolve",
+            encode_postcard(&ResolvePackageRequest {
+                specifier: canary_abs.to_string_lossy().into_owned(),
+                from_dir: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(
+        bypass_inside.is_err(),
+        "absolute specifier inside pm.root() must be rejected, got: {bypass_inside:?}"
+    );
+
+    let outside_abs = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .to_string_lossy()
+        .into_owned();
+    let bypass_outside = svc
+        .call(
+            "resolve",
+            encode_postcard(&ResolvePackageRequest {
+                specifier: outside_abs,
+                from_dir: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(
+        bypass_outside.is_err(),
+        "absolute specifier outside pm.root() must be rejected, got: {bypass_outside:?}"
+    );
+
+    for bad_spec in [
+        "\\canary-outside-node-modules.txt",
+        "demo-lib\0evil",
+        "./demo-lib",
+    ] {
+        let res = svc
+            .call(
+                "resolve",
+                encode_postcard(&ResolvePackageRequest {
+                    specifier: bad_spec.to_owned(),
+                    from_dir: None,
+                })
+                .unwrap(),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "specifier {bad_spec:?} must be rejected, got: {res:?}"
+        );
+    }
+
+    for bad_from_dir in ["/tmp", "\\sub", "a/../b", "./sub", "sub\0dir"] {
+        let res = svc
+            .call(
+                "resolve",
+                encode_postcard(&ResolvePackageRequest {
+                    specifier: "unindexed-pkg".to_owned(),
+                    from_dir: Some(bad_from_dir.to_owned()),
+                })
+                .unwrap(),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "from_dir {bad_from_dir:?} must be rejected, got: {res:?}"
+        );
+    }
+
+    // 5. Valid scoped packages (`@scope/pkg`) inside node_modules still resolve.
+    let scoped_dir = tmp.join("node_modules").join("@scope").join("pkg");
+    std::fs::create_dir_all(&scoped_dir).unwrap();
+    let scoped_res_bytes = svc
+        .call(
+            "resolve",
+            encode_postcard(&ResolvePackageRequest {
+                specifier: "@scope/pkg".to_owned(),
+                from_dir: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let scoped_resolved: ResolvePackageResponse = decode_postcard(&scoped_res_bytes).unwrap();
+    assert_eq!(
+        scoped_resolved.resolved_path.as_deref(),
+        Some(
+            scoped_dir
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+
+    // 6. Workspace symlinks inside node_modules resolving within pm.root() still resolve.
+    #[cfg(unix)]
+    {
+        let ws_pkg_dir = tmp.join("packages").join("workspace-pkg");
+        std::fs::create_dir_all(&ws_pkg_dir).unwrap();
+        let link_path = tmp.join("node_modules").join("workspace-pkg");
+        std::os::unix::fs::symlink(&ws_pkg_dir, &link_path).unwrap();
+        let ws_res_bytes = svc
+            .call(
+                "resolve",
+                encode_postcard(&ResolvePackageRequest {
+                    specifier: "workspace-pkg".to_owned(),
+                    from_dir: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ws_resolved: ResolvePackageResponse = decode_postcard(&ws_res_bytes).unwrap();
+        assert_eq!(
+            ws_resolved.resolved_path.as_deref(),
+            Some(
+                ws_pkg_dir
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

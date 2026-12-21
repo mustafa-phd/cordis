@@ -1,4 +1,4 @@
-use super::routing::{MethodFn, build_routed_service};
+use super::routing::{SyncMethodFn, build_sync_routed_service};
 use crate::abi::{LogRpcLevel, LogRpcRequest, SERVICE_LOGGER, decode_postcard, encode_postcard};
 use crate::host::WasmRpcService;
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
@@ -44,18 +44,14 @@ where
     F: Fn(LogRpcRequest) + Send + Sync + 'static,
 {
     let sink = Arc::new(sink);
-    let mut routes: HashMap<&'static str, MethodFn> = HashMap::with_capacity(1);
+    let mut routes: HashMap<&'static str, SyncMethodFn> = HashMap::with_capacity(1);
     routes.insert(
         "log",
         Arc::new(move |payload| {
-            let sink = Arc::clone(&sink);
-            Box::pin(async move {
-                let entry: LogRpcRequest =
-                    decode_postcard(&payload).map_err(|err| err.to_string())?;
-                sink(entry);
-                encode_postcard(&()).map_err(|err| err.to_string())
-            })
+            let entry: LogRpcRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
+            sink(entry);
+            encode_postcard(&()).map_err(|err| err.to_string())
         }),
     );
-    build_routed_service(SERVICE_LOGGER, routes)
+    build_sync_routed_service(SERVICE_LOGGER, routes)
 }

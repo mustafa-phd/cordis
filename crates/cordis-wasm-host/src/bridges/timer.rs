@@ -1,4 +1,4 @@
-use super::routing::{ContextMethodFn, build_context_routed_service};
+use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     CancelTimerRequest, CancelTimerResponse, SERVICE_TIMER, ScheduleTimerRequest,
     ScheduleTimerResponse, WasmEventEnvelope, decode_postcard, encode_postcard,
@@ -232,7 +232,7 @@ pub fn timer_rpc_service_with_global_limit(
     });
 
     let timer = Arc::new(TimerService::new(scope));
-    let mut routes: HashMap<&'static str, ContextMethodFn> = HashMap::with_capacity(2);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(2);
 
     {
         let timer = Arc::clone(&timer);
@@ -241,58 +241,53 @@ pub fn timer_rpc_service_with_global_limit(
         routes.insert(
             "schedule",
             Arc::new(move |caller, payload| {
-                let timer = Arc::clone(&timer);
-                let state = Arc::clone(&state);
-                let ctx = ctx.clone();
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: ScheduleTimerRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    if timer.scope().is_disposed() {
-                        return Err("timer scope has been disposed".to_owned());
-                    }
-                    caller.check_event_capability(&req.event_name)?;
-                    let next_hops = caller.next_event_hops(&req.event_name)?;
-                    if req.repeat && req.delay_ms < caller.min_timer_interval_ms() {
-                        return Err(format!(
-                            "timer interval {}ms is below minimum allowed {}ms",
-                            req.delay_ms,
-                            caller.min_timer_interval_ms()
-                        ));
-                    }
-                    state.ensure_owner_teardown(&caller)?;
-                    let timer_id = state.reserve(&caller)?;
+                let req: ScheduleTimerRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                if timer.scope().is_disposed() {
+                    return Err("timer scope has been disposed".to_owned());
+                }
+                caller.check_event_capability(&req.event_name)?;
+                let next_hops = caller.next_event_hops(&req.event_name)?;
+                if req.repeat && req.delay_ms < caller.min_timer_interval_ms() {
+                    return Err(format!(
+                        "timer interval {}ms is below minimum allowed {}ms",
+                        req.delay_ms,
+                        caller.min_timer_interval_ms()
+                    ));
+                }
+                state.ensure_owner_teardown(caller)?;
+                let timer_id = state.reserve(caller)?;
 
-                    let delay = Duration::from_millis(req.delay_ms);
-                    let handle = if req.repeat {
-                        let event_name = req.event_name;
-                        let event_payload = req.payload;
-                        timer.interval_cb(delay, move || {
-                            let envelope = WasmEventEnvelope {
-                                event_name: event_name.clone(),
-                                payload: event_payload.clone(),
-                                hops: next_hops,
-                            };
-                            let _ = ctx.events().emit::<WasmEvent>(&envelope);
-                        })
-                    } else {
-                        let state_cleanup = Arc::clone(&state);
-                        let event_name = req.event_name;
-                        let event_payload = req.payload;
-                        timer.timeout_cb(delay, move || {
-                            state_cleanup.remove_fired(timer_id);
-                            let envelope = WasmEventEnvelope {
-                                event_name,
-                                payload: event_payload,
-                                hops: next_hops,
-                            };
-                            let _ = ctx.events().emit::<WasmEvent>(&envelope);
-                        })
-                    };
-                    state.attach_handle(timer_id, handle);
-                    encode_postcard(&ScheduleTimerResponse { timer_id })
-                        .map_err(|err| err.to_string())
-                })
+                let delay = Duration::from_millis(req.delay_ms);
+                let handle = if req.repeat {
+                    let event_name = req.event_name;
+                    let event_payload = req.payload;
+                    let ctx = ctx.clone();
+                    timer.interval_cb(delay, move || {
+                        let envelope = WasmEventEnvelope {
+                            event_name: event_name.clone(),
+                            payload: event_payload.clone(),
+                            hops: next_hops,
+                        };
+                        let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                    })
+                } else {
+                    let state_cleanup = Arc::clone(&state);
+                    let event_name = req.event_name;
+                    let event_payload = req.payload;
+                    let ctx = ctx.clone();
+                    timer.timeout_cb(delay, move || {
+                        state_cleanup.remove_fired(timer_id);
+                        let envelope = WasmEventEnvelope {
+                            event_name,
+                            payload: event_payload,
+                            hops: next_hops,
+                        };
+                        let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                    })
+                };
+                state.attach_handle(timer_id, handle);
+                encode_postcard(&ScheduleTimerResponse { timer_id }).map_err(|err| err.to_string())
             }),
         );
     }
@@ -302,18 +297,13 @@ pub fn timer_rpc_service_with_global_limit(
         routes.insert(
             "cancel",
             Arc::new(move |caller, payload| {
-                let state = Arc::clone(&state);
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let req: CancelTimerRequest =
-                        decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    let cancelled = state.cancel_for_caller(&caller, req.timer_id)?;
-                    encode_postcard(&CancelTimerResponse { cancelled })
-                        .map_err(|err| err.to_string())
-                })
+                let req: CancelTimerRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let cancelled = state.cancel_for_caller(caller, req.timer_id)?;
+                encode_postcard(&CancelTimerResponse { cancelled }).map_err(|err| err.to_string())
             }),
         );
     }
 
-    build_context_routed_service(SERVICE_TIMER, routes)
+    build_sync_context_routed_service(SERVICE_TIMER, routes)
 }
