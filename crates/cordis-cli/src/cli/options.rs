@@ -265,7 +265,7 @@ pub(super) fn register_build_target_options(cmd: &CommandHandle) {
     .expect("--release option should register");
     cmd.option(
         "--target [target:string]",
-        "Rust compilation target triple for default cargo builds (defaults to wasm32-wasip2)",
+        "Compilation target triple for presets that accept a target (Rust, C/C++, Go/TinyGo; defaults to wasm32-wasip2)",
         OptionConfig::default(),
     )
     .expect("--target option should register");

@@ -115,6 +115,67 @@ pub struct EnvLoadOptions {
     pub no_env: bool,
 }
 
+/// Supported WebAssembly plugin build toolchain presets for `cordis build` and `cordis dev`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginToolchain {
+    /// Automatically detect the toolchain from project marker files in `source`.
+    Auto,
+    /// Rust (`cargo build --target <target>`).
+    Rust,
+    /// C (`clang --target=<target>` / `cmake` / `make`).
+    C,
+    /// C++ (`clang++ --target=<target>` / `cmake` / `make`).
+    Cpp,
+    /// Go / TinyGo (`tinygo build -target <target>`).
+    Go,
+    /// Python (`componentize-py`).
+    Python,
+    /// JavaScript (`jco componentize`).
+    Js,
+    /// TypeScript (`jco componentize`).
+    Ts,
+}
+
+impl PluginToolchain {
+    /// Parses a toolchain preset string (case-insensitive, zero regex).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "rust" | "rs" | "cargo" => Ok(Self::Rust),
+            "c" => Ok(Self::C),
+            "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
+            "go" | "tinygo" => Ok(Self::Go),
+            "python" | "py" => Ok(Self::Python),
+            "js" | "javascript" => Ok(Self::Js),
+            "ts" | "typescript" => Ok(Self::Ts),
+            other => Err(format!(
+                "unsupported plugin toolchain \"{other}\" (expected one of: auto, rust, c, cpp, go, python, js, ts)"
+            )),
+        }
+    }
+
+    /// Returns the canonical lowercase preset name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rust => "rust",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Go => "go",
+            Self::Python => "python",
+            Self::Js => "js",
+            Self::Ts => "ts",
+        }
+    }
+}
+
+impl fmt::Display for PluginToolchain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Declarative source-to-WASM build configuration for a single Cordis plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginBuildConfig {
@@ -123,19 +184,29 @@ pub struct PluginBuildConfig {
     pub id: Option<String>,
     /// Source crate or project directory to compile (relative to config directory or absolute).
     pub source: String,
+    /// Optional polyglot toolchain preset (`rust`, `c`, `cpp`, `go`, `python`, `js`, `ts`, `auto`).
+    /// When omitted or `auto` and `build` is empty, `cordis-cli` deterministically probes marker files.
+    #[serde(default)]
+    pub toolchain: Option<PluginToolchain>,
+    /// Optional ML-DSA-65 secret key path used to sign this plugin's `.wasm` output (`.wasm.sig`).
+    #[serde(default)]
+    pub sign_key: Option<String>,
     /// Additional watch paths (files or directories) relative to `source` or the config directory.
-    /// When empty, defaults to watching `source` for `.rs`, `Cargo.toml`, and `Cargo.lock`.
+    /// When empty, defaults to watching `source` using the active toolchain preset's O(1) watch set.
     #[serde(default)]
     pub watch: Vec<String>,
     /// Relative paths or glob patterns excluded from source watching for this plugin.
     #[serde(default)]
     pub watch_ignore: Vec<String>,
+    /// Additional directory component names excluded from source watching in O(1) via `HashSet`.
+    #[serde(default)]
+    pub ignore_dirs: Vec<String>,
     /// Additional file extensions (with or without leading `.`) that trigger plugin rebuilds.
     #[serde(default)]
     pub watch_extensions: Vec<String>,
     /// Optional explicit build command argument vector (`[program, arg1, ...]`).
     /// Executed directly via `tokio::process::Command` without shell interpolation.
-    /// When empty, defaults to `["cargo", "build", "--target", <target>]` (plus `--release` if enabled).
+    /// When empty, synthesized from `toolchain` (or auto-detected marker files).
     #[serde(default)]
     pub build: Vec<String>,
     /// Destination `.wasm` plugin artifact path (strictly `.wasm` only; native addons rejected).
@@ -159,6 +230,14 @@ impl PluginBuildConfig {
         validate_wasm_plugin_path(&self.output)?;
         if let Some(ref artifact) = self.artifact {
             validate_wasm_plugin_path(artifact)?;
+        }
+        if let Some(ref sign_key) = self.sign_key
+            && sign_key.trim().is_empty()
+        {
+            return Err(PluginPolicyError {
+                path: self.output.clone(),
+                reason: "plugin build `sign_key` path cannot be empty".to_string(),
+            });
         }
         if let Some(program) = self.build.first()
             && program.trim().is_empty()
@@ -291,6 +370,43 @@ fn collect_plugin_builds(
                     }
                 };
 
+                let toolchain = match value.get("toolchain") {
+                    None | Some(ConfigValue::Null) => None,
+                    Some(v) => {
+                        let Some(raw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            return Err(PluginBuildConfigError::InvalidField {
+                                entry: entry_label,
+                                message: "`toolchain` must be a non-empty preset string (auto, rust, c, cpp, go, python, js, ts)".to_string(),
+                            });
+                        };
+                        let parsed = PluginToolchain::parse(raw).map_err(|message| {
+                            PluginBuildConfigError::InvalidField {
+                                entry: entry_label.clone(),
+                                message,
+                            }
+                        })?;
+                        Some(parsed)
+                    }
+                };
+
+                let sign_key_raw = value
+                    .get("sign_key")
+                    .filter(|v| !matches!(v, ConfigValue::Null))
+                    .or_else(|| value.get("signKey"));
+                let sign_key = match sign_key_raw {
+                    None | Some(ConfigValue::Null) => None,
+                    Some(v) => {
+                        let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            return Err(PluginBuildConfigError::InvalidField {
+                                entry: entry_label,
+                                message: "`sign_key` must be a non-empty secret key path string"
+                                    .to_string(),
+                            });
+                        };
+                        Some(s.to_string())
+                    }
+                };
+
                 let watch = parse_non_empty_string_list(value.get("watch"), "watch", &entry_label)?;
                 let watch_ignore_raw = value
                     .get("watch_ignore")
@@ -298,6 +414,12 @@ fn collect_plugin_builds(
                     .or_else(|| value.get("watchIgnore"));
                 let watch_ignore =
                     parse_non_empty_string_list(watch_ignore_raw, "watch_ignore", &entry_label)?;
+                let ignore_dirs_raw = value
+                    .get("ignore_dirs")
+                    .filter(|v| !matches!(v, ConfigValue::Null))
+                    .or_else(|| value.get("ignoreDirs"));
+                let ignore_dirs =
+                    parse_non_empty_string_list(ignore_dirs_raw, "ignore_dirs", &entry_label)?;
                 let watch_extensions_raw = value
                     .get("watch_extensions")
                     .filter(|v| !matches!(v, ConfigValue::Null))
@@ -312,8 +434,11 @@ fn collect_plugin_builds(
                 let cfg = PluginBuildConfig {
                     id,
                     source,
+                    toolchain,
+                    sign_key,
                     watch,
                     watch_ignore,
+                    ignore_dirs,
                     watch_extensions,
                     build,
                     output,

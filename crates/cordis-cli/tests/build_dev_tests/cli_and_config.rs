@@ -263,8 +263,11 @@ fn extract_plugin_builds_validates_wasm_only_and_rejects_shell_strings() {
     cfg.plugin_builds.push(PluginBuildConfig {
         id: Some("native".to_string()),
         source: "./src".to_string(),
+        toolchain: None,
+        sign_key: None,
         watch: Vec::new(),
         watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
         watch_extensions: Vec::new(),
         build: Vec::new(),
         output: "./libnative.so".to_string(),
