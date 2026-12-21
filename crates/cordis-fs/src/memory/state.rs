@@ -217,7 +217,7 @@ impl MemoryState {
     }
 
     pub(super) fn collect_notifications(
-        &self,
+        &mut self,
         root: &str,
         names: &[String],
         is_directory: bool,
@@ -225,24 +225,10 @@ impl MemoryState {
         if self.subscription_count == 0 {
             return Vec::new();
         }
-        let Some(mut node) = self.watch_roots.get(root) else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        let mut cached_url: Option<Url> = None;
-        collect_node_matches(
-            &node.subscriptions,
-            root,
-            names,
-            is_directory,
-            &mut cached_url,
-            &mut out,
-        );
-        for seg in names {
-            let Some(child) = node.children.get(seg) else {
-                break;
-            };
-            node = child;
+        let mut dead = Vec::new();
+        if let Some(mut node) = self.watch_roots.get(root) {
+            let mut cached_url: Option<Url> = None;
             collect_node_matches(
                 &node.subscriptions,
                 root,
@@ -250,13 +236,32 @@ impl MemoryState {
                 is_directory,
                 &mut cached_url,
                 &mut out,
+                &mut dead,
             );
+            for seg in names {
+                let Some(child) = node.children.get(seg) else {
+                    break;
+                };
+                node = child;
+                collect_node_matches(
+                    &node.subscriptions,
+                    root,
+                    names,
+                    is_directory,
+                    &mut cached_url,
+                    &mut out,
+                    &mut dead,
+                );
+            }
+        }
+        for id in dead {
+            self.remove_subscription(id);
         }
         out
     }
 
     pub(super) fn collect_tree_notifications(
-        &self,
+        &mut self,
         root: &str,
         names: &[String],
         entry: &Entry,
@@ -265,27 +270,51 @@ impl MemoryState {
         if self.subscription_count == 0 {
             return;
         }
-        let Some(root_node) = self.watch_roots.get(root) else {
-            return;
-        };
-        let mut ancestors: Vec<&Subscription> = Vec::new();
-        let mut node = Some(root_node);
-        for seg in names {
-            let Some(curr) = node else {
-                break;
-            };
-            ancestors.extend(curr.subscriptions.iter());
-            node = curr.children.get(seg);
+        let mut dead = Vec::new();
+        if let Some(root_node) = self.watch_roots.get(root) {
+            let mut ancestors: Vec<(&Subscription, Arc<Watcher>)> = Vec::new();
+            let mut node = Some(root_node);
+            for seg in names {
+                let Some(curr) = node else {
+                    break;
+                };
+                push_live_subscriptions(&curr.subscriptions, &mut ancestors, &mut dead);
+                node = curr.children.get(seg);
+            }
+            if let Some(curr) = node {
+                push_live_subscriptions(&curr.subscriptions, &mut ancestors, &mut dead);
+            }
+            if !ancestors.is_empty() || node.is_some_and(|n| !n.children.is_empty()) {
+                let base_url = Url::parse(&format!("{root}/")).expect("valid root URL");
+                let mut path_buf = names.to_vec();
+                collect_tree_walk(
+                    &base_url,
+                    &mut path_buf,
+                    entry,
+                    &mut ancestors,
+                    node,
+                    out,
+                    &mut dead,
+                );
+            }
         }
-        if let Some(curr) = node {
-            ancestors.extend(curr.subscriptions.iter());
+        for id in dead {
+            self.remove_subscription(id);
         }
-        if ancestors.is_empty() && node.is_none_or(|n| n.children.is_empty()) {
-            return;
+    }
+}
+
+fn push_live_subscriptions<'a>(
+    subs: &'a [Subscription],
+    out: &mut Vec<(&'a Subscription, Arc<Watcher>)>,
+    dead: &mut Vec<u64>,
+) {
+    for sub in subs {
+        if let Some(watcher) = sub.watcher.upgrade() {
+            out.push((sub, watcher));
+        } else {
+            dead.push(sub.id);
         }
-        let base_url = Url::parse(&format!("{root}/")).expect("valid root URL");
-        let mut path_buf = names.to_vec();
-        collect_tree_walk(&base_url, &mut path_buf, entry, &mut ancestors, node, out);
     }
 }
 
@@ -308,8 +337,13 @@ fn collect_node_matches(
     is_directory: bool,
     cached_url: &mut Option<Url>,
     out: &mut Vec<(Arc<Watcher>, Url)>,
+    dead: &mut Vec<u64>,
 ) {
     for sub in subs {
+        let Some(watcher) = sub.watcher.upgrade() else {
+            dead.push(sub.id);
+            continue;
+        };
         if !subscription_matches(sub, names, is_directory) {
             continue;
         }
@@ -317,7 +351,7 @@ fn collect_node_matches(
             let base = Url::parse(&format!("{root}/")).expect("valid root URL");
             resolve_path(names.to_vec(), Some(&base)).expect("valid entry URL")
         });
-        out.push((Arc::clone(&sub.watcher), url.clone()));
+        out.push((watcher, url.clone()));
     }
 }
 
@@ -325,21 +359,22 @@ fn collect_tree_walk<'a>(
     base_url: &Url,
     path_buf: &mut Vec<String>,
     entry: &Entry,
-    ancestors: &mut Vec<&'a Subscription>,
+    ancestors: &mut Vec<(&'a Subscription, Arc<Watcher>)>,
     node: Option<&'a WatchTrieNode>,
     out: &mut Vec<(Arc<Watcher>, Url)>,
+    dead: &mut Vec<u64>,
 ) {
     match entry {
         Entry::File(_) => {
             let mut cached_url: Option<Url> = None;
-            for sub in ancestors.iter() {
+            for (sub, watcher) in ancestors.iter() {
                 if !subscription_matches(sub, path_buf, false) {
                     continue;
                 }
                 let url = cached_url.get_or_insert_with(|| {
                     resolve_path(path_buf.clone(), Some(base_url)).expect("valid entry URL")
                 });
-                out.push((Arc::clone(&sub.watcher), url.clone()));
+                out.push((Arc::clone(watcher), url.clone()));
             }
         }
         Entry::Directory(dir) => {
@@ -354,9 +389,9 @@ fn collect_tree_walk<'a>(
                 path_buf.push(name.clone());
                 let prev_len = ancestors.len();
                 if let Some(cn) = child_node {
-                    ancestors.extend(cn.subscriptions.iter());
+                    push_live_subscriptions(&cn.subscriptions, ancestors, dead);
                 }
-                collect_tree_walk(base_url, path_buf, child, ancestors, child_node, out);
+                collect_tree_walk(base_url, path_buf, child, ancestors, child_node, out, dead);
                 ancestors.truncate(prev_len);
                 path_buf.pop();
             }

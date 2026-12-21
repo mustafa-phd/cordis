@@ -231,3 +231,91 @@ async fn prefix_trie_watchers_delivery_disposal_and_rename() {
     assert!(state.watch_roots.is_empty());
     assert!(state.subscription_paths.is_empty());
 }
+
+#[tokio::test]
+async fn dropping_memory_watcher_without_dispose_frees_state_and_prunes_trie() {
+    let mem = Arc::new(MemoryFs::new());
+    let tree = BTreeMap::from([
+        ("dir/a.txt".to_owned(), MemoryTree::text("a")),
+        ("src/b.txt".to_owned(), MemoryTree::text("b")),
+        ("dst/".to_owned(), MemoryTree::empty_dir()),
+    ]);
+    mem.populate("memory:", &tree).unwrap();
+
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>)
+        .unwrap()
+        .detach();
+
+    // 1. Dropping Arc<Watcher> without calling dispose() breaks the cycle and cleans the trie.
+    let watcher = fs.watch("memory:///dir/", WatchOptions::default()).unwrap();
+    let weak_watcher = Arc::downgrade(&watcher);
+    {
+        let state = read(&mem.state);
+        assert_eq!(state.subscription_count, 1);
+        assert!(!state.watch_roots.is_empty());
+        assert!(!state.subscription_paths.is_empty());
+    }
+    drop(watcher);
+    assert!(
+        weak_watcher.upgrade().is_none(),
+        "Watcher must not be kept alive by MemoryState"
+    );
+    {
+        let state = read(&mem.state);
+        assert_eq!(state.subscription_count, 0);
+        assert!(state.watch_roots.is_empty());
+        assert!(state.subscription_paths.is_empty());
+    }
+
+    // 2. Dead weak subscriptions whose disposer never ran are pruned by collect_notifications.
+    let raw_watcher = Arc::new(crate::Watcher::new(
+        Url::parse("memory:///dir/").unwrap(),
+        WatchOptions::default(),
+    ));
+    let _orphan_disposer = mem.watch(Arc::clone(&raw_watcher)).unwrap();
+    let weak_raw = Arc::downgrade(&raw_watcher);
+    drop(raw_watcher);
+    assert!(weak_raw.upgrade().is_none());
+    assert_eq!(read(&mem.state).subscription_count, 1);
+
+    fs.file("dir/a.txt")
+        .unwrap()
+        .write("updated", WriteOptions::default())
+        .await
+        .unwrap();
+    {
+        let state = read(&mem.state);
+        assert_eq!(state.subscription_count, 0);
+        assert!(state.watch_roots.is_empty());
+        assert!(state.subscription_paths.is_empty());
+    }
+
+    // 3. Dead weak subscriptions are also pruned by collect_tree_notifications on rename.
+    let raw_tree_watcher = Arc::new(crate::Watcher::new(
+        Url::parse("memory:///dst/").unwrap(),
+        WatchOptions::default(),
+    ));
+    let _orphan_tree_disposer = mem.watch(Arc::clone(&raw_tree_watcher)).unwrap();
+    drop(raw_tree_watcher);
+    assert_eq!(read(&mem.state).subscription_count, 1);
+
+    fs.rename("src", "dst").await.unwrap();
+    {
+        let state = read(&mem.state);
+        assert_eq!(state.subscription_count, 0);
+        assert!(state.watch_roots.is_empty());
+        assert!(state.subscription_paths.is_empty());
+    }
+
+    // 4. Dropping MemoryFs before Watcher::dispose() frees MemoryState and disposes cleanly.
+    let live_watcher = fs.watch("memory:///dst/", WatchOptions::default()).unwrap();
+    let weak_state = Arc::downgrade(&mem.state);
+    drop(mem);
+    drop(fs);
+    assert!(
+        weak_state.upgrade().is_none(),
+        "MemoryState must not be kept alive by Watcher disposer"
+    );
+    live_watcher.dispose();
+}

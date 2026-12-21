@@ -620,17 +620,19 @@ impl FsProvider for MemoryFs {
             state.next_sub_id += 1;
             state.add_subscription(Subscription {
                 id,
-                watcher: Arc::clone(&watcher),
+                watcher: Arc::downgrade(&watcher),
                 location,
                 keep,
             });
             id
         };
         watcher.emit_ready();
-        let state = Arc::clone(&self.state);
+        let state = Arc::downgrade(&self.state);
         Ok(Box::new(move || {
-            let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
-            guard.remove_subscription(sub_id);
+            if let Some(state) = state.upgrade() {
+                let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
+                guard.remove_subscription(sub_id);
+            }
         }))
     }
 }
