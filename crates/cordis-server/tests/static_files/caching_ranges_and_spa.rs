@@ -7,7 +7,7 @@ async fn static_46_default_caching_headers() {
     let res = env.get("/hello.html").await;
     assert_eq!(res.status, 200);
     let etag = res.headers.get("etag").unwrap().to_owned();
-    assert!(etag.starts_with("W/\"") && etag.ends_with('"'));
+    assert!(etag.starts_with('"') && etag.ends_with('"') && !etag.starts_with("W/\""));
     let lm = res.headers.get("last-modified").unwrap();
     assert!(httpdate::parse_http_date(lm).is_ok());
     assert_eq!(res.headers.get("cache-control"), Some("public, max-age=0"));
@@ -71,13 +71,13 @@ impl FsProvider for NoVersionFs {
 }
 
 #[tokio::test]
-async fn static_48_weak_etag_from_size_and_mtime_when_version_absent() {
+async fn static_48_strong_and_weak_etag_from_size_and_mtime_when_version_absent() {
     let provider = Arc::new(NoVersionFs(build_memory_fs(default_site())));
     let env = TestEnv::with_provider(StaticConfig::new("memory:///site/"), provider, None).await;
     let res = env.get("/hello.html").await;
     assert_eq!(res.status, 200);
     let etag = res.headers.get("etag").unwrap().to_owned();
-    assert!(etag.starts_with("W/\"") && etag.contains('-') && etag.ends_with('"'));
+    assert!(etag.starts_with('"') && etag.contains('-') && etag.ends_with('"'));
 
     let r304 = env
         .req("GET", "/hello.html", &[("if-none-match", &etag)])
@@ -85,6 +85,20 @@ async fn static_48_weak_etag_from_size_and_mtime_when_version_absent() {
     assert_eq!(r304.status, 304);
     assert_eq!(r304.text().await.unwrap(), "");
     env.dispose().await;
+
+    let provider_weak = Arc::new(NoVersionFs(build_memory_fs(default_site())));
+    let mut weak_cfg = StaticConfig::new("memory:///site/");
+    weak_cfg.strong_etag = false;
+    let env_weak = TestEnv::with_provider(weak_cfg, provider_weak, None).await;
+    let res_weak = env_weak.get("/hello.html").await;
+    assert_eq!(res_weak.status, 200);
+    let weak_etag = res_weak.headers.get("etag").unwrap().to_owned();
+    assert!(weak_etag.starts_with("W/\"") && weak_etag.contains('-') && weak_etag.ends_with('"'));
+    let r304_weak = env_weak
+        .req("GET", "/hello.html", &[("if-none-match", &weak_etag)])
+        .await;
+    assert_eq!(r304_weak.status, 304);
+    env_weak.dispose().await;
 }
 
 struct CountingFs {
@@ -126,9 +140,9 @@ async fn static_49_304_not_modified_zero_reads() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     let etag = first.headers.get("etag").unwrap().to_owned();
     let lm = first.headers.get("last-modified").unwrap().to_owned();
-    let strong = etag.strip_prefix("W/").unwrap().to_owned();
+    let weak = format!("W/{etag}");
 
-    // Weak match
+    // Strong match
     reads.store(0, Ordering::SeqCst);
     let r = env
         .req("GET", "/hello.html", &[("if-none-match", &etag)])
@@ -139,9 +153,17 @@ async fn static_49_304_not_modified_zero_reads() {
     assert_eq!(r.headers.get("cache-control"), Some("public, max-age=60"));
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
+    // Weak If-None-Match against strong ETag still matches per RFC 9110 Section 13.1.2
+    reads.store(0, Ordering::SeqCst);
+    let r_weak = env
+        .req("GET", "/hello.html", &[("if-none-match", &weak)])
+        .await;
+    assert_eq!(r_weak.status, 304);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
     // Comma-separated list with strong ETag
     reads.store(0, Ordering::SeqCst);
-    let list = format!("\"other\", {strong}");
+    let list = format!("\"other\", {etag}");
     let r = env
         .req("GET", "/hello.html", &[("if-none-match", &list)])
         .await;
@@ -288,6 +310,239 @@ async fn static_52_fallback_200_for_multi_range_other_unit_or_disabled() {
     assert_eq!(disabled.headers.get("accept-ranges"), None);
     assert_eq!(disabled.text().await.unwrap(), "0123456789abcdef");
     env2.dispose().await;
+}
+
+#[tokio::test]
+async fn static_52b_if_range_strong_etag_http_date_weak_malformed_and_head() {
+    let mut files = BTreeMap::new();
+    files.insert("data.txt".to_owned(), MemoryTree::text("0123456789abcdef"));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(CountingFs {
+        inner: build_memory_fs(files.clone()),
+        reads: Arc::clone(&reads),
+    });
+    let env = TestEnv::with_provider(StaticConfig::new("memory:///site/"), provider, None).await;
+
+    let initial = env.get("/data.txt").await;
+    assert_eq!(initial.status, 200);
+    let etag = initial.headers.get("etag").unwrap().to_owned();
+    let lm = initial.headers.get("last-modified").unwrap().to_owned();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+    // Matching strong ETag -> 206 Partial Content (GET + HEAD).
+    let r_etag_ok = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", &etag)],
+        )
+        .await;
+    assert_eq!(r_etag_ok.status, 206);
+    assert_eq!(r_etag_ok.headers.get("content-range"), Some("bytes 2-5/16"));
+    assert_eq!(r_etag_ok.headers.get("content-length"), Some("4"));
+    assert_eq!(r_etag_ok.headers.get("etag"), Some(etag.as_str()));
+    assert_eq!(r_etag_ok.text().await.unwrap(), "2345");
+
+    reads.store(0, Ordering::SeqCst);
+    let h_etag_ok = env
+        .req(
+            "HEAD",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", &etag)],
+        )
+        .await;
+    assert_eq!(h_etag_ok.status, 206);
+    assert_eq!(h_etag_ok.headers.get("content-range"), Some("bytes 2-5/16"));
+    assert_eq!(h_etag_ok.headers.get("content-length"), Some("4"));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // Stale strong ETag -> 200 OK full representation (GET + HEAD).
+    let r_etag_stale = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", "\"stale\"")],
+        )
+        .await;
+    assert_eq!(r_etag_stale.status, 200);
+    assert_eq!(r_etag_stale.headers.get("content-range"), None);
+    assert_eq!(r_etag_stale.headers.get("content-length"), Some("16"));
+    assert_eq!(r_etag_stale.text().await.unwrap(), "0123456789abcdef");
+
+    reads.store(0, Ordering::SeqCst);
+    let h_etag_stale = env
+        .req(
+            "HEAD",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", "\"stale\"")],
+        )
+        .await;
+    assert_eq!(h_etag_stale.status, 200);
+    assert_eq!(h_etag_stale.headers.get("content-range"), None);
+    assert_eq!(h_etag_stale.headers.get("content-length"), Some("16"));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // Weak ETag in If-Range header -> 200 OK even when opaque tag matches.
+    let weak_etag = format!("W/{etag}");
+    let r_weak_hdr = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", &weak_etag)],
+        )
+        .await;
+    assert_eq!(r_weak_hdr.status, 200);
+    assert_eq!(r_weak_hdr.headers.get("content-range"), None);
+    assert_eq!(r_weak_hdr.text().await.unwrap(), "0123456789abcdef");
+
+    // Exact Last-Modified HTTP-date -> 206 Partial Content (GET + HEAD).
+    let r_date_ok = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", &lm)],
+        )
+        .await;
+    assert_eq!(r_date_ok.status, 206);
+    assert_eq!(r_date_ok.headers.get("content-range"), Some("bytes 2-5/16"));
+    assert_eq!(r_date_ok.text().await.unwrap(), "2345");
+
+    reads.store(0, Ordering::SeqCst);
+    let h_date_ok = env
+        .req(
+            "HEAD",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", &lm)],
+        )
+        .await;
+    assert_eq!(h_date_ok.status, 206);
+    assert_eq!(h_date_ok.headers.get("content-range"), Some("bytes 2-5/16"));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // Stale HTTP-date -> 200 OK.
+    let r_date_stale = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[
+                ("range", "bytes=2-5"),
+                ("if-range", "Thu, 01 Jan 1970 00:00:00 GMT"),
+            ],
+        )
+        .await;
+    assert_eq!(r_date_stale.status, 200);
+    assert_eq!(r_date_stale.headers.get("content-range"), None);
+    assert_eq!(r_date_stale.text().await.unwrap(), "0123456789abcdef");
+
+    // Malformed If-Range -> 200 OK.
+    let r_malformed = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[
+                ("range", "bytes=2-5"),
+                ("if-range", "not-a-valid-validator"),
+            ],
+        )
+        .await;
+    assert_eq!(r_malformed.status, 200);
+    assert_eq!(r_malformed.headers.get("content-range"), None);
+    assert_eq!(r_malformed.text().await.unwrap(), "0123456789abcdef");
+
+    // Stale, weak, or malformed If-Range overrides unsatisfiable Range (200 instead of 416).
+    for bad_if_range in [
+        "\"stale\"",
+        weak_etag.as_str(),
+        "Thu, 01 Jan 1970 00:00:00 GMT",
+        "not-a-valid-validator",
+    ] {
+        let r_override = env
+            .req(
+                "GET",
+                "/data.txt",
+                &[("range", "bytes=16-20"), ("if-range", bad_if_range)],
+            )
+            .await;
+        assert_eq!(r_override.status, 200, "if-range={bad_if_range}");
+        assert_eq!(r_override.headers.get("content-range"), None);
+        assert_eq!(r_override.text().await.unwrap(), "0123456789abcdef");
+    }
+
+    // Matching If-Range with unsatisfiable Range still returns 416 with zero reads.
+    reads.store(0, Ordering::SeqCst);
+    let r_416 = env
+        .req(
+            "GET",
+            "/data.txt",
+            &[("range", "bytes=16-20"), ("if-range", &etag)],
+        )
+        .await;
+    assert_eq!(r_416.status, 416);
+    assert_eq!(r_416.headers.get("content-range"), Some("bytes */16"));
+    assert_eq!(r_416.headers.get("etag"), Some(etag.as_str()));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    env.dispose().await;
+
+    // strong_etag = false emits weak W/"..." ETags and rejects ETag If-Range while still
+    // allowing If-None-Match 304 and Last-Modified If-Range 206.
+    let mut weak_cfg = StaticConfig::new("memory:///site/");
+    weak_cfg.strong_etag = false;
+    let env_weak = TestEnv::setup_files(weak_cfg, files).await;
+
+    let first_weak = env_weak.get("/data.txt").await;
+    assert_eq!(first_weak.status, 200);
+    let server_weak_etag = first_weak.headers.get("etag").unwrap().to_owned();
+    let server_lm = first_weak.headers.get("last-modified").unwrap().to_owned();
+    assert!(server_weak_etag.starts_with("W/\"") && server_weak_etag.ends_with('"'));
+    let stripped_strong = server_weak_etag.strip_prefix("W/").unwrap().to_owned();
+
+    // Weak ETag in If-Range -> 200 OK.
+    let r_weak_if_range = env_weak
+        .req(
+            "GET",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", &server_weak_etag)],
+        )
+        .await;
+    assert_eq!(r_weak_if_range.status, 200);
+    assert_eq!(r_weak_if_range.headers.get("content-range"), None);
+    assert_eq!(r_weak_if_range.text().await.unwrap(), "0123456789abcdef");
+
+    // Strong ETag in If-Range against weak server ETag -> 200 OK.
+    let r_strong_vs_weak = env_weak
+        .req(
+            "GET",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", &stripped_strong)],
+        )
+        .await;
+    assert_eq!(r_strong_vs_weak.status, 200);
+    assert_eq!(r_strong_vs_weak.headers.get("content-range"), None);
+    assert_eq!(r_strong_vs_weak.text().await.unwrap(), "0123456789abcdef");
+
+    // If-None-Match with weak ETag still returns 304.
+    let r_weak_304 = env_weak
+        .req("GET", "/data.txt", &[("if-none-match", &server_weak_etag)])
+        .await;
+    assert_eq!(r_weak_304.status, 304);
+
+    // Matching Last-Modified in If-Range still returns 206 even when strong_etag = false.
+    let r_weak_date_206 = env_weak
+        .req(
+            "GET",
+            "/data.txt",
+            &[("range", "bytes=2-5"), ("if-range", &server_lm)],
+        )
+        .await;
+    assert_eq!(r_weak_date_206.status, 206);
+    assert_eq!(
+        r_weak_date_206.headers.get("content-range"),
+        Some("bytes 2-5/16")
+    );
+    assert_eq!(r_weak_date_206.text().await.unwrap(), "2345");
+
+    env_weak.dispose().await;
 }
 
 // ============================================================================

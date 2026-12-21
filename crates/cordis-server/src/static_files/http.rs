@@ -1,6 +1,6 @@
 //! Zero-regex HTTP helpers for `cordis_server::static_files`: path normalization, safe redirect
-//! Location building, weak ETags, RFC 9110 conditional freshness, single byte-range parsing,
-//! and SPA route eligibility.
+//! Location building, strong/weak ETags, RFC 9110 conditional freshness and `If-Range` validation,
+//! single byte-range parsing, and SPA route eligibility.
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -110,23 +110,30 @@ pub fn fs_error_status(error: Option<&FsError>) -> (u16, &'static str) {
     }
 }
 
-/// Computes a weak `ETag` from `Stats.version` when available, or from `size` and `mtime_ms`.
+/// Computes a strong `ETag` from `Stats.version` when available, or from `size` and `mtime_ms`.
 pub fn compute_etag(stats: &Stats) -> String {
     compute_etag_with_encoding(stats, None)
 }
 
-/// Computes a weak `ETag`, optionally suffixed with a content encoding (e.g. `br`, `gzip`)
+/// Computes a strong `ETag`, optionally suffixed with a content encoding (e.g. `br`, `gzip`)
 /// so precompressed representations carry encoding-distinct ETags per RFC 9110.
 pub fn compute_etag_with_encoding(stats: &Stats, encoding: Option<&str>) -> String {
+    compute_etag_with_options(stats, encoding, true)
+}
+
+/// Computes an `ETag` with explicit strength (`strong = true` emits `"..."`; `strong = false`
+/// emits weak `W/"..."`), optionally suffixed with a content encoding (e.g. `br`, `gzip`).
+pub fn compute_etag_with_options(stats: &Stats, encoding: Option<&str>, strong: bool) -> String {
     let base = if let Some(version) = &stats.version {
         encode_uri_component(version)
     } else {
         let mtime_ms = stats.mtime_ms.max(0) as u64;
         format!("{:x}-{:x}", stats.size, mtime_ms)
     };
+    let prefix = if strong { "" } else { "W/" };
     match encoding {
-        Some(enc) if !enc.is_empty() => format!("W/\"{base}-{enc}\""),
-        _ => format!("W/\"{base}\""),
+        Some(enc) if !enc.is_empty() => format!("{prefix}\"{base}-{enc}\""),
+        _ => format!("{prefix}\"{base}\""),
     }
 }
 
@@ -176,6 +183,53 @@ pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>
     }
 
     false
+}
+
+/// Evaluates `If-Range` per RFC 9110 Section 13.1.5.
+///
+/// Returns `true` if the request has no `If-Range` header or if the validator matches:
+/// - Entity-tags require strong comparison: weak tags (`W/"..."`) are rejected and strong tags
+///   must match the representation's strong `ETag` byte-for-byte.
+/// - HTTP-dates are parsed via `httpdate::parse_http_date` and require exact one-second equality
+///   with `mtime_ms`.
+/// - Malformed or unparseable values return `false` so the caller ignores `Range` and serves
+///   `200 OK`.
+pub fn if_range_matches(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
+    let Some(if_range) = req_headers.get_cow("if-range") else {
+        return true;
+    };
+    let trimmed = if_range.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return false;
+    }
+    if trimmed.starts_with('"') {
+        let Some(etag) = etag else {
+            return false;
+        };
+        let etag = etag.trim();
+        return trimmed.len() >= 2
+            && trimmed.ends_with('"')
+            && etag.len() >= 2
+            && etag.starts_with('"')
+            && etag.ends_with('"')
+            && trimmed == etag;
+    }
+    let Some(mtime_ms) = mtime_ms else {
+        return false;
+    };
+    if mtime_ms < 0 {
+        return false;
+    }
+    let Ok(if_range_time) = httpdate::parse_http_date(trimmed) else {
+        return false;
+    };
+    let Ok(if_range_dur) = if_range_time.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    if_range_dur.as_secs() == (mtime_ms as u64) / 1000
 }
 
 /// Hand-written scanner for `(?:W/)?"[^"]*"` tokens in an `If-None-Match` header.
@@ -364,5 +418,97 @@ mod tests {
         let not_found = FsError::new(FsErrorCode::NotFound, None, "missing");
         assert_eq!(fs_error_status(Some(&not_found)), (404, "Not Found"));
         assert_eq!(fs_error_status(None), (404, "Not Found"));
+    }
+
+    #[test]
+    fn compute_etag_supports_strong_default_and_weak_opt_in() {
+        let stats = cordis_fs::Stats {
+            entry_type: cordis_fs::EntryType::File,
+            size: 128,
+            mtime_ms: 1_700_000_000_000,
+            mode: None,
+            ino: None,
+            dev: None,
+            version: None,
+        };
+        let strong = compute_etag(&stats);
+        assert!(strong.starts_with('"') && strong.ends_with('"'));
+        assert!(!strong.starts_with("W/"));
+
+        let strong_br = compute_etag_with_encoding(&stats, Some("br"));
+        assert!(strong_br.starts_with('"') && strong_br.ends_with("-br\""));
+
+        let weak = compute_etag_with_options(&stats, None, false);
+        assert_eq!(weak, format!("W/{strong}"));
+
+        let weak_gz = compute_etag_with_options(&stats, Some("gzip"), false);
+        assert!(weak_gz.starts_with("W/\"") && weak_gz.ends_with("-gzip\""));
+    }
+
+    #[test]
+    fn is_fresh_uses_weak_comparison_for_strong_and_weak_etags() {
+        let mut h_weak = Headers::new();
+        h_weak.set("if-none-match", "W/\"abc\"");
+        assert!(is_fresh(&h_weak, Some("\"abc\""), None));
+        assert!(is_fresh(&h_weak, Some("W/\"abc\""), None));
+
+        let mut h_strong = Headers::new();
+        h_strong.set("if-none-match", "\"abc\"");
+        assert!(is_fresh(&h_strong, Some("\"abc\""), None));
+        assert!(is_fresh(&h_strong, Some("W/\"abc\""), None));
+    }
+
+    #[test]
+    fn if_range_matches_validates_strong_etags_and_exact_http_dates() {
+        let mtime_ms = 1_700_000_000_456;
+        let lm = format_http_date(mtime_ms).unwrap();
+        let earlier = format_http_date(mtime_ms - 1_000).unwrap();
+        let later = format_http_date(mtime_ms + 1_000).unwrap();
+
+        // Absent If-Range always matches.
+        let empty = Headers::new();
+        assert!(if_range_matches(&empty, Some("\"v1\""), Some(mtime_ms)));
+        assert!(if_range_matches(&empty, None, None));
+
+        // Exact strong ETag match.
+        let mut h = Headers::new();
+        h.set("if-range", "\"v1\"");
+        assert!(if_range_matches(&h, Some("\"v1\""), Some(mtime_ms)));
+        assert!(!if_range_matches(&h, Some("\"v2\""), Some(mtime_ms)));
+        assert!(!if_range_matches(&h, Some("W/\"v1\""), Some(mtime_ms)));
+        assert!(!if_range_matches(&h, None, Some(mtime_ms)));
+
+        // Weak If-Range is always rejected per RFC 9110 Section 13.1.5.
+        for weak in ["W/\"v1\"", "w/\"v1\""] {
+            let mut hw = Headers::new();
+            hw.set("if-range", weak);
+            assert!(!if_range_matches(&hw, Some("\"v1\""), Some(mtime_ms)));
+            assert!(!if_range_matches(&hw, Some("W/\"v1\""), Some(mtime_ms)));
+        }
+
+        // Exact HTTP-date match (one-second precision).
+        let mut hd = Headers::new();
+        hd.set("if-range", &lm);
+        assert!(if_range_matches(&hd, Some("\"v1\""), Some(mtime_ms)));
+        assert!(if_range_matches(&hd, Some("W/\"v1\""), Some(mtime_ms)));
+        assert!(!if_range_matches(&hd, Some("\"v1\""), None));
+        assert!(!if_range_matches(&hd, Some("\"v1\""), Some(-1)));
+
+        // Stale or future HTTP-dates do not match.
+        for other_date in [earlier, later] {
+            let mut h_other = Headers::new();
+            h_other.set("if-range", &other_date);
+            assert!(!if_range_matches(&h_other, Some("\"v1\""), Some(mtime_ms)));
+        }
+
+        // Malformed values return false.
+        for bad in ["", "   ", "\"", "\"v1", "\"v1\", \"v2\"", "not-a-date"] {
+            let mut hb = Headers::new();
+            hb.set("if-range", bad);
+            assert!(
+                !if_range_matches(&hb, Some("\"v1\""), Some(mtime_ms)),
+                "expected false for bad If-Range={bad:?}"
+            );
+        }
     }
 }

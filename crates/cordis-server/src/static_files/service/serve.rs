@@ -18,8 +18,8 @@ use super::super::config::{Disposition, StaticConfig};
 use super::super::glob::GlobMatcher;
 use super::super::http::{
     ParsedRange, build_cache_control, build_redirect_location, collapse_slashes,
-    compute_etag_with_encoding, decode_uri_component, encode_uri_component, format_http_date,
-    fs_error_status, is_fresh, is_spa_route, parse_range,
+    compute_etag_with_options, decode_uri_component, encode_uri_component, format_http_date,
+    fs_error_status, if_range_matches, is_fresh, is_spa_route, parse_range,
 };
 use super::super::mime::{MAX_PROBE_BYTES, content_type, create_replay_stream, probe_stream_mime};
 use super::types::{
@@ -120,9 +120,15 @@ impl StaticState {
                 None => (url, stats, None),
             };
 
+        let mut etag: Option<String> = None;
+        let mut mtime_opt: Option<i64> = None;
         if options.cache {
-            let etag = if self.config.etag {
-                Some(compute_etag_with_encoding(serve_stats, content_encoding))
+            etag = if self.config.etag {
+                Some(compute_etag_with_options(
+                    serve_stats,
+                    content_encoding,
+                    self.config.strong_etag,
+                ))
             } else {
                 None
             };
@@ -134,16 +140,16 @@ impl StaticState {
             if let Some(cc) = &self.cache_control_header {
                 headers.push(("cache-control", Cow::Owned(cc.clone())));
             }
-            let mtime_opt = if self.config.last_modified {
+            mtime_opt = if self.config.last_modified {
                 Some(serve_stats.mtime_ms)
             } else {
                 None
             };
             let fresh = req.with_headers(|h| is_fresh(h, etag.as_deref(), mtime_opt));
-            if let Some(e) = etag {
-                headers.push(("etag", Cow::Owned(e)));
-            }
             if fresh {
+                if let Some(e) = etag {
+                    headers.push(("etag", Cow::Owned(e)));
+                }
                 apply_headers(res, headers);
                 res.set_status(304);
                 res.set_status_text("Not Modified");
@@ -156,9 +162,15 @@ impl StaticState {
         if options.range && self.config.accept_ranges {
             headers.push(("accept-ranges", Cow::Borrowed("bytes")));
             let parsed_range = req.with_headers(|h| {
+                if !if_range_matches(h, etag.as_deref(), mtime_opt) {
+                    return None;
+                }
                 h.get_cow("range")
                     .map(|range_header| parse_range(&range_header, serve_stats.size))
             });
+            if let Some(e) = etag.take() {
+                headers.push(("etag", Cow::Owned(e)));
+            }
             if let Some(parsed) = parsed_range {
                 match parsed {
                     ParsedRange::Unsatisfiable => {
@@ -178,6 +190,8 @@ impl StaticState {
                     ParsedRange::Ignore => {}
                 }
             }
+        } else if let Some(e) = etag {
+            headers.push(("etag", Cow::Owned(e)));
         }
 
         let content_length = match byte_range {
