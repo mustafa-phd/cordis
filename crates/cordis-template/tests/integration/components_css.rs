@@ -470,3 +470,304 @@ async fn suspense_fallback_isolates_emitted_styles_and_propagates_errors() {
         "unexpected stream error: {stream_err}"
     );
 }
+
+#[tokio::test]
+async fn async_slots_separated_by_static_html_execute_concurrently_in_exact_document_order() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::{Barrier, oneshot};
+
+    let compiler = TemplateCompiler::new();
+    let layout = compiler
+        .compile(
+            "<main><header>H</header><slot name=\"s1\" /><p>mid1</p><slot name=\"s2\" /><p>mid2</p><slot name=\"s3\" /><p>mid3</p><slot name=\"s4\" /><footer>F</footer></main>",
+        )
+        .expect("compile layout");
+
+    let make_ctx = || {
+        let barrier = Arc::new(Barrier::new(4));
+        let (tx4, rx4) = oneshot::channel::<()>();
+        let (tx3, rx3) = oneshot::channel::<()>();
+        let (tx2, rx2) = oneshot::channel::<()>();
+
+        let tx4 = Arc::new(Mutex::new(Some(tx4)));
+        let rx4 = Arc::new(Mutex::new(Some(rx4)));
+        let tx3 = Arc::new(Mutex::new(Some(tx3)));
+        let rx3 = Arc::new(Mutex::new(Some(rx3)));
+        let tx2 = Arc::new(Mutex::new(Some(tx2)));
+        let rx2 = Arc::new(Mutex::new(Some(rx2)));
+
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let b3 = Arc::clone(&barrier);
+        let b4 = Arc::clone(&barrier);
+
+        RenderContext::new()
+            .with_async_slot("s1", move || {
+                let b = Arc::clone(&b1);
+                let rx = rx2.lock().unwrap().take().expect("rx2");
+                async move {
+                    b.wait().await;
+                    let _ = rx.await;
+                    Ok("<span>S1</span>".to_owned())
+                }
+            })
+            .with_async_slot("s2", move || {
+                let b = Arc::clone(&b2);
+                let rx = rx3.lock().unwrap().take().expect("rx3");
+                let tx = tx2.lock().unwrap().take().expect("tx2");
+                async move {
+                    b.wait().await;
+                    let _ = rx.await;
+                    let _ = tx.send(());
+                    Ok("<span>S2</span>".to_owned())
+                }
+            })
+            .with_async_slot("s3", move || {
+                let b = Arc::clone(&b3);
+                let rx = rx4.lock().unwrap().take().expect("rx4");
+                let tx = tx3.lock().unwrap().take().expect("tx3");
+                async move {
+                    b.wait().await;
+                    let _ = rx.await;
+                    let _ = tx.send(());
+                    Ok("<span>S3</span>".to_owned())
+                }
+            })
+            .with_async_slot("s4", move || {
+                let b = Arc::clone(&b4);
+                let tx = tx4.lock().unwrap().take().expect("tx4");
+                async move {
+                    b.wait().await;
+                    let _ = tx.send(());
+                    Ok("<span>S4</span>".to_owned())
+                }
+            })
+    };
+
+    // 1. Streaming render: leading ready chunk flushes immediately, all 4 slots pass the shared
+    // barrier concurrently, and chunks arrive in exact document order despite reverse completion.
+    let mut stream = render_stream(&layout, &HashMap::new(), &make_ctx()).expect("stream");
+    let first_chunk = stream
+        .next()
+        .await
+        .expect("leading chunk")
+        .expect("leading chunk ok");
+    assert_eq!(first_chunk, "<main><header>H</header>");
+
+    let mut chunks = vec![first_chunk];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = stream.next().await {
+            chunks.push(chunk.expect("stream chunk"));
+        }
+    })
+    .await
+    .expect("concurrent async slots across static HTML must not serialize or deadlock");
+
+    assert_eq!(
+        chunks,
+        vec![
+            "<main><header>H</header>",
+            "<span>S1</span>",
+            "<p>mid1</p>",
+            "<span>S2</span>",
+            "<p>mid2</p>",
+            "<span>S3</span>",
+            "<p>mid3</p>",
+            "<span>S4</span>",
+            "<footer>F</footer></main>",
+        ]
+    );
+
+    // 2. Buffered async render also drives all 4 slots concurrently and matches document order.
+    let buffered = tokio::time::timeout(
+        Duration::from_secs(2),
+        render_to_string_async(&layout, &HashMap::new(), &make_ctx()),
+    )
+    .await
+    .expect("render_to_string_async must drive independent slots concurrently")
+    .expect("buffered ok");
+
+    assert_eq!(buffered, chunks.concat());
+}
+
+#[tokio::test]
+async fn async_slot_error_modes_strict_and_fallback_across_static_html() {
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    let compiler = TemplateCompiler::new();
+    let layout = compiler
+        .compile("<div><slot name=\"s1\" />|<slot name=\"s2\" />|<slot name=\"s3\" /></div>")
+        .expect("compile layout");
+
+    let make_ctx = |mode: ErrorMode| {
+        let (tx3, rx3) = oneshot::channel::<()>();
+        let tx3 = Arc::new(Mutex::new(Some(tx3)));
+        let rx3 = Arc::new(Mutex::new(Some(rx3)));
+
+        RenderContext::new()
+            .with_options(RenderOptions::new().with_error_mode(mode))
+            .with_async_slot("s1", || async { Ok("A".to_owned()) })
+            .with_async_slot("s2", move || {
+                let rx = rx3.lock().unwrap().take().expect("rx3");
+                async move {
+                    // Wait for s3 to complete first so s3 is already buffered when s2 errors.
+                    let _ = rx.await;
+                    Err(TemplateError::Render("s2_failed".to_owned()))
+                }
+            })
+            .with_async_slot("s3", move || {
+                let tx = tx3.lock().unwrap().take().expect("tx3");
+                async move {
+                    let _ = tx.send(());
+                    Ok("C".to_owned())
+                }
+            })
+    };
+
+    // ErrorMode::Fallback substitutes FALLBACK at exact s2 position without corrupting s3 or tail.
+    let mut fb_stream = render_stream(&layout, &HashMap::new(), &make_ctx(ErrorMode::Fallback))
+        .expect("fallback stream");
+    let mut fb_chunks = Vec::new();
+    while let Some(chunk) = fb_stream.next().await {
+        fb_chunks.push(chunk.expect("fallback chunk"));
+    }
+    assert_eq!(
+        fb_chunks,
+        vec!["<div>", "A", "|", FALLBACK, "|", "C", "</div>"]
+    );
+
+    let fb_buffered =
+        render_to_string_async(&layout, &HashMap::new(), &make_ctx(ErrorMode::Fallback))
+            .await
+            .expect("fallback buffered");
+    assert_eq!(fb_buffered, format!("<div>A|{FALLBACK}|C</div>"));
+
+    // ErrorMode::Strict halts on the first failing slot error and yields None thereafter.
+    let mut strict_stream = render_stream(&layout, &HashMap::new(), &make_ctx(ErrorMode::Strict))
+        .expect("strict stream");
+    assert_eq!(
+        strict_stream.next().await.transpose().expect("chunk 0"),
+        Some("<div>".to_owned())
+    );
+    assert_eq!(
+        strict_stream.next().await.transpose().expect("chunk 1"),
+        Some("A".to_owned())
+    );
+    assert_eq!(
+        strict_stream.next().await.transpose().expect("chunk 2"),
+        Some("|".to_owned())
+    );
+    let err = strict_stream
+        .next()
+        .await
+        .expect("error item")
+        .expect_err("expected strict error");
+    assert_eq!(err, TemplateError::Render("s2_failed".to_owned()));
+    assert!(
+        strict_stream.next().await.is_none(),
+        "strict stream must terminate after first error"
+    );
+
+    let strict_err = render_to_string_async(&layout, &HashMap::new(), &make_ctx(ErrorMode::Strict))
+        .await
+        .expect_err("strict buffered error");
+    assert_eq!(strict_err, TemplateError::Render("s2_failed".to_owned()));
+}
+
+#[tokio::test]
+async fn dropping_template_stream_cancels_unfinished_async_slots() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let compiler = TemplateCompiler::new();
+    let layout = compiler
+        .compile("<p>head</p><slot name=\"s1\" /><p>mid</p><slot name=\"s2\" />")
+        .expect("compile layout");
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let d1 = Arc::clone(&dropped);
+    let d2 = Arc::clone(&dropped);
+
+    let ctx = RenderContext::new()
+        .with_async_slot("s1", move || {
+            let counter = DropCounter(Arc::clone(&d1));
+            async move {
+                let _guard = counter;
+                std::future::pending::<Result<String, TemplateError>>().await
+            }
+        })
+        .with_async_slot("s2", move || {
+            let counter = DropCounter(Arc::clone(&d2));
+            async move {
+                let _guard = counter;
+                std::future::pending::<Result<String, TemplateError>>().await
+            }
+        });
+
+    let mut stream = render_stream(&layout, &HashMap::new(), &ctx).expect("stream");
+    assert_eq!(
+        stream.next().await.transpose().expect("head"),
+        Some("<p>head</p>".to_owned())
+    );
+    // Drive the stream once so both pending futures are polled and still pending.
+    assert!(stream.next().now_or_never().is_none());
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    drop(stream);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn render_to_string_async_fast_paths_and_empty_async_slot_chunks() {
+    let compiler = TemplateCompiler::new();
+
+    // Static template with empty async_slots and with unused registered async_slots.
+    let static_tpl = compiler
+        .compile("<article><h1>Hello</h1><p>World</p></article>")
+        .expect("compile static");
+
+    let sync_ctx = RenderContext::new();
+    let unused_async_ctx =
+        RenderContext::new().with_async_slot("unused", || async { Ok("X".to_owned()) });
+
+    let expected = "<article><h1>Hello</h1><p>World</p></article>";
+    assert_eq!(
+        render_to_string_async(&static_tpl, &HashMap::new(), &sync_ctx)
+            .await
+            .expect("sync fast path"),
+        expected
+    );
+    assert_eq!(
+        render_to_string_async(&static_tpl, &HashMap::new(), &unused_async_ctx)
+            .await
+            .expect("single ready segment fast path"),
+        expected
+    );
+
+    // Empty async slot output is skipped in stream without shifting subsequent chunks.
+    let empty_slot_tpl = compiler
+        .compile("<div><slot name=\"empty\" /><span>after</span><slot name=\"filled\" /></div>")
+        .expect("compile empty slot tpl");
+    let ctx = RenderContext::new()
+        .with_async_slot("empty", || async { Ok(String::new()) })
+        .with_async_slot("filled", || async { Ok("<b>ok</b>".to_owned()) });
+
+    let mut stream = render_stream(&empty_slot_tpl, &HashMap::new(), &ctx).expect("stream");
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        chunks.push(chunk.expect("chunk"));
+    }
+    assert_eq!(
+        chunks,
+        vec!["<div>", "<span>after</span>", "<b>ok</b>", "</div>"]
+    );
+}

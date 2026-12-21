@@ -249,11 +249,15 @@ fn bind_direct_component_locals(
     Ok(initial_locals)
 }
 
+enum SlotContent {
+    Ready(String),
+    Segments(Vec<OutputSegment>),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_template_into(
     template: &CompiledTemplate,
     props: &HashMap<String, TemplateValue>,
-    caller_slots: &HashMap<String, Vec<OutputSegment>>,
     emitted_styles: &mut HashSet<Blake3Hash>,
     budget: &mut VmBudget,
     ctx: &RenderContext,
@@ -290,27 +294,9 @@ pub(super) fn eval_template_into(
         locals.resize(needed_locals, TemplateValue::Null);
     }
 
-    // Map caller slots into a dense O(1) integer-indexed table aligned with template.slot_schema
-    let mut dense_slots: Vec<Option<Vec<OutputSegment>>> = (0..template.slot_schema.names.len())
+    let mut dense_slots: Vec<Option<SlotContent>> = (0..template.slot_schema.names.len())
         .map(|_| None)
         .collect();
-
-    // Note: we clone Ready segments when binding; caller_slots is owned per call site in ComponentCall,
-    // while top-level calls pass an empty map.
-    for (name, segs) in caller_slots {
-        if let Some(idx) = template.slot_schema.index_of(name) {
-            let cloned: Vec<OutputSegment> = segs
-                .iter()
-                .filter_map(|seg| match seg {
-                    OutputSegment::Ready(s) => Some(OutputSegment::Ready(s.clone())),
-                    OutputSegment::Pending { .. } => None,
-                })
-                .collect();
-            if !cloned.is_empty() {
-                dense_slots[usize::from(idx)] = Some(cloned);
-            }
-        }
-    }
 
     let env = LocalEnv::Base(&locals);
     eval_ops_into(
@@ -329,7 +315,7 @@ pub(super) fn eval_template_into(
 fn eval_ops_into(
     ops: &[IrOp],
     env: &LocalEnv<'_>,
-    dense_slots: &mut [Option<Vec<OutputSegment>>],
+    dense_slots: &mut [Option<SlotContent>],
     emitted_styles: &mut HashSet<Blake3Hash>,
     budget: &mut VmBudget,
     ctx: &RenderContext,
@@ -550,21 +536,26 @@ fn eval_ops_into(
                 fallback,
             } => {
                 let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
-                if let Some(slot_segs) = dense_slots
+                if let Some(slot_content) = dense_slots
                     .get_mut(usize::from(*slot_index))
                     .and_then(Option::take)
                 {
-                    for seg in slot_segs {
-                        match seg {
-                            OutputSegment::Ready(s) => sink.push_str(&s),
-                            OutputSegment::Pending { fallback, fut } => {
-                                sink.push_pending(fallback, fut)?;
+                    match slot_content {
+                        SlotContent::Ready(s) => sink.push_str(&s),
+                        SlotContent::Segments(slot_segs) => {
+                            for seg in slot_segs {
+                                match seg {
+                                    OutputSegment::Ready(s) => sink.push_str(&s),
+                                    OutputSegment::Pending { fallback, fut } => {
+                                        sink.push_pending(fallback, fut)?;
+                                    }
+                                }
                             }
                         }
                     }
                 } else if let Some(producer) = ctx.async_slots.get(key) {
                     let fallback_html = if !fallback.is_empty()
-                        && matches!(sink, RenderSink::Segments(_))
+                        && matches!(sink, RenderSink::Segments { .. })
                         && depth < ctx.max_component_depth
                     {
                         let mut fb_buf = String::new();
@@ -682,26 +673,56 @@ fn eval_ops_into(
                 };
 
                 // Evaluate caller slot IR into dense O(1) slot table for child component
-                let mut child_dense_slots: Vec<Option<Vec<OutputSegment>>> =
+                let mut child_dense_slots: Vec<Option<SlotContent>> =
                     (0..child_template.slot_schema.names.len())
                         .map(|_| None)
                         .collect();
                 for (slot_name, slot_ops) in slots {
                     if let Some(idx) = child_template.slot_schema.index_of(slot_name) {
-                        let mut segs = Vec::new();
-                        let mut slot_sink = RenderSink::Segments(&mut segs);
-                        eval_ops_into(
-                            slot_ops,
-                            env,
-                            dense_slots,
-                            emitted_styles,
-                            budget,
-                            ctx,
-                            depth + 1,
-                            &mut slot_sink,
-                        )?;
-                        if !segs.is_empty() {
-                            child_dense_slots[usize::from(idx)] = Some(segs);
+                        if ctx.async_slots.is_empty() {
+                            let mut buf = String::new();
+                            let mut slot_sink = RenderSink::Direct(&mut buf);
+                            eval_ops_into(
+                                slot_ops,
+                                env,
+                                dense_slots,
+                                emitted_styles,
+                                budget,
+                                ctx,
+                                depth + 1,
+                                &mut slot_sink,
+                            )?;
+                            if !buf.is_empty() {
+                                child_dense_slots[usize::from(idx)] = Some(SlotContent::Ready(buf));
+                            }
+                        } else {
+                            let mut segs = Vec::new();
+                            let mut slot_sink = RenderSink::segments(&mut segs, 0);
+                            eval_ops_into(
+                                slot_ops,
+                                env,
+                                dense_slots,
+                                emitted_styles,
+                                budget,
+                                ctx,
+                                depth + 1,
+                                &mut slot_sink,
+                            )?;
+                            match segs.len() {
+                                0 => {}
+                                1 if matches!(segs[0], OutputSegment::Ready(_)) => {
+                                    if let Some(OutputSegment::Ready(s)) = segs.pop()
+                                        && !s.is_empty()
+                                    {
+                                        child_dense_slots[usize::from(idx)] =
+                                            Some(SlotContent::Ready(s));
+                                    }
+                                }
+                                _ => {
+                                    child_dense_slots[usize::from(idx)] =
+                                        Some(SlotContent::Segments(segs));
+                                }
+                            }
                         }
                     }
                 }
@@ -747,7 +768,7 @@ fn eval_ops_into(
 fn eval_style_ops_into(
     ops: &[IrOp],
     env: &LocalEnv<'_>,
-    dense_slots: &mut [Option<Vec<OutputSegment>>],
+    dense_slots: &mut [Option<SlotContent>],
     emitted_styles: &mut HashSet<Blake3Hash>,
     budget: &mut VmBudget,
     ctx: &RenderContext,
