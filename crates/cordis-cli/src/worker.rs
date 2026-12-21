@@ -1159,7 +1159,7 @@ pub async fn run_in_process_with_env(
     config: WorkerConfig,
     env_map: Option<&BTreeMap<String, String>>,
 ) -> Result<i32, IpcError> {
-    let logger_service = build_logger(config.log_level.as_deref());
+    let logger_service = build_logger(&config, true)?;
     let logger = logger_service.logger("app");
     logger.info(vec![
         format!("starting cordis in-process (path: {})", config.path).into(),
@@ -1186,6 +1186,7 @@ pub async fn run_in_process_with_env(
     };
 
     runtime.shutdown(shutdown_signal).await;
+    logger_service.flush();
     Ok(0)
 }
 
@@ -1236,7 +1237,7 @@ pub async fn run_supervised_worker(
         }
     };
 
-    let logger_service = build_logger(bootstrap.config.log_level.as_deref());
+    let logger_service = build_logger(&bootstrap.config, true)?;
     let logger = logger_service.logger("worker");
 
     let mut runtime = NativeRuntime::boot(&bootstrap.config, &logger).await?;
@@ -1325,6 +1326,7 @@ pub async fn run_supervised_worker(
     };
 
     runtime.shutdown(shutdown_signal).await;
+    logger_service.flush();
     Ok(0)
 }
 

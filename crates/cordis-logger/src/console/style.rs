@@ -158,7 +158,7 @@ pub fn detect_stream_color_depths() -> (u8, u8) {
 }
 
 /// Converts a Unix timestamp in milliseconds to UTC `(year, month, day, hour, minute, second, ms)`.
-fn utc_parts_from_millis(ts_ms: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
+pub(crate) fn utc_parts_from_millis(ts_ms: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
     let total_secs = ts_ms / 1_000;
     let millis = (ts_ms % 1_000) as u32;
     let secs_of_day = (total_secs % 86_400) as u32;

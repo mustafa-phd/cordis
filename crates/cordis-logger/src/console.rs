@@ -25,12 +25,14 @@ use pool::FORMAT_SCRATCH;
 #[cfg(not(target_arch = "wasm32"))]
 use pool::acquire_format_buffer;
 pub(crate) use pool::{MSG_SCRATCH, with_scratch_buf};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use style::utc_parts_from_millis;
 pub use style::{
     DEFAULT_SHOW_TIME, LabelAlign, LabelStyle, detect_color_depth, detect_color_depth_from,
     detect_stream_color_depths, detect_stream_color_depths_from, format_duration_ms,
     format_timestamp_template,
 };
-use style::{write_duration_ms, write_timestamp_template};
+pub(crate) use style::{write_duration_ms, write_timestamp_template};
 #[cfg(not(target_arch = "wasm32"))]
 use writer::{BackgroundConsoleWriter, ConsoleStream, WorkerSink};
 

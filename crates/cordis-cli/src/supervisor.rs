@@ -344,7 +344,7 @@ impl Supervisor {
             IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
         })?;
 
-        let logger_service = build_logger(self.config.log_level.as_deref());
+        let logger_service = build_logger(&self.config, false)?;
         let logger = logger_service.logger("daemon");
 
         let mut policy = SupervisorPolicy::new(self.config.daemon.clone());
@@ -379,6 +379,7 @@ impl Supervisor {
                     if exit_code != 0 && reason.contains("stopping supervisor") {
                         logger.error(vec![reason.clone().into()]);
                     }
+                    logger_service.flush();
                     return Ok(SupervisorOutcome {
                         exit_code,
                         spawns,
