@@ -42,4 +42,10 @@ cargo fmt --manifest-path examples/wasm-plugin/Cargo.toml -- --check
 cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
+cargo fmt --manifest-path examples/rust-server/Cargo.toml -- --check
+cargo clippy --locked --manifest-path examples/rust-server/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path examples/rust-server/Cargo.toml --all-targets
+cargo fmt --manifest-path examples/wasmtime-plugin/Cargo.toml -- --check
+cargo clippy --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
 ```
