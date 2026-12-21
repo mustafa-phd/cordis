@@ -108,6 +108,25 @@ impl RequestConfig {
         self
     }
 
+    /// Sets an `Authorization: Bearer <token>` header on this request, rejecting tokens
+    /// containing CR, LF, NUL, or disallowed control bytes without echoing the raw token.
+    pub fn bearer_auth(mut self, token: impl AsRef<str>) -> Result<Self, HttpError> {
+        self.config = self.config.bearer_auth(token)?;
+        Ok(self)
+    }
+
+    /// Sets an `Authorization: Basic <base64>` header on this request per RFC 7617,
+    /// encoding `None` passwords as `{username}:` and rejecting `:` in usernames or
+    /// disallowed control bytes without echoing raw credentials.
+    pub fn basic_auth<U, P>(mut self, username: U, password: Option<P>) -> Result<Self, HttpError>
+    where
+        U: AsRef<str>,
+        P: AsRef<str>,
+    {
+        self.config = self.config.basic_auth(username, password)?;
+        Ok(self)
+    }
+
     pub fn param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.params.push((key.into(), Some(value.into())));
         self

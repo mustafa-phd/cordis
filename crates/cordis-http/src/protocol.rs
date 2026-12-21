@@ -188,7 +188,6 @@ fn guess_mime_type(path: &str) -> &'static str {
 }
 
 /// Encodes `bytes` using standard RFC 4648 base64 with `=` padding.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if bytes.is_empty() {

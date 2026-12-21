@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::cookie::CookieStore;
+use crate::error::HttpError;
 use crate::tls::HttpTlsConfig;
 
 use super::headers::{HeaderPatch, merge_headers};
@@ -305,6 +306,66 @@ impl HttpConfig {
     pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self {
         self.tls = Some(tls);
         self
+    }
+
+    /// Builder-style helper to set an `Authorization: Bearer <token>` header on this [`HttpConfig`].
+    ///
+    /// Rejects tokens containing CR, LF, NUL, or disallowed control bytes via
+    /// [`HttpError::config_error`] without echoing the raw token.
+    pub fn bearer_auth(mut self, token: impl AsRef<str>) -> Result<Self, HttpError> {
+        let token = token.as_ref();
+        let mut value = String::with_capacity("Bearer ".len() + token.len());
+        value.push_str("Bearer ");
+        value.push_str(token);
+        if !crate::wire::is_valid_http_field_value(&value) {
+            return Err(HttpError::config_error(
+                "invalid Authorization bearer token: contains disallowed control characters",
+            ));
+        }
+        self.headers.insert("Authorization", Some(value));
+        Ok(self)
+    }
+
+    /// Builder-style helper to set an `Authorization: Basic <base64>` header on this [`HttpConfig`]
+    /// per RFC 7617.
+    ///
+    /// Encodes `{username}:{password}` (or `{username}:` when `password` is `None`) using RFC 4648
+    /// base64. Rejects usernames containing `:` and credentials containing CR, LF, NUL, or
+    /// disallowed control bytes via [`HttpError::config_error`] without echoing raw credentials.
+    pub fn basic_auth<U, P>(mut self, username: U, password: Option<P>) -> Result<Self, HttpError>
+    where
+        U: AsRef<str>,
+        P: AsRef<str>,
+    {
+        let username = username.as_ref();
+        if username.as_bytes().contains(&b':') {
+            return Err(HttpError::config_error(
+                "invalid Basic auth username: must not contain ':'",
+            ));
+        }
+        let password = password.as_ref().map(AsRef::as_ref).unwrap_or("");
+        if !crate::wire::is_valid_http_field_value(username)
+            || !crate::wire::is_valid_http_field_value(password)
+        {
+            return Err(HttpError::config_error(
+                "invalid Basic auth credentials: contains disallowed control characters",
+            ));
+        }
+        let mut raw = String::with_capacity(username.len() + 1 + password.len());
+        raw.push_str(username);
+        raw.push(':');
+        raw.push_str(password);
+        let encoded = crate::protocol::encode_base64(raw.as_bytes());
+        let mut value = String::with_capacity("Basic ".len() + encoded.len());
+        value.push_str("Basic ");
+        value.push_str(&encoded);
+        if !crate::wire::is_valid_http_field_value(&value) {
+            return Err(HttpError::config_error(
+                "invalid Basic auth header value: contains disallowed control characters",
+            ));
+        }
+        self.headers.insert("Authorization", Some(value));
+        Ok(self)
     }
 
     /// Returns `true` when no configuration fields or header patches are set.

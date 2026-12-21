@@ -208,3 +208,101 @@ async fn body_chunk_and_request_body_preserve_native_ntex_ownership_and_fallback
         other => panic!("expected BodyChunk::Ntex, got {other:?}"),
     }
 }
+
+#[test]
+fn http_response_status_helpers_handle_1xx_through_5xx_with_and_without_meta() {
+    for status in [
+        100u16, 101, 199, 300, 302, 399, 400, 404, 499, 500, 503, 599, 600,
+    ] {
+        let resp = HttpResponse::empty(status, "");
+        assert!(!resp.is_success(), "status {status} should not be success");
+    }
+    for status in [200u16, 201, 204, 299] {
+        let resp = HttpResponse::empty(status, "OK");
+        assert!(resp.is_success(), "status {status} should be success");
+    }
+
+    // 1xx, 2xx, and 3xx remain Ok for both error_for_status_ref and error_for_status.
+    for status in [100u16, 101, 200, 204, 299, 301, 304, 399] {
+        let resp = HttpResponse::new(status, "OK", Bytes::from_static(b"ok"));
+        assert_eq!(resp.error_for_status_ref().unwrap().status, status);
+        assert_eq!(resp.error_for_status().unwrap().status, status);
+    }
+
+    // 4xx and 5xx without HttpRequestMeta fall back to sanitized self.url and generic message.
+    for (status, text) in [
+        (400u16, "Bad Request"),
+        (404, "Not Found"),
+        (500, "Internal Server Error"),
+        (503, "Service Unavailable"),
+    ] {
+        let resp = HttpResponse::new(status, text, Bytes::from_static(b"err-body"))
+            .with_url("https://alice:s3cr3t@api.example.com/resource");
+        let ref_err = resp.error_for_status_ref().unwrap_err();
+        assert_eq!(ref_err.code(), Some(HttpErrorCode::StatusError));
+        assert_eq!(ref_err.status(), Some(status));
+        assert_eq!(ref_err.method(), None);
+        assert_eq!(ref_err.url(), Some("https://api.example.com/resource"));
+        assert_eq!(
+            ref_err.message(),
+            format!("HTTP request failed with status {status} {text}")
+        );
+        assert!(ref_err.response().is_none());
+        assert!(!ref_err.to_string().contains("alice"));
+        assert!(!ref_err.to_string().contains("s3cr3t"));
+
+        let owned_err = resp.error_for_status().unwrap_err();
+        assert_eq!(owned_err.code(), Some(HttpErrorCode::StatusError));
+        assert_eq!(owned_err.status(), Some(status));
+        assert_eq!(owned_err.method(), None);
+        assert_eq!(owned_err.url(), Some("https://api.example.com/resource"));
+        assert_eq!(owned_err.message(), ref_err.message());
+        assert_eq!(owned_err.response().unwrap().status, status);
+    }
+
+    // With HttpRequestMeta, method and sanitized URL are preserved in both helpers.
+    let mut with_meta = HttpResponse::new(502, "Bad Gateway", Bytes::from_static(b"upstream down"))
+        .with_url("https://bob:topsecret@api.example.com/v1/jobs");
+    with_meta.meta = Some(HttpRequestMeta {
+        method: "POST".to_owned(),
+        url: "https://bob:topsecret@api.example.com/v1/jobs".to_owned(),
+    });
+
+    let ref_err = with_meta.error_for_status_ref().unwrap_err();
+    assert_eq!(ref_err.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(ref_err.status(), Some(502));
+    assert_eq!(ref_err.method(), Some("POST"));
+    assert_eq!(ref_err.url(), Some("https://api.example.com/v1/jobs"));
+    assert_eq!(
+        ref_err.message(),
+        "POST https://api.example.com/v1/jobs failed with status 502 Bad Gateway"
+    );
+    assert!(ref_err.response().is_none());
+    assert!(!ref_err.to_string().contains("bob"));
+    assert!(!ref_err.to_string().contains("topsecret"));
+    // Meta remains intact after borrowing check.
+    assert!(with_meta.meta.is_some());
+
+    let owned_err = with_meta.error_for_status().unwrap_err();
+    assert_eq!(owned_err.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(owned_err.status(), Some(502));
+    assert_eq!(owned_err.method(), Some("POST"));
+    assert_eq!(owned_err.url(), Some("https://api.example.com/v1/jobs"));
+    assert_eq!(owned_err.message(), ref_err.message());
+    assert!(owned_err.response().is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn http_response_error_for_status_ref_preserves_body_for_reading() {
+    let resp = HttpResponse::new(
+        422,
+        "Unprocessable Entity",
+        Bytes::from_static(b"{\"error\":\"invalid\"}"),
+    );
+    let err = resp.error_for_status_ref().unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(err.status(), Some(422));
+    assert!(err.response().is_none());
+    assert_eq!(resp.text().await.unwrap(), "{\"error\":\"invalid\"}");
+}

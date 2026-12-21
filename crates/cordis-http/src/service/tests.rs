@@ -152,3 +152,87 @@ fn resolve_proxy_normalizes_http_descriptor_and_respects_precompiled_and_mutated
             .is_none()
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn http_request_error_for_status_retains_method_and_sanitized_url() {
+    use bytes::Bytes;
+    use futures_util::future::BoxFuture;
+
+    use crate::body::HttpResponse;
+    use crate::config::RequestConfig;
+    use crate::error::{HttpError, HttpErrorCode};
+    use crate::events::{ClientWebSocket, FetchInit, WebSocketInit};
+    use crate::transport::HttpTransport;
+
+    struct FixedStatusTransport(u16, &'static str);
+
+    impl HttpTransport for FixedStatusTransport {
+        fn fetch(
+            &self,
+            url: Url,
+            _init: FetchInit,
+            _proxy_scope: Option<HttpProxyScope>,
+        ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
+            let status = self.0;
+            let text = self.1;
+            Box::pin(async move {
+                Ok(
+                    HttpResponse::new(status, text, Bytes::from_static(b"error-payload"))
+                        .with_url(url.as_str()),
+                )
+            })
+        }
+
+        fn websocket(
+            &self,
+            url: Url,
+            _init: WebSocketInit,
+            _proxy_scope: Option<HttpProxyScope>,
+        ) -> Result<ClientWebSocket, HttpError> {
+            Err(HttpError::network("GET", url.as_str(), None))
+        }
+    }
+
+    let ctx = Context::new();
+    let http = Http::register_with(
+        &ctx,
+        HttpConfig::default(),
+        Arc::new(Fs::new()),
+        Arc::new(FixedStatusTransport(403, "Forbidden")),
+    )
+    .unwrap();
+
+    let resp = http
+        .request(
+            "https://alice:s3cr3t@api.example.com/v1/secrets",
+            RequestConfig::new().method("DELETE"),
+        )
+        .await
+        .unwrap();
+    assert!(!resp.is_success());
+
+    let ref_err = resp.error_for_status_ref().unwrap_err();
+    assert_eq!(ref_err.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(ref_err.status(), Some(403));
+    assert_eq!(ref_err.method(), Some("DELETE"));
+    assert_eq!(ref_err.url(), Some("https://api.example.com/v1/secrets"));
+    assert_eq!(
+        ref_err.message(),
+        "DELETE https://api.example.com/v1/secrets failed with status 403 Forbidden"
+    );
+    assert!(!ref_err.to_string().contains("alice"));
+    assert!(!ref_err.to_string().contains("s3cr3t"));
+    assert!(ref_err.response().is_none());
+
+    let owned_err = resp.error_for_status().unwrap_err();
+    assert_eq!(owned_err.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(owned_err.status(), Some(403));
+    assert_eq!(owned_err.method(), Some("DELETE"));
+    assert_eq!(owned_err.url(), Some("https://api.example.com/v1/secrets"));
+    assert_eq!(owned_err.message(), ref_err.message());
+    assert_eq!(
+        owned_err.response().unwrap().text().await.unwrap(),
+        "error-payload"
+    );
+}

@@ -820,3 +820,102 @@ fn redirect_changes_host_or_port_detects_host_port_and_scheme_changes() {
         &parse("https://example.com/a"),
     ));
 }
+
+#[test]
+fn auth_builders_set_headers_support_utf8_overrides_and_reject_invalid_inputs() {
+    use crate::error::HttpErrorCode;
+
+    // HttpConfig and RequestConfig bearer_auth
+    let client_bearer = HttpConfig::default().bearer_auth("tok_123.abc").unwrap();
+    let headers = merge_headers([&client_bearer.headers]);
+    assert_eq!(headers.get("authorization"), Some("Bearer tok_123.abc"));
+
+    let req_bearer = RequestConfig::new()
+        .bearer_auth("req_override_456")
+        .unwrap();
+    let merged = HttpConfig::merge_all([&client_bearer, &req_bearer.config]);
+    assert_eq!(
+        merge_headers([&merged.headers]).get("authorization"),
+        Some("Bearer req_override_456")
+    );
+
+    // HttpConfig and RequestConfig basic_auth (with password, None password, and UTF-8)
+    let client_basic = HttpConfig::default()
+        .basic_auth("Aladdin", Some("open sesame"))
+        .unwrap();
+    assert_eq!(
+        merge_headers([&client_basic.headers]).get("authorization"),
+        Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+    );
+
+    let no_pass = RequestConfig::new()
+        .basic_auth("api-key-only", None::<&str>)
+        .unwrap();
+    assert_eq!(
+        merge_headers([&no_pass.config.headers]).get("authorization"),
+        Some("Basic YXBpLWtleS1vbmx5Og==")
+    );
+
+    // Per-request basic_auth overrides client bearer_auth
+    let overridden = HttpConfig::merge_all([&client_bearer, &no_pass.config]);
+    assert_eq!(
+        merge_headers([&overridden.headers]).get("authorization"),
+        Some("Basic YXBpLWtleS1vbmx5Og==")
+    );
+
+    // UTF-8 credentials (RFC 7617)
+    let utf8_basic = RequestConfig::new()
+        .basic_auth("üser", Some("päss:word"))
+        .unwrap();
+    let expected_utf8 = format!(
+        "Basic {}",
+        crate::protocol::encode_base64("üser:päss:word".as_bytes())
+    );
+    assert_eq!(
+        merge_headers([&utf8_basic.config.headers]).get("authorization"),
+        Some(expected_utf8.as_str())
+    );
+
+    // Reject CR, LF, NUL, and control chars in bearer tokens without leaking secrets
+    for bad_token in [
+        "secret_crlf\r\nX-Injected: 1",
+        "secret_lf\nX-Injected: 1",
+        "secret_nul\0tail",
+        "secret_ctrl\x1ftail",
+        "secret_del\x7ftail",
+    ] {
+        for err in [
+            HttpConfig::default().bearer_auth(bad_token).unwrap_err(),
+            RequestConfig::new()
+                .bearer_auth(bad_token)
+                .err()
+                .expect("expected bearer_auth error"),
+        ] {
+            assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+            assert!(!err.to_string().contains("secret_"));
+        }
+    }
+
+    // Reject ':' in Basic username and control chars in username/password without leaking secrets
+    let colon_err = HttpConfig::default()
+        .basic_auth("bad:user_secret", Some("pw_secret"))
+        .unwrap_err();
+    assert_eq!(colon_err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(!colon_err.to_string().contains("user_secret"));
+    assert!(!colon_err.to_string().contains("pw_secret"));
+
+    for (user, pass) in [
+        ("user_secret\r\n", Some("pw_secret")),
+        ("user_secret\0", None),
+        ("user_secret", Some("pw_secret\nX-Injected: 1")),
+        ("user_secret", Some("pw_secret\x01ctrl")),
+    ] {
+        let err = RequestConfig::new()
+            .basic_auth(user, pass)
+            .err()
+            .expect("expected basic_auth error");
+        assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+        assert!(!err.to_string().contains("user_secret"));
+        assert!(!err.to_string().contains("pw_secret"));
+    }
+}
