@@ -24,10 +24,10 @@ use crate::route::RouteParams;
 
 use super::headers::{Headers, generate_request_id};
 #[cfg(all(not(target_arch = "wasm32"), feature = "proxy"))]
-use super::stream::{BodyChunk, NativeIncomingBody};
-use super::stream::{BoxByteStream, IncomingBody, limit_byte_stream};
+use super::stream::NativeIncomingBody;
 #[cfg(not(target_arch = "wasm32"))]
-use super::stream::{BoxChunkStream, limit_chunk_stream};
+use super::stream::{BodyChunk, BoxChunkStream, limit_chunk_stream};
+use super::stream::{BoxByteStream, IncomingBody, limit_byte_stream};
 
 enum RequestBodyState {
     Empty,
