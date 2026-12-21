@@ -170,12 +170,36 @@ async fn canonicalize_for_policy(provider: &dyn FsProvider, url: &Url) -> FsResu
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn map_local_watch_io_error(err: std::io::Error, url: &Url) -> FsError {
+    use std::io::ErrorKind;
+
+    let code = match err.kind() {
+        ErrorKind::NotFound => FsErrorCode::NotFound,
+        ErrorKind::AlreadyExists => FsErrorCode::AlreadyExists,
+        ErrorKind::NotADirectory => FsErrorCode::NotADirectory,
+        ErrorKind::IsADirectory => FsErrorCode::IsADirectory,
+        ErrorKind::DirectoryNotEmpty => FsErrorCode::DirectoryNotEmpty,
+        ErrorKind::PermissionDenied => FsErrorCode::PermissionDenied,
+        ErrorKind::ResourceBusy => FsErrorCode::Busy,
+        ErrorKind::CrossesDevices => FsErrorCode::CrossesDevices,
+        ErrorKind::Unsupported => FsErrorCode::NotSupported,
+        ErrorKind::InvalidInput => FsErrorCode::InvalidPath,
+        _ => FsErrorCode::Unknown,
+    };
+    let message = err.to_string();
+    FsError::new(code, Some(url.clone()), message).with_cause(err)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn canonicalize_local_watch_url(url: &Url) -> FsResult<Url> {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
     let Ok(initial_path) = url.to_file_path() else {
-        return Ok(url.clone());
+        return Err(FsError::invalid_path(
+            Some(url.clone()),
+            format!("failed to convert watch URL to local path: {url}"),
+        ));
     };
     let trailing_slash = is_hierarchical(url) && !is_root_path(url) && url.path().ends_with('/');
     let mut current = initial_path;
@@ -190,7 +214,12 @@ fn canonicalize_local_watch_url(url: &Url) -> FsResult<Url> {
                 }
                 break canon;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
                 if let Ok(target) = std::fs::read_link(&current) {
                     if symlink_hops >= MAX_POLICY_SYMLINK_DEPTH {
                         return Err(FsError::new(
@@ -226,7 +255,7 @@ fn canonicalize_local_watch_url(url: &Url) -> FsResult<Url> {
                 suffix.push(leaf);
                 current = PathBuf::from(parent);
             }
-            Err(_) => return Ok(url.clone()),
+            Err(err) => return Err(map_local_watch_io_error(err, url)),
         }
     };
 
@@ -894,9 +923,7 @@ impl Fs {
             )
         })?;
         let canonical_target = if mount.provider.supported_ops().realpath {
-            canonicalize_for_policy(mount.provider.as_ref(), &resolved_target)
-                .await
-                .unwrap_or(resolved_target)
+            canonicalize_for_policy(mount.provider.as_ref(), &resolved_target).await?
         } else {
             resolved_target
         };
@@ -1926,15 +1953,37 @@ impl Fs {
         let url = self.resolve(path)?;
         self.check_policy(&url, FsPermissionSet::WATCH, "watch")?;
         #[cfg(not(target_arch = "wasm32"))]
-        let url = if self.policy.is_some() && url.scheme() == "file" {
+        let (url, canonicalized_native_file) = if self.policy.is_some() && url.scheme() == "file" {
             let canonical = canonicalize_local_watch_url(&url)?;
             self.check_policy(&canonical, FsPermissionSet::WATCH, "watch")?;
-            canonical
+            (canonical, true)
+        } else {
+            (url, false)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let canonicalized_native_file = false;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::Watch, &url)?;
+        let url = if self.policy.is_some() && !canonicalized_native_file {
+            let ops = mount.provider.supported_ops();
+            if ops.realpath || ops.symlink {
+                let Some(resolved) = mount.provider.resolve_watch_url(&url) else {
+                    return Err(FsError::intercept_denied(
+                        Some(url.clone()),
+                        format!(
+                            "intercept policy denied watch() for {url}: provider supports symlinks without resolve_watch_url()"
+                        ),
+                    ));
+                };
+                let canonical = resolved?;
+                self.check_policy(&canonical, FsPermissionSet::WATCH, "watch")?;
+                canonical
+            } else {
+                url
+            }
         } else {
             url
         };
-        let mount = self.route(&url)?;
-        mount.require_op(FsOp::Watch, &url)?;
         let watcher = Arc::new(Watcher::new(url, options));
         let disposer = mount.provider.watch(Arc::clone(&watcher))?;
         watcher.set_disposer(Some(disposer));
@@ -3496,6 +3545,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "memory")]
     #[tokio::test]
     async fn mount_is_rejected_on_restricted_and_deny_all_views() {
         let fs = Fs::new();
@@ -4003,5 +4053,347 @@ mod tests {
             .unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn validate_symlink_target_fails_closed_on_symlink_loop_and_permission_denied() {
+        struct ErrorRealpathProvider {
+            realpath_err: FsErrorCode,
+        }
+
+        impl FsProvider for ErrorRealpathProvider {
+            fn supported_ops(&self) -> SupportedOps {
+                SupportedOps {
+                    symlink: true,
+                    realpath: true,
+                    readlink: true,
+                    ..SupportedOps::default()
+                }
+            }
+
+            fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::RealpathResult>> {
+                let code = self.realpath_err;
+                Box::pin(async move {
+                    if url.path().ends_with("/allowed/") || url.path().ends_with("/allowed") {
+                        return Ok(crate::entry::RealpathResult { url });
+                    }
+                    Err(FsError::new(
+                        code,
+                        Some(url),
+                        format!("simulated {code} in realpath"),
+                    ))
+                })
+            }
+
+            fn symlink(&self, _target: String, _url: Url) -> BoxFuture<'_, FsResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        for (code, label) in [
+            (FsErrorCode::InvalidPath, "symlink loop"),
+            (FsErrorCode::PermissionDenied, "permission denied"),
+        ] {
+            let fs = Fs::new();
+            let _guard = fs
+                .mount(
+                    "custom:",
+                    Arc::new(ErrorRealpathProvider { realpath_err: code }),
+                )
+                .unwrap();
+            let scoped = fs
+                .with_intercept(FsIntercept::allow(
+                    "custom:///allowed/",
+                    FsPermissionSet::ALL,
+                ))
+                .unwrap();
+
+            let err = scoped
+                .symlink("target_entry", "custom:///allowed/new_link")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code, code,
+                "validate_symlink_target must fail closed on {label}"
+            );
+        }
+    }
+
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn local_validate_symlink_target_fails_closed_on_loop_and_permission_denied() {
+        let unique = format!(
+            "cordis-fs-symlink-fail-closed-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let raw_root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
+        let root = std::fs::canonicalize(&raw_root).unwrap();
+        let allowed_dir = root.join("allowed");
+        let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+
+        let fs = Fs::new();
+        let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+
+        // Create a symlink loop inside allowed/: loop_a -> loop_b -> loop_a.
+        fs.symlink("loop_b", allowed_url.join("loop_a").unwrap())
+            .await
+            .unwrap();
+        fs.symlink("loop_a", allowed_url.join("loop_b").unwrap())
+            .await
+            .unwrap();
+
+        let scoped = fs
+            .with_intercept(FsIntercept::allow(
+                allowed_url.as_str(),
+                FsPermissionSet::ALL,
+            ))
+            .unwrap();
+
+        let loop_err = scoped
+            .symlink("loop_a", allowed_url.join("link_to_loop").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(loop_err.code, FsErrorCode::InvalidPath);
+        assert!(!allowed_dir.join("link_to_loop").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let locked_dir = allowed_dir.join("locked");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            std::fs::write(locked_dir.join("file.txt"), "secret").unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            let perm_err = scoped
+                .symlink(
+                    "locked/file.txt",
+                    allowed_url.join("link_to_locked").unwrap(),
+                )
+                .await
+                .unwrap_err();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert_eq!(perm_err.code, FsErrorCode::PermissionDenied);
+            assert!(!allowed_dir.join("link_to_locked").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonicalize_local_watch_url_fails_closed_on_errors_and_handles_not_a_directory() {
+        // A `file:` URL with a remote host cannot be converted via `to_file_path()` and must fail closed.
+        let unconvertible_file = Url::parse("file://example.com/allowed/file.txt").unwrap();
+        let err = canonicalize_local_watch_url(&unconvertible_file).unwrap_err();
+        assert_eq!(err.code, FsErrorCode::InvalidPath);
+
+        let unique = format!(
+            "cordis-fs-watch-canon-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let raw_root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
+        std::fs::create_dir_all(raw_root.join("secret")).unwrap();
+        let root = std::fs::canonicalize(&raw_root).unwrap();
+        let allowed_dir = root.join("allowed");
+        let secret_dir = root.join("secret");
+        let secret_file = secret_dir.join("marker.txt");
+        std::fs::write(&secret_file, "top-secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // 1. NotADirectory through a symlink-to-file pointing outside allowed/:
+            // `allowed/escape_file/child` must canonicalize to `secret/marker.txt/child`.
+            symlink("../secret/marker.txt", allowed_dir.join("escape_file")).unwrap();
+            let not_a_dir_url = Url::from_file_path(allowed_dir.join("escape_file/child")).unwrap();
+            let resolved = canonicalize_local_watch_url(&not_a_dir_url).unwrap();
+            let expected = Url::from_file_path(secret_dir.join("marker.txt/child")).unwrap();
+            assert_eq!(resolved, expected);
+
+            // 2. Symlink loop must fail closed with an error instead of returning the input URL.
+            symlink("loop_b", allowed_dir.join("loop_a")).unwrap();
+            symlink("loop_a", allowed_dir.join("loop_b")).unwrap();
+            let loop_url = Url::from_file_path(allowed_dir.join("loop_a")).unwrap();
+            assert!(
+                canonicalize_local_watch_url(&loop_url).is_err(),
+                "symlink loop must fail closed in canonicalize_local_watch_url"
+            );
+
+            // 3. PermissionDenied must fail closed with FsErrorCode::PermissionDenied.
+            let locked_dir = allowed_dir.join("locked");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            std::fs::write(locked_dir.join("inner.txt"), "data").unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            let locked_url = Url::from_file_path(locked_dir.join("inner.txt")).unwrap();
+            let perm_err = canonicalize_local_watch_url(&locked_url).unwrap_err();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(perm_err.code, FsErrorCode::PermissionDenied);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn restricted_watch_succeeds_on_memory_fs() {
+        let fs = Fs::new();
+        let _guard = fs
+            .mount("memory:", Arc::new(crate::MemoryFs::new()))
+            .unwrap();
+        let scoped = fs
+            .with_intercept(FsIntercept::allow(
+                "memory:///allowed/",
+                FsPermissionSet::ALL,
+            ))
+            .unwrap();
+
+        let watcher = scoped
+            .watch("memory:///allowed/file.txt", WatchOptions::default())
+            .expect("watch on non-symlink MemoryFs succeeds");
+        assert_eq!(watcher.url().as_str(), "memory:///allowed/file.txt");
+        watcher.dispose();
+    }
+
+    #[test]
+    fn restricted_watch_enforces_resolve_watch_url_for_symlink_capable_non_file_providers() {
+        type WatchResolver = Box<dyn Fn(&Url) -> Option<FsResult<Url>> + Send + Sync>;
+
+        struct CustomWatchProvider {
+            ops: SupportedOps,
+            resolver: Option<WatchResolver>,
+        }
+
+        impl FsProvider for CustomWatchProvider {
+            fn supported_ops(&self) -> SupportedOps {
+                self.ops
+            }
+
+            fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
+                Ok(Box::new(|| {}))
+            }
+
+            fn resolve_watch_url(&self, url: &Url) -> Option<FsResult<Url>> {
+                self.resolver.as_ref().and_then(|f| f(url))
+            }
+        }
+
+        // 1. Custom provider with `realpath: true` and `resolve_watch_url` implemented.
+        let fs = Fs::new();
+        let _guard = fs
+            .mount(
+                "custom:",
+                Arc::new(CustomWatchProvider {
+                    ops: SupportedOps {
+                        watch: true,
+                        realpath: true,
+                        symlink: true,
+                        ..SupportedOps::default()
+                    },
+                    resolver: Some(Box::new(|url| match url.path() {
+                        "/allowed/internal_link" => {
+                            Some(Ok(Url::parse("custom:///allowed/real.txt").unwrap()))
+                        }
+                        "/allowed/escape_link" => {
+                            Some(Ok(Url::parse("custom:///secret/marker.txt").unwrap()))
+                        }
+                        "/allowed/error_link" => Some(Err(FsError::new(
+                            FsErrorCode::PermissionDenied,
+                            Some(url.clone()),
+                            "simulated watch resolution error",
+                        ))),
+                        _ => Some(Ok(url.clone())),
+                    })),
+                }),
+            )
+            .unwrap();
+
+        let scoped = fs
+            .with_intercept(FsIntercept::allow(
+                "custom:///allowed/",
+                FsPermissionSet::ALL,
+            ))
+            .unwrap();
+
+        // Allowed canonical target succeeds and watcher uses the canonical URL.
+        let ok_watcher = scoped
+            .watch("custom:///allowed/internal_link", WatchOptions::default())
+            .expect("allowed canonical watch succeeds");
+        assert_eq!(ok_watcher.url().as_str(), "custom:///allowed/real.txt");
+        ok_watcher.dispose();
+
+        // Escaping canonical target is denied with InterceptDenied.
+        let escape_err = scoped
+            .watch("custom:///allowed/escape_link", WatchOptions::default())
+            .err()
+            .expect("escaping canonical watch must be denied");
+        assert_eq!(escape_err.code, FsErrorCode::InterceptDenied);
+
+        // Errors from resolve_watch_url are propagated.
+        let resolve_err = scoped
+            .watch("custom:///allowed/error_link", WatchOptions::default())
+            .err()
+            .expect("resolve_watch_url error must propagate");
+        assert_eq!(resolve_err.code, FsErrorCode::PermissionDenied);
+
+        // 2. Symlink-capable non-file providers without `resolve_watch_url` fail closed under policy,
+        //    while unrestricted views continue to succeed.
+        for (scheme, ops) in [
+            (
+                "realpath-only:",
+                SupportedOps {
+                    watch: true,
+                    realpath: true,
+                    ..SupportedOps::default()
+                },
+            ),
+            (
+                "symlink-only:",
+                SupportedOps {
+                    watch: true,
+                    symlink: true,
+                    ..SupportedOps::default()
+                },
+            ),
+        ] {
+            let fs = Fs::new();
+            let _guard = fs
+                .mount(
+                    scheme,
+                    Arc::new(CustomWatchProvider {
+                        ops,
+                        resolver: None,
+                    }),
+                )
+                .unwrap();
+
+            let target_url = format!("{scheme}///allowed/file.txt");
+            let unrestricted_watcher = fs
+                .watch(target_url.as_str(), WatchOptions::default())
+                .expect("unrestricted watch succeeds without resolve_watch_url");
+            unrestricted_watcher.dispose();
+
+            let scoped = fs
+                .with_intercept(FsIntercept::allow(
+                    format!("{scheme}///allowed/"),
+                    FsPermissionSet::ALL,
+                ))
+                .unwrap();
+            let denied = scoped
+                .watch(target_url.as_str(), WatchOptions::default())
+                .err()
+                .expect("restricted watch must fail closed when resolve_watch_url returns None");
+            assert_eq!(denied.code, FsErrorCode::InterceptDenied);
+        }
     }
 }
