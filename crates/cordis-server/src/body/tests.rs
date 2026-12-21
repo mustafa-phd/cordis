@@ -481,3 +481,360 @@ fn response_sse_sets_default_headers_and_preserves_caller_overrides() {
         Some("yes")
     );
 }
+
+#[tokio::test]
+async fn request_form_deserializes_structs_primitives_options_and_unit_enums() {
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum GrantType {
+        AuthorizationCode,
+        ClientCredentials,
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct ClientId(String);
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct AllTypesForm {
+        grant_type: GrantType,
+        client_id: ClientId,
+        name: String,
+        active: bool,
+        disabled: bool,
+        signed_i8: i8,
+        signed_i64: i64,
+        signed_i128: i128,
+        unsigned_u16: u16,
+        unsigned_u64: u64,
+        unsigned_u128: u128,
+        ratio_f32: f32,
+        score_f64: f64,
+        initial: char,
+        opt_present: Option<u32>,
+        opt_empty: Option<String>,
+        opt_missing: Option<String>,
+    }
+
+    let mut hdrs = Headers::new();
+    hdrs.set(
+        "Content-Type",
+        "Application/X-WWW-Form-Urlencoded; charset=UTF-8",
+    );
+    let payload = concat!(
+        "grant_type=authorization_code",
+        "&client_id=app%2D42",
+        "&name=Jane+Doe+%E4%B8%96%E7%95%8C%26co%3D1",
+        "&active=true",
+        "&disabled=false",
+        "&signed_i8=-12",
+        "&signed_i64=-9000000000",
+        "&signed_i128=-17014118346046923173168730371588410572",
+        "&unsigned_u16=65000",
+        "&unsigned_u64=1844674407370955161",
+        "&unsigned_u128=34028236692093846346337460743176821145",
+        "&ratio_f32=1.5",
+        "&score_f64=-42.25",
+        "&initial=Z",
+        "&opt_present=99",
+        "&opt_empty=",
+        "&ignored_extra=should+be+skipped"
+    );
+    let req = Request::new(
+        "POST",
+        "/oauth/token",
+        hdrs,
+        Some(payload.as_bytes().to_vec()),
+        BodyLimit::default(),
+    );
+
+    let parsed: AllTypesForm = req.form().await.expect("valid form deserialization");
+    assert_eq!(parsed.grant_type, GrantType::AuthorizationCode);
+    assert_eq!(parsed.client_id, ClientId("app-42".to_owned()));
+    assert_eq!(parsed.name, "Jane Doe 世界&co=1");
+    assert!(parsed.active);
+    assert!(!parsed.disabled);
+    assert_eq!(parsed.signed_i8, -12);
+    assert_eq!(parsed.signed_i64, -9_000_000_000);
+    assert_eq!(
+        parsed.signed_i128,
+        -17_014_118_346_046_923_173_168_730_371_588_410_572
+    );
+    assert_eq!(parsed.unsigned_u16, 65000);
+    assert_eq!(parsed.unsigned_u64, 1_844_674_407_370_955_161);
+    assert_eq!(
+        parsed.unsigned_u128,
+        34_028_236_692_093_846_346_337_460_743_176_821_145
+    );
+    assert!((parsed.ratio_f32 - 1.5).abs() < f32::EPSILON);
+    assert!((parsed.score_f64 + 42.25).abs() < f64::EPSILON);
+    assert_eq!(parsed.initial, 'Z');
+    assert_eq!(parsed.opt_present, Some(99));
+    assert_eq!(parsed.opt_empty, Some(String::new()));
+    assert_eq!(parsed.opt_missing, None);
+}
+
+#[tokio::test]
+async fn request_form_deserializes_maps_pair_seqs_and_empty_optional_structs() {
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+    struct OptionalOnly {
+        a: Option<String>,
+        b: Option<i32>,
+    }
+
+    let mut hdrs = Headers::new();
+    hdrs.set("content-type", "application/x-www-form-urlencoded");
+
+    // Empty body into all-optional struct.
+    let empty_req = Request::new(
+        "POST",
+        "/empty",
+        hdrs.clone(),
+        Some(Vec::new()),
+        BodyLimit::default(),
+    );
+    let empty_val: OptionalOnly = empty_req.form().await.expect("empty optional struct");
+    assert_eq!(empty_val, OptionalOnly::default());
+
+    // BTreeMap<String, i32> deserialization.
+    let map_req = Request::new(
+        "POST",
+        "/map",
+        hdrs.clone(),
+        Some(b"a=1&b=-2&a=3".to_vec()),
+        BodyLimit::default(),
+    );
+    let map_val: BTreeMap<String, i32> = map_req.form().await.expect("typed map");
+    assert_eq!(map_val.get("a"), Some(&3));
+    assert_eq!(map_val.get("b"), Some(&-2));
+
+    // Vec<(String, String)> pair sequence deserialization preserves duplicates and order.
+    let seq_req = Request::new(
+        "POST",
+        "/seq",
+        hdrs,
+        Some(b"tag=rust+lang&tag=wasm%2F32".to_vec()),
+        BodyLimit::default(),
+    );
+    let seq_val: Vec<(String, String)> = seq_req.form().await.expect("pair sequence");
+    assert_eq!(
+        seq_val,
+        vec![
+            ("tag".to_owned(), "rust lang".to_owned()),
+            ("tag".to_owned(), "wasm/32".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn request_form_pairs_and_form_map_preserve_semantics_and_decoding() {
+    let mut hdrs = Headers::new();
+    hdrs.set(
+        "Content-Type",
+        "  application/x-www-form-urlencoded ; charset=utf-8",
+    );
+    let body = b"&tag=a+1&tag=b%202&flag&empty=&sig=x%3Dy=z&&k+1=v%2B2&".to_vec();
+
+    let req_pairs = Request::new(
+        "POST",
+        "/webhook",
+        hdrs.clone(),
+        Some(body.clone()),
+        BodyLimit::default(),
+    );
+    let pairs = req_pairs.form_pairs().await.expect("form_pairs succeeds");
+    assert_eq!(
+        pairs,
+        vec![
+            ("tag".to_owned(), "a 1".to_owned()),
+            ("tag".to_owned(), "b 2".to_owned()),
+            ("flag".to_owned(), String::new()),
+            ("empty".to_owned(), String::new()),
+            ("sig".to_owned(), "x=y=z".to_owned()),
+            ("k 1".to_owned(), "v+2".to_owned()),
+        ]
+    );
+
+    let req_map = Request::new("POST", "/webhook", hdrs, Some(body), BodyLimit::default());
+    let map = req_map.form_map().await.expect("form_map succeeds");
+    assert_eq!(map.get("tag").map(String::as_str), Some("b 2"));
+    assert_eq!(map.get("flag").map(String::as_str), Some(""));
+    assert_eq!(map.get("empty").map(String::as_str), Some(""));
+    assert_eq!(map.get("sig").map(String::as_str), Some("x=y=z"));
+    assert_eq!(map.get("k 1").map(String::as_str), Some("v+2"));
+}
+
+#[tokio::test]
+async fn request_form_rejects_missing_or_wrong_content_type_without_consuming_body() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Missing Content-Type -> 415 UNSUPPORTED_MEDIA_TYPE, buffered body still readable.
+    let req_missing = Request::new(
+        "POST",
+        "/form",
+        Headers::new(),
+        Some(b"a=1".to_vec()),
+        BodyLimit::default(),
+    );
+    match req_missing.form_pairs().await.unwrap_err() {
+        ServerError::Http(err) => {
+            assert_eq!(err.status, 415);
+            assert_eq!(err.code.as_deref(), Some("UNSUPPORTED_MEDIA_TYPE"));
+        }
+        other => panic!("expected 415 UNSUPPORTED_MEDIA_TYPE, got {other:?}"),
+    }
+    // Body must remain unconsumed.
+    assert_eq!(req_missing.text().await.expect("body unconsumed"), "a=1");
+
+    // 2. Wrong Content-Type -> 415 UNSUPPORTED_MEDIA_TYPE, lazy stream never initialized.
+    let initialized = Arc::new(AtomicBool::new(false));
+    let init_flag = Arc::clone(&initialized);
+    let mut wrong_hdrs = Headers::new();
+    wrong_hdrs.set("content-type", "application/json; charset=utf-8");
+    let req_lazy = Request::from_lazy_stream(
+        "POST",
+        "/form",
+        wrong_hdrs,
+        move || {
+            init_flag.store(true, Ordering::SeqCst);
+            Box::pin(futures_util::stream::once(async {
+                Ok(Bytes::from_static(b"a=1"))
+            }))
+        },
+        BodyLimit::default(),
+    );
+
+    match req_lazy
+        .form::<std::collections::HashMap<String, String>>()
+        .await
+        .unwrap_err()
+    {
+        ServerError::Http(err) => {
+            assert_eq!(err.status, 415);
+            assert_eq!(err.code.as_deref(), Some("UNSUPPORTED_MEDIA_TYPE"));
+        }
+        other => panic!("expected 415 UNSUPPORTED_MEDIA_TYPE, got {other:?}"),
+    }
+    assert!(
+        !initialized.load(Ordering::SeqCst),
+        "lazy body stream must not be consumed on 415"
+    );
+
+    match req_lazy.form_map().await.unwrap_err() {
+        ServerError::Http(err) => {
+            assert_eq!(err.status, 415);
+            assert_eq!(err.code.as_deref(), Some("UNSUPPORTED_MEDIA_TYPE"));
+        }
+        other => panic!("expected 415 UNSUPPORTED_MEDIA_TYPE, got {other:?}"),
+    }
+    assert!(
+        !initialized.load(Ordering::SeqCst),
+        "lazy body stream must still not be consumed on 415"
+    );
+}
+
+#[tokio::test]
+async fn request_form_rejects_malformed_utf8_and_type_mismatches_with_400_invalid_form() {
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Typed {
+        count: u32,
+        flag: bool,
+    }
+
+    let mut hdrs = Headers::new();
+    hdrs.set("content-type", "application/x-www-form-urlencoded");
+
+    // Malformed UTF-8 bytes -> 400 INVALID_FORM for form, form_pairs, and form_map.
+    let bad_bytes = vec![b'k', b'=', 0xff, 0xfe];
+    for case in 0..3 {
+        let req = Request::new(
+            "POST",
+            "/bad-utf8",
+            hdrs.clone(),
+            Some(bad_bytes.clone()),
+            BodyLimit::default(),
+        );
+        let err = match case {
+            0 => req.form::<Typed>().await.unwrap_err(),
+            1 => req.form_pairs().await.unwrap_err(),
+            _ => req.form_map().await.unwrap_err(),
+        };
+        match err {
+            ServerError::Http(http_err) => {
+                assert_eq!(http_err.status, 400);
+                assert_eq!(http_err.code.as_deref(), Some("INVALID_FORM"));
+            }
+            other => panic!("expected 400 INVALID_FORM, got {other:?}"),
+        }
+    }
+
+    // Type mismatch -> 400 INVALID_FORM.
+    for raw in [
+        "count=not_a_number&flag=true",
+        "count=10&flag=not_a_bool",
+        "count=10", // missing required field `flag`
+    ] {
+        let req = Request::new(
+            "POST",
+            "/mismatch",
+            hdrs.clone(),
+            Some(raw.as_bytes().to_vec()),
+            BodyLimit::default(),
+        );
+        match req.form::<Typed>().await.unwrap_err() {
+            ServerError::Http(http_err) => {
+                assert_eq!(http_err.status, 400);
+                assert_eq!(http_err.code.as_deref(), Some("INVALID_FORM"));
+            }
+            other => panic!("expected 400 INVALID_FORM for {raw:?}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_form_enforces_body_limit_via_content_length_and_streaming() {
+    // 1. Content-Length pre-check -> 413 PAYLOAD_TOO_LARGE.
+    let mut hdrs = Headers::new();
+    hdrs.set("content-type", "application/x-www-form-urlencoded");
+    hdrs.set("content-length", "100");
+    let req_cl = Request::new(
+        "POST",
+        "/limited",
+        hdrs.clone(),
+        Some(b"a=1".to_vec()),
+        BodyLimit::Bytes(10),
+    );
+    match req_cl.form_pairs().await.unwrap_err() {
+        ServerError::Http(err) => {
+            assert_eq!(err.status, 413);
+            assert_eq!(err.code.as_deref(), Some("PAYLOAD_TOO_LARGE"));
+        }
+        other => panic!("expected 413 PAYLOAD_TOO_LARGE, got {other:?}"),
+    }
+
+    // 2. Streaming byte limit -> 413 PAYLOAD_TOO_LARGE.
+    let mut stream_hdrs = Headers::new();
+    stream_hdrs.set("content-type", "application/x-www-form-urlencoded");
+    let chunks = vec![
+        Ok(Bytes::from_static(b"key=12345")),
+        Ok(Bytes::from_static(b"67890")),
+    ];
+    let stream: BoxByteStream = Box::pin(futures_util::stream::iter(chunks));
+    let req_stream = Request::from_stream(
+        "POST",
+        "/stream-limited",
+        stream_hdrs,
+        stream,
+        BodyLimit::Bytes(10),
+    );
+    match req_stream.form_map().await.unwrap_err() {
+        ServerError::Http(err) => {
+            assert_eq!(err.status, 413);
+            assert_eq!(err.code.as_deref(), Some("PAYLOAD_TOO_LARGE"));
+        }
+        other => panic!("expected 413 PAYLOAD_TOO_LARGE, got {other:?}"),
+    }
+}

@@ -656,6 +656,59 @@ impl Request {
         crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
     }
 
+    /// Validates that the `Content-Type` header is `application/x-www-form-urlencoded`
+    /// (case-insensitive, with optional parameters) before consuming the body stream.
+    fn validate_form_content_type(&self) -> Result<(), ServerError> {
+        let valid = self.with_headers(|h| {
+            h.get_cow("content-type")
+                .is_some_and(|ct| super::form::is_form_urlencoded_content_type(&ct))
+        });
+        if !valid {
+            return Err(HttpError::unsupported_media_type().into());
+        }
+        Ok(())
+    }
+
+    /// Validates `Content-Type` and reads the request body enforcing [`BodyLimit`].
+    async fn read_form_bytes(&self) -> Result<Bytes, ServerError> {
+        self.validate_form_content_type()?;
+        self.take_bytes_shared().await
+    }
+
+    /// Reads and deserializes an `application/x-www-form-urlencoded` request body directly into `T`
+    /// in a single linear pass without intermediate JSON DOM allocation.
+    ///
+    /// Validates `Content-Type` before consuming the body stream (returning `415 UNSUPPORTED_MEDIA_TYPE`
+    /// if missing or mismatched), enforces [`BodyLimit`] (`413 PAYLOAD_TOO_LARGE`), and returns
+    /// `400 INVALID_FORM` on malformed UTF-8 or deserialization errors.
+    pub async fn form<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
+        let bytes = self.read_form_bytes().await?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| HttpError::invalid_form())?;
+        super::form::from_form_str(text).map_err(|_| HttpError::invalid_form().into())
+    }
+
+    /// Reads and parses an `application/x-www-form-urlencoded` request body into ordered
+    /// `(key, value)` pairs, preserving duplicate keys and decoding `+` and `%XX`.
+    ///
+    /// Validates `Content-Type` before consuming the body stream (`415 UNSUPPORTED_MEDIA_TYPE`),
+    /// enforces [`BodyLimit`] (`413 PAYLOAD_TOO_LARGE`), and returns `400 INVALID_FORM` on invalid UTF-8.
+    pub async fn form_pairs(&self) -> Result<Vec<(String, String)>, ServerError> {
+        let bytes = self.read_form_bytes().await?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| HttpError::invalid_form())?;
+        Ok(super::form::parse_form_pairs(text))
+    }
+
+    /// Reads and parses an `application/x-www-form-urlencoded` request body into a [`HashMap`]
+    /// for O(1) field lookup in a single linear pass.
+    ///
+    /// Validates `Content-Type` before consuming the body stream (`415 UNSUPPORTED_MEDIA_TYPE`),
+    /// enforces [`BodyLimit`] (`413 PAYLOAD_TOO_LARGE`), and returns `400 INVALID_FORM` on invalid UTF-8.
+    pub async fn form_map(&self) -> Result<HashMap<String, String>, ServerError> {
+        let bytes = self.read_form_bytes().await?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| HttpError::invalid_form())?;
+        Ok(super::form::parse_form_map(text))
+    }
+
     /// Parses the request body as `multipart/form-data`, enforcing [`BodyLimit`].
     pub async fn form_data(&self) -> Result<FormData, ServerError> {
         let bytes = self.bytes().await?;

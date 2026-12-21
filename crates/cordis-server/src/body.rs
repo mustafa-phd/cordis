@@ -1,6 +1,7 @@
 //! HTTP `Headers`, `FormData`, streaming `BodyStream` with `bodyLimit` enforcement,
 //! `Request`, `Response`, and `HttpResponseData` matching `packages/server/core/src/body.ts`.
 
+mod form;
 mod headers;
 mod request;
 mod response;
