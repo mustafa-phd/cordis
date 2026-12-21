@@ -17,6 +17,8 @@ pub mod completions;
 pub mod config;
 #[cfg(feature = "runtime")]
 pub mod diagnostics;
+#[cfg(feature = "runtime")]
+pub mod env_loader;
 pub mod help;
 #[cfg(feature = "runtime")]
 pub mod ipc;
@@ -49,17 +51,27 @@ pub use command::{
 pub use completions::{generate_completions, Shell, SUPPORTED_SHELLS};
 #[cfg(feature = "runtime")]
 pub use config::{
-    validate_wasm_plugin_path, DaemonConfig, PluginPolicyError, SignalKind, WorkerConfig,
-    DEFAULT_CONFIG_PATH, EXIT_CODE_FATAL, EXIT_CODE_RELOAD,
+    validate_wasm_plugin_path, DaemonConfig, EnvLoadOptions, PluginPolicyError, SignalKind,
+    WorkerConfig, DEFAULT_CONFIG_PATH, EXIT_CODE_FATAL, EXIT_CODE_RELOAD,
 };
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
-    check_yaml_content, collect_info, format_check_report, format_doctor_report, format_info,
-    format_log_level, run_check, run_doctor, CheckDiagnostic, CheckDiagnosticKind, CheckReport,
-    CheckStatus, DoctorCheck, DoctorReport, InfoReport, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+    build_env_doctor_check, check_yaml_content, collect_info, format_check_report,
+    format_doctor_report, format_info, format_log_level, run_check, run_doctor, CheckDiagnostic,
+    CheckDiagnosticKind, CheckReport, CheckStatus, DoctorCheck, DoctorReport, InfoReport,
+    WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use diagnostics::{run_check_file, run_doctor_with_env};
+#[cfg(feature = "runtime")]
+pub use env_loader::{
+    build_env_config, extra_env_pairs, load_cli_env_with_reader, resolve_effective_mode,
+    CliEnvResult,
+};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use env_loader::{
+    load_cli_env_for_config, load_cli_env_for_config_with_process_env, resolve_env_base_dir,
+};
 pub use help::{
     create_unknown_help_error, format_error, format_help_not_found, intercept_help,
     resolve_command_name, show_command_help, show_command_list, strip_ansi,

@@ -1,24 +1,38 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::main]
-async fn main() {
+fn build_tokio_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|err| {
+            eprintln!("cordis error: failed to initialize Tokio runtime: {err}");
+            std::process::exit(1);
+        })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
     use std::io::IsTerminal;
     use std::path::PathBuf;
 
     use cordis_cli::{
-        build_cli, collect_info, format_check_report, format_doctor_report, format_error,
-        format_info, format_startup_error, parse_args, render_completions, run_check, run_doctor,
-        run_in_process, run_supervised_worker_default, Cli, CliAction, CliError, Supervisor,
-        WorkerConfig, WorkerLaunchSpec, WORKER_IPC_FLAG,
+        build_cli, collect_info, extra_env_pairs, format_check_report, format_doctor_report,
+        format_error, format_info, format_startup_error, load_cli_env_for_config, parse_args,
+        render_completions, run_check, run_doctor, run_in_process, run_supervised_worker_default,
+        Cli, CliAction, CliError, Supervisor, WorkerConfig, WorkerLaunchSpec, WORKER_IPC_FLAG,
     };
+    use cordis_env::PopulateGuard;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // Internal worker bootstrap mode invoked by the supervisor via `--worker-ipc <socket_path>`.
     if args.len() >= 2 && args[0] == WORKER_IPC_FLAG {
         let socket_path = PathBuf::from(&args[1]);
-        match run_supervised_worker_default(&socket_path).await {
+        let rt = build_tokio_runtime();
+        let result = rt.block_on(run_supervised_worker_default(&socket_path));
+        drop(rt);
+        match result {
             Ok(code) => {
                 if code != 0 {
                     std::process::exit(code);
@@ -71,8 +85,25 @@ async fn main() {
         Ok(CliAction::None) => {}
         Ok(CliAction::Run(run)) => {
             let config_path = run.config.path.clone();
+            let env_res = match load_cli_env_for_config(&config_path, &run.env) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("cordis error: failed to load .env files: {err}");
+                    std::process::exit(1);
+                }
+            };
+
             if run.in_process {
-                match run_in_process(run.config).await {
+                // Apply PopulateGuard strictly BEFORE spawning multi-threaded Tokio worker threads
+                // and drop the runtime BEFORE dropping the guard so std::env mutations remain
+                // single-threaded on POSIX targets.
+                let env_guard = (!env_res.disabled).then(|| PopulateGuard::apply(&env_res.loaded));
+                let rt = build_tokio_runtime();
+                let result = rt.block_on(run_in_process(run.config));
+                drop(rt);
+                drop(env_guard);
+
+                match result {
                     Ok(code) if code != 0 => std::process::exit(code),
                     Ok(_) => {}
                     Err(err) => {
@@ -84,14 +115,24 @@ async fn main() {
                     }
                 }
             } else {
-                let launch_spec = match WorkerLaunchSpec::current_exe() {
+                let mut launch_spec = match WorkerLaunchSpec::current_exe() {
                     Ok(spec) => spec,
                     Err(err) => {
                         eprintln!("cordis error: failed to locate current executable: {err}");
                         std::process::exit(1);
                     }
                 };
-                match Supervisor::new(run.config, launch_spec).run().await {
+                if !env_res.disabled {
+                    launch_spec
+                        .extra_env
+                        .extend(extra_env_pairs(&env_res.loaded));
+                }
+
+                let rt = build_tokio_runtime();
+                let result = rt.block_on(Supervisor::new(run.config, launch_spec).run());
+                drop(rt);
+
+                match result {
                     Ok(outcome) => {
                         if outcome.exit_code != 0 {
                             std::process::exit(outcome.exit_code);

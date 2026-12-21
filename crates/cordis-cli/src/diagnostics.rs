@@ -10,9 +10,11 @@ use std::fmt;
 use cordis_config_core::{
     interpolate_env, parse_yaml, unresolved_aliases, ConfigValue, PathSegment, GROUP_NAME,
 };
-use cordis_logger::{resolve_env_log_level, LoggerLevel};
+use cordis_logger::{LogLevelFilter, LoggerLevel};
 
-use crate::cli::{CheckOptions, DoctorOptions, InfoOptions, CORDIS_VERSION};
+use crate::cli::{
+    resolve_env_log_filter_spec, CheckOptions, DoctorOptions, InfoOptions, CORDIS_VERSION,
+};
 use crate::config::{validate_wasm_plugin_path, WorkerConfig};
 
 /// Expected 4-byte WebAssembly binary magic header (`\0asm`).
@@ -37,22 +39,53 @@ pub struct InfoReport {
     pub config_path: String,
 }
 
-/// Formats a `LoggerLevel` / `u8` level into its canonical lowercase name.
-pub fn format_log_level(level: Option<u8>) -> String {
-    match level {
-        Some(v) if v == LoggerLevel::Error.as_u8() => "error".to_string(),
-        Some(v) if v == LoggerLevel::Warn.as_u8() => "warn".to_string(),
-        Some(v) if v == LoggerLevel::Info.as_u8() => "info".to_string(),
-        Some(v) if v == LoggerLevel::Debug.as_u8() => "debug".to_string(),
-        Some(other) => format!("level({other})"),
-        None => "info (default)".to_string(),
+fn format_scalar_level(level: u8) -> String {
+    if level == LoggerLevel::Error.as_u8() {
+        "error".to_string()
+    } else if level == LoggerLevel::Warn.as_u8() {
+        "warn".to_string()
+    } else if level == LoggerLevel::Info.as_u8() {
+        "info".to_string()
+    } else if level == LoggerLevel::Debug.as_u8() {
+        "debug".to_string()
+    } else {
+        format!("level({level})")
+    }
+}
+
+/// Formats a scalar log level or per-namespace filter directive into a canonical string.
+pub fn format_log_level(level: Option<&str>) -> String {
+    let Some(raw) = level.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "info (default)".to_string();
+    };
+    match LogLevelFilter::parse(raw) {
+        Some(filter) => {
+            let mut parts = Vec::new();
+            if let Some(default) = filter.default_level() {
+                parts.push(format_scalar_level(default));
+            }
+            let mut targets: Vec<(&str, u8)> = filter.targets().collect();
+            targets.sort_by(|a, b| a.0.cmp(b.0));
+            for (target, lvl) in targets {
+                parts.push(format!("{target}={}", format_scalar_level(lvl)));
+            }
+            if parts.is_empty() {
+                "info (default)".to_string()
+            } else {
+                parts.join(",")
+            }
+        }
+        None => raw.to_string(),
     }
 }
 
 /// Collects environment and configuration summary for `cordis info` without printing
 /// any raw environment variable values.
 pub fn collect_info(options: &InfoOptions) -> InfoReport {
-    let resolved_level = options.log_level.or_else(resolve_env_log_level);
+    let resolved_level = options
+        .log_level
+        .clone()
+        .or_else(resolve_env_log_filter_spec);
 
     #[cfg(not(target_arch = "wasm32"))]
     let (working_dir, config_path) = {
@@ -84,7 +117,7 @@ pub fn collect_info(options: &InfoOptions) -> InfoReport {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         plugin_policy: WASM_POLICY_STATUS.to_string(),
-        log_level: format_log_level(resolved_level),
+        log_level: format_log_level(resolved_level.as_deref()),
         working_dir,
         config_path,
     }
@@ -301,16 +334,28 @@ pub fn check_yaml_content(
     }
 }
 
-/// Runs `cordis check` against a file on disk using the current process environment.
+/// Runs `cordis check` against a file on disk after loading the `.env` cascade
+/// (unless `--no-env` is specified).
 pub fn run_check(options: &CheckOptions) -> CheckReport {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let env: BTreeMap<String, String> = std::env::vars().collect();
-        run_check_file(
-            std::path::Path::new(&options.path),
-            &env,
-            &options.extra_plugins,
-        )
+        match crate::env_loader::load_cli_env_for_config(&options.path, &options.env) {
+            Ok(env_res) => run_check_file(
+                std::path::Path::new(&options.path),
+                env_res.loaded.env.as_map(),
+                &options.extra_plugins,
+            ),
+            Err(err) => CheckReport {
+                config_path: options.path.clone(),
+                diagnostics: vec![CheckDiagnostic {
+                    kind: CheckDiagnosticKind::Io,
+                    message: format!("failed to load .env files: {err}"),
+                    line: None,
+                    column: None,
+                }],
+                wasm_plugins: Vec::new(),
+            },
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -571,18 +616,105 @@ impl DoctorReport {
     }
 }
 
+/// Builds a `cordis doctor` diagnostic check summarizing `.env` cascade loading,
+/// parse warnings, and winning sources with sensitive values redacted.
+pub fn build_env_doctor_check(
+    result: Result<&crate::env_loader::CliEnvResult, &cordis_env::EnvError>,
+) -> DoctorCheck {
+    let name = "Environment (.env)".to_string();
+    match result {
+        Err(err) => DoctorCheck {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!("failed to load .env files: {err}"),
+            fix: Some("Check file permissions and paths for your .env files.".to_string()),
+        },
+        Ok(env_res) if env_res.disabled => DoctorCheck {
+            name,
+            status: CheckStatus::Pass,
+            detail: format!("skipped (--no-env; mode={})", env_res.mode),
+            fix: None,
+        },
+        Ok(env_res) => {
+            let mut parts = Vec::new();
+            parts.push(format!("mode={}", env_res.mode));
+
+            if env_res.loaded_files.is_empty() {
+                parts.push("loaded=none".to_string());
+            } else {
+                parts.push(format!("loaded=[{}]", env_res.loaded_files.join(", ")));
+            }
+
+            if !env_res.loaded.file_keys.is_empty() {
+                let mut entries = Vec::with_capacity(env_res.loaded.file_keys.len());
+                for key in &env_res.loaded.file_keys {
+                    let display_val = if cordis_env::is_sensitive_key(key) {
+                        "[REDACTED]"
+                    } else {
+                        env_res.loaded.env.get(key).unwrap_or("")
+                    };
+                    let source = env_res
+                        .loaded
+                        .sources
+                        .get(key)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "unknown".to_string());
+                    entries.push(format!("{key}={display_val} ({source})"));
+                }
+                parts.push(format!("vars=[{}]", entries.join(", ")));
+            }
+
+            if !env_res.loaded.diagnostics.is_empty() {
+                let warnings = env_res
+                    .loaded
+                    .diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                parts.push(format!("warnings=[{warnings}]"));
+                return DoctorCheck {
+                    name,
+                    status: CheckStatus::Warn,
+                    detail: parts.join("; "),
+                    fix: Some("Fix malformed lines in the reported .env file(s).".to_string()),
+                };
+            }
+
+            DoctorCheck {
+                name,
+                status: CheckStatus::Pass,
+                detail: parts.join("; "),
+                fix: None,
+            }
+        }
+    }
+}
+
 /// Runs non-destructive local health checks for `cordis doctor`.
 pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let env: BTreeMap<String, String> = std::env::vars().collect();
         let temp_dir = std::env::temp_dir();
-        run_doctor_with_env(
+        let env_result = crate::env_loader::load_cli_env_for_config(&options.path, &options.env);
+        let env_check = build_env_doctor_check(env_result.as_ref());
+        let fallback_env: BTreeMap<String, String> = if env_result.is_ok() {
+            BTreeMap::new()
+        } else {
+            std::env::vars().collect()
+        };
+        let env_map = match &env_result {
+            Ok(env_res) => env_res.loaded.env.as_map(),
+            Err(_) => &fallback_env,
+        };
+        let mut report = run_doctor_with_env(
             std::path::Path::new(&options.path),
-            &env,
+            env_map,
             &options.extra_plugins,
             &temp_dir,
-        )
+        );
+        report.checks.insert(0, env_check);
+        report
     }
 
     #[cfg(target_arch = "wasm32")]

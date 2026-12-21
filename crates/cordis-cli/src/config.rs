@@ -94,6 +94,17 @@ impl Default for DaemonConfig {
     }
 }
 
+/// CLI options controlling automatic `.env` cascade loading.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvLoadOptions {
+    /// Active environment mode (overrides `NODE_ENV` / `"development"`).
+    pub mode: Option<String>,
+    /// Explicit `.env` file paths (replaces the default 4-file cascade when non-empty).
+    pub env_files: Vec<String>,
+    /// Skip `.env` file loading and use only process environment variables.
+    pub no_env: bool,
+}
+
 /// Configuration transmitted from supervisor to worker via `IpcMessage::ConfigBootstrap`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerConfig {
@@ -105,8 +116,9 @@ pub struct WorkerConfig {
     pub daemon: DaemonConfig,
     /// Enable file watching / reload notifications.
     pub watch: bool,
-    /// Optional minimum log verbosity level (`0..=3` matching `cordis_logger::LoggerLevel`).
-    pub log_level: Option<u8>,
+    /// Optional validated log verbosity level or per-namespace filter directive
+    /// (e.g. `"info"`, `"debug"`, `"info,http=debug,http:client=warn"`).
+    pub log_level: Option<String>,
     /// Optional list of WASM plugin module paths (strictly `.wasm` only; native addons rejected).
     pub wasm_plugins: Vec<String>,
 }

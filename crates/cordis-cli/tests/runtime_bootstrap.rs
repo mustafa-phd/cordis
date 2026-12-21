@@ -575,3 +575,70 @@ async fn supervised_binary_boots_wasm_plugins_and_shuts_down_cleanly_on_signal()
     assert_eq!(outcome.spawns, 1);
     assert_eq!(outcome.heartbeat_timeouts, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervised_worker_receives_extra_env_from_dotenv_cascade_and_log_filter() {
+    let ws = TempWorkspace::new("supervised-env");
+    let config_path = ws.path().join("cordis.yml");
+    let echo_wasm = ws.path().join("echo.wasm");
+
+    std::fs::write(&echo_wasm, build_config_echo_wasm()).unwrap();
+    std::fs::write(ws.path().join(".env"), "CORDIS_SUPERVISED_TAG=from-base\n").unwrap();
+    std::fs::write(
+        ws.path().join(".env.staging"),
+        "CORDIS_SUPERVISED_TAG=from-staging\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &config_path,
+        "- id: echo\n  name: ./echo.wasm\n  config:\n    tag: ${CORDIS_SUPERVISED_TAG}\n",
+    )
+    .unwrap();
+
+    let env_res = cordis_cli::load_cli_env_for_config(
+        config_path.to_str().unwrap(),
+        &cordis_cli::EnvLoadOptions {
+            mode: Some("staging".to_string()),
+            env_files: Vec::new(),
+            no_env: false,
+        },
+    )
+    .expect("load .env cascade");
+    let pairs = cordis_cli::extra_env_pairs(&env_res.loaded);
+    assert!(pairs
+        .iter()
+        .any(|(k, v)| k == "CORDIS_SUPERVISED_TAG" && v == "from-staging"));
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = tx.send(SignalKind::SigTerm);
+    });
+
+    let config = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        log_level: Some("info,worker=debug,http:client=warn".to_owned()),
+        daemon: DaemonConfig {
+            enabled: true,
+            auto_restart: false,
+            heartbeat_interval_ms: Some(50),
+            heartbeat_timeout_ms: Some(500),
+            ..DaemonConfig::default()
+        },
+        ..WorkerConfig::default()
+    };
+
+    let bin = env!("CARGO_BIN_EXE_cordis");
+    let mut spec = WorkerLaunchSpec::new(bin);
+    spec.extra_env.extend(pairs);
+
+    let outcome = Supervisor::new(config, spec)
+        .with_signal_receiver(rx)
+        .run()
+        .await
+        .expect("supervised worker with extra_env and log_level filter");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.spawns, 1);
+    assert_eq!(outcome.heartbeat_timeouts, 0);
+}

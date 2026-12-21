@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use cordis_cli::CliError;
 use cordis_cli::{
-    decode_frame, encode_frame, parse_args, validate_wasm_plugin_path, CliAction, ConfigBootstrap,
-    DaemonConfig, ExitDecision, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, SharedState,
-    SignalKind, StartPayload, SupervisorPolicy, WorkerConfig, WorkerExitStatus, CORDIS_VERSION,
+    decode_frame, encode_frame, extra_env_pairs, load_cli_env_with_reader, parse_args,
+    validate_wasm_plugin_path, CliAction, ConfigBootstrap, DaemonConfig, EnvLoadOptions,
+    ExitDecision, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, SharedState, SignalKind,
+    StartPayload, SupervisorPolicy, WorkerConfig, WorkerExitStatus, CORDIS_VERSION,
     DEFAULT_MAX_FRAME_SIZE, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, FRAME_HEADER_LEN,
 };
-use cordis_logger::LoggerLevel;
 
 fn args(slice: &[&str]) -> Vec<String> {
     slice.iter().map(|s| (*s).to_string()).collect()
@@ -73,7 +73,7 @@ fn cli_parses_run_flags_and_rejects_node_specific_flags() {
             assert!(run.config.daemon.enabled);
             assert!(run.config.watch);
             assert!(!run.in_process);
-            assert_eq!(run.config.log_level, Some(LoggerLevel::Debug.as_u8()));
+            assert_eq!(run.config.log_level.as_deref(), Some("debug"));
         }
         other => panic!("expected Run, got {other:?}"),
     }
@@ -89,7 +89,7 @@ fn cli_parses_run_flags_and_rejects_node_specific_flags() {
         CliAction::Run(run) => {
             assert!(run.in_process);
             assert!(!run.config.daemon.enabled);
-            assert_eq!(run.config.log_level, Some(LoggerLevel::Warn.as_u8()));
+            assert_eq!(run.config.log_level.as_deref(), Some("warn"));
         }
         other => panic!("expected Run, got {other:?}"),
     }
@@ -219,7 +219,7 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
                     ..DaemonConfig::default()
                 },
                 watch: true,
-                log_level: Some(LoggerLevel::Debug.as_u8()),
+                log_level: Some("info,http=debug,http:client=warn".to_string()),
                 wasm_plugins: vec!["plugin.wasm".to_string()],
             },
             shared: shared.clone(),
@@ -499,4 +499,221 @@ fn startup_error_formatting_includes_actionable_recovery_hints() {
     let perm_msg = format_startup_error("cordis supervisor error", &perm_err, None);
     assert!(perm_msg.contains("permissions"));
     assert!(perm_msg.contains("cordis doctor"));
+}
+
+#[test]
+fn cli_parses_per_namespace_log_level_directives_and_rejects_invalid() {
+    // Multi-target directive: info,http=debug
+    let parsed = parse_args(
+        &args(&["run", "--log-level", "info,http=debug"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match parsed {
+        CliAction::Run(run) => {
+            assert_eq!(run.config.log_level.as_deref(), Some("info,http=debug"));
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // Hierarchical directive: info,http=debug,http:client=warn
+    let hierarchical = parse_args(
+        &args(&["run", "--log-level", "info,http=debug,http:client=warn"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match hierarchical {
+        CliAction::Run(run) => {
+            assert_eq!(
+                run.config.log_level.as_deref(),
+                Some("info,http=debug,http:client=warn")
+            );
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // Scalar numeric level `3`
+    let numeric = parse_args(
+        &args(&["run", "--log-level", "3"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match numeric {
+        CliAction::Run(run) => {
+            assert_eq!(run.config.log_level.as_deref(), Some("3"));
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // Invalid directive `info,http=bogus` returns CliSyntaxError with clear guidance
+    let invalid = parse_args(
+        &args(&["run", "--log-level", "info,http=bogus"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap_err();
+    match invalid {
+        CliError::Syntax(err) => {
+            assert!(
+                err.message.contains("target=level"),
+                "expected guidance about target=level, got: {}",
+                err.message
+            );
+        }
+        other => panic!("expected CliError::Syntax, got {other:?}"),
+    }
+
+    // Empty target `=debug` is rejected
+    let empty_target = parse_args(
+        &args(&["run", "--log-level", "=debug"]),
+        WorkerConfig::default(),
+        false,
+    );
+    assert!(matches!(empty_target, Err(CliError::Syntax(_))));
+}
+
+#[test]
+fn cli_parses_env_flags_on_run_check_and_doctor() {
+    // `run --mode staging --env-file .env.a --env-file .env.b`
+    let run_res = parse_args(
+        &args(&[
+            "run",
+            "./app.yml",
+            "--mode",
+            "staging",
+            "--env-file",
+            ".env.a",
+            "--env-file",
+            ".env.b",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match run_res {
+        CliAction::Run(run) => {
+            assert_eq!(run.env.mode.as_deref(), Some("staging"));
+            assert_eq!(run.env.env_files, vec![".env.a", ".env.b"]);
+            assert!(!run.env.no_env);
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // `run --no-env`
+    let run_no_env =
+        parse_args(&args(&["run", "--no-env"]), WorkerConfig::default(), false).unwrap();
+    match run_no_env {
+        CliAction::Run(run) => {
+            assert!(run.env.no_env);
+        }
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    // `check --mode staging --env-file .env.custom --no-env`
+    let check_res = parse_args(
+        &args(&[
+            "check",
+            "./app.yml",
+            "--mode",
+            "staging",
+            "--env-file",
+            ".env.custom",
+            "--no-env",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match check_res {
+        CliAction::Check(opts) => {
+            assert_eq!(opts.path, "./app.yml");
+            assert_eq!(
+                opts.env,
+                EnvLoadOptions {
+                    mode: Some("staging".to_string()),
+                    env_files: vec![".env.custom".to_string()],
+                    no_env: true,
+                }
+            );
+        }
+        other => panic!("expected Check, got {other:?}"),
+    }
+
+    // `doctor --mode production --env-file .env.1 --env-file .env.2`
+    let doctor_res = parse_args(
+        &args(&[
+            "doctor",
+            "./app.yml",
+            "--mode",
+            "production",
+            "--env-file",
+            ".env.1",
+            "--env-file",
+            ".env.2",
+        ]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap();
+    match doctor_res {
+        CliAction::Doctor(opts) => {
+            assert_eq!(opts.path, "./app.yml");
+            assert_eq!(opts.env.mode.as_deref(), Some("production"));
+            assert_eq!(opts.env.env_files, vec![".env.1", ".env.2"]);
+            assert!(!opts.env.no_env);
+        }
+        other => panic!("expected Doctor, got {other:?}"),
+    }
+}
+
+#[test]
+fn env_loader_cascade_precedence_and_extra_env_pairs() {
+    let mut reader = cordis_env::MemoryFileReader::new();
+    reader
+        .insert(".env", "A=base\nB=base\nC=base\nD=base\nE=base\n")
+        .insert(".env.local", "B=local\nC=local\nD=local\nE=local\n")
+        .insert(".env.staging", "C=staging\nD=staging\nE=staging\n")
+        .insert(".env.staging.local", "D=staging_local\nE=staging_local\n");
+
+    let mut process_env = BTreeMap::new();
+    process_env.insert("E".to_string(), "shell".to_string());
+
+    let opts = EnvLoadOptions {
+        mode: Some("staging".to_string()),
+        env_files: Vec::new(),
+        no_env: false,
+    };
+    let res = load_cli_env_with_reader(&reader, &process_env, &opts).unwrap();
+    assert!(!res.disabled);
+    assert_eq!(res.mode, "staging");
+    assert_eq!(res.loaded_files.len(), 4);
+    assert_eq!(res.loaded.env.get("A"), Some("base"));
+    assert_eq!(res.loaded.env.get("B"), Some("local"));
+    assert_eq!(res.loaded.env.get("C"), Some("staging"));
+    assert_eq!(res.loaded.env.get("D"), Some("staging_local"));
+    assert_eq!(res.loaded.env.get("E"), Some("shell"));
+
+    let pairs: BTreeMap<String, String> = extra_env_pairs(&res.loaded).into_iter().collect();
+    assert_eq!(pairs.get("A").map(String::as_str), Some("base"));
+    assert_eq!(pairs.get("D").map(String::as_str), Some("staging_local"));
+    // Shell env wins over .env files in extra_env_pairs too.
+    assert_eq!(pairs.get("E").map(String::as_str), Some("shell"));
+
+    // `--no-env` skips all .env files and preserves only process_env.
+    let disabled_res = load_cli_env_with_reader(
+        &reader,
+        &process_env,
+        &EnvLoadOptions {
+            no_env: true,
+            ..EnvLoadOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(disabled_res.disabled);
+    assert!(disabled_res.loaded_files.is_empty());
+    assert_eq!(disabled_res.loaded.env.get("A"), None);
+    assert_eq!(disabled_res.loaded.env.get("E"), Some("shell"));
 }
