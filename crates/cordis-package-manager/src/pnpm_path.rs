@@ -1,7 +1,6 @@
 //! pnpm dependency path parsing and virtual store entry filename hashing.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::version::compare_versions;
 
@@ -191,12 +190,8 @@ fn is_ambiguous(dep_path: &str) -> bool {
 }
 
 fn sha256_hex_32(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut hex = String::with_capacity(32);
-    for byte in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
+    let mut hex = cordis_core::sha256_hex(input.as_bytes());
+    hex.truncate(32);
     hex
 }
 
@@ -399,5 +394,22 @@ mod tests {
             "Upper@1.0.0_2f38233065cbb506de7089bd7fce2421",
             120
         ));
+    }
+
+    #[test]
+    fn hashes_empty_and_non_ascii_inputs_with_fips_180_4_prefix() {
+        assert_eq!(sha256_hex_32(""), "e3b0c44298fc1c149afbf4c8996fb924");
+        assert_eq!(
+            sha256_hex_32("Upper@1.0.0"),
+            "2f38233065cbb506de7089bd7fce2421"
+        );
+        assert_eq!(
+            sha256_hex_32("café@1.0.0"),
+            "2f6c1d0758947c20951bb410888b8026"
+        );
+        assert_eq!(
+            sha256_hex_32("日本語@1.0.0"),
+            "43acc5c01eba36ce733316794e39b4f4"
+        );
     }
 }
