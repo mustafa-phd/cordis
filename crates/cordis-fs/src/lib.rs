@@ -40,8 +40,8 @@ pub use local::LocalFs;
 #[cfg(feature = "memory")]
 pub use memory::{ClockFn, MemoryFs, MemoryTree};
 pub use path::{
-    PathInput, assert_location, encode_name, is_hierarchical, is_url, percent_decode_segment,
-    resolve_path,
+    PathInput, assert_location, decode_percent_strict, encode_name, is_hierarchical,
+    is_scheme_only, is_url, percent_decode_segment, resolve_path,
 };
 pub use provider::{
     BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FsProvider,

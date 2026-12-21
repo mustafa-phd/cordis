@@ -1,7 +1,7 @@
 use std::fmt;
 
 use cordis_config_core::{ConfigValue, GROUP_NAME};
-use cordis_core::{find_forbidden_native_extension, is_wasm_path};
+use cordis_wasm_host::{find_forbidden_native_extension, is_wasm_path};
 use serde::{Deserialize, Serialize};
 
 /// Exit code emitted by a worker to request an immediate supervisor reload without backoff.

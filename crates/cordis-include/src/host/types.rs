@@ -63,12 +63,12 @@ impl ComponentMap {
 
 /// Returns whether `specifier` refers to a disallowed native dynamic library.
 pub fn is_native_dynamic_library(specifier: &str) -> bool {
-    cordis_core::is_forbidden_native_extension(specifier)
+    cordis_wasm_host::is_forbidden_native_extension(specifier)
 }
 
 /// Returns whether `specifier` refers to a WebAssembly module.
 pub fn is_wasm_specifier(specifier: &str) -> bool {
-    cordis_core::is_wasm_path(specifier)
+    cordis_wasm_host::is_wasm_path(specifier)
 }
 
 pub(super) fn unwrap_raw(value: &ConfigValue) -> &ConfigValue {

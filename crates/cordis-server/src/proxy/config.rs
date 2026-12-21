@@ -159,4 +159,4 @@ pub fn is_valid_target(target: &str) -> bool {
 }
 
 /// Returns `true` if `s` is a valid RFC 3986 scheme with trailing colon (`[a-z][a-z0-9+.-]*:`).
-pub use cordis_core::is_scheme_only;
+pub use cordis_http::wire::is_scheme_only;

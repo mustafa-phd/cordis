@@ -99,9 +99,53 @@ pub fn encode_name(name: &str) -> String {
     out
 }
 
+/// Returns `true` if `s` is a valid RFC 3986 scheme with trailing colon (`[a-z][a-z0-9+.-]*:`).
+#[inline]
+pub fn is_scheme_only(s: &str) -> bool {
+    let Some(stem) = s.strip_suffix(':') else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+/// Strictly decodes `%XX` percent-escapes into UTF-8 while preserving `+` literally,
+/// matching JavaScript `decodeURIComponent`.
+///
+/// Returns `None` if a `%` escape is truncated, contains non-hex digits,
+/// or produces invalid UTF-8 bytes.
+pub fn decode_percent_strict(input: &str) -> Option<String> {
+    if !input.as_bytes().contains(&b'%') {
+        return Some(input.to_owned());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = cordis_core::hex_nibble(bytes[i + 1])?;
+            let lo = cordis_core::hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Strictly percent-decode a URL path segment as UTF-8.
 pub fn percent_decode_segment(segment: &str, url: &Url) -> FsResult<String> {
-    cordis_core::decode_percent_strict(segment).ok_or_else(|| {
+    decode_percent_strict(segment).ok_or_else(|| {
         FsError::new(
             FsErrorCode::InvalidPath,
             Some(url.clone()),

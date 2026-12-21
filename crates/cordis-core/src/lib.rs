@@ -14,8 +14,6 @@ pub mod diagnostics;
 pub mod error;
 pub mod events;
 pub mod fiber;
-pub mod http_envelope;
-pub mod http_util;
 pub mod integrity;
 pub mod lock;
 pub mod reflect;
@@ -23,9 +21,11 @@ pub mod scheduler;
 pub mod scoped;
 pub mod service;
 pub mod testing;
-pub mod wasm_policy;
 
-pub use codec::{PostcardCodec, decode_postcard, decode_postcard_lenient, encode_postcard};
+pub use codec::{
+    HexDecodeError, PostcardCodec, decode_hex_array, decode_hex_bytes, decode_postcard,
+    decode_postcard_lenient, encode_hex_lower, encode_postcard, hex_nibble,
+};
 pub use component::{
     Component, ComponentExecutor, ComponentRegistry, ComponentRuntime, ConfigValidator, ErrorEvent,
     FiberErrorReport, FiberLifecycleEvent, Inject, ReplaceEvent, StatusChange, StatusEvent,
@@ -51,13 +51,6 @@ pub use fiber::{
     Disposable, DisposerFn, EffectMetadata, EffectOutput, Fiber, FiberConfigHook, FiberOptions,
     FiberSnapshot, FiberState, FiberUpdateEvent, SleepFn, TimeoutPolicy,
 };
-pub use http_envelope::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
-pub use http_util::{
-    HOP_BY_HOP_HEADERS, HexDecodeError, collect_blocked_headers, collect_connection_tokens,
-    decode_hex_array, decode_hex_bytes, decode_percent_lenient, decode_percent_strict,
-    decode_query_component, encode_hex_lower, hex_nibble, is_scheme_only, is_valid_header_value,
-    is_valid_http_token,
-};
 pub use integrity::{
     BLAKE3_HASH_LEN, Blake3Hash, Blake3Hasher, HashChain, IntegrityError, IntegrityLedger,
     LedgerEntry, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN,
@@ -72,10 +65,6 @@ pub use scheduler::Spawner;
 pub use scoped::Scoped;
 pub use service::{CallableService, Service};
 pub use testing::{TestContext, TestContextBuilder};
-pub use wasm_policy::{
-    FORBIDDEN_NATIVE_EXTENSION_STEMS, FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension,
-    is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment,
-};
 
 /// Sleeps asynchronously for `ms` milliseconds on native targets (no-op on `wasm32`).
 pub async fn sleep_ms(ms: u64) {

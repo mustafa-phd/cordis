@@ -26,6 +26,7 @@ pub mod limits;
 pub mod loader;
 pub mod manifest;
 pub mod signature;
+pub mod wasm_policy;
 
 pub use abi::{
     AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
@@ -105,4 +106,8 @@ pub use signature::{
     VerifiedWasmArtifact, WASM_SIGNATURE_CONTEXT, WASM_SIGNATURE_ENVELOPE_VERSION,
     WASM_SIGNATURE_SIDECAR_EXT, WasmSignatureEnvelope, WasmTrustBundle, WasmTrustPolicy,
     WasmTrustStore, blake3_bytes, blake3_hex, verify_manifest_ml_dsa_65_signature,
+};
+pub use wasm_policy::{
+    FORBIDDEN_NATIVE_EXTENSION_STEMS, find_forbidden_native_extension,
+    is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment,
 };

@@ -17,7 +17,7 @@ pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 pub use cordis_wasm_host::{decode_postcard, encode_postcard};
 
 /// Forbidden native dynamic library extensions rejected by the WASM-only policy.
-pub use cordis_core::FORBIDDEN_NATIVE_EXTENSIONS;
+pub use cordis_wasm_host::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
 
 /// Default debounce window coalescing rapid or partial `.wasm` filesystem writes.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
@@ -71,10 +71,10 @@ pub fn decode_postcard_frame<T: for<'de> Deserialize<'de>>(
 
 /// Returns `true` if `path` ends with a forbidden native addon extension
 /// (`.node`, `.so`, `.dylib`, `.dll`, `.pyd`, `.sl`) using plain suffix checks (zero regex).
-pub use cordis_core::is_forbidden_native_extension;
+pub use cordis_wasm_host::is_forbidden_native_extension;
 
 /// Returns `true` if `path` ends with `.wasm` (case-insensitive, zero regex).
-pub use cordis_core::is_wasm_path;
+pub use cordis_wasm_host::is_wasm_path;
 
 /// Validates that `path` is a `.wasm` file and not a forbidden native dynamic library.
 pub fn validate_wasm_path(path: &Path) -> Result<(), HmrError> {

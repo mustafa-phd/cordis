@@ -20,7 +20,7 @@ use tokio::io::AsyncReadExt as _;
 use wasmtime::{Engine, Trap};
 
 /// File extensions forbidden across all Cordis plugin loaders (native addons).
-pub use cordis_core::FORBIDDEN_NATIVE_EXTENSION_STEMS as FORBIDDEN_NATIVE_EXTENSIONS;
+pub use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSION_STEMS as FORBIDDEN_NATIVE_EXTENSIONS;
 
 /// Callback invoked whenever a subscribed event frame is dropped due to a full or closed queue.
 pub type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;

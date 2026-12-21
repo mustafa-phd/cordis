@@ -8,7 +8,6 @@ pub mod overlay;
 pub mod patch;
 pub mod schema;
 pub mod value;
-pub mod wire;
 pub mod yaml;
 
 pub use group::{GroupAction, diff_group};

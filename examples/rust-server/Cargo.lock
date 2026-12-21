@@ -366,7 +366,6 @@ name = "cordis-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "cordis-guest",
  "fips204",
  "futures-util",
  "postcard",
@@ -446,6 +445,7 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
+ "cordis-guest",
  "cordis-http",
  "cordis-ssr",
  "flate2",

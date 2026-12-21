@@ -154,28 +154,25 @@ impl Blake3Hash {
 
     /// Encode this digest as a 64-character lowercase hexadecimal string.
     pub fn to_hex(&self) -> String {
-        crate::http_util::encode_hex_lower(&self.0)
+        crate::codec::encode_hex_lower(&self.0)
     }
 
     /// Decode a 64-character hexadecimal string into a [`Blake3Hash`].
     pub fn from_hex(hex: &str) -> Result<Self, IntegrityError> {
-        crate::http_util::decode_hex_array::<BLAKE3_HASH_LEN>(hex)
+        crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(hex)
             .map(Self)
             .map_err(|err| match err {
-                crate::http_util::HexDecodeError::InvalidLength { expected, actual } => {
+                crate::codec::HexDecodeError::InvalidLength { expected, actual } => {
                     IntegrityError::InvalidHex(format!(
                         "expected {expected} hex chars, got {actual}"
                     ))
                 }
-                crate::http_util::HexDecodeError::InvalidByte { offset, .. } => {
+                crate::codec::HexDecodeError::InvalidByte { offset, .. } => {
                     IntegrityError::InvalidHex(format!("invalid hex byte at offset {offset}"))
                 }
-                crate::http_util::HexDecodeError::OddLength { actual } => {
-                    IntegrityError::InvalidHex(format!(
-                        "expected {} hex chars, got {actual}",
-                        BLAKE3_HASH_LEN * 2
-                    ))
-                }
+                crate::codec::HexDecodeError::OddLength { actual } => IntegrityError::InvalidHex(
+                    format!("expected {} hex chars, got {actual}", BLAKE3_HASH_LEN * 2),
+                ),
             })
     }
 }
@@ -449,7 +446,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 /// Computes a lowercase 64-character hexadecimal FIPS 180-4 SHA-256 digest of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = sha256_bytes(data);
-    crate::http_util::encode_hex_lower(&digest)
+    crate::codec::encode_hex_lower(&digest)
 }
 
 /// Length in bytes of a FIPS 204 ML-DSA-65 public key.

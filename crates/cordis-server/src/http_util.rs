@@ -4,10 +4,182 @@
 //! - Unified percent-decoding (strict URI component, lenient path, query `+` component)
 //! - Direct typed JSON serialization (`sonic-rs` on native targets, `serde_json` on `wasm32`)
 
-pub use cordis_core::http_util::{
-    HOP_BY_HOP_HEADERS, collect_blocked_headers, collect_connection_tokens, decode_percent_lenient,
-    decode_percent_strict, decode_query_component, is_valid_header_value, is_valid_http_token,
-};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+/// Canonical RFC 9110 hop-by-hop headers stripped across proxy and WebSocket upgrade boundaries.
+pub const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`tchar+`).
+#[inline]
+pub fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Returns `true` if `value` is a valid RFC 9110 HTTP field value containing no
+/// forbidden control bytes (`0x00..=0x08`, `0x0A..=0x1F` including CR/LF/NUL, or `0x7F` DEL).
+///
+/// Horizontal tab (`0x09`), space (`0x20`), printable ASCII (`0x21..=0x7E`), and
+/// `obs-text` (`0x80..=0xFF`) are permitted.
+#[inline]
+pub fn is_valid_header_value(value: &str) -> bool {
+    !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+/// Extracts normalized lowercase, non-empty header tokens from a `Connection` header value
+/// (stripping any `\r`/`\n` characters) and inserts them into `out`.
+pub fn collect_connection_tokens(value: &str, out: &mut impl Extend<String>) {
+    for field in value.split(',') {
+        let normalized = if field.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+            field
+                .chars()
+                .filter(|&c| c != '\r' && c != '\n')
+                .collect::<String>()
+                .trim()
+                .to_ascii_lowercase()
+        } else {
+            field.trim().to_ascii_lowercase()
+        };
+        if !normalized.is_empty() {
+            out.extend(std::iter::once(normalized));
+        }
+    }
+}
+
+/// Computes the set of lowercase header names blocked from forwarding, combining `reserved`
+/// with every non-empty token listed in any `Connection` header.
+pub fn collect_blocked_headers<'a, I>(headers: I, reserved: &[&str]) -> BTreeSet<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut blocked: BTreeSet<String> = reserved.iter().map(|s| (*s).to_owned()).collect();
+    for (name, value) in headers {
+        let is_connection = if name.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+            name.chars()
+                .filter(|&c| c != '\r' && c != '\n')
+                .collect::<String>()
+                .trim()
+                .eq_ignore_ascii_case("connection")
+        } else {
+            name.trim().eq_ignore_ascii_case("connection")
+        };
+        if is_connection {
+            collect_connection_tokens(value, &mut blocked);
+        }
+    }
+    blocked
+}
+
+/// Strictly decodes `%XX` percent-escapes into UTF-8 while preserving `+` literally,
+/// matching JavaScript `decodeURIComponent`.
+///
+/// Returns `None` if a `%` escape is truncated, contains non-hex digits,
+/// or produces invalid UTF-8 bytes.
+pub fn decode_percent_strict(input: &str) -> Option<String> {
+    if !input.as_bytes().contains(&b'%') {
+        return Some(input.to_owned());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = cordis_core::hex_nibble(bytes[i + 1])?;
+            let lo = cordis_core::hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Leniently decodes `%XX` percent-escapes into bytes, optionally mapping `+` to ASCII space.
+/// Malformed `%` escapes are preserved verbatim.
+fn decode_percent_bytes_lenient(input: &str, plus_as_space: bool) -> Cow<'_, [u8]> {
+    let bytes = input.as_bytes();
+    let needs_decode = bytes
+        .iter()
+        .any(|&b| b == b'%' || (plus_as_space && b == b'+'));
+    if !needs_decode {
+        return Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                cordis_core::hex_nibble(bytes[i + 1]),
+                cordis_core::hex_nibble(bytes[i + 2]),
+            ) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Leniently decodes `%XX` percent-escapes into UTF-8 while preserving `+` literally,
+/// falling back to `input` verbatim if the decoded bytes are not valid UTF-8.
+pub fn decode_percent_lenient(input: &str) -> String {
+    match decode_percent_bytes_lenient(input, false) {
+        Cow::Borrowed(_) => input.to_owned(),
+        Cow::Owned(out) => String::from_utf8(out).unwrap_or_else(|_| input.to_owned()),
+    }
+}
+
+/// Decodes a URL query component (`+` -> space, `%XX` -> byte, lossy UTF-8).
+pub fn decode_query_component(input: &str) -> String {
+    match decode_percent_bytes_lenient(input, true) {
+        Cow::Borrowed(_) => input.to_owned(),
+        Cow::Owned(out) => String::from_utf8_lossy(&out).into_owned(),
+    }
+}
 
 /// Platform-selected dynamic JSON value (`sonic_rs::Value` on native targets,
 /// `serde_json::Value` on `wasm32`).

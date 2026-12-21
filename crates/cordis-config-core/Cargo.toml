@@ -1,6 +1,6 @@
 [package]
 name = "cordis-config-core"
-description = "Hybrid Rust configuration engine for Cordis (YAML/JSON AST with !!js and !!raw tags, 3-way journal reconciliation, patch routing, keyed group diffing, isolate planning, and WASM + serde host boundary)"
+description = "Hybrid Rust configuration engine for Cordis (YAML/JSON AST with !!js and !!raw tags, 3-way journal reconciliation, patch routing, keyed group diffing, and isolate planning)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

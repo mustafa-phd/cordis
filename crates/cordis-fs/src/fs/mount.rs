@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cordis_core::is_scheme_only as is_scheme_prefix;
 use url::Url;
 
 use crate::error::{FsError, FsErrorCode, FsResult};
-use crate::path::assert_location;
+use crate::path::{assert_location, is_scheme_only as is_scheme_prefix};
 use crate::provider::{FsProvider, SupportedOps};
 
 use super::service::Fs;

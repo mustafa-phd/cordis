@@ -1942,6 +1942,7 @@ pub fn seek(doc: &ParsedDocument, path: &[PathSegment]) -> Option<Utf16Range> {
     walk(root, path, AnchorResolver::Lazy { root, map: None }).anchor
 }
 
+#[cfg(test)]
 pub(crate) fn seek_indexed(
     doc: &ParsedDocument,
     path: &[PathSegment],
@@ -2249,17 +2250,6 @@ pub fn seek_expr(
     offset: usize,
 ) -> Option<usize> {
     seek_expr_inner(content, doc, path, expr, offset, None, None)
-}
-
-pub(crate) fn seek_expr_with_offsets(
-    content: &str,
-    doc: &ParsedDocument,
-    path: &[PathSegment],
-    expr: &str,
-    offset: usize,
-    offsets: &OffsetIndex,
-) -> Option<usize> {
-    seek_expr_inner(content, doc, path, expr, offset, None, Some(offsets))
 }
 
 pub(crate) fn seek_expr_indexed(

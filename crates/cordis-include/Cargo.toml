@@ -12,13 +12,13 @@ cordis-config-core = { path = "../cordis-config-core" }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 cordis-group = { path = "../cordis-group" }
+cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
 futures-util = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 
 [dev-dependencies]

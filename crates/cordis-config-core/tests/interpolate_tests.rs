@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_config_core::wire::{InterpolateEnvRequest, interpolate_env_bytes};
-use cordis_config_core::{ConfigValue, InterpolateEnvResponse, PathSegment, interpolate_env};
+use cordis_config_core::{ConfigValue, PathSegment, interpolate_env};
 
 #[test]
 fn interpolates_vars_defaults_required_and_literals() {
@@ -146,28 +145,6 @@ fn aggregates_missing_and_required_errors_with_config_paths_and_redacts_secrets(
     );
     assert!(resp.issues[1].message.contains("must provide auth token"));
     assert!(!resp.issues[1].message.contains("top-secret-value-123"));
-}
-
-#[test]
-fn interpolate_env_bytes_postcard_round_trip() {
-    let req = InterpolateEnvRequest {
-        value: ConfigValue::object(vec![(
-            "url".into(),
-            ConfigValue::String("https://${HOST:-example.com}/v1".into()),
-        )]),
-        env: BTreeMap::from([("HOST".into(), "api.cordis.io".into())]),
-        base_path: vec![PathSegment::Key("config".into())],
-    };
-
-    let req_bytes = postcard::to_allocvec(&req).unwrap();
-    let res_bytes = interpolate_env_bytes(&req_bytes).unwrap();
-    let resp: InterpolateEnvResponse = postcard::from_bytes(&res_bytes).unwrap();
-
-    assert!(resp.issues.is_empty());
-    assert_eq!(
-        resp.value.get("url"),
-        Some(&ConfigValue::String("https://api.cordis.io/v1".into()))
-    );
 }
 
 #[test]

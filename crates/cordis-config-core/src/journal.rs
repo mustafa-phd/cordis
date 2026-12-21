@@ -2103,14 +2103,6 @@ mod tests {
             ledger: IntegrityLedger,
         }
 
-        #[derive(Serialize)]
-        struct RawApplyJournalRequest {
-            data: Vec<ConfigValue>,
-            journal: RawJournalWire,
-            patch_index: Option<crate::patch::PatchIndex>,
-            file_owned_only: bool,
-        }
-
         let mut legitimate = Journal::new();
         legitimate.set("original-entry", JournalRecord::Remove);
         let valid_ledger = legitimate.ledger().clone();
@@ -2135,16 +2127,6 @@ mod tests {
                 tampered_journal.verify_ledger(),
                 Err(IntegrityError::DigestMismatch { .. })
             ));
-
-            // Wire endpoint rejects tampered journal payload.
-            let apply_req = RawApplyJournalRequest {
-                data: vec![sample_entry("original-entry", 80)],
-                journal: tampered_wire,
-                patch_index: None,
-                file_owned_only: false,
-            };
-            let apply_bytes = postcard::to_allocvec(&apply_req).unwrap();
-            assert!(crate::wire::apply_journal_bytes(&apply_bytes).is_err());
         };
 
         // 1. Replacing an entry while keeping a valid ledger

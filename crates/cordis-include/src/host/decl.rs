@@ -249,7 +249,7 @@ fn normalize_fs_dir_url(raw: &str) -> Result<Url, CoreError> {
 
 fn normalize_fs_rule_prefix(raw: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || cordis_core::is_scheme_only(trimmed) || trimmed.contains("://") {
+    if trimmed.is_empty() || cordis_fs::is_scheme_only(trimmed) || trimmed.contains("://") {
         return Ok(trimmed.to_owned());
     }
     let url = normalize_fs_dir_url(trimmed)?;
