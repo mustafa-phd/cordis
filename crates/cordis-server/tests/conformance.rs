@@ -5681,10 +5681,10 @@ async fn ssr_html_stream_out_of_order_suspense_and_strict_error_mapping() {
         "<!doctype html><html lang=\"en\"><head><title>Cordis SSR</title></head><body>"
     ));
     assert!(body.contains(
-        "<div id=\"cordis-s-0\" data-cordis-s=\"0\" aria-busy=\"true\" aria-live=\"polite\"><span>loading slow...</span></div>"
+        "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><span>loading slow...</span><!--/cordis-s-0-->"
     ));
     assert!(body.contains(
-        "<div id=\"cordis-s-1\" data-cordis-s=\"1\" aria-busy=\"true\" aria-live=\"polite\"><span>loading fast...</span></div>"
+        "<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><span>loading fast...</span><!--/cordis-s-1-->"
     ));
     assert!(body.contains("<script>window.$cordisRC="));
     assert!(body.contains("document.getElementById('cordis-s-'+i)"));
@@ -6395,5 +6395,301 @@ async fn response_apply_overrides_non_set_cookie_and_preserves_set_cookie() {
         vec!["mw=1; Path=/", "h1=a; HttpOnly", "h2=b; Secure"]
     );
 
+    ctx.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// RFC 6265 Cookies & BLAKE3 Signing
+// ============================================================================
+
+#[tokio::test]
+async fn cookies_request_parsing_signed_rotation_and_clear_cookie() {
+    use cordis_server::{CookieOptions, CookieSigner, SameSite};
+
+    let (ctx, server) = setup_default().await;
+    let signer_v1 = Arc::new(CookieSigner::new("secret-v1").unwrap());
+    let signer_v2 = Arc::new(CookieSigner::with_secrets(["secret-v2", "secret-v1"]).unwrap());
+
+    let s1 = Arc::clone(&signer_v1);
+    server
+        .get(
+            &ctx,
+            "/login",
+            Arc::new(move |_req, res, _next| {
+                let signer = Arc::clone(&s1);
+                Box::pin(async move {
+                    res.set_signed_cookie(
+                        "session",
+                        "alice",
+                        &CookieOptions::default().with_max_age(3600),
+                        &signer,
+                    )
+                    .unwrap();
+                    res.set_cookie(
+                        "theme",
+                        "dark",
+                        &CookieOptions::new()
+                            .with_http_only(false)
+                            .with_same_site(SameSite::Strict),
+                    )
+                    .unwrap();
+                    res.text("logged-in");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let s2 = Arc::clone(&signer_v2);
+    server
+        .get(
+            &ctx,
+            "/whoami",
+            Arc::new(move |req, res, _next| {
+                let signer = Arc::clone(&s2);
+                Box::pin(async move {
+                    let user = req
+                        .signed_cookie("session", &signer)
+                        .unwrap_or_else(|| "anon".to_owned());
+                    let theme = req.cookie("theme").unwrap_or_else(|| "none".to_owned());
+                    let count = req.cookies().len();
+                    res.text(format!("{user}:{theme}:{count}"));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/logout",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.clear_cookie("session", &CookieOptions::default())
+                        .unwrap();
+                    res.text("bye");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    let p = server.port();
+
+    // 1. Cookieless request returns anon and zero cookies.
+    let anon = http_request(p, "GET", "/whoami", &[], None).await;
+    assert_eq!(anon.status, 200);
+    assert_eq!(anon.text(), "anon:none:0");
+
+    // 2. Login emits multiple Set-Cookie headers with safe defaults.
+    let login = http_request(p, "GET", "/login", &[], None).await;
+    assert_eq!(login.status, 200);
+    let set_cookies: Vec<&str> = login
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(set_cookies.len(), 2);
+    assert!(set_cookies[0].starts_with("session=alice."));
+    assert!(set_cookies[0].contains("HttpOnly"));
+    assert!(set_cookies[0].contains("SameSite=Lax"));
+    assert!(set_cookies[0].contains("Path=/"));
+    assert!(set_cookies[1].starts_with("theme=dark"));
+    assert!(set_cookies[1].contains("SameSite=Strict"));
+
+    // 3. Send signed v1 cookie to rotated v2/v1 verifier.
+    let session_pair = set_cookies[0].split(';').next().unwrap();
+    let cookie_hdr = format!("{session_pair}; theme=\"dark\"");
+    let who = http_request(p, "GET", "/whoami", &[("cookie", &cookie_hdr)], None).await;
+    assert_eq!(who.status, 200);
+    assert_eq!(who.text(), "alice:dark:2");
+
+    // 4. Tampered cookie fails verification.
+    let tampered = format!("{session_pair}X; theme=dark");
+    let bad = http_request(p, "GET", "/whoami", &[("cookie", &tampered)], None).await;
+    assert_eq!(bad.status, 200);
+    assert_eq!(bad.text(), "anon:dark:2");
+
+    // 5. Logout emits Max-Age=0 and Unix epoch Expires.
+    let logout = http_request(p, "GET", "/logout", &[], None).await;
+    assert_eq!(logout.status, 200);
+    let clear_hdr = logout.header("set-cookie").unwrap();
+    assert!(clear_hdr.starts_with("session=;"));
+    assert!(clear_hdr.contains("Max-Age=0"));
+    assert!(clear_hdr.contains("Expires=Thu, 01 Jan 1970 00:00:00 GMT"));
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+// ============================================================================
+// GCRA Rate-Limit Middleware
+// ============================================================================
+
+#[cfg(feature = "rate-limit")]
+#[tokio::test]
+async fn rate_limit_global_per_route_allowlist_and_forwarded_proxy() {
+    use cordis_server::forwarded::TrustProxyConfig;
+    use cordis_server::rate_limit::{self, RateLimitConfig, RateLimitRouteOverride};
+
+    let (ctx, server) = setup_default().await;
+
+    let global_cfg = RateLimitConfig::new(2, 60_000)
+        .with_trust_proxy(TrustProxyConfig::Hops(1))
+        .with_allowlist(["10.99.0.0/16"]);
+    let handle = rate_limit::register(&ctx, global_cfg).unwrap();
+
+    // Global-limited route
+    server
+        .get(
+            &ctx,
+            "/api",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.text("ok");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    // Stricter per-route override (1 req / 60s)
+    let strict_opts = RateLimitRouteOverride::apply_to(
+        RouteOptions::default(),
+        RateLimitRouteOverride::Custom(
+            RateLimitConfig::new(1, 60_000).with_trust_proxy(TrustProxyConfig::Hops(1)),
+        ),
+    );
+    server
+        .get(
+            &ctx,
+            "/auth/login",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.text("login-ok");
+                    Ok(None)
+                })
+            }),
+            strict_opts,
+        )
+        .unwrap();
+
+    // Exempt route (rateLimit: false)
+    let exempt_opts =
+        RateLimitRouteOverride::apply_to(RouteOptions::default(), RateLimitRouteOverride::Disabled);
+    server
+        .get(
+            &ctx,
+            "/health",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.text("healthy");
+                    Ok(None)
+                })
+            }),
+            exempt_opts,
+        )
+        .unwrap();
+
+    let p = server.port();
+
+    // Client A gets 2 global requests, 3rd returns 429 with Retry-After and X-RateLimit-* headers.
+    let r1 = http_request(
+        p,
+        "GET",
+        "/api",
+        &[("x-forwarded-for", "203.0.113.10")],
+        None,
+    )
+    .await;
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.header("x-ratelimit-limit").as_deref(), Some("2"));
+    assert_eq!(r1.header("x-ratelimit-remaining").as_deref(), Some("1"));
+    assert!(r1.header("x-ratelimit-reset").is_some());
+
+    let r2 = http_request(
+        p,
+        "GET",
+        "/api",
+        &[("x-forwarded-for", "203.0.113.10")],
+        None,
+    )
+    .await;
+    assert_eq!(r2.status, 200);
+    assert_eq!(r2.header("x-ratelimit-remaining").as_deref(), Some("0"));
+
+    let r3 = http_request(
+        p,
+        "GET",
+        "/api",
+        &[("x-forwarded-for", "203.0.113.10")],
+        None,
+    )
+    .await;
+    assert_eq!(r3.status, 429);
+    assert_eq!(r3.header("x-ratelimit-limit").as_deref(), Some("2"));
+    assert_eq!(r3.header("x-ratelimit-remaining").as_deref(), Some("0"));
+    assert!(r3.header("x-ratelimit-reset").is_some());
+    assert!(r3.header("retry-after").is_some());
+
+    // Distinct client B behind proxy is unaffected by client A's quota.
+    let b1 = http_request(
+        p,
+        "GET",
+        "/api",
+        &[("x-forwarded-for", "203.0.113.11")],
+        None,
+    )
+    .await;
+    assert_eq!(b1.status, 200);
+
+    // Allowlisted CIDR (10.99.0.0/16) bypasses limits indefinitely.
+    for _ in 0..5 {
+        let ok = http_request(p, "GET", "/api", &[("x-forwarded-for", "10.99.1.42")], None).await;
+        assert_eq!(ok.status, 200);
+    }
+
+    // Per-route stricter override on /auth/login allows 1 request then 429.
+    let l1 = http_request(
+        p,
+        "GET",
+        "/auth/login",
+        &[("x-forwarded-for", "198.51.100.7")],
+        None,
+    )
+    .await;
+    assert_eq!(l1.status, 200);
+    assert_eq!(l1.header("x-ratelimit-limit").as_deref(), Some("1"));
+
+    let l2 = http_request(
+        p,
+        "GET",
+        "/auth/login",
+        &[("x-forwarded-for", "198.51.100.7")],
+        None,
+    )
+    .await;
+    assert_eq!(l2.status, 429);
+    assert!(l2.header("retry-after").is_some());
+
+    // Disabled route /health never rate-limits even for exhausted client A.
+    for _ in 0..4 {
+        let h = http_request(
+            p,
+            "GET",
+            "/health",
+            &[("x-forwarded-for", "203.0.113.10")],
+            None,
+        )
+        .await;
+        assert_eq!(h.status, 200);
+    }
+
+    handle.dispose();
     ctx.fiber().dispose().await.unwrap();
 }

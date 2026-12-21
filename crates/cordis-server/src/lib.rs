@@ -14,6 +14,7 @@
 
 pub mod accept;
 pub mod body;
+pub mod cookie;
 pub mod error;
 pub mod events;
 pub mod health;
@@ -34,6 +35,8 @@ pub mod echo;
 pub mod forwarded;
 #[cfg(feature = "proxy")]
 pub mod proxy;
+#[cfg(feature = "rate-limit")]
+pub mod rate_limit;
 #[cfg(feature = "static-files")]
 pub mod static_files;
 
@@ -58,6 +61,10 @@ pub use accept::{
 pub use body::{
     BoxByteStream, FinalizedBody, FormData, FormEntry, Headers, HttpResponseData, IncomingBody,
     Request, Response, TeeBodyStream, encode_form_data, parse_form_data,
+};
+pub use cookie::{
+    CookieError, CookieOptions, CookieSigner, SameSite, format_clear_cookie, format_set_cookie,
+    parse_cookie_header,
 };
 pub use error::{HttpError, ServerError, default_status_message};
 pub use events::{
