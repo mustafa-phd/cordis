@@ -102,10 +102,17 @@ impl Include {
         #[cfg(not(target_arch = "wasm32"))]
         let wasm_plugins = WasmPluginTable::new();
         #[cfg(not(target_arch = "wasm32"))]
-        let base_dir = url
-            .to_file_path()
-            .ok()
+        let base_dir = (url.scheme() == "file")
+            .then(|| url.to_file_path().ok())
+            .flatten()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        #[cfg(not(target_arch = "wasm32"))]
+        let wasm_loader = match (wasm_loader, base_dir.as_ref()) {
+            (Some(loader), Some(dir)) if loader.module_root().is_none() => {
+                Some(loader.with_module_root(dir.clone()))
+            }
+            (loader, _) => loader,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let spawner = host::build_spec_spawner_with_wasm_and_isolates(
             components.clone(),

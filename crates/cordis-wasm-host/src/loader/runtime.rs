@@ -10,6 +10,7 @@ use crate::manifest::WasmPluginManifest;
 use crate::signature::{WasmTrustPolicy, WasmTrustStore};
 use cordis_core::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use wasmtime::component::Linker;
@@ -24,6 +25,7 @@ pub struct WasmPluginLoader {
     pub(super) linker: Arc<Linker<WasmStoreState>>,
     pub(super) limits: WasmResourceLimits,
     pub(super) fs_scope: Option<WasmFsScope>,
+    pub(super) module_root: Option<PathBuf>,
     pub(super) allowed_events: Arc<HashSet<String>>,
     pub(super) signature_verifier: Option<WasmSignatureVerifier>,
     pub(super) trust_policy: WasmTrustPolicy,
@@ -87,6 +89,7 @@ impl WasmPluginLoader {
             linker: Arc::new(linker),
             limits,
             fs_scope: None,
+            module_root: None,
             allowed_events: Arc::new(HashSet::new()),
             signature_verifier: None,
             trust_policy: WasmTrustPolicy::Strict,
@@ -183,6 +186,19 @@ impl WasmPluginLoader {
     pub fn with_fs_scope(mut self, fs_scope: WasmFsScope) -> Self {
         self.fs_scope = Some(fs_scope);
         self
+    }
+
+    /// Constrains file-based `.wasm` compilation to paths whose canonical target resides
+    /// inside `root`.
+    pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.module_root = Some(root.into());
+        self
+    }
+
+    /// Returns the configured filesystem module root boundary for file-based `.wasm` compilation,
+    /// if any.
+    pub fn module_root(&self) -> Option<&Path> {
+        self.module_root.as_deref()
     }
 
     /// Grants event capability for the given allowed event topics.

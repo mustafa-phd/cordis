@@ -18,7 +18,9 @@ use super::types::{
     ActiveIsolateMap, ComponentMap, WasmExprEvaluator, is_native_dynamic_library, is_wasm_specifier,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use super::types::{extract_group_items, unwrap_raw};
+use super::types::{decl_name, extract_group_items, is_decl_disabled, unwrap_raw};
+#[cfg(not(target_arch = "wasm32"))]
+use super::wasm_path::resolve_confined_wasm_path;
 #[cfg(not(target_arch = "wasm32"))]
 use super::wasm_table::WasmPluginTable;
 
@@ -180,12 +182,9 @@ impl NativeSpecHost {
     #[cfg(not(target_arch = "wasm32"))]
     fn validate_decl_tree(&self, decl: &ConfigValue) -> Result<(), HostError> {
         let decl = unwrap_raw(decl);
-        let name = decl
-            .get("name")
-            .and_then(ConfigValue::as_str)
-            .unwrap_or_default();
+        let name = decl_name(decl);
 
-        if matches!(decl.get("disabled"), Some(ConfigValue::Bool(true))) {
+        if is_decl_disabled(decl) {
             return Ok(());
         }
 
@@ -196,15 +195,20 @@ impl NativeSpecHost {
             return Ok(());
         }
 
-        if !is_wasm_specifier(name) {
+        if !is_wasm_specifier(&name) || self.components.contains(&name) {
             return Ok(());
+        }
+
+        if let Some(ref base_dir) = self.base_dir {
+            resolve_confined_wasm_path(&name, Some(base_dir))
+                .map_err(|err| HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err))?;
         }
 
         let manifest = parse_decl_wasm_manifest(decl)
             .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
 
         if let Some(ref schema) = manifest.config_schema {
-            validate_decl_wasm_config(name, decl.get("config"), schema)
+            validate_decl_wasm_config(&name, decl.get("config"), schema)
                 .map_err(|err| HostError::new("INVALID_WASM_CONFIG", err.to_string()))?;
         }
 
@@ -272,6 +276,19 @@ impl SpecHostBoundary for NativeSpecHost {
             || self.components.contains(specifier)
             || is_wasm_specifier(specifier)
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            if is_wasm_specifier(specifier)
+                && !self.components.contains(specifier)
+                && let Some(ref base_dir) = self.base_dir
+            {
+                let canonical = resolve_confined_wasm_path(specifier, Some(base_dir))
+                    .map_err(|err| HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err))?;
+                return Ok(ModuleHandle {
+                    id: specifier.to_owned(),
+                    resolved_specifier: canonical.to_string_lossy().into_owned(),
+                });
+            }
+
             let resolved_specifier = match base_url {
                 Some(base) if specifier.starts_with("./") || specifier.starts_with("../") => {
                     format!("{base}{specifier}")

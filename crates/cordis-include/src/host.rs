@@ -5,6 +5,8 @@ mod native_host;
 mod spawner;
 mod types;
 #[cfg(not(target_arch = "wasm32"))]
+mod wasm_path;
+#[cfg(not(target_arch = "wasm32"))]
 mod wasm_table;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -719,3 +719,123 @@ async fn subscribed_event_delivery_reports_errors_and_disposes_cleanly_while_in_
         .unwrap();
     assert!(observer2.drop_tracker().all_dropped());
 }
+
+#[tokio::test]
+async fn loader_module_root_enforces_canonical_containment_in_sync_and_async_compile() {
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("cordis-wasm-module-root-{pid}"));
+    let _ = std::fs::remove_dir_all(&base);
+    let root_dir = base.join("workspace");
+    let nested_dir = root_dir.join("plugins");
+    let outside_dir = base.join("outside");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let wasm_bytes = minimal_component_bytes(11);
+    let valid_path = nested_dir.join("valid.wasm");
+    let outside_path = outside_dir.join("escape.wasm");
+    std::fs::write(&valid_path, &wasm_bytes).unwrap();
+    std::fs::write(&outside_path, &wasm_bytes).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_module_root(&root_dir);
+    assert_eq!(loader.module_root(), Some(root_dir.as_path()));
+
+    let manifest = WasmPluginManifest::new("confined-plugin");
+
+    // Valid paths (both absolute and relative to module_root) succeed in sync & async methods.
+    loader
+        .compile_file(&valid_path)
+        .expect("sync compile_file inside module_root must succeed");
+    loader
+        .compile_file("plugins/valid.wasm")
+        .expect("sync compile_file with relative path inside module_root must succeed");
+    loader
+        .compile_file_with_manifest(&valid_path, &manifest)
+        .expect("sync compile_file_with_manifest inside module_root must succeed");
+    loader
+        .compile_file_async(&valid_path)
+        .await
+        .expect("async compile_file_async inside module_root must succeed");
+    loader
+        .compile_file_with_manifest_async("plugins/valid.wasm", &manifest)
+        .await
+        .expect("async compile_file_with_manifest_async inside module_root must succeed");
+
+    // Escaping paths (../ traversal and absolute outside path) fail closed with CapabilityDenied.
+    let mut escaping_paths = vec![
+        std::path::PathBuf::from("../outside/escape.wasm"),
+        outside_path.clone(),
+    ];
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let escape_link = root_dir.join("escape-link.wasm");
+        symlink(&outside_path, &escape_link).unwrap();
+        escaping_paths.push(escape_link);
+
+        let broken_link = root_dir.join("broken-link.wasm");
+        symlink(outside_dir.join("missing.wasm"), &broken_link).unwrap();
+        escaping_paths.push(broken_link);
+    }
+
+    for bad_path in &escaping_paths {
+        assert!(
+            matches!(
+                loader.compile_file(bad_path),
+                Err(WasmHostError::CapabilityDenied(_))
+            ),
+            "sync compile_file must reject {} with CapabilityDenied",
+            bad_path.display()
+        );
+        assert!(
+            matches!(
+                loader.compile_file_with_manifest(bad_path, &manifest),
+                Err(WasmHostError::CapabilityDenied(_))
+            ),
+            "sync compile_file_with_manifest must reject {} with CapabilityDenied",
+            bad_path.display()
+        );
+        assert!(
+            matches!(
+                loader.compile_file_async(bad_path).await,
+                Err(WasmHostError::CapabilityDenied(_))
+            ),
+            "async compile_file_async must reject {} with CapabilityDenied",
+            bad_path.display()
+        );
+        assert!(
+            matches!(
+                loader
+                    .compile_file_with_manifest_async(bad_path, &manifest)
+                    .await,
+                Err(WasmHostError::CapabilityDenied(_))
+            ),
+            "async compile_file_with_manifest_async must reject {} with CapabilityDenied",
+            bad_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let native_target = root_dir.join("fake.so");
+        std::fs::write(&native_target, b"\0asm").unwrap();
+        let disguised_link = root_dir.join("disguised.wasm");
+        symlink(&native_target, &disguised_link).unwrap();
+        assert!(
+            matches!(
+                loader
+                    .compile_file_with_manifest_async(&disguised_link, &manifest)
+                    .await,
+                Err(WasmHostError::NativeAddonForbidden { .. })
+            ),
+            "symlink inside module_root pointing to .so must be rejected as NativeAddonForbidden"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
