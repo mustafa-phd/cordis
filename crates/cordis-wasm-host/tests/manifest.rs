@@ -203,6 +203,292 @@ fn manifest_fs_scope_rejects_traversal_schemes_absolute_missing_scope_and_symlin
     ));
 }
 
+/// Builds a Component Model `.wasm` binary that calls `cordis:plugin/fs@0.1.0#mkdir`
+/// followed by `cordis:plugin/fs@0.1.0#write-file` during `lifecycle.init`.
+fn build_fs_mkdir_and_write_plugin_wasm(dir_path: &str, file_path: &str, data: &[u8]) -> Vec<u8> {
+    let escape = |bytes: &[u8]| -> String {
+        let mut out = String::with_capacity(bytes.len() * 3);
+        for &b in bytes {
+            out.push_str(&format!("\\{b:02x}"));
+        }
+        out
+    };
+    let dir_hex = escape(dir_path.as_bytes());
+    let dir_len = dir_path.len();
+    let file_hex = escape(file_path.as_bytes());
+    let file_len = file_path.len();
+    let data_hex = escape(data);
+    let data_len = data.len();
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/fs@0.1.0" (instance $fs
+    (export "mkdir" (func (param "virtual-path" string) (param "recursive" bool) (result (result (error string)))))
+    (export "write-file" (func (param "virtual-path" string) (param "data" (list u8)) (result (result (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $fs "mkdir" (func $fs_mkdir))
+  (alias export $fs "write-file" (func $fs_write))
+  (core func $core_fs_mkdir (canon lower (func $fs_mkdir) (memory $memory) (realloc $realloc)))
+  (core func $core_fs_write (canon lower (func $fs_write) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "fs_mkdir" (func $fs_mkdir (param i32 i32 i32 i32)))
+    (import "env" "fs_write" (func $fs_write (param i32 i32 i32 i32 i32)))
+
+    (data (i32.const 64) "{dir_hex}")
+    (data (i32.const 512) "{file_hex}")
+    (data (i32.const 1024) "{data_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (call $fs_mkdir
+        (i32.const 64) (i32.const {dir_len})
+        (i32.const 1)
+        (i32.const 256)
+      )
+      (if (i32.load8_u (i32.const 256))
+        (then (return (i32.const 256)))
+      )
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (call $fs_write
+        (i32.const 512) (i32.const {file_len})
+        (i32.const 1024) (i32.const {data_len})
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (local.get $payload_ptr))
+      (i32.store (i32.const 264) (local.get $payload_len))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "fs_mkdir" (func $core_fs_mkdir))
+      (export "fs_write" (func $core_fs_write))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid fs-mkdir-and-write component WAT")
+}
+
+#[tokio::test]
+async fn manifest_fs_scope_blocks_symlink_ancestors_dangling_links_and_post_creation_swaps() {
+    let temp = TempDir::new("fs-symlink-boundary");
+    let workspace = temp.path.join("workspace");
+    let outside = temp.path.join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+    let fs = Fs::new();
+    let _guard = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>);
+    let ws_url = Url::from_directory_path(&workspace).unwrap();
+    let ws_scope = WasmFsScope::new(fs.clone(), ws_url).unwrap();
+
+    // Missing parent workspace root must fail closed on `sub_scope`.
+    let missing_ws_url = Url::from_directory_path(temp.path.join("does-not-exist")).unwrap();
+    let missing_ws_scope = WasmFsScope::new(fs.clone(), missing_ws_url).unwrap();
+    assert!(matches!(
+        missing_ws_scope.sub_scope("plugin-a"),
+        Err(WasmHostError::CapabilityDenied(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        // 1. Missing child path under an external symlink (`escape-link/missing`) is rejected.
+        std::os::unix::fs::symlink(&outside, workspace.join("escape-link")).unwrap();
+        for escaping in ["escape-link/missing", "escape-link/nested/missing"] {
+            assert!(
+                matches!(
+                    ws_scope.sub_scope(escaping),
+                    Err(WasmHostError::CapabilityDenied(_))
+                ),
+                "missing child under external symlink ({escaping}) must be rejected"
+            );
+        }
+
+        // 2. Dangling external symlinks (absolute and relative) are rejected.
+        std::os::unix::fs::symlink(outside.join("nonexistent"), workspace.join("dangling-abs"))
+            .unwrap();
+        std::os::unix::fs::symlink("../outside/nonexistent", workspace.join("dangling-rel"))
+            .unwrap();
+        for dangling in ["dangling-abs", "dangling-abs/child", "dangling-rel"] {
+            assert!(
+                matches!(
+                    ws_scope.sub_scope(dangling),
+                    Err(WasmHostError::CapabilityDenied(_))
+                ),
+                "dangling external symlink ({dangling}) must be rejected"
+            );
+        }
+
+        // 3. Symlink loops are bounded and rejected.
+        std::os::unix::fs::symlink(workspace.join("loop-b"), workspace.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(workspace.join("loop-a"), workspace.join("loop-b")).unwrap();
+        assert!(matches!(
+            ws_scope.sub_scope("loop-a"),
+            Err(WasmHostError::CapabilityDenied(_))
+        ));
+    }
+
+    // 4. Valid missing workspace sub-root succeeds, and guest `mkdir` + `write_file` succeed.
+    let fresh_scope = ws_scope
+        .sub_scope("fresh-plugin")
+        .expect("valid missing sub-root inside workspace must succeed");
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_fs_scope(ws_scope.clone());
+    let fresh_manifest = WasmPluginManifest::new("fresh-plugin").with_fs_root("fresh-plugin");
+    let mkdir_write_wasm =
+        build_fs_mkdir_and_write_plugin_wasm("", "hello.txt", b"created-inside-workspace");
+    let compiled = loader
+        .compile_bytes_with_manifest(&fresh_manifest, &mkdir_write_wasm)
+        .unwrap();
+    let comp = loader
+        .into_component_with_manifest(compiled, &fresh_manifest, None)
+        .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    fiber.settle().await;
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(
+        std::fs::read(workspace.join("fresh-plugin/hello.txt")).unwrap(),
+        b"created-inside-workspace"
+    );
+    assert!(fresh_scope.canonical_root_url().await.is_ok());
+    let _ = fiber.dispose().await;
+
+    // 5. Post-creation symlink swaps: replacing a valid sub-root with an external symlink after
+    // `sub_scope` returns must be denied by `canonical_root_url`, `resolve_canonical`, and guest calls.
+    #[cfg(unix)]
+    {
+        // Case A: Swap before `canonical_root` is cached.
+        let swap_before_dir = workspace.join("swap-before");
+        std::fs::create_dir_all(&swap_before_dir).unwrap();
+        let swap_before_scope = ws_scope.sub_scope("swap-before").unwrap();
+        std::fs::remove_dir(&swap_before_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &swap_before_dir).unwrap();
+
+        assert!(
+            swap_before_scope.canonical_root_url().await.is_err(),
+            "canonical_root_url must deny root swapped to external symlink"
+        );
+        assert!(
+            swap_before_scope
+                .resolve_canonical("secret.txt")
+                .await
+                .is_err(),
+            "resolve_canonical must deny file access after pre-cache symlink swap"
+        );
+
+        let swap_loader = WasmPluginLoader::with_defaults()
+            .unwrap()
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+            .with_fs_scope(swap_before_scope);
+        let swap_manifest = WasmPluginManifest::new("swap-reader").with_fs_root(".");
+        let read_wasm = common::build_fs_reader_plugin_wasm("secret.txt");
+        let swap_comp = swap_loader
+            .into_component_with_manifest(
+                swap_loader
+                    .compile_bytes_with_manifest(&swap_manifest, &read_wasm)
+                    .unwrap(),
+                &swap_manifest,
+                None,
+            )
+            .unwrap();
+        let swap_fiber = ctx
+            .components()
+            .use_component_with(
+                swap_comp,
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        swap_fiber.settle().await;
+        assert_eq!(
+            swap_fiber.state(),
+            FiberState::Failed,
+            "guest read_file must fail after post-creation symlink swap"
+        );
+
+        // Case B: Swap after `canonical_root` is already cached.
+        let swap_after_dir = workspace.join("swap-after");
+        std::fs::create_dir_all(&swap_after_dir).unwrap();
+        let swap_after_scope = ws_scope.sub_scope("swap-after").unwrap();
+        assert!(swap_after_scope.canonical_root_url().await.is_ok());
+        std::fs::remove_dir(&swap_after_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &swap_after_dir).unwrap();
+
+        assert!(
+            swap_after_scope
+                .resolve_canonical("secret.txt")
+                .await
+                .is_err(),
+            "resolve_canonical must deny file access after post-cache symlink swap"
+        );
+    }
+}
+
 #[tokio::test]
 async fn sibling_plugins_have_isolated_manifest_capabilities_fs_roots_and_events() {
     // Set up an in-memory workspace with separate directories for plugin-a and plugin-b.

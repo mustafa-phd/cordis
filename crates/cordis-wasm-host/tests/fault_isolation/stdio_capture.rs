@@ -778,3 +778,301 @@ async fn caps_stdio_buffers_and_truncates_utf8_safely_under_log_floods() {
     );
     fiber.dispose().await.unwrap();
 }
+
+/// Builds a Component Model v0.1.0 plugin whose `on-event` checks the first byte of `event-name`:
+/// - If `'t'` (`"trap"`): writes `trap_stderr` to WASI stderr, verifies `blocking-write-and-flush`
+///   returned `Ok(())`, and executes `unreachable`.
+/// - Otherwise: writes `stdout_chunk` to stdout and `stderr_chunk` to stderr, asserting that both
+///   `blocking-write-and-flush` calls return `Ok(())` (trapping if `StreamError::Closed` occurs).
+fn build_checked_stdio_pooled_plugin(
+    stdout_chunk: &[u8],
+    stderr_chunk: &[u8],
+    trap_stderr: &[u8],
+) -> Vec<u8> {
+    let mut data_segments = String::new();
+    let mut offset = 1024usize;
+    let mut place = |bytes: &[u8]| -> (usize, usize) {
+        let ptr = offset;
+        let len = bytes.len();
+        if !bytes.is_empty() {
+            let escaped = escape_wat_bytes(bytes);
+            data_segments.push_str(&format!("    (data (i32.const {ptr}) \"{escaped}\")\n"));
+            offset += len + 16;
+        }
+        (ptr, len)
+    };
+
+    let (out_ptr, out_len) = place(stdout_chunk);
+    let (err_ptr, err_len) = place(stderr_chunk);
+    let (trap_ptr, trap_len) = place(trap_stderr);
+    let mem_pages = ((offset + 65536) / 65536) + 2;
+    let bump_start = offset.div_ceil(4096) * 4096;
+
+    let wat = format!(
+        r#"
+(component
+  (import "wasi:io/error@0.2.0" (instance $io_err
+    (export "error" (type $error (sub resource)))
+  ))
+  (alias export $io_err "error" (type $error_t))
+  (import "wasi:io/streams@0.2.0" (instance $streams
+    (export "error" (type $err_alias (eq $error_t)))
+    (type $stream_error (variant (case "last-operation-failed" (own $err_alias)) (case "closed")))
+    (export "stream-error" (type $stream_error_t (eq $stream_error)))
+    (export "output-stream" (type $output_stream (sub resource)))
+    (export "[method]output-stream.blocking-write-and-flush"
+      (func (param "self" (borrow $output_stream)) (param "contents" (list u8)) (result (result (error $stream_error_t)))))
+  ))
+  (alias export $streams "output-stream" (type $out_stream_t))
+  (import "wasi:cli/stdout@0.2.0" (instance $cli_stdout
+    (export "output-stream" (type $stdout_stream (eq $out_stream_t)))
+    (export "get-stdout" (func (result (own $stdout_stream))))
+  ))
+  (import "wasi:cli/stderr@0.2.0" (instance $cli_stderr
+    (export "output-stream" (type $stderr_stream (eq $out_stream_t)))
+    (export "get-stderr" (func (result (own $stderr_stream))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") {mem_pages})
+    (global $bump (mut i32) (i32.const {bump_start}))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $cli_stdout "get-stdout" (func $get_stdout))
+  (alias export $cli_stderr "get-stderr" (func $get_stderr))
+  (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $blocking_write))
+
+  (core func $core_get_stdout (canon lower (func $get_stdout)))
+  (core func $core_get_stderr (canon lower (func $get_stderr)))
+  (core func $core_blocking_write (canon lower (func $blocking_write) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory {mem_pages}))
+    (import "env" "get_stdout" (func $get_stdout (result i32)))
+    (import "env" "get_stderr" (func $get_stderr (result i32)))
+    (import "env" "blocking_write" (func $blocking_write (param i32 i32 i32 i32)))
+
+{data_segments}
+    (func $write_stdout_checked (param $ptr i32) (param $len i32)
+      (local $h i32)
+      (local.set $h (call $get_stdout))
+      (call $blocking_write (local.get $h) (local.get $ptr) (local.get $len) (i32.const 128))
+      (if (i32.load8_u (i32.const 128))
+        (then (unreachable))
+      )
+    )
+
+    (func $write_stderr_checked (param $ptr i32) (param $len i32)
+      (local $h i32)
+      (local.set $h (call $get_stderr))
+      (call $blocking_write (local.get $h) (local.get $ptr) (local.get $len) (i32.const 128))
+      (if (i32.load8_u (i32.const 128))
+        (then (unreachable))
+      )
+    )
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (if (i32.and (i32.gt_u (local.get $ev_len) (i32.const 0))
+                   (i32.eq (i32.load8_u (local.get $ev_ptr)) (i32.const 116)))
+        (then
+          (call $write_stderr_checked (i32.const {trap_ptr}) (i32.const {trap_len}))
+          (unreachable)
+        )
+        (else
+          (call $write_stdout_checked (i32.const {out_ptr}) (i32.const {out_len}))
+          (call $write_stderr_checked (i32.const {err_ptr}) (i32.const {err_len}))
+        )
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (local.get $payload_ptr))
+      (i32.store (i32.const 264) (local.get $payload_len))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "get_stdout" (func $core_get_stdout))
+      (export "get_stderr" (func $core_get_stderr))
+      (export "blocking_write" (func $core_blocking_write))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid checked-stdio pooled component WAT")
+}
+
+#[tokio::test]
+async fn pooled_plugin_exceeding_max_stdio_bytes_across_calls_never_closes_and_surfaces_later_trap_stderr()
+ {
+    let limits = WasmResourceLimits {
+        max_stdio_bytes: 16 * 1024,
+        max_concurrent_instances: 1,
+        ..WasmResourceLimits::default()
+    };
+    let logger = Arc::new(LoggerService::new());
+    let loader = WasmPluginLoader::new(limits)
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_logger(Arc::clone(&logger));
+
+    // Each call writes 4 KiB to stdout + 128 B to stderr; 10 calls = 40 KiB > 32 KiB > 16 KiB cap.
+    let stdout_line = format!("{}\n", "A".repeat(4095));
+    let stderr_line = format!("{}\n", "E".repeat(127));
+    let wasm = build_checked_stdio_pooled_plugin(
+        stdout_line.as_bytes(),
+        stderr_line.as_bytes(),
+        b"panicked after 40KiB cumulative stdio\n",
+    );
+
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        loader.compile_bytes("pooled-stdio-plugin", &wasm).unwrap(),
+        Inject::empty(),
+        Some(observer.clone()),
+    );
+    let ctx = Context::new();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().expect("handle");
+
+    for call_idx in 1..=10usize {
+        handle
+            .call_event("log", vec![call_idx as u8])
+            .await
+            .unwrap_or_else(|err| panic!("call {call_idx} must not fail with broken pipe: {err}"));
+        let records = logger.buffer_snapshot();
+        assert_eq!(
+            records.len(),
+            call_idx * 2,
+            "call {call_idx} must emit exactly 1 stdout + 1 stderr line without re-emitting prior output"
+        );
+        assert_eq!(records[call_idx * 2 - 2].kind, LoggerType::Info);
+        assert_eq!(records[call_idx * 2 - 1].kind, LoggerType::Error);
+    }
+
+    // A later trap on the same pooled instance must still surface its stderr_excerpt.
+    let trap_err = handle
+        .call_event("trap", Vec::new())
+        .await
+        .expect_err("trap event must trap");
+    assert_eq!(trap_err.trap_kind(), Some(&WasmTrapKind::Unreachable));
+    assert_eq!(
+        trap_err.stderr_excerpt(),
+        Some("panicked after 40KiB cumulative stdio")
+    );
+    let final_records = logger.buffer_snapshot();
+    assert_eq!(final_records.len(), 21);
+    assert_eq!(
+        final_records[20].args,
+        vec![LogValue::String(
+            "panicked after 40KiB cumulative stdio".to_owned()
+        )]
+    );
+
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn zero_max_stdio_bytes_discards_writes_without_closing_or_trapping() {
+    let limits = WasmResourceLimits {
+        max_stdio_bytes: 0,
+        max_concurrent_instances: 1,
+        ..WasmResourceLimits::default()
+    };
+    let logger = Arc::new(LoggerService::new());
+    let loader = WasmPluginLoader::new(limits)
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_logger(Arc::clone(&logger));
+
+    let wasm = build_checked_stdio_pooled_plugin(
+        b"discarded stdout line\n",
+        b"discarded stderr line\n",
+        b"discarded trap stderr\n",
+    );
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        loader.compile_bytes("zero-stdio-plugin", &wasm).unwrap(),
+        Inject::empty(),
+        Some(observer.clone()),
+    );
+    let ctx = Context::new();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().expect("handle");
+
+    for _ in 0..3 {
+        handle
+            .call_event("log", Vec::new())
+            .await
+            .expect("max_stdio_bytes == 0 must discard writes without closing stream");
+    }
+    assert!(logger.buffer_snapshot().is_empty());
+
+    let trap_err = handle
+        .call_event("trap", Vec::new())
+        .await
+        .expect_err("trap event must trap");
+    assert_eq!(trap_err.stderr_excerpt(), None);
+    assert!(logger.buffer_snapshot().is_empty());
+
+    fiber.dispose().await.unwrap();
+}
