@@ -5,18 +5,18 @@ use cordis_core::lock::lock;
 use super::options::{
     ALLOW_UNSIGNED_WASM_RUNTIME_DESC, extract_build_flags, extract_env_options,
     extract_graph_option, extract_json_option, extract_posint_option, extract_scaffold_options,
-    extract_string_list, extract_wasm_paths, extract_worker_config, log_format_param_type,
-    log_level_param_type, log_rotate_param_type, register_allow_unsigned_wasm_option,
-    register_build_target_options, register_env_options, register_graph_option,
-    register_jobs_option, register_json_option, register_log_level_option, register_log_options,
-    register_scaffold_options, register_trust_key_option, register_wasm_option,
-    register_wasm_runtime_options, shell_param_type, template_param_type,
+    extract_string_list, extract_u16_option, extract_wasm_paths, extract_worker_config,
+    log_format_param_type, log_level_param_type, log_rotate_param_type,
+    register_allow_unsigned_wasm_option, register_build_target_options, register_env_options,
+    register_graph_option, register_jobs_option, register_json_option, register_log_level_option,
+    register_log_options, register_scaffold_options, register_trust_key_option,
+    register_wasm_option, register_wasm_runtime_options, shell_param_type, template_param_type,
 };
 use super::types::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
     DoctorOptions, InfoOptions, KeygenOptions, RunOptions, SignWasmOptions, VerifyWasmOptions,
 };
-use crate::config::{DEFAULT_DEV_DEBOUNCE_MS, WorkerConfig};
+use crate::config::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, WorkerConfig};
 use crate::{
     ArgvInput, Cli, CliConfig, CliError, CommandConfig, Input, OptionConfig, SUPPORTED_SHELLS,
     Shell, Value, generate_completions,
@@ -667,6 +667,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--debounce option should register");
+    dev_cmd
+        .option(
+            "--hmr-port [port:natural]",
+            "Loopback port for the dev HMR control server (0 selects an ephemeral port)",
+            OptionConfig::default(),
+        )
+        .expect("--hmr-port option should register");
     register_jobs_option(
         &dev_cmd,
         "Maximum number of independent plugins to compile in parallel on startup",
@@ -705,6 +712,8 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         let (release, target, jobs) = extract_build_flags(argv)?;
         let debounce_ms = extract_posint_option(argv, "debounce", "--debounce")?
             .unwrap_or(DEFAULT_DEV_DEBOUNCE_MS);
+        let hmr_port =
+            extract_u16_option(argv, "hmrPort", "--hmr-port")?.unwrap_or(DEFAULT_DEV_HMR_PORT);
         let sign_key = match argv.options.get("signKey") {
             None => None,
             Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -727,6 +736,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             release,
             target,
             debounce_ms,
+            hmr_port,
             jobs,
             sign_key,
             watch_ignore,

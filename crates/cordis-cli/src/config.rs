@@ -19,6 +19,9 @@ pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
 /// Default debounce window in milliseconds for `cordis dev` source watching.
 pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
 
+/// Default loopback port for the `cordis dev` HMR HTTP control server (`0` selects an ephemeral port).
+pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
+
 /// Process signal kinds forwarded between supervisor and worker over IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]

@@ -92,6 +92,7 @@ pub struct DevOptions {
     pub release: bool,
     pub target: String,
     pub debounce_ms: u64,
+    pub hmr_port: u16,
     pub jobs: Option<usize>,
     pub sign_key: Option<String>,
     pub watch_ignore: Vec<String>,

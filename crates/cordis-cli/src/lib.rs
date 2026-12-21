@@ -56,6 +56,8 @@ pub use builder::{
     matches_source_watch_path_with_filters, normalize_watch_extension, resolve_dev_signing_session,
     resolve_plugin_builds, run_build, run_dev, source_watch_filter, try_source_watch_filter,
 };
+#[cfg(all(feature = "runtime", feature = "hmr", not(target_arch = "wasm32")))]
+pub use builder::{DevHmrServer, dev_build_event_to_reload_event};
 #[cfg(feature = "runtime")]
 pub use cli::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
@@ -69,10 +71,10 @@ pub use command::{
 pub use completions::{SUPPORTED_SHELLS, Shell, generate_completions};
 #[cfg(feature = "runtime")]
 pub use config::{
-    DEFAULT_CONFIG_PATH, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DaemonConfig,
-    EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, PluginBuildConfig, PluginBuildConfigError,
-    PluginPolicyError, SignalKind, WASM_MANIFEST_SIDECAR_EXT, WorkerConfig, extract_plugin_builds,
-    validate_wasm_plugin_path,
+    DEFAULT_CONFIG_PATH, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_WASM_BUILD_TARGET,
+    DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, PluginBuildConfig,
+    PluginBuildConfigError, PluginPolicyError, SignalKind, WASM_MANIFEST_SIDECAR_EXT, WorkerConfig,
+    extract_plugin_builds, validate_wasm_plugin_path,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
