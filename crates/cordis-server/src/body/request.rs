@@ -1,0 +1,702 @@
+use cordis_core::lock::{lock, read, write};
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, RwLock};
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use futures_util::stream::StreamExt;
+use serde::de::DeserializeOwned;
+
+use cordis_core::ValidationError;
+
+use crate::accept::{
+    negotiate_accept, negotiate_accept_all, negotiate_encodings, negotiate_encodings_all,
+};
+use crate::cookie::{CookieSigner, parse_cookie_header_into};
+use crate::error::{HttpError, ServerError};
+use crate::multipart::{
+    FormData, Multipart, MultipartLimits, extract_multipart_boundary, parse_form_data,
+};
+use crate::protocol::BodyLimit;
+use crate::route::RouteParams;
+
+use super::headers::{Headers, generate_request_id};
+#[cfg(all(not(target_arch = "wasm32"), feature = "proxy"))]
+use super::stream::{BodyChunk, NativeIncomingBody};
+use super::stream::{BoxByteStream, IncomingBody, limit_byte_stream};
+#[cfg(not(target_arch = "wasm32"))]
+use super::stream::{BoxChunkStream, limit_chunk_stream};
+
+enum RequestBodyState {
+    Empty,
+    Buffered(Bytes),
+    Stream(BoxByteStream),
+    Lazy(Box<dyn FnOnce() -> BoxByteStream + Send>),
+    #[cfg(not(target_arch = "wasm32"))]
+    NativeLazy(Box<dyn FnOnce() -> BoxChunkStream + Send>),
+    Consumed,
+}
+
+struct RequestInner {
+    id: String,
+    remote_addr: Option<String>,
+    url: String,
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    headers: RwLock<Headers>,
+    cookies: RwLock<Option<Option<HashMap<String, String>>>>,
+    body: futures_util::lock::Mutex<RequestBodyState>,
+    body_limit: Mutex<BodyLimit>,
+    #[cfg(not(target_arch = "wasm32"))]
+    http_dispatch_cache: OnceLock<(u64, u64, Arc<crate::server::HttpDispatchCandidates>)>,
+}
+
+/// Incoming HTTP request wrapper exposing URL metadata, headers, content negotiation,
+/// route parameters, and streaming body readers with `bodyLimit` enforcement.
+#[derive(Clone)]
+pub struct Request {
+    inner: Arc<RequestInner>,
+    params: RouteParams,
+    override_body_limit: Option<BodyLimit>,
+}
+
+impl Request {
+    /// Creates a new [`Request`] with an optional in-memory body.
+    pub fn new(
+        method: impl Into<String>,
+        url: impl Into<String>,
+        headers: Headers,
+        body: Option<Vec<u8>>,
+        body_limit: BodyLimit,
+    ) -> Self {
+        let state = match body {
+            Some(bytes) => RequestBodyState::Buffered(Bytes::from(bytes)),
+            None => RequestBodyState::Empty,
+        };
+        Self::from_body_state(method, url, headers, state, body_limit)
+    }
+
+    /// Creates a new [`Request`] backed by a streaming [`BoxByteStream`].
+    pub fn from_stream(
+        method: impl Into<String>,
+        url: impl Into<String>,
+        headers: Headers,
+        stream: BoxByteStream,
+        body_limit: BodyLimit,
+    ) -> Self {
+        Self::from_body_state(
+            method,
+            url,
+            headers,
+            RequestBodyState::Stream(stream),
+            body_limit,
+        )
+    }
+
+    /// Creates a new [`Request`] backed by a lazily initialized [`BoxByteStream`].
+    ///
+    /// The `init` closure is only invoked if a handler actually reads the request body
+    /// (and after `Content-Length` `BodyLimit` pre-checks pass).
+    pub fn from_lazy_stream<F>(
+        method: impl Into<String>,
+        url: impl Into<String>,
+        headers: Headers,
+        init: F,
+        body_limit: BodyLimit,
+    ) -> Self
+    where
+        F: FnOnce() -> BoxByteStream + Send + 'static,
+    {
+        Self::from_body_state(
+            method,
+            url,
+            headers,
+            RequestBodyState::Lazy(Box::new(init)),
+            body_limit,
+        )
+    }
+
+    /// Creates a new [`Request`] backed by a lazily initialized native [`BoxChunkStream`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_lazy_chunk_stream<F>(
+        method: impl Into<String>,
+        url: impl Into<String>,
+        headers: Headers,
+        init: F,
+        body_limit: BodyLimit,
+    ) -> Self
+    where
+        F: FnOnce() -> BoxChunkStream + Send + 'static,
+    {
+        Self::from_body_state(
+            method,
+            url,
+            headers,
+            RequestBodyState::NativeLazy(Box::new(init)),
+            body_limit,
+        )
+    }
+
+    fn from_body_state(
+        method: impl Into<String>,
+        url: impl Into<String>,
+        headers: Headers,
+        body_state: RequestBodyState,
+        body_limit: BodyLimit,
+    ) -> Self {
+        let url = url.into();
+        let (path, raw_query) = match url.split_once('?') {
+            Some((p, q)) => (p.to_owned(), q),
+            None => (url.clone(), ""),
+        };
+        let query = parse_query_string(raw_query);
+        Self {
+            inner: Arc::new(RequestInner {
+                id: generate_request_id(),
+                remote_addr: None,
+                url,
+                method: method.into().to_ascii_uppercase(),
+                path,
+                query,
+                headers: RwLock::new(headers),
+                cookies: RwLock::new(None),
+                body: futures_util::lock::Mutex::new(body_state),
+                body_limit: Mutex::new(body_limit),
+                #[cfg(not(target_arch = "wasm32"))]
+                http_dispatch_cache: OnceLock::new(),
+            }),
+            params: RouteParams::default(),
+            override_body_limit: None,
+        }
+    }
+
+    /// Replaces the request ID on a freshly constructed [`Request`].
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.id = id.into();
+        }
+        self
+    }
+
+    /// Attaches the peer socket remote address to a freshly constructed [`Request`].
+    pub fn with_remote_addr(mut self, addr: impl Into<String>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.remote_addr = Some(addr.into());
+        }
+        self
+    }
+
+    /// Returns the peer socket remote address, if known.
+    pub fn remote_addr(&self) -> Option<&str> {
+        self.inner.remote_addr.as_deref()
+    }
+
+    /// Returns the unique request identifier (propagated from the configured request ID header
+    /// or generated automatically).
+    pub fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    /// Returns a derived request handle with matched [`RouteParams`] and optional per-route [`BodyLimit`].
+    pub fn with_match(&self, params: RouteParams, body_limit: Option<BodyLimit>) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            params,
+            override_body_limit: body_limit.or(self.override_body_limit),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn http_dispatch_cache(
+        &self,
+    ) -> &OnceLock<(u64, u64, Arc<crate::server::HttpDispatchCandidates>)> {
+        &self.inner.http_dispatch_cache
+    }
+
+    /// Sets the default body limit on the underlying request.
+    pub fn set_body_limit(&self, limit: BodyLimit) {
+        *lock(&self.inner.body_limit) = limit;
+    }
+
+    /// Returns the effective [`BodyLimit`] for this request.
+    pub fn body_limit(&self) -> BodyLimit {
+        self.override_body_limit
+            .unwrap_or_else(|| *lock(&self.inner.body_limit))
+    }
+
+    /// Raw request target URL (path + optional query string).
+    pub fn url(&self) -> &str {
+        &self.inner.url
+    }
+
+    /// Uppercase HTTP request method (e.g. `"GET"`, `"POST"`).
+    pub fn method(&self) -> &str {
+        &self.inner.method
+    }
+
+    /// Request pathname without query string.
+    pub fn path(&self) -> &str {
+        &self.inner.path
+    }
+
+    /// Parsed query parameters.
+    pub fn query(&self) -> &[(String, String)] {
+        &self.inner.query
+    }
+
+    /// Looks up the first query parameter value matching `key`.
+    pub fn query_get(&self, key: &str) -> Option<&str> {
+        self.inner
+            .query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Returns a snapshot of the request [`Headers`].
+    pub fn headers(&self) -> Headers {
+        read(&self.inner.headers).clone()
+    }
+
+    /// Borrows the request [`Headers`] for read-only inspection without cloning.
+    pub fn with_headers<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Headers) -> R,
+    {
+        let guard = read(&self.inner.headers);
+        f(&guard)
+    }
+
+    /// Gets a single request header value (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<String> {
+        read(&self.inner.headers).get(name)
+    }
+
+    /// Returns the `Last-Event-ID` request header value in O(1) time, if present.
+    ///
+    /// Used by Server-Sent Events handlers to resume streams after a client reconnect.
+    pub fn last_event_id(&self) -> Option<String> {
+        self.header("last-event-id")
+    }
+
+    /// Mutates the request headers (for example removing `Accept` in middleware/handlers).
+    pub fn with_headers_mut<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut Headers) -> R,
+    {
+        let mut guard = write(&self.inner.headers);
+        let result = f(&mut guard);
+        // Invalidate lazy cookie cache if headers were mutated.
+        *write(&self.inner.cookies) = None;
+        result
+    }
+
+    fn ensure_cookies_parsed(&self) {
+        if read(&self.inner.cookies).is_some() {
+            return;
+        }
+        let mut cache = write(&self.inner.cookies);
+        if cache.is_some() {
+            return;
+        }
+        let headers = read(&self.inner.headers);
+        let raw_cookies = headers.get_all_slice("cookie");
+        if raw_cookies.is_empty() {
+            // Zero heap allocations on cookieless requests.
+            *cache = Some(None);
+            return;
+        }
+        let mut parsed = HashMap::new();
+        for raw in raw_cookies {
+            parse_cookie_header_into(raw, &mut parsed);
+        }
+        if parsed.is_empty() {
+            *cache = Some(None);
+        } else {
+            *cache = Some(Some(parsed));
+        }
+    }
+
+    /// Looks up a single parsed RFC 6265 request cookie by `name` in O(1) time after first parse.
+    ///
+    /// Cookieless requests incur zero heap allocations.
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        self.ensure_cookies_parsed();
+        let cache = read(&self.inner.cookies);
+        cache
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|map| map.get(name))
+            .cloned()
+    }
+
+    /// Returns a snapshot of all parsed RFC 6265 request cookies.
+    ///
+    /// Cookieless requests incur zero heap allocations.
+    pub fn cookies(&self) -> HashMap<String, String> {
+        self.ensure_cookies_parsed();
+        let cache = read(&self.inner.cookies);
+        match cache.as_ref().and_then(|opt| opt.as_ref()) {
+            Some(map) => map.clone(),
+            None => HashMap::new(),
+        }
+    }
+
+    /// Looks up and verifies a BLAKE3-signed request cookie using `signer`.
+    ///
+    /// Returns `Some(payload)` if the cookie exists and its signature verifies in constant time
+    /// against any configured secret in `signer`.
+    pub fn signed_cookie(&self, name: &str, signer: &CookieSigner) -> Option<String> {
+        self.ensure_cookies_parsed();
+        let cache = read(&self.inner.cookies);
+        let raw = cache
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|map| map.get(name))?;
+        signer.unsign(raw).map(str::to_owned)
+    }
+
+    /// Matched route parameters for this request.
+    pub fn params(&self) -> &RouteParams {
+        &self.params
+    }
+
+    /// Returns all media types accepted by the `Accept` header, ordered by preference.
+    pub fn accepts_all(&self) -> Vec<String> {
+        self.with_headers(|h| {
+            let accept = h.get_cow("accept");
+            negotiate_accept_all(accept.as_deref())
+        })
+    }
+
+    /// Returns the best matching media type from `types` against the `Accept` header, or `None`.
+    pub fn accepts<'a>(&self, types: &'a [&'a str]) -> Option<&'a str> {
+        self.with_headers(|h| {
+            let accept = h.get_cow("accept");
+            negotiate_accept(accept.as_deref(), types)
+        })
+    }
+
+    /// Returns all content codings accepted by the `Accept-Encoding` header, ordered by preference.
+    pub fn accepts_encodings_all(&self) -> Vec<String> {
+        self.with_headers(|h| {
+            let accept_encoding = h.get_cow("accept-encoding");
+            negotiate_encodings_all(accept_encoding.as_deref())
+        })
+    }
+
+    /// Returns the best matching encoding from `encodings` against the `Accept-Encoding` header,
+    /// or `None` if none of the candidates are acceptable.
+    pub fn accepts_encodings<'a>(&self, encodings: &'a [&'a str]) -> Option<&'a str> {
+        self.with_headers(|h| {
+            let accept_encoding = h.get_cow("accept-encoding");
+            negotiate_encodings(accept_encoding.as_deref(), encodings)
+        })
+    }
+
+    /// Validates the `Content-Length` header against the effective [`BodyLimit`],
+    /// returning `413 Payload Too Large` immediately when exceeded.
+    pub fn check_content_length(&self) -> Result<(), ServerError> {
+        if let Some(max_bytes) = self.body_limit().effective_bytes() {
+            let exceeds = self.with_headers(|h| {
+                h.get_cow("content-length")
+                    .and_then(|cl_header| cl_header.trim().parse::<usize>().ok())
+                    .is_some_and(|cl| cl > max_bytes)
+            });
+            if exceeds {
+                return Err(HttpError::payload_too_large().into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes ownership of the incoming request body as an [`IncomingBody`] without buffering
+    /// streamed payloads into memory.
+    ///
+    /// Runs [`Self::check_content_length`] up front (cancelling any underlying stream on failure)
+    /// and wraps live streams to enforce [`BodyLimit`] incrementally on every chunk.
+    pub async fn take_body(&self) -> Result<IncomingBody, ServerError> {
+        let limit = self.body_limit().effective_bytes();
+
+        if let Err(err) = self.check_content_length() {
+            let mut guard = self.inner.body.lock().await;
+            *guard = RequestBodyState::Consumed;
+            return Err(err);
+        }
+
+        let state = {
+            let mut guard = self.inner.body.lock().await;
+            std::mem::replace(&mut *guard, RequestBodyState::Consumed)
+        };
+
+        match state {
+            RequestBodyState::Empty | RequestBodyState::Consumed => Ok(IncomingBody::Empty),
+            RequestBodyState::Buffered(bytes) => {
+                if let Some(max_bytes) = limit
+                    && bytes.len() > max_bytes
+                {
+                    return Err(HttpError::payload_too_large().into());
+                }
+                if bytes.is_empty() {
+                    Ok(IncomingBody::Empty)
+                } else {
+                    Ok(IncomingBody::Buffered(Vec::from(bytes)))
+                }
+            }
+            RequestBodyState::Stream(stream) => {
+                Ok(IncomingBody::Stream(limit_byte_stream(stream, limit)))
+            }
+            RequestBodyState::Lazy(init) => {
+                let stream = init();
+                Ok(IncomingBody::Stream(limit_byte_stream(stream, limit)))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            RequestBodyState::NativeLazy(init) => {
+                let stream =
+                    Box::pin(init().map(|item| item.map(BodyChunk::into_bytes))) as BoxByteStream;
+                Ok(IncomingBody::Stream(limit_byte_stream(stream, limit)))
+            }
+        }
+    }
+
+    /// Takes ownership of the incoming request body preserving native `ntex::util::Bytes`
+    /// chunks where available, enforcing [`BodyLimit`] identically to [`Self::take_body`].
+    #[cfg(all(not(target_arch = "wasm32"), feature = "proxy"))]
+    pub(crate) async fn take_native_body(&self) -> Result<NativeIncomingBody, ServerError> {
+        let limit = self.body_limit().effective_bytes();
+
+        if let Err(err) = self.check_content_length() {
+            let mut guard = self.inner.body.lock().await;
+            *guard = RequestBodyState::Consumed;
+            return Err(err);
+        }
+
+        let state = {
+            let mut guard = self.inner.body.lock().await;
+            std::mem::replace(&mut *guard, RequestBodyState::Consumed)
+        };
+
+        match state {
+            RequestBodyState::Empty | RequestBodyState::Consumed => Ok(NativeIncomingBody::Empty),
+            RequestBodyState::Buffered(bytes) => {
+                if let Some(max_bytes) = limit
+                    && bytes.len() > max_bytes
+                {
+                    return Err(HttpError::payload_too_large().into());
+                }
+                if bytes.is_empty() {
+                    Ok(NativeIncomingBody::Empty)
+                } else {
+                    Ok(NativeIncomingBody::Buffered(Vec::from(bytes)))
+                }
+            }
+            RequestBodyState::Stream(stream) => {
+                let chunks = Box::pin(stream.map(|item| item.map(BodyChunk::Bytes)));
+                Ok(NativeIncomingBody::Stream(limit_chunk_stream(
+                    chunks, limit,
+                )))
+            }
+            RequestBodyState::Lazy(init) => {
+                let chunks = Box::pin(init().map(|item| item.map(BodyChunk::Bytes)));
+                Ok(NativeIncomingBody::Stream(limit_chunk_stream(
+                    chunks, limit,
+                )))
+            }
+            RequestBodyState::NativeLazy(init) => Ok(NativeIncomingBody::Stream(
+                limit_chunk_stream(init(), limit),
+            )),
+        }
+    }
+
+    /// Consumes the incoming request body as a [`BodyLimit`]-enforcing [`BoxByteStream`].
+    ///
+    /// Runs [`Self::check_content_length`] up front and counts streamed bytes incrementally,
+    /// yielding `413 Payload Too Large` and cancelling the underlying stream if exceeded.
+    pub async fn body_stream(&self) -> Result<BoxByteStream, ServerError> {
+        match self.take_body().await? {
+            IncomingBody::Empty => Ok(Box::pin(futures_util::stream::empty())),
+            IncomingBody::Buffered(bytes) => Ok(Box::pin(futures_util::stream::once(async move {
+                Ok(Bytes::from(bytes))
+            }))),
+            IncomingBody::Stream(stream) => Ok(stream),
+        }
+    }
+
+    /// Reads the entire request body as raw bytes while enforcing [`BodyLimit`] via both
+    /// `Content-Length` pre-check and streaming byte counting.
+    pub async fn bytes(&self) -> Result<Vec<u8>, ServerError> {
+        match self.take_body().await? {
+            IncomingBody::Empty => Ok(Vec::new()),
+            IncomingBody::Buffered(bytes) => Ok(bytes),
+            IncomingBody::Stream(mut stream) => {
+                let mut out = Vec::new();
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = chunk_res?;
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Consumes the incoming request body as shared [`Bytes`], avoiding buffer copies when
+    /// the body is already cached in memory.
+    async fn take_bytes_shared(&self) -> Result<Bytes, ServerError> {
+        let limit = self.body_limit().effective_bytes();
+
+        if let Err(err) = self.check_content_length() {
+            let mut guard = self.inner.body.lock().await;
+            *guard = RequestBodyState::Consumed;
+            return Err(err);
+        }
+
+        let state = {
+            let mut guard = self.inner.body.lock().await;
+            std::mem::replace(&mut *guard, RequestBodyState::Consumed)
+        };
+
+        match state {
+            RequestBodyState::Empty | RequestBodyState::Consumed => Ok(Bytes::new()),
+            RequestBodyState::Buffered(bytes) => {
+                if let Some(max_bytes) = limit
+                    && bytes.len() > max_bytes
+                {
+                    return Err(HttpError::payload_too_large().into());
+                }
+                Ok(bytes)
+            }
+            RequestBodyState::Stream(stream) => {
+                let mut limited = limit_byte_stream(stream, limit);
+                let mut out = Vec::new();
+                while let Some(chunk_res) = limited.next().await {
+                    let chunk = chunk_res?;
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(Bytes::from(out))
+            }
+            RequestBodyState::Lazy(init) => {
+                let mut limited = limit_byte_stream(init(), limit);
+                let mut out = Vec::new();
+                while let Some(chunk_res) = limited.next().await {
+                    let chunk = chunk_res?;
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(Bytes::from(out))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            RequestBodyState::NativeLazy(init) => {
+                let mut limited = limit_chunk_stream(init(), limit);
+                let mut out = Vec::new();
+                while let Some(chunk_res) = limited.next().await {
+                    let chunk = chunk_res?;
+                    out.extend_from_slice(chunk.as_slice());
+                }
+                Ok(Bytes::from(out))
+            }
+        }
+    }
+
+    /// Reads the entire request body (enforcing [`BodyLimit`]) and caches the shared [`Bytes`]
+    /// buffer back onto this [`Request`] in O(1) without cloning payload bytes, so subsequent
+    /// handler calls to [`Self::json`], [`Self::json_value`], [`Self::bytes`], or [`Self::text`]
+    /// succeed without re-reading the underlying network stream.
+    pub async fn read_and_cache_bytes(&self) -> Result<Bytes, ServerError> {
+        let bytes = self.take_bytes_shared().await?;
+        let mut guard = self.inner.body.lock().await;
+        *guard = if bytes.is_empty() {
+            RequestBodyState::Empty
+        } else {
+            RequestBodyState::Buffered(bytes.clone())
+        };
+        Ok(bytes)
+    }
+
+    /// Reads the request body as UTF-8 text, enforcing [`BodyLimit`].
+    pub async fn text(&self) -> Result<String, ServerError> {
+        let bytes = self.take_bytes_shared().await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Reads and parses the request body as JSON ([`crate::http_util::JsonValue`]), enforcing
+    /// [`BodyLimit`] and returning `400 INVALID_JSON` on malformed, empty, or non-UTF-8 JSON.
+    pub async fn json_value(&self) -> Result<crate::http_util::JsonValue, ServerError> {
+        let bytes = self.take_bytes_shared().await?;
+        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
+    }
+
+    /// Reads and deserializes the request body as JSON into `T`, returning `400 INVALID_JSON` on failure.
+    pub async fn json<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
+        let bytes = self.take_bytes_shared().await?;
+        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
+    }
+
+    /// Parses the request body as JSON (`400 INVALID_JSON` on syntax error) and validates it
+    /// with an async validator, returning `ValidationError` (`422`) on validation failure.
+    pub async fn json_validated<T, F>(&self, validator: F) -> Result<T, ServerError>
+    where
+        F: FnOnce(crate::http_util::JsonValue) -> BoxFuture<'static, Result<T, ValidationError>>,
+    {
+        let value = self.json_value().await?;
+        validator(value).await.map_err(ServerError::Validation)
+    }
+
+    /// Validates the request body bytes against a compiled [`crate::schema::CompiledRouteSchema`]
+    /// using streaming `DeserializeSeed` validation (zero JSON DOM allocation) and deserializes
+    /// directly into `T`, returning `400 INVALID_JSON` on syntax errors or `422` on schema errors.
+    pub async fn json_validated_schema<T: DeserializeOwned>(
+        &self,
+        schema: &crate::schema::CompiledRouteSchema,
+    ) -> Result<T, ServerError> {
+        let bytes = self.take_bytes_shared().await?;
+        schema.validate_body_bytes(&bytes)?;
+        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
+    }
+
+    /// Parses the request body as `multipart/form-data`, enforcing [`BodyLimit`].
+    pub async fn form_data(&self) -> Result<FormData, ServerError> {
+        let bytes = self.bytes().await?;
+        let ct = self.header("content-type").unwrap_or_default();
+        parse_form_data(&ct, &bytes)
+    }
+
+    /// Streams the request body as `multipart/form-data` using default [`MultipartLimits`]
+    /// and the request's [`BodyLimit`], without buffering the full payload in memory.
+    pub async fn multipart(&self) -> Result<Multipart, ServerError> {
+        self.multipart_with_limits(MultipartLimits::default()).await
+    }
+
+    /// Streams the request body as `multipart/form-data` using custom [`MultipartLimits`]
+    /// and the request's [`BodyLimit`], without buffering the full payload in memory.
+    pub async fn multipart_with_limits(
+        &self,
+        limits: MultipartLimits,
+    ) -> Result<Multipart, ServerError> {
+        let ct = self.header("content-type").unwrap_or_default();
+        let boundary = extract_multipart_boundary(&ct)?;
+        let stream = self.body_stream().await?;
+        Multipart::from_stream(stream, boundary, limits)
+    }
+}
+
+fn parse_query_string(raw: &str) -> Vec<(String, String)> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (
+                crate::http_util::decode_query_component(k),
+                crate::http_util::decode_query_component(v),
+            ),
+            None => (
+                crate::http_util::decode_query_component(pair),
+                String::new(),
+            ),
+        })
+        .collect()
+}
