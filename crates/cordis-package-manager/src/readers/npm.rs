@@ -13,13 +13,29 @@ use crate::readers::{ReaderError, read_root_dependency_names, resolve_hoisted_de
 use crate::state::{InstallGraph, InstallState, PackageState, name_of};
 
 #[derive(Debug, Deserialize)]
-struct NpmHiddenLockfile {
+struct NpmHiddenLockfile<E> {
     #[serde(default)]
-    packages: BTreeMap<String, NpmLockEntry>,
+    packages: BTreeMap<String, E>,
 }
 
-#[derive(Debug, Deserialize)]
-struct NpmLockEntry {
+#[derive(Debug, Default, Deserialize)]
+struct NpmStateEntry {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    resolved: Option<String>,
+    #[serde(default)]
+    integrity: Option<String>,
+    #[serde(default)]
+    link: bool,
+    #[serde(default, rename = "inBundle")]
+    in_bundle: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NpmGraphEntry {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -42,28 +58,75 @@ struct NpmLockEntry {
     peer_dependencies: BTreeMap<String, String>,
 }
 
-fn identify(location: &str, packages: &BTreeMap<String, NpmLockEntry>) -> (String, bool) {
+trait NpmPackageEntry {
+    fn name(&self) -> Option<&str>;
+    fn version(&self) -> Option<&str>;
+    fn resolved(&self) -> Option<&str>;
+    fn integrity(&self) -> Option<&str>;
+    fn is_link(&self) -> bool;
+    fn in_bundle(&self) -> bool;
+}
+
+impl NpmPackageEntry for NpmStateEntry {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+    fn resolved(&self) -> Option<&str> {
+        self.resolved.as_deref()
+    }
+    fn integrity(&self) -> Option<&str> {
+        self.integrity.as_deref()
+    }
+    fn is_link(&self) -> bool {
+        self.link
+    }
+    fn in_bundle(&self) -> bool {
+        self.in_bundle
+    }
+}
+
+impl NpmPackageEntry for NpmGraphEntry {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+    fn resolved(&self) -> Option<&str> {
+        self.resolved.as_deref()
+    }
+    fn integrity(&self) -> Option<&str> {
+        self.integrity.as_deref()
+    }
+    fn is_link(&self) -> bool {
+        self.link
+    }
+    fn in_bundle(&self) -> bool {
+        self.in_bundle
+    }
+}
+
+fn identify<E: NpmPackageEntry>(location: &str, packages: &BTreeMap<String, E>) -> (String, bool) {
     let entry = &packages[location];
     let own = entry
-        .integrity
-        .clone()
-        .or_else(|| entry.resolved.clone())
+        .integrity()
+        .map(str::to_string)
+        .or_else(|| entry.resolved().map(str::to_string))
         .unwrap_or_else(|| {
             let pkg_name = entry
-                .name
-                .as_deref()
+                .name()
                 .map(str::to_string)
                 .unwrap_or_else(|| name_of(location));
-            let ver = entry.version.as_deref().unwrap_or("undefined");
+            let ver = entry.version().unwrap_or("undefined");
             format!("{pkg_name}@{ver}")
         });
-    let local = entry.integrity.is_none()
-        && entry
-            .resolved
-            .as_deref()
-            .is_some_and(|r| r.starts_with("file:"));
+    let local =
+        entry.integrity().is_none() && entry.resolved().is_some_and(|r| r.starts_with("file:"));
 
-    if !entry.in_bundle {
+    if !entry.in_bundle() {
         return (own, local);
     }
     let Some(index) = location.rfind("/node_modules/") else {
@@ -77,22 +140,11 @@ fn identify(location: &str, packages: &BTreeMap<String, NpmLockEntry>) -> (Strin
     (format!("{own} {outer_res}"), local || outer_local)
 }
 
-/// Read the install state of a hoisted layout from npm's hidden lockfile `node_modules/.package-lock.json`.
-pub async fn read_npm_state(root: &Path) -> Result<InstallState, ReaderError> {
-    Ok(read_npm_graph(root).await?.state)
-}
-
-/// Read the install state and dependency graph from npm's hidden lockfile `node_modules/.package-lock.json`
-/// and root `package.json`.
-pub async fn read_npm_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+async fn build_npm_state<E: NpmPackageEntry>(
+    root: &Path,
+    packages: &BTreeMap<String, E>,
+) -> InstallState {
     let mut state = InstallState::new();
-    let Some(text) = read_text(&resolve_path(root, "node_modules/.package-lock.json")).await?
-    else {
-        return Ok(InstallGraph::default());
-    };
-
-    let parsed: NpmHiddenLockfile = crate::json::from_str(&text)?;
-    let packages = parsed.packages;
     let locate = Locator::new(root).await;
     let manifests = ManifestReader::new();
 
@@ -112,22 +164,27 @@ pub async fn read_npm_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
     }
 
     let mut items = Vec::new();
-    for (location, entry) in &packages {
+    for (location, entry) in packages {
         if !location.contains("node_modules/") {
             continue;
         }
-        if entry.link {
-            let resolved = entry.resolved.clone().unwrap_or_default();
-            let target_name = packages.get(&resolved).and_then(|e| e.name.clone());
+        if entry.is_link() {
+            let resolved = entry.resolved().unwrap_or_default().to_string();
+            let target_name = packages
+                .get(&resolved)
+                .and_then(|e| e.name().map(str::to_string));
             items.push(NpmWorkItem::Link {
                 location: location.clone(),
                 resolved,
                 target_name,
             });
         } else {
-            let (resolution, local) = identify(location, &packages);
-            let name = entry.name.clone().unwrap_or_else(|| name_of(location));
-            let version = entry.version.clone();
+            let (resolution, local) = identify(location, packages);
+            let name = entry
+                .name()
+                .map(str::to_string)
+                .unwrap_or_else(|| name_of(location));
+            let version = entry.version().map(str::to_string);
             items.push(NpmWorkItem::Package {
                 location: location.clone(),
                 name,
@@ -196,6 +253,32 @@ pub async fn read_npm_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
     for (location, pkg) in results {
         state.insert(location, pkg);
     }
+
+    state
+}
+
+/// Read the install state of a hoisted layout from npm's hidden lockfile `node_modules/.package-lock.json`.
+pub async fn read_npm_state(root: &Path) -> Result<InstallState, ReaderError> {
+    let Some(text) = read_text(&resolve_path(root, "node_modules/.package-lock.json")).await?
+    else {
+        return Ok(InstallState::new());
+    };
+
+    let parsed: NpmHiddenLockfile<NpmStateEntry> = crate::json::from_str(&text)?;
+    Ok(build_npm_state(root, &parsed.packages).await)
+}
+
+/// Read the install state and dependency graph from npm's hidden lockfile `node_modules/.package-lock.json`
+/// and root `package.json`.
+pub async fn read_npm_graph(root: &Path) -> Result<InstallGraph, ReaderError> {
+    let Some(text) = read_text(&resolve_path(root, "node_modules/.package-lock.json")).await?
+    else {
+        return Ok(InstallGraph::default());
+    };
+
+    let parsed: NpmHiddenLockfile<NpmGraphEntry> = crate::json::from_str(&text)?;
+    let packages = parsed.packages;
+    let state = build_npm_state(root, &packages).await;
 
     let mut root_dep_names = read_root_dependency_names(root).await?;
     if let Some(root_entry) = packages.get("") {
@@ -335,13 +418,25 @@ mod tests {
         )
         .unwrap();
 
+        let state = read_npm_state(&dir).await.unwrap();
         let graph = read_npm_graph(&dir).await.unwrap();
+        assert_eq!(state, graph.state);
+
         let index = crate::state::PackageIndex::from_graph(graph);
         let why = index.why("leaf");
         assert_eq!(why.paths.len(), 1);
         assert!(why.paths[0].reaches_root);
         let names: Vec<&str> = why.paths[0].nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["leaf", "beta", "alpha"]);
+
+        // State reader must not open or parse root package.json.
+        std::fs::write(dir.join("package.json"), "{invalid root json").unwrap();
+        let state_with_bad_root = read_npm_state(&dir).await.unwrap();
+        assert_eq!(state_with_bad_root, state);
+        assert!(matches!(
+            read_npm_graph(&dir).await,
+            Err(ReaderError::Json(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
