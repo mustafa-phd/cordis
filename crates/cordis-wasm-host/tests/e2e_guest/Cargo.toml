@@ -13,3 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 cordis-guest = { path = "../../../cordis-guest" }
 serde = { version = "1.0.230", features = ["derive"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
