@@ -129,14 +129,25 @@ async fn fiber_failure_and_recovery_via_restart() {
     });
 
     let fiber = root.use_component(comp).unwrap();
-    assert_eq!(
-        fiber.settle().await,
-        FiberSnapshot::Failed {
-            reason: "boom".to_owned()
+    match fiber.settle().await {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.starts_with("boom (at "),
+                "unexpected failure reason: {reason}"
+            );
         }
-    );
+        other => panic!("expected FiberSnapshot::Failed, got {other:?}"),
+    }
     assert_eq!(fiber.state(), FiberState::Failed);
-    assert_eq!(errors.lock().unwrap().as_slice(), &["boom"]);
+    {
+        let recorded = errors.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            recorded[0].starts_with("boom (at "),
+            "unexpected error: {}",
+            recorded[0]
+        );
+    }
 
     fiber.restart().unwrap();
     fiber.await_active().await.unwrap();

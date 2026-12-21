@@ -627,3 +627,117 @@ async fn context_spawn_drives_background_tasks_while_fiber_dispose_stays_lazy() 
     }));
     assert_eq!(rx.await.unwrap(), 99);
 }
+
+#[tokio::test]
+async fn lazy_admission_scales_with_hundreds_of_child_fibers_and_preserves_isolation() {
+    use cordis_core::AccessErrorKind;
+
+    let root = Context::new();
+
+    // Create 250 child fibers across non-isolated and isolated branches.
+    let mut non_isolated_contexts = Vec::with_capacity(200);
+    for i in 0..200 {
+        let child_ctx = root.extend();
+        let comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("child-{i}"));
+        let fiber = child_ctx.use_component(comp).unwrap();
+        non_isolated_contexts.push(fiber.ctx().clone());
+    }
+
+    // Create an isolated branch with its own provider and another isolated branch without one.
+    let iso_with_provider = root.isolate_named(SharedSvc::NAME, None);
+    let mut iso_with_provider_children = Vec::with_capacity(25);
+    for i in 0..25 {
+        let comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("iso-a-{i}"));
+        let fiber = iso_with_provider.use_component(comp).unwrap();
+        iso_with_provider_children.push(fiber.ctx().clone());
+    }
+
+    let iso_empty = root.isolate_named(SharedSvc::NAME, None);
+    let mut iso_empty_children = Vec::with_capacity(25);
+    for i in 0..25 {
+        let comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("iso-b-{i}"));
+        let fiber = iso_empty.use_component(comp).unwrap();
+        iso_empty_children.push(fiber.ctx().clone());
+    }
+
+    root.flush().await;
+
+    // Before registration: none of the contexts see SharedSvc.
+    assert!(!root.services().has_property(SharedSvc::NAME));
+    assert_eq!(
+        root.service::<SharedSvc>().unwrap_err().kind,
+        AccessErrorKind::NotProvided
+    );
+    assert!(non_isolated_contexts[0].service::<SharedSvc>().is_err());
+    assert!(iso_with_provider_children[0]
+        .service::<SharedSvc>()
+        .is_err());
+
+    // Register on root and on iso_with_provider.
+    let root_disp = root.provide(Arc::new(SharedSvc { version: 1 })).unwrap();
+    let _iso_disp = iso_with_provider
+        .provide(Arc::new(SharedSvc { version: 99 }))
+        .unwrap();
+
+    // Verify all non-isolated children see version 1 via typed, named, and has_property lookups.
+    for ctx in &non_isolated_contexts {
+        assert!(ctx.services().has_property(SharedSvc::NAME));
+        assert_eq!(ctx.service::<SharedSvc>().unwrap().version, 1);
+        assert_eq!(
+            ctx.service_named::<SharedSvc>(SharedSvc::NAME)
+                .unwrap()
+                .version,
+            1
+        );
+    }
+
+    // Isolated branch with provider sees version 99.
+    for ctx in &iso_with_provider_children {
+        assert_eq!(ctx.service::<SharedSvc>().unwrap().version, 99);
+        assert_eq!(
+            ctx.service_named::<SharedSvc>(SharedSvc::NAME)
+                .unwrap()
+                .version,
+            99
+        );
+    }
+
+    // Isolated branch without provider still cannot resolve SharedSvc.
+    for ctx in &iso_empty_children {
+        assert_eq!(
+            ctx.service::<SharedSvc>().unwrap_err().kind,
+            AccessErrorKind::NotInjected
+        );
+        assert_eq!(
+            ctx.service_named::<SharedSvc>(SharedSvc::NAME)
+                .unwrap_err()
+                .kind,
+            AccessErrorKind::NotInjected
+        );
+    }
+
+    // Dispose root service -> non-isolated children immediately fail resolution,
+    // while isolated branch retains version 99.
+    root_disp.dispose().await.unwrap();
+    assert_eq!(
+        root.service::<SharedSvc>().unwrap_err().kind,
+        AccessErrorKind::NotProvided
+    );
+    for ctx in &non_isolated_contexts {
+        assert!(ctx.service::<SharedSvc>().is_err());
+        assert!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).is_err());
+    }
+    assert_eq!(
+        iso_with_provider_children[0]
+            .service::<SharedSvc>()
+            .unwrap()
+            .version,
+        99
+    );
+
+    // Re-register on root with version 2 -> all non-isolated children observe version 2.
+    let _root_disp2 = root.provide(Arc::new(SharedSvc { version: 2 })).unwrap();
+    for ctx in &non_isolated_contexts {
+        assert_eq!(ctx.service::<SharedSvc>().unwrap().version, 2);
+    }
+}

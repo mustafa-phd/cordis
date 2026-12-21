@@ -198,7 +198,17 @@ async fn emit_collects_aggregate_error_and_skips_removed_listeners() {
     let agg = root.emit::<NumEvent>(&0).unwrap_err();
     assert!(!removed_called.load(Ordering::SeqCst));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(agg.errors, vec!["first failed", "third failed"]);
+    assert_eq!(agg.errors.len(), 2);
+    assert!(
+        agg.errors[0].starts_with("first failed (at "),
+        "unexpected error[0]: {}",
+        agg.errors[0]
+    );
+    assert!(
+        agg.errors[1].starts_with("third failed (at "),
+        "unexpected error[1]: {}",
+        agg.errors[1]
+    );
 }
 
 #[tokio::test]
@@ -232,7 +242,11 @@ async fn bail_cascade_async_and_fiber_auto_cleanup() {
         .events()
         .cascade::<CascadeEvent, _>(&1, || Ok(1))
         .unwrap_err();
-    assert_eq!(err.to_string(), "next() called multiple times");
+    assert!(
+        err.to_string()
+            .starts_with("next() called multiple times (at "),
+        "unexpected error: {err}"
+    );
 
     // Automatic listener cleanup when child fiber unloads
     let hits = Arc::new(AtomicUsize::new(0));

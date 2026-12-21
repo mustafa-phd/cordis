@@ -1,8 +1,13 @@
+use crate::error::CoreError;
 use futures_util::future::BoxFuture;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll, Waker};
+
+/// Hook invoked when a cooperatively polled scheduler task panics.
+pub(crate) type PanicHook = Arc<dyn Fn(CoreError) + Send + Sync>;
 
 /// Pushes `waker` into `wakers` only if no existing entry satisfies `Waker::will_wake`.
 #[inline]
@@ -34,6 +39,7 @@ struct SchedulerInner {
 pub(crate) struct Scheduler {
     spawner: Option<Arc<dyn Spawner>>,
     inner: Arc<Mutex<SchedulerInner>>,
+    panic_hook: Arc<OnceLock<PanicHook>>,
 }
 
 impl Scheduler {
@@ -44,7 +50,13 @@ impl Scheduler {
                 tasks: Vec::new(),
                 waiters: Vec::new(),
             })),
+            panic_hook: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Configures an optional hook invoked when a queued task panics during cooperative polling.
+    pub(crate) fn set_panic_hook(&self, hook: PanicHook) {
+        let _ = self.panic_hook.set(hook);
     }
 
     /// Enqueue a lifecycle phase future for execution.
@@ -101,13 +113,22 @@ impl Scheduler {
             let mut still_pending = Vec::new();
             let mut batch_progress = false;
             for mut task in batch {
-                match task.as_mut().poll(cx) {
-                    Poll::Ready(()) => {
+                match std::panic::catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))) {
+                    Ok(Poll::Ready(())) => {
                         batch_progress = true;
                         made_progress = true;
                     }
-                    Poll::Pending => {
+                    Ok(Poll::Pending) => {
                         still_pending.push(task);
+                    }
+                    Err(payload) => {
+                        batch_progress = true;
+                        made_progress = true;
+                        drop(task);
+                        if let Some(hook) = self.panic_hook.get() {
+                            let err = CoreError::from_panic(payload, "scheduler task");
+                            hook(err);
+                        }
                     }
                 }
             }
@@ -314,5 +335,78 @@ mod tests {
             scheduler.register_waker(&waker);
         }
         assert_eq!(scheduler.inner.lock().unwrap().waiters.len(), 1);
+    }
+
+    #[test]
+    fn poll_pending_isolates_panicking_task_and_preserves_healthy_and_pending_tasks() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let scheduler = Scheduler::new(None);
+        let reported: Arc<Mutex<Vec<CoreError>>> = Arc::new(Mutex::new(Vec::new()));
+        let reported_cb = Arc::clone(&reported);
+        scheduler.set_panic_hook(Arc::new(move |err| {
+            reported_cb.lock().unwrap().push(err);
+        }));
+
+        let ran_before = Arc::new(AtomicBool::new(false));
+        let ran_after = Arc::new(AtomicBool::new(false));
+        let pending_polls = Arc::new(AtomicUsize::new(0));
+        let release_pending = Arc::new(AtomicBool::new(false));
+
+        let rb = Arc::clone(&ran_before);
+        scheduler.spawn(Box::pin(async move {
+            rb.store(true, Ordering::SeqCst);
+        }));
+
+        scheduler.spawn(Box::pin(async move {
+            panic!("boom inside scheduler task");
+        }));
+
+        let ra = Arc::clone(&ran_after);
+        scheduler.spawn(Box::pin(async move {
+            ra.store(true, Ordering::SeqCst);
+        }));
+
+        struct GateFuture {
+            polls: Arc<AtomicUsize>,
+            release: Arc<AtomicBool>,
+        }
+        impl Future for GateFuture {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<()> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                if self.release.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        scheduler.spawn(Box::pin(GateFuture {
+            polls: Arc::clone(&pending_polls),
+            release: Arc::clone(&release_pending),
+        }));
+
+        let waker = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        assert!(scheduler.poll_pending(&mut cx));
+        assert!(ran_before.load(Ordering::SeqCst));
+        assert!(ran_after.load(Ordering::SeqCst));
+        assert!(pending_polls.load(Ordering::SeqCst) >= 1);
+        assert!(scheduler.has_pending());
+
+        let errs = reported.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert!(
+            matches!(&errs[0], CoreError::Panic(msg) if msg.contains("boom inside scheduler task"))
+        );
+        drop(errs);
+
+        // SchedulerInner must not be poisoned and pending task completes once released.
+        release_pending.store(true, Ordering::SeqCst);
+        assert!(scheduler.poll_pending(&mut cx));
+        assert!(!scheduler.has_pending());
     }
 }
