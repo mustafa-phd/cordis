@@ -73,10 +73,10 @@ pub use service::{
 };
 pub use value::TemplateValue;
 pub use vm::{
-    BytecodeCache, BytecodeChunk, HostFn, HostRegistry, Op, TemplateImport, VmBudget, VmFrame,
-    VmLimits, compile_expression, compile_frontmatter, compile_frontmatter_with_prebound,
-    eval_expression, eval_expression_with_budget, execute_chunk, execute_chunk_with_budget,
-    hash_frontmatter, normalize_frontmatter,
+    BytecodeCache, BytecodeChunk, DEFAULT_BYTECODE_CACHE_CAPACITY, HostFn, HostRegistry, Op,
+    TemplateImport, VmBudget, VmFrame, VmLimits, compile_expression, compile_frontmatter,
+    compile_frontmatter_with_prebound, eval_expression, eval_expression_with_budget, execute_chunk,
+    execute_chunk_with_budget, hash_frontmatter, normalize_frontmatter,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use watcher::{

@@ -2,7 +2,7 @@
 //! `IntegrityLedger` audit logging, and FIPS 204 ML-DSA-65 signed `postcard` bundle verification.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use cordis_core::integrity::{
@@ -256,17 +256,40 @@ impl TemplateCache {
         self.max_artifacts
     }
 
-    /// Attaches a [`ComponentRegistryLink`] so native watchers refresh component snapshots.
+    /// Attaches a [`ComponentRegistryLink`] so cache reloads and removals refresh component snapshots.
     pub(crate) fn with_component_link(mut self, link: Arc<ComponentRegistryLink>) -> Self {
         self.component_link = Some(link);
         self
     }
 
-    /// Returns the attached [`ComponentRegistryLink`], if any.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub(crate) fn component_link(&self) -> Option<Arc<ComponentRegistryLink>> {
-        self.component_link.as_ref().map(Arc::clone)
+    fn notify_component_refresh(&self, id: TemplateId, template: &Arc<CompiledTemplate>) {
+        if let Some(link) = &self.component_link {
+            link.refresh_template(id, template);
+        }
+    }
+
+    fn notify_component_remove(&self, id: TemplateId) {
+        if let Some(link) = &self.component_link {
+            link.remove_template(id);
+        }
+    }
+
+    fn wire_import_dependencies(
+        &mut self,
+        id: TemplateId,
+        parent_path: &Path,
+        template: &CompiledTemplate,
+    ) {
+        let mut deps = HashSet::with_capacity(template.imports.len());
+        for import in &template.imports {
+            if let Some(resolved) = resolve_relative_import_path(parent_path, &import.path) {
+                let dep_id = self.intern_path(resolved);
+                if dep_id != id {
+                    deps.insert(dep_id);
+                }
+            }
+        }
+        self.set_dependencies(id, deps);
     }
 
     /// Sets or replaces the ML-DSA-65 public key.
@@ -357,7 +380,8 @@ impl TemplateCache {
         source: &str,
         prop_schema: PropSchema,
     ) -> Result<CacheUpdateOutcome, TemplateError> {
-        let id = self.intern_path(path);
+        let path_ref = path.as_ref();
+        let id = self.intern_path(path_ref);
         let hash = compute_template_hash(source, &prop_schema);
 
         // Fast no-op skip if this path already maps to the exact same Blake3Hash.
@@ -378,6 +402,8 @@ impl TemplateCache {
             let template = Arc::clone(existing);
             self.id_to_props.insert(id, prop_schema);
             self.set_id_hash(id, hash);
+            self.wire_import_dependencies(id, path_ref, &template);
+            self.notify_component_refresh(id, &template);
             self.ledger.append("template.deduplicate", hash);
             return Ok(CacheUpdateOutcome::Deduplicated { id, hash, template });
         }
@@ -389,6 +415,8 @@ impl TemplateCache {
         self.insert_artifact(hash, Arc::clone(&template));
         self.id_to_props.insert(id, prop_schema);
         self.set_id_hash(id, hash);
+        self.wire_import_dependencies(id, path_ref, &template);
+        self.notify_component_refresh(id, &template);
         self.compile_count += 1;
         self.ledger.append("template.compile", hash);
 
@@ -399,13 +427,15 @@ impl TemplateCache {
     /// - Reuses the [`PropSchema`] previously registered for `path` (if any).
     /// - If `Blake3Hash` is unchanged, skips recompilation and invalidation.
     /// - Otherwise invalidates `path` and its transitive reverse dependents (evicting
-    ///   unreferenced artifacts), compiles/deduplicates, and records the reload in [`IntegrityLedger`].
+    ///   unreferenced artifacts), compiles/deduplicates, wires relative import dependencies,
+    ///   refreshes any linked component snapshots, and records the reload in [`IntegrityLedger`].
     pub fn reload_source(
         &mut self,
         path: impl AsRef<Path>,
         new_source: &str,
     ) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
-        let id = self.intern_path(path.as_ref());
+        let path_ref = path.as_ref();
+        let id = self.intern_path(path_ref);
         let prop_schema = self.id_to_props.get(&id).cloned().unwrap_or_default();
         let new_hash = compute_template_hash(new_source, &prop_schema);
 
@@ -428,6 +458,8 @@ impl TemplateCache {
         let outcome = if let Some(existing) = self.artifacts.get(&new_hash) {
             let template = Arc::clone(existing);
             self.set_id_hash(id, new_hash);
+            self.wire_import_dependencies(id, path_ref, &template);
+            self.notify_component_refresh(id, &template);
             self.ledger.append("template.reload", new_hash);
             CacheUpdateOutcome::Deduplicated {
                 id,
@@ -439,6 +471,8 @@ impl TemplateCache {
             let template = Arc::new(compiled);
             self.insert_artifact(new_hash, Arc::clone(&template));
             self.set_id_hash(id, new_hash);
+            self.wire_import_dependencies(id, path_ref, &template);
+            self.notify_component_refresh(id, &template);
             self.compile_count += 1;
             self.ledger.append("template.reload", new_hash);
             CacheUpdateOutcome::Compiled {
@@ -465,7 +499,8 @@ impl TemplateCache {
         let compiled = bundle.verify(pk)?;
         let hash = compiled.hash;
         let prop_schema = compiled.prop_schema.clone();
-        let id = self.intern_path(&bundle.path);
+        let bundle_path = Path::new(&bundle.path);
+        let id = self.intern_path(bundle_path);
         let template = if let Some(existing) = self.artifacts.get(&hash) {
             Arc::clone(existing)
         } else {
@@ -475,6 +510,8 @@ impl TemplateCache {
         };
         self.id_to_props.insert(id, prop_schema);
         self.set_id_hash(id, hash);
+        self.wire_import_dependencies(id, bundle_path, &template);
+        self.notify_component_refresh(id, &template);
         self.ledger
             .append("template.bundle_verified", bundle.digest);
         Ok((id, template))
@@ -552,6 +589,7 @@ impl TemplateCache {
         self.id_to_path.remove(&id);
         self.id_to_props.remove(&id);
         self.set_dependencies(id, HashSet::new());
+        self.notify_component_remove(id);
         evicted
     }
 
@@ -627,4 +665,72 @@ impl TemplateCache {
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         self.ledger.verify()
     }
+}
+
+/// Resolves a relative frontmatter import specifier (`./...` or `../...`) lexically
+/// against `parent_path` with zero filesystem I/O so native and `wasm32` targets
+/// behave identically. Returns `None` for non-relative/bare module specifiers.
+fn resolve_relative_import_path(parent_path: &Path, specifier: &str) -> Option<PathBuf> {
+    if !(specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with(".\\")
+        || specifier.starts_with("..\\"))
+    {
+        return None;
+    }
+
+    let base_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut is_abs = false;
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+
+    for comp in base_dir.components() {
+        match comp {
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_os_string()),
+            Component::RootDir => is_abs = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = stack.last()
+                    && last != ".."
+                {
+                    stack.pop();
+                } else if !is_abs {
+                    stack.push(std::ffi::OsString::from(".."));
+                }
+            }
+            Component::Normal(seg) => stack.push(seg.to_os_string()),
+        }
+    }
+
+    for seg in specifier.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = stack.last()
+                    && last != ".."
+                {
+                    stack.pop();
+                } else if !is_abs {
+                    stack.push(std::ffi::OsString::from(".."));
+                }
+            }
+            normal => stack.push(std::ffi::OsString::from(normal)),
+        }
+    }
+
+    if stack.is_empty() {
+        return None;
+    }
+
+    let mut out = PathBuf::new();
+    if let Some(p) = prefix {
+        out.push(p);
+    }
+    if is_abs {
+        out.push(Component::RootDir.as_os_str());
+    }
+    for seg in stack {
+        out.push(seg);
+    }
+    Some(out)
 }

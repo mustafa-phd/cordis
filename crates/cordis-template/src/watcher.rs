@@ -135,45 +135,25 @@ fn handle_watch_event(
         return;
     }
 
-    let (invalidated, component_link, reloaded, removed_id) = {
+    let invalidated = {
         let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-        let component_link = guard.component_link();
         match event.kind {
-            WatchEventKind::Remove => {
-                let removed_id = guard.id_for_path(&path);
-                let evicted = guard.remove_path(&path);
-                (evicted, component_link, None, removed_id)
-            }
+            WatchEventKind::Remove => guard.remove_path(&path),
             WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => {
                 // Attempt to read updated source from disk when file:// exists so unchanged
                 // Blake3Hash saves skip invalidation; otherwise perform targeted invalidation.
                 if let Ok(source) = std::fs::read_to_string(&path) {
                     match guard.reload_source(&path, &source) {
-                        Ok((outcome, evicted)) => (
-                            evicted,
-                            component_link,
-                            Some((outcome.id(), Arc::clone(outcome.template()))),
-                            None,
-                        ),
-                        Err(_) => (guard.invalidate_path(&path), component_link, None, None),
+                        Ok((_, evicted)) => evicted,
+                        Err(_) => guard.invalidate_path(&path),
                     }
                 } else {
-                    (guard.invalidate_path(&path), component_link, None, None)
+                    guard.invalidate_path(&path)
                 }
             }
-            WatchEventKind::CreateDir | WatchEventKind::RemoveDir => {
-                (Vec::new(), component_link, None, None)
-            }
+            WatchEventKind::CreateDir | WatchEventKind::RemoveDir => Vec::new(),
         }
     };
-
-    if let Some(link) = component_link {
-        if let Some(id) = removed_id {
-            link.remove_template(id);
-        } else if let Some((id, template)) = reloaded {
-            link.refresh_template(id, &template);
-        }
-    }
 
     if let Some(listener) = on_invalidation {
         listener(TemplateWatchInvalidation {

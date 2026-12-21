@@ -123,7 +123,6 @@ impl ComponentRegistryLink {
         Arc::make_mut(&mut *guard).register(name, template);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn refresh_template(&self, id: TemplateId, template: &Arc<CompiledTemplate>) {
         let names = {
             self.id_to_names
@@ -143,7 +142,6 @@ impl ComponentRegistryLink {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn remove_template(&self, id: TemplateId) {
         let removed = {
             let mut id_map = self.id_to_names.write().unwrap_or_else(|e| e.into_inner());
@@ -416,14 +414,25 @@ impl TemplateService {
         path: impl AsRef<Path>,
         props: &HashMap<String, TemplateValue>,
     ) -> Result<HtmlStream, TemplateError> {
+        let ctx = self.render_context();
+        self.render_ssr_stream_with_context(path, props, &ctx)
+    }
+
+    /// Renders a cached template through [`cordis_ssr::render_stream_with_options`] using
+    /// an explicit [`RenderContext`] (e.g. with per-request `async_slots` or CSP `RenderOptions`).
+    pub fn render_ssr_stream_with_context(
+        &self,
+        path: impl AsRef<Path>,
+        props: &HashMap<String, TemplateValue>,
+        ctx: &RenderContext,
+    ) -> Result<HtmlStream, TemplateError> {
         let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
             TemplateError::Cache(format!(
                 "template `{}` not found in cache",
                 path.as_ref().display()
             ))
         })?;
-        let ctx = self.render_context();
-        render_via_ssr_stream(&template, props, &ctx)
+        render_via_ssr_stream(&template, props, ctx)
     }
 
     /// Renders a cached template through [`cordis_ssr::render_to_string`].
