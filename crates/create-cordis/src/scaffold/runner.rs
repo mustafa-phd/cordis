@@ -31,7 +31,8 @@ pub fn run_scaffold_with_args(options: ScaffoldOptions, args: CreateArgs, cwd: &
     run_scaffold_with_args_and_reader(options, args, cwd, &mut reader)
 }
 
-pub(crate) fn run_scaffold_with_reader<R: BufRead>(
+#[doc(hidden)]
+pub fn run_scaffold_with_reader<R: BufRead>(
     options: ScaffoldOptions,
     raw_args: &[String],
     cwd: &Path,

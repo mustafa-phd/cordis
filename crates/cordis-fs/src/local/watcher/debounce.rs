@@ -45,14 +45,14 @@ impl PartialOrd for HeapItem {
 
 /// O(log n) min-heap debounce queue with lazy stale-entry invalidation via generation counters.
 #[derive(Default)]
-pub(super) struct DebounceQueue {
+pub struct DebounceQueue {
     pending: HashMap<PathBuf, PendingEntry>,
     heap: BinaryHeap<HeapItem>,
     next_generation: u64,
 }
 
 impl DebounceQueue {
-    pub(super) fn push(&mut self, path: PathBuf, event: WatchEvent, deadline: StdInstant) {
+    pub fn push(&mut self, path: PathBuf, event: WatchEvent, deadline: StdInstant) {
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
 
@@ -78,7 +78,7 @@ impl DebounceQueue {
         });
     }
 
-    pub(super) fn peek_deadline(&mut self) -> Option<StdInstant> {
+    pub fn peek_deadline(&mut self) -> Option<StdInstant> {
         while let Some(top) = self.heap.peek() {
             match self.pending.get(&top.path) {
                 Some(entry) if entry.generation == top.generation => return Some(entry.deadline),
@@ -90,7 +90,7 @@ impl DebounceQueue {
         None
     }
 
-    pub(super) fn pop_expired(&mut self, now: StdInstant, out: &mut Vec<WatchEvent>) {
+    pub fn pop_expired(&mut self, now: StdInstant, out: &mut Vec<WatchEvent>) {
         while let Some(top) = self.heap.peek() {
             if top.deadline.0 > now {
                 break;
@@ -111,13 +111,13 @@ impl DebounceQueue {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.pending.clear();
         self.heap.clear();
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.pending.len()
     }
 }
@@ -130,7 +130,7 @@ pub(super) fn emit_overflow_error(watcher: &Watcher) {
     ));
 }
 
-pub(super) fn run_event_loop(
+pub fn run_event_loop(
     processor: EventProcessor,
     rx: mpsc::Receiver<WatchMsg>,
     debounce: Option<Duration>,

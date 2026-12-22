@@ -82,6 +82,24 @@ impl MemoryFs {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         populate_tree(&mut state, tree, &scope, scope.base.as_ref(), now)
     }
+
+    #[doc(hidden)]
+    pub fn debug_state_counts(&self) -> (usize, usize, usize, usize) {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (
+            state.roots.len(),
+            state.subscription_count,
+            state.watch_roots.len(),
+            state.subscription_paths.len(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn debug_state_weak(&self) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+        let cloned = Arc::clone(&self.state);
+        let erased: Arc<dyn std::any::Any + Send + Sync> = cloned;
+        Arc::downgrade(&erased)
+    }
 }
 
 fn populate_tree(

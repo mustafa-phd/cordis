@@ -40,11 +40,7 @@ pub(super) fn path_to_dir_url(path: &Path, fallback: &Url) -> Url {
 
 /// Returns `true` if `policy` permits watching `canonical`, failing closed if `canonical`
 /// cannot be converted to a `file://` URL while a policy is active.
-pub(super) fn policy_permits_path(
-    policy: Option<&FsPolicy>,
-    canonical: &Path,
-    is_dir: bool,
-) -> bool {
+pub fn policy_permits_path(policy: Option<&FsPolicy>, canonical: &Path, is_dir: bool) -> bool {
     let Some(policy) = policy else {
         return true;
     };
@@ -102,10 +98,10 @@ pub(super) fn relative_posix(root: &Path, path: &Path) -> Option<String> {
 
 pub(super) type CompiledFilter = CompiledWatchFilter;
 
-pub(super) fn compile_filter(filter: &crate::WatchFilter) -> FsResult<CompiledFilter> {
+pub fn compile_filter(filter: &crate::WatchFilter) -> FsResult<CompiledFilter> {
     CompiledWatchFilter::compile(filter)
 }
 
-pub(super) fn passes_filter(filter: &CompiledFilter, rel: &str, is_dir: bool) -> bool {
+pub fn passes_filter(filter: &CompiledFilter, rel: &str, is_dir: bool) -> bool {
     filter.matches(rel, is_dir)
 }

@@ -19,4 +19,6 @@ pub use engine::{
     render_byte_stream_with_options, render_stream, render_stream_with_options,
 };
 pub use options::{DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_RENDER_TIMEOUT, ErrorMode, RenderOptions};
+#[doc(hidden)]
+pub use write::write_static_fallback_to_string;
 pub use write::{write_island_open, write_island_open_with_encoded_props};

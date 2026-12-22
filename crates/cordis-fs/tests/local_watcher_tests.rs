@@ -1,8 +1,10 @@
+#![cfg(all(feature = "local", not(target_arch = "wasm32")))]
+
 use cordis_core::lock::lock;
 use std::error::Error as _;
 use std::io;
 
-use crate::{WatchFilter, WatchOptions};
+use cordis_fs::{WatchFilter, WatchOptions};
 use notify::event::{AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind};
 
 use std::collections::{HashMap, HashSet};
@@ -11,22 +13,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant as StdInstant};
 
-use crate::{
+use cordis_fs::{
     FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, WatchEvent, WatchEventKind,
     Watcher,
 };
 use notify::{Config, Event, EventKind, RecursiveMode};
 use url::Url;
 
-use super::debounce::{DebounceQueue, run_event_loop};
-use super::error::{
-    classify_notify_error, compile_filter, notify_error_to_fs_error, passes_filter,
-    policy_permits_path,
+use cordis_fs::local::watcher::__test_support::{
+    DebounceQueue, EventProcessor, OsWatcher, WatchMsg, WatchRegistry, compile_filter,
+    map_event_kind, merge_event_kind, passes_filter, policy_permits_path, register_dir_tree,
+    run_event_loop, unwatch_dir_tree,
 };
-use super::processor::{EventProcessor, WatchMsg};
-use super::registry::{OsWatcher, WatchRegistry, register_dir_tree, unwatch_dir_tree};
-use super::session::watch_path;
-use super::{map_event_kind, merge_event_kind};
+use cordis_fs::local::watcher::{classify_notify_error, notify_error_to_fs_error, watch_path};
 
 #[test]
 fn classify_notify_error_maps_known_and_io_variants() {
@@ -436,7 +435,9 @@ fn register_dir_tree_propagates_permission_denied_for_unreadable_subdir() {
     use std::os::unix::fs::PermissionsExt;
 
     // Skip if running as root (UID 0 bypasses 0o000 permissions).
-    if crate::local::sys::is_root() {
+    #[allow(unsafe_code)]
+    let is_root = unsafe { libc::geteuid() == 0 };
+    if is_root {
         return;
     }
 

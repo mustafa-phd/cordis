@@ -164,6 +164,16 @@ impl GlobMatcher {
             None => false,
         }
     }
+
+    #[doc(hidden)]
+    pub fn debug_has_nfa(&self) -> bool {
+        self.nfa.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn debug_literal_count(&self) -> usize {
+        self.literals.len()
+    }
 }
 
 pub(super) fn static_literal(segment: &str) -> Option<String> {

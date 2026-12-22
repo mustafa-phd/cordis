@@ -4,9 +4,6 @@ mod processor;
 mod registry;
 mod session;
 
-#[cfg(test)]
-mod tests;
-
 use notify::EventKind;
 
 use crate::WatchEventKind;
@@ -14,8 +11,17 @@ use crate::WatchEventKind;
 pub use error::{classify_notify_error, notify_error_to_fs_error};
 pub use session::{WatchSession, start_watch, watch_path};
 
+#[doc(hidden)]
+pub mod __test_support {
+    pub use super::debounce::{DebounceQueue, run_event_loop};
+    pub use super::error::{compile_filter, passes_filter, policy_permits_path};
+    pub use super::processor::{EventProcessor, WatchMsg};
+    pub use super::registry::{OsWatcher, WatchRegistry, register_dir_tree, unwatch_dir_tree};
+    pub use super::{map_event_kind, merge_event_kind};
+}
+
 /// Map a [`notify::EventKind`] to a [`WatchEventKind`], returning `None` for ignored access/other events.
-pub(crate) fn map_event_kind(kind: &EventKind) -> Option<WatchEventKind> {
+pub fn map_event_kind(kind: &EventKind) -> Option<WatchEventKind> {
     match kind {
         EventKind::Create(_) => Some(WatchEventKind::Create),
         EventKind::Modify(_) => Some(WatchEventKind::Modify),
@@ -27,7 +33,7 @@ pub(crate) fn map_event_kind(kind: &EventKind) -> Option<WatchEventKind> {
 
 /// Coalesce two consecutive [`WatchEventKind`] values for the same path while preserving
 /// the most significant lifecycle transition.
-pub(crate) fn merge_event_kind(prev: WatchEventKind, next: WatchEventKind) -> WatchEventKind {
+pub fn merge_event_kind(prev: WatchEventKind, next: WatchEventKind) -> WatchEventKind {
     match (prev, next) {
         (_, WatchEventKind::Remove) => WatchEventKind::Remove,
         (_, WatchEventKind::RemoveDir) => WatchEventKind::RemoveDir,

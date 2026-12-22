@@ -9,21 +9,16 @@ mod service;
 mod watch;
 mod write_pipeline;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests_copy;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests_local_policy;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests_policy;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests_routing_and_write;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests_watch_walk;
-
 pub use mount::MountGuard;
 pub use service::Fs;
 
+#[doc(hidden)]
+pub use copy::{COPY_DIRECTORY_CONCURRENCY, MAX_COPY_DEPTH};
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use policy::canonicalize_local_watch_url;
+#[doc(hidden)]
+pub use policy::split_parent_leaf;
+
 pub(crate) use mount::{FsOp, Mount};
-pub(crate) use policy::{
-    append_encoded_segments, canonicalize_for_policy, is_root_path, split_parent_leaf,
-};
+pub(crate) use policy::{append_encoded_segments, canonicalize_for_policy, is_root_path};

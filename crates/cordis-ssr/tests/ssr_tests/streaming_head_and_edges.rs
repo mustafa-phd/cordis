@@ -3,7 +3,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 
 use super::render_sync;
-use crate::*;
+use cordis_ssr::*;
 
 #[tokio::test]
 async fn deferred_chunk_escapes_template_breakout_and_preserves_head() {

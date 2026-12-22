@@ -28,7 +28,7 @@ pub(crate) fn is_root_path(url: &Url) -> bool {
 
 /// Split a hierarchical URL into `(parent_dir_url, raw_percent_encoded_leaf, trailing_slash)`.
 /// Returns `None` for non-hierarchical URLs or root paths.
-pub(crate) fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
+pub fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
     if !is_hierarchical(url) || is_root_path(url) {
         return None;
     }
@@ -174,7 +174,7 @@ fn map_local_watch_io_error(err: std::io::Error, url: &Url) -> FsError {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn canonicalize_local_watch_url(url: &Url) -> FsResult<Url> {
+pub fn canonicalize_local_watch_url(url: &Url) -> FsResult<Url> {
     use std::ffi::OsString;
     use std::path::PathBuf;
 

@@ -1,12 +1,15 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::args::ScaffoldOptions;
-use crate::templates::BuiltinTemplate;
-
-use super::fs_ops::{TargetState, ensure_safe_overwrite_target, prepare_dir};
-use super::{run_scaffold_with_reader, write_template_files};
+use create_cordis::args::ScaffoldOptions;
+use create_cordis::scaffold::{
+    TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_reader,
+    write_template_files,
+};
+use create_cordis::templates::BuiltinTemplate;
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

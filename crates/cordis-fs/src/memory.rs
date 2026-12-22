@@ -8,8 +8,5 @@ mod provider;
 mod state;
 mod types;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
-
 pub use provider::MemoryFs;
 pub use types::{ClockFn, MemoryTree};

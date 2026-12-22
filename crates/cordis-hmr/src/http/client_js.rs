@@ -12,7 +12,8 @@ pub const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
 ///   so host page styles are never mutated.
 /// - Connects to `/hmr/events` via native `EventSource` with automatic `Last-Event-ID`
 ///   recovery and `SameSite=Strict` `HttpOnly` session cookie authentication.
-pub(super) const HMR_CLIENT_JS: &str = r#"(function () {
+#[doc(hidden)]
+pub const HMR_CLIENT_JS: &str = r#"(function () {
   "use strict";
 
   if (typeof window === "undefined" || typeof document === "undefined") {
@@ -368,44 +369,3 @@ pub(super) const HMR_CLIENT_JS: &str = r#"(function () {
   });
 })();
 "#;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_js_uses_shadow_dom_eventsource_and_zero_unsafe_dom_or_regex() {
-        assert!(HMR_CLIENT_JS.contains("cordis-error-overlay"));
-        assert!(HMR_CLIENT_JS.contains("attachShadow"));
-        assert!(HMR_CLIENT_JS.contains("EventSource"));
-        assert!(HMR_CLIENT_JS.contains("document.currentScript"));
-        assert!(HMR_CLIENT_JS.contains("new URL(\"/hmr/events\", scriptSrc)"));
-        assert!(HMR_CLIENT_JS.contains("withCredentials: true"));
-        assert!(HMR_CLIENT_JS.contains("/hmr/events"));
-        assert!(HMR_CLIENT_JS.contains("window.location.reload()"));
-        assert!(HMR_CLIENT_JS.contains("Escape"));
-        assert!(HMR_CLIENT_JS.contains("textContent"));
-
-        // Verify all structured ReloadError fields are handled.
-        for field in ["phase", "plugin_name", "path", "message", "fiber_ids"] {
-            assert!(
-                HMR_CLIENT_JS.contains(field),
-                "expected HMR client JS to render ReloadError field: {field}"
-            );
-        }
-
-        // Security guardrails: zero innerHTML/XSS sinks and zero regular expressions.
-        for forbidden in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-            "RegExp",
-        ] {
-            assert!(
-                !HMR_CLIENT_JS.contains(forbidden),
-                "HMR client JS must not contain forbidden API: {forbidden}"
-            );
-        }
-    }
-}
