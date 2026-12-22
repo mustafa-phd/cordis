@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 /// Numeric severity thresholds for log filtering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum LoggerLevel {
+    Off = u8::MAX,
     Error = 0,
     Warn = 1,
     Info = 2,
@@ -17,10 +18,23 @@ impl LoggerLevel {
         self as u8
     }
 
-    /// Parses a readable log level name (`error`, `warn`, `info`, `debug`, case-insensitive).
+    #[inline]
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Error => 1,
+            Self::Warn => 2,
+            Self::Info => 3,
+            Self::Debug => 4,
+        }
+    }
+
+    /// Parses a readable log level name (`off`, `error`, `warn`, `info`, `debug`, case-insensitive).
     pub fn parse(value: &str) -> Option<Self> {
         let trimmed = value.trim();
-        if trimmed.eq_ignore_ascii_case("error") {
+        if trimmed.eq_ignore_ascii_case("off") {
+            Some(Self::Off)
+        } else if trimmed.eq_ignore_ascii_case("error") {
             Some(Self::Error)
         } else if trimmed.eq_ignore_ascii_case("warn") {
             Some(Self::Warn)
@@ -31,6 +45,34 @@ impl LoggerLevel {
         } else {
             None
         }
+    }
+}
+
+/// Returns the higher (more verbose) of two `u8` log level thresholds, treating
+/// [`LoggerLevel::Off`] (`u8::MAX`) as lower than every enabled level.
+#[inline]
+pub(crate) const fn max_enabled_level(a: u8, b: u8) -> u8 {
+    let off = LoggerLevel::Off.as_u8();
+    if a == off {
+        b
+    } else if b == off || a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+impl PartialOrd for LoggerLevel {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LoggerLevel {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
     }
 }
 
@@ -48,7 +90,7 @@ impl std::str::FromStr for LoggerLevel {
     }
 }
 
-/// Parses a string log level name (`error`, `warn`, `info`, `debug`) or numeric integer string into `u8`.
+/// Parses a string log level name (`off`, `error`, `warn`, `info`, `debug`) or numeric integer string into `u8`.
 pub fn parse_log_level(value: &str) -> Option<u8> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -109,11 +151,21 @@ pub(crate) fn resolve_levels_map(map: &BTreeMap<String, u8>, name: &str) -> Opti
 /// Target resolution performs an O(1) exact lookup followed by a zero-allocation
 /// longest-prefix walk across `:` and `::` namespace boundaries, falling back to
 /// the default level when configured.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLevelFilter {
     default: Option<u8>,
     targets: HashMap<String, u8>,
     max_target: u8,
+}
+
+impl Default for LogLevelFilter {
+    fn default() -> Self {
+        Self {
+            default: None,
+            targets: HashMap::new(),
+            max_target: LoggerLevel::Off.as_u8(),
+        }
+    }
 }
 
 impl LogLevelFilter {
@@ -141,10 +193,14 @@ impl LogLevelFilter {
     }
 
     fn recompute_max_target(&mut self) {
-        self.max_target = self.targets.values().copied().max().unwrap_or(0);
+        self.max_target = self
+            .targets
+            .values()
+            .copied()
+            .fold(LoggerLevel::Off.as_u8(), max_enabled_level);
     }
 
-    /// Parses a scalar level (`error`, `warn`, `info`, `debug`, numeric `u8`) or
+    /// Parses a scalar level (`off`, `error`, `warn`, `info`, `debug`, numeric `u8`) or
     /// comma-separated `target=level` directives leniently, ignoring empty or
     /// malformed directives. Returns `None` if no valid directive is found.
     pub fn parse(spec: &str) -> Option<Self> {
@@ -238,9 +294,9 @@ impl LogLevelFilter {
         if self.is_empty() {
             return None;
         }
-        let mut max_lvl = self.default.unwrap_or(0);
+        let mut max_lvl = self.default.unwrap_or(LoggerLevel::Off.as_u8());
         if !self.targets.is_empty() {
-            max_lvl = max_lvl.max(self.max_target);
+            max_lvl = max_enabled_level(max_lvl, self.max_target);
         }
         Some(max_lvl)
     }
@@ -250,7 +306,7 @@ impl LogLevelFilter {
         if self.targets.is_empty() {
             base
         } else {
-            base.max(self.max_target)
+            max_enabled_level(base, self.max_target)
         }
     }
 

@@ -176,6 +176,25 @@ fn info_report_contains_required_fields() {
         graph: None,
     });
     assert_eq!(filtered.log_level, "info,http=debug,http:client=warn");
+
+    // Off level formatting (scalar and per-target)
+    let off_report = collect_info(&InfoOptions {
+        config_path: "./cordis.yml".to_string(),
+        log_level: Some("off".to_string()),
+        env: EnvLoadOptions::default(),
+        json: false,
+        graph: None,
+    });
+    assert_eq!(off_report.log_level, "off");
+
+    let mixed_off = collect_info(&InfoOptions {
+        config_path: "./cordis.yml".to_string(),
+        log_level: Some("info,noisy=off".to_string()),
+        env: EnvLoadOptions::default(),
+        json: false,
+        graph: None,
+    });
+    assert_eq!(mixed_off.log_level, "info,noisy=off");
 }
 
 #[test]

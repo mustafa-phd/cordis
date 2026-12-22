@@ -10,7 +10,8 @@ use crate::console::ConsoleExporter;
 use crate::exporter::{ExportOutcome, Exporter, ExporterConfig};
 use crate::format::{Logger, expand_error};
 use crate::level::{
-    LogLevelFilter, LoggerLevel, resolve_env_log_filter, resolve_env_log_filter_from,
+    LogLevelFilter, LoggerLevel, max_enabled_level, resolve_env_log_filter,
+    resolve_env_log_filter_from,
 };
 use crate::lock::{lock, read, write};
 use crate::redact::{ActiveNodes, CompiledRedact, RedactConfig, redact_error_cow};
@@ -25,7 +26,8 @@ pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
 /// Clock source for timestamping log messages (injectable for deterministic testing).
 pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-const DYNAMIC_MAX_LEVEL: u8 = u8::MAX;
+const DYNAMIC_MAX_LEVEL: u8 = u8::MAX - 1;
+const _: () = assert!(DYNAMIC_MAX_LEVEL != LoggerLevel::Off.as_u8());
 
 fn exporter_max_level(cfg: &ExporterConfig, env_filter: Option<&LogLevelFilter>) -> u8 {
     let fallback = env_filter.map_or(LoggerLevel::Info.as_u8(), |f| {
@@ -34,11 +36,14 @@ fn exporter_max_level(cfg: &ExporterConfig, env_filter: Option<&LogLevelFilter>)
     match &cfg.meta.levels {
         None => fallback,
         Some(levels) => {
-            let max_configured = levels.values().copied().max().unwrap_or(0);
+            let max_configured = levels
+                .values()
+                .copied()
+                .fold(LoggerLevel::Off.as_u8(), max_enabled_level);
             if levels.contains_key("default") {
                 max_configured
             } else {
-                max_configured.max(fallback)
+                max_enabled_level(max_configured, fallback)
             }
         }
     }
@@ -54,11 +59,11 @@ fn recompute_max_active_level(
     exporters: &[Arc<RegisteredExporter>],
     env_filter: Option<&LogLevelFilter>,
 ) -> u8 {
-    let mut max_level = 0u8;
+    let mut max_level = LoggerLevel::Off.as_u8();
     for entry in exporters {
         match &entry.static_config {
             Some(cfg) => {
-                max_level = max_level.max(exporter_max_level(cfg, env_filter));
+                max_level = max_enabled_level(max_level, exporter_max_level(cfg, env_filter));
             }
             None => return DYNAMIC_MAX_LEVEL,
         }
@@ -129,7 +134,7 @@ impl LoggerService {
         let service = Self {
             state: Arc::new(ServiceState {
                 sn_message: AtomicU64::new(0),
-                max_active_level: AtomicU8::new(0),
+                max_active_level: AtomicU8::new(LoggerLevel::Off.as_u8()),
                 clock,
                 empty_bindings: Arc::new(BTreeMap::new()),
                 report_logger_name: Arc::from("logger"),
@@ -225,13 +230,24 @@ impl LoggerService {
         self.apply_env_log_filter(resolve_env_log_filter_from(get_var))
     }
 
-    fn apply_env_log_filter(&self, next: Option<LogLevelFilter>) -> Option<LogLevelFilter> {
+    /// Replaces the active runtime [`LogLevelFilter`] (or clears it when `None`),
+    /// updating the cached filter and atomic dispatch fast path under the registry write lock.
+    pub fn set_level_filter(&self, filter: Option<LogLevelFilter>) {
         let mut guard = write(&self.state.registry);
-        guard.env_filter = next.clone().map(Arc::new);
+        guard.env_filter = filter.map(Arc::new);
         let max_level = recompute_max_active_level(&guard.exporters, guard.env_filter.as_deref());
         self.state
             .max_active_level
             .store(max_level, Ordering::Release);
+    }
+
+    /// Returns a clone of the currently active runtime [`LogLevelFilter`], if any.
+    pub fn level_filter(&self) -> Option<LogLevelFilter> {
+        read(&self.state.registry).env_filter.as_deref().cloned()
+    }
+
+    fn apply_env_log_filter(&self, next: Option<LogLevelFilter>) -> Option<LogLevelFilter> {
+        self.set_level_filter(next.clone());
         next
     }
 
@@ -436,7 +452,9 @@ impl LoggerService {
             guard.exporter_index.clear();
             guard.buffer_exporter_id = None;
             guard.console_exporter_id = None;
-            self.state.max_active_level.store(0, Ordering::Release);
+            self.state
+                .max_active_level
+                .store(LoggerLevel::Off.as_u8(), Ordering::Release);
             old
         };
         for entry in old_exporters.iter() {
@@ -529,12 +547,16 @@ impl LoggerService {
 
     #[inline]
     pub(crate) fn is_level_enabled(&self, level: u8, logger_level: Option<u8>) -> bool {
+        let off = LoggerLevel::Off.as_u8();
+        if level == off {
+            return false;
+        }
         let max_active = self.state.max_active_level.load(Ordering::Acquire);
         if max_active == DYNAMIC_MAX_LEVEL {
             return true;
         }
-        let effective_max = logger_level.map_or(max_active, |ll| max_active.max(ll));
-        level <= effective_max
+        let effective_max = logger_level.map_or(max_active, |ll| max_enabled_level(max_active, ll));
+        effective_max != off && level <= effective_max
     }
 
     #[allow(clippy::too_many_arguments)]
