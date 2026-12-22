@@ -17,8 +17,8 @@ use crate::loader::{EnvError, EnvMap, EnvValueSource, LoadedEnv, is_sensitive_ke
 use self::de::Scalar;
 use self::tree::from_scalars;
 
-/// Options controlling nested key splitting and delimited list parsing during
-/// environment deserialization.
+/// Options controlling nested key splitting, delimited list parsing, and
+/// empty-value handling during environment deserialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvDeserializeOptions {
     /// Separator used to split flat keys into nested paths (default `"__"`).
@@ -27,6 +27,12 @@ pub struct EnvDeserializeOptions {
     pub nested_separator: String,
     /// Delimiter used to split scalar values into sequences and tuples (default `','`).
     pub list_delimiter: char,
+    /// Treat empty string values (`""`) as `None` when deserializing `Option<T>`
+    /// fields (default `true`).
+    ///
+    /// Whitespace-only values (for example `"   "`) are not considered empty, and
+    /// non-optional `String` fields continue to deserialize `""` as an empty string.
+    pub empty_as_none: bool,
 }
 
 impl Default for EnvDeserializeOptions {
@@ -34,6 +40,7 @@ impl Default for EnvDeserializeOptions {
         Self {
             nested_separator: "__".to_string(),
             list_delimiter: ',',
+            empty_as_none: true,
         }
     }
 }
@@ -69,6 +76,7 @@ where
                     source: None,
                     list_delimiter: options.list_delimiter,
                     is_secret: is_sensitive_key(key),
+                    empty_as_none: options.empty_as_none,
                 },
             )
         }),
@@ -111,6 +119,7 @@ pub fn from_map_with_options<T: DeserializeOwned>(
                     source: Some(&EnvValueSource::ProcessEnv),
                     list_delimiter: options.list_delimiter,
                     is_secret: env_map.is_secret_key(full_key),
+                    empty_as_none: options.empty_as_none,
                 },
             )
         }),
@@ -156,6 +165,7 @@ pub fn from_loaded_with_options<T: DeserializeOwned>(
                     source: *source,
                     list_delimiter: options.list_delimiter,
                     is_secret: loaded.env.is_secret_key(full_key),
+                    empty_as_none: options.empty_as_none,
                 },
             )
         }),
@@ -195,6 +205,7 @@ pub fn from_env_with_options<T: DeserializeOwned>(
                     source: Some(&EnvValueSource::ProcessEnv),
                     list_delimiter: options.list_delimiter,
                     is_secret: is_sensitive_key(full_key),
+                    empty_as_none: options.empty_as_none,
                 },
             )
         }),

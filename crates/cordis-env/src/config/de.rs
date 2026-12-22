@@ -17,6 +17,7 @@ pub(super) struct Scalar<'a> {
     pub(super) source: Option<&'a EnvValueSource>,
     pub(super) list_delimiter: char,
     pub(super) is_secret: bool,
+    pub(super) empty_as_none: bool,
 }
 
 impl<'a> Scalar<'a> {
@@ -65,6 +66,7 @@ impl<'a> Scalar<'a> {
             source: self.source,
             list_delimiter: self.list_delimiter,
             is_secret: self.is_secret,
+            empty_as_none: self.empty_as_none,
         });
         visitor.visit_seq(SeqDeserializer::new(scalars))
     }
@@ -187,7 +189,11 @@ impl<'de> de::Deserializer<'de> for Scalar<'_> {
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Parsed<V::Value> {
-        visitor.visit_some(self)
+        if self.empty_as_none && self.value.is_empty() {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
