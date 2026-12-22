@@ -18,12 +18,41 @@ pub mod acl {
         pub deny_hosts: Vec<String>,
     }
 
+    fn normalize_host(raw: &str) -> Option<String> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return Some(String::new());
+        }
+        if let Some(rest) = s.strip_prefix('[') {
+            let (inner, after) = rest.split_once(']')?;
+            if !after.is_empty() {
+                let port = after.strip_prefix(':')?;
+                port.parse::<u16>().ok()?;
+            }
+            let ip = inner.parse::<std::net::Ipv6Addr>().ok()?;
+            return Some(ip.to_string());
+        }
+        if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
+            return Some(ip.to_string());
+        }
+        if let Some((host, port)) = s.rsplit_once(':') {
+            if host.contains(':') || port.parse::<u16>().is_err() {
+                return None;
+            }
+            return Some(host.to_owned());
+        }
+        Some(s)
+    }
+
     impl AclConfig {
         pub fn allows_host(&self, raw_host: &str) -> bool {
-            let host = raw_host.trim().to_ascii_lowercase();
-            let host = host.split(':').next().unwrap_or(&host);
+            let Some(host) = normalize_host(raw_host) else {
+                return false;
+            };
             let m = |pat: &str| {
-                let p = pat.trim().to_ascii_lowercase();
+                let Some(p) = normalize_host(pat) else {
+                    return false;
+                };
                 p == "*"
                     || p == host
                     || p.strip_prefix("*.").is_some_and(|s| {
@@ -277,6 +306,8 @@ pub mod forwarded {
 #[cfg(feature = "rate-limit")]
 pub mod rate_limit {
     use std::collections::HashMap;
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
     #[cfg(not(target_arch = "wasm32"))]
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -288,6 +319,124 @@ pub mod rate_limit {
     use super::forwarded::TrustProxyConfig;
     #[cfg(not(target_arch = "wasm32"))]
     use super::forwarded::parse_ip;
+
+    const SHARD_COUNT: usize = 16;
+    const NONE: usize = usize::MAX;
+
+    struct Slot {
+        key: String,
+        count: u64,
+        expires_at: Instant,
+        prev: usize,
+        next: usize,
+    }
+
+    struct Shard {
+        cap: usize,
+        map: HashMap<String, usize>,
+        slots: Vec<Slot>,
+        head: usize,
+        tail: usize,
+    }
+
+    impl Shard {
+        fn new(cap: usize) -> Self {
+            Self {
+                cap: cap.max(1),
+                map: HashMap::new(),
+                slots: Vec::new(),
+                head: NONE,
+                tail: NONE,
+            }
+        }
+
+        fn push_tail(&mut self, idx: usize) {
+            self.slots[idx].prev = self.tail;
+            self.slots[idx].next = NONE;
+            if self.tail != NONE {
+                self.slots[self.tail].next = idx;
+            } else {
+                self.head = idx;
+            }
+            self.tail = idx;
+        }
+
+        fn move_to_tail(&mut self, idx: usize) {
+            if self.tail == idx {
+                return;
+            }
+            let prev = self.slots[idx].prev;
+            let next = self.slots[idx].next;
+            if prev != NONE {
+                self.slots[prev].next = next;
+            } else {
+                self.head = next;
+            }
+            if next != NONE {
+                self.slots[next].prev = prev;
+            } else {
+                self.tail = prev;
+            }
+            self.push_tail(idx);
+        }
+
+        fn check(
+            &mut self,
+            key: &str,
+            now: Instant,
+            max: u64,
+            window: Duration,
+        ) -> RateLimitResult {
+            let idx = if let Some(&idx) = self.map.get(key) {
+                if now >= self.slots[idx].expires_at {
+                    self.slots[idx].count = 0;
+                    self.slots[idx].expires_at = now + window;
+                    self.move_to_tail(idx);
+                }
+                idx
+            } else if self.slots.len() < self.cap {
+                let idx = self.slots.len();
+                let owned = key.to_owned();
+                self.slots.push(Slot {
+                    key: owned.clone(),
+                    count: 0,
+                    expires_at: now + window,
+                    prev: NONE,
+                    next: NONE,
+                });
+                self.push_tail(idx);
+                self.map.insert(owned, idx);
+                idx
+            } else {
+                let idx = self.head;
+                let owned = key.to_owned();
+                let old_key = std::mem::replace(&mut self.slots[idx].key, owned.clone());
+                self.map.remove(&old_key);
+                self.map.insert(owned, idx);
+                self.slots[idx].count = 0;
+                self.slots[idx].expires_at = now + window;
+                self.move_to_tail(idx);
+                idx
+            };
+
+            let slot = &mut self.slots[idx];
+            let reset_secs = slot
+                .expires_at
+                .saturating_duration_since(now)
+                .as_secs()
+                .max(1);
+            let allowed = slot.count < max;
+            if allowed {
+                slot.count += 1;
+            }
+            RateLimitResult {
+                allowed,
+                limit: max,
+                remaining: max.saturating_sub(slot.count),
+                reset_secs,
+            }
+        }
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(default)]
@@ -323,48 +472,29 @@ pub mod rate_limit {
     pub struct RateLimitStore {
         max: u64,
         window: Duration,
-        max_keys: usize,
-        buckets: Mutex<HashMap<String, (u64, Instant)>>,
+        hasher: RandomState,
+        shards: [Mutex<Shard>; SHARD_COUNT],
     }
     impl RateLimitStore {
         pub fn new(config: &RateLimitConfig) -> Self {
+            let total = config.max_keys.max(1);
+            let base = total / SHARD_COUNT;
+            let rem = total % SHARD_COUNT;
+            let shards = std::array::from_fn(|i| {
+                let cap = (base + usize::from(i < rem)).max(1);
+                Mutex::new(Shard::new(cap))
+            });
             Self {
                 max: config.max,
                 window: Duration::from_millis(config.window_ms.max(1)),
-                max_keys: config.max_keys.max(1),
-                buckets: Mutex::new(HashMap::new()),
+                hasher: RandomState::new(),
+                shards,
             }
         }
         pub fn check(&self, key: &str) -> RateLimitResult {
             let now = Instant::now();
-            let mut map = lock(&self.buckets);
-            if map.len() >= self.max_keys && !map.contains_key(key) {
-                map.retain(|_, (_, exp)| *exp > now);
-                if map.len() >= self.max_keys
-                    && let Some(old) = map
-                        .iter()
-                        .min_by_key(|(_, (_, e))| *e)
-                        .map(|(k, _)| k.clone())
-                {
-                    map.remove(&old);
-                }
-            }
-            let (count, exp) = map.entry(key.to_owned()).or_insert((0, now + self.window));
-            if now >= *exp {
-                *count = 0;
-                *exp = now + self.window;
-            }
-            let reset_secs = exp.saturating_duration_since(now).as_secs().max(1);
-            let allowed = *count < self.max;
-            if allowed {
-                *count += 1;
-            }
-            RateLimitResult {
-                allowed,
-                limit: self.max,
-                remaining: self.max.saturating_sub(*count),
-                reset_secs,
-            }
+            let shard_idx = (self.hasher.hash_one(key) as usize) & (SHARD_COUNT - 1);
+            lock(&self.shards[shard_idx]).check(key, now, self.max, self.window)
         }
     }
 

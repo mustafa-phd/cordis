@@ -410,10 +410,21 @@ pub mod compression {
     use crate::body::{BoxByteStream, Headers};
     use crate::protocol::{CompressionConfig, CompressionEncoding, ServerError};
     use bytes::Bytes;
-    use futures_util::{StreamExt, stream};
+    use futures_util::{Stream, StreamExt};
     use std::io::Write;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::runtime::Handle;
+    use tokio::sync::{Notify, mpsc};
+    use tokio::task::JoinHandle;
 
     use flate2::write::{GzEncoder, ZlibEncoder};
+
+    const STREAM_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
+    const WORKER_INPUT_CHANNEL_CAPACITY: usize = 4;
+    const WORKER_OUTPUT_CHANNEL_CAPACITY: usize = 8;
 
     enum Enc {
         Gzip(GzEncoder<Vec<u8>>),
@@ -436,7 +447,6 @@ pub mod compression {
             macro_rules! go {
                 ($w:expr) => {{
                     $w.write_all(data)?;
-                    $w.flush()?;
                     Ok(std::mem::take($w.get_mut()))
                 }};
             }
@@ -450,7 +460,7 @@ pub mod compression {
             match self {
                 Self::Gzip(w) => w.finish(),
                 Self::Deflate(w) => w.finish(),
-                Self::Br(mut w) => w.flush().map(|()| w.into_inner()),
+                Self::Br(w) => Ok(w.into_inner()),
             }
         }
     }
@@ -531,33 +541,246 @@ pub mod compression {
         Ok(out)
     }
 
-    pub fn compress_stream(enc: CompressionEncoding, input: BoxByteStream) -> BoxByteStream {
-        Box::pin(stream::unfold(
-            (input, Some(Enc::new(enc))),
-            |(mut s, mut e)| async move {
-                loop {
-                    let enc = e.as_mut()?;
-                    let res = match s.next().await {
-                        Some(Ok(c)) => enc
-                            .push(&c)
-                            .map_err(|err| ServerError::internal(err.to_string())),
-                        Some(Err(err)) => {
-                            e = None;
-                            Err(err)
-                        }
-                        None => e
-                            .take()?
-                            .finish()
-                            .map_err(|err| ServerError::internal(err.to_string())),
+    enum WorkerMsg {
+        Chunk(Bytes),
+        Err(ServerError),
+        Eof,
+    }
+
+    struct OffloadedCompressor {
+        out_rx: mpsc::Receiver<Result<Bytes, ServerError>>,
+        cancel: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
+        feeder_handle: Option<JoinHandle<()>>,
+        _worker_handle: JoinHandle<()>,
+    }
+
+    impl OffloadedCompressor {
+        fn spawn(
+            handle: &Handle,
+            mut enc: Enc,
+            mut input: BoxByteStream,
+            first_chunk: Bytes,
+        ) -> Self {
+            let (in_tx, mut in_rx) = mpsc::channel(WORKER_INPUT_CHANNEL_CAPACITY);
+            let (out_tx, out_rx) = mpsc::channel(WORKER_OUTPUT_CHANNEL_CAPACITY);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_notify = Arc::new(Notify::new());
+
+            let (fc, fn_) = (Arc::clone(&cancel), Arc::clone(&cancel_notify));
+            let feeder_handle = handle.spawn(async move {
+                while !fc.load(Ordering::Acquire) {
+                    let permit = tokio::select! {
+                        biased;
+                        _ = fn_.notified() => break,
+                        res = in_tx.reserve() => match res { Ok(p) => p, Err(_) => break },
                     };
-                    match res {
-                        Ok(out) if out.is_empty() && e.is_some() => continue,
-                        Ok(out) if out.is_empty() => return None,
-                        Ok(out) => return Some((Ok(Bytes::from(out)), (s, e))),
-                        Err(err) => return Some((Err(err), (s, None))),
+                    let item = tokio::select! {
+                        biased;
+                        _ = fn_.notified() => break,
+                        next = input.next() => next,
+                    };
+                    match item {
+                        Some(Ok(chunk)) if !chunk.is_empty() => {
+                            permit.send(WorkerMsg::Chunk(chunk));
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            permit.send(WorkerMsg::Err(err));
+                            break;
+                        }
+                        None => {
+                            permit.send(WorkerMsg::Eof);
+                            break;
+                        }
                     }
                 }
+            });
+
+            let (wc, wn) = (Arc::clone(&cancel), Arc::clone(&cancel_notify));
+            let worker_handle = handle.spawn_blocking(move || {
+                let signal_cancel = || {
+                    wc.store(true, Ordering::Release);
+                    wn.notify_waiters();
+                };
+                match enc.push(&first_chunk) {
+                    Ok(out) if !out.is_empty() => {
+                        if out_tx.blocking_send(Ok(Bytes::from(out))).is_err() {
+                            signal_cancel();
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = out_tx.blocking_send(Err(ServerError::internal(err.to_string())));
+                        signal_cancel();
+                        return;
+                    }
+                }
+                while !wc.load(Ordering::Acquire) {
+                    match in_rx.blocking_recv() {
+                        Some(WorkerMsg::Chunk(chunk)) => match enc.push(&chunk) {
+                            Ok(out) if !out.is_empty() => {
+                                if out_tx.blocking_send(Ok(Bytes::from(out))).is_err() {
+                                    signal_cancel();
+                                    return;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let _ = out_tx
+                                    .blocking_send(Err(ServerError::internal(err.to_string())));
+                                signal_cancel();
+                                return;
+                            }
+                        },
+                        Some(WorkerMsg::Err(err)) => {
+                            let _ = out_tx.blocking_send(Err(err));
+                            signal_cancel();
+                            return;
+                        }
+                        Some(WorkerMsg::Eof) | None => {
+                            if wc.load(Ordering::Acquire) {
+                                return;
+                            }
+                            match enc.finish() {
+                                Ok(out) if !out.is_empty() => {
+                                    let _ = out_tx.blocking_send(Ok(Bytes::from(out)));
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    let _ = out_tx
+                                        .blocking_send(Err(ServerError::internal(err.to_string())));
+                                }
+                            }
+                            signal_cancel();
+                            return;
+                        }
+                    }
+                }
+            });
+
+            Self {
+                out_rx,
+                cancel,
+                cancel_notify,
+                feeder_handle: Some(feeder_handle),
+                _worker_handle: worker_handle,
+            }
+        }
+    }
+
+    impl Drop for OffloadedCompressor {
+        fn drop(&mut self) {
+            self.cancel.store(true, Ordering::Release);
+            self.cancel_notify.notify_waiters();
+            self.out_rx.close();
+            if let Some(h) = self.feeder_handle.take() {
+                h.abort();
+            }
+        }
+    }
+
+    enum CompressStreamState {
+        Inline {
+            input: BoxByteStream,
+            enc: Enc,
+            seen_in: usize,
+        },
+        Offloaded(OffloadedCompressor),
+        Done,
+    }
+
+    struct CompressStream {
+        state: CompressStreamState,
+    }
+
+    impl Stream for CompressStream {
+        type Item = Result<Bytes, ServerError>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            loop {
+                match &mut this.state {
+                    CompressStreamState::Done => return Poll::Ready(None),
+                    CompressStreamState::Offloaded(worker) => {
+                        return match worker.out_rx.poll_recv(cx) {
+                            Poll::Pending => Poll::Pending,
+                            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+                            Poll::Ready(None) => {
+                                this.state = CompressStreamState::Done;
+                                Poll::Ready(None)
+                            }
+                        };
+                    }
+                    CompressStreamState::Inline {
+                        input,
+                        enc,
+                        seen_in,
+                    } => match input.as_mut().poll_next(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
+                        Poll::Ready(Some(Ok(chunk))) => {
+                            *seen_in = seen_in.saturating_add(chunk.len());
+                            if *seen_in >= STREAM_OFFLOAD_THRESHOLD_BYTES
+                                && let Ok(handle) = Handle::try_current()
+                            {
+                                let prev =
+                                    std::mem::replace(&mut this.state, CompressStreamState::Done);
+                                if let CompressStreamState::Inline { input, enc, .. } = prev {
+                                    this.state = CompressStreamState::Offloaded(
+                                        OffloadedCompressor::spawn(&handle, enc, input, chunk),
+                                    );
+                                }
+                                continue;
+                            } else {
+                                match enc.push(&chunk) {
+                                    Ok(out) if !out.is_empty() => {
+                                        return Poll::Ready(Some(Ok(Bytes::from(out))));
+                                    }
+                                    Ok(_) => continue,
+                                    Err(err) => {
+                                        this.state = CompressStreamState::Done;
+                                        return Poll::Ready(Some(Err(ServerError::internal(
+                                            err.to_string(),
+                                        ))));
+                                    }
+                                }
+                            }
+                        }
+                        Poll::Ready(Some(Err(err))) => {
+                            this.state = CompressStreamState::Done;
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                        Poll::Ready(None) => {
+                            let prev =
+                                std::mem::replace(&mut this.state, CompressStreamState::Done);
+                            if let CompressStreamState::Inline { enc, .. } = prev {
+                                return match enc.finish() {
+                                    Ok(out) if !out.is_empty() => {
+                                        Poll::Ready(Some(Ok(Bytes::from(out))))
+                                    }
+                                    Ok(_) => Poll::Ready(None),
+                                    Err(err) => Poll::Ready(Some(Err(ServerError::internal(
+                                        err.to_string(),
+                                    )))),
+                                };
+                            }
+                            return Poll::Ready(None);
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    pub fn compress_stream(enc: CompressionEncoding, input: BoxByteStream) -> BoxByteStream {
+        Box::pin(CompressStream {
+            state: CompressStreamState::Inline {
+                input,
+                enc: Enc::new(enc),
+                seen_in: 0,
             },
-        ))
+        })
     }
 }

@@ -349,7 +349,8 @@ pub use route::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
-    HttpMiddleware, HttpRoute, RouteNext, Server, WsOptionsAcceptFn, WsOptionsHandler, WsRoute,
+    HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, WsOptionsAcceptFn,
+    WsOptionsHandler, WsRoute,
 };
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
 #[cfg(not(target_arch = "wasm32"))]
