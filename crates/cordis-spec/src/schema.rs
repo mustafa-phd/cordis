@@ -230,7 +230,7 @@ impl SchemaType {
                 if let Some(a) = one_of
                     && !a.iter().any(|x| x == s)
                 {
-                    let h = format_did_you_mean(s, a.iter().map(String::as_str));
+                    let h = did_you_mean(s, a.iter().map(String::as_str));
                     c.fail(format!("value must be one of {a:?}{h}"));
                 }
             }
@@ -261,7 +261,7 @@ impl SchemaType {
                 if *strict && matched != entries.len() {
                     for (u, _) in entries {
                         if !fields.contains_key(u) {
-                            let h = format_did_you_mean(u, fields.keys().map(String::as_str));
+                            let h = did_you_mean(u, fields.keys().map(String::as_str));
                             reject_if!(c, true, "unknown field \"{u}\"{h}");
                         }
                     }
@@ -300,8 +300,7 @@ impl SchemaType {
     }
 }
 
-#[doc(hidden)]
-pub fn format_did_you_mean<'a>(target: &str, cands: impl IntoIterator<Item = &'a str>) -> String {
+fn did_you_mean<'a>(target: &str, cands: impl IntoIterator<Item = &'a str>) -> String {
     let m = cordis_core::diagnostics::find_closest_services(target, cands, 2);
     if m.is_empty() {
         return String::new();

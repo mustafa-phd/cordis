@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 
-pub mod extract;
 pub mod schema;
 pub mod value;
 
-pub use extract::ConfigExtractError;
 pub use json::{dump_json, dump_json_array};
 pub use schema::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
 pub use value::{ConfigObject, ConfigValue, GROUP_NAME, PathSegment, deep_equal};

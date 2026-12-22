@@ -477,32 +477,6 @@ fn handles_huge_unknown_field_without_excessive_alloc() {
 }
 
 #[test]
-fn format_did_you_mean_sorts_deduplicates_and_handles_boundaries_and_non_ascii() {
-    // Sorts by ascending edit distance then lexicographically, deduplicating and skipping self.
-    assert_eq!(
-        format_did_you_mean("cat", ["cat", "bar", "car", "bat", "car", "cart", "zzzzzz"]),
-        " (did you mean \"bat\" or \"car\" or \"cart\" or \"bar\"?)"
-    );
-
-    // Early-exit boundary at MAX_SUGGESTION_DISTANCE = 2 (distance 2 included, distance 3 excluded).
-    assert_eq!(
-        format_did_you_mean("abcxy", ["abcde"]),
-        " (did you mean \"abcde\"?)"
-    );
-    assert_eq!(format_did_you_mean("abxyz", ["abcde"]), "");
-
-    // Non-ASCII inputs.
-    assert_eq!(
-        format_did_you_mean("café", ["cafe", "tea"]),
-        " (did you mean \"cafe\"?)"
-    );
-    assert_eq!(
-        format_did_you_mean("日本語", ["日本", "英語"]),
-        " (did you mean \"日本\" or \"英語\"?)"
-    );
-}
-
-#[test]
 fn path_materializes_deep_nested_object_and_array_path() {
     let depth = 21;
     let mut schema = SchemaType::Boolean;
