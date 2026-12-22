@@ -211,4 +211,52 @@ fn format_help_uses_ml_dsa_65_key_paths_for_wasm_plugin() {
     assert!(help.contains("--trust-key ./cordis.ml-dsa-65.pk"));
     assert!(!help.contains("./cordis.key"));
     assert!(!help.contains("./cordis.pub"));
+    assert!(help.contains("--ignore-existing"));
+}
+
+#[test]
+fn parses_ignore_existing_and_rejects_forced_conflict() {
+    let parsed = try_parse_args([".", "--ignore-existing", "--template", "rust-app"]).unwrap();
+    assert!(parsed.ignore_existing);
+    assert!(!parsed.forced);
+    assert_eq!(parsed.project.as_deref(), Some("."));
+    assert_eq!(parsed.template.as_deref(), Some("rust-app"));
+
+    let bytes = postcard::to_allocvec(&parsed).unwrap();
+    let decoded: CreateArgs = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, parsed);
+
+    for conflict in [
+        vec!["--forced", "--ignore-existing"],
+        vec!["--force", "--ignore-existing"],
+        vec!["--overwrite", "--ignore-existing"],
+        vec!["-f", "--ignore-existing"],
+        vec!["--ignore-existing", "--forced"],
+    ] {
+        let err = try_parse_args(conflict.clone()).unwrap_err().to_string();
+        assert!(
+            err.contains("--forced") && err.contains("--ignore-existing"),
+            "expected conflict error for {conflict:?}, got: {err}"
+        );
+    }
+
+    // --help and --version bypass conflict validation consistently with template validation.
+    assert!(
+        try_parse_args(["--forced", "--ignore-existing", "--help"])
+            .unwrap()
+            .help
+    );
+    assert!(
+        try_parse_args(["--forced", "--ignore-existing", "--version"])
+            .unwrap()
+            .version
+    );
+
+    for typo in ["--ignore-exisitng", "--ignoreexisting", "-ignore-existing"] {
+        let err = try_parse_args([typo]).unwrap_err().to_string();
+        assert!(
+            err.contains("Did you mean \"--ignore-existing\"?"),
+            "expected --ignore-existing suggestion for {typo:?}, got: {err}"
+        );
+    }
 }

@@ -1,11 +1,11 @@
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use crate::args::{CreateArgs, ScaffoldOptions, format_help, try_parse_args};
 use crate::templates::{BuiltinTemplate, validate_template_rel_path};
 
 use super::fs_ops::{
-    TargetState, ensure_safe_overwrite_target, inspect_target, prepare_dir,
+    TargetState, ensure_safe_overwrite_target, inspect_target, prepare_dir_for_scaffold,
     scaffold_builtin_template,
 };
 use super::git::{init_git, missing_git_error, supports_git, validate_git_if_requested};
@@ -15,6 +15,13 @@ use super::prompts::{confirm, get_project_name, resolve_template};
 pub(super) enum StepError {
     Cancelled,
     Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonEmptyAction {
+    Cancel,
+    Overwrite,
+    IgnoreExisting,
 }
 
 /// Runs the `create-cordis` CLI against `raw_args` in `cwd`, returning the process exit code.
@@ -62,6 +69,10 @@ pub(crate) fn run_scaffold_with_args_and_reader<R: BufRead>(
     if args.version {
         println!("{}", options.version);
         return 0;
+    }
+    if args.forced && args.ignore_existing {
+        eprintln!("error cannot use --forced and --ignore-existing together");
+        return 1;
     }
 
     println!();
@@ -111,14 +122,14 @@ pub(crate) fn run_scaffold_with_args_and_reader<R: BufRead>(
         }
     };
 
-    if matches!(target_state, TargetState::NonEmptyDir)
-        && let Err(msg) = ensure_safe_overwrite_target(&root_dir, cwd, &project)
-    {
-        eprintln!("error {msg}");
-        return 1;
-    }
-
     if args.dry_run {
+        if matches!(target_state, TargetState::NonEmptyDir)
+            && args.forced
+            && let Err(msg) = ensure_safe_overwrite_target(&root_dir, cwd, &project)
+        {
+            eprintln!("error {msg}");
+            return 1;
+        }
         return match run_dry_run(&target_state, &project, &name, template, &args) {
             Ok(()) => 0,
             Err(StepError::Cancelled) => 0,
@@ -134,22 +145,37 @@ pub(crate) fn run_scaffold_with_args_and_reader<R: BufRead>(
         return 1;
     }
 
-    if let Err(err) = confirm_overwrite_if_needed(&target_state, &project, &args, reader) {
-        return match err {
-            StepError::Cancelled => 0,
-            StepError::Failed(msg) => {
-                eprintln!("error {msg}");
-                1
-            }
-        };
+    let action = match confirm_overwrite_if_needed(&target_state, &project, &args, reader) {
+        Ok(action) => action,
+        Err(StepError::Cancelled) => return 0,
+        Err(StepError::Failed(msg)) => {
+            eprintln!("error {msg}");
+            return 1;
+        }
+    };
+
+    if matches!(action, NonEmptyAction::Cancel) {
+        return 0;
     }
 
-    if let Err(msg) = prepare_dir(&root_dir, cwd, &project, &target_state) {
+    let ignore_existing = matches!(action, NonEmptyAction::IgnoreExisting);
+
+    if matches!(target_state, TargetState::NonEmptyDir)
+        && matches!(action, NonEmptyAction::Overwrite)
+        && let Err(msg) = ensure_safe_overwrite_target(&root_dir, cwd, &project)
+    {
         eprintln!("error {msg}");
         return 1;
     }
 
-    if let Err(msg) = scaffold_builtin_template(&root_dir, &project, template) {
+    if let Err(msg) =
+        prepare_dir_for_scaffold(&root_dir, cwd, &project, &target_state, ignore_existing)
+    {
+        eprintln!("error {msg}");
+        return 1;
+    }
+
+    if let Err(msg) = scaffold_builtin_template(&root_dir, &project, template, ignore_existing) {
         eprintln!("error {msg}");
         return 1;
     }
@@ -176,18 +202,26 @@ fn plan_target_action(
                 Ok(format!(
                     "overwrite non-empty directory \"{project}\" (preserving .git)"
                 ))
+            } else if args.ignore_existing {
+                Ok(format!(
+                    "scaffold into non-empty directory \"{project}\" (ignoring existing files)"
+                ))
             } else if args.yes {
                 Err(StepError::Failed(format!(
-                    "target directory \"{project}\" is not empty. Pass --forced to overwrite."
+                    "target directory \"{project}\" is not empty. Pass --forced to overwrite or --ignore-existing to keep existing files."
                 )))
             } else {
                 Ok(format!(
-                    "prompt to overwrite non-empty directory \"{project}\" (preserving .git)"
+                    "prompt to overwrite or ignore existing files in non-empty directory \"{project}\" (preserving .git)"
                 ))
             }
         }
         TargetState::File => {
-            if args.forced {
+            if args.ignore_existing {
+                Err(StepError::Failed(format!(
+                    "target \"{project}\" is not a directory. Cannot use --ignore-existing on a file; pass --forced to overwrite."
+                )))
+            } else if args.forced {
                 Ok(format!("replace file \"{project}\" with directory"))
             } else if args.yes {
                 Err(StepError::Failed(format!(
@@ -236,39 +270,85 @@ fn run_dry_run(
     Ok(())
 }
 
+fn prompt_non_empty_action<R: BufRead>(
+    project: &str,
+    reader: &mut R,
+) -> Result<NonEmptyAction, StepError> {
+    println!("  Target directory \"{project}\" is not empty.");
+    println!("  1) Cancel operation");
+    println!("  2) Remove existing files and continue");
+    println!("  3) Ignore files and continue");
+    let eof_guidance = "stdin closed before non-empty directory action was selected; pass --forced to overwrite or --ignore-existing to keep existing files";
+    loop {
+        print!("Select an action [1-3] (1): ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return Err(StepError::Failed(eof_guidance.to_string())),
+            Ok(_) => {}
+            Err(err) => {
+                return Err(StepError::Failed(format!(
+                    "failed to read stdin ({err}); {eof_guidance}"
+                )));
+            }
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "cancel" | "c" | "n" | "no" => return Ok(NonEmptyAction::Cancel),
+            "2" | "remove" | "overwrite" | "y" | "yes" => return Ok(NonEmptyAction::Overwrite),
+            "3" | "ignore" | "ignore-existing" | "i" => return Ok(NonEmptyAction::IgnoreExisting),
+            _ => {
+                eprintln!("Invalid selection. Enter 1 (cancel), 2 (remove), or 3 (ignore).");
+            }
+        }
+    }
+}
+
 fn confirm_overwrite_if_needed<R: BufRead>(
     target_state: &TargetState,
     project: &str,
     args: &CreateArgs,
     reader: &mut R,
-) -> Result<(), StepError> {
-    let (prompt_msg, yes_err_msg) = match target_state {
-        TargetState::NotFound | TargetState::EmptyDir => return Ok(()),
-        TargetState::NonEmptyDir => (
-            format!("  Target directory \"{project}\" is not empty."),
-            format!("target directory \"{project}\" is not empty. Pass --forced to overwrite."),
-        ),
-        TargetState::File => (
-            format!("  Target \"{project}\" is not a directory."),
-            format!("target \"{project}\" is not a directory. Pass --forced to overwrite."),
-        ),
-    };
-
-    if args.forced {
-        return Ok(());
+) -> Result<NonEmptyAction, StepError> {
+    match target_state {
+        TargetState::NotFound | TargetState::EmptyDir => Ok(NonEmptyAction::Overwrite),
+        TargetState::NonEmptyDir => {
+            if args.forced {
+                return Ok(NonEmptyAction::Overwrite);
+            }
+            if args.ignore_existing {
+                return Ok(NonEmptyAction::IgnoreExisting);
+            }
+            if args.yes {
+                return Err(StepError::Failed(format!(
+                    "target directory \"{project}\" is not empty. Pass --forced to overwrite or --ignore-existing to keep existing files."
+                )));
+            }
+            prompt_non_empty_action(project, reader)
+        }
+        TargetState::File => {
+            if args.ignore_existing {
+                return Err(StepError::Failed(format!(
+                    "target \"{project}\" is not a directory. Cannot use --ignore-existing on a file; pass --forced to overwrite."
+                )));
+            }
+            if args.forced {
+                return Ok(NonEmptyAction::Overwrite);
+            }
+            if args.yes {
+                return Err(StepError::Failed(format!(
+                    "target \"{project}\" is not a directory. Pass --forced to overwrite."
+                )));
+            }
+            println!("  Target \"{project}\" is not a directory.");
+            let confirmed = confirm(
+                "Remove existing files and continue?",
+                "stdin closed before overwrite confirmation; pass --forced to overwrite non-interactively",
+                reader,
+            )?;
+            if !confirmed {
+                return Err(StepError::Cancelled);
+            }
+            Ok(NonEmptyAction::Overwrite)
+        }
     }
-    if args.yes {
-        return Err(StepError::Failed(yes_err_msg));
-    }
-
-    println!("{prompt_msg}");
-    let confirmed = confirm(
-        "Remove existing files and continue?",
-        "stdin closed before overwrite confirmation; pass --forced to overwrite non-interactively",
-        reader,
-    )?;
-    if !confirmed {
-        return Err(StepError::Cancelled);
-    }
-    Ok(())
 }

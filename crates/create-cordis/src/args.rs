@@ -9,6 +9,7 @@ const KNOWN_LONG_FLAGS: &[&str] = &[
     "forced",
     "force",
     "overwrite",
+    "ignore-existing",
     "git",
     "help",
     "template",
@@ -344,6 +345,7 @@ impl std::error::Error for ArgParseError {}
 pub struct CreateArgs {
     pub dry_run: bool,
     pub forced: bool,
+    pub ignore_existing: bool,
     pub git: bool,
     pub help: bool,
     pub template: Option<String>,
@@ -436,6 +438,7 @@ where
             match flag {
                 "dry-run" => parsed.dry_run = true,
                 "forced" | "force" | "overwrite" => parsed.forced = true,
+                "ignore-existing" => parsed.ignore_existing = true,
                 "git" => parsed.git = true,
                 "help" => parsed.help = true,
                 "version" => parsed.version = true,
@@ -507,6 +510,12 @@ where
         i += 1;
     }
 
+    if strict && !parsed.help && !parsed.version && parsed.forced && parsed.ignore_existing {
+        return Err(ArgParseError(
+            "cannot use --forced and --ignore-existing together".to_string(),
+        ));
+    }
+
     if strict
         && !parsed.help
         && !parsed.version
@@ -558,6 +567,8 @@ pub fn format_help(name: Option<&str>) -> String {
             .to_string(),
         "  -f, --forced, --force, --overwrite".to_string(),
         "                                    Overwrite target directory if it exists".to_string(),
+        "      --ignore-existing             Keep existing files in a non-empty target directory"
+            .to_string(),
         "  -g, --git                         Initialize a git repository".to_string(),
         "  -h, --help                        Display this help message".to_string(),
         format!(
