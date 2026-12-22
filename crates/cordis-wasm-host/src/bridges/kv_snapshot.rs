@@ -1,5 +1,4 @@
 use super::kv::{KvBucket, KvEntry, KvStoreLimits, now_utc_ms};
-use crate::manifest::constant_time_eq_32;
 use crate::signature::WasmTrustStore;
 use cordis_core::integrity::{
     Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
@@ -46,7 +45,7 @@ impl<'a> KvSnapshotVerifier<'a> {
         match self {
             Self::PublicKey(pk) => {
                 let expected_key_id = pk.key_id();
-                if constant_time_eq_32(expected_key_id.as_bytes(), key_id.as_bytes()) {
+                if expected_key_id == *key_id {
                     Ok(pk)
                 } else {
                     Err(format!("untrusted kv snapshot signing key {key_id}"))
@@ -205,7 +204,7 @@ impl KvSnapshotEnvelope {
         }
         let actual_digest =
             Self::compute_digest(self.version, &self.key_id, expected_scope, &self.payload);
-        if !constant_time_eq_32(actual_digest.as_bytes(), self.digest.as_bytes()) {
+        if actual_digest != self.digest {
             return Err(format!(
                 "kv snapshot BLAKE3 digest mismatch: expected {}, got {}",
                 self.digest, actual_digest

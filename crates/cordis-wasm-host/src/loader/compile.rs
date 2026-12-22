@@ -10,13 +10,12 @@ use super::helpers::{
 use super::runtime::WasmPluginLoader;
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{PluginPre, VersionedPluginPre, WasmStoreState, v2};
-use crate::manifest::{
-    WasmPluginManifest, constant_time_eq_32, format_sha256_hex, parse_blake3_hex, parse_sha256_hex,
-};
+use crate::manifest::{WasmPluginManifest, format_sha256_hex, parse_blake3_hex, parse_sha256_hex};
 use crate::signature::{
     VerifiedWasmArtifact, WasmSignatureEnvelope, WasmTrustPolicy,
     verify_manifest_ml_dsa_65_signature_with_digest,
 };
+use cordis_core::integrity::constant_time_eq_32;
 use cordis_core::{Blake3Hash, blake3_hash};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -852,7 +851,7 @@ impl WasmPluginLoader {
         manifest.validate()?;
         if let Some(ref expected_hex) = manifest.expected_blake3 {
             let expected = parse_blake3_hex(expected_hex)?;
-            if !constant_time_eq_32(digest.as_bytes(), expected.as_bytes()) {
+            if digest != expected {
                 self.record_ledger_event("wasm.rejected", &manifest.name, digest, None);
                 return Err(WasmHostError::DigestMismatch {
                     expected,

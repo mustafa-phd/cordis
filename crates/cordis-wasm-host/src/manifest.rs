@@ -895,13 +895,7 @@ pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
 }
 
 /// Constant-time 32-byte digest comparison.
-pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
+pub use cordis_core::integrity::constant_time_eq_32;
 
 /// Decodes a hexadecimal string into raw bytes (used for signature/key hex fields).
 pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, WasmHostError> {

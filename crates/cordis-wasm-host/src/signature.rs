@@ -15,9 +15,7 @@ use cordis_core::integrity::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::WasmHostError;
-use crate::manifest::{
-    WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, constant_time_eq_32,
-};
+use crate::manifest::{WasmManifestLimits, WasmManifestSignature, WasmPluginManifest};
 
 /// Current binary format version of [`WasmSignatureEnvelope`].
 pub const WASM_SIGNATURE_ENVELOPE_VERSION: u16 = 1;
@@ -392,10 +390,7 @@ impl WasmTrustStore {
                 ),
             });
         }
-        if !constant_time_eq_32(
-            actual_digest.as_bytes(),
-            envelope.artifact_digest.as_bytes(),
-        ) {
+        if actual_digest != envelope.artifact_digest {
             return Err(WasmHostError::DigestMismatch {
                 expected: envelope.artifact_digest,
                 actual: actual_digest,

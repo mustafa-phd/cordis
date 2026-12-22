@@ -59,7 +59,7 @@ pub use integrity::{
     LedgerEntry, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN,
     ML_DSA_65_SEED_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65PublicKey,
     MlDsa65SecretKey, MlDsa65Signature, blake3_derive_key, blake3_hash, blake3_hash_postcard,
-    blake3_hash_slices, blake3_keyed_hash, sha256_bytes, sha256_hex,
+    blake3_hash_slices, blake3_keyed_hash, constant_time_eq_32, sha256_bytes, sha256_hex,
 };
 pub use reflect::{
     CheckFn, Located, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate,

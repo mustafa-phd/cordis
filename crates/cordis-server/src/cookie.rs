@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use cordis_core::integrity::{Blake3Hash, blake3_derive_key, blake3_keyed_hash};
 use serde::{Deserialize, Serialize};
 
 const UNIX_EPOCH_HTTP_DATE: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
@@ -379,7 +380,7 @@ pub fn format_clear_cookie(name: &str, options: &CookieOptions) -> Result<String
 /// and constant-time MAC verification.
 #[derive(Clone)]
 pub struct CookieSigner {
-    keys: Vec<[u8; 32]>,
+    keys: Vec<Blake3Hash>,
 }
 
 impl fmt::Debug for CookieSigner {
@@ -411,7 +412,7 @@ impl CookieSigner {
             if bytes.is_empty() {
                 return Err(CookieError::EmptySecrets);
             }
-            keys.push(blake3::derive_key(COOKIE_KEY_DERIVATION_CONTEXT, bytes));
+            keys.push(blake3_derive_key(COOKIE_KEY_DERIVATION_CONTEXT, bytes));
         }
         if keys.is_empty() {
             return Err(CookieError::EmptySecrets);
@@ -421,7 +422,7 @@ impl CookieSigner {
 
     /// Signs `value` with the primary (first) secret, returning `<value>.<base64url-tag>`.
     pub fn sign(&self, value: &str) -> String {
-        let mac = blake3::keyed_hash(&self.keys[0], value.as_bytes());
+        let mac = blake3_keyed_hash(self.keys[0].as_bytes(), value.as_bytes());
         let tag = encode_base64url_32(mac.as_bytes());
         let mut out = String::with_capacity(value.len() + 1 + tag.len());
         out.push_str(value);
@@ -437,11 +438,11 @@ impl CookieSigner {
         let value = &signed[..dot];
         let tag_str = &signed[dot + 1..];
         let decoded = decode_base64url_32(tag_str)?;
-        let expected = blake3::Hash::from(decoded);
+        let expected = Blake3Hash::from_bytes(decoded);
 
         for key in &self.keys {
-            let computed = blake3::keyed_hash(key, value.as_bytes());
-            // `blake3::Hash::eq` performs constant-time comparison.
+            let computed = blake3_keyed_hash(key.as_bytes(), value.as_bytes());
+            // `Blake3Hash::eq` performs constant-time comparison via `blake3::Hash`.
             if computed == expected {
                 return Some(value);
             }

@@ -2,12 +2,13 @@ use crate::abi::{WasmConfigEntry, WasmPluginConfig};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::limits::WasmResourceLimits;
 use crate::manifest::{
-    WasmManifestSignature, WasmPluginManifest, constant_time_eq_32, format_sha256_hex,
-    parse_blake3_hex, parse_sha256_hex,
+    WasmManifestSignature, WasmPluginManifest, format_sha256_hex, parse_blake3_hex,
+    parse_sha256_hex,
 };
 use crate::signature::{
     VerifiedWasmArtifact, WasmTrustStore, verify_manifest_ml_dsa_65_signature_with_digest,
 };
+use cordis_core::integrity::constant_time_eq_32;
 use cordis_core::{
     Blake3Hash, Blake3Hasher, Context, CoreError, ErrorEvent, EventKey, FiberErrorReport,
     IntegrityLedger, MlDsa65PublicKey, blake3_hash,
@@ -290,7 +291,7 @@ pub(super) fn verify_manifest_integrity_with_digest(
     let digest = blake3_hash(wasm_bytes);
     if let Some(ref expected_hex) = manifest.expected_blake3 {
         let expected = parse_blake3_hex(expected_hex)?;
-        if !constant_time_eq_32(digest.as_bytes(), expected.as_bytes()) {
+        if digest != expected {
             record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
             return Err(WasmHostError::DigestMismatch {
                 expected,
