@@ -181,6 +181,20 @@ pub async fn write_all_vectored<W: AsyncWrite + Unpin, const N: usize>(
     Ok(())
 }
 
+#[inline]
+fn is_body_bearing_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH")
+}
+
+#[inline]
+fn should_strip_forward_proxy_header(name: &str, req_conn_close: bool) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || (req_conn_close && name.eq_ignore_ascii_case("connection"))
+}
+
 /// Serializes the HTTP/1.1 forward-proxy request line and headers into a single
 /// pre-sized buffer without per-header temporary `String` allocations.
 ///
@@ -199,9 +213,9 @@ pub fn serialize_forward_proxy_request_head(
     let body_len = buffered_body_len.unwrap_or(0);
     let include_host = !headers.contains("host");
     let include_proxy_auth = proxy_auth.is_some() && !headers.contains("proxy-authorization");
-    let include_conn = !headers.contains("connection");
-    let include_te = is_stream && !headers.contains("transfer-encoding");
-    let include_cl = !is_stream && body_len > 0 && !headers.contains("content-length");
+    let include_conn = req_conn_close || !headers.contains("connection");
+    let include_te = is_stream;
+    let include_cl = !is_stream && (body_len > 0 || is_body_bearing_method(method));
 
     let mut cap = method.len() + 1 + wire_request_target.len() + " HTTP/1.1\r\n".len() + 2;
     if include_host {
@@ -218,7 +232,7 @@ pub fn serialize_forward_proxy_request_head(
         };
     }
     for (k, v) in headers.iter() {
-        if is_stream && k.eq_ignore_ascii_case("content-length") {
+        if should_strip_forward_proxy_header(k, req_conn_close) {
             continue;
         }
         cap += k.len() + 2 + v.len() + 2;
@@ -253,7 +267,7 @@ pub fn serialize_forward_proxy_request_head(
         }
     }
     for (k, v) in headers.iter() {
-        if is_stream && k.eq_ignore_ascii_case("content-length") {
+        if should_strip_forward_proxy_header(k, req_conn_close) {
             continue;
         }
         raw_req.extend_from_slice(k.as_bytes());

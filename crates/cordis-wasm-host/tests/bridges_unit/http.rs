@@ -709,3 +709,108 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
     proxy_handle.abort();
     target_handle.abort();
 }
+
+#[cfg(feature = "http-bridge")]
+#[tokio::test]
+async fn http_client_rpc_service_strips_forbidden_framing_hop_by_hop_and_host_headers() {
+    use cordis_core::Context;
+    use cordis_http::{
+        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpProxyScope, HttpResponse,
+        HttpTransport, WebSocketInit,
+    };
+    use futures_util::future::BoxFuture;
+
+    struct HeaderCaptureTransport {
+        captured: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl HttpTransport for HeaderCaptureTransport {
+        fn fetch(
+            &self,
+            _url: Url,
+            init: FetchInit,
+            _proxy_scope: Option<HttpProxyScope>,
+        ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
+            let captured = Arc::clone(&self.captured);
+            Box::pin(async move {
+                let mut guard = captured.lock().unwrap();
+                for (k, v) in init.headers.iter() {
+                    guard.push((k.to_owned(), v.to_owned()));
+                }
+                Ok(HttpResponse::new(200, "OK", "ok"))
+            })
+        }
+
+        fn websocket(
+            &self,
+            _url: Url,
+            _init: WebSocketInit,
+            _proxy_scope: Option<HttpProxyScope>,
+        ) -> Result<ClientWebSocket, HttpError> {
+            Err(HttpError::config_error("websocket unused in test"))
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let ctx = Context::new();
+    let fs = Arc::new(cordis_fs::Fs::new());
+    let http = Http::register_with(
+        &ctx,
+        HttpConfig::default(),
+        fs,
+        Arc::new(HeaderCaptureTransport {
+            captured: Arc::clone(&captured),
+        }),
+    )
+    .unwrap();
+
+    let svc = http_client_rpc_service_with_policy(Arc::new(http), WasmHttpPolicy::default());
+    let req = encode_postcard(&HttpRpcRequest {
+        method: "POST".to_owned(),
+        url: "http://93.184.216.34/submit".to_owned(),
+        headers: vec![
+            ("Content-Length".to_owned(), "0".to_owned()),
+            ("content-length".to_owned(), "99".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+            ("CONNECTION".to_owned(), "keep-alive".to_owned()),
+            ("Proxy-Connection".to_owned(), "keep-alive".to_owned()),
+            ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
+            ("Upgrade".to_owned(), "h2c".to_owned()),
+            ("Host".to_owned(), "evil.internal".to_owned()),
+            ("X-Custom".to_owned(), "allowed".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ],
+        body: b"payload".to_vec(),
+        timeout_ms: None,
+    })
+    .unwrap();
+
+    let resp_bytes = svc.call("request", req).await.unwrap();
+    let resp: HttpRpcResponse = decode_postcard(&resp_bytes).unwrap();
+    assert_eq!(resp.status, 200);
+
+    let seen = captured.lock().unwrap();
+    for forbidden in [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "upgrade",
+        "host",
+    ] {
+        assert!(
+            !seen.iter().any(|(k, _)| k.eq_ignore_ascii_case(forbidden)),
+            "forbidden header {forbidden} should have been stripped, got: {:?}",
+            *seen
+        );
+    }
+    assert!(
+        seen.iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-custom") && v == "allowed")
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("accept") && v == "application/json")
+    );
+}
