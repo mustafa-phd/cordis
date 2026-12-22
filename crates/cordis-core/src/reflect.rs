@@ -104,7 +104,39 @@ impl ServiceImpl {
         self.value_epoch.fetch_add(1, Ordering::Release);
     }
 
-    pub(crate) fn add_dependent(&self, fiber: Fiber) {
+    #[doc(hidden)]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[doc(hidden)]
+    pub fn new_for_test(
+        id: u64,
+        name: impl Into<String>,
+        type_id: TypeId,
+        ctx: Context,
+        isolate: RealmId,
+        value: Arc<dyn Any + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            name: name.into(),
+            type_id,
+            ctx,
+            isolate,
+            place: Place::caller(),
+            registered_at: Timestamp::now(),
+            value: RwLock::new(value),
+            value_epoch: AtomicU64::new(1),
+            check: None,
+            dependents: Mutex::new(HashMap::new()),
+            contenders: Mutex::new(HashMap::new()),
+            release_waiters: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn add_dependent(&self, fiber: Fiber) {
         let mut deps = lock(&self.dependents);
         deps.entry(fiber.id()).or_insert(fiber);
     }
@@ -135,14 +167,21 @@ impl ServiceImpl {
         !lock(&self.dependents).is_empty()
     }
 
-    pub(crate) fn wait_until_released(self: &Arc<Self>) -> WaitImplReleased {
+    #[doc(hidden)]
+    pub fn wait_until_released(self: &Arc<Self>) -> WaitImplReleased {
         WaitImplReleased {
             impl_: Arc::clone(self),
         }
     }
+
+    #[doc(hidden)]
+    pub fn release_waiter_count(&self) -> usize {
+        lock(&self.release_waiters).len()
+    }
 }
 
-pub(crate) struct WaitImplReleased {
+#[doc(hidden)]
+pub struct WaitImplReleased {
     impl_: Arc<ServiceImpl>,
 }
 
@@ -1330,50 +1369,9 @@ impl ServiceRegistry {
         self.inner
             .notify_with_filter_for_context(&self.ctx, names, filter);
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use crate::context::Context;
-    use crate::fiber::EffectOutput;
-    use crate::lock::lock;
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
-    use std::task::{Context as TaskContext, Waker};
-
-    struct CountingWake(std::sync::atomic::AtomicUsize);
-    impl std::task::Wake for CountingWake {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[test]
-    fn wait_impl_released_deduplicates_wakers() {
-        let root = Context::new();
-        root.provide_named("svc", Arc::new(1u32)).unwrap();
-        let impl_ = root
-            .inner
-            .root
-            .services
-            .get_impl(&root, "svc", false)
-            .expect("service must be registered");
-
-        let dep = root
-            .use_component(crate::component::Component::new(|_| Ok(EffectOutput::None)))
-            .unwrap();
-        impl_.add_dependent(dep);
-
-        let waker = Waker::from(Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(
-            0,
-        ))));
-        let mut cx = TaskContext::from_waker(&waker);
-        let mut fut = impl_.wait_until_released();
-        for _ in 0..100 {
-            assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
-        }
-        assert_eq!(lock(&impl_.release_waiters).len(), 1);
+    #[doc(hidden)]
+    pub fn get_impl_for_test(&self, name: &str, own_only: bool) -> Option<Arc<ServiceImpl>> {
+        self.inner.get_impl(&self.ctx, name, own_only)
     }
 }

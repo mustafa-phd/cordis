@@ -13,9 +13,7 @@ use crate::service::Service;
 use futures_util::future::BoxFuture;
 use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Event emitted when a component fiber is registered or removed on disposal.
@@ -611,7 +609,8 @@ impl GraphOverlay {
 
 /// Realm-aware indexed dependency graph mapping `(RealmId, service_name)` to
 /// provider and consumer fiber IDs in O(1) amortized time.
-pub(crate) struct DependencyGraph {
+#[doc(hidden)]
+pub struct DependencyGraph {
     nodes: HashMap<u64, FiberDepNode>,
     disposed_nodes: HashMap<u64, DisposedDepNode>,
     disposed_order: VecDeque<u64>,
@@ -634,6 +633,34 @@ impl Default for DependencyGraph {
 }
 
 impl DependencyGraph {
+    #[doc(hidden)]
+    pub fn with_max_disposed(max_disposed_nodes: usize) -> Self {
+        Self {
+            max_disposed_nodes,
+            ..Self::default()
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[doc(hidden)]
+    pub fn disposed_node_count(&self) -> usize {
+        self.disposed_nodes.len()
+    }
+
+    #[doc(hidden)]
+    pub fn contains_disposed_node(&self, fiber_id: u64) -> bool {
+        self.disposed_nodes.contains_key(&fiber_id)
+    }
+
+    #[doc(hidden)]
+    pub fn disposed_order_len(&self) -> usize {
+        self.disposed_order.len()
+    }
+
     fn add_provider_edge(&mut self, key: ServiceKey, fiber_id: u64) {
         self.providers.entry(key).or_default().insert(fiber_id);
     }
@@ -675,7 +702,8 @@ impl DependencyGraph {
         });
     }
 
-    fn register_fiber(
+    #[doc(hidden)]
+    pub fn register_fiber(
         &mut self,
         fiber_id: u64,
         display_name: impl Into<Arc<str>>,
@@ -720,7 +748,8 @@ impl DependencyGraph {
         Some(node)
     }
 
-    fn dispose_fiber(&mut self, fiber_id: u64) {
+    #[doc(hidden)]
+    pub fn dispose_fiber(&mut self, fiber_id: u64) {
         let Some(node) = self.remove_fiber(fiber_id) else {
             return;
         };
@@ -759,7 +788,8 @@ impl DependencyGraph {
         }
     }
 
-    fn snapshot(&self) -> DependencyGraphSnapshot {
+    #[doc(hidden)]
+    pub fn snapshot(&self) -> DependencyGraphSnapshot {
         let total_nodes = self.nodes.len() + self.disposed_nodes.len();
         let mut nodes = Vec::with_capacity(total_nodes);
         let mut edges = Vec::new();
@@ -1071,106 +1101,12 @@ where
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dispose_fiber_skips_retention_when_cap_is_zero() {
-        let mut graph = DependencyGraph {
-            max_disposed_nodes: 0,
-            ..DependencyGraph::default()
-        };
-        graph.register_fiber(
-            1,
-            "ephemeral".to_owned(),
-            Arc::new(AtomicFiberState::new(FiberState::Active)),
-            HashMap::new(),
-            HashSet::new(),
-        );
-        graph.dispose_fiber(1);
-
-        assert!(graph.nodes.is_empty());
-        assert!(graph.disposed_nodes.is_empty());
-        assert!(graph.disposed_order.is_empty());
-        assert!(graph.snapshot().nodes.is_empty());
-    }
-
-    #[test]
-    fn register_fiber_reusing_disposed_id_handles_stale_queue_entries() {
-        let mut graph = DependencyGraph {
-            max_disposed_nodes: 2,
-            ..DependencyGraph::default()
-        };
-
-        for id in 1..=2 {
-            graph.register_fiber(
-                id,
-                format!("f{id}"),
-                Arc::new(AtomicFiberState::new(FiberState::Active)),
-                HashMap::new(),
-                HashSet::new(),
-            );
-            graph.dispose_fiber(id);
-        }
-        assert_eq!(graph.disposed_nodes.len(), 2);
-
-        // Reuse ID 1: leaves stale ID 1 in disposed_order while ID 2 remains disposed.
-        graph.register_fiber(
-            1,
-            "f1-reused".to_owned(),
-            Arc::new(AtomicFiberState::new(FiberState::Active)),
-            HashMap::new(),
-            HashSet::new(),
-        );
-        assert_eq!(graph.disposed_nodes.len(), 1);
-        assert!(!graph.disposed_nodes.contains_key(&1));
-        assert!(graph.disposed_nodes.contains_key(&2));
-
-        // Dispose two more fibers (3 and 4): eviction must skip stale ID 1 and evict ID 2.
-        for id in 3..=4 {
-            graph.register_fiber(
-                id,
-                format!("f{id}"),
-                Arc::new(AtomicFiberState::new(FiberState::Active)),
-                HashMap::new(),
-                HashSet::new(),
-            );
-            graph.dispose_fiber(id);
-        }
-
-        assert_eq!(graph.disposed_nodes.len(), 2);
-        assert!(!graph.disposed_nodes.contains_key(&2));
-        assert!(graph.disposed_nodes.contains_key(&3));
-        assert!(graph.disposed_nodes.contains_key(&4));
-
-        // Reusing all remaining disposed IDs clears the FIFO queue once disposed_nodes is empty.
-        graph.register_fiber(
-            3,
-            "f3-reused".to_owned(),
-            Arc::new(AtomicFiberState::new(FiberState::Active)),
-            HashMap::new(),
-            HashSet::new(),
-        );
-        graph.register_fiber(
-            4,
-            "f4-reused".to_owned(),
-            Arc::new(AtomicFiberState::new(FiberState::Active)),
-            HashMap::new(),
-            HashSet::new(),
-        );
-        assert!(graph.disposed_nodes.is_empty());
-        assert!(graph.disposed_order.is_empty());
-    }
-}
-
 pub(crate) struct ComponentRegistryInner {
     counter: AtomicU64,
     runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
     aliases: RwLock<HashMap<u64, Component>>,
     pub(crate) dep_graph: RwLock<DependencyGraph>,
     pub(crate) events: Arc<EventEmitterInner>,
-    #[cfg(test)]
     dep_graph_writes: AtomicUsize,
 }
 
@@ -1182,23 +1118,19 @@ impl ComponentRegistryInner {
             aliases: RwLock::new(HashMap::new()),
             dep_graph: RwLock::new(DependencyGraph::default()),
             events: Arc::new(EventEmitterInner::new("ctx[Context.components]")),
-            #[cfg(test)]
             dep_graph_writes: AtomicUsize::new(0),
         }
     }
 
     fn write_dep_graph(&self) -> std::sync::RwLockWriteGuard<'_, DependencyGraph> {
-        #[cfg(test)]
         self.dep_graph_writes.fetch_add(1, Ordering::Relaxed);
         write(&self.dep_graph)
     }
 
-    #[cfg(test)]
     pub(crate) fn dep_graph_write_count(&self) -> usize {
         self.dep_graph_writes.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
     pub(crate) fn reset_dep_graph_write_count(&self) {
         self.dep_graph_writes.store(0, Ordering::Relaxed);
     }
@@ -1525,6 +1457,16 @@ impl ComponentRegistry {
     /// and service dependency edges registered in this component registry.
     pub fn dependency_graph(&self) -> DependencyGraphSnapshot {
         self.inner.collect_dependency_graph()
+    }
+
+    #[doc(hidden)]
+    pub fn dep_graph_write_count(&self) -> usize {
+        self.inner.dep_graph_write_count()
+    }
+
+    #[doc(hidden)]
+    pub fn reset_dep_graph_write_count(&self) {
+        self.inner.reset_dep_graph_write_count();
     }
 
     /// Instantiates `component` with default unit configuration in this context.
