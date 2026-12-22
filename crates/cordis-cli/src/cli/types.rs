@@ -64,6 +64,7 @@ impl ScaffoldActionOptions {
         create_cordis::CreateArgs {
             dry_run: self.dry_run,
             forced: self.forced,
+            ignore_existing: false,
             git: self.git,
             help: false,
             template: self.template.clone(),
