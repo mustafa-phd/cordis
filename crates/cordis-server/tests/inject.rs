@@ -3,10 +3,11 @@
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
-use cordis_core::Context;
+use cordis_core::{Context, EventOptions};
 use cordis_server::{
-    CompressionConfig, CompressionEncoding, HttpError, HttpResponseData, InjectRequest,
-    POSTCARD_CONTENT_TYPE, RouteHooks, RouteOptions, Server, ServerConfig, ServerLogger,
+    BodyLimit, CompressionConfig, CompressionEncoding, DEFAULT_BODY_LIMIT, HttpError,
+    HttpResponseData, InjectRequest, POSTCARD_CONTENT_TYPE, RouteHooks, RouteOptions, Server,
+    ServerConfig, ServerErrorEvent, ServerLogger,
 };
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -381,12 +382,15 @@ async fn inject_request_extensions_propagate_across_middleware_hooks_handler_and
         })
         .unwrap();
 
-    let on_error_seen = Arc::new(Mutex::new(None::<(String, String)>));
+    let on_error_seen = Arc::new(Mutex::new(
+        None::<(String, String, Option<String>, BodyLimit)>,
+    ));
     let on_error_ref = Arc::clone(&on_error_seen);
+    let route_limit = BodyLimit::Bytes(4096);
 
     // 2. Scoped PreHandlerHook reads AuthUser and inserts TraceTag;
-    //    OnSendHook reads both via with_extension;
-    //    OnErrorHook reads both when the handler fails.
+    //    OnSendHook reads both via with_extension as well as req.param/params/body_limit;
+    //    OnErrorHook reads both and matched route metadata when the handler fails.
     let hooks = RouteHooks::new()
         .pre_handler(|req, _res| {
             Box::pin(async move {
@@ -405,6 +409,14 @@ async fn inject_request_extensions_propagate_across_middleware_hooks_handler_and
                 if let Some(auth) = req.extension::<AuthUser>() {
                     res.set_header("x-auth-user", auth.user_id.clone());
                 }
+                if let Some(mode) = req.param("mode") {
+                    res.set_header("x-on-send-mode", mode);
+                }
+                res.set_header(
+                    "x-on-send-params-mode",
+                    req.params().get("mode").unwrap_or("missing"),
+                );
+                res.set_header("x-on-send-body-limit", format!("{:?}", req.body_limit()));
                 Ok(())
             })
         })
@@ -418,10 +430,16 @@ async fn inject_request_extensions_propagate_across_middleware_hooks_handler_and
                 let tag = req
                     .with_extension::<TraceTag, _, _>(|t| t.0.clone())
                     .unwrap_or_else(|| "missing".to_owned());
-                *slot.lock().unwrap() = Some((uid.clone(), tag.clone()));
+                let mode = req.param("mode").map(str::to_owned);
+                assert_eq!(req.params().get("mode"), mode.as_deref());
+                let limit = req.body_limit();
+                *slot.lock().unwrap() = Some((uid.clone(), tag.clone(), mode.clone(), limit));
                 res.apply(HttpResponseData::text(
                     403,
-                    format!("error-hook:{uid}:{tag}"),
+                    format!(
+                        "error-hook:{uid}:{tag}:{}:{limit:?}",
+                        mode.as_deref().unwrap_or("missing")
+                    ),
                 ));
                 Ok(())
             })
@@ -448,7 +466,7 @@ async fn inject_request_extensions_propagate_across_middleware_hooks_handler_and
                     )))
                 })
             }),
-            RouteOptions::new(),
+            RouteOptions::new().with_body_limit(route_limit),
             hooks,
         )
         .unwrap();
@@ -464,16 +482,176 @@ async fn inject_request_extensions_propagate_across_middleware_hooks_handler_and
         ok_resp.header("x-trace-tag").as_deref(),
         Some("trace:alice")
     );
+    assert_eq!(ok_resp.header("x-on-send-mode").as_deref(), Some("ok"));
+    assert_eq!(
+        ok_resp.header("x-on-send-params-mode").as_deref(),
+        Some("ok")
+    );
+    assert_eq!(
+        ok_resp.header("x-on-send-body-limit").as_deref(),
+        Some("Bytes(4096)")
+    );
 
     // Error path: HttpMiddleware -> PreHandlerHook -> Handler(Err) -> OnErrorHook.
     let err_resp = server
         .inject(InjectRequest::get("/secure/fail").header("x-user", "bob"))
         .await;
     assert_eq!(err_resp.status(), 403);
-    assert_eq!(err_resp.text(), "error-hook:bob:trace:bob");
+    assert_eq!(err_resp.text(), "error-hook:bob:trace:bob:fail:Bytes(4096)");
     assert_eq!(
         *on_error_seen.lock().unwrap(),
-        Some(("bob".to_owned(), "trace:bob".to_owned()))
+        Some((
+            "bob".to_owned(),
+            "trace:bob".to_owned(),
+            Some("fail".to_owned()),
+            route_limit,
+        ))
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn inject_matched_request_propagates_to_error_event_panic_fallback_timeout_and_404() {
+    type Observed = (Option<String>, Option<String>, BodyLimit);
+
+    let ctx = Context::new();
+    let cfg = ServerConfig {
+        request_timeout_ms: 80,
+        ..ServerConfig::default()
+    };
+    let server = Server::new_in_memory(&ctx, cfg).expect("in-memory server");
+
+    let error_event_seen: Arc<Mutex<Vec<Observed>>> = Arc::new(Mutex::new(Vec::new()));
+    let error_event_ref = Arc::clone(&error_event_seen);
+    ctx.events()
+        .on_cascade_async::<ServerErrorEvent, _>(
+            move |payload, next| {
+                let slot = Arc::clone(&error_event_ref);
+                Box::pin(async move {
+                    let param = payload.req.param("id").map(str::to_owned);
+                    let params_get = payload.req.params().get("id").map(str::to_owned);
+                    let limit = payload.req.body_limit();
+                    slot.lock().unwrap().push((param, params_get, limit));
+                    next().await
+                })
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    type NotFoundObserved = (bool, Option<String>, BodyLimit);
+    let not_found_seen: Arc<Mutex<Option<NotFoundObserved>>> = Arc::new(Mutex::new(None));
+    let not_found_ref = Arc::clone(&not_found_seen);
+    server
+        .set_not_found_handler(&ctx, move |req, _res| {
+            let slot = Arc::clone(&not_found_ref);
+            Box::pin(async move {
+                *slot.lock().unwrap() = Some((
+                    req.params().named.is_empty(),
+                    req.param("id").map(str::to_owned),
+                    req.body_limit(),
+                ));
+                Ok(Some(HttpResponseData::text(404, "not-found")))
+            })
+        })
+        .unwrap();
+
+    // 1. Route whose handler returns Err and has no on_error hook -> ServerErrorEvent.
+    let err_limit = BodyLimit::Bytes(2048);
+    server
+        .get(
+            &ctx,
+            "/items/:id/fail",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async { Err(HttpError::new(502, Some("upstream failed")).into()) })
+            }),
+            RouteOptions::new().with_body_limit(err_limit),
+        )
+        .unwrap();
+
+    // 2. Route whose on_error hook panics -> state.handle_error fallback with matched request.
+    let panic_limit = BodyLimit::Bytes(8192);
+    let panic_on_error_seen: Arc<Mutex<Option<Observed>>> = Arc::new(Mutex::new(None));
+    let panic_on_error_ref = Arc::clone(&panic_on_error_seen);
+    let panic_hooks = RouteHooks::new().on_error(move |_err, req, _res| {
+        let slot = Arc::clone(&panic_on_error_ref);
+        Box::pin(async move {
+            *slot.lock().unwrap() = Some((
+                req.param("id").map(str::to_owned),
+                req.params().get("id").map(str::to_owned),
+                req.body_limit(),
+            ));
+            panic!("on_error boom");
+        })
+    });
+    server
+        .register_http_with_hooks(
+            &ctx,
+            "get",
+            "/items/:id/panic-hook",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async { Err(HttpError::new(400, Some("trigger hook")).into()) })
+            }),
+            RouteOptions::new().with_body_limit(panic_limit),
+            panic_hooks,
+        )
+        .unwrap();
+
+    // 3. Route that times out -> pipeline.rs calls res.reset() + handle_request_error -> ServerErrorEvent.
+    let timeout_limit = BodyLimit::Bytes(16384);
+    server
+        .get(
+            &ctx,
+            "/items/:id/slow",
+            Arc::new(|_req, _res, _next| {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    Ok(Some(HttpResponseData::text(200, "too-late")))
+                })
+            }),
+            RouteOptions::new().with_body_limit(timeout_limit),
+        )
+        .unwrap();
+
+    // Verify ServerErrorEvent receives matched param, params, and per-route body_limit.
+    let fail_resp = server.inject(InjectRequest::get("/items/42/fail")).await;
+    assert_eq!(fail_resp.status(), 502);
+    assert_eq!(
+        *error_event_seen.lock().unwrap(),
+        vec![(Some("42".to_owned()), Some("42".to_owned()), err_limit)]
+    );
+
+    // Verify on_error panic fallback returns 500 and observed matched request before panicking.
+    let panic_resp = server
+        .inject(InjectRequest::get("/items/77/panic-hook"))
+        .await;
+    assert_eq!(panic_resp.status(), 500);
+    assert_eq!(
+        *panic_on_error_seen.lock().unwrap(),
+        Some((Some("77".to_owned()), Some("77".to_owned()), panic_limit))
+    );
+
+    // Verify request timeout preserves matched request across res.reset() into ServerErrorEvent.
+    let timeout_resp = server.inject(InjectRequest::get("/items/99/slow")).await;
+    assert_eq!(timeout_resp.status(), 504);
+    assert_eq!(
+        *error_event_seen.lock().unwrap(),
+        vec![
+            (Some("42".to_owned()), Some("42".to_owned()), err_limit),
+            (Some("99".to_owned()), Some("99".to_owned()), timeout_limit),
+        ]
+    );
+
+    // Verify unmatched 404 request falls back to original request with empty params and default body_limit.
+    let nf_resp = server
+        .inject(InjectRequest::get("/no-such-route/123"))
+        .await;
+    assert_eq!(nf_resp.status(), 404);
+    assert_eq!(nf_resp.text(), "not-found");
+    assert_eq!(
+        *not_found_seen.lock().unwrap(),
+        Some((true, None, BodyLimit::Bytes(DEFAULT_BODY_LIMIT)))
     );
 
     ctx.fiber().dispose().await.unwrap();

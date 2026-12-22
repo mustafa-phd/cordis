@@ -16,6 +16,8 @@ use crate::sse::{SseKeepAlive, SseStream};
 
 use super::headers::{HeaderValues, Headers};
 #[cfg(not(target_arch = "wasm32"))]
+use super::request::Request;
+#[cfg(not(target_arch = "wasm32"))]
 use super::stream::BoxChunkStream;
 use super::stream::{BoxByteStream, TeeBodyStream};
 
@@ -55,6 +57,8 @@ struct ResponseInner {
     matched_route: Option<Arc<RouteDescriptor>>,
     #[cfg(not(target_arch = "wasm32"))]
     matched_hooks: Option<Arc<crate::server::CompiledHooks>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    matched_request: Option<Request>,
 }
 
 fn validate_redirect_target(status: u16, location: &str) -> Result<(), ServerError> {
@@ -212,6 +216,8 @@ impl Response {
                 matched_route: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 matched_hooks: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                matched_request: None,
             })),
         }
     }
@@ -236,6 +242,18 @@ impl Response {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn matched_hooks(&self) -> Option<Arc<crate::server::CompiledHooks>> {
         lock(&self.inner).matched_hooks.clone()
+    }
+
+    /// Records the last matched [`Request`] handle (with route parameters and per-route body limit).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_matched_request(&self, req: Request) {
+        lock(&self.inner).matched_request = Some(req);
+    }
+
+    /// Takes and clears the last matched [`Request`] handle, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_matched_request(&self) -> Option<Request> {
+        lock(&self.inner).matched_request.take()
     }
 
     /// Merges a per-route [`CompressionOptions`] override onto this response.
@@ -692,6 +710,10 @@ impl Response {
         let headers = std::mem::take(&mut guard.headers);
         let body = std::mem::replace(&mut guard.body, ResponseBody::Empty);
         let compression = guard.compression.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            guard.matched_request = None;
+        }
         (status, status_text, headers, body, compression)
     }
 }
