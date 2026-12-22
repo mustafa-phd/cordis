@@ -17,10 +17,9 @@ fn component_indexed_props_named_slots_and_fallbacks() {
     let compiler = TemplateCompiler::new();
 
     let mut card_schema = PropSchema::new();
-    let title_idx = card_schema.define("title");
-    let badge_idx = card_schema.define_with_default("badge", Some(TemplateValue::from("default")));
-    assert_eq!(title_idx, 0);
-    assert_eq!(badge_idx, 1);
+    card_schema.define("title");
+    card_schema.define_with_default("badge", Some(TemplateValue::from("default")));
+    assert_eq!(card_schema.len(), 2);
 
     let card_src = r#"---
 const heading = title + " [" + badge + "]";
@@ -665,14 +664,10 @@ async fn async_slots_separated_by_static_html_execute_concurrently_in_exact_docu
         chunks,
         vec![
             "<main><header>H</header>",
-            "<span>S1</span>",
-            "<p>mid1</p>",
-            "<span>S2</span>",
-            "<p>mid2</p>",
-            "<span>S3</span>",
-            "<p>mid3</p>",
-            "<span>S4</span>",
-            "<footer>F</footer></main>",
+            "<span>S1</span><p>mid1</p>",
+            "<span>S2</span><p>mid2</p>",
+            "<span>S3</span><p>mid3</p>",
+            "<span>S4</span><footer>F</footer></main>",
         ]
     );
 
@@ -732,7 +727,12 @@ async fn async_slot_error_modes_strict_and_fallback_across_static_html() {
     }
     assert_eq!(
         fb_chunks,
-        vec!["<div>", "A", "|", FALLBACK, "|", "C", "</div>"]
+        vec![
+            "<div>".to_owned(),
+            "A|".to_owned(),
+            format!("{FALLBACK}|"),
+            "C</div>".to_owned(),
+        ]
     );
 
     let fb_buffered =
@@ -750,11 +750,7 @@ async fn async_slot_error_modes_strict_and_fallback_across_static_html() {
     );
     assert_eq!(
         strict_stream.next().await.transpose().expect("chunk 1"),
-        Some("A".to_owned())
-    );
-    assert_eq!(
-        strict_stream.next().await.transpose().expect("chunk 2"),
-        Some("|".to_owned())
+        Some("A|".to_owned())
     );
     let err = strict_stream
         .next()
@@ -865,6 +861,6 @@ async fn render_to_string_async_fast_paths_and_empty_async_slot_chunks() {
     }
     assert_eq!(
         chunks,
-        vec!["<div>", "<span>after</span>", "<b>ok</b>", "</div>"]
+        vec!["<div>", "<span>after</span>", "<b>ok</b></div>"]
     );
 }

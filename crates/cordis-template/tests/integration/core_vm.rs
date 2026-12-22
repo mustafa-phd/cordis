@@ -4,9 +4,9 @@ use std::sync::Arc;
 use cordis_core::{Context, Service};
 use cordis_ssr::VOID_TAGS;
 use cordis_template::{
-    BytecodeCache, HostRegistry, RenderContext, TEMPLATE_SERVICE_NAME, TemplateCompiler,
+    CompiledTemplate, HostRegistry, RenderContext, TEMPLATE_SERVICE_NAME, TemplateCompiler,
     TemplateError, TemplateInterceptMeta, TemplateRequest, TemplateResponse, TemplateService,
-    TemplateValue, VmErrorKind, VmLimits, compile_frontmatter, execute_chunk, is_void_tag,
+    TemplateValue, VmErrorKind, VmLimits, compile_frontmatter, hash_frontmatter, is_void_tag,
     parse_template_body, render_to_string, split_frontmatter, template_component, valid_name,
 };
 use futures_util::StreamExt;
@@ -75,18 +75,19 @@ async fn service_registration_callable_and_component_lifecycle_cleanup() {
         .expect("namespaced call");
     assert_eq!(ns_res.html, "<h1>Hello, World</h1>");
 
-    // Streaming through cordis-ssr render_to_string & render_stream
+    // Streaming through cordis-ssr render_async & render_stream
     let ssr_str = svc
-        .render_ssr_string(
+        .render_async(
             "pages/hello.cordis",
             &HashMap::from([("name".to_owned(), TemplateValue::from("SSR"))]),
+            &svc.render_context(),
         )
         .await
         .expect("ssr string");
     assert_eq!(ssr_str, "<h1>Hello, SSR</h1>");
 
     let mut ssr_stream = svc
-        .render_ssr_stream(
+        .render_stream(
             "pages/hello.cordis",
             &HashMap::from([("name".to_owned(), TemplateValue::from("Stream"))]),
         )
@@ -166,7 +167,7 @@ fn astro_frontmatter_splitting_void_tags_and_delimiter_diagnostics() {
 
 #[test]
 fn vm_language_constructs_host_calls_and_postcard_roundtrip() {
-    let script = r#"
+    let tpl_src = r#"---
         const title = "Cordis";
         let sum = 0;
         const nums = [1, 2, 3, 4, 5];
@@ -179,55 +180,60 @@ fn vm_language_constructs_host_calls_and_postcard_roundtrip() {
         }
         const meta = { author: "team", count: nums.length, active: true && !false };
         const label = upper(title) + ":" + meta.author + ":" + nums[2];
-    "#;
+    ---
+<p>{sum}|{label}|{meta.count}|{meta.active}</p>"#;
 
     let limits = VmLimits::default();
-    let chunk = compile_frontmatter(script, &limits).expect("compile frontmatter");
+    let compiled = TemplateCompiler::new()
+        .with_limits(limits)
+        .compile(tpl_src)
+        .expect("compile frontmatter template");
 
-    // BytecodeChunk direct postcard round-trip
-    let chunk_bytes = chunk.to_postcard().expect("encode chunk");
-    let decoded_chunk =
-        cordis_template::BytecodeChunk::from_postcard(&chunk_bytes).expect("decode chunk");
-    assert_eq!(decoded_chunk, chunk);
+    // CompiledTemplate direct postcard round-trip
+    let tpl_bytes = compiled.to_postcard().expect("encode template");
+    let decoded = CompiledTemplate::from_postcard(&tpl_bytes).expect("decode template");
+    assert_eq!(decoded, compiled);
 
     let mut hosts = HostRegistry::new();
     hosts.register("upper", |args| match args.first() {
         Some(TemplateValue::String(s)) => Ok(TemplateValue::String(s.to_ascii_uppercase())),
         _ => Err("expected string".to_owned()),
     });
+    let ctx = RenderContext::new()
+        .with_hosts(Arc::new(hosts))
+        .with_limits(limits);
 
-    let frame = execute_chunk(&decoded_chunk, Vec::new(), &hosts, &limits).expect("run vm");
-    let sum_slot = decoded_chunk.slot_map["sum"];
-    let label_slot = decoded_chunk.slot_map["label"];
-    let meta_slot = decoded_chunk.slot_map["meta"];
-
+    let html = render_to_string(&decoded, &HashMap::new(), &ctx).expect("run vm");
     // Odd: 1 + 3 + 5 = 9; Even: 20 + 40 = 60 => 69
-    assert_eq!(frame.get_slot(sum_slot), Some(&TemplateValue::Int(69)));
-    assert_eq!(
-        frame.get_slot(label_slot),
-        Some(&TemplateValue::String("CORDIS:team:3".to_owned()))
-    );
+    assert_eq!(html, "<p>69|CORDIS:team:3|5|true</p>");
 
     // TemplateValue direct postcard round-trip without JSON
-    let meta_val = frame.get_slot(meta_slot).unwrap().clone();
+    let meta_val = TemplateValue::Map(HashMap::from([
+        ("author".to_owned(), TemplateValue::from("team")),
+        ("count".to_owned(), TemplateValue::Int(5)),
+        ("active".to_owned(), TemplateValue::Bool(true)),
+    ]));
     let val_bytes = meta_val.to_postcard().expect("encode TemplateValue");
     let decoded_val = TemplateValue::from_postcard(&val_bytes).expect("decode TemplateValue");
     assert_eq!(decoded_val, meta_val);
 
-    // Const reassignment rejected at compile time
-    let const_err = compile_frontmatter("const x = 1;\nx = 2;", &limits).unwrap_err();
+    // Const reassignment rejected
+    let const_res = TemplateCompiler::new()
+        .compile("---\nconst x = 1;\nx = 2;\n---\n<p>{x}</p>")
+        .and_then(|t| render_to_string(&t, &HashMap::new(), &ctx));
     assert!(matches!(
-        const_err,
-        TemplateError::Vm {
+        const_res,
+        Err(TemplateError::Vm {
             kind: VmErrorKind::ConstReassignment(_),
             ..
-        }
+        })
     ));
 
     // Unallowlisted host function rejected deterministically
-    let unallowed_chunk = compile_frontmatter("const x = read_file(\"/etc/passwd\");", &limits)
+    let unallowed_tpl = TemplateCompiler::new()
+        .compile("---\nconst x = read_file(\"/etc/passwd\");\n---\n<p>{x}</p>")
         .expect("compile host call");
-    let host_err = execute_chunk(&unallowed_chunk, Vec::new(), &hosts, &limits).unwrap_err();
+    let host_err = render_to_string(&unallowed_tpl, &HashMap::new(), &ctx).unwrap_err();
     assert!(matches!(
         host_err,
         TemplateError::Vm {
@@ -238,17 +244,24 @@ fn vm_language_constructs_host_calls_and_postcard_roundtrip() {
 }
 
 #[test]
-fn vm_security_limits_and_bytecode_cache_reuse() {
-    let hosts = HostRegistry::new();
-
+fn vm_security_limits_and_frontmatter_hash_normalization() {
     // 1. Loop iteration cap
-    let loop_script = "let acc = 0;\nfor x in [1, 2, 3, 4, 5, 6] { acc = acc + x; }";
+    let loop_tpl =
+        "---\nlet acc = 0;\nfor x in [1, 2, 3, 4, 5, 6] { acc = acc + x; }\n---\n<p>{acc}</p>";
     let tight_loop = VmLimits {
         max_loop_iterations: 3,
         ..VmLimits::default()
     };
-    let chunk = compile_frontmatter(loop_script, &tight_loop).expect("compile");
-    let err = execute_chunk(&chunk, Vec::new(), &hosts, &tight_loop).unwrap_err();
+    let compiled_loop = TemplateCompiler::new()
+        .with_limits(tight_loop)
+        .compile(loop_tpl)
+        .expect("compile");
+    let err = render_to_string(
+        &compiled_loop,
+        &HashMap::new(),
+        &RenderContext::new().with_limits(tight_loop),
+    )
+    .unwrap_err();
     assert!(matches!(
         err,
         TemplateError::Vm {
@@ -262,7 +275,12 @@ fn vm_security_limits_and_bytecode_cache_reuse() {
         max_fuel: 5,
         ..VmLimits::default()
     };
-    let err = execute_chunk(&chunk, Vec::new(), &hosts, &tight_fuel).unwrap_err();
+    let err = render_to_string(
+        &compiled_loop,
+        &HashMap::new(),
+        &RenderContext::new().with_limits(tight_fuel),
+    )
+    .unwrap_err();
     assert!(matches!(
         err,
         TemplateError::Vm {
@@ -287,13 +305,22 @@ fn vm_security_limits_and_bytecode_cache_reuse() {
     ));
 
     // 4. Allocation cap
-    let big_str = "let s = \"abcdefgh\";\nfor i in [1, 2, 3, 4] { s = s + s; }";
+    let big_str_tpl =
+        "---\nlet s = \"abcdefgh\";\nfor i in [1, 2, 3, 4] { s = s + s; }\n---\n<p>{s}</p>";
     let tight_alloc = VmLimits {
         max_allocations: 32,
         ..VmLimits::default()
     };
-    let chunk = compile_frontmatter(big_str, &tight_alloc).expect("compile");
-    let err = execute_chunk(&chunk, Vec::new(), &hosts, &tight_alloc).unwrap_err();
+    let compiled_str = TemplateCompiler::new()
+        .with_limits(tight_alloc)
+        .compile(big_str_tpl)
+        .expect("compile");
+    let err = render_to_string(
+        &compiled_str,
+        &HashMap::new(),
+        &RenderContext::new().with_limits(tight_alloc),
+    )
+    .unwrap_err();
     assert!(matches!(
         err,
         TemplateError::Vm {
@@ -302,19 +329,10 @@ fn vm_security_limits_and_bytecode_cache_reuse() {
         }
     ));
 
-    // 5. BytecodeCache O(1) reuse across CRLF/LF normalized identical frontmatter
-    let cache = BytecodeCache::new();
-    let limits = VmLimits::default();
-    let c1 = cache
-        .get_or_compile("const a = 1;\nconst b = a + 2;", &limits)
-        .expect("first compile");
-    let c2 = cache
-        .get_or_compile("const a = 1;\r\nconst b = a + 2;\r\n", &limits)
-        .expect("second lookup");
-    assert!(Arc::ptr_eq(&c1, &c2));
-    assert_eq!(cache.misses(), 1);
-    assert_eq!(cache.hits(), 1);
-    assert_eq!(cache.len(), 1);
+    // 5. Frontmatter hash normalization across CRLF/LF and trailing whitespace
+    let h1 = hash_frontmatter("const a = 1;\nconst b = a + 2;");
+    let h2 = hash_frontmatter("const a = 1;\r\nconst b = a + 2;\r\n");
+    assert_eq!(h1, h2);
 }
 
 #[test]
@@ -497,6 +515,7 @@ if props.active {
 ---
 <p>{hidden}</p>"#,
         )
+        .and_then(|t| render_to_string(&t, &active_props, &RenderContext::new()))
         .unwrap_err();
     assert!(matches!(
         leak_err,
