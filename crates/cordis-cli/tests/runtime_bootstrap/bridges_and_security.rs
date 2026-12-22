@@ -3,7 +3,7 @@ use std::time::Duration;
 use cordis_cli::{NativeRuntime, WorkerConfig};
 use cordis_core::FiberState;
 use cordis_logger::LoggerService;
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 
 use crate::harness::{TempWorkspace, build_live_server_route_wasm, build_static_rpc_calling_wasm};
 
@@ -91,8 +91,8 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     std::fs::write(&config_path, "[]\n").unwrap();
 
     // 1. Plugin calling `logger#log` over postcard.
-    let v1_log_req = cordis_wasm_host::LogRpcRequest {
-        level: cordis_wasm_host::LogRpcLevel::Info,
+    let v1_log_req = cordis_package_wasm::LogRpcRequest {
+        level: cordis_package_wasm::LogRpcLevel::Info,
         target: "wasm-test".to_owned(),
         message: "hello-from-wasm-v1".to_owned(),
         fields: Vec::new(),
@@ -100,7 +100,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     std::fs::write(
         &log_plugin,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_LOGGER,
+            cordis_package_wasm::SERVICE_LOGGER,
             "log",
             &encode_postcard(&v1_log_req).unwrap(),
         ),
@@ -132,13 +132,13 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
 
     // 2. Plugin calling `env#get` for `PATH` (always present in process env):
     //    empty `env_allow` must deny access (return None), while explicit `env_allow` permits it.
-    let env_req = cordis_wasm_host::EnvGetRequest {
+    let env_req = cordis_package_wasm::EnvGetRequest {
         key: "PATH".to_owned(),
     };
     std::fs::write(
         &env_plugin,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_ENV,
+            cordis_package_wasm::SERVICE_ENV,
             "get",
             &encode_postcard(&env_req).unwrap(),
         ),
@@ -191,7 +191,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     );
 
     // Providing BOTH manifest `allowed_env: ["PATH"]` AND host `env_allow: ["PATH"]` succeeds.
-    let env_manifest = cordis_wasm_host::WasmPluginManifest::new("env-caller")
+    let env_manifest = cordis_package_wasm::WasmPluginManifest::new("env-caller")
         .with_inject(vec!["env".to_owned()])
         .with_allowed_env(vec!["PATH".to_owned()]);
     let env_manifest_path = ws.path().join("env_caller.manifest.json");
@@ -214,7 +214,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     let rt_allowed = NativeRuntime::boot(&allowed_env_cfg, &logger)
         .await
         .expect("env caller should boot with explicit manifest allowed_env and host env_allow");
-    let allowed_resp: cordis_wasm_host::EnvGetResponse = rt_allowed.preloaded_plugins()[0]
+    let allowed_resp: cordis_package_wasm::EnvGetResponse = rt_allowed.preloaded_plugins()[0]
         .observer
         .latest_handle()
         .unwrap()
@@ -251,8 +251,8 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     );
 
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let v2_log_req = cordis_wasm_host::LogRpcRequest {
-        level: cordis_wasm_host::LogRpcLevel::Info,
+    let v2_log_req = cordis_package_wasm::LogRpcRequest {
+        level: cordis_package_wasm::LogRpcLevel::Info,
         target: "wasm-test".to_owned(),
         message: "hello-from-wasm-v2-reloaded".to_owned(),
         fields: Vec::new(),
@@ -260,7 +260,7 @@ async fn wasm_rpc_bridges_enforce_capabilities_env_allowlist_and_preserve_inject
     std::fs::write(
         &log_plugin,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_LOGGER,
+            cordis_package_wasm::SERVICE_LOGGER,
             "log",
             &encode_postcard(&v2_log_req).unwrap(),
         ),
@@ -299,14 +299,14 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     )
     .unwrap();
 
-    let head_req = cordis_wasm_host::RegisterHeadHookRequest {
+    let head_req = cordis_package_wasm::RegisterHeadHookRequest {
         event_name: "ssr:head".to_owned(),
         priority: 10,
     };
     std::fs::write(
         &ssr_wasm,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_SSR,
+            cordis_package_wasm::SERVICE_SSR,
             "register_head_hook",
             &encode_postcard(&head_req).unwrap(),
         ),
@@ -316,7 +316,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     std::fs::write(
         &pm_wasm,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_PACKAGE_MANAGER,
+            cordis_package_wasm::SERVICE_PACKAGE_MANAGER,
             "agent",
             &encode_postcard(&()).unwrap(),
         ),
@@ -441,7 +441,9 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     // 2. Verify SSR head hook was registered on the live SsrBridge.
     let ssr_bridge = runtime
         .ctx()
-        .get_named::<cordis_wasm_host::SsrBridge>(cordis_cli::builtin_registry::SSR_BRIDGE_SERVICE)
+        .get_named::<cordis_package_wasm::SsrBridge>(
+            cordis_cli::builtin_registry::SSR_BRIDGE_SERVICE,
+        )
         .expect("@cordisjs/ssr should provide SsrBridge");
     assert!(
         !ssr_bridge.hooks().is_empty(),
@@ -450,7 +452,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
 
     // 3. Verify bounded http_client_rpc_service preserves duplicate headers AND enforces max_payload_bytes.
     let http_dup_wasm = ws.path().join("http_dup.wasm");
-    let dup_req = cordis_wasm_host::HttpRpcRequest {
+    let dup_req = cordis_package_wasm::HttpRpcRequest {
         method: "GET".to_owned(),
         url: format!("{base_url}/echo-headers"),
         headers: vec![
@@ -463,7 +465,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     std::fs::write(
         &http_dup_wasm,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_HTTP,
+            cordis_package_wasm::SERVICE_HTTP,
             "request",
             &encode_postcard(&dup_req).unwrap(),
         ),
@@ -471,7 +473,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     .unwrap();
 
     let http_big_wasm = ws.path().join("http_big.wasm");
-    let big_req = cordis_wasm_host::HttpRpcRequest {
+    let big_req = cordis_package_wasm::HttpRpcRequest {
         method: "GET".to_owned(),
         url: format!("{base_url}/big"),
         headers: Vec::new(),
@@ -481,7 +483,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     std::fs::write(
         &http_big_wasm,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_HTTP,
+            cordis_package_wasm::SERVICE_HTTP,
             "request",
             &encode_postcard(&big_req).unwrap(),
         ),
@@ -516,7 +518,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     // 3b. Even with `allowed_outbound_hosts` matching 127.0.0.1, NativeRuntime's default
     //     WasmHttpPolicy must deny loopback targets (SSRF protection).
     let loopback_host = base_url.trim_start_matches("http://").to_owned();
-    let dup_manifest = cordis_wasm_host::WasmPluginManifest::new("http-dup")
+    let dup_manifest = cordis_package_wasm::WasmPluginManifest::new("http-dup")
         .with_inject(vec!["http".to_owned()])
         .with_allowed_outbound_hosts(vec![loopback_host.clone()]);
     let dup_manifest_path = ws.path().join("http_dup.manifest.json");
@@ -562,7 +564,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     let dup_rt = NativeRuntime::boot(&dup_ws_cfg, &logger)
         .await
         .expect("http_dup should succeed with allow_loopback_http and allowed_outbound_hosts");
-    let dup_resp: cordis_wasm_host::HttpRpcResponse = dup_rt.preloaded_plugins()[0]
+    let dup_resp: cordis_package_wasm::HttpRpcResponse = dup_rt.preloaded_plugins()[0]
         .observer
         .latest_handle()
         .unwrap()
@@ -577,10 +579,10 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     dup_rt.shutdown(None).await;
 
     // Run http_big with a tiny max_payload_bytes manifest (256 bytes) against 4096-byte response -> must fail!
-    let tiny_manifest = cordis_wasm_host::WasmPluginManifest::new("http-big")
+    let tiny_manifest = cordis_package_wasm::WasmPluginManifest::new("http-big")
         .with_inject(vec!["http".to_owned()])
         .with_allowed_outbound_hosts(vec![loopback_host])
-        .with_limits(cordis_wasm_host::WasmManifestLimits {
+        .with_limits(cordis_package_wasm::WasmManifestLimits {
             max_payload_bytes: Some(256),
             ..Default::default()
         });
@@ -617,7 +619,7 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
-    use cordis_wasm_host::encode_postcard;
+    use cordis_package_wasm::encode_postcard;
 
     let ws = TempWorkspace::new("http-ssrf-policy");
     std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
@@ -627,7 +629,7 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
 
     // 1. Reject `file://` scheme (local file read attempt).
     let file_wasm = ws.path().join("file_probe.wasm");
-    let file_req = cordis_wasm_host::HttpRpcRequest {
+    let file_req = cordis_package_wasm::HttpRpcRequest {
         method: "GET".to_owned(),
         url: "file:///etc/passwd".to_owned(),
         headers: Vec::new(),
@@ -637,7 +639,7 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
     std::fs::write(
         &file_wasm,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_HTTP,
+            cordis_package_wasm::SERVICE_HTTP,
             "request",
             &encode_postcard(&file_req).unwrap(),
         ),
@@ -665,7 +667,7 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
 
     // 2. Reject cloud metadata link-local IP (169.254.169.254) even if listed in allowed_outbound_hosts.
     let meta_wasm = ws.path().join("meta_probe.wasm");
-    let meta_req = cordis_wasm_host::HttpRpcRequest {
+    let meta_req = cordis_package_wasm::HttpRpcRequest {
         method: "GET".to_owned(),
         url: "http://169.254.169.254/latest/meta-data/".to_owned(),
         headers: Vec::new(),
@@ -675,13 +677,13 @@ async fn wasm_http_bridge_blocks_file_scheme_and_metadata_ssrf() {
     std::fs::write(
         &meta_wasm,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_HTTP,
+            cordis_package_wasm::SERVICE_HTTP,
             "request",
             &encode_postcard(&meta_req).unwrap(),
         ),
     )
     .unwrap();
-    let meta_manifest = cordis_wasm_host::WasmPluginManifest::new("meta-probe")
+    let meta_manifest = cordis_package_wasm::WasmPluginManifest::new("meta-probe")
         .with_inject(vec!["http".to_owned()])
         .with_allowed_outbound_hosts(vec!["169.254.169.254".to_owned()]);
     std::fs::write(
@@ -1059,7 +1061,7 @@ async fn preloaded_wasm_server_route_mounts_after_declarative_server_starts_and_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preloaded_wasm_http_uses_declarative_http_client_and_honors_allow_loopback() {
     use crate::harness::build_on_event_rpc_calling_wasm;
-    use cordis_wasm_host::{HttpRpcRequest, HttpRpcResponse, decode_postcard};
+    use cordis_package_wasm::{HttpRpcRequest, HttpRpcResponse, decode_postcard};
 
     // 1. Start a local loopback target server that echoes the `x-declarative-client` header.
     let target_ctx = cordis_core::Context::new();
@@ -1099,10 +1101,10 @@ async fn preloaded_wasm_http_uses_declarative_http_client_and_honors_allow_loopb
     let wasm_path = ws.path().join("http_caller.wasm");
     std::fs::write(
         &wasm_path,
-        build_on_event_rpc_calling_wasm(cordis_wasm_host::SERVICE_HTTP, "request"),
+        build_on_event_rpc_calling_wasm(cordis_package_wasm::SERVICE_HTTP, "request"),
     )
     .unwrap();
-    let manifest = cordis_wasm_host::WasmPluginManifest::new("http-caller")
+    let manifest = cordis_package_wasm::WasmPluginManifest::new("http-caller")
         .with_inject(vec!["http".to_owned()])
         .with_allowed_outbound_hosts(vec![loopback_host]);
     std::fs::write(
@@ -1232,7 +1234,7 @@ async fn preloaded_wasm_http_uses_declarative_http_client_and_honors_allow_loopb
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_http_bridge_allow_loopback_still_blocks_private_and_metadata_ips() {
     use crate::harness::build_on_event_rpc_calling_wasm;
-    use cordis_wasm_host::{HttpRpcRequest, HttpRpcResponse, decode_postcard};
+    use cordis_package_wasm::{HttpRpcRequest, HttpRpcResponse, decode_postcard};
 
     // Start a local loopback target server to confirm 127.0.0.1 succeeds when allowed.
     let target_ctx = cordis_core::Context::new();
@@ -1264,12 +1266,12 @@ async fn wasm_http_bridge_allow_loopback_still_blocks_private_and_metadata_ips()
     std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
     std::fs::write(
         ws.path().join("http_caller.wasm"),
-        build_on_event_rpc_calling_wasm(cordis_wasm_host::SERVICE_HTTP, "request"),
+        build_on_event_rpc_calling_wasm(cordis_package_wasm::SERVICE_HTTP, "request"),
     )
     .unwrap();
     // Explicitly allowlist loopback, RFC 1918 private, and cloud metadata hosts in the manifest
     // so only SSRF IP policy governs whether each request is permitted.
-    let manifest = cordis_wasm_host::WasmPluginManifest::new("http-loopback-ssrf-caller")
+    let manifest = cordis_package_wasm::WasmPluginManifest::new("http-loopback-ssrf-caller")
         .with_inject(vec!["http".to_owned()])
         .with_allowed_outbound_hosts(vec![
             loopback_host,
@@ -1363,7 +1365,7 @@ async fn wasm_http_bridge_allow_loopback_still_blocks_private_and_metadata_ips()
 async fn wasm_logger_bridge_enforces_host_attribution_and_forwards_structured_fields() {
     use crate::harness::build_on_event_rpc_calling_wasm;
     use cordis_logger::{LogValue, LoggerType};
-    use cordis_wasm_host::{LogRpcLevel, LogRpcRequest, SERVICE_LOGGER, WasmPluginManifest};
+    use cordis_package_wasm::{LogRpcLevel, LogRpcRequest, SERVICE_LOGGER, WasmPluginManifest};
 
     let ws = TempWorkspace::new("cli-logger-attribution");
     std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
@@ -1475,7 +1477,7 @@ async fn wasm_logger_bridge_enforces_host_attribution_and_forwards_structured_fi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_kv_bridge_enforces_allowed_kv_stores_and_persists_entries() {
     use crate::harness::build_on_event_rpc_calling_wasm;
-    use cordis_wasm_host::{
+    use cordis_package_wasm::{
         KvGetRequest, KvGetResponse, KvSetRequest, SERVICE_KV, WasmPluginManifest, decode_postcard,
     };
 
@@ -1607,7 +1609,7 @@ async fn wasm_kv_bridge_enforces_allowed_kv_stores_and_persists_entries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_variables_bridge_enforces_allowed_variables_with_env_map_and_process_env() {
     use crate::harness::build_on_event_rpc_calling_wasm;
-    use cordis_wasm_host::{
+    use cordis_package_wasm::{
         SERVICE_VARIABLES, ServerRouteRegistry, VariableGetRequest, VariableGetResponse,
         WasmPluginManifest, decode_postcard,
     };
@@ -1754,13 +1756,13 @@ async fn wasm_variables_bridge_enforces_allowed_variables_with_env_map_and_proce
         Some("staging")
     );
     let kv_svc = direct_ctx
-        .get_named::<cordis_wasm_host::WasmRpcService>(cordis_wasm_host::SERVICE_KV)
+        .get_named::<cordis_package_wasm::WasmRpcService>(cordis_package_wasm::SERVICE_KV)
         .expect("SERVICE_KV should be registered on ctx");
     kv_svc
         .call_with_context(
-            &cordis_wasm_host::WasmRpcCallerContext::host(),
+            &cordis_package_wasm::WasmRpcCallerContext::host(),
             "set",
-            encode_postcard(&cordis_wasm_host::KvSetRequest {
+            encode_postcard(&cordis_package_wasm::KvSetRequest {
                 store: "inspect".to_owned(),
                 key: "k".to_owned(),
                 value: b"v".to_vec(),
@@ -1773,11 +1775,11 @@ async fn wasm_variables_bridge_enforces_allowed_variables_with_env_map_and_proce
 
     bridges.variables_store().set("RUNTIME_VAR", "live");
     let vars_svc = direct_ctx
-        .get_named::<cordis_wasm_host::WasmRpcService>(SERVICE_VARIABLES)
+        .get_named::<cordis_package_wasm::WasmRpcService>(SERVICE_VARIABLES)
         .expect("SERVICE_VARIABLES should be registered on ctx");
     let live_bytes = vars_svc
         .call_with_context(
-            &cordis_wasm_host::WasmRpcCallerContext::host(),
+            &cordis_package_wasm::WasmRpcCallerContext::host(),
             "get",
             encode_postcard(&VariableGetRequest {
                 key: "RUNTIME_VAR".to_owned(),

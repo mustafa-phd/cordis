@@ -7,7 +7,7 @@ use cordis_cli::{
     build_all_plugins, matches_source_watch_path, resolve_plugin_builds, source_watch_filter,
 };
 use cordis_fs::CompiledWatchFilter;
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 use serde::{Deserialize, Serialize};
 
 static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(1);

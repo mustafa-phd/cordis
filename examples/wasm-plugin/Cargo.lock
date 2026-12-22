@@ -42,13 +42,13 @@ dependencies = [
 name = "cordis-example-wasm-plugin"
 version = "0.1.0"
 dependencies = [
- "cordis-guest",
+ "cordis-package-sdk",
  "postcard",
  "serde",
 ]
 
 [[package]]
-name = "cordis-guest"
+name = "cordis-package-sdk"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.15.5",

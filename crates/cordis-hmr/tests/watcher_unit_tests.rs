@@ -12,7 +12,7 @@ use cordis_fs::{
 };
 use cordis_hmr::protocol::{HmrConfig, ReloadErrorPhase, ReloadEvent};
 use cordis_hmr::watcher::{WasmHmr, canonicalize_best_effort};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPolicy,
     WasmTrustStore,
 };

@@ -42,6 +42,11 @@ cargo test --locked --workspace --all-targets
 cargo test --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --doc
 cargo test --locked --workspace --all-features --doc
+cargo fmt --manifest-path examples/cordis-package-sdk/Cargo.toml -- --check
+cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --target wasm32-wasip2 -- -D warnings
+cargo test --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --all-targets
 cargo fmt --manifest-path examples/wasm-plugin/Cargo.toml -- --check
 cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
@@ -52,7 +57,7 @@ cargo test --locked --manifest-path examples/rust-server/Cargo.toml --all-target
 cargo fmt --manifest-path examples/wasmtime-plugin/Cargo.toml -- --check
 cargo clippy --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
-cargo fmt --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml -- --check
-cargo clippy --locked --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml --all-targets -- -D warnings
-cargo clippy --locked --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml --target wasm32-wasip2 -- -D warnings
+cargo fmt --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml -- --check
+cargo clippy --locked --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml --target wasm32-wasip2 -- -D warnings
 ```

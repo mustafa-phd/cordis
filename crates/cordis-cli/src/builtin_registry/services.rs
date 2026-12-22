@@ -16,6 +16,13 @@ use cordis_include::ComponentMap;
 use cordis_logger::Logger;
 #[cfg(feature = "package-manager")]
 use cordis_package_manager::{PackageManager, PackageManagerConfig};
+#[cfg(feature = "package-manager")]
+use cordis_package_wasm::{SERVICE_PACKAGE_MANAGER, package_manager_rpc_service};
+#[cfg(feature = "server")]
+use cordis_package_wasm::{SERVICE_SERVER, WasmHttpBridge, server_rpc_service};
+#[cfg(feature = "ssr")]
+use cordis_package_wasm::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
+use cordis_package_wasm::{ServerRouteRegistry, WasmPluginLoader};
 #[cfg(feature = "server")]
 use cordis_server::{
     Server,
@@ -32,13 +39,6 @@ use cordis_ssr::RenderHead;
 use cordis_template::{TemplateConfig, TemplateService};
 #[cfg(feature = "timer")]
 use cordis_timer::TimerService;
-#[cfg(feature = "package-manager")]
-use cordis_wasm_host::{SERVICE_PACKAGE_MANAGER, package_manager_rpc_service};
-#[cfg(feature = "server")]
-use cordis_wasm_host::{SERVICE_SERVER, WasmHttpBridge, server_rpc_service};
-#[cfg(feature = "ssr")]
-use cordis_wasm_host::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
-use cordis_wasm_host::{ServerRouteRegistry, WasmPluginLoader};
 use url::Url;
 
 #[cfg(any(feature = "server", feature = "hmr", feature = "package-manager"))]
@@ -516,7 +516,7 @@ fn register_server_components(
                 })?;
 
             if ctx
-                .get_named::<cordis_wasm_host::WasmRpcService>(SERVICE_SERVER)
+                .get_named::<cordis_package_wasm::WasmRpcService>(SERVICE_SERVER)
                 .is_none()
             {
                 let rpc_svc = Arc::new(server_rpc_service(route_registry.clone()));

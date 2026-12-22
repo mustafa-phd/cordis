@@ -47,7 +47,7 @@ Run `cargo run -p create-cordis -- --help` for all options (`--template`, `--dry
 
 ## WASM Plugin Example (`examples/wasm-plugin`)
 
-[`examples/wasm-plugin`](./examples/wasm-plugin) demonstrates a minimal WebAssembly Component Model (`cordis:plugin@0.1.0`) Cordis plugin using `cordis-guest`, `serde`, and binary `postcard` with zero JSON wire serialization and zero `regex`:
+[`examples/wasm-plugin`](./examples/wasm-plugin) demonstrates a minimal WebAssembly Component Model (`cordis:plugin@0.1.0`) Cordis plugin using `cordis-package-sdk`, `serde`, and binary `postcard` with zero JSON wire serialization and zero `regex`:
 
 ```bash
 # Run native unit tests

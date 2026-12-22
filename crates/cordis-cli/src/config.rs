@@ -1,7 +1,7 @@
 use std::fmt;
 
+use cordis_package_wasm::{WasmResourceProfile, find_forbidden_native_extension, is_wasm_path};
 use cordis_spec::{ConfigValue, GROUP_NAME};
-use cordis_wasm_host::{WasmResourceProfile, find_forbidden_native_extension, is_wasm_path};
 use serde::{Deserialize, Serialize};
 
 /// Exit code emitted by a worker to request an immediate supervisor reload without backoff.
@@ -814,21 +814,21 @@ pub fn find_wasm_sidecar_manifest(wasm_path: &std::path::Path) -> Option<std::pa
     if alt.is_file() { Some(alt) } else { None }
 }
 
-/// Loads and validates a [`cordis_wasm_host::WasmPluginManifest`] from disk.
+/// Loads and validates a [`cordis_package_wasm::WasmPluginManifest`] from disk.
 ///
 /// Uses binary `postcard` decoding by default; uses `sonic-rs` only when an explicit
 /// `.json` manifest file path is supplied.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_wasm_manifest_file(
     path: &std::path::Path,
-) -> Result<cordis_wasm_host::WasmPluginManifest, String> {
+) -> Result<cordis_package_wasm::WasmPluginManifest, String> {
     let bytes = std::fs::read(path)
         .map_err(|err| format!("failed to read wasm manifest {}: {err}", path.display()))?;
     let is_json = path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-    let manifest: cordis_wasm_host::WasmPluginManifest = if is_json {
+    let manifest: cordis_package_wasm::WasmPluginManifest = if is_json {
         sonic_rs::from_slice(&bytes).map_err(|err| {
             format!(
                 "failed to parse JSON wasm manifest {}: {err}",
@@ -836,7 +836,7 @@ pub fn load_wasm_manifest_file(
             )
         })?
     } else {
-        cordis_wasm_host::decode_postcard(&bytes).map_err(|err| {
+        cordis_package_wasm::decode_postcard(&bytes).map_err(|err| {
             format!(
                 "failed to decode postcard wasm manifest {}: {err}",
                 path.display()

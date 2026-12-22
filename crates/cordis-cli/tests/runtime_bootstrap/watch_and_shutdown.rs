@@ -3,13 +3,13 @@ use std::time::Duration;
 use cordis_cli::{NativeRuntime, WorkerConfig};
 use cordis_core::FiberState;
 use cordis_logger::LoggerService;
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 
 use crate::harness::{BuildMeta, TempWorkspace, build_config_echo_wasm, build_static_wasm};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_dir_watcher_refcounting_and_parallel_wasm_reloads() {
-    use cordis_wasm_host::encode_postcard;
+    use cordis_package_wasm::encode_postcard;
 
     #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
     struct RevPayload {

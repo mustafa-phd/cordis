@@ -276,7 +276,7 @@ retry:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation() {
-    use cordis_wasm_host::encode_postcard;
+    use cordis_package_wasm::encode_postcard;
     use std::collections::BTreeMap;
 
     let ws = TempWorkspace::new("explicit-env-isolation");
@@ -290,20 +290,20 @@ async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation(
     );
 
     let plugin_a_wasm = ws.path().join("plugin_a.wasm");
-    let req_a = cordis_wasm_host::EnvGetRequest {
+    let req_a = cordis_package_wasm::EnvGetRequest {
         key: key_a.to_owned(),
     };
     std::fs::write(
         &plugin_a_wasm,
         build_static_rpc_calling_wasm(
-            cordis_wasm_host::SERVICE_ENV,
+            cordis_package_wasm::SERVICE_ENV,
             "get",
             &encode_postcard(&req_a).unwrap(),
         ),
     )
     .unwrap();
 
-    let manifest_a = cordis_wasm_host::WasmPluginManifest::new("plugin-a")
+    let manifest_a = cordis_package_wasm::WasmPluginManifest::new("plugin-a")
         .with_inject(vec!["env".to_owned()])
         .with_allowed_env(vec![key_a.to_owned()]);
     std::fs::write(
@@ -312,7 +312,7 @@ async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation(
     )
     .unwrap();
 
-    let manifest_b = cordis_wasm_host::WasmPluginManifest::new("plugin-b")
+    let manifest_b = cordis_package_wasm::WasmPluginManifest::new("plugin-b")
         .with_inject(vec!["env".to_owned()])
         .with_allowed_env(vec![key_b.to_owned()]);
     std::fs::write(
@@ -342,7 +342,7 @@ async fn explicit_env_map_and_per_plugin_env_isolation_without_process_mutation(
     let rt_a = NativeRuntime::boot_with_options(&cfg_a, &logger, Some(&env_map), &[])
         .await
         .expect("plugin A should read key_a from explicit env_map");
-    let resp_a: cordis_wasm_host::EnvGetResponse = rt_a.preloaded_plugins()[0]
+    let resp_a: cordis_package_wasm::EnvGetResponse = rt_a.preloaded_plugins()[0]
         .observer
         .latest_handle()
         .unwrap()

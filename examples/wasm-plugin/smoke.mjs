@@ -33,7 +33,7 @@ function hasRustTarget(target) {
     .includes(target)
 }
 
-// 1. Run native Rust unit tests (including cordis_guest::testing::TestHarness lifecycle tests).
+// 1. Run native Rust unit tests (including cordis_package_sdk::testing::TestHarness lifecycle tests).
 run('cargo', ['test', '--locked', '--manifest-path', manifestPath, '--all-targets'])
 
 // 2. Build the WebAssembly component for wasm32-wasip2 when installed (fall back to wasm32-unknown-unknown).

@@ -14,7 +14,7 @@ use cordis_fs::{Fs, FsProvider, MountGuard, PathInput, WatchFilter, WatchOptions
 use cordis_hmr::WasmHmr;
 use cordis_include::{Include, IncludeConfig};
 use cordis_logger::Logger;
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     ServerRouteRegistry, WasmFsScope, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
     WasmPluginObserver, WasmTrustPolicy,
 };
@@ -153,7 +153,7 @@ impl NativeRuntime {
 
     /// Boots the native Cordis runtime with an optional explicit environment map (avoiding
     /// process-global `std::env` mutation) and optional in-memory ML-DSA-65 public keys injected
-    /// into the session [`cordis_wasm_host::WasmTrustStore`] (e.g. for ephemeral dev signing).
+    /// into the session [`cordis_package_wasm::WasmTrustStore`] (e.g. for ephemeral dev signing).
     pub async fn boot_with_options(
         config: &WorkerConfig,
         logger: &Logger,
@@ -286,7 +286,7 @@ impl NativeRuntime {
             idx: usize,
             specifier: String,
             manifest: Arc<WasmPluginManifest>,
-            outcome: Result<(PathBuf, cordis_wasm_host::CompiledWasmPlugin), IpcError>,
+            outcome: Result<(PathBuf, cordis_package_wasm::CompiledWasmPlugin), IpcError>,
         }
 
         let concurrency = boot_concurrency();
@@ -305,7 +305,7 @@ impl NativeRuntime {
                                 format!("failed to compile --wasm plugin {specifier:?}: {err}");
                             if matches!(
                                 &err,
-                                cordis_wasm_host::WasmHostError::Io { source, .. }
+                                cordis_package_wasm::WasmHostError::Io { source, .. }
                                     if source.kind() == std::io::ErrorKind::NotFound
                             ) || is_not_found_message(&err.to_string().to_ascii_lowercase())
                             {

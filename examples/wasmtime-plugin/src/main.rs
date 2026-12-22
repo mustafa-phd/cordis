@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cordis_core::integrity::{MlDsa65Keypair, MlDsa65PublicKey};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmSignatureEnvelope,
     decode_postcard, encode_postcard,
 };
@@ -47,7 +47,7 @@ fn resolve_guest_target_dir(guest_dir: &Path, cargo_target_dir: Option<&OsStr>) 
 }
 
 /// Resolves (and compiles if needed) the `wasm32-wasip2` Component Model binary
-/// from `examples/wasm-plugin` (`cordis-guest`, zero inline WAT).
+/// from `examples/wasm-plugin` (`cordis-package-sdk`, zero inline WAT).
 fn resolve_compiled_plugin_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
     if let Ok(explicit) = std::env::var("CORDIS_WASM_PLUGIN_PATH") {
         let path = PathBuf::from(explicit);
@@ -331,7 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_strict_ml_dsa_65_verification_policy() {
-        use cordis_wasm_host::{WasmHostError, WasmTrustPolicy};
+        use cordis_package_wasm::{WasmHostError, WasmTrustPolicy};
 
         let wasm_path = resolve_compiled_plugin_wasm().unwrap();
         let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();

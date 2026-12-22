@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Minimal WebAssembly Component Model Cordis plugin (`cordis:plugin@0.1.0`)
-//! using `cordis-guest` and binary `postcard` framing (zero JSON, zero `regex`).
+//! using `cordis-package-sdk` and binary `postcard` framing (zero JSON, zero `regex`).
 
-use cordis_guest::prelude::*;
+use cordis_package_sdk::prelude::*;
 
 /// Plugin configuration decoded from `postcard` bytes during `lifecycle.init`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +65,7 @@ plugin!(PluginConfig, apply);
 
 #[cfg(test)]
 mod tests {
-    use cordis_guest::testing::TestHarness;
+    use cordis_package_sdk::testing::TestHarness;
 
     use super::*;
 

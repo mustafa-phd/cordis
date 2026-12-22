@@ -1,8 +1,8 @@
-# Rust WebAssembly Component Model Plugin Example (`cordis-guest`)
+# Rust WebAssembly Component Model Plugin Example (`cordis-package-sdk`)
 
-A minimal, standalone Rust `1.100.1` WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-guest`, `serde`, and compact binary `postcard` (zero JSON wire serialization, zero `regex`).
+A minimal, standalone Rust `1.100.1` WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-package-sdk`, `serde`, and compact binary `postcard` (zero JSON wire serialization, zero `regex`).
 
-Cordis enforces a **WASM-only plugin policy**: plugins compile to WebAssembly Component Model (`.wasm`) artifacts loaded by `cordis-wasm-host` (Wasmtime) and exchange typed binary `postcard` payloads.
+Cordis enforces a **WASM-only plugin policy**: plugins compile to WebAssembly Component Model (`.wasm`) artifacts loaded by `cordis-package-wasm` (Wasmtime) and exchange typed binary `postcard` payloads.
 
 ## Prerequisites
 
@@ -10,7 +10,7 @@ Cordis enforces a **WASM-only plugin policy**: plugins compile to WebAssembly Co
 
 ## Build and Test
 
-Run native Rust unit tests (including `cordis_guest::testing::TestHarness` lifecycle round-trip tests):
+Run native Rust unit tests (including `cordis_package_sdk::testing::TestHarness` lifecycle round-trip tests):
 
 ```bash
 cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets

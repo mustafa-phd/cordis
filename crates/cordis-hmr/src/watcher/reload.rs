@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_core::{Component, Fiber, FiberSnapshot};
-use cordis_wasm_host::{CompiledWasmPlugin, WasmPluginObserver};
+use cordis_package_wasm::{CompiledWasmPlugin, WasmPluginObserver};
 use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
 

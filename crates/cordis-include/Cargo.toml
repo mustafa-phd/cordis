@@ -11,7 +11,7 @@ repository.workspace = true
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 cordis-spec = { path = "../cordis-spec" }
-cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
+cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 futures-util = { workspace = true }
 postcard = { workspace = true }
 saphyr-parser = { workspace = true }

@@ -267,6 +267,6 @@ impl RouteDescriptor {
     }
 }
 
-pub use cordis_guest::services::server::{
+pub use cordis_package_sdk::services::server::{
     HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
 };

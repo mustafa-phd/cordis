@@ -9,7 +9,7 @@ use cordis_fs::{PathInput, WatchOptions};
 use cordis_hmr::{ReloadEvent, WasmHmr};
 use cordis_include::Include;
 use cordis_logger::Logger;
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSignatureEnvelope,
 };
 use futures_util::future::join_all;

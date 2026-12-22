@@ -6,7 +6,7 @@ use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_fs::{Fs, FsProvider, PathInput, WatchFilter};
 use cordis_hmr::{HmrConfig, ReloadErrorPhase, ReloadEvent, WasmHmr, encode_postcard};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
     WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore,
 };
@@ -394,7 +394,7 @@ async fn shared_dir_watcher_reloads_only_edited_plugin_or_sidecar() {
     );
 
     // Editing `three.wasm.sig` sidecar must route to and reload only `three.wasm`.
-    let sig_c = cordis_wasm_host::WasmSignatureEnvelope::sidecar_path_for(&canonicals[2]);
+    let sig_c = cordis_package_wasm::WasmSignatureEnvelope::sidecar_path_for(&canonicals[2]);
     std::fs::write(&sig_c, b"sidecar-touch").unwrap();
     let sidecar_ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await

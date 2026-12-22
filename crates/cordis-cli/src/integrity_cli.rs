@@ -10,7 +10,7 @@ use cordis_core::integrity::{
     Blake3Hash, IntegrityLedger, LedgerCheckpoint, MlDsa65Keypair, MlDsa65PublicKey,
     MlDsa65SecretKey,
 };
-use cordis_wasm_host::{WasmSignatureEnvelope, WasmTrustStore};
+use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};

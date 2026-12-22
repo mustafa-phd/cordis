@@ -15,9 +15,9 @@ pub struct TemplateFile {
 }
 
 /// Canonical `cordis:plugin@0.1.0` WIT contract embedded at compile time from
-/// `crates/cordis-wasm-host/wit/cordis-plugin.wit` so scaffolded templates stay in sync.
+/// `crates/cordis-package-wasm/wit/cordis-plugin.wit` so scaffolded templates stay in sync.
 pub const CANONICAL_CORDIS_PLUGIN_WIT: &str =
-    include_str!("../../../cordis-wasm-host/wit/cordis-plugin.wit");
+    include_str!("../../../cordis-package-wasm/wit/cordis-plugin.wit");
 
 /// Built-in offline starter templates bundled into `create-cordis`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +77,7 @@ impl BuiltinTemplate {
                 "Cordis Rust app (cordis-core, cordis-server, ntex, tokio, serde, futures-util, postcard)"
             }
             Self::WasmPlugin => {
-                "Cordis Rust WASM Component Model plugin (cordis:plugin@0.1.0, cordis-guest, wasm32-wasip2, postcard)"
+                "Cordis Rust WASM Component Model plugin (cordis:plugin@0.1.0, cordis-package-sdk, wasm32-wasip2, postcard)"
             }
             Self::WasmPluginC => {
                 "Cordis C WASM Component Model plugin (cordis:plugin@0.1.0, wit-bindgen, wasi-sdk, postcard)"

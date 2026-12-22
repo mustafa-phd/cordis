@@ -126,8 +126,8 @@ npx cordis ./cordis.yml
 For full runnable starter projects in this repository, see:
 
 - [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) — Primary native Rust `1.100.1` (edition `2024`) HTTP server built on `cordis-server` (`ntex` + `tokio`) with fiber-scoped routes and binary `postcard` RPC.
-- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.100.1` (edition `2024`) WASM Component Model plugin targeting `wasm32-wasip2` with `cordis-guest` and binary `postcard`.
-- [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Standalone Wasmtime Component Model plugin host (`cordis-wasm-host`) implementing `cordis:plugin@0.1.0` over binary `postcard`.
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.100.1` (edition `2024`) WASM Component Model plugin targeting `wasm32-wasip2` with `cordis-package-sdk` and binary `postcard`.
+- [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Standalone Wasmtime Component Model plugin host (`cordis-package-wasm`) implementing `cordis:plugin@0.1.0` over binary `postcard`.
 - [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api) — Legacy Node.js `@cordisjs/server` HTTP API example with `cordis.yml`, route component, and ephemeral-port smoke test.
 
 ## Next Steps
@@ -137,5 +137,5 @@ For full runnable starter projects in this repository, see:
 - [HTTP Server](./essentials/http-server.md): build HTTP and WebSocket routes with native Rust `cordis-server` (`examples/rust-server`) or the legacy Node.js `@cordisjs/server` (`examples/http-api`).
 - [CLI Reference](./essentials/cli.md): exact usage for `npx cordis ./cordis.yml` and `@cordisjs/cli-cordis` (`run --watch --inspect --log-level --daemon`).
 - [Fiber](./advanced/fiber.md): explore fiber lifecycle states, dynamic configuration updates, and graceful shutdown.
-- [Rust & WASM Plugins](./advanced/rust-wasm-plugins.md): author WASM-only Rust `1.100.1` plugins with `cordis-guest`, binary `postcard`, and `cordis-wasm-host`.
+- [Rust & WASM Plugins](./advanced/rust-wasm-plugins.md): author WASM-only Rust `1.100.1` plugins with `cordis-package-sdk`, binary `postcard`, and `cordis-package-wasm`.
 - [API Reference](../reference/cordis/index.md): browse the reference documentation for `Context`, `Fiber`, `Component`, `Service`, and `EventEmitter`.

@@ -53,7 +53,7 @@ impl Include {
                 components,
                 expr_evaluator,
                 None,
-                cordis_wasm_host::WasmResourceProfile::Minimal,
+                cordis_package_wasm::WasmResourceProfile::Minimal,
             )
             .await
         }
@@ -63,7 +63,7 @@ impl Include {
         }
     }
 
-    /// Start a new [`Include`] instance with an explicit [`cordis_wasm_host::WasmPluginLoader`]
+    /// Start a new [`Include`] instance with an explicit [`cordis_package_wasm::WasmPluginLoader`]
     /// and optional WASM `!!js` expression evaluator.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn start_with_wasm_loader(
@@ -71,7 +71,7 @@ impl Include {
         fs: Fs,
         config: IncludeConfig,
         components: ComponentMap,
-        wasm_loader: cordis_wasm_host::WasmPluginLoader,
+        wasm_loader: cordis_package_wasm::WasmPluginLoader,
         expr_evaluator: Option<WasmExprEvaluator>,
     ) -> Result<Self, IncludeError> {
         Self::start_internal(
@@ -81,21 +81,21 @@ impl Include {
             components,
             expr_evaluator,
             Some(wasm_loader),
-            cordis_wasm_host::WasmResourceProfile::Minimal,
+            cordis_package_wasm::WasmResourceProfile::Minimal,
         )
         .await
     }
 
     /// Start a new [`Include`] instance configured with a host
-    /// [`cordis_wasm_host::WasmResourceProfile`] shared across manifest validation and lazy
-    /// [`cordis_wasm_host::WasmPluginLoader`] startup.
+    /// [`cordis_package_wasm::WasmResourceProfile`] shared across manifest validation and lazy
+    /// [`cordis_package_wasm::WasmPluginLoader`] startup.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn start_with_wasm_profile(
         ctx: Context,
         fs: Fs,
         config: IncludeConfig,
         components: ComponentMap,
-        wasm_profile: cordis_wasm_host::WasmResourceProfile,
+        wasm_profile: cordis_package_wasm::WasmResourceProfile,
         expr_evaluator: Option<WasmExprEvaluator>,
     ) -> Result<Self, IncludeError> {
         Self::start_internal(
@@ -116,8 +116,10 @@ impl Include {
         config: IncludeConfig,
         components: ComponentMap,
         expr_evaluator: Option<WasmExprEvaluator>,
-        #[cfg(not(target_arch = "wasm32"))] wasm_loader: Option<cordis_wasm_host::WasmPluginLoader>,
-        #[cfg(not(target_arch = "wasm32"))] wasm_profile: cordis_wasm_host::WasmResourceProfile,
+        #[cfg(not(target_arch = "wasm32"))] wasm_loader: Option<
+            cordis_package_wasm::WasmPluginLoader,
+        >,
+        #[cfg(not(target_arch = "wasm32"))] wasm_profile: cordis_package_wasm::WasmResourceProfile,
     ) -> Result<Self, IncludeError> {
         let url = fs.resolve(PathInput::from(config.path.as_str()))?;
         let format = ConfigFormat::from_url(&url)?;

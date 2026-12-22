@@ -7,7 +7,7 @@ Offline Rust and WASM CLI scaffolder for Cordis applications and plugins.
 - `#![forbid(unsafe_code)]`, zero `regex` dependencies, and zero network/npm dependencies.
 - Built-in compile-time offline starter templates (each with a runnable `cordis.yml` for `cordis check`, `cordis doctor`, and `cordis run`):
   - `rust-app` (default): Rust `1.100.1` application using `ntex`, `tokio`, `serde`, `futures-util`, and `postcard`.
-  - `wasm-plugin`: Rust Wasmtime WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) using `cordis-guest`, `serde`, and binary `postcard` targeting `wasm32-wasip2`.
+  - `wasm-plugin`: Rust Wasmtime WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) using `cordis-package-sdk`, `serde`, and binary `postcard` targeting `wasm32-wasip2`.
   - `wasm-plugin-c`: C WASI Preview 2 Component Model plugin (`cordis:plugin@0.1.0`) using `wit-bindgen`, `wasi-sdk`, and binary `postcard`.
   - `wasm-plugin-go`: Go WASI Preview 2 Component Model plugin (`cordis:plugin@0.1.0`) using TinyGo (`-target=wasip2`) and binary `postcard`.
   - `wasm-plugin-python`: Python WASI Preview 2 Component Model plugin (`cordis:plugin@0.1.0`) using `componentize-py` and binary `postcard`.

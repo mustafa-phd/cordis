@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cordis_core::integrity::MlDsa65SecretKey;
-use cordis_wasm_host::{WasmPluginManifest, WasmSignatureEnvelope, encode_postcard};
+use cordis_package_wasm::{WasmPluginManifest, WasmSignatureEnvelope, encode_postcard};
 use futures_util::stream::{self, StreamExt};
 use tokio::process::Command;
 

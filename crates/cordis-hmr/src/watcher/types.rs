@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cordis_core::integrity::{Blake3Hash, IntegrityLedger, blake3_hash};
 use cordis_core::{Component, Context, Inject};
 use cordis_fs::Watcher;
-use cordis_wasm_host::{WasmPluginLoader, WasmPluginManifest, WasmPluginObserver};
+use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmPluginObserver};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 

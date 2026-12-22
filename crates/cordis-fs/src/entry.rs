@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub use cordis_guest::fs::{DirEntry, EntryType, Stats};
+pub use cordis_package_sdk::fs::{DirEntry, EntryType, Stats};
 
 /// Options for [`crate::Fs::stat`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

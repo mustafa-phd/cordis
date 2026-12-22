@@ -15,7 +15,7 @@ use cordis_cli::{
 };
 use cordis_include::parse_yaml;
 use cordis_logger::LoggerService;
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 
 use crate::cli_and_config::args;
 use crate::native_build::{RevPayload, TempDir, build_static_component_wasm};
@@ -597,9 +597,9 @@ fn wit_command_exports_exact_embedded_contract() {
         })
     );
 
-    // Exact match against `crates/cordis-wasm-host/wit/cordis-plugin.wit`
-    let host_wit_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-wasm-host/wit/cordis-plugin.wit");
+    // Exact match against `crates/cordis-package-wasm/wit/cordis-plugin.wit`
+    let host_wit_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../cordis-package-wasm/wit/cordis-plugin.wit");
     let expected = std::fs::read_to_string(&host_wit_path).expect("read host WIT file");
     assert_eq!(CORDIS_PLUGIN_WIT, expected);
 

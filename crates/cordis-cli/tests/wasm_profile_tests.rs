@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_cli::{ArgvInput, CliAction, NativeRuntime, WorkerConfig, build_cli};
 use cordis_logger::LoggerService;
-use cordis_wasm_host::{WasmResourceLimits, WasmResourceProfile, decode_postcard, encode_postcard};
+use cordis_package_wasm::{
+    WasmResourceLimits, WasmResourceProfile, decode_postcard, encode_postcard,
+};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 

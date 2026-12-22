@@ -8,7 +8,7 @@ use cordis_hmr::{
     POSTCARD_CONTENT_TYPE, ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr,
     decode_postcard, decode_postcard_frame,
 };
-use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
+use cordis_package_wasm::{WasmPluginLoader, WasmTrustPolicy};
 use ntex::http::StatusCode;
 use ntex::http::body::{Body, MessageBody, ResponseBody};
 use ntex::util::Bytes;

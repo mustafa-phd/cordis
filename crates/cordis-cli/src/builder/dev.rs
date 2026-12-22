@@ -492,7 +492,7 @@ impl Drop for DevWatchCoordinator {
 /// - When neither `--allow-unsigned-wasm`, `--sign-key`, nor `--trust-key` is provided,
 ///   generates an ephemeral in-memory [`MlDsa65Keypair`], logs a concise notice, and returns
 ///   its secret key for build signing plus its public key for injection into the session
-///   [`cordis_wasm_host::WasmTrustStore`].
+///   [`cordis_package_wasm::WasmTrustStore`].
 pub fn resolve_dev_signing_session(
     options: &DevOptions,
     logger: &Logger,

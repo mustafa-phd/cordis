@@ -133,7 +133,7 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
     let wasm_desc = BuiltinTemplate::WasmPlugin.description();
     for token in [
         "cordis:plugin@0.1.0",
-        "cordis-guest",
+        "cordis-package-sdk",
         "wasm32-wasip2",
         "postcard",
     ] {
@@ -224,7 +224,7 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
         assert_eq!(
             wit_file.contents,
             CANONICAL_CORDIS_PLUGIN_WIT,
-            "{} wit/cordis-plugin.wit must match crates/cordis-wasm-host/wit/cordis-plugin.wit",
+            "{} wit/cordis-plugin.wit must match crates/cordis-package-wasm/wit/cordis-plugin.wit",
             tpl.name()
         );
 

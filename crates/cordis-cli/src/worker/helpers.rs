@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use cordis_core::Context;
-use cordis_wasm_host::WasmPluginManifest;
+use cordis_package_wasm::WasmPluginManifest;
 use futures_util::future::join_all;
 use url::Url;
 
