@@ -275,6 +275,11 @@ pub struct Include {
 }
 
 impl Include {
+    /// Replaces the environment snapshot used for `${VAR}` interpolation.
+    pub fn set_env(&self, env: Arc<HashMap<String, String>>) {
+        lock(&self.state.inner).engine.set_env(env);
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn watcher_handle(&self) -> Option<Arc<Watcher>> {

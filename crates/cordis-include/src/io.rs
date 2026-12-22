@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use cordis_core::lock::lock;
 use cordis_fs::{AccessMode, FsErrorCode, PathInput, VersionedText, WriteOptions};
-use cordis_spec::{ConfigValue, SpecHostBoundary as _, dump_json_array};
+use cordis_spec::{ConfigValue, PathSegment, SpecHostBoundary as _, dump_json_array};
 use futures_util::future::{join, join_all};
 
 use crate::engine::LoadReconcileError;
@@ -13,14 +14,40 @@ use crate::error::IncludeError;
 use crate::host::{ValidatedWasmBatch, prevalidate_wasm_actions_async_with_profile};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::interpolate::interpolate_env_items;
-use crate::journal::{Journal, apply_journal_with_ledger, merge_journal};
+use crate::interpolate::interpolate_env_map;
+use crate::journal::{
+    ChangeValue, Journal, apply_journal, apply_journal_with_ledger, merge_journal,
+};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::journal::{apply_journal, flatten_ref, reconcile_ref};
+use crate::journal::{flatten_ref, reconcile_ref};
 use crate::overlay::{overlay_layers_to_patches, parse_overlay_yaml};
 use crate::patch::apply_patches;
 use crate::state::{ConfigFormat, Include, IncludeInner, compute_composite_digest};
 use crate::tree::IncrementalOutcome;
 use crate::yaml::{dump_yaml_array, parse_yaml_with_offsets};
+
+pub(crate) fn interpolate_changes(
+    changes: &[(String, ChangeValue)],
+    env: &HashMap<String, String>,
+) -> Result<Vec<(String, ChangeValue)>, LoadReconcileError> {
+    let mut out = Vec::with_capacity(changes.len());
+    let mut issues = Vec::new();
+    for (key, value) in changes {
+        match value {
+            ChangeValue::Delete => out.push((key.clone(), ChangeValue::Delete)),
+            ChangeValue::Set(val) => {
+                let base_path = [PathSegment::Key(key.clone())];
+                let res = interpolate_env_map(val, env, &base_path);
+                issues.extend(res.issues);
+                out.push((key.clone(), ChangeValue::Set(res.value)));
+            }
+        }
+    }
+    if !issues.is_empty() {
+        return Err(LoadReconcileError::EnvInterpolation(issues));
+    }
+    Ok(out)
+}
 
 impl Include {
     pub(crate) async fn read_initial(
@@ -378,6 +405,15 @@ impl Include {
         if unchanged {
             if patched {
                 let mut inner = lock(&self.state.inner);
+                let mut candidate_tree = apply_patches(&routed_data, &routed_patches).data;
+                if !inner.engine.journal().is_empty() {
+                    let _ = apply_journal(&mut candidate_tree, inner.engine.journal(), |_, _| true);
+                }
+                if let Err(err) = inner.engine.interpolate_tree(&candidate_tree) {
+                    drop(inner);
+                    self.restore_journal(batch);
+                    return Err(err.into());
+                }
                 let split_at = inner.overlay_patches.len().min(routed_patches.len());
                 inner.overlay_patches = routed_patches[..split_at].to_vec();
                 inner.programmatic_patches = routed_patches[split_at..].to_vec();
@@ -398,6 +434,26 @@ impl Include {
                 }
             }
             return Ok(());
+        }
+
+        // Validate interpolation of the merged post-route tree before writing to disk
+        // so an unresolvable placeholder never corrupts the file or drops the journal batch.
+        {
+            let mut inner = lock(&self.state.inner);
+            let effective_patches = if patched {
+                routed_patches.as_slice()
+            } else {
+                inner.engine.patches()
+            };
+            let mut candidate_tree = apply_patches(&routed_data, effective_patches).data;
+            if !inner.engine.journal().is_empty() {
+                let _ = apply_journal(&mut candidate_tree, inner.engine.journal(), |_, _| true);
+            }
+            if let Err(err) = inner.engine.interpolate_tree(&candidate_tree) {
+                drop(inner);
+                self.restore_journal(batch);
+                return Err(err.into());
+            }
         }
 
         let text = self.dump_declarations(&routed_data)?;
@@ -444,12 +500,21 @@ impl Include {
                     warnings,
                     ..
                 } = &mut *inner;
-                let res = engine.commit_direct(
+                let res = match engine.commit_direct(
                     routed_data,
                     patched.then_some(routed_patches),
                     text.clone(),
                     host,
-                )?;
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let live_tree = host.group().config();
+                        active_tree.rebuild(Arc::new(live_tree));
+                        drop(inner);
+                        self.state.dirty_read.store(true, Ordering::SeqCst);
+                        return Err(err.into());
+                    }
+                };
                 if patched {
                     let next_patches = engine.patches();
                     let split_at = overlay_patches.len().min(next_patches.len());
