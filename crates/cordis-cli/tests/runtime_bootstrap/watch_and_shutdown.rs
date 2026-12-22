@@ -635,3 +635,188 @@ async fn panicked_wasm_reload_task_frees_concurrency_slot_for_waiting_plugin() {
 
     runtime.shutdown(None).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_reload_completes_under_repeated_select_cancellations() {
+    let ws = TempWorkspace::new("config-cancel-safe");
+    let plugins_dir = ws.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let plugin_a = plugins_dir.join("alpha.wasm");
+    let plugin_b = plugins_dir.join("beta.wasm");
+    for (path, tag) in [(&plugin_a, "alpha"), (&plugin_b, "beta")] {
+        std::fs::write(
+            path,
+            build_static_wasm(
+                &encode_postcard(&BuildMeta {
+                    tag: tag.to_owned(),
+                    rev: 1,
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    }
+
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, "[]\n").unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("config-cancel-safe");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot runtime");
+    assert_eq!(runtime.watched_wasm_count(), 0);
+    assert_eq!(runtime.watched_dir_count(), 0);
+
+    // Add two plugins in a shared directory while cancelling next_watch_event every 5ms
+    // (well below the 40ms WATCH_DEBOUNCE window).
+    std::fs::write(
+        &config_path,
+        "- id: alpha\n  name: ./plugins/alpha.wasm\n- id: beta\n  name: ./plugins/beta.wasm\n",
+    )
+    .unwrap();
+
+    let mut add_cancellations = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && runtime.watched_wasm_count() != 2 {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(5)) => {
+                add_cancellations += 1;
+            }
+        }
+    }
+    assert!(
+        add_cancellations > 0,
+        "expected repeated 5ms cancellations during config debounce/reload"
+    );
+    assert_eq!(runtime.watched_wasm_count(), 2);
+    assert_eq!(runtime.watched_dir_count(), 1);
+
+    // Remove all plugins while cancelling next_watch_event every 7ms.
+    std::fs::write(&config_path, "[]\n").unwrap();
+    let mut remove_cancellations = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && runtime.watched_wasm_count() > 0 {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(7)) => {
+                remove_cancellations += 1;
+            }
+        }
+    }
+    assert!(
+        remove_cancellations > 0,
+        "expected repeated 7ms cancellations during config removal debounce/reload"
+    );
+    assert_eq!(runtime.watched_wasm_count(), 0);
+    assert_eq!(runtime.watched_dir_count(), 0);
+
+    runtime.shutdown(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rapid_config_writes_coalesce_within_debounce_window() {
+    let ws = TempWorkspace::new("config-coalesce");
+    let plugins_dir = ws.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let plugin_a = plugins_dir.join("alpha.wasm");
+    let plugin_b = plugins_dir.join("beta.wasm");
+    let plugin_c = plugins_dir.join("gamma.wasm");
+    for (path, tag) in [
+        (&plugin_a, "alpha"),
+        (&plugin_b, "beta"),
+        (&plugin_c, "gamma"),
+    ] {
+        std::fs::write(
+            path,
+            build_static_wasm(
+                &encode_postcard(&BuildMeta {
+                    tag: tag.to_owned(),
+                    rev: 1,
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    }
+    let canon_a = std::fs::canonicalize(&plugin_a).unwrap();
+    let canon_b = std::fs::canonicalize(&plugin_b).unwrap();
+    let canon_c = std::fs::canonicalize(&plugin_c).unwrap();
+
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, "- id: alpha\n  name: ./plugins/alpha.wasm\n").unwrap();
+
+    let logger_svc = LoggerService::new();
+    logger_svc.set_buffer_size(64);
+    let logger = logger_svc.logger("config-coalesce");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot runtime");
+    assert_eq!(runtime.watched_wasm_count(), 1);
+    assert_eq!(runtime.watched_dir_count(), 1);
+    assert!(runtime.latest_wasm_observer(&canon_a).is_some());
+
+    // Issue 5 rapid back-to-back writes well inside the 40ms debounce window.
+    let rapid_configs = [
+        "- id: alpha\n  name: ./plugins/alpha.wasm\n- id: beta\n  name: ./plugins/beta.wasm\n",
+        "- id: beta\n  name: ./plugins/beta.wasm\n",
+        "- id: alpha\n  name: ./plugins/alpha.wasm\n- id: gamma\n  name: ./plugins/gamma.wasm\n",
+        "- id: alpha\n  name: ./plugins/alpha.wasm\n- id: beta\n  name: ./plugins/beta.wasm\n- id: gamma\n  name: ./plugins/gamma.wasm\n",
+        "- id: beta\n  name: ./plugins/beta.wasm\n- id: gamma\n  name: ./plugins/gamma.wasm\n",
+    ];
+    for contents in rapid_configs {
+        std::fs::write(&config_path, contents).unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && !(runtime.watched_wasm_count() == 2
+            && runtime.latest_wasm_observer(&canon_a).is_none()
+            && runtime.latest_wasm_observer(&canon_b).is_some()
+            && runtime.latest_wasm_observer(&canon_c).is_some())
+    {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+
+    assert_eq!(runtime.watched_wasm_count(), 2);
+    assert_eq!(runtime.watched_dir_count(), 1);
+    assert!(runtime.latest_wasm_observer(&canon_a).is_none());
+    assert!(runtime.latest_wasm_observer(&canon_b).is_some());
+    assert!(runtime.latest_wasm_observer(&canon_c).is_some());
+
+    let reload_logs = logger_svc
+        .buffer_snapshot()
+        .iter()
+        .filter(|msg| format!("{:?}", msg.args).contains("reloaded config"))
+        .count();
+    assert!(
+        (1..rapid_configs.len()).contains(&reload_logs),
+        "expected rapid writes to coalesce into fewer than {} reloads, got {reload_logs}",
+        rapid_configs.len()
+    );
+
+    runtime.shutdown(None).await;
+}
