@@ -637,6 +637,7 @@ impl Context {
     }
 
     /// Creates a new root [`Context`] configured with O(1) test-scoped service overrides.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new_for_testing(spawner: Option<Arc<dyn Spawner>>) -> Self {
         Self::create_with_services(spawner, Arc::new(ServiceRegistryInner::new_for_testing()))
     }

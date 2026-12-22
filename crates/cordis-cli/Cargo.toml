@@ -80,7 +80,7 @@ path = "tests/unit_tests/main.rs"
 required-features = ["runtime"]
 
 [dependencies]
-cordis-core = { path = "../cordis-core" }
+cordis-core = { path = "../cordis-core", features = ["pqc"] }
 cordis-env = { path = "../cordis-env", optional = true }
 cordis-include = { path = "../cordis-include", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }

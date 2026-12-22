@@ -14,7 +14,7 @@ socks = []
 [dependencies]
 bytes = { workspace = true }
 cordis-spec = { path = "../cordis-spec" }
-cordis-core = { path = "../cordis-core" }
+cordis-core = { path = "../cordis-core", features = ["integrity"] }
 cordis-fs = { path = "../cordis-fs" }
 futures-util = { workspace = true }
 memchr = { workspace = true }

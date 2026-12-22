@@ -6,6 +6,7 @@ use crate::fiber::{AbortSignal, Disposable, EffectOutput};
 use crate::lock::{FastHashMap, lock, read, write};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, join_all};
+#[cfg(feature = "raw-events")]
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
@@ -600,6 +601,7 @@ enum ErasedAsyncDispatchSlot<'a> {
         payload: Option<Arc<dyn Any + Send + Sync>>,
         event_name: &'a str,
     },
+    #[cfg(feature = "raw-events")]
     Raw {
         cb: Option<RawCallback>,
         bytes: Option<Arc<[u8]>>,
@@ -625,6 +627,7 @@ impl std::future::Future for ErasedAsyncDispatchSlot<'_> {
             } => poll_sync_slot(cb, payload, "sync listener for", event_name, |cb, p| {
                 cb(&*p)
             }),
+            #[cfg(feature = "raw-events")]
             Self::Raw {
                 cb,
                 bytes,
@@ -698,6 +701,7 @@ type MapAsyncCallback = Arc<
         + Sync,
 >;
 
+#[cfg(feature = "raw-events")]
 type RawCallback = Arc<dyn Fn(Arc<[u8]>) -> Result<(), CoreError> + Send + Sync>;
 
 type TypedSyncFn<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
@@ -758,6 +762,7 @@ enum HookCallback {
     CascadeAsyncWithSignal(AsyncCascadeSignalCallback),
     Map(MapCallback),
     MapAsync(MapAsyncCallback),
+    #[cfg(feature = "raw-events")]
     Raw(RawCallback),
 }
 
@@ -770,24 +775,30 @@ impl HookCallback {
             Self::CascadeAsync(_) | Self::CascadeAsyncWithSignal(_) => "cascade_async",
             Self::Map(_) => "map",
             Self::MapAsync(_) => "map_async",
+            #[cfg(feature = "raw-events")]
             Self::Raw(_) => "raw",
         }
     }
 
+    #[cfg(feature = "raw-events")]
     const fn is_raw(&self) -> bool {
         matches!(self, Self::Raw(_))
     }
 }
 
+#[cfg(feature = "raw-events")]
 type EventEncodeFn = fn(&dyn Any) -> Result<Vec<u8>, CoreError>;
+#[cfg(feature = "raw-events")]
 type EventDecodeFn = fn(&[u8]) -> Result<Arc<dyn Any + Send + Sync>, CoreError>;
 
+#[cfg(feature = "raw-events")]
 #[derive(Clone, Copy)]
 struct EventCodec {
     encode: EventEncodeFn,
     decode: EventDecodeFn,
 }
 
+#[cfg(feature = "raw-events")]
 fn encode_any_postcard<E>(payload: &dyn Any) -> Result<Vec<u8>, CoreError>
 where
     E: EventKey,
@@ -801,6 +812,7 @@ where
     })
 }
 
+#[cfg(feature = "raw-events")]
 fn decode_any_postcard<E>(bytes: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, CoreError>
 where
     E: EventKey,
@@ -847,7 +859,9 @@ struct HookEntry {
 #[derive(Clone)]
 struct HookSnapshot {
     entries: Arc<[Arc<HookEntry>]>,
+    #[cfg(feature = "raw-events")]
     raw_count: usize,
+    #[cfg(feature = "raw-events")]
     typed_count: usize,
 }
 
@@ -856,7 +870,9 @@ struct HookBucket {
     index: HashMap<u64, i64>,
     next_prepend_key: i64,
     next_append_key: i64,
+    #[cfg(feature = "raw-events")]
     raw_count: usize,
+    #[cfg(feature = "raw-events")]
     typed_count: usize,
     snapshot: Option<HookSnapshot>,
     typed_sync_fast: Option<((TypeId, TypeId), Arc<dyn Any + Send + Sync>)>,
@@ -872,7 +888,9 @@ impl HookBucket {
             index: HashMap::new(),
             next_prepend_key: -1,
             next_append_key: 1,
+            #[cfg(feature = "raw-events")]
             raw_count: 0,
+            #[cfg(feature = "raw-events")]
             typed_count: 0,
             snapshot: None,
             typed_sync_fast: None,
@@ -901,6 +919,7 @@ impl HookBucket {
             k
         };
         let id = entry.id;
+        #[cfg(feature = "raw-events")]
         if entry.callback.is_raw() {
             self.raw_count += 1;
         } else {
@@ -917,13 +936,17 @@ impl HookBucket {
 
     fn remove(&mut self, id: u64) -> bool {
         if let Some(key) = self.index.remove(&id) {
-            if let Some(entry) = self.entries.remove(&key) {
+            let removed_entry = self.entries.remove(&key);
+            #[cfg(feature = "raw-events")]
+            if let Some(entry) = removed_entry {
                 if entry.callback.is_raw() {
                     self.raw_count = self.raw_count.saturating_sub(1);
                 } else {
                     self.typed_count = self.typed_count.saturating_sub(1);
                 }
             }
+            #[cfg(not(feature = "raw-events"))]
+            let _ = removed_entry;
             self.snapshot = None;
             self.typed_sync_fast = None;
             self.typed_sync_snapshots.clear();
@@ -942,7 +965,9 @@ impl HookBucket {
         let entries: Arc<[Arc<HookEntry>]> = self.entries.values().cloned().collect();
         let snap = HookSnapshot {
             entries,
+            #[cfg(feature = "raw-events")]
             raw_count: self.raw_count,
+            #[cfg(feature = "raw-events")]
             typed_count: self.typed_count,
         };
         self.snapshot = Some(snap.clone());
@@ -952,6 +977,7 @@ impl HookBucket {
     fn try_get_or_build_typed_sync<P: 'static, O: 'static>(
         &mut self,
     ) -> Option<Arc<TypedSyncSnapshot<P, O>>> {
+        #[cfg(feature = "raw-events")]
         if self.raw_count > 0 {
             return None;
         }
@@ -999,6 +1025,7 @@ impl HookBucket {
     fn try_get_or_build_typed_async<P: 'static, O: 'static>(
         &mut self,
     ) -> Option<Arc<TypedAsyncSnapshot<P, O>>> {
+        #[cfg(feature = "raw-events")]
         if self.raw_count > 0 {
             return None;
         }
@@ -1091,6 +1118,7 @@ pub(crate) struct EventEmitterInner {
     label: Cow<'static, str>,
     total_hooks: AtomicUsize,
     hooks: RwLock<FastHashMap<String, HookBucket>>,
+    #[cfg(feature = "raw-events")]
     codecs: RwLock<HashMap<String, EventCodec>>,
 }
 
@@ -1100,6 +1128,7 @@ impl EventEmitterInner {
             label: label.into(),
             total_hooks: AtomicUsize::new(0),
             hooks: RwLock::new(FastHashMap::default()),
+            #[cfg(feature = "raw-events")]
             codecs: RwLock::new(HashMap::new()),
         }
     }
@@ -1109,6 +1138,7 @@ impl EventEmitterInner {
         self.total_hooks.load(Ordering::Acquire) > 0
     }
 
+    #[cfg(feature = "raw-events")]
     fn register_codec<E>(&self)
     where
         E: EventKey,
@@ -1123,10 +1153,12 @@ impl EventEmitterInner {
         );
     }
 
+    #[cfg(feature = "raw-events")]
     fn has_codec(&self, name: &str) -> bool {
         read(&self.codecs).contains_key(name)
     }
 
+    #[cfg(feature = "raw-events")]
     fn encode_for_raw(
         &self,
         name: &str,
@@ -1143,6 +1175,7 @@ impl EventEmitterInner {
         }
     }
 
+    #[cfg(feature = "raw-events")]
     fn decode_for_typed(
         &self,
         name: &str,
@@ -1236,6 +1269,7 @@ impl EventEmitterInner {
             {
                 return Some(Ok(typed));
             }
+            #[cfg(feature = "raw-events")]
             if bucket.raw_count > 0
                 && let Some(snap) = &bucket.snapshot
             {
@@ -1340,6 +1374,7 @@ impl EventEmitterInner {
         result
     }
 
+    #[cfg(feature = "raw-events")]
     #[inline]
     fn encode_raw_or_record<P: Any>(
         &self,
@@ -1357,6 +1392,7 @@ impl EventEmitterInner {
         }
     }
 
+    #[cfg(feature = "raw-events")]
     #[inline]
     fn decode_typed_or_record(
         &self,
@@ -1402,6 +1438,7 @@ impl EventEmitterInner {
                 }
             }
             Err(snap) => {
+                #[cfg(feature = "raw-events")]
                 let raw_bytes = self.encode_raw_or_record(E::NAME, &snap, payload, &mut errors);
                 for hook in snap.entries.iter() {
                     if !hook_matches(hook, source_filter, filter) {
@@ -1414,6 +1451,7 @@ impl EventEmitterInner {
                             });
                             record_counted_listener_result(&mut matched, &mut errors, res);
                         }
+                        #[cfg(feature = "raw-events")]
                         HookCallback::Raw(cb) => {
                             let Some(bytes) = raw_bytes.as_ref() else {
                                 continue;
@@ -1753,6 +1791,7 @@ impl EventEmitter {
     /// Registers a `postcard` binary codec for `E` so typed emits lazily bridge to
     /// [`EventEmitter::on_raw`] subscribers and [`EventEmitter::emit_raw`] /
     /// [`EventEmitter::emit_raw_async`] decode once for typed listeners.
+    #[cfg(feature = "raw-events")]
     pub fn register_codec<E>(&self)
     where
         E: EventKey,
@@ -1762,12 +1801,14 @@ impl EventEmitter {
     }
 
     /// Returns whether a binary `postcard` codec has been registered for `name`.
+    #[cfg(feature = "raw-events")]
     pub fn has_codec(&self, name: &str) -> bool {
         self.inner.has_codec(name)
     }
 
     /// Registers a raw `postcard` byte listener for topic `name`, removed automatically
     /// when the owner context's fiber unloads.
+    #[cfg(feature = "raw-events")]
     pub fn on_raw<F>(
         &self,
         name: &str,
@@ -1957,6 +1998,7 @@ impl EventEmitter {
             }
             Err(snap) => {
                 let mut futs: Vec<ErasedAsyncDispatchSlot<'_>> = Vec::new();
+                #[cfg(feature = "raw-events")]
                 let raw_bytes =
                     self.inner
                         .encode_raw_or_record(E::NAME, &snap, &*payload, &mut errors);
@@ -1993,6 +2035,7 @@ impl EventEmitter {
                                 },
                             );
                         }
+                        #[cfg(feature = "raw-events")]
                         HookCallback::Raw(cb) => {
                             let Some(bytes) = raw_bytes.as_ref().map(Arc::clone) else {
                                 continue;
@@ -2052,6 +2095,7 @@ impl EventEmitter {
             return Ok(());
         };
         let mut errors: Vec<String> = Vec::new();
+        #[cfg(feature = "raw-events")]
         let raw_bytes = self
             .inner
             .encode_raw_or_record(E::NAME, &snap, &*payload, &mut errors);
@@ -2070,6 +2114,7 @@ impl EventEmitter {
                     .await
                     .map(|_| ())
                 }
+                #[cfg(feature = "raw-events")]
                 HookCallback::Raw(cb) => {
                     let Some(bytes) = raw_bytes.as_ref() else {
                         continue;
@@ -2089,11 +2134,13 @@ impl EventEmitter {
     /// Dispatches a raw `postcard` payload synchronously to matching [`EventEmitter::on_raw`]
     /// listeners and, when a codec is registered for `name`, decodes once and delivers to
     /// matching synchronous typed listeners.
+    #[cfg(feature = "raw-events")]
     pub fn emit_raw(&self, name: &str, payload: Arc<[u8]>) -> Result<(), AggregateError> {
         self.emit_raw_filtered(name, None, None, payload)
     }
 
     /// Dispatches a raw `postcard` payload synchronously with optional source and custom filters.
+    #[cfg(feature = "raw-events")]
     pub fn emit_raw_filtered(
         &self,
         name: &str,
@@ -2130,6 +2177,7 @@ impl EventEmitter {
     /// Dispatches a raw `postcard` payload asynchronously to matching [`EventEmitter::on_raw`]
     /// listeners and, when a codec is registered for `name`, decodes once and delivers to both
     /// synchronous and asynchronous typed listeners.
+    #[cfg(feature = "raw-events")]
     pub async fn emit_raw_async(
         &self,
         name: &str,
@@ -2140,6 +2188,7 @@ impl EventEmitter {
     }
 
     /// Dispatches a raw `postcard` payload asynchronously with optional source and custom filters.
+    #[cfg(feature = "raw-events")]
     pub async fn emit_raw_async_filtered(
         &self,
         name: &str,
@@ -2380,6 +2429,7 @@ impl EventEmitter {
                 HookCallback::Map(cb) => {
                     current = invoke_catching("waterfall mapper for", E::NAME, || cb(current))?;
                 }
+                #[cfg(feature = "raw-events")]
                 HookCallback::Raw(_) => continue,
                 other => {
                     return Err(CoreError::custom(incompatible_listener_message(
@@ -2427,6 +2477,7 @@ impl EventEmitter {
                     })
                     .await?;
                 }
+                #[cfg(feature = "raw-events")]
                 HookCallback::Raw(_) => continue,
                 other => {
                     return Err(CoreError::custom(incompatible_listener_message(

@@ -5,10 +5,14 @@
 //! `cordis-package-manager`, `cordis-package-wasm`, `cordis-include`, `cordis-hmr`,
 //! `cordis-cli`) with full `wasm32-unknown-unknown` compatibility and zero `unsafe` code.
 
+#[cfg(feature = "pqc")]
 use fips204::ml_dsa_65;
+#[cfg(feature = "pqc")]
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
 
 /// Errors produced by hashing, post-quantum signing/verification, or ledger verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +76,7 @@ impl fmt::Display for IntegrityError {
             Self::InvalidKey(msg) => write!(f, "invalid ML-DSA-65 key: {msg}"),
             Self::ContextTooLong { actual } => write!(
                 f,
-                "ML-DSA-65 context length {actual} exceeds maximum {ML_DSA_65_MAX_CONTEXT_LEN}"
+                "ML-DSA-65 context length {actual} exceeds maximum {MAX_ML_DSA_65_CONTEXT_LEN}"
             ),
             Self::SigningFailed(msg) => write!(f, "ML-DSA-65 signing failed: {msg}"),
             Self::VerificationFailed => write!(f, "ML-DSA-65 signature verification failed"),
@@ -464,26 +468,33 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// Length in bytes of a FIPS 204 ML-DSA-65 public key.
+#[cfg(feature = "pqc")]
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 
 /// Length in bytes of a FIPS 204 ML-DSA-65 secret key.
+#[cfg(feature = "pqc")]
 pub const ML_DSA_65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
 
 /// Length in bytes of a FIPS 204 ML-DSA-65 signature.
+#[cfg(feature = "pqc")]
 pub const ML_DSA_65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 
 /// Length in bytes of an ML-DSA-65 key generation or signing seed.
+#[cfg(feature = "pqc")]
 pub const ML_DSA_65_SEED_LEN: usize = 32;
 
 /// Maximum length in bytes of the FIPS 204 ML-DSA context string.
-pub const ML_DSA_65_MAX_CONTEXT_LEN: usize = 255;
+#[cfg(feature = "pqc")]
+pub const ML_DSA_65_MAX_CONTEXT_LEN: usize = MAX_ML_DSA_65_CONTEXT_LEN;
 
 /// A FIPS 204 ML-DSA-65 digital signature (3,309 bytes).
+#[cfg(feature = "pqc")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct MlDsa65Signature {
     bytes: Box<[u8; ML_DSA_65_SIGNATURE_LEN]>,
 }
 
+#[cfg(feature = "pqc")]
 impl MlDsa65Signature {
     /// Construct a signature from a fixed-size byte array.
     pub fn from_bytes(bytes: [u8; ML_DSA_65_SIGNATURE_LEN]) -> Self {
@@ -518,6 +529,7 @@ impl MlDsa65Signature {
     }
 }
 
+#[cfg(feature = "pqc")]
 impl fmt::Debug for MlDsa65Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MlDsa65Signature")
@@ -527,6 +539,7 @@ impl fmt::Debug for MlDsa65Signature {
     }
 }
 
+#[cfg(feature = "pqc")]
 impl Serialize for MlDsa65Signature {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -536,6 +549,7 @@ impl Serialize for MlDsa65Signature {
     }
 }
 
+#[cfg(feature = "pqc")]
 impl<'de> Deserialize<'de> for MlDsa65Signature {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -547,11 +561,13 @@ impl<'de> Deserialize<'de> for MlDsa65Signature {
 }
 
 /// A FIPS 204 ML-DSA-65 public key (1,952 bytes) with cached verification state.
+#[cfg(feature = "pqc")]
 #[derive(Clone)]
 pub struct MlDsa65PublicKey {
     inner: Box<ml_dsa_65::PublicKey>,
 }
 
+#[cfg(feature = "pqc")]
 impl MlDsa65PublicKey {
     /// Deserialize and validate an ML-DSA-65 public key from its 1,952-byte FIPS 204 encoding.
     pub fn try_from_bytes(bytes: [u8; ML_DSA_65_PUBLIC_KEY_LEN]) -> Result<Self, IntegrityError> {
@@ -611,14 +627,17 @@ impl MlDsa65PublicKey {
     }
 }
 
+#[cfg(feature = "pqc")]
 impl PartialEq for MlDsa65PublicKey {
     fn eq(&self, other: &Self) -> bool {
         self.to_bytes() == other.to_bytes()
     }
 }
 
+#[cfg(feature = "pqc")]
 impl Eq for MlDsa65PublicKey {}
 
+#[cfg(feature = "pqc")]
 impl fmt::Debug for MlDsa65PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MlDsa65PublicKey")
@@ -627,6 +646,7 @@ impl fmt::Debug for MlDsa65PublicKey {
     }
 }
 
+#[cfg(feature = "pqc")]
 impl Serialize for MlDsa65PublicKey {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -636,6 +656,7 @@ impl Serialize for MlDsa65PublicKey {
     }
 }
 
+#[cfg(feature = "pqc")]
 impl<'de> Deserialize<'de> for MlDsa65PublicKey {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -647,11 +668,13 @@ impl<'de> Deserialize<'de> for MlDsa65PublicKey {
 }
 
 /// A FIPS 204 ML-DSA-65 secret signing key (4,032 bytes), zeroized on drop.
+#[cfg(feature = "pqc")]
 #[derive(Clone)]
 pub struct MlDsa65SecretKey {
     inner: Box<ml_dsa_65::PrivateKey>,
 }
 
+#[cfg(feature = "pqc")]
 impl MlDsa65SecretKey {
     /// Deserialize and validate an ML-DSA-65 secret key from its 4,032-byte FIPS 204 encoding.
     pub fn try_from_bytes(bytes: [u8; ML_DSA_65_SECRET_KEY_LEN]) -> Result<Self, IntegrityError> {
@@ -735,6 +758,7 @@ impl MlDsa65SecretKey {
     }
 }
 
+#[cfg(feature = "pqc")]
 impl fmt::Debug for MlDsa65SecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MlDsa65SecretKey")
@@ -744,12 +768,14 @@ impl fmt::Debug for MlDsa65SecretKey {
 }
 
 /// A FIPS 204 ML-DSA-65 public/secret keypair.
+#[cfg(feature = "pqc")]
 #[derive(Clone, Debug)]
 pub struct MlDsa65Keypair {
     public: MlDsa65PublicKey,
     secret: MlDsa65SecretKey,
 }
 
+#[cfg(feature = "pqc")]
 impl MlDsa65Keypair {
     /// Generate a fresh ML-DSA-65 keypair using the OS CSPRNG.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1010,7 +1036,7 @@ impl IntegrityLedger {
 
     /// Sign the current head state of this ledger with an ML-DSA-65 secret key using the OS CSPRNG
     /// (hedged FIPS 204 ML-DSA-65), returning a detached [`LedgerCheckpoint`] sidecar.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "pqc", not(target_arch = "wasm32")))]
     pub fn sign_checkpoint(
         &self,
         secret_key: &MlDsa65SecretKey,
@@ -1039,6 +1065,7 @@ impl IntegrityLedger {
     /// FIPS 204 ML-DSA-65 (`rnd = 0^32`), returning a detached [`LedgerCheckpoint`] sidecar.
     ///
     /// Works identically on both native targets and `wasm32-unknown-unknown`.
+    #[cfg(feature = "pqc")]
     pub fn sign_checkpoint_deterministic(
         &self,
         secret_key: &MlDsa65SecretKey,
@@ -1065,6 +1092,7 @@ impl IntegrityLedger {
     }
 
     /// Verify both this ledger's hash chain and a detached [`LedgerCheckpoint`] against `public_key`.
+    #[cfg(feature = "pqc")]
     pub fn verify_checkpoint(
         &self,
         checkpoint: &LedgerCheckpoint,
@@ -1111,18 +1139,23 @@ impl IntegrityLedger {
 }
 
 /// Current binary format version of [`LedgerCheckpoint`].
+#[cfg(feature = "pqc")]
 pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
 
 /// FIPS 204 ML-DSA-65 domain-separation context for integrity ledger checkpoints.
+#[cfg(feature = "pqc")]
 pub const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
 
 /// Detached checkpoint sidecar extension appended to ledger paths (`<ledger>.sig`).
+#[cfg(feature = "pqc")]
 pub const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
 
+#[cfg(feature = "pqc")]
 const LEDGER_CHECKPOINT_PAYLOAD_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
 
 /// Detached `postcard`-encoded FIPS 204 ML-DSA-65 checkpoint sidecar authenticating
 /// the head state of an [`IntegrityLedger`].
+#[cfg(feature = "pqc")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerCheckpoint {
     /// Binary format version (must equal [`LEDGER_CHECKPOINT_VERSION`]).
@@ -1137,6 +1170,7 @@ pub struct LedgerCheckpoint {
     pub signature: MlDsa65Signature,
 }
 
+#[cfg(feature = "pqc")]
 impl LedgerCheckpoint {
     /// Compute the canonical domain-separated BLAKE3 payload signed by ML-DSA-65,
     /// binding `(version, entry_count, head_hash, key_id)`.

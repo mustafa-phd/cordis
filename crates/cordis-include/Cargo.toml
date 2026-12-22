@@ -12,7 +12,7 @@ default = []
 wasm-host = ["dep:cordis-package-wasm"]
 
 [dependencies]
-cordis-core = { path = "../cordis-core" }
+cordis-core = { path = "../cordis-core", features = ["integrity"] }
 cordis-fs = { path = "../cordis-fs" }
 cordis-spec = { path = "../cordis-spec" }
 futures-util = { workspace = true }
@@ -26,6 +26,7 @@ cordis-package-wasm = { path = "../cordis-package-wasm", default-features = fals
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 
 [dev-dependencies]
+cordis-core = { path = "../cordis-core", features = ["pqc"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

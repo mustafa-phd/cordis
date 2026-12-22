@@ -17,7 +17,7 @@ package-manager-bridge = ["dep:cordis-package-manager"]
 all-bridges = ["ntex", "http-bridge", "ssr-bridge", "template-bridge", "package-manager-bridge"]
 
 [dependencies]
-cordis-core = { path = "../cordis-core" }
+cordis-core = { path = "../cordis-core", features = ["pqc", "raw-events"] }
 cordis-package-sdk = { workspace = true }
 cordis-spec = { path = "../cordis-spec" }
 postcard = { workspace = true }
