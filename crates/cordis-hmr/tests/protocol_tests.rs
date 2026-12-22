@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use cordis_core::integrity::Blake3Hash;
+use cordis_hmr::is_css_path;
 use cordis_hmr::protocol::{
     HmrConfig, HmrError, HmrEventEnvelope, HmrReloadRequest, HmrStatusResponse,
     MAX_CUSTOM_EVENT_NAME_LEN, MAX_CUSTOM_EVENT_PAYLOAD_BYTES, ReloadError, ReloadErrorPhase,
@@ -184,4 +185,82 @@ fn default_hmr_config_watches_wasm_and_sig_sidecars() {
         "expected default watch_patterns to include **/*.wasm.sig, got: {:?}",
         config.watch_patterns
     );
+    assert!(
+        config.watch_patterns.iter().any(|p| p == "**/*.css"),
+        "expected default watch_patterns to include **/*.css, got: {:?}",
+        config.watch_patterns
+    );
+}
+
+#[test]
+fn is_css_path_handles_case_insensitivity_queries_and_edge_cases() {
+    for valid in [
+        "app.css",
+        "/styles/main.css",
+        "/styles/THEME.CSS",
+        "assets/Site.Css?v=123#section",
+        "C:\\web\\styles\\dark.css",
+        "  /public/reset.css  ",
+        ".hidden.css",
+    ] {
+        assert!(is_css_path(valid), "expected valid CSS path: {valid:?}");
+        assert!(
+            matches!(
+                validate_wasm_path(Path::new(valid)),
+                Err(HmrError::NonWasmPath(_))
+            ),
+            "validate_wasm_path must still reject CSS path: {valid:?}"
+        );
+    }
+
+    // Verify UTF-8 multibyte filenames are handled safely without char-boundary panics.
+    assert!(is_css_path("styles/日本語.css"));
+
+    for invalid in [
+        "",
+        "   ",
+        ".css",
+        ".CSS",
+        "/dir/.css",
+        "C:\\dir\\.css",
+        "/dir/app.css/",
+        "/dir/app.css\\",
+        "app.scss",
+        "app.css.map",
+        "app.wasm",
+        "evil.so",
+        "evil.css.so",
+        "aé.cs",
+        "😀a.c",
+    ] {
+        assert!(
+            !is_css_path(invalid),
+            "expected invalid CSS path to be rejected: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn postcard_roundtrip_for_css_updated_event_and_envelope() {
+    let ev = ReloadEvent::CssUpdated {
+        path: "/workspace/public/styles/app.css".to_owned(),
+        href: "/styles/app.css".to_owned(),
+        timestamp_ms: 1_700_000_000_987,
+    };
+    assert_eq!(ev.event_type(), "css-update");
+
+    let bytes = encode_postcard(&ev).expect("encode CssUpdated");
+    let decoded: ReloadEvent = decode_postcard(&bytes).expect("decode CssUpdated");
+    assert_eq!(decoded, ev);
+
+    let env = HmrEventEnvelope {
+        seq: 12,
+        timestamp_ms: 1_700_000_000_987,
+        event: ev,
+    };
+    let frame = encode_postcard_frame(&env).expect("encode CssUpdated frame");
+    let (decoded_env, consumed): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&frame).expect("decode CssUpdated frame");
+    assert_eq!(consumed, frame.len());
+    assert_eq!(decoded_env, env);
 }

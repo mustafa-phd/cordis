@@ -82,8 +82,14 @@ pub(super) struct SharedFileWatches {
     pub(super) dispose_epoch: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum PendingChange {
+    Wasm(PathBuf),
+    Css { path: PathBuf, href: String },
+}
+
 pub(super) struct SharedDebounce {
-    pub(super) tx: mpsc::UnboundedSender<PathBuf>,
+    pub(super) tx: mpsc::UnboundedSender<PendingChange>,
     pub(super) task: JoinHandle<()>,
 }
 

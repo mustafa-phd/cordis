@@ -7,18 +7,26 @@ use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_package_wasm::WasmSignatureEnvelope;
 use tokio::sync::mpsc;
 
-use crate::protocol::{HmrError, ReloadEvent, is_wasm_path};
+use crate::protocol::{HmrError, ReloadEvent, is_css_path, is_wasm_path};
 
 use super::debounce::run_debounce_loop;
 use super::types::{
-    DirWatchEntry, SharedDebounce, SharedFileWatches, WasmHmr, WatchBinding,
+    DirWatchEntry, PendingChange, SharedDebounce, SharedFileWatches, WasmHmr, WatchBinding,
     canonicalize_best_effort,
 };
 
 impl WasmHmr {
     /// Watches a directory via [`cordis_fs::Fs::watch`] using [`WatchFilter::Patterns`]
-    /// and spawns a debounced reload task for changed `.wasm` files and `.wasm.sig` sidecars.
+    /// and spawns a debounced task for changed `.wasm` files, `.wasm.sig` sidecars, and `.css`
+    /// stylesheets.
     pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+        let input = dir.into();
+        let watch_root = fs
+            .resolve(input.clone())
+            .ok()
+            .filter(|url| url.scheme() == "file")
+            .and_then(|url| url.to_file_path().ok())
+            .map(|p| canonicalize_best_effort(&p));
         // Keep `debounce_ms` as `None` (default) so `HmrConfig::debounce` in
         // `run_debounce_loop` remains the single debounce window without double-debouncing.
         let patterns = expand_watch_patterns(&self.inner.config.watch_patterns);
@@ -26,7 +34,7 @@ impl WasmHmr {
             filter: Some(WatchFilter::Patterns(patterns)),
             ..WatchOptions::default()
         };
-        let (watcher, binding) = self.build_watch_binding(fs, dir, options)?;
+        let (watcher, binding) = self.build_watch_binding(fs, input, options, watch_root)?;
         self.inner
             .dir_watches
             .lock()
@@ -136,7 +144,8 @@ impl WasmHmr {
                     && let Some(inner) = weak_for_cb.upgrade()
                 {
                     let hmr = WasmHmr { inner };
-                    hmr.send_shared_debounce(target_canonical);
+                    let change = classify_watched_change(target_canonical, None);
+                    hmr.send_shared_debounce(change);
                 }
             });
 
@@ -210,7 +219,8 @@ impl WasmHmr {
             return Ok(result_watcher);
         }
 
-        let (watcher, binding) = self.build_watch_binding(fs, input, WatchOptions::default())?;
+        let (watcher, binding) =
+            self.build_watch_binding(fs, input, WatchOptions::default(), None)?;
         let key = watcher
             .url()
             .to_file_path()
@@ -261,7 +271,7 @@ impl WasmHmr {
         removed
     }
 
-    fn send_shared_debounce(&self, path: PathBuf) {
+    fn send_shared_debounce(&self, change: PendingChange) {
         let existing_tx = {
             let slot = self
                 .inner
@@ -273,17 +283,17 @@ impl WasmHmr {
                 .map(|d| d.tx.clone())
         };
         if let Some(tx) = existing_tx
-            && tx.send(path.clone()).is_ok()
+            && tx.send(change.clone()).is_ok()
         {
             return;
         }
         if tokio::runtime::Handle::try_current().is_ok() {
             let tx = self.ensure_shared_debounce();
-            let _ = tx.send(path);
+            let _ = tx.send(change);
         }
     }
 
-    fn ensure_shared_debounce(&self) -> mpsc::UnboundedSender<PathBuf> {
+    fn ensure_shared_debounce(&self) -> mpsc::UnboundedSender<PendingChange> {
         let mut slot = self
             .inner
             .shared_debounce
@@ -295,7 +305,7 @@ impl WasmHmr {
         {
             return existing.tx.clone();
         }
-        let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
+        let (tx, rx) = mpsc::unbounded_channel::<PendingChange>();
         let weak_for_loop = Arc::downgrade(&self.inner);
         let debounce = self.inner.config.debounce;
         let task = tokio::spawn(async move {
@@ -311,16 +321,18 @@ impl WasmHmr {
         fs: &Fs,
         target: impl Into<PathInput>,
         options: WatchOptions,
+        watch_root: Option<PathBuf>,
     ) -> Result<(Arc<Watcher>, WatchBinding), HmrError> {
         let watcher = fs.watch(target, options)?;
-        let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
+        let (tx, rx) = mpsc::unbounded_channel::<PendingChange>();
         let weak_for_cb = Arc::downgrade(&self.inner);
         let unsub = watcher.on_change(move |url| {
             if url.scheme() == "file"
                 && let Ok(path) = url.to_file_path()
             {
                 let normalized = normalize_watched_path(path);
-                let _ = tx.send(normalized);
+                let change = classify_watched_change(normalized, watch_root.as_deref());
+                let _ = tx.send(change);
                 return;
             }
             if let Some(inner) = weak_for_cb.upgrade() {
@@ -436,6 +448,41 @@ fn normalize_watched_path(path: PathBuf) -> PathBuf {
     canonicalize_best_effort(&target)
 }
 
+fn classify_watched_change(canonical: PathBuf, watch_root: Option<&Path>) -> PendingChange {
+    let text = canonical.to_string_lossy();
+    if is_css_path(&text) {
+        let href = css_href_for_path(&canonical, watch_root);
+        PendingChange::Css {
+            path: canonical,
+            href,
+        }
+    } else {
+        PendingChange::Wasm(canonical)
+    }
+}
+
+fn css_href_for_path(canonical: &Path, watch_root: Option<&Path>) -> String {
+    if let Some(root) = watch_root
+        && let Ok(rel) = canonical.strip_prefix(root)
+        && !rel.as_os_str().is_empty()
+    {
+        let mut href = String::from("/");
+        for (idx, comp) in rel.components().enumerate() {
+            if idx > 0 {
+                href.push('/');
+            }
+            href.push_str(&comp.as_os_str().to_string_lossy());
+        }
+        return href;
+    }
+    if let Some(name) = canonical.file_name() {
+        let mut href = String::from("/");
+        href.push_str(&name.to_string_lossy());
+        return href;
+    }
+    canonical.to_string_lossy().into_owned()
+}
+
 fn canonical_parent_dir(canonical_file: &Path) -> PathBuf {
     let parent = canonical_file
         .parent()
@@ -445,11 +492,16 @@ fn canonical_parent_dir(canonical_file: &Path) -> PathBuf {
 }
 
 fn watched_file_names(canonical_file: &Path) -> (Option<OsString>, Option<OsString>) {
-    let wasm_name = canonical_file.file_name().map(OsStr::to_os_string);
-    let sig_name = WasmSignatureEnvelope::sidecar_path_for(canonical_file)
-        .file_name()
-        .map(OsStr::to_os_string);
-    (wasm_name, sig_name)
+    let file_name = canonical_file.file_name().map(OsStr::to_os_string);
+    let text = canonical_file.to_string_lossy();
+    let sig_name = if is_wasm_path(&text) {
+        WasmSignatureEnvelope::sidecar_path_for(canonical_file)
+            .file_name()
+            .map(OsStr::to_os_string)
+    } else {
+        None
+    };
+    (file_name, sig_name)
 }
 
 fn insert_entry_names(

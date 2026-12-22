@@ -13,7 +13,7 @@ pub const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
 /// - Connects to `/hmr/events` via native `EventSource` with automatic `Last-Event-ID`
 ///   recovery and `SameSite=Strict` `HttpOnly` session cookie authentication.
 #[doc(hidden)]
-pub const HMR_CLIENT_JS: &str = r#"(function () {
+pub const HMR_CLIENT_JS: &str = r##"(function () {
   "use strict";
 
   if (typeof window === "undefined" || typeof document === "undefined") {
@@ -528,6 +528,74 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     }
   }
 
+  function pageBaseHref() {
+    return window.location && typeof window.location.href === "string"
+      ? window.location.href
+      : "http://localhost/";
+  }
+
+  function normalizeStylesheetPathname(rawHref) {
+    if (typeof rawHref !== "string") return "";
+    var normalized = rawHref.trim().split("\\").join("/");
+    if (!normalized) return "";
+    if (typeof URL !== "undefined") {
+      try { return new URL(normalized, pageBaseHref()).pathname; } catch (_err) {}
+    }
+    var hashIdx = normalized.indexOf("#");
+    if (hashIdx !== -1) normalized = normalized.slice(0, hashIdx);
+    var queryIdx = normalized.indexOf("?");
+    if (queryIdx !== -1) normalized = normalized.slice(0, queryIdx);
+    return normalized.charAt(0) === "/" ? normalized : "/" + normalized;
+  }
+
+  function buildCacheBustedHref(rawHref, timestampMs) {
+    var stamp = String(timestampMs);
+    if (typeof URL !== "undefined") {
+      try {
+        var parsed = new URL(rawHref, pageBaseHref());
+        parsed.searchParams.set("t", stamp);
+        return parsed.href;
+      } catch (_err) {}
+    }
+    var hashIdx = rawHref.indexOf("#");
+    var hash = hashIdx !== -1 ? rawHref.slice(hashIdx) : "";
+    var base = hashIdx !== -1 ? rawHref.slice(0, hashIdx) : rawHref;
+    return base + (base.indexOf("?") === -1 ? "?" : "&") + "t=" + encodeURIComponent(stamp) + hash;
+  }
+
+  function hotSwapStylesheet(targetHref, timestampMs) {
+    var targetPathname = normalizeStylesheetPathname(targetHref);
+    if (!targetPathname || typeof document.querySelectorAll !== "function") return 0;
+    var links = document.querySelectorAll('link[rel="stylesheet"]');
+    var matched = 0;
+    for (var i = 0; i < links.length; i += 1) {
+      var link = links[i];
+      if (link.dataset && link.dataset.cordisHmrPending === "1") continue;
+      var rawHref = typeof link.getAttribute === "function" ? link.getAttribute("href") : link.href;
+      if (!rawHref || normalizeStylesheetPathname(rawHref) !== targetPathname || !link.parentNode) continue;
+      var nextLink = link.cloneNode(false);
+      if (nextLink.dataset) nextLink.dataset.cordisHmrPending = "1";
+      nextLink.href = buildCacheBustedHref(rawHref, timestampMs);
+      (function (oldEl, newEl) {
+        var settled = false;
+        newEl.onload = function () {
+          if (settled) return;
+          settled = true;
+          if (newEl.dataset) delete newEl.dataset.cordisHmrPending;
+          if (oldEl.parentNode) oldEl.parentNode.removeChild(oldEl);
+        };
+        newEl.onerror = function () {
+          if (settled) return;
+          settled = true;
+          if (newEl.parentNode) newEl.parentNode.removeChild(newEl);
+        };
+      })(link, nextLink);
+      link.parentNode.insertBefore(nextLink, link.nextSibling);
+      matched += 1;
+    }
+    return matched;
+  }
+
   if (typeof EventSource === "undefined") {
     return;
   }
@@ -756,8 +824,25 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
         dispatch("custom", customData, payload);
       }
     });
+
+    source.addEventListener("css-update", function (ev) {
+      recordLastEventId(ev);
+      var payload = parsePayload(ev.data);
+      if (!payload || !payload.event) return;
+      var evData = payload.event;
+      var targetHref =
+        typeof evData.href === "string" && evData.href
+          ? evData.href
+          : typeof evData.path === "string" ? evData.path : "";
+      var ts =
+        typeof evData.timestamp_ms === "number"
+          ? evData.timestamp_ms
+          : typeof payload.timestamp_ms === "number" ? payload.timestamp_ms : Date.now();
+      if (targetHref) hotSwapStylesheet(targetHref, ts);
+      dispatch("css-update", evData, payload);
+    });
   }
 
   connect();
 })();
-"#;
+"##;

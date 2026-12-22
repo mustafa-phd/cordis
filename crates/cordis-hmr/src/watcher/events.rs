@@ -134,7 +134,8 @@ impl EventReplayState {
             ReloadEvent::Connected { .. }
             | ReloadEvent::FullReload { .. }
             | ReloadEvent::Skipped { .. }
-            | ReloadEvent::Custom { .. } => {}
+            | ReloadEvent::Custom { .. }
+            | ReloadEvent::CssUpdated { .. } => {}
         }
         let shared = Arc::new(SharedHmrEvent::with_epoch(
             HmrEventEnvelope {
@@ -303,7 +304,8 @@ impl WasmHmr {
             }
             ReloadEvent::Connected { .. }
             | ReloadEvent::FullReload { .. }
-            | ReloadEvent::Custom { .. } => {}
+            | ReloadEvent::Custom { .. }
+            | ReloadEvent::CssUpdated { .. } => {}
         }
         let shared = {
             let mut state = self
@@ -336,6 +338,22 @@ impl WasmHmr {
         let payload = payload.into();
         validate_custom_event(&event, &payload)?;
         Ok(self.publish_event(ReloadEvent::Custom { event, payload }))
+    }
+
+    /// Records a [`ReloadEvent::CssUpdated`] in the bounded replay buffer and broadcasts the
+    /// sequenced [`HmrEventEnvelope`] through [`SharedHmrEvent`] to all live subscribers
+    /// (including HTTP SSE and `application/x-postcard` streams).
+    pub fn notify_css_update(
+        &self,
+        path: impl Into<String>,
+        href: impl Into<String>,
+    ) -> HmrEventEnvelope {
+        let timestamp_ms = now_epoch_ms();
+        self.publish_event(ReloadEvent::CssUpdated {
+            path: path.into(),
+            href: href.into(),
+            timestamp_ms,
+        })
     }
 
     pub(super) fn emit_event(&self, event: ReloadEvent) -> ReloadEvent {

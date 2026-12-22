@@ -36,7 +36,7 @@ pub use protocol::{
     HmrReloadRequest, HmrReloadResponse, HmrStatusResponse, MAX_CUSTOM_EVENT_NAME_LEN,
     MAX_CUSTOM_EVENT_PAYLOAD_BYTES, MAX_POSTCARD_FRAME_BYTES, POSTCARD_CONTENT_TYPE, ReloadError,
     ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, decode_postcard, decode_postcard_frame,
-    encode_postcard, encode_postcard_frame, is_forbidden_native_extension,
+    encode_postcard, encode_postcard_frame, is_css_path, is_forbidden_native_extension,
     is_valid_custom_event_name, is_wasm_path, validate_custom_event, validate_wasm_path,
 };
 #[cfg(not(target_arch = "wasm32"))]

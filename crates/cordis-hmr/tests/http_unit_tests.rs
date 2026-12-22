@@ -981,3 +981,294 @@ function runScenario(fn) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn format_envelope_json_and_sse_framing_escape_css_updated_events() {
+    let env = HmrEventEnvelope {
+        seq: 15,
+        timestamp_ms: 1_700_000_001_234,
+        event: ReloadEvent::CssUpdated {
+            path: "/app/public/styles/\"quoted\"\\main.css".to_owned(),
+            href: "/styles/\"quoted\"/main.css".to_owned(),
+            timestamp_ms: 1_700_000_001_234,
+        },
+    };
+    let json = format_envelope_json(&env);
+    assert_eq!(
+        json,
+        "{\"seq\":15,\"timestamp_ms\":1700000001234,\"type\":\"css-update\",\"event\":{\"path\":\"/app/public/styles/\\\"quoted\\\"\\\\main.css\",\"href\":\"/styles/\\\"quoted\\\"/main.css\",\"timestamp_ms\":1700000001234}}"
+    );
+
+    let chunk = encode_event_chunk(EventWireFormat::Sse, &env);
+    let text = std::str::from_utf8(&chunk).expect("valid utf8");
+    assert_eq!(text, format!("id: 15\nevent: css-update\ndata: {json}\n\n"));
+
+    let shared = SharedHmrEvent::new(env);
+    assert!(!shared.has_cached_sse());
+    assert!(!shared.has_cached_postcard());
+    let sse_frame = encode_shared_event_chunk(EventWireFormat::Sse, &shared);
+    assert_eq!(sse_frame, chunk);
+    assert!(shared.has_cached_sse());
+    assert!(!shared.has_cached_postcard());
+}
+
+#[test]
+fn client_js_registers_css_update_listener_with_zero_regex() {
+    assert!(HMR_CLIENT_JS.contains("source.addEventListener(\"css-update\""));
+    assert!(HMR_CLIENT_JS.contains("link[rel=\"stylesheet\"]"));
+    assert!(HMR_CLIENT_JS.contains("searchParams.set(\"t\""));
+    assert!(HMR_CLIENT_JS.contains("insertBefore"));
+    assert!(HMR_CLIENT_JS.contains("onload"));
+    assert!(HMR_CLIENT_JS.contains("onerror"));
+    assert!(!HMR_CLIENT_JS.contains("RegExp"));
+}
+
+#[test]
+fn client_js_runtime_css_update_performs_fouc_free_swap_preserves_query_and_cleans_up_on_error() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let harness = r##"
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const clientCode = fs.readFileSync(0, "utf8");
+
+function createLink(href) {
+  const link = {
+    tagName: "LINK",
+    rel: "stylesheet",
+    _href: href,
+    dataset: {},
+    parentNode: null,
+    onload: null,
+    onerror: null,
+    get href() {
+      return this._href;
+    },
+    set href(v) {
+      this._href = String(v);
+    },
+    getAttribute(name) {
+      if (name === "href") return this._href;
+      if (name === "rel") return this.rel;
+      return null;
+    },
+    cloneNode() {
+      return createLink(this._href);
+    },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentNode.children.length
+        ? this.parentNode.children[idx + 1]
+        : null;
+    }
+  };
+  return link;
+}
+
+const head = {
+  children: [],
+  appendChild(el) {
+    el.parentNode = this;
+    this.children.push(el);
+    return el;
+  },
+  insertBefore(newEl, refEl) {
+    newEl.parentNode = this;
+    if (!refEl) {
+      this.children.push(newEl);
+      return newEl;
+    }
+    const idx = this.children.indexOf(refEl);
+    if (idx === -1) {
+      this.children.push(newEl);
+    } else {
+      this.children.splice(idx, 0, newEl);
+    }
+    return newEl;
+  },
+  removeChild(el) {
+    const idx = this.children.indexOf(el);
+    if (idx !== -1) {
+      this.children.splice(idx, 1);
+      el.parentNode = null;
+    }
+    return el;
+  }
+};
+
+const appLink = createLink("/styles/app.css?v=1&theme=dark");
+const vendorLink = createLink("/styles/vendor.css");
+head.appendChild(appLink);
+head.appendChild(vendorLink);
+
+const sources = [];
+let reloadCount = 0;
+
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.listeners = new Map();
+    sources.push(this);
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  close() {}
+  emit(type, dataObj, lastEventId) {
+    for (const fn of this.listeners.get(type) || []) {
+      fn({ data: JSON.stringify(dataObj), lastEventId: lastEventId || "" });
+    }
+  }
+}
+
+const document = {
+  currentScript: { src: "http://127.0.0.1:4173/hmr/client.js" },
+  head,
+  body: null,
+  documentElement: head,
+  querySelector() { return null; },
+  querySelectorAll(sel) {
+    if (sel === 'link[rel="stylesheet"]') {
+      return head.children.slice();
+    }
+    return [];
+  }
+};
+
+const window = {
+  location: {
+    href: "http://127.0.0.1:4173/dashboard",
+    reload() { reloadCount += 1; }
+  }
+};
+
+const sandbox = {
+  window,
+  document,
+  URL,
+  EventSource: FakeEventSource,
+  setTimeout,
+  clearTimeout,
+  console,
+  Map,
+  Set,
+  Array,
+  Object,
+  String,
+  Boolean,
+  Date,
+  encodeURIComponent
+};
+
+vm.runInNewContext(clientCode, sandbox);
+assert.equal(sources.length, 1);
+
+const dispatched = [];
+window.__CORDIS_HMR_CLIENT__.on("css-update", (data) => dispatched.push(data));
+
+// 1. Matching css-update inserts clone after old link (FOUC-free) and preserves query params.
+sources[0].emit("css-update", {
+  seq: 1,
+  timestamp_ms: 1700000001000,
+  type: "css-update",
+  event: {
+    path: "/abs/public/styles/app.css",
+    href: "/styles/app.css",
+    timestamp_ms: 1700000001000
+  }
+}, "ep:1");
+
+assert.equal(head.children.length, 3, "old link must remain until clone loads");
+assert.equal(head.children[0], appLink);
+const clone1 = head.children[1];
+assert.equal(head.children[2], vendorLink);
+const clone1Url = new URL(clone1.href);
+assert.equal(clone1Url.pathname, "/styles/app.css");
+assert.equal(clone1Url.searchParams.get("v"), "1");
+assert.equal(clone1Url.searchParams.get("theme"), "dark");
+assert.equal(clone1Url.searchParams.get("t"), "1700000001000");
+assert.equal(reloadCount, 0);
+assert.equal(dispatched.length, 1);
+
+// Trigger onload: old link is removed, clone remains active.
+clone1.onload();
+assert.equal(head.children.length, 2);
+assert.equal(head.children[0], clone1);
+assert.equal(head.children[1], vendorLink);
+
+// 2. Second css-update replaces `t` in place without duplicating query params, and onerror cleans up clone.
+sources[0].emit("css-update", {
+  seq: 2,
+  timestamp_ms: 1700000002000,
+  type: "css-update",
+  event: {
+    path: "/abs/public/styles/app.css",
+    href: "/styles/app.css",
+    timestamp_ms: 1700000002000
+  }
+}, "ep:2");
+
+assert.equal(head.children.length, 3);
+const clone2 = head.children[1];
+const clone2Url = new URL(clone2.href);
+assert.deepEqual(clone2Url.searchParams.getAll("t"), ["1700000002000"]);
+assert.equal(clone2Url.searchParams.get("v"), "1");
+assert.equal(clone2Url.searchParams.get("theme"), "dark");
+
+clone2.onerror();
+assert.equal(head.children.length, 2);
+assert.equal(head.children[0], clone1, "previous stylesheet stays active on error");
+assert.equal(head.children[1], vendorLink);
+
+// 3. Unmatched stylesheet href is ignored without reloading the page.
+sources[0].emit("css-update", {
+  seq: 3,
+  timestamp_ms: 1700000003000,
+  type: "css-update",
+  event: {
+    path: "/abs/public/styles/unmatched.css",
+    href: "/styles/unmatched.css",
+    timestamp_ms: 1700000003000
+  }
+}, "ep:3");
+
+assert.equal(head.children.length, 2);
+assert.equal(head.children[0], clone1);
+assert.equal(head.children[1], vendorLink);
+assert.equal(reloadCount, 0);
+assert.equal(dispatched.length, 3);
+"##;
+
+    let mut child = match Command::new("node")
+        .arg("-e")
+        .arg(harness)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to spawn node for css-update runtime test: {err}"),
+    };
+
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(HMR_CLIENT_JS.as_bytes())
+        .expect("write HMR_CLIENT_JS to node stdin");
+
+    let output = child.wait_with_output().expect("wait for node");
+    assert!(
+        output.status.success(),
+        "node css-update runtime test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
