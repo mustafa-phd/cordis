@@ -27,7 +27,8 @@ fn stdin_eof_exits_nonzero_with_guidance_and_leaves_no_partial_files() {
         extra_env: &[],
     });
     assert_eq!(r3.code, 1, "output: {}", r3.output);
-    assert!(r3.stderr.contains("--forced"), "stderr: {}", r3.stderr);
+    assert!(r3.stderr.contains("--force"), "stderr: {}", r3.stderr);
+    assert!(!r3.stderr.contains("--forced"), "stderr: {}", r3.stderr);
     assert!(
         !r3.stderr.contains("--yes"),
         "overwrite EOF stderr must not recommend --yes: {}",
@@ -50,7 +51,8 @@ fn stdin_eof_exits_nonzero_with_guidance_and_leaves_no_partial_files() {
         extra_env: &[],
     });
     assert_eq!(r4.code, 1, "output: {}", r4.output);
-    assert!(r4.stderr.contains("--forced"), "stderr: {}", r4.stderr);
+    assert!(r4.stderr.contains("--force"), "stderr: {}", r4.stderr);
+    assert!(!r4.stderr.contains("--forced"), "stderr: {}", r4.stderr);
     assert!(
         !r4.stderr.contains("--yes"),
         "overwrite EOF stderr must not recommend --yes: {}",

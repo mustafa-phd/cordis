@@ -191,7 +191,7 @@ mod native {
         use BuiltinTemplate::*;
         use TargetState::*;
         if a.forced && a.ignore_existing {
-            return Err("cannot use --forced and --ignore-existing together".into());
+            return Err("cannot use --force and --ignore-existing together".into());
         }
         println!("\n  create {}  v{}\n", o.name, o.version);
         let def = format!("{}-app", if o.name.is_empty() { "cordis" } else { &o.name });
@@ -230,7 +230,7 @@ mod native {
         let ign = match st {
             File if a.ignore_existing => return Err("not a directory; --ignore-existing".into()),
             File if a.yes && !a.forced && !a.dry_run => {
-                return Err("not a directory; pass --forced".into());
+                return Err("not a directory; pass --force".into());
             }
             NonEmptyDir if a.forced => {
                 ensure_safe_overwrite_target(&root, cwd, proj)?;
@@ -238,13 +238,13 @@ mod native {
             }
             NonEmptyDir if a.ignore_existing => true,
             NonEmptyDir if a.yes => {
-                return Err("is not empty; --forced or --ignore-existing".into());
+                return Err("is not empty; --force or --ignore-existing".into());
             }
             NotFound | EmptyDir => false,
             _ if a.forced || a.dry_run => false,
             File => {
                 let q = "Remove existing files and continue? (Y/n) ";
-                let s = prompt(q, "pass --forced", r)?;
+                let s = prompt(q, "pass --force", r)?;
                 match s.trim().to_ascii_lowercase().as_str() {
                     "" | "y" | "yes" => false,
                     _ => return Ok(()),
@@ -256,7 +256,7 @@ mod native {
                 );
                 loop {
                     let q = "Select an action [1-3] (1): ";
-                    let s = prompt(q, "pass --forced or --ignore-existing", r)?;
+                    let s = prompt(q, "pass --force or --ignore-existing", r)?;
                     match s.trim().to_ascii_lowercase().as_str() {
                         "" | "1" | "cancel" | "c" | "n" | "no" => return Ok(()),
                         "2" | "remove" | "overwrite" | "y" | "yes" => break false,
@@ -318,15 +318,19 @@ mod native {
         let id = cargo.replace('-', "_");
         let flag = (cargo != id).then(|| format!(" --plugin-name {cargo}"));
         let flag = flag.as_deref().unwrap_or("");
+        let (sk, pk) = (
+            crate::config::DEFAULT_SECRET_KEY_PATH,
+            crate::config::DEFAULT_PUBLIC_KEY_PATH,
+        );
         match tpl {
             RustApp => print!(
                 "  You can build and run it with:\n\n{cd}  cargo check\n  cargo test\n  cargo run\n  cordis check\n  cordis doctor\n  cordis run\n\n"
             ),
             WasmPlugin => print!(
-                "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis keygen\n  cordis build --release --sign-key ./cordis.ml-dsa-65.sk\n  cordis run --trust-key ./cordis.ml-dsa-65.pk\n  cordis run --wasm ./target/wasm32-wasip2/release/{id}.wasm --trust-key ./cordis.ml-dsa-65.pk\n\n"
+                "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis keygen\n  cordis build --release --sign-key {sk}\n  cordis run --trust-key {pk}\n  cordis run --wasm ./target/wasm32-wasip2/release/{id}.wasm --trust-key {pk}\n\n"
             ),
             _ => print!(
-                "  Next steps:\n\n{cd}  cordis dev\n  cordis keygen\n  cordis build --release --sign-key ./cordis.ml-dsa-65.sk\n  cordis run --trust-key ./cordis.ml-dsa-65.pk\n  cordis sign-wasm ./build/{id}.wasm --key ./cordis.ml-dsa-65.sk{flag}\n  cordis verify-wasm ./build/{id}.wasm --trust-key ./cordis.ml-dsa-65.pk{flag}\n\n"
+                "  Next steps:\n\n{cd}  cordis dev\n  cordis keygen\n  cordis build --release --sign-key {sk}\n  cordis run --trust-key {pk}\n  cordis sign-wasm ./build/{id}.wasm --key {sk}{flag}\n  cordis verify-wasm ./build/{id}.wasm --trust-key {pk}{flag}\n\n"
             ),
         }
         Ok(())

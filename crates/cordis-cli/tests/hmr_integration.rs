@@ -308,8 +308,18 @@ async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
     let fs = setup_local_fs();
     let mut rx = hmr.subscribe();
     let dir_url = url::Url::from_directory_path(dir.path()).expect("dir file:// URL");
-    let _watcher = hmr.watch_dir(&fs, dir_url).expect("watch_dir");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let watcher = hmr.watch_dir(&fs, dir_url).expect("watch_dir");
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+    let _ready_unsub = watcher.on_ready(move || {
+        if let Some(tx) = ready_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(4), ready_rx)
+        .await
+        .expect("watcher ready timeout")
+        .expect("watcher ready signal");
 
     // Modify wasm -> debounced Reloaded event.
     std::fs::write(&wasm_path, &wasm_v2).unwrap();
@@ -689,4 +699,752 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
             .and_then(|x| x.as_str()),
         Some("compile")
     );
+}
+
+async fn wait_watcher_ready(watcher: &Arc<cordis_fs::Watcher>) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx = std::sync::Mutex::new(Some(tx));
+    let _unsub = watcher.on_ready(move || {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(4), rx)
+        .await
+        .expect("watcher ready timeout")
+        .expect("watcher ready signal");
+}
+
+#[ntex::test]
+async fn configure_ntex_mounts_routes_in_real_app() {
+    let dir = TempDir::new("ntex-app");
+    let wasm_path = dir.path().join("app.wasm");
+    let v1 = encode_postcard(&PluginVersion {
+        version: "v1".into(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
+
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+    let man = WasmPluginManifest::new("app");
+    let comp = load_comp(&loader, &wasm_path, &man, None);
+    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
+    mount_comp(&ctx, comp).await;
+
+    let ctrl = HmrHttpControl::new(hmr.clone());
+    let token = ctrl.auth_token().to_owned();
+    let app = ntex::web::test::init_service(
+        ntex::web::App::new().configure(move |cfg| ctrl.clone().configure_ntex(cfg)),
+    )
+    .await;
+
+    // GET /hmr/client.js
+    let req_js = TestRequest::get()
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .to_request();
+    let resp_js = ntex::web::test::call_service(&app, req_js).await;
+    assert_eq!(resp_js.status(), 200);
+    assert_eq!(
+        resp_js.headers().get("content-type").unwrap(),
+        JS_CONTENT_TYPE
+    );
+
+    // HEAD /hmr/client.js
+    let req_head = TestRequest::default()
+        .method(ntex::http::Method::HEAD)
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .to_request();
+    let resp_head = ntex::web::test::call_service(&app, req_head).await;
+    assert_eq!(resp_head.status(), 204);
+
+    // GET /hmr/events
+    let req_events = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .to_request();
+    let resp_events = ntex::web::test::call_service(&app, req_events).await;
+    assert_eq!(resp_events.status(), 200);
+    assert_eq!(
+        resp_events.headers().get("content-type").unwrap(),
+        SSE_CONTENT_TYPE
+    );
+
+    // POST /hmr/reload
+    let req_reload = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", POSTCARD_CONTENT_TYPE)
+        .to_request();
+    let resp_reload = ntex::web::test::call_service(&app, req_reload).await;
+    assert_eq!(resp_reload.status(), 200);
+
+    // Unknown route -> 404
+    let req_unknown = TestRequest::get()
+        .uri("/hmr/does-not-exist")
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .to_request();
+    let resp_unknown = ntex::web::test::call_service(&app, req_unknown).await;
+    assert_eq!(resp_unknown.status(), 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_auth_headers_cookies_and_reload_status_codes() {
+    let dir = TempDir::new("http-auth");
+    let wasm_path = dir.path().join("auth.wasm");
+    let v1 = encode_postcard(&PluginVersion {
+        version: "v1".into(),
+        build: 1,
+    })
+    .unwrap();
+    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
+
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+    let man = WasmPluginManifest::new("auth");
+    let comp = load_comp(&loader, &wasm_path, &man, None);
+    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
+    mount_comp(&ctx, comp).await;
+
+    // 1. Empty token control rejects client.js and all auth attempts.
+    let empty_ctrl = HmrHttpControl::with_token(hmr.clone(), "");
+    let req_js = TestRequest::get()
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .to_http_request();
+    assert_eq!(
+        empty_ctrl
+            .handle_ntex_request(&req_js, Bytes::new())
+            .await
+            .status(),
+        401
+    );
+    let req_empty_bearer = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", "Bearer ")
+        .header("content-type", POSTCARD_CONTENT_TYPE)
+        .to_http_request();
+    assert_eq!(
+        empty_ctrl
+            .handle_ntex_request(&req_empty_bearer, Bytes::new())
+            .await
+            .status(),
+        401
+    );
+
+    let ctrl = HmrHttpControl::with_token(hmr.clone(), "secret-token-123");
+    let token = ctrl.auth_token();
+
+    // 2. Invalid Bearer tokens rejected; case-insensitive ` bearer  ` prefix accepted.
+    for bad_auth in [
+        "Basic dXNlcjpwYXNz",
+        "Bearer wrong-token",
+        "Bearer",
+        "Bearersecret-token-123",
+    ] {
+        let req = TestRequest::post()
+            .uri(HMR_RELOAD_ROUTE)
+            .header("host", "127.0.0.1:3000")
+            .header("authorization", bad_auth)
+            .header("content-type", POSTCARD_CONTENT_TYPE)
+            .to_http_request();
+        assert_eq!(
+            ctrl.handle_ntex_request(&req, Bytes::new()).await.status(),
+            401,
+            "bad auth {bad_auth:?} must return 401"
+        );
+    }
+
+    let req_ci_bearer = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!(" bearer  {token} "))
+        .header("content-type", "application/x-postcard; charset=utf-8")
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&req_ci_bearer, Bytes::new())
+            .await
+            .status(),
+        200
+    );
+
+    // 3. Invalid cookies, quoted cookies, >4096 bytes, >64 pairs.
+    let req_bad_cookie = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=wrong"))
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&req_bad_cookie, Bytes::new())
+            .await
+            .status(),
+        401
+    );
+
+    let req_quoted_cookie = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=\"{token}\""))
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&req_quoted_cookie, Bytes::new())
+            .await
+            .status(),
+        200
+    );
+
+    let overlong_cookie = format!(
+        "pad={}; {HMR_SESSION_COOKIE_NAME}={token}",
+        "a".repeat(4100)
+    );
+    let req_long_cookie = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("cookie", overlong_cookie)
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&req_long_cookie, Bytes::new())
+            .await
+            .status(),
+        401
+    );
+
+    let mut many_pairs = (0..64)
+        .map(|i| format!("k{i}=v{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    many_pairs.push_str(&format!("; {HMR_SESSION_COOKIE_NAME}={token}"));
+    let req_many_pairs = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("cookie", many_pairs)
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&req_many_pairs, Bytes::new())
+            .await
+            .status(),
+        401
+    );
+
+    // 4. Duplicate headers in single_hdr and per-header byte limits.
+    let dup_auth = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", POSTCARD_CONTENT_TYPE)
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&dup_auth, Bytes::new())
+            .await
+            .status(),
+        401
+    );
+
+    let dup_host = TestRequest::get()
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("host", "localhost:3000")
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&dup_host, Bytes::new())
+            .await
+            .status(),
+        403
+    );
+
+    let overlong_host = TestRequest::get()
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", format!("localhost:{}", "3".repeat(130)))
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&overlong_host, Bytes::new())
+            .await
+            .status(),
+        403
+    );
+
+    let overlong_ct = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .header(
+            "content-type",
+            format!("{POSTCARD_CONTENT_TYPE}; p={}", "x".repeat(260)),
+        )
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&overlong_ct, Bytes::new())
+            .await
+            .status(),
+        415
+    );
+
+    // 5. POST /hmr/reload status codes: 400 invalid postcard, 404 unknown route with auth, 415 bad media type.
+    let bad_postcard = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", POSTCARD_CONTENT_TYPE)
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&bad_postcard, Bytes::from_static(&[0xff, 0xff, 0xff]))
+            .await
+            .status(),
+        400
+    );
+
+    let unknown_authed = TestRequest::post()
+        .uri("/hmr/unknown")
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&unknown_authed, Bytes::new())
+            .await
+            .status(),
+        404
+    );
+
+    let bad_media = TestRequest::post()
+        .uri(HMR_RELOAD_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "text/plain")
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&bad_media, Bytes::new())
+            .await
+            .status(),
+        415
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loopback_security_obfuscated_ips_referer_and_sec_fetch_site() {
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let ctrl = HmrHttpControl::new(hmr);
+
+    // Obfuscated IPs, port 0, backslashes, userinfo prefixes in Host.
+    for bad_host in [
+        "2130706433",
+        "0x7f000001",
+        "[::ffff:127.0.0.1]",
+        "[0:0:0:0:0:0:0:1]",
+        "localhost:0",
+        "localhost\\evil",
+        "user@localhost:3000",
+        "@localhost:3000",
+    ] {
+        let req = TestRequest::get()
+            .uri(HMR_CLIENT_ROUTE)
+            .header("host", bad_host)
+            .to_http_request();
+        assert_eq!(
+            ctrl.handle_ntex_request(&req, Bytes::new()).await.status(),
+            403,
+            "host {bad_host:?} must be rejected"
+        );
+    }
+
+    // Obfuscated IPs, port 0, backslashes, userinfo, and trailing delimiters in Origin.
+    for bad_origin in [
+        "http://2130706433:3000",
+        "http://0x7f000001:3000",
+        "http://[::ffff:127.0.0.1]:3000",
+        "http://[0:0:0:0:0:0:0:1]:3000",
+        "http://localhost:0",
+        "http://localhost\\evil.com",
+        "http://user:pass@localhost:3000",
+        "http://@localhost:3000",
+        "http://localhost:3000/",
+        "http://localhost:",
+        "http://localhost?",
+        "http://localhost#",
+    ] {
+        let req = TestRequest::get()
+            .uri(HMR_CLIENT_ROUTE)
+            .header("host", "localhost:3000")
+            .header("origin", bad_origin)
+            .to_http_request();
+        assert_eq!(
+            ctrl.handle_ntex_request(&req, Bytes::new()).await.status(),
+            403,
+            "origin {bad_origin:?} must be rejected"
+        );
+    }
+
+    // Referer fallback accepted for sec-fetch-site: same-site when Origin is absent.
+    let referer_ok = TestRequest::get()
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", "localhost:3000")
+        .header("sec-fetch-site", "same-site")
+        .header("referer", "http://localhost:5173/app/index.html?x=1")
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&referer_ok, Bytes::new())
+            .await
+            .status(),
+        200
+    );
+
+    // Duplicate or overlong sec-fetch-site headers rejected.
+    let dup_sfs = TestRequest::get()
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", "localhost:3000")
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-site", "same-origin")
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&dup_sfs, Bytes::new())
+            .await
+            .status(),
+        403
+    );
+
+    let overlong_sfs = TestRequest::get()
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", "localhost:3000")
+        .header("sec-fetch-site", "a".repeat(33))
+        .to_http_request();
+    assert_eq!(
+        ctrl.handle_ntex_request(&overlong_sfs, Bytes::new())
+            .await
+            .status(),
+        403
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
+    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+
+    let dir = TempDir::new("signed-hmr");
+    let wasm_path = dir.path().join("signed.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+
+    let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
+    let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_store(store)
+        .with_trust_policy(WasmTrustPolicy::Strict);
+
+    let v1 = encode_postcard(&PluginVersion {
+        version: "v1".into(),
+        build: 1,
+    })
+    .unwrap();
+    let v2 = encode_postcard(&PluginVersion {
+        version: "v2".into(),
+        build: 2,
+    })
+    .unwrap();
+    let v3 = encode_postcard(&PluginVersion {
+        version: "v3".into(),
+        build: 3,
+    })
+    .unwrap();
+    let wasm_v1 = build_static_plugin_wasm(&v1, b"e1");
+    let wasm_v2 = build_static_plugin_wasm(&v2, b"e2");
+    let wasm_v3 = build_static_plugin_wasm(&v3, b"e3");
+
+    let sign_to = |bytes: &[u8], out: &Path| {
+        let env = WasmSignatureEnvelope::sign(kp.secret_key(), bytes, Some("signed".into()))
+            .expect("sign wasm");
+        std::fs::write(out, env.to_postcard().expect("encode sig")).unwrap();
+    };
+
+    std::fs::write(&wasm_path, &wasm_v1).unwrap();
+    sign_to(&wasm_v1, &sig_path);
+
+    let ctx = Context::new();
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(30),
+        },
+    );
+    let man = WasmPluginManifest::new("signed");
+    let obs1 = WasmPluginObserver::new();
+    let compiled1 = loader
+        .compile_file(&wasm_path)
+        .expect("compile signed wasm");
+    let comp1 = loader
+        .into_component_with_manifest(compiled1, &man, Some(obs1.clone()))
+        .expect("into_component");
+    hmr.register(&wasm_path, comp1.clone(), man, Some(obs1))
+        .unwrap();
+    mount_comp(&ctx, comp1.clone()).await;
+
+    // 1. Valid signed reload (.wasm + .wasm.sig) succeeds.
+    std::fs::write(&wasm_path, &wasm_v2).unwrap();
+    sign_to(&wasm_v2, &sig_path);
+    let ev = hmr.reload_path(&wasm_path).await;
+    assert!(matches!(
+        ev,
+        ReloadEvent::Reloaded {
+            replaced_fibers: 1,
+            ..
+        }
+    ));
+    let comp2 = hmr.get_component(&wasm_path).unwrap();
+    assert_ne!(comp2.id(), comp1.id());
+
+    // 2. Tampered artifact (mismatched sig) fails in Compile phase and preserves comp2.
+    std::fs::write(&wasm_path, &wasm_v3).unwrap();
+    let tampered = hmr.reload_path(&wasm_path).await;
+    assert!(matches!(
+        tampered,
+        ReloadEvent::Failed {
+            error: ReloadError {
+                phase: ReloadErrorPhase::Compile,
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(hmr.get_component(&wasm_path).unwrap().id(), comp2.id());
+
+    // 3. Uppercase .wasm.SIG sidecar change triggers watch_dir reload cleanly.
+    let fs = setup_local_fs();
+    let mut rx = hmr.subscribe();
+    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+    wait_watcher_ready(&watcher).await;
+
+    // Update .wasm.sig for v3 AND touch an uppercase .wasm.SIG trigger file.
+    sign_to(&wasm_v3, &sig_path);
+    let upper_sig = dir.path().join("signed.wasm.SIG");
+    sign_to(&wasm_v3, &upper_sig);
+    let ev_sig = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let env = rx.recv().await.unwrap();
+            if matches!(env.event, ReloadEvent::Reloaded { .. }) {
+                return env.event;
+            }
+        }
+    })
+    .await
+    .expect("receive signed watch_dir reload");
+    assert!(matches!(ev_sig, ReloadEvent::Reloaded { .. }));
+    let comp3 = hmr.get_component(&wasm_path).unwrap();
+    assert_ne!(comp3.id(), comp2.id());
+    hmr.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_backpressure_lagged_and_closed() {
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let ctrl = HmrHttpControl::new(hmr.clone());
+    let token = ctrl.auth_token().to_owned();
+
+    let sse_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:3000")
+        .header("authorization", format!("Bearer {token}"))
+        .to_http_request();
+    let mut resp = ctrl.handle_ntex_request(&sse_req, Bytes::new()).await;
+    assert_eq!(resp.status(), 200);
+
+    let body = resp.take_body();
+    let mut stream = match body {
+        ResponseBody::Body(Body::Message(b)) | ResponseBody::Other(Body::Message(b)) => b,
+        other => panic!("expected streaming SSE body, got {other:?}"),
+    };
+    let mut pinned = std::pin::Pin::new(&mut stream);
+
+    // 1. Drain initial Connected frame.
+    let first = std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx))
+        .await
+        .expect("connected frame")
+        .expect("ok");
+    assert!(
+        String::from_utf8(first.to_vec())
+            .unwrap()
+            .contains("event: connected\n")
+    );
+
+    // 2. Overflow the 64-item broadcast channel -> RecvError::Lagged emits FullReload.
+    for i in 0..80 {
+        hmr.publish_event(ReloadEvent::Custom {
+            event: "burst".into(),
+            payload: i.to_string(),
+        });
+    }
+    let lagged_chunk = tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)),
+    )
+    .await
+    .expect("lagged chunk timeout")
+    .expect("lagged chunk present")
+    .expect("lagged chunk ok");
+    let lagged_str = String::from_utf8(lagged_chunk.to_vec()).unwrap();
+    assert!(
+        lagged_str.contains("event: full-reload\n"),
+        "expected full-reload on lag, got: {lagged_str}"
+    );
+
+    // 3. Drop WasmHmr & HmrHttpControl -> RecvError::Closed ends the stream.
+    drop(ctrl);
+    drop(hmr);
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)).await {
+                None => return true,
+                Some(Ok(_)) => continue,
+                Some(Err(_)) => return false,
+            }
+        }
+    })
+    .await
+    .expect("stream close timeout");
+    assert!(ended, "SSE stream must terminate when WasmHmr is dropped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounce() {
+    use cordis_fs::{Fs, FsProvider, MemoryFs};
+
+    let dir = TempDir::new("concurrency");
+    let wasm_path = dir.path().join("conc.wasm");
+    let v1 = encode_postcard(&PluginVersion {
+        version: "v1".into(),
+        build: 1,
+    })
+    .unwrap();
+    let v2 = encode_postcard(&PluginVersion {
+        version: "v2".into(),
+        build: 2,
+    })
+    .unwrap();
+    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
+
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(80),
+        },
+    );
+    let man = WasmPluginManifest::new("conc");
+    let comp = load_comp(&loader, &wasm_path, &man, None);
+    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
+    mount_comp(&ctx, comp).await;
+
+    // 1. publish_custom_event 128-byte name and 64 KiB payload limits.
+    let max_name = "a".repeat(128);
+    let over_name = "a".repeat(129);
+    let max_payload = "p".repeat(64 * 1024);
+    let over_payload = "p".repeat(64 * 1024 + 1);
+    assert!(hmr.publish_custom_event(max_name, "ok").is_ok());
+    assert!(hmr.publish_custom_event(over_name, "ok").is_err());
+    assert!(hmr.publish_custom_event("app:max", max_payload).is_ok());
+    assert!(hmr.publish_custom_event("app:over", over_payload).is_err());
+
+    // 2. Non-file:// watcher emits Skipped("non-file:// URL").
+    let mem_fs = Fs::new();
+    let mem_provider = Arc::new(MemoryFs::new());
+    let _guard = mem_fs.mount("mem:", mem_provider as Arc<dyn FsProvider>);
+    let mut rx = hmr.subscribe();
+    let mem_watcher = hmr
+        .watch_dir(&mem_fs, url::Url::parse("mem:///").unwrap())
+        .expect("watch mem://");
+    wait_watcher_ready(&mem_watcher).await;
+    mem_fs
+        .write_file(
+            url::Url::parse("mem:///plug.wasm").unwrap(),
+            b"wasm".as_slice(),
+            cordis_fs::WriteOptions::default(),
+        )
+        .await
+        .expect("write mem file");
+    let skipped = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let env = rx.recv().await.unwrap();
+            if let ReloadEvent::Skipped { ref reason, .. } = env.event
+                && reason == "non-file:// URL"
+            {
+                return env.event;
+            }
+        }
+    })
+    .await
+    .expect("receive non-file:// skip event");
+    assert!(matches!(skipped, ReloadEvent::Skipped { .. }));
+
+    // 3. Concurrent reload_path serialization.
+    std::fs::write(&wasm_path, build_static_plugin_wasm(&v2, b"e2")).unwrap();
+    let mut joins = Vec::new();
+    for _ in 0..4 {
+        let h = hmr.clone();
+        let p = wasm_path.clone();
+        joins.push(tokio::spawn(async move { h.reload_path(&p).await }));
+    }
+    for j in joins {
+        let ev = j.await.unwrap();
+        assert!(
+            matches!(ev, ReloadEvent::Reloaded { .. }),
+            "expected serialized Reloaded, got {ev:?}"
+        );
+    }
+
+    // 4. Burst-write debounce coalescing.
+    let local_fs = setup_local_fs();
+    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+    let local_watcher = hmr.watch_dir(&local_fs, dir_url).unwrap();
+    wait_watcher_ready(&local_watcher).await;
+    let mut burst_rx = hmr.subscribe();
+    for build in 10..15u32 {
+        let bytes = encode_postcard(&PluginVersion {
+            version: format!("v{build}"),
+            build,
+        })
+        .unwrap();
+        std::fs::write(&wasm_path, build_static_plugin_wasm(&bytes, b"eb")).unwrap();
+    }
+    let first_reload = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let env = burst_rx.recv().await.unwrap();
+            if matches!(env.event, ReloadEvent::Reloaded { .. }) {
+                return env.event;
+            }
+        }
+    })
+    .await
+    .expect("coalesced reload");
+    assert!(matches!(first_reload, ReloadEvent::Reloaded { .. }));
+    // No 5 separate reloads should fire; at most a single coalesced reload for the burst.
+    let mut extra_reloads = 0usize;
+    while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), burst_rx.recv()).await
+    {
+        if matches!(env.event, ReloadEvent::Reloaded { .. }) {
+            extra_reloads += 1;
+        }
+    }
+    assert!(
+        extra_reloads <= 1,
+        "burst writes should coalesce, saw {} extra reloads",
+        extra_reloads
+    );
+
+    hmr.dispose();
 }
