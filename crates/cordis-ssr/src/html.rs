@@ -8,6 +8,7 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::codec::{DEFAULT_MAX_ISLAND_PROPS_BYTES, from_postcard_bounded};
 use crate::escape::{escape_script_json, escape_style, sanitize_url_attr};
 
 /// Default error-boundary fallback markup emitted when a deferred `Suspense`
@@ -339,8 +340,8 @@ pub fn encode_island_props<T: Serialize>(props: &T) -> Result<String, SsrError> 
 /// Decodes a base64 `data-cordis-props` attribute back into `T` via binary `postcard`.
 #[inline]
 pub fn decode_island_props<T: DeserializeOwned>(encoded: &str) -> Result<T, SsrError> {
-    let bytes = decode_base64(encoded)?;
-    postcard::from_bytes(&bytes).map_err(SsrError::from)
+    let bytes = decode_base64(encoded, DEFAULT_MAX_ISLAND_PROPS_BYTES)?;
+    from_postcard_bounded(&bytes, DEFAULT_MAX_ISLAND_PROPS_BYTES)
 }
 
 pub(crate) fn write_base64(bytes: &[u8], out: &mut String) {
@@ -385,7 +386,7 @@ pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_base64(input: &str) -> Result<Vec<u8>, SsrError> {
+fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>, SsrError> {
     #[inline]
     fn val(b: u8) -> Option<u8> {
         match b {
@@ -401,6 +402,13 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, SsrError> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Ok(Vec::new());
+    }
+    let max_encoded_len = max_bytes.div_ceil(3).saturating_mul(4);
+    if bytes.len() > max_encoded_len {
+        return Err(SsrError::Codec(format!(
+            "base64 island props length ({} bytes) exceeds limit ({max_encoded_len} encoded bytes / {max_bytes} decoded bytes)",
+            bytes.len()
+        )));
     }
     if !bytes.len().is_multiple_of(4) {
         return Err(SsrError::Codec(
@@ -447,6 +455,12 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, SsrError> {
             out.push((b << 4) | (c >> 2));
             out.push((c << 6) | d);
         }
+    }
+    if out.len() > max_bytes {
+        return Err(SsrError::Codec(format!(
+            "decoded island props length ({} bytes) exceeds limit ({max_bytes} bytes)",
+            out.len()
+        )));
     }
     Ok(out)
 }

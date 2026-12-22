@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod codec;
 mod escape;
 mod head;
 mod html;
@@ -24,6 +25,10 @@ mod manifest;
 mod stream;
 mod wasm;
 
+pub use codec::{
+    DEFAULT_MAX_FRAGMENT_BYTES, DEFAULT_MAX_ISLAND_PROPS_BYTES, DEFAULT_MAX_MANIFEST_BYTES,
+    DEFAULT_MAX_POSTCARD_DEPTH,
+};
 pub use escape::{
     VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template, escape_text,
     is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag,
