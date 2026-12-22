@@ -983,6 +983,9 @@ mod native {
         );
 
         // 2. Adjacent sidecar manifest with non-empty name -> preferred over file_stem().
+        //    When `cordis.yml` declares a different `id: alpha`, `cordis doctor` catches the
+        //    mismatch (matching config-driven `cordis run`). When `cordis.yml` has no `id`,
+        //    `cordis doctor` falls back to the sidecar manifest name and passes.
         let manifest = WasmPluginManifest::new("logical-alpha");
         std::fs::write(&manifest_path, postcard::to_allocvec(&manifest).unwrap()).unwrap();
         let manifest_out = sign(None).expect("sidecar manifest name signing succeeds");
@@ -990,7 +993,29 @@ mod native {
         strict_loader
             .compile_file_with_manifest(&wasm_path, &manifest)
             .expect("strict loader accepts sidecar manifest name signature");
-        let doc_manifest = run_doc();
+        let doc_id_precedence = run_doc();
+        assert!(
+            doc_id_precedence.has_failures(),
+            "expected doctor to enforce cordis.yml id precedence over sidecar manifest"
+        );
+        let formatted_id_precedence = format_doctor_report(&doc_id_precedence);
+        assert!(
+            formatted_id_precedence.contains("plugin_name mismatch")
+                && formatted_id_precedence.contains("--plugin-name alpha"),
+            "expected plugin_name mismatch with --plugin-name alpha hint:\n{formatted_id_precedence}"
+        );
+
+        let no_id_cfg_path = dir.join("cordis-no-id.yml");
+        std::fs::write(&no_id_cfg_path, "[]\n").unwrap();
+        let doc_manifest = run_doctor_with_options(
+            &no_id_cfg_path,
+            &BTreeMap::new(),
+            &[wasm_path.to_string_lossy().into_owned()],
+            &dir,
+            false,
+            &pk_list,
+            &[],
+        );
         assert!(
             !doc_manifest.has_failures(),
             "{}",
@@ -1009,6 +1034,270 @@ mod native {
         // 5. Explicit blank/whitespace-only plugin_name returns a clear error.
         let blank_err = sign(Some("   ")).unwrap_err();
         assert!(blank_err.contains("empty or whitespace-only"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hyphenated_plugin_build_emits_postcard_sidecar_and_passes_doctor_run_and_preload() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use cordis_cli::{
+            BuildOptions, EnvLoadOptions, check_yaml_content, load_wasm_manifest_file, run_build,
+            run_check_file_with_mode,
+        };
+
+        let dir = temp_dir("hyphenated-e2e");
+        let sk_path = dir.join("cordis.ml-dsa-65.sk");
+        let pk_path = dir.join("cordis.ml-dsa-65.pk");
+        let out_dir = dir.join("target/wasm32-wasip2/release");
+        let wasm_path = out_dir.join("my_plugin.wasm");
+        let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+        let sidecar_path = out_dir.join("my_plugin.wasm.postcard");
+        let json_sidecar_path = out_dir.join("my_plugin.wasm.json");
+        let cfg_path = dir.join("cordis.yml");
+
+        std::fs::create_dir_all(&out_dir).unwrap();
+        run_keygen(&KeygenOptions {
+            out_secret: sk_path.to_string_lossy().into_owned(),
+            out_public: pk_path.to_string_lossy().into_owned(),
+            force: false,
+        })
+        .unwrap();
+
+        // Write a fixture component .wasm and an executable mock compiler script that copies it.
+        let fixture_wasm = dir.join("fixture.wasm");
+        std::fs::write(&fixture_wasm, compile_rev_wasm(42)).unwrap();
+        let build_script = dir.join("mock_build.sh");
+        std::fs::write(
+            &build_script,
+            format!(
+                "#!/bin/sh\nmkdir -p \"{}\"\ncp \"{}\" \"{}\"\n",
+                out_dir.display(),
+                fixture_wasm.display(),
+                wasm_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&build_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&build_script, perms).unwrap();
+
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "- id: my-plugin\n  name: ./target/wasm32-wasip2/release/my_plugin.wasm\n  source: .\n  build:\n    - {}\n",
+                build_script.display()
+            ),
+        )
+        .unwrap();
+
+        // 1. `cordis check` preserves `cordis.yml` `id` in `wasm_plugin_ids`.
+        let check_report = run_check_file_with_mode(&cfg_path, None, &BTreeMap::new(), &[]);
+        assert!(
+            check_report.wasm_plugins.is_empty(),
+            "before build, .wasm does not exist on disk yet"
+        );
+        let in_memory_check = check_yaml_content(
+            &cfg_path.display().to_string(),
+            &std::fs::read_to_string(&cfg_path).unwrap(),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert!(in_memory_check.is_ok());
+        assert_eq!(
+            in_memory_check
+                .wasm_plugin_ids
+                .get("./target/wasm32-wasip2/release/my_plugin.wasm")
+                .map(String::as_str),
+            Some("my-plugin")
+        );
+
+        // 2. `cordis build --release --sign-key` produces `.wasm.sig` bound to `my-plugin`
+        //    AND binary `.wasm.postcard` with `name == "my-plugin"` (never JSON).
+        let build_opts = BuildOptions {
+            path: cfg_path.to_string_lossy().into_owned(),
+            release: true,
+            target: cordis_cli::DEFAULT_WASM_BUILD_TARGET.to_string(),
+            jobs: Some(1),
+            sign_key: Some(sk_path.to_string_lossy().into_owned()),
+            env: EnvLoadOptions {
+                no_env: true,
+                ..EnvLoadOptions::default()
+            },
+        };
+        let build_exit = run_build(&build_opts, &BTreeMap::new())
+            .await
+            .expect("cordis build should succeed");
+        assert_eq!(build_exit, 0);
+        assert!(wasm_path.is_file(), "built .wasm must exist");
+        assert!(sig_path.is_file(), "built .wasm.sig must exist");
+        assert!(sidecar_path.is_file(), "built .wasm.postcard must exist");
+        assert!(
+            !json_sidecar_path.exists(),
+            "cordis build must never auto-generate JSON sidecars"
+        );
+
+        let envelope =
+            WasmSignatureEnvelope::from_postcard(&std::fs::read(&sig_path).unwrap()).unwrap();
+        assert_eq!(envelope.plugin_name.as_deref(), Some("my-plugin"));
+
+        let decoded_manifest = load_wasm_manifest_file(&sidecar_path).unwrap();
+        assert_eq!(decoded_manifest.name, "my-plugin");
+
+        // 3. `cordis doctor --trust-key` passes for the built hyphenated plugin.
+        let trust_keys = vec![pk_path.to_string_lossy().into_owned()];
+        let doctor_pass = run_doctor_with_options(
+            &cfg_path,
+            &BTreeMap::new(),
+            &[],
+            &dir,
+            false,
+            &trust_keys,
+            &[],
+        );
+        assert!(
+            !doctor_pass.has_failures(),
+            "expected doctor to pass for built hyphenated plugin:\n{}",
+            format_doctor_report(&doctor_pass)
+        );
+
+        // 4. `cordis doctor --trust-key` also passes without the sidecar (pure `cordis.yml` id).
+        std::fs::remove_file(&sidecar_path).unwrap();
+        let doctor_without_sidecar = run_doctor_with_options(
+            &cfg_path,
+            &BTreeMap::new(),
+            &[],
+            &dir,
+            false,
+            &trust_keys,
+            &[],
+        );
+        assert!(
+            !doctor_without_sidecar.has_failures(),
+            "expected doctor to pass via cordis.yml id even without sidecar:\n{}",
+            format_doctor_report(&doctor_without_sidecar)
+        );
+
+        // 5. `cordis doctor --trust-key` fails with PluginNameMismatch and `--plugin-name my-plugin`
+        //    hint when the artifact is signed with the wrong name (`my_plugin`).
+        run_sign_wasm(&SignWasmOptions {
+            wasm_path: wasm_path.to_string_lossy().into_owned(),
+            secret_key_path: sk_path.to_string_lossy().into_owned(),
+            out_path: None,
+            plugin_name: Some("my_plugin".to_string()),
+        })
+        .unwrap();
+        let doctor_mismatch = run_doctor_with_options(
+            &cfg_path,
+            &BTreeMap::new(),
+            &[],
+            &dir,
+            false,
+            &trust_keys,
+            &[],
+        );
+        assert!(doctor_mismatch.has_failures());
+        let formatted_mismatch = format_doctor_report(&doctor_mismatch);
+        assert!(
+            formatted_mismatch.contains("plugin_name mismatch")
+                && formatted_mismatch.contains("--plugin-name my-plugin"),
+            "expected PluginNameMismatch and --plugin-name my-plugin hint:\n{formatted_mismatch}"
+        );
+
+        // 6. Unsigned plugin fix hint in `cordis doctor` also passes `--plugin-name my-plugin`.
+        std::fs::remove_file(&sig_path).unwrap();
+        let doctor_unsigned = run_doctor_with_options(
+            &cfg_path,
+            &BTreeMap::new(),
+            &[],
+            &dir,
+            false,
+            &trust_keys,
+            &[],
+        );
+        assert!(doctor_unsigned.has_failures());
+        let formatted_unsigned = format_doctor_report(&doctor_unsigned);
+        assert!(
+            formatted_unsigned.contains("--plugin-name my-plugin"),
+            "expected unsigned fix hint to include --plugin-name my-plugin:\n{formatted_unsigned}"
+        );
+
+        // 7. Rebuilding with an existing user-authored `.wasm.postcard` or `<stem>.manifest.postcard`
+        //    must NEVER overwrite the existing sidecar.
+        let mut custom_manifest = WasmPluginManifest::new("my-plugin");
+        custom_manifest.inject.insert("logger".to_string());
+        let custom_bytes = cordis_wasm_host::encode_postcard(&custom_manifest).unwrap();
+        std::fs::write(&sidecar_path, &custom_bytes).unwrap();
+
+        let rebuild_exit = run_build(&build_opts, &BTreeMap::new())
+            .await
+            .expect("rebuild should succeed");
+        assert_eq!(rebuild_exit, 0);
+        assert_eq!(
+            std::fs::read(&sidecar_path).unwrap(),
+            custom_bytes,
+            "cordis build must not overwrite existing .wasm.postcard"
+        );
+
+        // Also check `<stem>.manifest.postcard` preservation.
+        std::fs::remove_file(&sidecar_path).unwrap();
+        let alt_sidecar_path = out_dir.join("my_plugin.manifest.postcard");
+        std::fs::write(&alt_sidecar_path, &custom_bytes).unwrap();
+        let rebuild_alt_exit = run_build(&build_opts, &BTreeMap::new())
+            .await
+            .expect("rebuild with .manifest.postcard should succeed");
+        assert_eq!(rebuild_alt_exit, 0);
+        assert!(
+            !sidecar_path.exists(),
+            "cordis build must not create .wasm.postcard when .manifest.postcard exists"
+        );
+        assert_eq!(
+            std::fs::read(&alt_sidecar_path).unwrap(),
+            custom_bytes,
+            "cordis build must not overwrite existing .manifest.postcard"
+        );
+
+        // Reset to auto-generated `.wasm.postcard` via fresh build for runtime tests.
+        std::fs::remove_file(&alt_sidecar_path).unwrap();
+        let fresh_build_exit = run_build(&build_opts, &BTreeMap::new())
+            .await
+            .expect("fresh build should succeed");
+        assert_eq!(fresh_build_exit, 0);
+        assert!(sidecar_path.is_file());
+
+        // 8. Config-driven `cordis run --trust-key` passes strict ML-DSA-65 verification.
+        let logger_service = LoggerService::new();
+        let logger = logger_service.logger("hyphenated-e2e");
+        let run_cfg = WorkerConfig {
+            base_url: Some(dir.to_string_lossy().into_owned()),
+            path: "./cordis.yml".to_string(),
+            allow_unsigned_wasm: false,
+            trust_keys: trust_keys.clone(),
+            ..WorkerConfig::default()
+        };
+        let config_runtime = NativeRuntime::boot(&run_cfg, &logger)
+            .await
+            .expect("config-driven cordis run --trust-key must pass for hyphenated plugin");
+        config_runtime.shutdown(None).await;
+
+        // 9. Direct `cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm --trust-key`
+        //    preload reads `my_plugin.wasm.postcard` and passes strict ML-DSA-65 verification.
+        let empty_cfg = dir.join("empty.yml");
+        std::fs::write(&empty_cfg, "[]\n").unwrap();
+        let preload_cfg = WorkerConfig {
+            base_url: Some(dir.to_string_lossy().into_owned()),
+            path: "./empty.yml".to_string(),
+            wasm_plugins: vec!["./target/wasm32-wasip2/release/my_plugin.wasm".to_string()],
+            allow_unsigned_wasm: false,
+            trust_keys,
+            ..WorkerConfig::default()
+        };
+        let preload_runtime = NativeRuntime::boot(&preload_cfg, &logger)
+            .await
+            .expect("direct cordis run --wasm --trust-key preload must pass via postcard sidecar");
+        preload_runtime.shutdown(None).await;
 
         let _ = std::fs::remove_dir_all(&dir);
     }

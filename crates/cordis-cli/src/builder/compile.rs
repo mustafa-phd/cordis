@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cordis_core::integrity::MlDsa65SecretKey;
-use cordis_wasm_host::WasmSignatureEnvelope;
+use cordis_wasm_host::{WasmPluginManifest, WasmSignatureEnvelope, encode_postcard};
 use futures_util::stream::{self, StreamExt};
 use tokio::process::Command;
 
@@ -16,7 +16,7 @@ use super::types::{
     next_cordis_tmp_name,
 };
 use crate::cli::BuildOptions;
-use crate::config::validate_wasm_plugin_path;
+use crate::config::{WASM_MANIFEST_SIDECAR_EXT, validate_wasm_plugin_path};
 use crate::diagnostics::WASM_MAGIC_HEADER;
 use crate::integrity_cli::load_secret_key_async;
 
@@ -199,6 +199,50 @@ pub async fn build_single_plugin_with_signing(
     })
 }
 
+/// Atomically writes a minimal binary `postcard` sidecar manifest (`<output>.wasm.postcard`)
+/// containing [`WasmPluginManifest::new(plugin_id)`] whenever `plugin_id` differs from the
+/// `.wasm` output file stem and no sidecar manifest (`<output>.wasm.postcard` or
+/// `<stem>.manifest.postcard`) already exists on disk.
+async fn atomic_write_wasm_manifest_sidecar_if_needed(
+    wasm_path: &Path,
+    plugin_id: &str,
+) -> Result<Option<PathBuf>, BuildError> {
+    let trimmed_id = plugin_id.trim();
+    if trimmed_id.is_empty() {
+        return Ok(None);
+    }
+    let output_stem = wasm_path.file_stem().and_then(|s| s.to_str());
+    if output_stem == Some(trimmed_id) {
+        return Ok(None);
+    }
+
+    let mut appended = wasm_path.as_os_str().to_os_string();
+    appended.push(".");
+    appended.push(WASM_MANIFEST_SIDECAR_EXT);
+    let direct_path = PathBuf::from(appended);
+    if tokio::fs::try_exists(&direct_path).await.unwrap_or(false) {
+        return Ok(None);
+    }
+
+    if let Some(stem) = output_stem {
+        let alt_path =
+            wasm_path.with_file_name(format!("{stem}.manifest.{WASM_MANIFEST_SIDECAR_EXT}"));
+        if tokio::fs::try_exists(&alt_path).await.unwrap_or(false) {
+            return Ok(None);
+        }
+    }
+
+    let manifest = WasmPluginManifest::new(trimmed_id);
+    let bytes = encode_postcard(&manifest).map_err(|err| {
+        BuildError::Io(format!(
+            "failed to encode postcard manifest sidecar for {}: {err}",
+            wasm_path.display()
+        ))
+    })?;
+    atomic_write_bytes(&direct_path, &bytes, "WASM manifest sidecar").await?;
+    Ok(Some(direct_path))
+}
+
 async fn finalize_wasm_artifact(
     spec: &ResolvedPluginBuild,
     signing_key: Option<&MlDsa65SecretKey>,
@@ -232,8 +276,11 @@ async fn finalize_wasm_artifact(
         });
     }
 
-    // Write the detached `.wasm.sig` sidecar atomically BEFORE replacing the `.wasm` artifact
-    // so hot-reload watchers never observe a `.wasm` binary with a missing or stale signature.
+    // Write the minimal binary `postcard` sidecar manifest (when `spec.id` differs from the
+    // output file stem and no user-authored sidecar exists) and detached `.wasm.sig` sidecar
+    // atomically BEFORE replacing the `.wasm` artifact so hot-reload watchers and `--wasm`
+    // preloads never observe a `.wasm` binary with missing/stale identity or signature metadata.
+    atomic_write_wasm_manifest_sidecar_if_needed(&spec.output_path, &spec.id).await?;
     if let Some(secret_key) = signing_key {
         atomic_write_wasm_signature(&spec.output_path, &bytes, secret_key, Some(spec.id.clone()))
             .await?;

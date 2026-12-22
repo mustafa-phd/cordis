@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use cordis_include::{
@@ -91,6 +91,8 @@ pub struct CheckReport {
     pub config_path: String,
     pub diagnostics: Vec<CheckDiagnostic>,
     pub wasm_plugins: Vec<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub wasm_plugin_ids: HashMap<String, String>,
     pub files_verified: bool,
 }
 
@@ -184,6 +186,7 @@ pub fn check_yaml_content(
             config_path: config_path.to_string(),
             diagnostics,
             wasm_plugins: Vec::new(),
+            wasm_plugin_ids: HashMap::new(),
             files_verified: false,
         };
     }
@@ -250,14 +253,16 @@ pub(super) fn validate_interpolated_config_value(
         }
     }
 
-    // Extract plugin paths from the interpolated config and any extra configured plugins.
+    // Extract plugin paths and optional declared `id`s from the interpolated config and any extra configured plugins.
     let mut extracted_plugins = Vec::new();
+    let mut extracted_plugin_ids = HashMap::new();
     let mut seen_plugins = HashSet::new();
-    collect_plugin_paths(
+    collect_plugin_paths_with_ids(
         interpolated_value,
         false,
         &mut seen_plugins,
         &mut extracted_plugins,
+        Some(&mut extracted_plugin_ids),
     );
     for extra in extra_plugins {
         if seen_plugins.insert(extra.clone()) {
@@ -272,9 +277,13 @@ pub(super) fn validate_interpolated_config_value(
         ..WorkerConfig::default()
     };
     if worker_cfg.validate_plugins().is_err() {
+        let mut valid_set = HashSet::new();
         for plugin_path in &extracted_plugins {
             match validate_wasm_plugin_path(plugin_path) {
-                Ok(()) => valid_wasm_plugins.push(plugin_path.clone()),
+                Ok(()) => {
+                    valid_set.insert(plugin_path.clone());
+                    valid_wasm_plugins.push(plugin_path.clone());
+                }
                 Err(err) => diagnostics.push(CheckDiagnostic {
                     kind: CheckDiagnosticKind::PluginPolicy,
                     message: err.to_string(),
@@ -283,6 +292,7 @@ pub(super) fn validate_interpolated_config_value(
                 }),
             }
         }
+        extracted_plugin_ids.retain(|path, _| valid_set.contains(path));
     } else {
         valid_wasm_plugins = extracted_plugins;
     }
@@ -303,6 +313,7 @@ pub(super) fn validate_interpolated_config_value(
         config_path: config_path.to_string(),
         diagnostics,
         wasm_plugins: valid_wasm_plugins,
+        wasm_plugin_ids: extracted_plugin_ids,
         files_verified: false,
     }
 }
@@ -346,6 +357,7 @@ pub fn run_check(options: &CheckOptions) -> CheckReport {
                     column: None,
                 }],
                 wasm_plugins: Vec::new(),
+                wasm_plugin_ids: HashMap::new(),
                 files_verified: false,
             },
         }
@@ -362,6 +374,7 @@ pub fn run_check(options: &CheckOptions) -> CheckReport {
                 column: None,
             }],
             wasm_plugins: Vec::new(),
+            wasm_plugin_ids: HashMap::new(),
             files_verified: false,
         }
     }
@@ -607,6 +620,7 @@ pub fn run_check_file_with_mode(
                 config_path: display_path,
                 diagnostics,
                 wasm_plugins: Vec::new(),
+                wasm_plugin_ids: HashMap::new(),
                 files_verified: false,
             };
         }
@@ -689,6 +703,10 @@ pub fn run_check_file_with_mode(
         }
     }
 
+    let verified_set: HashSet<&str> = verified_plugins.iter().map(String::as_str).collect();
+    report
+        .wasm_plugin_ids
+        .retain(|path, _| verified_set.contains(path.as_str()));
     report.wasm_plugins = verified_plugins;
     report.files_verified = true;
     report
@@ -775,24 +793,49 @@ pub(super) fn push_unique_plugin(path: &str, seen: &mut HashSet<String>, out: &m
     }
 }
 
+fn record_plugin_path(
+    path: &str,
+    plugin_id: Option<&str>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    plugin_ids: Option<&mut HashMap<String, String>>,
+) {
+    push_unique_plugin(path, seen, out);
+    if let (Some(id), Some(map)) = (plugin_id, plugin_ids) {
+        map.entry(path.to_string())
+            .or_insert_with(|| id.to_string());
+    }
+}
+
 /// Extracts plugin module paths from a Cordis configuration tree.
 ///
 /// Supports:
 /// - `wasm_plugins` / `wasmPlugins` arrays (all entries are treated as strict plugin paths)
 /// - `plugins` arrays or maps
 /// - Top-level or `@cordisjs/group` spec entry lists (`- id: ...\n  name: ./plugin.wasm`)
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn collect_plugin_paths(
     value: &ConfigValue,
     strict_list: bool,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
 ) {
+    collect_plugin_paths_with_ids(value, strict_list, seen, out, None);
+}
+
+fn collect_plugin_paths_with_ids(
+    value: &ConfigValue,
+    strict_list: bool,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    mut plugin_ids: Option<&mut HashMap<String, String>>,
+) {
     match value {
         ConfigValue::String(s) if strict_list => {
             push_unique_plugin(s, seen, out);
         }
         ConfigValue::RawValue(inner) => {
-            collect_plugin_paths(inner, strict_list, seen, out);
+            collect_plugin_paths_with_ids(inner, strict_list, seen, out, plugin_ids);
         }
         ConfigValue::Array(items) => {
             for item in items {
@@ -803,7 +846,13 @@ pub(super) fn collect_plugin_paths(
                         }
                     }
                     ConfigValue::Object(_) | ConfigValue::RawValue(_) => {
-                        collect_plugin_paths(item, strict_list, seen, out);
+                        collect_plugin_paths_with_ids(
+                            item,
+                            strict_list,
+                            seen,
+                            out,
+                            plugin_ids.as_deref_mut(),
+                        );
                     }
                     _ => {}
                 }
@@ -813,58 +862,101 @@ pub(super) fn collect_plugin_paths(
             // Check if this object is a `@cordisjs/group` spec entry.
             if value.spec_name() == Some(GROUP_NAME) {
                 if let Some(cfg) = value.get("config") {
-                    collect_plugin_paths(cfg, false, seen, out);
+                    collect_plugin_paths_with_ids(cfg, false, seen, out, plugin_ids);
                 }
                 return;
             }
 
+            let entry_id = value
+                .get("id")
+                .map(unwrap_raw_config_value)
+                .and_then(ConfigValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
             for (key, val) in entries {
                 match key.as_str() {
                     "wasm_plugins" | "wasmPlugins" => {
-                        collect_plugin_paths(val, true, seen, out);
+                        collect_plugin_paths_with_ids(
+                            val,
+                            true,
+                            seen,
+                            out,
+                            plugin_ids.as_deref_mut(),
+                        );
                     }
                     "plugins" => match val {
                         ConfigValue::Array(_) | ConfigValue::RawValue(_) => {
-                            collect_plugin_paths(val, false, seen, out);
+                            collect_plugin_paths_with_ids(
+                                val,
+                                false,
+                                seen,
+                                out,
+                                plugin_ids.as_deref_mut(),
+                            );
                         }
                         ConfigValue::Object(plugin_map) => {
                             for (plugin_key, plugin_val) in plugin_map {
                                 if looks_like_plugin_file_path(plugin_key) {
-                                    push_unique_plugin(plugin_key, seen, out);
+                                    let map_entry_id = unwrap_raw_config_value(plugin_val)
+                                        .get("id")
+                                        .map(unwrap_raw_config_value)
+                                        .and_then(ConfigValue::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    record_plugin_path(
+                                        plugin_key,
+                                        map_entry_id,
+                                        seen,
+                                        out,
+                                        plugin_ids.as_deref_mut(),
+                                    );
                                 }
-                                collect_plugin_paths(plugin_val, false, seen, out);
+                                collect_plugin_paths_with_ids(
+                                    plugin_val,
+                                    false,
+                                    seen,
+                                    out,
+                                    plugin_ids.as_deref_mut(),
+                                );
                             }
                         }
                         ConfigValue::String(s) if strict_list || looks_like_plugin_file_path(s) => {
-                            push_unique_plugin(s, seen, out);
+                            record_plugin_path(s, entry_id, seen, out, plugin_ids.as_deref_mut());
                         }
                         _ => {}
                     },
                     "wasm" | "module" => {
                         if let Some(s) = val.as_str() {
-                            push_unique_plugin(s, seen, out);
+                            record_plugin_path(s, entry_id, seen, out, plugin_ids.as_deref_mut());
                         }
                     }
                     "path" if strict_list => {
                         if let Some(s) = val.as_str() {
-                            push_unique_plugin(s, seen, out);
+                            record_plugin_path(s, entry_id, seen, out, plugin_ids.as_deref_mut());
                         }
                     }
                     "builds" | "plugin_builds" | "pluginBuilds" => {
-                        collect_plugin_paths(val, false, seen, out);
+                        collect_plugin_paths_with_ids(
+                            val,
+                            false,
+                            seen,
+                            out,
+                            plugin_ids.as_deref_mut(),
+                        );
                     }
                     "output" => {
                         if value.get("source").is_some()
                             && let Some(s) = val.as_str()
                         {
-                            push_unique_plugin(s, seen, out);
+                            record_plugin_path(s, entry_id, seen, out, plugin_ids.as_deref_mut());
                         }
                     }
                     "name" => {
                         if let Some(s) = val.as_str()
                             && (strict_list || looks_like_plugin_file_path(s))
                         {
-                            push_unique_plugin(s, seen, out);
+                            record_plugin_path(s, entry_id, seen, out, plugin_ids.as_deref_mut());
                         }
                     }
                     _ => {}

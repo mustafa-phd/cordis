@@ -204,14 +204,44 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
             .expect("read scaffolded cordis.yml");
         assert!(yml.contains(&format!("- id: {project}")));
         assert!(yml.contains(&format!("./build/{crate_ident}.wasm")));
+        assert!(yml.contains(&format!(
+            "cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}"
+        )));
+        assert!(yml.contains(&format!(
+            "cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {project}"
+        )));
 
         let readme = std::fs::read_to_string(res.cwd.join(project).join("README.md"))
             .expect("read scaffolded README.md");
-        assert!(readme.contains("cordis sign-wasm"));
-        assert!(readme.contains("cordis verify-wasm"));
+        assert!(readme.contains(&format!(
+            "cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}"
+        )));
+        assert!(readme.contains(&format!(
+            "cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {project}"
+        )));
         assert!(readme.contains("postcard"));
-        assert!(res.stdout.contains("cordis sign-wasm"));
+        assert!(res.stdout.contains(&format!(
+            "cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}"
+        )));
+        assert!(res.stdout.contains(&format!(
+            "cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {project}"
+        )));
     }
+
+    // Non-hyphenated project name matches crate filename stem, so next_steps omits --plugin-name.
+    let plain = run_cli(&["demo", "--template", "wasm-plugin-c", "--yes"], None);
+    assert_eq!(plain.code, 0, "scaffold plain failed: {}", plain.output);
+    assert!(
+        plain
+            .stdout
+            .contains("cordis sign-wasm ./build/demo.wasm --key ./cordis.ml-dsa-65.sk\n")
+    );
+    assert!(
+        plain
+            .stdout
+            .contains("cordis verify-wasm ./build/demo.wasm --trust-key ./cordis.ml-dsa-65.pk\n")
+    );
+    assert!(!plain.stdout.contains("--plugin-name"));
 }
 
 #[test]

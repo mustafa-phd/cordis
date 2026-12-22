@@ -2,8 +2,8 @@
 # Build, sign with ML-DSA-65, and run under strict trust verification:
 #   tinygo build -target=wasip2 --wit-package ./wit --wit-world plugin -o ./build/{{crate_name}}.wasm .
 #   cordis keygen
-#   cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
-#   cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+#   cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {{project_name}}
+#   cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {{project_name}}
 #   cordis run --trust-key ./cordis.ml-dsa-65.pk
 - id: {{project_name}}
   name: ./build/{{crate_name}}.wasm

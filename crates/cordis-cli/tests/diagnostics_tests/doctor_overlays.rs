@@ -355,7 +355,7 @@ fn doctor_mode_overlays_verifies_overlay_declared_wasm_plugins_and_overrides() {
         force: true,
     })
     .unwrap();
-    for (wasm_path, name) in [(&prod_wasm, "prod-mod"), (&local_wasm, "local-mod")] {
+    for (wasm_path, name) in [(&prod_wasm, "worker"), (&local_wasm, "local_mod")] {
         run_sign_wasm(&SignWasmOptions {
             wasm_path: wasm_path.to_string_lossy().into_owned(),
             secret_key_path: sk_path.to_string_lossy().into_owned(),
