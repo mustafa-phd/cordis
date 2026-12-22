@@ -565,7 +565,13 @@ async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose()
     let route_plugin = Component::new(move |ctx: Context| -> Result<EffectOutput, CoreError> {
         mount_template_route(&ctx, "/hello/:name", "pages/hello.astro", |req| {
             let mut props = HashMap::new();
-            let name = req.params().get("name").unwrap_or("world").to_owned();
+            let name = req
+                .params()
+                .named
+                .get("name")
+                .map(String::as_str)
+                .unwrap_or("world")
+                .to_owned();
             props.insert("name".to_owned(), TemplateValue::String(name));
             props
         })
@@ -573,7 +579,13 @@ async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose()
 
         mount_template_stream_route(&ctx, "/stream/:id", "pages/stream.astro", |req| {
             let mut props = HashMap::new();
-            let id = req.params().get("id").unwrap_or("0").to_owned();
+            let id = req
+                .params()
+                .named
+                .get("id")
+                .map(String::as_str)
+                .unwrap_or("0")
+                .to_owned();
             props.insert("id".to_owned(), TemplateValue::String(id));
             props
         })
@@ -586,7 +598,13 @@ async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose()
             "en",
             Arc::clone(&head_for_plugin),
             |req| {
-                let id = req.params().get("id").unwrap_or("0").to_owned();
+                let id = req
+                    .params()
+                    .named
+                    .get("id")
+                    .map(String::as_str)
+                    .unwrap_or("0")
+                    .to_owned();
                 let mut props = HashMap::new();
                 props.insert("id".to_owned(), TemplateValue::String(id.clone()));
                 (
@@ -785,19 +803,37 @@ async fn streaming_route_builder_injects_per_request_csp_nonce_async_slots_and_a
         let counter_doc = Arc::clone(&counter_for_plugin);
         TemplateStreamRouteBuilder::new("/app/:section", "pages/dashboard.astro")
             .with_props(|req| {
-                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let section = req
+                    .params()
+                    .named
+                    .get("section")
+                    .map(String::as_str)
+                    .unwrap_or("home")
+                    .to_owned();
                 let mut props = HashMap::new();
                 props.insert("title".to_owned(), TemplateValue::String(section));
                 props
             })
             .with_head("en", Arc::clone(&head_for_plugin), |req| {
-                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let section = req
+                    .params()
+                    .named
+                    .get("section")
+                    .map(String::as_str)
+                    .unwrap_or("home")
+                    .to_owned();
                 PageInfo::new(req.path().to_owned(), format!("App - {section}"))
             })
             .with_context(move |req, render_ctx| {
                 let seq = counter_doc.fetch_add(1, Ordering::Relaxed);
                 let nonce = format!("req-nonce-{seq}");
-                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let section = req
+                    .params()
+                    .named
+                    .get("section")
+                    .map(String::as_str)
+                    .unwrap_or("home")
+                    .to_owned();
                 let options = render_ctx.options.clone().with_nonce(nonce);
                 render_ctx
                     .with_options(options)
@@ -818,7 +854,13 @@ async fn streaming_route_builder_injects_per_request_csp_nonce_async_slots_and_a
             "/frag/:section",
             "pages/dashboard.astro",
             |req| {
-                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let section = req
+                    .params()
+                    .named
+                    .get("section")
+                    .map(String::as_str)
+                    .unwrap_or("home")
+                    .to_owned();
                 let mut props = HashMap::new();
                 props.insert("title".to_owned(), TemplateValue::String(section));
                 props
@@ -826,7 +868,13 @@ async fn streaming_route_builder_injects_per_request_csp_nonce_async_slots_and_a
             move |req, render_ctx| {
                 let seq = counter_frag.fetch_add(1, Ordering::Relaxed);
                 let nonce = format!("frag-nonce-{seq}");
-                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let section = req
+                    .params()
+                    .named
+                    .get("section")
+                    .map(String::as_str)
+                    .unwrap_or("home")
+                    .to_owned();
                 let options = render_ctx.options.clone().with_nonce(nonce);
                 render_ctx
                     .with_options(options)
@@ -846,7 +894,13 @@ async fn streaming_route_builder_injects_per_request_csp_nonce_async_slots_and_a
             "en",
             Arc::clone(&head_for_plugin),
             |req| {
-                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let section = req
+                    .params()
+                    .named
+                    .get("section")
+                    .map(String::as_str)
+                    .unwrap_or("home")
+                    .to_owned();
                 let mut props = HashMap::new();
                 props.insert("title".to_owned(), TemplateValue::String(section.clone()));
                 (

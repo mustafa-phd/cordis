@@ -398,25 +398,11 @@ impl<'a> Runner<'a> {
                 if !r.eat_kw("in") {
                     return Err(pe("expected `in` in for loop", r.sp()));
                 }
-                let iter_val = r.expr()?;
+                let items = r.eval_for_iterable(p, sp)?;
                 if p {
                     r.expect_ch(b')', "expected `)`")?;
                 }
                 let body_pos = r.pos;
-                let items = if !r.exec {
-                    Vec::new()
-                } else {
-                    match iter_val {
-                        TemplateValue::List(xs) => xs,
-                        TemplateValue::Map(m) => {
-                            let mut ks: Vec<_> = m.into_keys().collect();
-                            ks.sort_unstable();
-                            r.budget.charge_alloc(ks.len().max(1), sp)?;
-                            ks.into_iter().map(TemplateValue::String).collect()
-                        }
-                        o => return Err(tm(format!("cannot iterate over {}", o.type_name()), sp)),
-                    }
-                };
                 if items.is_empty() {
                     return r.with_exec(false, |r| {
                         r.scopes.push(HashMap::new());
@@ -564,6 +550,48 @@ impl<'a> Runner<'a> {
             }
             Ok(val)
         }
+        fn eval_for_iterable(&mut self, paren: bool, sp: SourceSpan) -> Result<Vec<TemplateValue>, TemplateError> {
+            let stop = if paren { Tok::Ch(b')') } else { Tok::Ch(b'{') };
+            if self.exec && is_pure_path(self.toks, self.pos, |t| *t == stop) {
+                let (Tok::Id(name), root_sp) = (self.pk().clone(), self.next().1) else { unreachable!() };
+                self.fuel(root_sp)?;
+                let steps = self.read_path_steps()?;
+                let cap = self.budget.limits().max_loop_iterations.saturating_add(1);
+                return match walk_path_ref(self.scopes, &name, root_sp, &steps)? {
+                    Some(Ok(TemplateValue::List(xs))) => Ok(xs.iter().take(cap).cloned().collect()),
+                    Some(Err(TemplateValue::List(xs))) => Ok(xs.into_iter().take(cap).collect()),
+                    Some(Ok(TemplateValue::Map(m))) => {
+                        let mut ks: Vec<_> = m.keys().cloned().collect();
+                        ks.sort_unstable();
+                        self.budget.charge_alloc(ks.len().max(1), sp)?;
+                        Ok(ks.into_iter().map(TemplateValue::String).collect())
+                    }
+                    Some(Err(TemplateValue::Map(m))) => {
+                        let mut ks: Vec<_> = m.into_keys().collect();
+                        ks.sort_unstable();
+                        self.budget.charge_alloc(ks.len().max(1), sp)?;
+                        Ok(ks.into_iter().map(TemplateValue::String).collect())
+                    }
+                    Some(Ok(o)) => Err(tm(format!("cannot iterate over {}", o.type_name()), sp)),
+                    Some(Err(o)) => Err(tm(format!("cannot iterate over {}", o.type_name()), sp)),
+                    None => Err(tm("cannot iterate over null", sp)),
+                };
+            }
+            let iter_val = self.expr()?;
+            if !self.exec {
+                return Ok(Vec::new());
+            }
+            match iter_val {
+                TemplateValue::List(xs) => Ok(xs),
+                TemplateValue::Map(m) => {
+                    let mut ks: Vec<_> = m.into_keys().collect();
+                    ks.sort_unstable();
+                    self.budget.charge_alloc(ks.len().max(1), sp)?;
+                    Ok(ks.into_iter().map(TemplateValue::String).collect())
+                }
+                o => Err(tm(format!("cannot iterate over {}", o.type_name()), sp)),
+            }
+        }
         fn read_path_steps(&mut self) -> Result<Vec<PathStep>, TemplateError> {
             let mut steps = Vec::new();
             loop {
@@ -665,15 +693,36 @@ enum PathStep {
 }
 
 crate::m! {
+    fn is_pure_path(toks: &[(Tok, SourceSpan)], start: usize, is_stop: impl Fn(&Tok) -> bool) -> bool {
+        let Some((Tok::Id(name), _)) = toks.get(start) else { return false; };
+        if matches!(name.as_str(), "null" | "true" | "false") { return false; }
+        let mut i = start + 1;
+        while let Some((t, _)) = toks.get(i) {
+            if *t == Tok::Ch(b'.') {
+                if matches!(toks.get(i + 1).map(|x| &x.0), Some(Tok::Id(_))) { i += 2; } else { return false; }
+            } else if *t == Tok::Ch(b'[') {
+                let mut depth = 1usize;
+                i += 1;
+                while let Some((tk, _)) = toks.get(i) {
+                    if *tk == Tok::Ch(b'[') { depth += 1; }
+                    else if *tk == Tok::Ch(b']') { depth -= 1; if depth == 0 { i += 1; break; } }
+                    else if *tk == Tok::Eof { return false; }
+                    i += 1;
+                }
+                if depth != 0 { return false; }
+            } else {
+                break;
+            }
+        }
+        toks.get(i).is_some_and(|(t, _)| is_stop(t))
+    }
     fn try_path_steps(toks: &[(Tok, SourceSpan)], sc: &mut Scopes, h: &HostRegistry, b: &mut VmBudget) -> Result<Option<(String, SourceSpan, Vec<PathStep>)>, TemplateError> {
+        if !is_pure_path(toks, 0, |t| *t == Tok::Eof) { return Ok(None); }
         let Some((Tok::Id(name), root_sp)) = toks.first() else { return Ok(None); };
-        if matches!(name.as_str(), "null" | "true" | "false") { return Ok(None); }
         let mut r = Runner::new(toks, sc, h, b, true, None);
         if toks.get(1).is_some_and(|t| t.0 == Tok::Eof) { r.fuel(*root_sp)?; return Ok(Some((name.clone(), *root_sp, Vec::new()))); }
-        if !toks.get(1).is_some_and(|t| matches!(t.0, Tok::Ch(b'.' | b'['))) { return Ok(None); }
         r.pos = 1;
         let steps = r.read_path_steps()?;
-        if *r.pk() != Tok::Eof { return Ok(None); }
         r.fuel(*root_sp)?;
         Ok(Some((name.clone(), *root_sp, steps)))
     }

@@ -1112,3 +1112,214 @@ fn concurrent_register_component_and_cache_reload_stay_serialized() {
         .expect("render page");
     assert_eq!(rendered_page.html, format!("<main>{expected_inner}</main>"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compile_and_signed_bundle_verify_do_not_hold_cache_write_lock_and_preserve_state_on_error() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let keypair = MlDsa65Keypair::from_seed(&[77u8; 32]);
+    let service = Arc::new(TemplateService::with_config(TemplateConfig {
+        public_key: Some(keypair.public_key().clone()),
+        ..TemplateConfig::default()
+    }));
+
+    let hot_path = "pages/hot.cordis";
+    let initial = service
+        .register_template(hot_path, "<p>hot-v1</p>")
+        .expect("register hot template");
+    let initial_hash = initial.hash();
+
+    let compiled_ok = TemplateCompiler::new()
+        .compile("<section>signed-v1</section>")
+        .expect("compile signed");
+    let valid_bundle =
+        SignedTemplateBundle::sign(hot_path, &compiled_ok, &keypair).expect("sign valid bundle");
+    let valid_postcard = valid_bundle.to_postcard().expect("encode valid bundle");
+
+    // Tamper signature on a bundle with matching key_id + digest so verify_strict actually runs.
+    let mut bad_sig_bundle = valid_bundle.clone();
+    let mut forged_payload = valid_bundle.payload.clone();
+    forged_payload[0] ^= 0x5A;
+    bad_sig_bundle.payload = forged_payload;
+    bad_sig_bundle.digest = SignedTemplateBundle::compute_digest(
+        bad_sig_bundle.version,
+        &bad_sig_bundle.key_id,
+        &bad_sig_bundle.path,
+        &bad_sig_bundle.payload,
+    );
+    let bad_sig_postcard = bad_sig_bundle
+        .to_postcard()
+        .expect("encode tampered bundle");
+
+    // 1. Deterministic lock-contention proof:
+    // Hold a read guard on `cache` while another thread compiles invalid syntax and verifies
+    // tampered ML-DSA-65 bundles (both struct and postcard). Because CPU-bound compile/decode/verify
+    // runs completely outside `cache.write()`, none of these block on the held read guard.
+    {
+        let cache_arc = service.cache();
+        let _read_guard = cache_arc.read().unwrap();
+        let svc = Arc::clone(&service);
+        let bad_b = bad_sig_bundle.clone();
+        let bad_pc = bad_sig_postcard.clone();
+        let worker = std::thread::spawn(move || {
+            assert!(
+                svc.register_template(hot_path, "---\nconst = ;\n---")
+                    .is_err()
+            );
+            assert!(matches!(
+                svc.load_signed_bundle(&bad_b),
+                Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
+            ));
+            assert!(matches!(
+                svc.load_signed_bundle_postcard(&bad_pc),
+                Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
+            ));
+            assert!(matches!(
+                svc.load_signed_bundle_postcard(&[0xFF, 0xFF, 0xFF]),
+                Err(TemplateError::Codec(_))
+            ));
+        });
+        worker
+            .join()
+            .expect("compile/verify failures must not block on cache.read()");
+    }
+
+    // Existing cached template must be completely untouched after failed compile & verify.
+    assert_eq!(
+        service.get_by_path(hot_path).expect("hot cached").hash,
+        initial_hash
+    );
+    assert_eq!(
+        service.render(hot_path, &HashMap::new()).unwrap().html,
+        "<p>hot-v1</p>"
+    );
+
+    // 2. Concurrent readers (`render` + `get_by_path`) run uninterrupted alongside
+    // template compilations and ML-DSA-65 signed bundle loads.
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let svc = Arc::clone(&service);
+        let stop = Arc::clone(&stop);
+        let reads = Arc::clone(&reads);
+        readers.push(std::thread::spawn(move || {
+            let empty = HashMap::new();
+            while !stop.load(Ordering::Relaxed) {
+                let tpl = svc.get_by_path(hot_path).expect("hot template present");
+                assert!(!tpl.ops.is_empty());
+                let resp = svc.render(hot_path, &empty).expect("render hot template");
+                assert!(
+                    resp.html == "<p>hot-v1</p>" || resp.html == "<section>signed-v1</section>"
+                );
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    for i in 0..20 {
+        let src = format!("---\nconst n = {i};\n---\n<article>item-{{n}}</article>");
+        service
+            .register_template(format!("pages/item_{i}.cordis"), &src)
+            .expect("register template");
+    }
+    service
+        .load_signed_bundle(&valid_bundle)
+        .expect("load valid signed bundle");
+    service
+        .load_signed_bundle_postcard(&valid_postcard)
+        .expect("load valid signed postcard");
+    assert!(service.load_signed_bundle(&bad_sig_bundle).is_err());
+
+    stop.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().expect("reader thread");
+    }
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        service.render(hot_path, &HashMap::new()).unwrap().html,
+        "<section>signed-v1</section>"
+    );
+    service.verify_ledger().expect("ledger must remain valid");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn watcher_reload_compiles_outside_write_lock_and_preserves_cache_on_error() {
+    use cordis_fs::{Fs, MemoryFs, MkdirOptions, WatchEvent, WatchEventKind, WriteOptions};
+    use cordis_template::TemplateWatcher;
+
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("mem:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+    fs.mkdir("mem:///pages", MkdirOptions { recursive: true })
+        .await
+        .expect("mkdir pages");
+
+    let url_str = "mem:///pages/home.cordis";
+    let path_str = "/pages/home.cordis";
+    let service = TemplateService::new();
+    let initial = service
+        .register_template(path_str, "<main>good-v1</main>")
+        .expect("register initial");
+
+    // Write invalid syntax to MemoryFs and trigger handle_watch_event while holding cache.read().
+    fs.file(url_str)
+        .expect("file ref")
+        .write("---\nconst broken = ;\n---\n", WriteOptions::default())
+        .await
+        .expect("write invalid source");
+
+    let bad_ev = WatchEvent {
+        kind: WatchEventKind::Modify,
+        url: url::Url::parse(url_str).expect("parse url"),
+    };
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let reader_cache = service.cache();
+    let reader = std::thread::spawn(move || {
+        let _read_guard = reader_cache.read().unwrap();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().expect("reader acquired cache.read()");
+    let inv = TemplateWatcher::handle_watch_event(bad_ev, Some(fs.clone()), service.cache(), None)
+        .await
+        .expect("invalidation event");
+    assert!(inv.error.is_some(), "syntax error must be reported");
+    assert!(inv.invalidated.is_empty());
+    let _ = release_tx.send(());
+    reader.join().expect("reader thread");
+
+    // Existing cache entry must be preserved.
+    assert_eq!(
+        service.get_by_path(path_str).expect("still cached").hash,
+        initial.hash()
+    );
+    assert_eq!(
+        service.render(path_str, &HashMap::new()).unwrap().html,
+        "<main>good-v1</main>"
+    );
+
+    // Valid update succeeds atomically and updates rendered output.
+    fs.file(url_str)
+        .expect("file ref")
+        .write("<main>good-v2</main>", WriteOptions::default())
+        .await
+        .expect("write valid source");
+    let ok_ev = WatchEvent {
+        kind: WatchEventKind::Modify,
+        url: url::Url::parse(url_str).expect("parse url"),
+    };
+    let inv = TemplateWatcher::handle_watch_event(ok_ev, Some(fs), service.cache(), None)
+        .await
+        .expect("reload event");
+    assert!(inv.error.is_none());
+    assert_eq!(inv.invalidated, vec![initial.id()]);
+    assert_eq!(
+        service.render(path_str, &HashMap::new()).unwrap().html,
+        "<main>good-v2</main>"
+    );
+}
