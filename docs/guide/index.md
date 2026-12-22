@@ -19,13 +19,11 @@ Cordis is under active development. The API is not yet stable and may change wit
 
 ### Repository Contributors
 
-If you are cloning the Cordis monorepo to build or test from source, you also need the Rust/WASM toolchain used to compile co-located package bindings (`packages/spec/wasm/cordis_config_core/` and `packages/package-manager/wasm/cordis_package_manager/`):
+If you are cloning the Cordis monorepo to build or test from source, you also need the Rust/WASM toolchain:
 
-- **Rust `1.100.1`** (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-unknown-unknown`** target.
-- **`wasm-bindgen-cli`** matching the `wasm-bindgen` version pinned in `Cargo.lock`.
-- Run **`yarn wasm:build`** before `yarn build`, `yarn wasm:verify`, or `yarn test`.
+- **Rust `1.100.1`** (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-unknown-unknown`** and **`wasm32-wasip2`** targets.
 
-See `AGENTS.md` in the repository root for the full local build and verification commands matching CI.
+See `AGENTS.md` and `package.json` in the repository root for the current `cargo` and `yarn rust:*` verification commands matching CI.
 
 ## Scaffold a Project
 

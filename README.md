@@ -11,7 +11,7 @@ A Meta-Framework of Spatiotemporal Composability.
 
 ## Rust & WASM Workspace Setup
 
-This workspace targets **Rust `1.100.1`** (pinned in [`rust-toolchain.toml`](./rust-toolchain.toml)) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target.
+This workspace targets **Rust `1.100.1`** (pinned in [`rust-toolchain.toml`](./rust-toolchain.toml)) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` and `wasm32-wasip2` targets.
 
 ```bash
 # Verify Rust toolchain and targets
@@ -40,20 +40,20 @@ cargo run
 cargo run -p create-cordis -- my-plugin --template wasm-plugin --yes
 cd my-plugin
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32-wasip2 --release
 ```
 
 Run `cargo run -p create-cordis -- --help` for all options (`--template`, `--dry-run`, `--forced`, `--git`, `--yes`).
 
 ## WASM Plugin Example (`examples/wasm-plugin`)
 
-[`examples/wasm-plugin`](./examples/wasm-plugin) demonstrates a minimal WASM-only Cordis plugin using `serde`, `postcard`, `wasm-bindgen`, and `serde-wasm-bindgen` with zero JSON wire serialization and zero `regex`:
+[`examples/wasm-plugin`](./examples/wasm-plugin) demonstrates a minimal WebAssembly Component Model (`cordis:plugin@0.1.0`) Cordis plugin using `cordis-guest`, `serde`, and binary `postcard` with zero JSON wire serialization and zero `regex`:
 
 ```bash
 # Run native unit tests
 cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
 
-# Lint and build for wasm32-unknown-unknown
-cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-cargo build --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-unknown-unknown --release
+# Lint and build for wasm32-wasip2
+cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
+cargo build --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
 ```
