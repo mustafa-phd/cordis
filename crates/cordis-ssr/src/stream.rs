@@ -10,9 +10,11 @@ use futures_util::{
     stream::{FuturesUnordered, Stream, StreamExt, TryStreamExt, unfold},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    fmt::Write as _,
+    fmt::{self, Write as _},
     pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 
@@ -33,13 +35,31 @@ pub enum StreamingMode {
     OutOfOrder,
     InOrder,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
+
+#[derive(Clone)]
 pub struct RenderOptions {
     pub nonce: Option<String>,
     pub error_mode: ErrorMode,
     pub streaming_mode: StreamingMode,
     pub boundary_timeout: Option<Duration>,
     pub render_timeout: Option<Duration>,
+    pub error_fallback: Option<ErrorFallback>,
+}
+impl fmt::Debug for RenderOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderOptions")
+            .field("nonce", &self.nonce)
+            .field("error_mode", &self.error_mode)
+            .field("streaming_mode", &self.streaming_mode)
+            .field("boundary_timeout", &self.boundary_timeout)
+            .field("render_timeout", &self.render_timeout)
+            .field(
+                "error_fallback",
+                &self.error_fallback.as_ref().map(|_| "<fn>"),
+            )
+            .finish()
+    }
 }
 impl Default for RenderOptions {
     fn default() -> Self {
@@ -49,6 +69,7 @@ impl Default for RenderOptions {
             streaming_mode: StreamingMode::OutOfOrder,
             boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
             render_timeout: Some(DEFAULT_RENDER_TIMEOUT),
+            error_fallback: None,
         }
     }
 }
@@ -64,6 +85,17 @@ impl RenderOptions {
         self.error_mode = m;
         self
     }
+    pub fn with_error_fallback(
+        mut self,
+        f: impl Fn(&SsrError) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.error_fallback = Some(Arc::new(f));
+        self
+    }
+}
+
+fn fallback_html(fb: Option<&ErrorFallback>, err: &SsrError) -> Cow<'static, str> {
+    fb.map_or(Cow::Borrowed(FALLBACK), |f| Cow::Owned(f(err)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -321,42 +353,45 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
     if !pending.is_empty() {
         let _ = write!(init, "{open}{SWAP_RUNTIME_BODY}</script>");
     }
-    let (to, mode) = (make_to(&opts), opts.error_mode);
+    let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
     let (mut act, mut inf) = (BTreeSet::new(), InFlight::new());
     spawn_all(pending, Some(&mut act), &mut inf, to);
     let i = (!init.is_empty()).then_some(init);
     let st = (i, None::<SsrError>, tail, open, nid, act, em, inf);
-    Box::pin(unfold(st, move |mut s| async move {
-        if let Some(r) = s.0.take().map(Ok).or_else(|| s.1.take().map(Err)) {
-            return Some((r, s));
-        }
-        let Some((id, res)) = s.7.next().await else {
-            return s.2.take().map(|t| (Ok(t), s));
-        };
-        let node = match res {
-            Err(e) if mode == ErrorMode::Strict => {
-                s.7 = InFlight::new();
-                let mut c = String::new();
-                for rid in std::mem::take(&mut s.5) {
-                    write_slot(rid, raw(FALLBACK), &s.3, &mut s.6, &mut c, None);
+    Box::pin(unfold(st, move |mut s| {
+        let fb = fb.clone();
+        async move {
+            if let Some(r) = s.0.take().map(Ok).or_else(|| s.1.take().map(Err)) {
+                return Some((r, s));
+            }
+            let Some((id, res)) = s.7.next().await else {
+                return s.2.take().map(|t| (Ok(t), s));
+            };
+            let node = match res {
+                Err(e) if mode == ErrorMode::Strict => {
+                    s.7 = InFlight::new();
+                    let mut c = String::new();
+                    for rid in std::mem::take(&mut s.5) {
+                        write_slot(rid, raw(FALLBACK), &s.3, &mut s.6, &mut c, None);
+                    }
+                    c.push_str(s.2.take().as_deref().unwrap_or(""));
+                    s.1 = Some(e);
+                    return Some((Ok(c), s));
                 }
-                c.push_str(s.2.take().as_deref().unwrap_or(""));
-                s.1 = Some(e);
-                return Some((Ok(c), s));
+                r => {
+                    s.5.remove(&id);
+                    r.unwrap_or_else(|e| raw(fallback_html(fb.as_ref(), &e)))
+                }
+            };
+            let (mut chunk, mut pend) = (String::new(), (Vec::new(), s.4));
+            write_slot(id, node, &s.3, &mut s.6, &mut chunk, Some(&mut pend));
+            s.4 = pend.1;
+            spawn_all(pend.0, Some(&mut s.5), &mut s.7, to);
+            if s.7.is_empty() {
+                chunk.push_str(s.2.take().as_deref().unwrap_or(""));
             }
-            r => {
-                s.5.remove(&id);
-                r.unwrap_or_else(|_| raw(FALLBACK))
-            }
-        };
-        let (mut chunk, mut pend) = (String::new(), (Vec::new(), s.4));
-        write_slot(id, node, &s.3, &mut s.6, &mut chunk, Some(&mut pend));
-        s.4 = pend.1;
-        spawn_all(pend.0, Some(&mut s.5), &mut s.7, to);
-        if s.7.is_empty() {
-            chunk.push_str(s.2.take().as_deref().unwrap_or(""));
+            Some((Ok(chunk), s))
         }
-        Some((Ok(chunk), s))
     }))
 }
 #[derive(Default)]
@@ -391,58 +426,61 @@ fn walk_in_order(html: Html, nid: &mut u64, inf: &mut InFlight, to: To) -> Vec<S
     segs
 }
 fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream {
-    let (to, mode) = (make_to(&opts), opts.error_mode);
+    let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
     let mut st = InOrderState::default();
     st.q = VecDeque::from(walk_in_order(html, &mut st.nid, &mut st.inf, to));
-    Box::pin(unfold(st, move |mut s| async move {
-        loop {
-            while let Some(seg) = s.q.pop_front() {
-                match seg {
-                    Seg::Html(h) => s.out.push_str(&h),
-                    Seg::Head(v) if !s.flushed => s.hs.0.extend(v),
-                    Seg::Head(_) => {}
-                    Seg::HeadTag(tag, ch) if !s.flushed => {
-                        s.hs.0.extend(ch);
-                        s.hs.1.get_or_insert(s.out.len());
-                        s.out.extend(["</", tag, ">"]);
-                    }
-                    Seg::HeadTag(tag, ch) => {
-                        let mut segs =
-                            walk_in_order(Html::Fragment(ch), &mut s.nid, &mut s.inf, to);
-                        segs.push(Seg::Html(format!("</{tag}>")));
-                        prepend(&mut s.q, segs);
-                    }
-                    Seg::Slot(id) => match s.ready.remove(&id) {
-                        Some(Err(e)) if mode == ErrorMode::Strict => {
-                            if !buf_all && let Some(b) = flush_head(&mut s.out, &mut s.hs) {
-                                s.flushed = true;
-                                s.ready.insert(id, Err(e));
+    Box::pin(unfold(st, move |mut s| {
+        let fb = fb.clone();
+        async move {
+            loop {
+                while let Some(seg) = s.q.pop_front() {
+                    match seg {
+                        Seg::Html(h) => s.out.push_str(&h),
+                        Seg::Head(v) if !s.flushed => s.hs.0.extend(v),
+                        Seg::Head(_) => {}
+                        Seg::HeadTag(tag, ch) if !s.flushed => {
+                            s.hs.0.extend(ch);
+                            s.hs.1.get_or_insert(s.out.len());
+                            s.out.extend(["</", tag, ">"]);
+                        }
+                        Seg::HeadTag(tag, ch) => {
+                            let mut segs =
+                                walk_in_order(Html::Fragment(ch), &mut s.nid, &mut s.inf, to);
+                            segs.push(Seg::Html(format!("</{tag}>")));
+                            prepend(&mut s.q, segs);
+                        }
+                        Seg::Slot(id) => match s.ready.remove(&id) {
+                            Some(Err(e)) if mode == ErrorMode::Strict => {
+                                if !buf_all && let Some(b) = flush_head(&mut s.out, &mut s.hs) {
+                                    s.flushed = true;
+                                    s.ready.insert(id, Err(e));
+                                    s.q.push_front(Seg::Slot(id));
+                                    return Some((Ok(b), s));
+                                }
+                                return Some((Err(e), InOrderState::default()));
+                            }
+                            Some(Err(e)) => s.out.push_str(&fallback_html(fb.as_ref(), &e)),
+                            Some(Ok(segs)) => prepend(&mut s.q, segs),
+                            None => {
                                 s.q.push_front(Seg::Slot(id));
-                                return Some((Ok(b), s));
+                                if !buf_all && let Some(b) = flush_head(&mut s.out, &mut s.hs) {
+                                    s.flushed = true;
+                                    return Some((Ok(b), s));
+                                }
+                                break;
                             }
-                            return Some((Err(e), InOrderState::default()));
-                        }
-                        Some(Err(_)) => s.out.push_str(FALLBACK),
-                        Some(Ok(segs)) => prepend(&mut s.q, segs),
-                        None => {
-                            s.q.push_front(Seg::Slot(id));
-                            if !buf_all && let Some(b) = flush_head(&mut s.out, &mut s.hs) {
-                                s.flushed = true;
-                                return Some((Ok(b), s));
-                            }
-                            break;
-                        }
-                    },
+                        },
+                    }
                 }
+                if s.q.is_empty() {
+                    return flush_head(&mut s.out, &mut s.hs).map(|b| (Ok(b), s));
+                }
+                let Some((id, res)) = s.inf.next().await else {
+                    return flush_head(&mut s.out, &mut s.hs).map(|b| (Ok(b), s));
+                };
+                let entry = res.map(|node| walk_in_order(node, &mut s.nid, &mut s.inf, to));
+                s.ready.insert(id, entry);
             }
-            if s.q.is_empty() {
-                return flush_head(&mut s.out, &mut s.hs).map(|b| (Ok(b), s));
-            }
-            let Some((id, res)) = s.inf.next().await else {
-                return flush_head(&mut s.out, &mut s.hs).map(|b| (Ok(b), s));
-            };
-            let entry = res.map(|node| walk_in_order(node, &mut s.nid, &mut s.inf, to));
-            s.ready.insert(id, entry);
         }
     }))
 }
