@@ -79,9 +79,10 @@ impl TemplateResponse {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Decodes a [`TemplateResponse`] from binary `postcard` bytes.
+    /// Decodes a [`TemplateResponse`] from binary `postcard` bytes with bounded nesting depth
+    /// and trailing-byte rejection.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-        postcard::from_bytes(bytes).map_err(TemplateError::from)
+        from_postcard_bounded(bytes)
     }
 }
 

@@ -11,10 +11,10 @@ use serde::de::{
 use crate::error::TemplateError;
 
 /// Default maximum container/enum nesting depth permitted when decoding `postcard` payloads.
-pub(crate) const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
+pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
 
 /// Decodes a `postcard` payload using [`DEFAULT_MAX_POSTCARD_DEPTH`] and rejects trailing bytes.
-pub(crate) fn from_postcard_bounded<T>(bytes: &[u8]) -> Result<T, TemplateError>
+pub fn from_postcard_bounded<T>(bytes: &[u8]) -> Result<T, TemplateError>
 where
     T: DeserializeOwned,
 {
@@ -23,10 +23,7 @@ where
 
 /// Decodes a `postcard` payload with an explicit container/enum nesting depth limit
 /// and rejects any trailing bytes with [`TemplateError::Codec`].
-pub(crate) fn from_postcard_with_max_depth<T>(
-    bytes: &[u8],
-    max_depth: usize,
-) -> Result<T, TemplateError>
+pub fn from_postcard_with_max_depth<T>(bytes: &[u8], max_depth: usize) -> Result<T, TemplateError>
 where
     T: DeserializeOwned,
 {

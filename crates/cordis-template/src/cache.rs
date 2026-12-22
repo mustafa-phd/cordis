@@ -147,9 +147,10 @@ impl SignedTemplateBundle {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Decodes a signed bundle from binary `postcard` bytes.
+    /// Decodes a signed bundle from binary `postcard` bytes with bounded nesting depth
+    /// and trailing-byte rejection.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-        postcard::from_bytes(bytes).map_err(TemplateError::from)
+        crate::codec::from_postcard_bounded(bytes)
     }
 }
 
