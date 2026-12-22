@@ -10,6 +10,7 @@ mod include;
 mod interpolate;
 mod overlay;
 mod patch;
+mod provenance;
 mod wasm;
 mod wasm_manifest;
 mod yaml;
@@ -30,6 +31,11 @@ pub use overlay::{
     validate_mode_name,
 };
 pub use patch::{PatchOptions, PatchResult, apply_patches};
+pub use provenance::{
+    DEFAULT_ENV_SEPARATOR, PRECEDENCE_BASE, PRECEDENCE_ENV_INTERPOLATION, PRECEDENCE_ENV_PREFIXED,
+    PRECEDENCE_OVERLAY_BASE, PRECEDENCE_PATCH, ProvenanceSnapshot, ProvenanceSource,
+    ValueProvenance, bind_prefixed_env, coerce_env_scalar,
+};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 pub use wasm::{ActiveWasmPlugin, WasmPluginTable};
 pub use wasm_manifest::decl_wasm_manifest_schema;
