@@ -747,6 +747,7 @@ impl Fs {
             mode: opts.mode,
             if_match: native.then(|| opts.if_match.clone()).flatten(),
             append: opts.append,
+            sync: opts.sync,
         };
         let canon = self
             .resolve_policy_url(&mount, url, FsPermissionSet::WRITE, "write", true)

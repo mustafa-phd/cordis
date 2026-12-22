@@ -124,6 +124,8 @@ pub mod entry {
         pub if_match: Option<String>,
         #[serde(default)]
         pub append: bool,
+        #[serde(default)]
+        pub sync: bool,
     }
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct TransferOptions {
@@ -133,6 +135,8 @@ pub mod entry {
         pub if_match: Option<String>,
         #[serde(default)]
         pub append: bool,
+        #[serde(default)]
+        pub sync: bool,
     }
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct WriteResult {
