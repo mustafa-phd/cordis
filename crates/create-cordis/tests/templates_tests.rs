@@ -195,6 +195,27 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
     assert!(wasm_cargo.contains("edition = \"2024\""));
     assert!(wasm_cargo.contains("rust-version = \"1.100.1\""));
 
+    let wasm_lib = BuiltinTemplate::WasmPlugin
+        .files()
+        .iter()
+        .find(|f| f.path == "src/lib.rs")
+        .expect("wasm-plugin src/lib.rs")
+        .contents;
+    assert!(
+        !wasm_lib.contains("#[cfg(test)]"),
+        "wasm-plugin src/lib.rs must keep tests isolated in tests/"
+    );
+    let wasm_tests = BuiltinTemplate::WasmPlugin
+        .files()
+        .iter()
+        .find(|f| f.path == "tests/plugin_tests.rs")
+        .expect("wasm-plugin must include tests/plugin_tests.rs")
+        .contents;
+    assert!(
+        wasm_tests.contains("#[test]"),
+        "wasm-plugin tests/plugin_tests.rs must contain unit tests"
+    );
+
     let wasm_yml = BuiltinTemplate::WasmPlugin
         .files()
         .iter()

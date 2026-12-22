@@ -36,37 +36,16 @@ pub(super) struct PmQueryResponse {
     pub(super) resolved: Option<String>,
 }
 
+#[path = "../common/mod.rs"]
+mod common;
+
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
-static HAS_WASM32_WASIP2: OnceLock<bool> = OnceLock::new();
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
-static E2E_V2_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
 static E2E_V2_STRICT_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SHARED_E2E_LOADER: OnceLock<WasmPluginLoader> = OnceLock::new();
 
 pub(super) fn has_wasm32_wasip2_target() -> bool {
-    *HAS_WASM32_WASIP2.get_or_init(|| {
-        if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
-            && output.status.success()
-        {
-            let sysroot = String::from_utf8_lossy(&output.stdout);
-            let target_dir = Path::new(sysroot.trim())
-                .join("lib")
-                .join("rustlib")
-                .join("wasm32-wasip2");
-            if target_dir.is_dir() {
-                return true;
-            }
-        }
-        if let Ok(output) = Command::new("rustup")
-            .args(["target", "list", "--installed"])
-            .output()
-            && output.status.success()
-        {
-            let installed = String::from_utf8_lossy(&output.stdout);
-            return installed.lines().any(|line| line.trim() == "wasm32-wasip2");
-        }
-        false
-    })
+    common::has_wasm32_wasip2_target()
 }
 
 pub(super) fn shared_e2e_loader() -> WasmPluginLoader {
@@ -137,61 +116,7 @@ pub(super) fn compiled_e2e_guest_wasm() -> Option<PathBuf> {
 }
 
 pub(super) fn compiled_e2e_guest_v2_wasm() -> Option<PathBuf> {
-    if !has_wasm32_wasip2_target() {
-        eprintln!(
-            "[wasm_e2e] skipping Rust wasm32-wasip2 v2 guest test: target `wasm32-wasip2` is not installed"
-        );
-        return None;
-    }
-    if let Some(path) = E2E_V2_WASM_PATH.get() {
-        return Some(path.clone());
-    }
-    let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(path) = E2E_V2_WASM_PATH.get() {
-        return Some(path.clone());
-    }
-
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let guest_dir = manifest_dir.join("tests").join("e2e_guest");
-    let guest_manifest = guest_dir.join("Cargo.toml");
-    let target_dir = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .join("target")
-        .join("e2e-guest-v2-target");
-
-    let status = Command::new("cargo")
-        .arg("build")
-        .arg("--release")
-        .arg("--locked")
-        .arg("--features")
-        .arg("v2")
-        .arg("--manifest-path")
-        .arg(&guest_manifest)
-        .arg("--target")
-        .arg("wasm32-wasip2")
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .status()
-        .expect("spawn cargo build for e2e_guest v2");
-    assert!(
-        status.success(),
-        "failed to build e2e_guest --features v2 for wasm32-wasip2: {status}"
-    );
-
-    let wasm_path = target_dir
-        .join("wasm32-wasip2")
-        .join("release")
-        .join("cordis_wasm_e2e_guest.wasm");
-    assert!(
-        wasm_path.exists(),
-        "expected compiled e2e_guest v2 wasm at {}",
-        wasm_path.display()
-    );
-
-    let _ = E2E_V2_WASM_PATH.set(wasm_path.clone());
-    Some(wasm_path)
+    common::compiled_e2e_guest_v2_wasm()
 }
 
 pub(super) fn compiled_e2e_guest_v2_strict_schema_wasm() -> Option<PathBuf> {

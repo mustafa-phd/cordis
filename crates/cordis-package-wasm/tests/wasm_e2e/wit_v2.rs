@@ -592,3 +592,580 @@ async fn v0_2_0_live_http_bridge_routes_to_typed_on_http_request() {
     fiber.dispose().await.unwrap();
     drop(server);
 }
+
+#[cfg(feature = "http-bridge")]
+#[tokio::test]
+async fn v0_2_0_positive_http_bridge_loopback_request() {
+    use cordis_http::{Http, HttpConfig};
+    use cordis_package_wasm::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let first_line = raw.lines().next().unwrap_or("");
+            let (status_line, extra_hdr, body) = if first_line.starts_with("POST /echo") {
+                let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                let abi_hdr = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("x-guest-abi").then(|| v.trim())
+                    })
+                    .unwrap_or("missing");
+                (
+                    "HTTP/1.1 201 Created",
+                    format!("x-loopback-echo: {abi_hdr}\r\n"),
+                    format!("echo:{body_part}"),
+                )
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    String::new(),
+                    "hello-loopback".to_owned(),
+                )
+            };
+            let resp = format!(
+                "{status_line}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let ctx = Context::new();
+    let http_client = Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap());
+    let policy = WasmHttpPolicy::new().with_allow_loopback(true);
+    ctx.provide_named(
+        SERVICE_HTTP,
+        Arc::new(http_client_rpc_service_with_policy(http_client, policy)),
+    )
+    .unwrap();
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_outbound_hosts([origin.as_str()])
+        .unwrap();
+    let compiled = loader.compile_file(&v2_path).expect("compile v2");
+    assert_eq!(compiled.abi_version(), WasmPluginAbiVersion::V0_2_0);
+
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        compiled,
+        Inject::from([SERVICE_HTTP]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().expect("v2 http handle");
+
+    let get_out = String::from_utf8(
+        handle
+            .call_event("cmd:http_request", format!("{origin}/ping").into_bytes())
+            .await
+            .expect("v2 http GET"),
+    )
+    .unwrap();
+    assert_eq!(get_out, "200:hello-loopback");
+
+    let post_out = String::from_utf8(
+        handle
+            .call_event(
+                "cmd:http_post_echo",
+                format!("{origin}/echo|payload-v2").into_bytes(),
+            )
+            .await
+            .expect("v2 http POST"),
+    )
+    .unwrap();
+    assert_eq!(post_out, "201|0.2.0|echo:payload-v2");
+
+    let denied = handle
+        .call_event("cmd:http_request", b"http://127.0.0.1:1/blocked".to_vec())
+        .await;
+    assert!(denied.is_err(), "disallowed loopback port must be rejected");
+
+    fiber.dispose().await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn v0_2_0_positive_timer_service_and_events_bridges() {
+    use cordis_core::EventOptions;
+    use cordis_package_wasm::timer_rpc_service;
+
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+
+    let ctx = Context::new();
+    ctx.provide_named(SERVICE_TIMER, Arc::new(timer_rpc_service(ctx.clone())))
+        .unwrap();
+    ctx.provide_named(
+        "custom_svc",
+        Arc::new(WasmRpcService::new_sync("custom_svc", |method, payload| {
+            if method != "transform" {
+                return Err(format!("unknown method: {method}"));
+            }
+            let text = std::str::from_utf8(&payload).map_err(|e| e.to_string())?;
+            let transformed: String = text.chars().rev().collect::<String>().to_ascii_uppercase();
+            Ok(format!("svc:{transformed}").into_bytes())
+        })),
+    )
+    .unwrap();
+
+    let host_observed = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let host_observed_clone = Arc::clone(&host_observed);
+    let _host_sub = ctx
+        .events()
+        .on_raw(
+            "custom:event",
+            move |bytes| {
+                host_observed_clone.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_events(["timer:tick", "timer:cancelled", "custom:event"]);
+    let compiled = loader.compile_file(&v2_path).expect("compile v2");
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        compiled,
+        Inject::from([SERVICE_TIMER, "custom_svc"]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().expect("v2 handle");
+
+    // 1. Positive `service.{has_service, call}` against non-echo host service.
+    let svc_out = String::from_utf8(
+        handle
+            .call_event("cmd:service_workflow", b"cordis".to_vec())
+            .await
+            .expect("v2 service workflow"),
+    )
+    .unwrap();
+    assert_eq!(
+        svc_out,
+        "has_custom=true;has_missing=false;reply=svc:SIDROC"
+    );
+
+    // 2. Positive `timer.{schedule, cancel}` with guest-side delivery & cancellation verification.
+    let timer_sub_id = handle
+        .call_event("cmd:events_subscribe", b"timer:tick".to_vec())
+        .await
+        .expect("subscribe timer:tick");
+    let _cancel_sub_id = handle
+        .call_event("cmd:events_subscribe", b"timer:cancelled".to_vec())
+        .await
+        .expect("subscribe timer:cancelled");
+    let timer_summary = String::from_utf8(
+        handle
+            .call_event("cmd:timer_schedule_and_cancel", Vec::new())
+            .await
+            .expect("timer schedule and cancel"),
+    )
+    .unwrap();
+    assert!(
+        timer_summary.contains("cancelled=true;cancel_again=false"),
+        "unexpected timer summary: {timer_summary}"
+    );
+
+    let mut timer_delivered = String::new();
+    for _ in 0..40 {
+        let out = String::from_utf8(
+            handle
+                .call_event("cmd:take_timer_events", Vec::new())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if !out.is_empty() {
+            timer_delivered = out;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(timer_delivered, "timer:tick:fired-tick");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let after_cancel_window = String::from_utf8(
+        handle
+            .call_event("cmd:take_timer_events", Vec::new())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        after_cancel_window.is_empty(),
+        "cancelled timer must never fire, got: {after_cancel_window:?}"
+    );
+    handle
+        .call_event("cmd:events_unsubscribe", timer_sub_id)
+        .await
+        .expect("unsubscribe timer:tick");
+
+    // 3. Positive `events.{subscribe, emit, unsubscribe}` with host listener + guest delivery.
+    let custom_sub_id = handle
+        .call_event("cmd:events_subscribe", b"custom:event".to_vec())
+        .await
+        .expect("subscribe custom:event");
+    handle
+        .call_event("cmd:events_emit", b"from-guest".to_vec())
+        .await
+        .expect("emit custom:event");
+    assert!(
+        host_observed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.as_slice() == b"from-guest"),
+        "host Context::events listener must receive guest-emitted event"
+    );
+
+    ctx.events()
+        .emit_raw("custom:event", Arc::from(b"from-host".to_vec()))
+        .unwrap();
+    let mut custom_delivered = String::new();
+    for _ in 0..40 {
+        let out = String::from_utf8(
+            handle
+                .call_event("cmd:take_custom_events", Vec::new())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if out.contains("custom:event:from-host") {
+            custom_delivered = out;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        custom_delivered.contains("custom:event:from-host"),
+        "expected subscribed guest to receive custom:event, got: {custom_delivered:?}"
+    );
+
+    handle
+        .call_event("cmd:events_unsubscribe", custom_sub_id)
+        .await
+        .expect("unsubscribe custom:event");
+    ctx.events()
+        .emit_raw("custom:event", Arc::from(b"after-unsub".to_vec()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after_unsub = String::from_utf8(
+        handle
+            .call_event("cmd:take_custom_events", Vec::new())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        after_unsub.is_empty(),
+        "unsubscribed guest must not receive subsequent events, got: {after_unsub:?}"
+    );
+
+    fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "ssr-bridge")]
+#[tokio::test]
+async fn v0_2_0_positive_ssr_bridge_all_six_methods() {
+    use cordis_package_wasm::{
+        RenderFragmentResponse, SsrBridge, SsrFragmentBody, SsrHeadElement, decode_postcard,
+        ssr_rpc_service,
+    };
+    use cordis_ssr::{HeadElement as SsrNativeHeadElement, PageInfo};
+
+    #[derive(serde::Deserialize)]
+    enum FragmentPropValue {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        String(String),
+        List(Vec<FragmentPropValue>),
+        Map(HashMap<String, FragmentPropValue>),
+    }
+
+    impl FragmentPropValue {
+        fn display(&self) -> String {
+            match self {
+                Self::Null => "null".to_owned(),
+                Self::Bool(b) => b.to_string(),
+                Self::Int(i) => i.to_string(),
+                Self::Float(f) => f.to_string(),
+                Self::String(s) => s.clone(),
+                Self::List(items) => format!("[{}]", items.len()),
+                Self::Map(map) => format!("{{{}}}", map.len()),
+            }
+        }
+    }
+
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+
+    let ctx = Context::new();
+    let ssr_bridge = {
+        let base = SsrBridge::new().with_fragment("v2-card", |req| {
+            Box::pin(async move {
+                let props: HashMap<String, FragmentPropValue> =
+                    decode_postcard(&req.props).map_err(|e| e.to_string())?;
+                let label = props
+                    .get("label")
+                    .map(FragmentPropValue::display)
+                    .unwrap_or_else(|| "missing".to_owned());
+                let count = props
+                    .get("count")
+                    .map(FragmentPropValue::display)
+                    .unwrap_or_else(|| "-1".to_owned());
+                Ok(RenderFragmentResponse {
+                    head: vec![SsrHeadElement::Style(".v2-card{padding:4px}".to_owned())],
+                    body: SsrFragmentBody::Markup(format!(
+                        "<article data-path=\"{}\">{label}:{count}</article>",
+                        req.path
+                    )),
+                })
+            })
+        });
+        #[cfg(feature = "template-bridge")]
+        {
+            let tpl = Arc::new(cordis_template::TemplateService::new());
+            tpl.register_template("tpl", "<p>{props.raw}</p>")
+                .expect("register template");
+            base.with_template_service(tpl)
+        }
+        #[cfg(not(feature = "template-bridge"))]
+        {
+            base
+        }
+    };
+    ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(ssr_bridge.clone())))
+        .unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_file(&v2_path).expect("compile v2");
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        compiled,
+        Inject::from([SERVICE_SSR]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().expect("v2 ssr handle");
+
+    // 1. `render_fragment`
+    let frag_out = String::from_utf8(
+        handle
+            .call_event("cmd:ssr_render_fragment", b"HelloV2".to_vec())
+            .await
+            .expect("ssr render_fragment"),
+    )
+    .unwrap();
+    assert_eq!(
+        frag_out,
+        "head=1;body=markup:<article data-path=\"/v2/home\">HelloV2:7</article>"
+    );
+
+    // 2. `render_template` (when template-bridge feature is enabled)
+    #[cfg(feature = "template-bridge")]
+    {
+        let tpl_out = String::from_utf8(
+            handle
+                .call_event("cmd:ssr_render_template", b"v2-tpl-body".to_vec())
+                .await
+                .expect("ssr render_template"),
+        )
+        .unwrap();
+        assert_eq!(tpl_out, "<p>v2-tpl-body</p>");
+    }
+
+    // 3. `register_head_hook` + `unregister_head_hook`
+    let hook_id = handle
+        .call_event("cmd:ssr_register_head_hook", Vec::new())
+        .await
+        .expect("register head hook");
+    assert_eq!(ssr_bridge.hook_count(), 1);
+    let head_els = ssr_bridge
+        .collect_head_elements(&PageInfo::new("/v2", "V2"))
+        .await;
+    assert!(head_els.iter().any(|el| matches!(
+        el,
+        SsrNativeHeadElement::Meta { name, content }
+            if name == "x-v2-hook" && content == "ssr:v2_head:/v2:V2"
+    )));
+    let removed_hook = handle
+        .call_event("cmd:ssr_unregister_head_hook", hook_id)
+        .await
+        .expect("unregister head hook");
+    assert_eq!(removed_hook, b"true");
+    assert_eq!(ssr_bridge.hook_count(), 0);
+
+    // 4. `register_slot_provider` + `unregister_slot_provider`
+    let slot_id = handle
+        .call_event("cmd:ssr_register_slot_provider", Vec::new())
+        .await
+        .expect("register slot provider");
+    let rendered_slot = ssr_bridge
+        .render_slot_with_props(
+            "sidebar",
+            &[WasmConfigEntry::scalar(
+                "mode",
+                WasmConfigValue::String("compact".to_owned()),
+            )],
+        )
+        .await
+        .expect("render slot");
+    assert_eq!(
+        rendered_slot,
+        "&lt;b&gt;slot:ssr:v2_slot:sidebar:mode=compact&lt;/b&gt;"
+    );
+    let removed_slot = handle
+        .call_event("cmd:ssr_unregister_slot_provider", slot_id)
+        .await
+        .expect("unregister slot provider");
+    assert_eq!(removed_slot, b"true");
+    assert!(
+        ssr_bridge
+            .render_slot_with_props("sidebar", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "package-manager-bridge")]
+#[tokio::test]
+async fn v0_2_0_positive_package_manager_bridge_all_four_methods() {
+    use cordis_package_manager::{
+        InstallState, PackageManager, PackageManagerConfig, PackageState,
+    };
+    use cordis_package_wasm::package_manager_rpc_service;
+
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+
+    let tmp_ws = std::env::temp_dir().join(format!("cordis-wasm-v2-pm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+    let pkg_dir = tmp_ws.join("plugins").join("v2-demo-pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+
+    let pm = Arc::new(
+        PackageManager::new(&tmp_ws, PackageManagerConfig::default())
+            .await
+            .unwrap(),
+    );
+    let mut state = InstallState::new();
+    state.insert(
+        "plugins/v2-demo-pkg".to_owned(),
+        PackageState {
+            name: "v2-demo-pkg".to_owned(),
+            version: Some("2.4.0".to_owned()),
+            resolution: "v2-demo-pkg@2.4.0".to_owned(),
+            local: true,
+            realpath: pkg_dir
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        },
+    );
+    pm.set_state(state).await;
+
+    let ctx = Context::new();
+    ctx.provide_named(
+        SERVICE_PACKAGE_MANAGER,
+        Arc::new(package_manager_rpc_service(pm)),
+    )
+    .unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_file(&v2_path).expect("compile v2");
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        compiled,
+        Inject::from([SERVICE_PACKAGE_MANAGER]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().expect("v2 pm handle");
+
+    let pm_out = String::from_utf8(
+        handle
+            .call_event("cmd:pm_workflow", b"v2-demo-pkg".to_vec())
+            .await
+            .expect("v2 pm workflow"),
+    )
+    .unwrap();
+    assert!(
+        pm_out.starts_with("found=v2-demo-pkg@2.4.0;list=v2-demo-pkg;resolved=true;agent="),
+        "unexpected package_manager workflow output: {pm_out}"
+    );
+    let agent_name = pm_out.rsplit("agent=").next().unwrap_or("");
+    assert!(
+        !agent_name.is_empty(),
+        "expected non-empty package manager agent name: {pm_out}"
+    );
+
+    fiber.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}
