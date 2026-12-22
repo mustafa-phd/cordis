@@ -15,7 +15,6 @@ use crate::sse::{SSE_CONTENT_TYPE, SseEvent};
 use crate::sse::{SseKeepAlive, SseStream};
 
 use super::headers::{HeaderValues, Headers};
-#[cfg(not(target_arch = "wasm32"))]
 use super::request::Request;
 #[cfg(not(target_arch = "wasm32"))]
 use super::stream::BoxChunkStream;
@@ -385,6 +384,69 @@ impl Response {
     pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> &Self {
         lock(&self.inner).headers.append(name, value);
         self
+    }
+
+    /// Sets the `ETag` response header, preserving any `W/` weak validator prefix.
+    pub fn etag(&self, tag: impl Into<String>) -> &Self {
+        self.set_header("etag", tag)
+    }
+
+    /// Computes a BLAKE3 `ETag` from `bytes` (strong `"..."` when `strong` is `true`,
+    /// weak `W/"..."` when `false`) and sets the `ETag` response header.
+    pub fn etag_from_bytes(&self, bytes: &[u8], strong: bool) -> &Self {
+        let tag = crate::http_util::compute_etag_bytes(bytes, strong);
+        self.etag(tag)
+    }
+
+    /// Formats `mtime_ms` (milliseconds since Unix epoch) as an RFC 9110 IMF-fixdate
+    /// and sets the `Last-Modified` response header.
+    ///
+    /// Negative or out-of-range timestamps are ignored without modifying headers.
+    pub fn last_modified(&self, mtime_ms: i64) -> &Self {
+        if mtime_ms >= 0
+            && let Some(formatted) = crate::http_util::format_http_date((mtime_ms as u64) / 1000)
+        {
+            self.set_header("last-modified", formatted);
+        }
+        self
+    }
+
+    /// Configures this response as `304 Not Modified`, clearing any buffered or streamed body
+    /// and removing `Content-Length` while preserving cache headers (`ETag`, `Last-Modified`,
+    /// `Cache-Control`, `Vary`).
+    pub fn not_modified(&self) -> &Self {
+        let mut guard = lock(&self.inner);
+        guard.status = 304;
+        guard.status_text = "Not Modified".to_owned();
+        guard.headers.delete("content-length");
+        guard.body = ResponseBody::Empty;
+        guard.claimed = true;
+        self
+    }
+
+    /// Sets any provided validator headers (`ETag` and `Last-Modified`) and checks whether
+    /// `req` is conditionally fresh per RFC 9110 Sections 13.1.2-13.1.3.
+    ///
+    /// When fresh (for `GET` and `HEAD`), switches this response to `304 Not Modified`
+    /// via [`Self::not_modified`] and returns `true`; otherwise returns `false`.
+    pub fn check_fresh(
+        &self,
+        req: &Request,
+        etag: Option<&str>,
+        last_modified_ms: Option<i64>,
+    ) -> bool {
+        if let Some(tag) = etag {
+            self.etag(tag);
+        }
+        if let Some(mtime_ms) = last_modified_ms {
+            self.last_modified(mtime_ms);
+        }
+        if req.is_fresh(etag, last_modified_ms) {
+            self.not_modified();
+            true
+        } else {
+            false
+        }
     }
 
     /// Validates and appends a `Set-Cookie` header using typed [`CookieOptions`].

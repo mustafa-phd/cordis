@@ -140,30 +140,7 @@ pub fn format_http_date(mtime_ms: i64) -> Option<String> {
     crate::http_util::format_http_date(secs)
 }
 
-/// Evaluates `If-None-Match` and `If-Modified-Since` per RFC 9110 Sections 13.1.2-13.1.3.
-pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
-    if let Some(if_none_match) = req_headers.get_cow("if-none-match") {
-        let Some(etag) = etag else {
-            return false;
-        };
-        let trimmed = if_none_match.trim();
-        if trimmed == "*" {
-            return true;
-        }
-        let target_opaque = etag.strip_prefix("W/").unwrap_or(etag);
-        return match_etag_list(trimmed, target_opaque);
-    }
-
-    if let (Some(if_modified_since), Some(mtime_ms)) =
-        (req_headers.get_cow("if-modified-since"), mtime_ms)
-        && mtime_ms >= 0
-        && let Some(since_secs) = crate::http_util::parse_http_date(if_modified_since.trim())
-    {
-        return (mtime_ms / 1000) <= since_secs.max(0);
-    }
-
-    false
-}
+pub use crate::http_util::{compute_etag_bytes, is_fresh};
 
 /// Evaluates `If-Range` per RFC 9110 Section 13.1.5.
 ///
@@ -210,31 +187,6 @@ pub fn if_range_matches(req_headers: &Headers, etag: Option<&str>, mtime_ms: Opt
         return false;
     };
     if_range_secs == (mtime_ms as u64) / 1000
-}
-
-/// Hand-written scanner for `(?:W/)?"[^"]*"` tokens in an `If-None-Match` header.
-fn match_etag_list(header: &str, target_opaque: &str) -> bool {
-    let bytes = header.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'"' {
-                i += 1;
-            }
-            if i < bytes.len() {
-                let token = &header[start..=i];
-                if token == target_opaque {
-                    return true;
-                }
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    false
 }
 
 /// Result of parsing an HTTP `Range` header against a representation of `size` bytes.
