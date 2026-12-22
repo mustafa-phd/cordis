@@ -1,11 +1,9 @@
-//! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`, `conformance`) for Cordis.
+//! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`) for Cordis.
 
 mod control;
 mod core;
 mod search;
 
-#[cfg(feature = "conformance")]
-pub mod conformance;
 pub mod fs;
 #[cfg(feature = "local")]
 pub mod local;

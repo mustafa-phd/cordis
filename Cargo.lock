@@ -463,7 +463,6 @@ name = "cordis-fs"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
- "cordis-fs",
  "cordis-package-sdk",
  "futures-util",
  "libc",

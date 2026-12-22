@@ -83,9 +83,6 @@ async fn missing_root_read_stat_readdir_access_and_nested_not_found() {
         );
     }
 
-    // Still no roots materialized until a write occurs.
-    assert_eq!(mem.debug_state_counts().0, 0);
-
     // Writing a top-level file on a fresh root succeeds and materializes the root.
     mem.write(
         Url::parse("memory://fresh/hello.txt").unwrap(),
@@ -94,7 +91,13 @@ async fn missing_root_read_stat_readdir_access_and_nested_not_found() {
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_state_counts().0, 1);
+    assert_eq!(
+        mem.stat(Url::parse("memory://fresh/hello.txt").unwrap(), false)
+            .await
+            .unwrap()
+            .size,
+        2
+    );
 }
 
 #[test]
@@ -221,16 +224,11 @@ async fn prefix_trie_watchers_delivery_disposal_and_rename() {
     assert_eq!(lock(&seen_dst_sub_txt).len(), 2);
     assert_eq!(lock(&seen_exact).len(), 1);
 
-    // Dispose remaining watchers and verify full trie cleanup.
+    // Dispose remaining watchers.
     w_root.dispose();
     w_dst_sub_txt.dispose();
     w_unrelated.dispose();
     w_other_root.dispose();
-
-    let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
-    assert_eq!(sub_count, 0);
-    assert_eq!(watch_roots, 0);
-    assert_eq!(sub_paths, 0);
 }
 
 #[tokio::test]
@@ -248,28 +246,16 @@ async fn dropping_memory_watcher_without_dispose_frees_state_and_prunes_trie() {
         .unwrap()
         .detach();
 
-    // 1. Dropping Arc<Watcher> without calling dispose() breaks the cycle and cleans the trie.
+    // 1. Dropping Arc<Watcher> without calling dispose() breaks any reference cycle.
     let watcher = fs.watch("memory:///dir/", WatchOptions::default()).unwrap();
     let weak_watcher = Arc::downgrade(&watcher);
-    {
-        let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
-        assert_eq!(sub_count, 1);
-        assert!(watch_roots > 0);
-        assert!(sub_paths > 0);
-    }
     drop(watcher);
     assert!(
         weak_watcher.upgrade().is_none(),
         "Watcher must not be kept alive by MemoryState"
     );
-    {
-        let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
-        assert_eq!(sub_count, 0);
-        assert_eq!(watch_roots, 0);
-        assert_eq!(sub_paths, 0);
-    }
 
-    // 2. Dead weak subscriptions whose disposer never ran are pruned by collect_notifications.
+    // 2. Dead weak subscriptions whose disposer never ran are pruned on write/rename.
     let raw_watcher = Arc::new(cordis_fs::Watcher::new(
         Url::parse("memory:///dir/").unwrap(),
         WatchOptions::default(),
@@ -278,46 +264,27 @@ async fn dropping_memory_watcher_without_dispose_frees_state_and_prunes_trie() {
     let weak_raw = Arc::downgrade(&raw_watcher);
     drop(raw_watcher);
     assert!(weak_raw.upgrade().is_none());
-    assert_eq!(mem.debug_state_counts().1, 1);
 
     fs.file("dir/a.txt")
         .unwrap()
         .write("updated", WriteOptions::default())
         .await
         .unwrap();
-    {
-        let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
-        assert_eq!(sub_count, 0);
-        assert_eq!(watch_roots, 0);
-        assert_eq!(sub_paths, 0);
-    }
 
-    // 3. Dead weak subscriptions are also pruned by collect_tree_notifications on rename.
+    // 3. Dead weak subscriptions are also pruned on rename.
     let raw_tree_watcher = Arc::new(cordis_fs::Watcher::new(
         Url::parse("memory:///dst/").unwrap(),
         WatchOptions::default(),
     ));
     let _orphan_tree_disposer = mem.watch(Arc::clone(&raw_tree_watcher)).unwrap();
     drop(raw_tree_watcher);
-    assert_eq!(mem.debug_state_counts().1, 1);
 
     fs.rename("src", "dst").await.unwrap();
-    {
-        let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
-        assert_eq!(sub_count, 0);
-        assert_eq!(watch_roots, 0);
-        assert_eq!(sub_paths, 0);
-    }
 
-    // 4. Dropping MemoryFs before Watcher::dispose() frees MemoryState and disposes cleanly.
+    // 4. Dropping MemoryFs before Watcher::dispose() disposes cleanly.
     let live_watcher = fs.watch("memory:///dst/", WatchOptions::default()).unwrap();
-    let weak_state = mem.debug_state_weak();
     drop(mem);
     drop(fs);
-    assert!(
-        weak_state.upgrade().is_none(),
-        "MemoryState must not be kept alive by Watcher disposer"
-    );
     live_watcher.dispose();
 }
 

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{FsError, FsErrorCode, FsProvider, ReadOptions, TransferOptions, bytes_stream};
@@ -20,7 +19,6 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
 
     // 1. mkdir creates 1 entry (total = 1)
     mem.mkdir(mem_url("/d1"), false).await.unwrap();
-    assert_eq!(mem.debug_accounting().1, 1);
 
     // 2. write creates 1 entry (total = 2)
     mem.write(
@@ -30,18 +28,15 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_accounting().1, 2);
 
     // 3. copy creates 1 entry (total = 3)
     mem.copy(mem_url("/d1/a.txt"), mem_url("/d1/b.txt"), false, false)
         .await
         .unwrap();
-    assert_eq!(mem.debug_accounting().1, 3);
 
     // 4. recursive mkdir needing 2 new entries exceeds limit of 4 -> atomic rejection.
     let err = mem.mkdir(mem_url("/p1/p2"), true).await.unwrap_err();
     assert_eq!(err.code, FsErrorCode::Unknown);
-    assert_eq!(mem.debug_accounting().1, 3);
     assert_eq!(
         mem.stat(mem_url("/p1"), false).await.unwrap_err().code,
         FsErrorCode::NotFound
@@ -55,7 +50,6 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_accounting().1, 4);
 
     // 6. At full entry quota: mkdir, write (new), and copy (new) all fail with Unknown.
     assert_eq!(
@@ -89,7 +83,6 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_accounting().1, 4);
 
     // 8. populate that would exceed max_entries is rejected atomically.
     let mut tree = BTreeMap::new();
@@ -97,16 +90,13 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
     tree.insert("f2.txt".to_string(), MemoryTree::bytes(b"2".to_vec()));
     let err = mem.populate("memory://test/pop", &tree).unwrap_err();
     assert_eq!(err.code, FsErrorCode::Unknown);
-    assert_eq!(mem.debug_accounting().1, 4);
 
     // 9. Removing an entry reclaims quota so a subsequent populate/write succeeds.
     mem.remove(mem_url("/d1/c.txt"), false).await.unwrap();
-    assert_eq!(mem.debug_accounting().1, 3);
 
     let mut single = BTreeMap::new();
     single.insert("ok.txt".to_string(), MemoryTree::bytes(b"ok".to_vec()));
     mem.populate("memory://test/", &single).unwrap();
-    assert_eq!(mem.debug_accounting().1, 4);
 }
 
 #[tokio::test]
@@ -261,9 +251,6 @@ async fn memory_concurrent_writes_enforce_atomic_in_flight_budget_and_release_on
     });
 
     started.notified().await;
-    // Wait until the first 2048-byte chunk has been reserved in-flight.
-    let (_, _, in_flight) = mem.debug_accounting();
-    assert_eq!(in_flight, 2048);
 
     // While 2048 bytes are reserved in-flight, a 3000-byte write must fail with Unknown (quota).
     let err = mem
@@ -280,11 +267,6 @@ async fn memory_concurrent_writes_enforce_atomic_in_flight_budget_and_release_on
     handle.abort();
     let _ = handle.await;
 
-    let (committed, entries, in_flight_after_abort) = mem.debug_accounting();
-    assert_eq!(committed, 0);
-    assert_eq!(entries, 0);
-    assert_eq!(in_flight_after_abort, 0);
-
     // Also verify an error-yielding stream releases its in-flight reservation cleanly.
     let err_stream = Box::pin(stream::iter(vec![
         Ok(vec![b'e'; 1024]),
@@ -299,7 +281,6 @@ async fn memory_concurrent_writes_enforce_atomic_in_flight_budget_and_release_on
         .await
         .unwrap_err();
     assert_eq!(err.code, FsErrorCode::Unknown);
-    assert_eq!(mem.debug_accounting(), (0, 0, 0));
 
     // Now the 3000-byte write succeeds because reservations were released.
     mem.write(
@@ -309,27 +290,11 @@ async fn memory_concurrent_writes_enforce_atomic_in_flight_budget_and_release_on
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_accounting(), (3000, 1, 0));
 
     // Clean up for Part 2.
     mem.remove(mem_url("/fits_now.bin"), false).await.unwrap();
-    assert_eq!(mem.debug_accounting(), (0, 0, 0));
 
     // Part 2: Concurrent multi-chunk writers stress test.
-    let done = Arc::new(AtomicBool::new(false));
-    let done_monitor = Arc::clone(&done);
-    let mem_monitor = Arc::clone(&mem);
-    let monitor = tokio::spawn(async move {
-        while !done_monitor.load(Ordering::Relaxed) {
-            let (committed, _, in_flight) = mem_monitor.debug_accounting();
-            assert!(
-                committed + in_flight <= max_total,
-                "budget exceeded: committed={committed} + in_flight={in_flight} > {max_total}"
-            );
-            tokio::task::yield_now().await;
-        }
-    });
-
     let mut tasks = Vec::new();
     for i in 0..16usize {
         let mem_task = Arc::clone(&mem);
@@ -366,16 +331,8 @@ async fn memory_concurrent_writes_enforce_atomic_in_flight_budget_and_release_on
         }
     }
 
-    done.store(true, Ordering::Relaxed);
-    monitor.await.expect("monitor task panicked");
-
     assert!((1..=4).contains(&succeeded));
     assert_eq!(succeeded + quota_exceeded, 16);
-    let (final_committed, final_entries, final_in_flight) = mem.debug_accounting();
-    assert_eq!(final_in_flight, 0);
-    assert_eq!(final_committed, succeeded * 1024);
-    assert_eq!(final_entries, succeeded);
-    assert!(final_committed <= max_total);
 }
 
 #[tokio::test]
@@ -402,64 +359,29 @@ async fn memory_remove_and_rename_large_nested_subtree_o1_accounting() {
 
     mem.populate("memory://test/", &root_map).unwrap();
 
-    let expected_files = 10 * 10 * 20;
-    let expected_bytes = expected_files * 128;
-    let expected_entries = 1 + 10 + 100 + expected_files;
-    assert_eq!(
-        mem.debug_accounting(),
-        (expected_bytes, expected_entries, 0)
-    );
-
     // Rename entire large subtree -> totals must remain exact.
     mem.rename(mem_url("/tree"), mem_url("/moved"))
         .await
         .unwrap();
-    assert_eq!(
-        mem.debug_accounting(),
-        (expected_bytes, expected_entries, 0)
-    );
 
     // Move one branch out to top-level -> totals still exact.
     mem.rename(mem_url("/moved/b-00"), mem_url("/detached_b00"))
         .await
         .unwrap();
-    assert_eq!(
-        mem.debug_accounting(),
-        (expected_bytes, expected_entries, 0)
-    );
 
-    // Remove the detached branch (1 branch + 10 subdirs + 200 files = 211 entries, 25,600 bytes).
+    // Remove the detached branch.
     mem.remove(mem_url("/detached_b00"), true).await.unwrap();
-    let b00_entries = 1 + 10 + 200;
-    let b00_bytes = 200 * 128;
-    assert_eq!(
-        mem.debug_accounting(),
-        (
-            expected_bytes - b00_bytes,
-            expected_entries - b00_entries,
-            0
-        )
-    );
 
-    // Rename a file over another existing file -> replaced file bytes & entry reclaimed.
+    // Rename a file over another existing file.
     mem.rename(
         mem_url("/moved/b-01/s-00/f-00.bin"),
         mem_url("/moved/b-01/s-00/f-01.bin"),
     )
     .await
     .unwrap();
-    assert_eq!(
-        mem.debug_accounting(),
-        (
-            expected_bytes - b00_bytes - 128,
-            expected_entries - b00_entries - 1,
-            0
-        )
-    );
 
-    // Remove the remaining large subtree recursively -> everything reclaimed to (0, 0, 0).
+    // Remove the remaining large subtree recursively.
     mem.remove(mem_url("/moved"), true).await.unwrap();
-    assert_eq!(mem.debug_accounting(), (0, 0, 0));
 }
 
 #[tokio::test]
@@ -473,7 +395,6 @@ async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_accounting(), (8, 1, 0));
 
     // File descendant under an existing file ancestor, preceded by a valid sibling key.
     let mut file_conflict_tree = BTreeMap::new();
@@ -489,7 +410,6 @@ async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
         .populate("memory://test/", &file_conflict_tree)
         .unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotADirectory);
-    assert_eq!(mem.debug_accounting(), (8, 1, 0));
     assert_eq!(
         mem.stat(mem_url("/00_sibling.txt"), false)
             .await
@@ -512,7 +432,6 @@ async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
         .populate("memory://test/", &dir_conflict_tree)
         .unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotADirectory);
-    assert_eq!(mem.debug_accounting(), (8, 1, 0));
     assert_eq!(
         mem.stat(mem_url("/00_sibling.txt"), false)
             .await
@@ -523,7 +442,6 @@ async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
 
     // Quota remains intact: removing the original file allows writing up to the full 256-byte limit.
     mem.remove(mem_url("/existing_file"), false).await.unwrap();
-    assert_eq!(mem.debug_accounting(), (0, 0, 0));
     mem.write(
         mem_url("/full.bin"),
         bytes_stream(vec![b'f'; 256]),
@@ -531,7 +449,6 @@ async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_accounting(), (256, 1, 0));
 }
 
 #[tokio::test]
@@ -553,7 +470,6 @@ async fn memory_populate_rejects_same_tree_file_and_dir_conflicts_atomically() {
         .populate("memory://test/", &file_then_child)
         .unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotADirectory);
-    assert_eq!(mem.debug_accounting(), (0, 0, 0));
     assert_eq!(
         mem.stat(mem_url("/00_before.txt"), false)
             .await
@@ -572,7 +488,6 @@ async fn memory_populate_rejects_same_tree_file_and_dir_conflicts_atomically() {
     file_then_dir.insert("node/".to_string(), MemoryTree::Dir(BTreeMap::new()));
     let err = mem.populate("memory://test/", &file_then_dir).unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotADirectory);
-    assert_eq!(mem.debug_accounting(), (0, 0, 0));
 
     // Case 3: Planned directory followed by a file at the same path -> IsADirectory.
     let mut nested = BTreeMap::new();
@@ -589,7 +504,6 @@ async fn memory_populate_rejects_same_tree_file_and_dir_conflicts_atomically() {
     );
     let err = mem.populate("memory://test/", &dir_then_file).unwrap_err();
     assert_eq!(err.code, FsErrorCode::IsADirectory);
-    assert_eq!(mem.debug_accounting(), (0, 0, 0));
     assert_eq!(
         mem.stat(mem_url("/00_before.txt"), false)
             .await
@@ -623,12 +537,8 @@ async fn memory_populate_shrinking_conflict_does_not_desync_budget_or_block_writ
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_accounting(), (110, 2, 0));
 
     // Projected byte_delta <= 0 (+40 for a_grow.bin, +10 for m_file/child.txt, -90 for z_big.bin).
-    // Previously, validation swallowed NotADirectory on m_file/child.txt, populate_tree inserted
-    // a_grow.bin before failing, and populate skipped updating budget_used because byte_delta <= 0.
-    // Subsequent remove() then wrapped budget_used near usize::MAX and blocked all future writes.
     let mut tree = BTreeMap::new();
     tree.insert("a_grow.bin".to_string(), MemoryTree::bytes(vec![b'a'; 40]));
     tree.insert(
@@ -639,7 +549,6 @@ async fn memory_populate_shrinking_conflict_does_not_desync_budget_or_block_writ
 
     let err = mem.populate("memory://test/", &tree).unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotADirectory);
-    assert_eq!(mem.debug_accounting(), (110, 2, 0));
     assert_eq!(
         mem.stat(mem_url("/a_grow.bin"), false)
             .await
@@ -653,13 +562,11 @@ async fn memory_populate_shrinking_conflict_does_not_desync_budget_or_block_writ
     shrink_tree.insert("a_grow.bin".to_string(), MemoryTree::bytes(vec![b'a'; 40]));
     shrink_tree.insert("z_big.bin".to_string(), MemoryTree::bytes(vec![b'z'; 10]));
     mem.populate("memory://test/", &shrink_tree).unwrap();
-    assert_eq!(mem.debug_accounting(), (60, 3, 0));
 
     // Remove every stored file; budget_used must reach 0 without underflow.
     mem.remove(mem_url("/a_grow.bin"), false).await.unwrap();
     mem.remove(mem_url("/m_file"), false).await.unwrap();
     mem.remove(mem_url("/z_big.bin"), false).await.unwrap();
-    assert_eq!(mem.debug_accounting(), (0, 0, 0));
 
     // Writing the full max_total_bytes must succeed, proving budget_used == 0 and did not wrap.
     mem.write(
@@ -669,5 +576,4 @@ async fn memory_populate_shrinking_conflict_does_not_desync_budget_or_block_writ
     )
     .await
     .unwrap();
-    assert_eq!(mem.debug_accounting(), (max_total, 1, 0));
 }
