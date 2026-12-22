@@ -1,4 +1,7 @@
-use super::kv_snapshot::{KV_SNAPSHOT_V2_MAGIC, KvSnapshotEntry, decode_bounded_snapshot};
+use super::kv_snapshot::{
+    KV_SNAPSHOT_V2_MAGIC, KvSnapshotEntry, KvSnapshotEnvelope, KvSnapshotPolicy,
+    KvSnapshotVerifier, decode_bounded_snapshot,
+};
 use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteRequest, KvDeleteResponse,
@@ -8,6 +11,7 @@ use crate::abi::{
     SERVICE_KV, decode_postcard, encode_postcard,
 };
 use crate::host::WasmRpcService;
+use cordis_core::integrity::MlDsa65SecretKey;
 use futures_util::StreamExt;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -627,9 +631,16 @@ impl KvStore {
         }
     }
 
-    /// Persists all unexpired KV buckets as a binary `postcard` snapshot to `url` via `cordis-fs`,
-    /// preserving remaining TTL timestamps for unexpired entries.
-    pub async fn save_snapshot(&self, fs: &cordis_fs::Fs, url: &Url) -> Result<(), String> {
+    /// Persists all unexpired KV buckets as a signed, versioned binary `postcard`
+    /// [`KvSnapshotEnvelope`] to `url` via `cordis-fs`, binding the envelope version,
+    /// signer `key_id`, snapshot target `url` scope, and canonical v2 payload into a
+    /// domain-separated BLAKE3 digest signed with FIPS 204 ML-DSA-65.
+    pub async fn save_snapshot(
+        &self,
+        fs: &cordis_fs::Fs,
+        url: &Url,
+        signing_key: &MlDsa65SecretKey,
+    ) -> Result<(), String> {
         let now_ms = now_utc_ms();
         let store_buckets: Vec<(String, Arc<RwLock<KvBucket>>)> = {
             let guard = self.buckets.read().unwrap_or_else(|p| p.into_inner());
@@ -666,9 +677,11 @@ impl KvStore {
             .map(|(store_name, entries)| (store_name, entries.into_iter().collect()))
             .collect();
         let encoded = encode_postcard(&snapshot).map_err(|err| err.to_string())?;
-        let mut bytes = Vec::with_capacity(KV_SNAPSHOT_V2_MAGIC.len() + encoded.len());
-        bytes.extend_from_slice(KV_SNAPSHOT_V2_MAGIC);
-        bytes.extend_from_slice(&encoded);
+        let mut payload = Vec::with_capacity(KV_SNAPSHOT_V2_MAGIC.len() + encoded.len());
+        payload.extend_from_slice(KV_SNAPSHOT_V2_MAGIC);
+        payload.extend_from_slice(&encoded);
+        let envelope = KvSnapshotEnvelope::sign(signing_key, url.as_str(), payload)?;
+        let bytes = envelope.to_postcard()?;
         let file = fs
             .file(url.clone())
             .map_err(|err| format!("failed to open kv snapshot at {url}: {err}"))?;
@@ -681,9 +694,34 @@ impl KvStore {
         .map_err(|err| format!("failed to persist kv snapshot to {url}: {err}"))
     }
 
-    /// Loads KV buckets from a binary `postcard` snapshot at `url` via `cordis-fs`,
-    /// validating every entry against this store's [`KvStoreLimits`] and skipping expired keys.
-    pub async fn load_snapshot(&self, fs: &cordis_fs::Fs, url: &Url) -> Result<(), String> {
+    /// Loads KV buckets from a signed binary `postcard` [`KvSnapshotEnvelope`] at `url` via
+    /// `cordis-fs` under [`KvSnapshotPolicy::Strict`], verifying the envelope version, absence
+    /// of trailing bytes, target `url` scope, domain-separated BLAKE3 digest, and FIPS 204
+    /// ML-DSA-65 signature against `verifier` (either a single [`cordis_core::integrity::MlDsa65PublicKey`]
+    /// or an O(1) [`crate::WasmTrustStore`]) before decoding buckets or mutating in-memory state.
+    pub async fn load_snapshot<'a>(
+        &self,
+        fs: &cordis_fs::Fs,
+        url: &Url,
+        verifier: impl Into<KvSnapshotVerifier<'a>>,
+    ) -> Result<(), String> {
+        self.load_snapshot_with_policy(fs, url, Some(verifier.into()), KvSnapshotPolicy::Strict)
+            .await
+    }
+
+    /// Loads KV buckets from `url` via `cordis-fs` using an explicit [`KvSnapshotPolicy`].
+    ///
+    /// - Under [`KvSnapshotPolicy::Strict`], a `verifier` is required and the snapshot must be a
+    ///   valid signed [`KvSnapshotEnvelope`].
+    /// - Under [`KvSnapshotPolicy::AllowUnsignedLegacy`], signed envelopes are still verified when
+    ///   a `verifier` is provided, while raw unsigned legacy (v1/v2) snapshots are permitted.
+    pub async fn load_snapshot_with_policy<'a>(
+        &self,
+        fs: &cordis_fs::Fs,
+        url: &Url,
+        verifier: Option<KvSnapshotVerifier<'a>>,
+        policy: KvSnapshotPolicy,
+    ) -> Result<(), String> {
         let file = fs
             .file(url.clone())
             .map_err(|err| format!("failed to open kv snapshot at {url}: {err}"))?;
@@ -708,7 +746,27 @@ impl KvStore {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let loaded = decode_bounded_snapshot(&bytes, &self.limits)?;
+
+        let loaded = match policy {
+            KvSnapshotPolicy::Strict => {
+                let verifier = verifier.ok_or_else(|| {
+                    "strict kv snapshot policy requires a trusted ML-DSA-65 verifier".to_owned()
+                })?;
+                let envelope = KvSnapshotEnvelope::from_postcard(&bytes)?;
+                envelope.verify(verifier, url.as_str())?;
+                decode_bounded_snapshot(&envelope.payload, &self.limits)?
+            }
+            KvSnapshotPolicy::AllowUnsignedLegacy => match verifier {
+                Some(verifier) => match KvSnapshotEnvelope::from_postcard(&bytes) {
+                    Ok(envelope) => {
+                        envelope.verify(verifier, url.as_str())?;
+                        decode_bounded_snapshot(&envelope.payload, &self.limits)?
+                    }
+                    Err(_) => decode_bounded_snapshot(&bytes, &self.limits)?,
+                },
+                None => decode_bounded_snapshot(&bytes, &self.limits)?,
+            },
+        };
 
         let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
         for old_bucket in outer.values() {

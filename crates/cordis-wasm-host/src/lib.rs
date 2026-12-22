@@ -58,11 +58,13 @@ pub use bridges::server_rpc_service_with_bridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub use bridges::{
     DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DEFAULT_MAX_HTTP_REDIRECTS,
-    DEFAULT_MAX_KV_SNAPSHOT_BYTES, DEFAULT_MAX_KV_STORES, HttpRpcExecutor, KvStore, KvStoreLimits,
-    RegisteredWasmRoute, ServerRouteRegistry, VariablesProvider, VariablesStore, WasmHttpPolicy,
-    env_rpc_service, env_rpc_service_from_map, env_rpc_service_process, http_rpc_service,
-    kv_rpc_service, logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service,
-    timer_rpc_service, timer_rpc_service_with_global_limit, variables_rpc_service,
+    DEFAULT_MAX_KV_SNAPSHOT_BYTES, DEFAULT_MAX_KV_STORES, HttpRpcExecutor,
+    KV_SNAPSHOT_ENVELOPE_VERSION, KV_SNAPSHOT_SIGNATURE_CONTEXT, KvSnapshotEnvelope,
+    KvSnapshotPolicy, KvSnapshotVerifier, KvStore, KvStoreLimits, RegisteredWasmRoute,
+    ServerRouteRegistry, VariablesProvider, VariablesStore, WasmHttpPolicy, env_rpc_service,
+    env_rpc_service_from_map, env_rpc_service_process, http_rpc_service, kv_rpc_service,
+    logger_rpc_service, logger_rpc_service_with_sink, server_rpc_service, timer_rpc_service,
+    timer_rpc_service_with_global_limit, variables_rpc_service,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssr-bridge"))]
 pub use bridges::{

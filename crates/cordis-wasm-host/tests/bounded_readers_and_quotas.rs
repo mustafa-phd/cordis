@@ -3,9 +3,9 @@
 use cordis_fs::{Fs, MemoryFs, WriteOptions, WriteSource};
 use cordis_wasm_host::{
     DEFAULT_MAX_KV_SNAPSHOT_BYTES, DEFAULT_MAX_KV_STORES, DEFAULT_MAX_SIGNATURE_BYTES,
-    DEFAULT_MAX_WASM_MODULE_BYTES, KvStore, KvStoreLimits, WasmHostError, WasmPluginLoader,
-    WasmPluginManifest, WasmResourceLimits, WasmSignatureEnvelope, WasmTrustPolicy,
-    encode_postcard,
+    DEFAULT_MAX_WASM_MODULE_BYTES, KvSnapshotPolicy, KvStore, KvStoreLimits, WasmHostError,
+    WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmSignatureEnvelope,
+    WasmTrustPolicy, encode_postcard,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -293,7 +293,15 @@ async fn kv_store_load_snapshot_enforces_stream_and_visitor_limits_atomically() 
 
     // 1. Oversized snapshot stream exceeds max_snapshot_bytes.
     let oversized_url = write_bytes("oversized.bin", vec![0u8; 300]).await;
-    let err = kv.load_snapshot(&fs, &oversized_url).await.unwrap_err();
+    let err = kv
+        .load_snapshot_with_policy(
+            &fs,
+            &oversized_url,
+            None,
+            KvSnapshotPolicy::AllowUnsignedLegacy,
+        )
+        .await
+        .unwrap_err();
     assert!(
         err.contains("max_snapshot_bytes"),
         "expected max_snapshot_bytes error, got: {err}"
@@ -312,7 +320,10 @@ async fn kv_store_load_snapshot_enforces_stream_and_visitor_limits_atomically() 
         encode_postcard(&too_many_stores).unwrap(),
     )
     .await;
-    let err = kv.load_snapshot(&fs, &url).await.unwrap_err();
+    let err = kv
+        .load_snapshot_with_policy(&fs, &url, None, KvSnapshotPolicy::AllowUnsignedLegacy)
+        .await
+        .unwrap_err();
     assert!(
         err.contains("max_stores"),
         "expected max_stores error, got: {err}"
@@ -331,7 +342,10 @@ async fn kv_store_load_snapshot_enforces_stream_and_visitor_limits_atomically() 
         encode_postcard(&too_many_entries).unwrap(),
     )
     .await;
-    let err = kv.load_snapshot(&fs, &url).await.unwrap_err();
+    let err = kv
+        .load_snapshot_with_policy(&fs, &url, None, KvSnapshotPolicy::AllowUnsignedLegacy)
+        .await
+        .unwrap_err();
     assert!(
         err.contains("max_entries_per_store"),
         "expected max_entries_per_store error, got: {err}"
@@ -344,7 +358,10 @@ async fn kv_store_load_snapshot_enforces_stream_and_visitor_limits_atomically() 
     inner.insert("123456789".to_owned(), b"v".to_vec());
     long_key.insert("s1".to_owned(), inner);
     let url = write_bytes("long_key.bin", encode_postcard(&long_key).unwrap()).await;
-    let err = kv.load_snapshot(&fs, &url).await.unwrap_err();
+    let err = kv
+        .load_snapshot_with_policy(&fs, &url, None, KvSnapshotPolicy::AllowUnsignedLegacy)
+        .await
+        .unwrap_err();
     assert!(
         err.contains("max_key_bytes"),
         "expected max_key_bytes error, got: {err}"
@@ -357,7 +374,10 @@ async fn kv_store_load_snapshot_enforces_stream_and_visitor_limits_atomically() 
     inner.insert("k".to_owned(), vec![1u8; 17]);
     long_val.insert("s1".to_owned(), inner);
     let url = write_bytes("long_val.bin", encode_postcard(&long_val).unwrap()).await;
-    let err = kv.load_snapshot(&fs, &url).await.unwrap_err();
+    let err = kv
+        .load_snapshot_with_policy(&fs, &url, None, KvSnapshotPolicy::AllowUnsignedLegacy)
+        .await
+        .unwrap_err();
     assert!(
         err.contains("max_value_bytes"),
         "expected max_value_bytes error, got: {err}"
@@ -375,7 +395,10 @@ async fn kv_store_load_snapshot_enforces_stream_and_visitor_limits_atomically() 
         encode_postcard(&too_large_total).unwrap(),
     )
     .await;
-    let err = kv.load_snapshot(&fs, &url).await.unwrap_err();
+    let err = kv
+        .load_snapshot_with_policy(&fs, &url, None, KvSnapshotPolicy::AllowUnsignedLegacy)
+        .await
+        .unwrap_err();
     assert!(
         err.contains("max_total_bytes_per_store"),
         "expected max_total_bytes_per_store error, got: {err}"
@@ -385,7 +408,15 @@ async fn kv_store_load_snapshot_enforces_stream_and_visitor_limits_atomically() 
     // 7. Crafted malicious varint claiming 1,000,000 stores fails immediately on size_hint.
     // LEB128 varint for 1_000_000 is [0xC0, 0x84, 0x3D].
     let crafted_url = write_bytes("crafted_varint.bin", vec![0xC0, 0x84, 0x3D]).await;
-    let err = kv.load_snapshot(&fs, &crafted_url).await.unwrap_err();
+    let err = kv
+        .load_snapshot_with_policy(
+            &fs,
+            &crafted_url,
+            None,
+            KvSnapshotPolicy::AllowUnsignedLegacy,
+        )
+        .await
+        .unwrap_err();
     assert!(
         err.contains("max_stores"),
         "expected immediate max_stores rejection on malicious varint, got: {err}"
@@ -400,12 +431,23 @@ async fn kv_store_load_snapshot_enforces_stream_and_visitor_limits_atomically() 
     let mut with_trailing = encode_postcard(&valid_snap).unwrap();
     with_trailing.push(0xFF);
     let trailing_url = write_bytes("trailing.bin", with_trailing).await;
-    assert!(kv.load_snapshot(&fs, &trailing_url).await.is_err());
+    assert!(
+        kv.load_snapshot_with_policy(
+            &fs,
+            &trailing_url,
+            None,
+            KvSnapshotPolicy::AllowUnsignedLegacy,
+        )
+        .await
+        .is_err()
+    );
     assert_unchanged();
 
     // 9. Valid snapshot within all limits loads cleanly and replaces existing buckets.
     let valid_url = write_bytes("valid.bin", encode_postcard(&valid_snap).unwrap()).await;
-    kv.load_snapshot(&fs, &valid_url).await.unwrap();
+    kv.load_snapshot_with_policy(&fs, &valid_url, None, KvSnapshotPolicy::AllowUnsignedLegacy)
+        .await
+        .unwrap();
     assert_eq!(kv.get("existing", "keep"), None);
     assert_eq!(kv.get("restored", "k1"), Some(b"ok".to_vec()));
 }
