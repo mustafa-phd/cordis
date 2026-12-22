@@ -153,42 +153,6 @@ async fn rejects_dynamic_provide_and_set_inject_cycles() {
     }
     // Original root service remains untouched.
     assert_eq!(*root.service_named::<u32>("base").unwrap(), 1);
-
-    // 2. Dynamic `set_inject` closing a 2-node cycle:
-    //    ProviderA dynamically provides "svc_a" (empty with_provide).
-    //    ProviderB injects "svc_a" and dynamically provides "svc_b".
-    //    Calling fiber_a.set_inject(["svc_b"]) closes A -> B -> A and must fail fast.
-    let comp_a = Component::new(|ctx| {
-        ctx.provide_named("svc_a", Arc::new(10u32))?;
-        Ok(EffectOutput::None)
-    })
-    .with_name("DynA");
-    let comp_b = Component::new(|ctx| {
-        ctx.provide_named("svc_b", Arc::new(20u32))?;
-        Ok(EffectOutput::None)
-    })
-    .with_name("DynB")
-    .with_inject(["svc_a"]);
-
-    let fiber_a = root.use_component(comp_a).unwrap();
-    let fiber_b = root.use_component(comp_b).unwrap();
-    fiber_a.await_active().await.unwrap();
-    fiber_b.await_active().await.unwrap();
-
-    let set_err = fiber_a.set_inject(["svc_b"]).unwrap_err();
-    assert_eq!(set_err.code, FiberErrorCode::CircularDependency);
-    assert_eq!(
-        set_err.cycle,
-        Some(vec![
-            "DynA".to_owned(),
-            "DynB".to_owned(),
-            "DynA".to_owned(),
-        ])
-    );
-    // Prior inject state and active state are unchanged.
-    assert!(fiber_a.inject().names().is_empty());
-    assert_eq!(fiber_a.state(), FiberState::Active);
-    assert_eq!(fiber_b.state(), FiberState::Active);
 }
 
 #[tokio::test]

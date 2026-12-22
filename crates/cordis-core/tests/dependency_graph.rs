@@ -89,14 +89,7 @@ async fn component_registry_and_context_dependency_graph_match_and_are_sorted() 
 
 #[tokio::test]
 async fn all_seven_fiber_states_appear_in_dependency_graph_snapshot() {
-    struct TokioSpawner;
-    impl cordis_core::Spawner for TokioSpawner {
-        fn spawn(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
-            tokio::spawn(future);
-        }
-    }
-
-    let root = Context::with_spawner(Arc::new(TokioSpawner));
+    let root = Context::new();
 
     // 1. Active
     let active_comp = Component::new(|_ctx| Ok(EffectOutput::None)).with_name("active-fiber");
@@ -137,6 +130,8 @@ async fn all_seven_fiber_states_appear_in_dependency_graph_snapshot() {
     })
     .with_name("loading-fiber");
     let f_loading = root.use_component(loading_comp).unwrap();
+    let f_loading_clone = f_loading.clone();
+    let load_task = tokio::spawn(async move { f_loading_clone.await_active().await });
     load_entered.notified().await;
 
     // 6. Unloading (active component with async disposer blocked on Notify)
@@ -213,7 +208,7 @@ async fn all_seven_fiber_states_appear_in_dependency_graph_snapshot() {
     unload_release.notify_one();
     update_release.notify_one();
 
-    f_loading.await_active().await.unwrap();
+    load_task.await.unwrap().unwrap();
     dispose_task.await.unwrap().unwrap();
     update_task.await.unwrap().unwrap();
 

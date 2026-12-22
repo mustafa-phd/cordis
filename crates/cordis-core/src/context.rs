@@ -3,12 +3,10 @@
 use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inject};
 use crate::diagnostics::DependencyGraphSnapshot;
 use crate::error::{AccessError, AggregateError, CoreError, FiberError};
-use crate::events::{
-    EventBus, EventEmitter, EventKey, EventOptions, SupportsSyncListener, SyncMode,
-};
+use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fiber::{
-    Disposable, EffectOutput, Fiber, FiberOptions, FlushFuture, Scheduler, SleepFn, Spawner,
-    TickFuture, push_waker_dedup, run_with_deadline,
+    Disposable, EffectOutput, Fiber, FiberOptions, FlushFuture, Scheduler, TickFuture,
+    push_waker_dedup, run_with_deadline,
 };
 use crate::lock::{lock, read, write};
 use crate::service::{Scoped, Service, ServiceRegistry, ServiceRegistryInner};
@@ -42,19 +40,15 @@ impl RealmId {
     }
 }
 
-pub type ContextFilter = Arc<dyn Fn(&Context) -> bool + Send + Sync>;
-
 pub(crate) struct TimeoutConfig {
     pub(crate) apply_timeout: Option<Duration>,
     pub(crate) dispose_timeout: Option<Duration>,
-    pub(crate) sleep: Option<SleepFn>,
 }
 impl Default for TimeoutConfig {
     fn default() -> Self {
         Self {
             apply_timeout: Some(DEFAULT_APPLY_TIMEOUT),
             dispose_timeout: Some(DEFAULT_DISPOSE_TIMEOUT),
-            sleep: None,
         }
     }
 }
@@ -93,7 +87,6 @@ struct ContextInner {
     isolate_named: Arc<HashMap<String, (RealmId, u64)>>,
     intercept: Arc<HashMap<String, Vec<Arc<dyn Any + Send + Sync>>>>,
     meta: Arc<HashMap<String, Arc<dyn Any + Send + Sync>>>,
-    filter: Option<ContextFilter>,
 }
 
 #[derive(Clone)]
@@ -108,49 +101,16 @@ impl_debug_fmt!(Context, |self, f| f
     .finish());
 
 impl Context {
-    fn build(spawner: Option<Arc<dyn Spawner>>) -> Self {
-        let root = Arc::new(RootState {
-            scheduler: Scheduler::new(spawner),
-            services: Arc::new(ServiceRegistryInner::new()),
-            components: Arc::new(ComponentRegistryInner::new()),
-            events: Arc::new(EventBus::new()),
-            timeouts: RwLock::new(TimeoutConfig::default()),
-            default_realms: RwLock::new(HashMap::new()),
-            shutdown: Mutex::new(ShutdownState {
-                before_shutdown: Vec::new(),
-                on_shutdown: Vec::new(),
-                run_state: ShutdownRunState::Idle,
-            }),
-            root_fiber: OnceLock::new(),
-        });
-        let rf = Fiber::new_root(Arc::clone(&root));
-        let _ = root.root_fiber.set(rf.clone());
-        Self::root_with_fiber(root, rf)
-    }
-
-    pub(crate) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
-        Self {
-            inner: Arc::new(ContextInner {
-                root,
-                fiber,
-                generation: 1,
-                shadow: None,
-                isolate_named: Arc::new(HashMap::new()),
-                intercept: Arc::new(HashMap::new()),
-                meta: Arc::new(HashMap::new()),
-                filter: None,
-            }),
-        }
-    }
-
     methods! {
+        pub fn new() -> Self => { let root = Arc::new(RootState { scheduler: Scheduler::new(), services: Arc::new(ServiceRegistryInner::new()), components: Arc::new(ComponentRegistryInner::new()), events: Arc::new(EventBus::new()), timeouts: RwLock::new(TimeoutConfig::default()), default_realms: RwLock::new(HashMap::new()), shutdown: Mutex::new(ShutdownState { before_shutdown: Vec::new(), on_shutdown: Vec::new(), run_state: ShutdownRunState::Idle }), root_fiber: OnceLock::new() }); let rf = Fiber::new_root(Arc::clone(&root)); let _ = root.root_fiber.set(rf.clone()); Self::root_with_fiber(root, rf) };
+        pub(crate) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self => Self { inner: Arc::new(ContextInner { root, fiber, generation: 1, shadow: None, isolate_named: Arc::new(HashMap::new()), intercept: Arc::new(HashMap::new()), meta: Arc::new(HashMap::new()) }) };
         fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self => { let mut i = (*self.inner).clone(); f(&mut i); Self { inner: Arc::new(i) } };
-        pub fn new() -> Self => Self::build(None);
-        pub fn with_spawner(spawner: Arc<dyn Spawner>) -> Self => Self::build(Some(spawner));
         pub(crate) fn child_for_fiber(&self, fiber: Fiber, generation: u64) -> Self => self.use_site().map_inner(|i| { i.fiber = fiber; i.generation = generation; });
         pub(crate) fn root_state_arc(&self) -> Arc<RootState> => Arc::clone(&self.inner.root);
         pub(crate) fn with_shadow(&self, def_site: &Context) -> Context => self.use_site().map_inner(|i| i.shadow = Some(Arc::clone(&def_site.def_site().inner)));
         pub(crate) fn realm_of_or_init(&self, name: &str) -> RealmId => self.realm_of(name).unwrap_or_else(|| *write(&self.inner.root.default_realms).entry(name.to_owned()).or_default());
+        pub(crate) fn collect_intercepts_with_leading[M: Clone + Send + Sync + 'static](&self, name: &str, leading: Option<M>) -> Vec<M> => { let mut out: Vec<M> = leading.into_iter().collect(); if let Some(stack) = self.inner.intercept.get(name) { out.extend(stack.iter().filter_map(|item| item.downcast_ref::<M>().cloned())); } out };
+        pub fn def_site(&self) -> Context => { let mut cur = &self.inner; while let Some(next) = &cur.shadow { cur = next; } Self { inner: Arc::clone(cur) } };
         pub fn root(&self) -> Context => Self::root_with_fiber(Arc::clone(&self.inner.root), self.inner.root.root_fiber.get().expect("root fiber").clone());
         pub fn fiber(&self) -> &Fiber => &self.inner.fiber;
         pub fn generation(&self) -> u64 => self.inner.generation;
@@ -158,7 +118,6 @@ impl Context {
         pub fn components(&self) -> ComponentRegistry => ComponentRegistry::new(self.clone(), Arc::clone(&self.inner.root.components));
         pub fn dependency_graph(&self) -> DependencyGraphSnapshot => self.components().dependency_graph();
         pub fn events(&self) -> EventEmitter => EventEmitter::new(self.clone(), Arc::clone(&self.inner.root.events));
-        pub fn filter_predicate(&self) -> Option<&ContextFilter> => self.inner.filter.as_ref();
         pub fn ptr_eq(&self, other: &Context) -> bool => Arc::ptr_eq(&self.inner, &other.inner);
         pub fn spawn(&self, fut: BoxFuture<'static, ()>) => self.inner.root.scheduler.spawn(fut);
         pub fn tick(&self) -> TickFuture => self.inner.root.scheduler.tick();
@@ -166,7 +125,6 @@ impl Context {
         pub fn extend(&self) -> Context => self.map_inner(|_| {});
         pub fn use_site(&self) -> Context => if self.inner.shadow.is_none() { self.clone() } else { self.map_inner(|i| i.shadow = None) };
         pub fn extend_with[T: Any + Send + Sync + 'static](&self, key: impl Into<String>, value: T) -> Context => self.map_inner(|i| { let mut m = (*i.meta).clone(); m.insert(key.into(), Arc::new(value)); i.meta = Arc::new(m); });
-        pub fn with_filter[F: Fn(&Context) -> bool + Send + Sync + 'static](&self, filter: F) -> Context => self.map_inner(|i| i.filter = Some(match i.filter.take() { Some(p) => Arc::new(move |c| p(c) && filter(c)), None => Arc::new(filter) }));
         pub fn isolate[S: Service](&self, realm: Option<RealmId>) -> Context => self.isolate_named(S::NAME, realm);
         pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context => self.isolate_named_batch([(name.into(), realm)]);
         pub fn isolate_named_batch[I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>](&self, entries: I) -> Context => { let mut it = entries.into_iter().peekable(); if it.peek().is_none() { return self.clone(); } self.map_inner(|i| { let mut m = (*i.isolate_named).clone(); for (n, r) in it { m.insert(n.into(), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))); } i.isolate_named = Arc::new(m); }) };
@@ -189,79 +147,13 @@ impl Context {
         pub fn get_named[T: Any + Send + Sync + 'static](&self, name: &str) -> Option<Scoped<T>> => self.services().get_named::<T>(name);
         pub fn set_named[T: Any + Send + Sync + 'static](&self, name: &str, value: Arc<T>) -> Result<(), AccessError> => self.services().set_named(name, value);
         pub fn meta[T: Any + Send + Sync + 'static](&self, key: &str) -> Option<Arc<T>> => self.inner.meta.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok());
-        pub fn on[E: EventKey, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError> where [E::Mode: SupportsSyncListener] => self.events().on::<E, F>(listener, options);
-        pub fn once[E: EventKey, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError> where [E::Mode: SupportsSyncListener] => self.events().once::<E, F>(listener, options);
-        pub fn emit[E: EventKey<Mode = SyncMode>](&self, payload: &E::Payload) -> Result<(), AggregateError> => self.inner.root.events.emit_sync::<E>(self, payload);
-        pub fn emit_with[E: EventKey<Mode = SyncMode>](&self, source: &Context, payload: &E::Payload) -> Result<(), AggregateError> => self.inner.root.events.emit_sync::<E>(source, payload);
+        pub fn on[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError> => self.events().on::<E, F>(listener, options);
+        pub fn once[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError> => self.events().once::<E, F>(listener, options);
+        pub fn emit[E: EventKey<Mode = SyncMode>](&self, payload: &E::Payload) -> Result<(), AggregateError> => self.inner.root.events.emit_sync::<E>(payload);
+        pub fn emit_with[E: EventKey<Mode = SyncMode>](&self, _source: &Context, payload: &E::Payload) -> Result<(), AggregateError> => self.inner.root.events.emit_sync::<E>(payload);
         pub fn before_shutdown[F: FnOnce(Option<&str>) -> Fut + Send + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static](&self, hook: F) -> Result<Disposable, CoreError> => self.register_shutdown_hook(true, Box::new(move |s| Box::pin(hook(s))));
         pub fn on_shutdown[F: FnOnce(Option<&str>) -> Fut + Send + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static](&self, hook: F) -> Result<Disposable, CoreError> => self.register_shutdown_hook(false, Box::new(move |s| Box::pin(hook(s))));
-    }
-
-    pub(crate) fn collect_intercepts_with_leading<M: Clone + Send + Sync + 'static>(
-        &self,
-        name: &str,
-        leading: Option<M>,
-    ) -> Vec<M> {
-        let mut out: Vec<M> = leading.into_iter().collect();
-        if let Some(stack) = self.inner.intercept.get(name) {
-            out.extend(
-                stack
-                    .iter()
-                    .filter_map(|item| item.downcast_ref::<M>().cloned()),
-            );
-        }
-        out
-    }
-
-    pub fn def_site(&self) -> Context {
-        let mut cur = &self.inner;
-        while let Some(next) = &cur.shadow {
-            cur = next;
-        }
-        Self {
-            inner: Arc::clone(cur),
-        }
-    }
-
-    fn register_shutdown_hook(
-        &self,
-        before: bool,
-        hook: ShutdownHookFn,
-    ) -> Result<Disposable, CoreError> {
-        let (owner, id) = (
-            self.use_site(),
-            NEXT_SHUTDOWN_HOOK_ID.fetch_add(1, Ordering::Relaxed),
-        );
-        let root = Arc::clone(&owner.inner.root);
-        let label = if before {
-            "ctx.before_shutdown()"
-        } else {
-            "ctx.on_shutdown()"
-        };
-        owner.fiber().effect_in_context(
-            &owner,
-            move || {
-                let mut st = lock(&root.shutdown);
-                (if before {
-                    &mut st.before_shutdown
-                } else {
-                    &mut st.on_shutdown
-                })
-                .push((id, hook));
-                let root_d = Arc::clone(&root);
-                Ok(EffectOutput::sync(move || {
-                    let mut st = lock(&root_d.shutdown);
-                    (if before {
-                        &mut st.before_shutdown
-                    } else {
-                        &mut st.on_shutdown
-                    })
-                    .retain(|(k, _)| *k != id);
-                    Ok(())
-                }))
-            },
-            Some(label),
-        )
+        fn register_shutdown_hook(&self, before: bool, hook: ShutdownHookFn) -> Result<Disposable, CoreError> => { let (owner, id) = (self.use_site(), NEXT_SHUTDOWN_HOOK_ID.fetch_add(1, Ordering::Relaxed)); let root = Arc::clone(&owner.inner.root); let label = if before { "ctx.before_shutdown()" } else { "ctx.on_shutdown()" }; owner.fiber().effect_in_context(&owner, move || { let mut st = lock(&root.shutdown); (if before { &mut st.before_shutdown } else { &mut st.on_shutdown }).push((id, hook)); let root_d = Arc::clone(&root); Ok(EffectOutput::sync(move || { let mut st = lock(&root_d.shutdown); (if before { &mut st.before_shutdown } else { &mut st.on_shutdown }).retain(|(k, _)| *k != id); Ok(()) })) }, Some(label)) };
     }
 
     pub async fn shutdown(&self, signal: Option<&str>) -> Result<(), CoreError> {
@@ -313,27 +205,16 @@ impl Context {
             })
             .await;
         }
-        let (dur, sleep) = {
-            let t = read(&root.timeouts);
-            (t.dispose_timeout, t.sleep.clone())
-        };
+        let dur = read(&root.timeouts).dispose_timeout;
         let _active = ActiveShutdownGuard::enter(root_id);
         let mut errors = Vec::new();
         let drain_rev = |v: &mut Vec<(u64, ShutdownHookFn)>| {
             v.drain(..).rev().map(|(_, f)| f).collect::<Vec<_>>()
         };
         let before = drain_rev(&mut lock(&root.shutdown).before_shutdown);
-        run_shutdown_phase(
-            "before_shutdown",
-            signal,
-            before,
-            dur,
-            sleep.as_ref(),
-            &mut errors,
-        )
-        .await;
+        run_shutdown_phase("before_shutdown", signal, before, dur, &mut errors).await;
         let staged = drain_rev(&mut lock(&root.shutdown).on_shutdown);
-        match run_with_deadline(dur, sleep.as_ref(), teardown()).await {
+        match run_with_deadline(dur, teardown()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => errors.push(e.to_string()),
             Err(d) => errors.push(
@@ -348,15 +229,7 @@ impl Context {
         }
         let mut on_hooks = drain_rev(&mut lock(&root.shutdown).on_shutdown);
         on_hooks.extend(staged);
-        run_shutdown_phase(
-            "on_shutdown",
-            signal,
-            on_hooks,
-            dur,
-            sleep.as_ref(),
-            &mut errors,
-        )
-        .await;
+        run_shutdown_phase("on_shutdown", signal, on_hooks, dur, &mut errors).await;
         let result = if errors.is_empty() {
             Ok(())
         } else {
@@ -379,10 +252,7 @@ impl Context {
 thread_local! { static ACTIVE_SHUTDOWN_ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
 struct ActiveShutdownGuard;
 impl ActiveShutdownGuard {
-    fn enter(id: usize) -> Self {
-        let _ = ACTIVE_SHUTDOWN_ROOTS.try_with(|r| r.borrow_mut().push(id));
-        Self
-    }
+    methods! { fn enter(id: usize) -> Self => { let _ = ACTIVE_SHUTDOWN_ROOTS.try_with(|r| r.borrow_mut().push(id)); Self }; }
 }
 impl Drop for ActiveShutdownGuard {
     fn drop(&mut self) {
@@ -397,7 +267,6 @@ async fn run_shutdown_phase(
     signal: Option<&str>,
     hooks: Vec<ShutdownHookFn>,
     dur: Option<Duration>,
-    sleep: Option<&SleepFn>,
     errors: &mut Vec<String>,
 ) {
     if hooks.is_empty() {
@@ -423,7 +292,7 @@ async fn run_shutdown_phase(
             }
         }
     };
-    let timed_out = run_with_deadline(dur, sleep, fut).await.err();
+    let timed_out = run_with_deadline(dur, fut).await.err();
     errors.extend(std::mem::take(&mut *lock(&phase_errors)));
     if let Some(d) = timed_out {
         errors.push(

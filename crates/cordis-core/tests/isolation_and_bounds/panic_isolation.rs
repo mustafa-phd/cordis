@@ -294,58 +294,8 @@ fn panicking_sync_event_listener_reports_aggregate_error_and_runs_siblings() {
 }
 
 #[tokio::test]
-async fn panicking_async_event_listener_reports_aggregate_error_and_runs_siblings() {
+async fn panicking_bail_and_cascade_listeners_isolate_panics() {
     let root = Context::new();
-    let ran = Arc::new(Mutex::new(Vec::<usize>::new()));
-
-    let r1 = Arc::clone(&ran);
-    root.events()
-        .on_async::<AsyncPing, _>(
-            move |_| {
-                let r = Arc::clone(&r1);
-                Box::pin(async move {
-                    r.lock().unwrap().push(1);
-                    Ok(())
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let r2 = Arc::clone(&ran);
-    root.events()
-        .on_async::<AsyncPing, _>(
-            move |_| {
-                let r = Arc::clone(&r2);
-                Box::pin(async move {
-                    r.lock().unwrap().push(2);
-                    tokio::task::yield_now().await;
-                    panic!("async listener boom");
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let r3 = Arc::clone(&ran);
-    root.on::<AsyncPing, _>(
-        move |_| {
-            r3.lock().unwrap().push(3);
-            Ok(())
-        },
-        EventOptions::default(),
-    )
-    .unwrap();
-
-    let agg = root
-        .events()
-        .emit_async::<AsyncPing>(Arc::new(9))
-        .await
-        .unwrap_err();
-    assert_eq!(*ran.lock().unwrap(), vec![1, 2, 3]);
-    assert_eq!(agg.event, AsyncPing::NAME);
-    assert_eq!(agg.errors.len(), 1);
-    assert!(agg.errors[0].contains("async listener boom"));
 
     // Bail & cascade panic isolation sanity checks.
     root.on::<SyncBail, _>(|_| panic!("bail boom"), EventOptions::default())

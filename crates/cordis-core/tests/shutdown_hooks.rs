@@ -1,7 +1,7 @@
 use cordis_core::{
-    Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberState, Service, Spawner,
+    Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberState, Service,
 };
-use futures_util::future::{BoxFuture, join};
+use futures_util::future::join;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -291,14 +291,6 @@ async fn concurrent_and_repeated_shutdown_calls_are_single_flight_and_idempotent
     assert_eq!(on_count.load(Ordering::SeqCst), 1);
 }
 
-struct TokioSpawner;
-
-impl Spawner for TokioSpawner {
-    fn spawn(&self, fut: BoxFuture<'static, ()>) {
-        tokio::spawn(fut);
-    }
-}
-
 #[tokio::test]
 async fn reentrant_shutdown_in_before_shutdown_returns_immediately_and_runs_siblings_lifo() {
     let ctx = Context::new();
@@ -345,12 +337,8 @@ async fn reentrant_shutdown_in_before_shutdown_returns_immediately_and_runs_sibl
 
 #[tokio::test]
 async fn reentrant_shutdown_in_phase2_async_effect_disposer_returns_immediately() {
-    for use_external_spawner in [false, true] {
-        let ctx = if use_external_spawner {
-            Context::with_spawner(Arc::new(TokioSpawner))
-        } else {
-            Context::new()
-        };
+    {
+        let ctx = Context::new();
         let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
         let log_comp = Arc::clone(&log);

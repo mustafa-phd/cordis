@@ -63,34 +63,11 @@ fn inject_builders_and_query_helpers() {
         .optional_name("opt_named");
 
     assert!(inject.contains("core"));
-    assert!(inject.is_required("core"));
-    assert!(!inject.is_optional("core"));
-
     assert!(inject.contains("req_named"));
-    assert!(inject.is_required("req_named"));
-    assert!(!inject.is_optional("req_named"));
-
     assert!(inject.contains("req_meta"));
-    assert!(inject.is_required("req_meta"));
-    assert_eq!(inject.get_metadata::<u32>("req_meta"), Some(42));
-
     assert!(inject.contains("telemetry"));
-    assert!(!inject.is_required("telemetry"));
-    assert!(inject.is_optional("telemetry"));
-
     assert!(inject.contains("opt_named"));
-    assert!(!inject.is_required("opt_named"));
-    assert!(inject.is_optional("opt_named"));
-
     assert!(!inject.contains("missing"));
-    assert!(!inject.is_required("missing"));
-    assert!(!inject.is_optional("missing"));
-
-    assert_eq!(
-        inject.required_names(),
-        vec!["core", "req_meta", "req_named"]
-    );
-    assert_eq!(inject.optional_names(), vec!["opt_named", "telemetry"]);
     assert_eq!(
         inject.names(),
         vec!["core", "opt_named", "req_meta", "req_named", "telemetry"]
@@ -307,17 +284,7 @@ async fn dependency_graph_records_optional_edges_postcard_roundtrip_and_excludes
     root.flush().await;
     assert_eq!(fiber.state(), FiberState::Pending);
 
-    // Pending diagnostics MUST report only `core`, excluding optional `telemetry`.
-    let diag = root
-        .components()
-        .get_pending_diagnostic(&fiber)
-        .expect("fiber should have pending diagnostic");
-    assert_eq!(diag.missing, vec!["core"]);
-
-    let all_diags = root.components().get_pending_diagnostics();
-    assert_eq!(all_diags.len(), 1);
-    assert_eq!(all_diags[0].missing, vec!["core"]);
-
+    // Fiber snapshot MUST report only `core`, excluding optional `telemetry`.
     assert_eq!(
         fiber.snapshot(),
         FiberSnapshot::Pending {
@@ -359,8 +326,6 @@ async fn dependency_graph_records_optional_edges_postcard_roundtrip_and_excludes
     root.provide(Arc::new(CoreSvc { id: "c1" })).unwrap();
     fiber.await_active().await.unwrap();
     assert_eq!(fiber.state(), FiberState::Active);
-    assert!(root.components().get_pending_diagnostic(&fiber).is_none());
-    assert!(root.components().get_pending_diagnostics().is_empty());
 
     // Register optional `telemetry` -> optional edge becomes `resolved: true` while keeping `optional: true`.
     root.provide(Arc::new(TelemetrySvc {

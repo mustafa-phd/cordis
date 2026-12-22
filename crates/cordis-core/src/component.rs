@@ -1,10 +1,7 @@
 //! Component definitions, dependency declarations (`Inject`), runtime registry, and dependency graph snapshots.
 
 use crate::context::{Context, RealmId};
-use crate::diagnostics::{
-    DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot, PendingDiagnostic,
-    collect_pending_diagnostic, collect_pending_diagnostics,
-};
+use crate::diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
 use crate::error::{CoreError, FiberError};
 use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions};
@@ -20,23 +17,10 @@ static NEXT_COMPONENT_ID: AtomicU64 = AtomicU64::new(1);
 
 macro_rules! sync_event_key {
     ($($name:ident => $str_name:literal, $payload:ty);+ $(;)?) => {
-        $(
-            pub struct $name;
-            impl EventKey for $name {
-                const NAME: &'static str = $str_name;
-                type Mode = SyncMode;
-                type Payload = $payload;
-                type Output = ();
-            }
-        )+
+        $(pub struct $name; impl EventKey for $name { const NAME: &'static str = $str_name; type Mode = SyncMode; type Payload = $payload; type Output = (); })+
     };
 }
 
-#[derive(Clone)]
-pub struct StatusChange {
-    pub fiber: Fiber,
-    pub old_state: crate::fiber::FiberState,
-}
 #[derive(Clone)]
 pub struct FiberErrorReport {
     pub fiber: Fiber,
@@ -44,9 +28,7 @@ pub struct FiberErrorReport {
 }
 
 sync_event_key! {
-    FiberLifecycleEvent => "fiber", Fiber;
     ReplaceEvent => "replace", Fiber;
-    StatusEvent => "status", StatusChange;
     ErrorEvent => "error", FiberErrorReport;
 }
 
@@ -73,12 +55,12 @@ impl Inject {
         pub fn optional[S: Service](self) -> Self => self.insert(S::NAME.to_owned(), false, None);
         pub fn optional_name(self, name: impl Into<String>) -> Self => self.insert(name.into(), false, None);
         pub fn contains(&self, name: &str) -> bool => self.entries.contains_key(name);
-        pub fn is_required(&self, name: &str) -> bool => self.entries.get(name).is_some_and(|e| e.required);
-        pub fn is_optional(&self, name: &str) -> bool => self.entries.get(name).is_some_and(|e| !e.required);
+        pub(crate) fn is_required(&self, name: &str) -> bool => self.entries.get(name).is_some_and(|e| e.required);
+        pub(crate) fn is_optional(&self, name: &str) -> bool => self.entries.get(name).is_some_and(|e| !e.required);
         pub fn names(&self) -> Vec<String> => { let mut v: Vec<_> = self.entries.keys().cloned().collect(); v.sort(); v };
-        pub fn required_names(&self) -> Vec<String> => { let mut v: Vec<_> = self.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k.clone()).collect(); v.sort(); v };
-        pub fn optional_names(&self) -> Vec<String> => { let mut v: Vec<_> = self.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k.clone()).collect(); v.sort(); v };
-        pub fn get_metadata[M: Clone + Send + Sync + 'static](&self, name: &str) -> Option<M> => self.entries.get(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned();
+        pub(crate) fn required_names(&self) -> Vec<String> => { let mut v: Vec<_> = self.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k.clone()).collect(); v.sort(); v };
+        pub(crate) fn optional_names(&self) -> Vec<String> => { let mut v: Vec<_> = self.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k.clone()).collect(); v.sort(); v };
+        pub(crate) fn get_metadata[M: Clone + Send + Sync + 'static](&self, name: &str) -> Option<M> => self.entries.get(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned();
     }
 }
 
@@ -108,14 +90,7 @@ macro_rules! impl_inject_from {
 }
 impl_inject_from!();
 
-pub type ConfigValidator = Arc<
-    dyn Fn(
-            Arc<dyn Any + Send + Sync>,
-        ) -> BoxFuture<'static, Result<Arc<dyn Any + Send + Sync>, CoreError>>
-        + Send
-        + Sync,
->;
-pub type ComponentExecutor = Arc<
+type ExecutorFn = Arc<
     dyn Fn(
             Context,
             Arc<dyn Any + Send + Sync>,
@@ -134,24 +109,40 @@ pub struct Component {
     name: Option<String>,
     inject: Inject,
     provide: Vec<String>,
-    validator: Option<ConfigValidator>,
-    executor: ComponentExecutor,
+    executor: ExecutorFn,
 }
 
 impl Component {
+    #[allow(clippy::type_complexity)]
+    pub fn from_executor(
+        executor: Arc<
+            dyn Fn(
+                    Context,
+                    Arc<dyn Any + Send + Sync>,
+                ) -> BoxFuture<'static, Result<EffectOutput, CoreError>>
+                + Send
+                + Sync,
+        >,
+    ) -> Self {
+        Self {
+            id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed),
+            name: None,
+            inject: Inject::empty(),
+            provide: Vec::new(),
+            executor,
+        }
+    }
+
     methods! {
         pub fn new[F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](f: F) -> Self => { let f = Arc::new(f); Self::from_executor(Arc::new(move |ctx, _| { let f = Arc::clone(&f); Box::pin(async move { f(ctx) }) })) };
         pub fn with_config[C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](f: F) -> Self => { let f = Arc::new(f); Self::from_executor(Arc::new(move |ctx, cfg| { let f = Arc::clone(&f); Box::pin(async move { let c = downcast_cfg::<C>(&ctx.fiber().name(), cfg)?; f(ctx, c) }) })) };
         pub fn with_config_async[C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static](f: F) -> Self => { let f = Arc::new(f); Self::from_executor(Arc::new(move |ctx, cfg| { let f = Arc::clone(&f); Box::pin(async move { let c = downcast_cfg::<C>(&ctx.fiber().name(), cfg)?; f(ctx, c).await }) })) };
-        pub fn from_executor(executor: ComponentExecutor) -> Self => Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), validator: None, executor };
         pub fn id(&self) -> u64 => self.id;
         pub fn name(&self) -> Option<&str> => self.name.as_deref();
         pub fn inject_deps(&self) -> &Inject => &self.inject;
-        pub fn provide_deps(&self) -> &[String] => &self.provide;
         pub fn with_name(mut self, name: impl Into<String>) -> Self => { self.name = Some(name.into()); self };
         pub fn with_inject(mut self, inject: impl Into<Inject>) -> Self => { self.inject = inject.into(); self };
         pub fn with_provide[I: IntoIterator<Item = S>, S: Into<String>](mut self, provide: I) -> Self => { self.provide = provide.into_iter().map(Into::into).collect(); self };
-        pub fn with_validator(mut self, validator: ConfigValidator) -> Self => { self.validator = Some(validator); self };
     }
 }
 
@@ -159,29 +150,18 @@ pub struct ComponentRuntime {
     id: u64,
     name: Option<String>,
     provide: Vec<String>,
-    validator: Option<ConfigValidator>,
-    executor: ComponentExecutor,
+    executor: ExecutorFn,
     fibers: RwLock<Vec<Fiber>>,
 }
 
 impl ComponentRuntime {
-    fn from_component(c: &Component) -> Arc<Self> {
-        Arc::new(Self {
-            id: c.id,
-            name: c.name.clone(),
-            provide: c.provide.clone(),
-            validator: c.validator.clone(),
-            executor: Arc::clone(&c.executor),
-            fibers: RwLock::new(Vec::new()),
-        })
-    }
     methods! {
-        pub fn id(&self) -> u64 => self.id;
-        pub fn name(&self) -> Option<&str> => self.name.as_deref();
-        pub fn provide(&self) -> &[String] => &self.provide;
+        fn from_component(c: &Component) -> Arc<Self> => Arc::new(Self { id: c.id, name: c.name.clone(), provide: c.provide.clone(), executor: Arc::clone(&c.executor), fibers: RwLock::new(Vec::new()) });
+        pub(crate) fn id(&self) -> u64 => self.id;
+        pub(crate) fn name(&self) -> Option<&str> => self.name.as_deref();
+        pub(crate) fn provide(&self) -> &[String] => &self.provide;
         pub fn fibers(&self) -> Vec<Fiber> => read(&self.fibers).clone();
-        pub(crate) fn executor(&self) -> ComponentExecutor => Arc::clone(&self.executor);
-        pub(crate) fn validator(&self) -> Option<ConfigValidator> => self.validator.clone();
+        pub(crate) fn executor(&self) -> ExecutorFn => Arc::clone(&self.executor);
         pub(crate) fn add_fiber(&self, fiber: Fiber) => { let mut fs = write(&self.fibers); if !fs.iter().any(|f| f.id() == fiber.id()) { fs.push(fiber); } };
         pub(crate) fn remove_fiber(&self, fiber_id: u64) => write(&self.fibers).retain(|f| f.id() != fiber_id);
     }
@@ -233,19 +213,8 @@ fn cycle_dfs(
     None
 }
 
-fn fiber_provisions(f: &Fiber) -> Vec<(String, Option<RealmId>)> {
-    let mut provs: Vec<(String, Option<RealmId>)> = f
-        .live_provisions()
-        .into_iter()
-        .map(|(n, r)| (n, Some(r)))
-        .collect();
-    if let Some(rt) = f.runtime() {
-        let ctx = f.ctx();
-        for n in rt.provide() {
-            provs.push((n.clone(), ctx.realm_of(n)));
-        }
-    }
-    provs
+methods! {
+    fn fiber_provisions(f: &Fiber) -> Vec<(String, Option<RealmId>)> => { let mut provs: Vec<_> = f.live_provisions().into_iter().map(|(n, r)| (n, Some(r))).collect(); if let Some(rt) = f.runtime() { let ctx = f.ctx(); for n in rt.provide() { provs.push((n.clone(), ctx.realm_of(n))); } } provs };
 }
 
 impl ComponentRegistryInner {
@@ -253,7 +222,6 @@ impl ComponentRegistryInner {
         pub(crate) fn new() -> Self => Self { runtimes: RwLock::new(HashMap::new()), aliases: RwLock::new(HashMap::new()), disposed_nodes: RwLock::new(VecDeque::new()), events: Arc::new(EventBus::new()) };
         pub(crate) fn events_for(&self, ctx: &Context) -> EventEmitter => EventEmitter::new(ctx.clone(), Arc::clone(&self.events));
         pub(crate) fn runtimes_snapshot(&self) -> Vec<Arc<ComponentRuntime>> => read(&self.runtimes).values().cloned().collect();
-        pub(crate) fn validate_set_inject(&self, fiber: &Fiber, inject: &Inject) -> Result<(), FiberError> => self.detect_cycle_for(fiber.id(), &fiber.name(), &fiber.ctx(), inject, &fiber_provisions(fiber));
         pub(crate) fn record_disposed(&self, fiber_id: u64, name: String, declared_provides: Vec<String>, rt_id: Option<u64>) => { if let Some(id) = rt_id { let mut rts = write(&self.runtimes); if rts.get(&id).is_some_and(|r| r.fibers().is_empty()) { rts.remove(&id); } } let mut disp = write(&self.disposed_nodes); disp.push_back(DependencyGraphNode { fiber_id, name, state: crate::fiber::FiberState::Disposed, realms: Vec::new(), declared_provides, live_provides: Vec::new() }); while disp.len() > DISPOSED_RETENTION_CAP { disp.pop_front(); } };
         fn resolve_alias(&self, mut c: Component) -> Component => { let aliases = read(&self.aliases); for _ in 0..32 { match aliases.get(&c.id) { Some(next) => c = next.clone(), None => break } } c };
         fn all_fibers(&self) -> Vec<Fiber> => { let mut out: Vec<Fiber> = self.runtimes_snapshot().into_iter().flat_map(|r| r.fibers()).collect(); out.sort_by_key(Fiber::id); out };
@@ -270,15 +238,12 @@ pub struct ComponentRegistry {
 
 macro_rules! component_event_hook {
     ($($method:ident => $ev:ty, $payload:ty);+ $(;)?) => {
-        $(pub fn $method<F: Fn(&$payload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, listener: F) -> Result<Disposable, CoreError> {
-            self.events().on::<$ev, _>(listener, EventOptions::default())
-        })+
+        $(pub fn $method<F: Fn(&$payload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, listener: F) -> Result<Disposable, CoreError> { self.events().on::<$ev, _>(listener, EventOptions::default()) })+
     };
 }
 
 impl ComponentRegistry {
     component_event_hook! {
-        on_fiber => FiberLifecycleEvent, Fiber;
         on_replace => ReplaceEvent, Fiber;
         on_error => ErrorEvent, FiberErrorReport;
     }
@@ -290,46 +255,13 @@ impl ComponentRegistry {
         pub fn has(&self, c: &Component) -> bool => read(&self.inner.runtimes).contains_key(&c.id);
         pub fn len(&self) -> usize => read(&self.inner.runtimes).len();
         pub fn is_empty(&self) -> bool => self.len() == 0;
-        pub fn get_pending_diagnostics(&self) -> Vec<PendingDiagnostic> => collect_pending_diagnostics(&self.inner);
-        pub fn get_pending_diagnostic(&self, fiber: &Fiber) -> Option<PendingDiagnostic> => collect_pending_diagnostic(&self.inner, fiber);
         pub fn dependency_graph(&self) -> DependencyGraphSnapshot => self.inner.snapshot_graph(self.ctx.root().fiber());
         pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> => self.use_component_with(component, Arc::new(()), FiberOptions::default());
         pub fn inject[F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](&self, deps: impl Into<Inject>, callback: F) -> Result<Fiber, CoreError> => self.use_component(Component::new(callback).with_inject(deps));
         pub fn replace(&self, old: &Component, new_comp: Component) -> Vec<Fiber> => self.try_replace(old, new_comp).unwrap_or_default();
         pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> => self.try_replace_batch([(old.clone(), new_comp)]);
-    }
-
-    pub(crate) fn validate_provide(&self, owner: &Context, name: &str) -> Result<(), CoreError> {
-        let fiber = owner.fiber();
-        if let Some(rt) = fiber.runtime() {
-            let decl = rt.provide();
-            if !decl.is_empty() && !decl.iter().any(|p| p == name) {
-                return Err(CoreError::custom(format!(
-                    "component `{}` attempted to provide undeclared service `{name}`",
-                    fiber.name()
-                )));
-            }
-        }
-        let mut provs = fiber_provisions(fiber);
-        provs.push((name.to_owned(), owner.realm_of(name)));
-        self.inner.detect_cycle_for(
-            fiber.id(),
-            &fiber.name(),
-            &fiber.ctx(),
-            &fiber.inject(),
-            &provs,
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn on_service_changed(&self, name: &str, realm: RealmId) {
-        for rt in self.inner.runtimes_snapshot() {
-            for fiber in rt.fibers() {
-                if fiber.inject().contains(name) && fiber.ctx().realm_of(name) == Some(realm) {
-                    fiber.trigger_reevaluate();
-                }
-            }
-        }
+        pub(crate) fn validate_provide(&self, owner: &Context, name: &str) -> Result<(), CoreError> => { let fiber = owner.fiber(); if let Some(rt) = fiber.runtime() { let decl = rt.provide(); if !decl.is_empty() && !decl.iter().any(|p| p == name) { return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", fiber.name()))); } } let mut provs = fiber_provisions(fiber); provs.push((name.to_owned(), owner.realm_of(name))); self.inner.detect_cycle_for(fiber.id(), &fiber.name(), &fiber.ctx(), &fiber.inject(), &provs)?; Ok(()) };
+        pub(crate) fn on_service_changed(&self, name: &str, realm: RealmId) => for rt in self.inner.runtimes_snapshot() { for fiber in rt.fibers() { if fiber.inject().contains(name) && fiber.ctx().realm_of(name) == Some(realm) { fiber.trigger_reevaluate(); } } };
     }
 
     pub fn use_component_with(
@@ -381,7 +313,6 @@ impl ComponentRegistry {
             Some(&label),
         )?;
         fiber.set_parent_disposer(parent_disp);
-        let _ = self.events().emit::<FiberLifecycleEvent>(&fiber);
         fiber.trigger_reevaluate();
         Ok(fiber)
     }
@@ -391,10 +322,7 @@ impl ComponentRegistry {
         replacements: I,
     ) -> Result<Vec<Fiber>, CoreError> {
         let pairs: Vec<(Component, Component)> = replacements.into_iter().collect();
-        let mut by_old_id: HashMap<u64, &Component> = HashMap::new();
-        for (old, new_c) in &pairs {
-            by_old_id.insert(old.id, new_c);
-        }
+        let by_old_id: HashMap<u64, &Component> = pairs.iter().map(|(o, n)| (o.id, n)).collect();
         let all = self.inner.all_fibers();
         let mut nodes: Vec<CycleNode> = Vec::with_capacity(all.len());
         let mut replaced_indices = Vec::new();
