@@ -25,26 +25,22 @@ use crate::wire::{
     is_valid_http_field_value, is_valid_http_host, is_valid_http_token, is_valid_request_target,
 };
 
-use super::connector::{
+use super::http1::{
+    Http1BodyFraming, read_http1_io_with_abort, read_http1_response_head, stream_http1_body,
+    unexpected_eof,
+};
+use super::pool::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS, INLINE_BUFFER_MAX_BYTES,
     is_event_stream_headers, validate_request_headers,
 };
-use super::http1::{
-    Http1BodyFraming, Http1BodyReadErr, read_http1_io_with_abort, read_http1_response_head,
-    stream_http1_body,
-};
 
-/// Maximum number of idle keep-alive sockets pooled per HTTP forward proxy.
 const MAX_FORWARD_PROXY_IDLE_CONNS: usize = 32;
-/// Maximum age of an idle keep-alive forward-proxy socket before eviction.
 const FORWARD_PROXY_IDLE_TTL: Duration = Duration::from_secs(60);
 
-/// Pooled HTTP/1.1 forward-proxy connection for plain `http://` requests through an HTTP proxy.
 pub struct HttpForwardProxyConn {
     proxy_host: String,
     proxy_port: u16,
     proxy_auth: Option<String>,
-    /// Bounded LIFO queue of kept-alive TCP streams for reuse across concurrent requests.
     idle: Rc<RefCell<VecDeque<(TcpStream, Instant)>>>,
 }
 
@@ -60,19 +56,17 @@ impl HttpForwardProxyConn {
     }
 
     fn evict_stale(queue: &mut VecDeque<(TcpStream, Instant)>, now: Instant) {
-        while let Some((_, ts)) = queue.front() {
-            if now.duration_since(*ts) >= FORWARD_PROXY_IDLE_TTL {
-                queue.pop_front();
-            } else {
-                break;
-            }
+        while queue
+            .front()
+            .is_some_and(|(_, ts)| now.duration_since(*ts) >= FORWARD_PROXY_IDLE_TTL)
+        {
+            queue.pop_front();
         }
     }
 
     fn take_idle(&self) -> Option<TcpStream> {
-        let now = Instant::now();
         let mut queue = self.idle.borrow_mut();
-        Self::evict_stale(&mut queue, now);
+        Self::evict_stale(&mut queue, Instant::now());
         while let Some((stream, _)) = queue.pop_back() {
             let mut probe = [0u8; 1];
             match stream.try_read(&mut probe) {
@@ -117,8 +111,6 @@ where
     }
 }
 
-/// Formats an HTTP/1.1 lowercase hex chunk-size header (`"<hex>\r\n"`) into a
-/// fixed stack buffer with zero heap allocations.
 pub fn format_chunk_header(len: usize, buf: &mut [u8; 18]) -> &[u8] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut tmp = [0u8; 16];
@@ -140,8 +132,6 @@ pub fn format_chunk_header(len: usize, buf: &mut [u8; 18]) -> &[u8] {
     &buf[..digits + 2]
 }
 
-/// Writes all slices in `parts` using vectored I/O (`write_vectored`), cleanly
-/// advancing across partial writes and slice boundaries without heap allocation.
 pub async fn write_all_vectored<W: AsyncWrite + Unpin, const N: usize>(
     writer: &mut W,
     mut parts: [&[u8]; N],
@@ -182,24 +172,12 @@ pub async fn write_all_vectored<W: AsyncWrite + Unpin, const N: usize>(
 }
 
 #[inline]
-fn is_body_bearing_method(method: &str) -> bool {
-    method.eq_ignore_ascii_case("POST")
-        || method.eq_ignore_ascii_case("PUT")
-        || method.eq_ignore_ascii_case("PATCH")
-}
-
-#[inline]
 fn should_strip_forward_proxy_header(name: &str, req_conn_close: bool) -> bool {
     name.eq_ignore_ascii_case("content-length")
         || name.eq_ignore_ascii_case("transfer-encoding")
         || (req_conn_close && name.eq_ignore_ascii_case("connection"))
 }
 
-/// Serializes the HTTP/1.1 forward-proxy request line and headers into a single
-/// pre-sized buffer without per-header temporary `String` allocations.
-///
-/// `buffered_body_len` is `None` for streaming chunked uploads and `Some(len)` for
-/// buffered request bodies.
 pub fn serialize_forward_proxy_request_head(
     method: &str,
     wire_request_target: &str,
@@ -214,36 +192,14 @@ pub fn serialize_forward_proxy_request_head(
     let include_host = !headers.contains("host");
     let include_proxy_auth = proxy_auth.is_some() && !headers.contains("proxy-authorization");
     let include_conn = req_conn_close || !headers.contains("connection");
-    let include_te = is_stream;
-    let include_cl = !is_stream && (body_len > 0 || is_body_bearing_method(method));
+    let include_cl = !is_stream
+        && (body_len > 0
+            || method.eq_ignore_ascii_case("POST")
+            || method.eq_ignore_ascii_case("PUT")
+            || method.eq_ignore_ascii_case("PATCH"));
 
-    let mut cap = method.len() + 1 + wire_request_target.len() + " HTTP/1.1\r\n".len() + 2;
-    if include_host {
-        cap += "Host: ".len() + host_header.len() + 2;
-    }
-    if include_proxy_auth && let Some(auth) = proxy_auth {
-        cap += "Proxy-Authorization: ".len() + auth.len() + 2;
-    }
-    if include_conn {
-        cap += if req_conn_close {
-            "Connection: close\r\n".len()
-        } else {
-            "Connection: keep-alive\r\n".len()
-        };
-    }
-    for (k, v) in headers.iter() {
-        if should_strip_forward_proxy_header(k, req_conn_close) {
-            continue;
-        }
-        cap += k.len() + 2 + v.len() + 2;
-    }
-    if include_te {
-        cap += "Transfer-Encoding: chunked\r\n".len();
-    } else if include_cl {
-        cap += "Content-Length: ".len() + 20 + 2;
-    }
-
-    let mut raw_req = Vec::with_capacity(cap);
+    let mut raw_req =
+        Vec::with_capacity(method.len() + wire_request_target.len() + host_header.len() + 128);
     raw_req.extend_from_slice(method.as_bytes());
     raw_req.push(b' ');
     raw_req.extend_from_slice(wire_request_target.as_bytes());
@@ -260,11 +216,11 @@ pub fn serialize_forward_proxy_request_head(
         raw_req.extend_from_slice(b"\r\n");
     }
     if include_conn {
-        if req_conn_close {
-            raw_req.extend_from_slice(b"Connection: close\r\n");
+        raw_req.extend_from_slice(if req_conn_close {
+            b"Connection: close\r\n"
         } else {
-            raw_req.extend_from_slice(b"Connection: keep-alive\r\n");
-        }
+            b"Connection: keep-alive\r\n"
+        });
     }
     for (k, v) in headers.iter() {
         if should_strip_forward_proxy_header(k, req_conn_close) {
@@ -275,7 +231,7 @@ pub fn serialize_forward_proxy_request_head(
         raw_req.extend_from_slice(v.as_bytes());
         raw_req.extend_from_slice(b"\r\n");
     }
-    if include_te {
+    if is_stream {
         raw_req.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     } else if include_cl {
         raw_req.extend_from_slice(b"Content-Length: ");
@@ -304,7 +260,11 @@ fn rewrite_request_target_to_ip(
     rewritten
         .set_port(port_opt)
         .map_err(|_| HttpError::config_error("invalid validated port"))?;
-    Ok(sanitize_parsed_url(&rewritten))
+    let out = sanitize_parsed_url(&rewritten);
+    if !is_valid_request_target(&out) {
+        return Err(HttpError::config_error("invalid HTTP request-target"));
+    }
+    Ok(out)
 }
 
 pub async fn execute_http_forward_proxy(
@@ -317,7 +277,6 @@ pub async fn execute_http_forward_proxy(
     if !is_valid_http_token(&init.method) || Method::from_str(&init.method).is_err() {
         return Err(HttpError::config_error("invalid HTTP method"));
     }
-
     let host_header = match (url.host_str(), url.port()) {
         (Some(h), Some(p)) => format!("{h}:{p}"),
         (Some(h), None) => h.to_owned(),
@@ -326,7 +285,6 @@ pub async fn execute_http_forward_proxy(
     if !is_valid_http_host(&host_header) || HeaderValue::from_str(&host_header).is_err() {
         return Err(HttpError::config_error("invalid HTTP Host header"));
     }
-
     let display_url = sanitize_parsed_url(url);
     if !is_valid_request_target(&display_url) {
         return Err(HttpError::config_error("invalid HTTP request-target"));
@@ -344,33 +302,25 @@ pub async fn execute_http_forward_proxy(
             if init.block_private_ips
                 && addrs
                     .iter()
-                    .any(|addr| is_blocked_ip(addr.ip(), init.allow_loopback))
+                    .any(|a| is_blocked_ip(a.ip(), init.allow_loopback))
             {
                 return Err(HttpError::config_error(format!(
                     "{SSRF_BLOCKED_PREFIX} blocked IP address"
                 )));
             }
-            let rewritten = rewrite_request_target_to_ip(url, addrs[0])?;
-            if !is_valid_request_target(&rewritten) {
-                return Err(HttpError::config_error("invalid HTTP request-target"));
-            }
-            rewritten
+            rewrite_request_target_to_ip(url, addrs[0])?
         }
         None if init.block_private_ips => {
             let validated = dns_cache
                 .resolve_url_with_loopback(url, init.allow_loopback)
                 .await
-                .map_err(|err| {
+                .map_err(|e| {
                     HttpError::config_error(format!(
                         "{SSRF_BLOCKED_PREFIX} {}",
-                        err.sanitized_reason()
+                        e.sanitized_reason()
                     ))
                 })?;
-            let rewritten = rewrite_request_target_to_ip(url, validated[0])?;
-            if !is_valid_request_target(&rewritten) {
-                return Err(HttpError::config_error("invalid HTTP request-target"));
-            }
-            rewritten
+            rewrite_request_target_to_ip(url, validated[0])?
         }
         None => display_url.clone(),
     };
@@ -382,7 +332,6 @@ pub async fn execute_http_forward_proxy(
             "invalid Proxy-Authorization header value",
         ));
     }
-
     let _ = validate_request_headers(&init.headers)?;
 
     let is_stream = init.body.is_stream();
@@ -396,16 +345,16 @@ pub async fn execute_http_forward_proxy(
             Bytes::new(),
         )
     } else {
-        let (_, bytes) = init.body.encode_buffered()?;
-        (None, bytes)
+        (None, init.body.encode_buffered()?.1)
     };
 
     let req_conn_close = init.keep_alive == Some(false)
         || (!use_idle_pool && init.keep_alive != Some(true))
-        || init.headers.get_all("connection").iter().any(|v| {
-            v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("close"))
-        });
+        || init
+            .headers
+            .get_all("connection")
+            .iter()
+            .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
 
     let raw_req = serialize_forward_proxy_request_head(
         &init.method,
@@ -414,19 +363,13 @@ pub async fn execute_http_forward_proxy(
         fwd.proxy_auth.as_deref(),
         &init.headers,
         req_conn_close,
-        if is_stream {
-            None
-        } else {
-            Some(body_bytes.len())
-        },
+        (!is_stream).then_some(body_bytes.len()),
     );
 
     let connect_timeout_ms = init.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
     let headers_timeout_ms = init.headers_timeout.unwrap_or(DEFAULT_HEADERS_TIMEOUT_MS);
     let body_timeout_ms = init.body_timeout.filter(|&ms| ms > 0);
 
-    // Try reusing an idle pooled connection once; reconnect if stale (unless a single-use
-    // streaming upload has already begun consuming/writing bytes).
     let io_fut = async {
         let mut reused = if use_idle_pool { fwd.take_idle() } else { None };
         let mut attempt_fresh = reused.is_none();
@@ -437,9 +380,7 @@ pub async fn execute_http_forward_proxy(
                 None => {
                     let addr = format!("{}:{}", fwd.proxy_host, fwd.proxy_port);
                     let s = if connect_timeout_ms == 0 {
-                        TcpStream::connect(&addr).await.map_err(|e| {
-                            HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
-                        })?
+                        TcpStream::connect(&addr).await
                     } else {
                         tokio::time::timeout(
                             Duration::from_millis(connect_timeout_ms),
@@ -449,10 +390,10 @@ pub async fn execute_http_forward_proxy(
                         .map_err(|_| {
                             HttpError::timeout(&init.method, url.as_str(), connect_timeout_ms)
                         })?
-                        .map_err(|e| {
-                            HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
-                        })?
-                    };
+                    }
+                    .map_err(|e| {
+                        HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
+                    })?;
                     let _ = s.set_nodelay(true);
                     s
                 }
@@ -495,29 +436,19 @@ pub async fn execute_http_forward_proxy(
                             continue;
                         }
                         let size_hdr = format_chunk_header(chunk.len(), &mut chunk_hdr_buf);
-                        let write_chunk_res =
-                            write_all_vectored(&mut tcp, [size_hdr, chunk.as_ref(), b"\r\n"]).await;
-                        if let Err(err) = write_chunk_res {
-                            return Err(HttpError::network(
-                                &init.method,
-                                url.as_str(),
-                                Some(Arc::new(err)),
-                            ));
-                        }
+                        write_all_vectored(&mut tcp, [size_hdr, chunk.as_ref(), b"\r\n"])
+                            .await
+                            .map_err(|e| {
+                                HttpError::network(&init.method, url.as_str(), Some(Arc::new(e)))
+                            })?;
                     }
                 }
-                let term_res = async {
+                async {
                     tcp.write_all(b"0\r\n\r\n").await?;
                     tcp.flush().await
                 }
-                .await;
-                if let Err(err) = term_res {
-                    return Err(HttpError::network(
-                        &init.method,
-                        url.as_str(),
-                        Some(Arc::new(err)),
-                    ));
-                }
+                .await
+                .map_err(|e| HttpError::network(&init.method, url.as_str(), Some(Arc::new(e))))?;
             }
 
             let read_head_res = if headers_timeout_ms == 0 {
@@ -550,7 +481,6 @@ pub async fn execute_http_forward_proxy(
                         && err.kind() != io::ErrorKind::InvalidData =>
                 {
                     attempt_fresh = true;
-                    continue;
                 }
                 Err(Ok(err)) => {
                     return Err(HttpError::network(
@@ -581,8 +511,6 @@ pub async fn execute_http_forward_proxy(
         let mut reader = head.reader;
         let mut buf = vec![0u8; len];
         let mut offset = 0usize;
-        let mut read_err: Option<HttpError> = None;
-
         while offset < len {
             match read_http1_io_with_abort(
                 init.signal.as_ref(),
@@ -592,43 +520,34 @@ pub async fn execute_http_forward_proxy(
             .await
             {
                 Ok(0) => {
-                    read_err = Some(HttpError::network(
+                    let err = HttpError::network(
                         &init.method,
                         &display_url,
-                        Some(Arc::new(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
+                        Some(Arc::new(unexpected_eof(
                             "unexpected EOF while reading HTTP/1.1 response body",
                         ))),
-                    ));
-                    break;
+                    );
+                    return Ok(HttpResponse::streaming(
+                        head.status,
+                        head.status_text,
+                        head.headers,
+                        stream::once(async move { Err(err) }),
+                    )
+                    .with_url(display_url));
                 }
                 Ok(n) => offset += n,
                 Err(err) => {
-                    read_err = Some(match err {
-                        Http1BodyReadErr::Aborted(reason) => HttpError::aborted(reason),
-                        Http1BodyReadErr::TimedOut(ms) => {
-                            HttpError::timeout(&init.method, &display_url, ms)
-                        }
-                        Http1BodyReadErr::Io(io_err) => {
-                            HttpError::network(&init.method, &display_url, Some(Arc::new(io_err)))
-                        }
-                    });
-                    break;
+                    let http_err = err.into_http_error(&init.method, &display_url);
+                    return Ok(HttpResponse::streaming(
+                        head.status,
+                        head.status_text,
+                        head.headers,
+                        stream::once(async move { Err(http_err) }),
+                    )
+                    .with_url(display_url));
                 }
             }
         }
-
-        if let Some(err) = read_err {
-            // Drop dirty socket without returning to idle pool.
-            return Ok(HttpResponse::streaming(
-                head.status,
-                head.status_text,
-                head.headers,
-                stream::once(async move { Err(err) }),
-            )
-            .with_url(display_url));
-        }
-
         if use_idle_pool && head.keep_alive && reader.buffer().is_empty() {
             fwd.put_idle(reader.into_inner());
         }
@@ -641,8 +560,7 @@ pub async fn execute_http_forward_proxy(
     let fwd_pool = Rc::clone(fwd);
     let signal_for_body = init.signal.clone();
     let method_for_body = init.method.clone();
-    let url_for_body = display_url;
-    let response_url = url_for_body.clone();
+    let response_url = display_url.clone();
 
     ntex::rt::spawn(async move {
         let mut reader = head.reader;
@@ -654,13 +572,10 @@ pub async fn execute_http_forward_proxy(
                 signal_for_body.as_ref(),
                 body_timeout_ms,
                 &method_for_body,
-                &url_for_body,
+                &display_url,
                 &chunk_tx,
             ) => done,
         };
-
-        // Return the socket to the idle pool ONLY after a clean keep-alive body completion
-        // and BEFORE dropping `chunk_tx` so sequential callers immediately observe it.
         if use_idle_pool && completed && head.keep_alive && reader.buffer().is_empty() {
             fwd_pool.put_idle(reader.into_inner());
         }
@@ -669,7 +584,6 @@ pub async fn execute_http_forward_proxy(
     let body_stream = stream::unfold(chunk_rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
-
     Ok(
         HttpResponse::streaming(head.status, head.status_text, head.headers, body_stream)
             .with_url(response_url),

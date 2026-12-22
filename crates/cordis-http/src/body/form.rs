@@ -5,6 +5,10 @@ use serde::Serialize;
 
 use crate::error::HttpError;
 
+// ---------------------------------------------------------------------------
+// Form & query serialization
+// ---------------------------------------------------------------------------
+
 #[derive(Debug)]
 struct FormSerError(String);
 
@@ -13,9 +17,7 @@ impl fmt::Display for FormSerError {
         f.write_str(&self.0)
     }
 }
-
 impl std::error::Error for FormSerError {}
-
 impl serde::ser::Error for FormSerError {
     fn custom<T: fmt::Display>(msg: T) -> Self {
         Self(msg.to_string())
@@ -25,24 +27,18 @@ impl serde::ser::Error for FormSerError {
 trait PairSink {
     fn append_pair(&mut self, key: Cow<'_, str>, value: String);
 }
-
 impl PairSink for url::form_urlencoded::Serializer<'static, String> {
     fn append_pair(&mut self, key: Cow<'_, str>, value: String) {
         self.append_pair(&key, &value);
     }
 }
-
 impl PairSink for Vec<(String, Option<String>)> {
     fn append_pair(&mut self, key: Cow<'_, str>, value: String) {
         self.push((key.into_owned(), Some(value)));
     }
 }
 
-/// Encodes a `serde::Serialize` struct, map, or sequence of `(key, value)` pairs into
-/// `application/x-www-form-urlencoded` bytes using `url::form_urlencoded`.
-pub(super) fn encode_form_urlencoded<T: Serialize + ?Sized>(
-    value: &T,
-) -> Result<String, HttpError> {
+pub fn encode_form_urlencoded<T: Serialize + ?Sized>(value: &T) -> Result<String, HttpError> {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     value
         .serialize(FormTopLevelSerializer { ser: &mut ser })
@@ -50,24 +46,110 @@ pub(super) fn encode_form_urlencoded<T: Serialize + ?Sized>(
     Ok(ser.finish())
 }
 
-/// Encodes a `serde::Serialize` struct, map, or sequence of `(key, value)` pairs into
-/// unencoded `(key, Some(value))` query parameter entries appended to `out`.
 pub(crate) fn encode_query_pairs<T: Serialize + ?Sized>(
     value: &T,
     out: &mut Vec<(String, Option<String>)>,
 ) -> Result<(), HttpError> {
-    let start_len = out.len();
+    let start = out.len();
     if let Err(e) = value.serialize(FormTopLevelSerializer { ser: out }) {
-        out.truncate(start_len);
+        out.truncate(start);
         return Err(HttpError::config_error(format!("query encode failed: {e}")));
     }
     Ok(())
 }
 
+macro_rules! ser_err_primitives {
+    ($msg:expr) => {
+        fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, Self::Error> {
+            Err(FormSerError($msg.into()))
+        }
+    };
+}
+
 struct FormTopLevelSerializer<'a, S: PairSink> {
     ser: &'a mut S,
 }
-
 impl<'a, S: PairSink> serde::Serializer for FormTopLevelSerializer<'a, S> {
     type Ok = ();
     type Error = FormSerError;
@@ -79,76 +161,7 @@ impl<'a, S: PairSink> serde::Serializer for FormTopLevelSerializer<'a, S> {
     type SerializeStruct = FormStructSerializer<'a, S>;
     type SerializeStructVariant = serde::ser::Impossible<(), FormSerError>;
 
-    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
+    ser_err_primitives!("top-level form value must be a struct, map, or pair sequence");
     fn serialize_none(self) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -161,16 +174,6 @@ impl<'a, S: PairSink> serde::Serializer for FormTopLevelSerializer<'a, S> {
     fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
         Ok(())
     }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         _: &'static str,
@@ -178,42 +181,11 @@ impl<'a, S: PairSink> serde::Serializer for FormTopLevelSerializer<'a, S> {
     ) -> Result<(), Self::Error> {
         value.serialize(self)
     }
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: &T,
-    ) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
     fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
         Ok(FormSeqSerializer { ser: self.ser })
     }
     fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
         Ok(FormSeqSerializer { ser: self.ser })
-    }
-    fn serialize_tuple_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
     }
     fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
         Ok(FormMapSerializer {
@@ -228,27 +200,14 @@ impl<'a, S: PairSink> serde::Serializer for FormTopLevelSerializer<'a, S> {
     ) -> Result<Self::SerializeStruct, Self::Error> {
         Ok(FormStructSerializer { ser: self.ser })
     }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStructVariant, Self::Error> {
-        Err(FormSerError(
-            "top-level form value must be a struct, map, or pair sequence".into(),
-        ))
-    }
 }
 
 struct FormStructSerializer<'a, S: PairSink> {
     ser: &'a mut S,
 }
-
 impl<S: PairSink> serde::ser::SerializeStruct for FormStructSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
-
     fn serialize_field<T: ?Sized + Serialize>(
         &mut self,
         key: &'static str,
@@ -259,7 +218,6 @@ impl<S: PairSink> serde::ser::SerializeStruct for FormStructSerializer<'_, S> {
         }
         Ok(())
     }
-
     fn end(self) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -269,26 +227,23 @@ struct FormMapSerializer<'a, S: PairSink> {
     ser: &'a mut S,
     pending_key: Option<String>,
 }
-
 impl<S: PairSink> serde::ser::SerializeMap for FormMapSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
-
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
         self.pending_key = key.serialize(FormScalarSerializer)?;
         Ok(())
     }
-
     fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        let Some(key) = self.pending_key.take() else {
-            return Err(FormSerError("missing form map key".into()));
-        };
+        let key = self
+            .pending_key
+            .take()
+            .ok_or_else(|| FormSerError("missing form map key".into()))?;
         if let Some(val) = value.serialize(FormScalarSerializer)? {
             self.ser.append_pair(Cow::Owned(key), val);
         }
         Ok(())
     }
-
     fn end(self) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -297,28 +252,22 @@ impl<S: PairSink> serde::ser::SerializeMap for FormMapSerializer<'_, S> {
 struct FormSeqSerializer<'a, S: PairSink> {
     ser: &'a mut S,
 }
-
 impl<S: PairSink> serde::ser::SerializeSeq for FormSeqSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
-
     fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
         value.serialize(FormPairSerializer { ser: self.ser })
     }
-
     fn end(self) -> Result<(), Self::Error> {
         Ok(())
     }
 }
-
 impl<S: PairSink> serde::ser::SerializeTuple for FormSeqSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
-
     fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
         value.serialize(FormPairSerializer { ser: self.ser })
     }
-
     fn end(self) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -327,7 +276,6 @@ impl<S: PairSink> serde::ser::SerializeTuple for FormSeqSerializer<'_, S> {
 struct FormPairSerializer<'a, S: PairSink> {
     ser: &'a mut S,
 }
-
 impl<'a, S: PairSink> serde::Serializer for FormPairSerializer<'a, S> {
     type Ok = ();
     type Error = FormSerError;
@@ -339,76 +287,7 @@ impl<'a, S: PairSink> serde::Serializer for FormPairSerializer<'a, S> {
     type SerializeStruct = serde::ser::Impossible<(), FormSerError>;
     type SerializeStructVariant = serde::ser::Impossible<(), FormSerError>;
 
-    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
+    ser_err_primitives!("form sequence elements must be (key, value) pairs");
     fn serialize_none(self) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -425,33 +304,12 @@ impl<'a, S: PairSink> serde::Serializer for FormPairSerializer<'a, S> {
             "form sequence elements must be (key, value) pairs".into(),
         ))
     }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         _: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
         value.serialize(self)
-    }
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: &T,
-    ) -> Result<(), Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
     }
     fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
         Err(FormSerError(
@@ -471,26 +329,6 @@ impl<'a, S: PairSink> serde::Serializer for FormPairSerializer<'a, S> {
             index: 0,
         })
     }
-    fn serialize_tuple_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
     fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
         Err(FormSerError(
             "form sequence elements must be (key, value) pairs".into(),
@@ -505,17 +343,6 @@ impl<'a, S: PairSink> serde::Serializer for FormPairSerializer<'a, S> {
             "form sequence elements must be (key, value) pairs".into(),
         ))
     }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStructVariant, Self::Error> {
-        Err(FormSerError(
-            "form sequence elements must be (key, value) pairs".into(),
-        ))
-    }
 }
 
 struct FormTuplePairSerializer<'a, S: PairSink> {
@@ -524,11 +351,9 @@ struct FormTuplePairSerializer<'a, S: PairSink> {
     value: Option<String>,
     index: usize,
 }
-
 impl<S: PairSink> serde::ser::SerializeTuple for FormTuplePairSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
-
     fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
         match self.index {
             0 => self.key = value.serialize(FormScalarSerializer)?,
@@ -542,7 +367,6 @@ impl<S: PairSink> serde::ser::SerializeTuple for FormTuplePairSerializer<'_, S> 
         self.index += 1;
         Ok(())
     }
-
     fn end(self) -> Result<(), Self::Error> {
         if let (Some(k), Some(v)) = (self.key, self.value) {
             self.ser.append_pair(Cow::Owned(k), v);
@@ -551,8 +375,13 @@ impl<S: PairSink> serde::ser::SerializeTuple for FormTuplePairSerializer<'_, S> 
     }
 }
 
-struct FormScalarSerializer;
+macro_rules! scalar_to_string {
+    ($($fn_name:ident($ty:ty)),* $(,)?) => {
+        $(fn $fn_name(self, v: $ty) -> Result<Self::Ok, Self::Error> { Ok(Some(v.to_string())) })*
+    };
+}
 
+struct FormScalarSerializer;
 impl serde::Serializer for FormScalarSerializer {
     type Ok = Option<String>;
     type Error = FormSerError;
@@ -564,49 +393,27 @@ impl serde::Serializer for FormScalarSerializer {
     type SerializeStruct = serde::ser::Impossible<Self::Ok, FormSerError>;
     type SerializeStructVariant = serde::ser::Impossible<Self::Ok, FormSerError>;
 
-    fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(if v { "true" } else { "false" }.to_owned()))
-    }
-    fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
-    fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-    }
+    scalar_to_string!(
+        serialize_bool(bool),
+        serialize_i8(i8),
+        serialize_i16(i16),
+        serialize_i32(i32),
+        serialize_i64(i64),
+        serialize_u8(u8),
+        serialize_u16(u16),
+        serialize_u32(u32),
+        serialize_u64(u64),
+        serialize_f32(f32),
+        serialize_f64(f64),
+        serialize_char(char),
+    );
     fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
         Ok(Some(v.to_owned()))
     }
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        let s = std::str::from_utf8(v)
-            .map_err(|_| FormSerError("form field bytes must be valid UTF-8".into()))?;
-        Ok(Some(s.to_owned()))
+        std::str::from_utf8(v)
+            .map(|s| Some(s.to_owned()))
+            .map_err(|_| FormSerError("form field bytes must be valid UTF-8".into()))
     }
     fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
         Ok(None)

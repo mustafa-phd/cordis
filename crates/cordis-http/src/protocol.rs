@@ -1,5 +1,6 @@
-//! Local `file:` (via `cordis-fs`) and `data:` URL handlers registered as prepended `http/fetch` listeners.
+//! Local `file:` (via `cordis-fs`) and `data:` URL handlers, plus RFC 4648 base64 helpers.
 
+use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -12,58 +13,41 @@ use crate::config::HttpHeaders;
 use crate::error::HttpError;
 use crate::events::FetchInit;
 
-/// Handles `data:[<media-type>][;base64],<data>` URLs.
-///
-/// Returns `405 Method Not Allowed` for non-GET requests, decodes base64 or strict UTF-8
-/// percent-encoded data for GET requests, and returns an error on malformed percent-encoding.
 pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpResponse>, HttpError> {
     let href = url.as_str();
-    let Some(rest) = href.strip_prefix("data:") else {
+    let Some((meta, data)) = href.strip_prefix("data:").and_then(|r| r.split_once(',')) else {
         return Ok(None);
     };
-    let Some((meta, data)) = rest.split_once(',') else {
-        return Ok(None);
-    };
-
     if init.method != "GET" {
         return Ok(Some(
             HttpResponse::empty(405, "Method Not Allowed").with_url(href),
         ));
     }
-
-    let (content_type, body_bytes) = if let Some(media_type) = meta.strip_suffix(";base64") {
-        // Strip ASCII whitespace before base64 decoding (per WHATWG Fetch data URL spec).
+    let (content_type, body_bytes) = if let Some(media) = meta.strip_suffix(";base64") {
         let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         let decoded = decode_base64(&cleaned).map_err(|e| {
             HttpError::network(
                 &init.method,
                 href,
-                Some(std::sync::Arc::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
+                Some(Arc::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
                     format!("invalid base64 in data URL: {e}"),
                 ))),
             )
         })?;
-        (media_type.to_owned(), Bytes::from(decoded))
+        (media.to_owned(), Bytes::from(decoded))
     } else {
-        // Mirror JS `decodeURIComponent(data)` strict validation in a single pass:
-        // every `%` must be followed by 2 hex digits and the decoded bytes must be valid UTF-8.
-        let decoded_str = crate::http_util::decode_percent_strict(data).map_err(|e| {
+        let decoded = crate::http_util::decode_percent_strict(data).map_err(|e| {
             HttpError::network(
                 &init.method,
                 href,
-                Some(std::sync::Arc::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    e,
-                ))),
+                Some(Arc::new(io::Error::new(io::ErrorKind::InvalidData, e))),
             )
         })?;
-        (meta.to_owned(), Bytes::from(decoded_str.into_bytes()))
+        (meta.to_owned(), Bytes::from(decoded.into_bytes()))
     };
-
     let mut headers = HttpHeaders::new();
     headers.set("content-type", content_type);
-
     Ok(Some(
         HttpResponse::new(200, "OK", body_bytes)
             .with_url(href)
@@ -71,10 +55,6 @@ pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpRespons
     ))
 }
 
-/// Handles `file:` URLs through `cordis_fs::Fs`.
-///
-/// Returns `405 Method Not Allowed` for non-GET requests. For GET requests, streams the file
-/// via `fs.read(...)` and maps `FsErrorCode` variants to appropriate HTTP status codes.
 pub async fn handle_file_url(
     fs: &Fs,
     url: &Url,
@@ -84,46 +64,35 @@ pub async fn handle_file_url(
     if init.method != "GET" {
         return Ok(HttpResponse::empty(405, "Method Not Allowed").with_url(href));
     }
-
-    let file = match fs.file(href) {
-        Ok(f) => f,
-        Err(_err) => {
-            return Ok(HttpResponse::empty(400, "Bad Request").with_url(href));
-        }
+    let Ok(file) = fs.file(href) else {
+        return Ok(HttpResponse::empty(400, "Bad Request").with_url(href));
     };
-
     let mut byte_stream = match file.stream(None) {
         Ok(s) => s,
         Err(err) => return map_fs_error(err, href),
     };
-
-    // Poll the first chunk before returning 200 OK so lazy open errors (e.g. NotFound,
-    // PermissionDenied, IsADirectory) still map to the appropriate HTTP status code
-    // without buffering the whole file in memory.
     let first_chunk = match byte_stream.next().await {
         Some(Ok(chunk)) => Some(Bytes::from(chunk)),
         Some(Err(err)) => return map_fs_error(err, href),
         None => None,
     };
-
     let mut headers = HttpHeaders::new();
     headers.set("content-type", guess_mime_type(url.path()));
-
     let href_owned = href.to_owned();
     let tail = byte_stream.map(move |item| {
         item.map(Bytes::from)
             .map_err(|err| HttpError::network("GET", &href_owned, Some(Arc::new(err))))
     });
-
-    let response = match first_chunk {
-        Some(first) => {
-            let combined = stream::once(async move { Ok(first) }).chain(tail);
-            HttpResponse::streaming(200, "OK", headers, combined)
-        }
+    let resp = match first_chunk {
+        Some(first) => HttpResponse::streaming(
+            200,
+            "OK",
+            headers,
+            stream::once(async move { Ok(first) }).chain(tail),
+        ),
         None => HttpResponse::streaming(200, "OK", headers, stream::empty()),
     };
-
-    Ok(response.with_url(href))
+    Ok(resp.with_url(href))
 }
 
 fn map_fs_error(err: FsError, href: &str) -> Result<HttpResponse, HttpError> {
@@ -138,8 +107,13 @@ fn map_fs_error(err: FsError, href: &str) -> Result<HttpResponse, HttpError> {
 }
 
 pub(crate) fn guess_mime_type(path: &str) -> &'static str {
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
+    match path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "txt" | "log" | "md" => "text/plain; charset=utf-8",
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -157,35 +131,29 @@ pub(crate) fn guess_mime_type(path: &str) -> &'static str {
     }
 }
 
-/// Encodes `bytes` using standard RFC 4648 base64 with `=` padding.
 #[doc(hidden)]
 pub fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if bytes.is_empty() {
-        return String::new();
-    }
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let (chunks, remainder) = bytes.as_chunks::<3>();
-    for chunk in chunks {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(n & 0x3f) as usize] as char);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        for shift in [18, 12, 6, 0] {
+            out.push(T[((n >> shift) & 0x3f) as usize] as char);
+        }
     }
-    match remainder {
+    match *rem {
         [a] => {
-            let n = u32::from(*a) << 16;
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
+            let n = u32::from(a) << 16;
+            out.push(T[((n >> 18) & 0x3f) as usize] as char);
+            out.push(T[((n >> 12) & 0x3f) as usize] as char);
+            out.push_str("==");
         }
         [a, b] => {
-            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            let n = (u32::from(a) << 16) | (u32::from(b) << 8);
+            out.push(T[((n >> 18) & 0x3f) as usize] as char);
+            out.push(T[((n >> 12) & 0x3f) as usize] as char);
+            out.push(T[((n >> 6) & 0x3f) as usize] as char);
             out.push('=');
         }
         _ => {}
@@ -193,22 +161,16 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes standard RFC 4648 padded base64, rejecting invalid lengths, non-alphabet
-/// bytes, misplaced padding, and non-zero trailing bits.
 #[doc(hidden)]
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
-    #[inline]
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
+    let val = |b: u8| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -217,36 +179,33 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
         return Err("invalid base64 length");
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let last_chunk_idx = bytes.len() / 4 - 1;
+    let last = bytes.len() / 4 - 1;
     for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let a = val(chunk[0]).ok_or("invalid base64 character")?;
         let b = val(chunk[1]).ok_or("invalid base64 character")?;
-        let pad_c = chunk[2] == b'=';
-        let pad_d = chunk[3] == b'=';
-        if (pad_c || pad_d) && idx != last_chunk_idx {
+        let (pad_c, pad_d) = (chunk[2] == b'=', chunk[3] == b'=');
+        if (pad_c || pad_d) && idx != last {
             return Err("unexpected base64 padding");
         }
         if pad_c && !pad_d {
             return Err("invalid base64 padding");
         }
+        out.push((a << 2) | (b >> 4));
         if pad_c {
             if (b & 0x0f) != 0 {
                 return Err("non-zero trailing base64 bits");
             }
-            out.push((a << 2) | (b >> 4));
-        } else if pad_d {
-            let c = val(chunk[2]).ok_or("invalid base64 character")?;
-            if (c & 0x03) != 0 {
-                return Err("non-zero trailing base64 bits");
-            }
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
         } else {
             let c = val(chunk[2]).ok_or("invalid base64 character")?;
-            let d = val(chunk[3]).ok_or("invalid base64 character")?;
-            out.push((a << 2) | (b >> 4));
             out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
+            if pad_d {
+                if (c & 0x03) != 0 {
+                    return Err("non-zero trailing base64 bits");
+                }
+            } else {
+                let d = val(chunk[3]).ok_or("invalid base64 character")?;
+                out.push((c << 6) | d);
+            }
         }
     }
     Ok(out)

@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::body::HttpResponse;
 use crate::config::{sanitize_text, sanitize_url};
 
-/// Error classification code for [`HttpError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum HttpErrorCode {
@@ -22,7 +21,6 @@ pub enum HttpErrorCode {
 }
 
 impl HttpErrorCode {
-    /// Returns the canonical uppercase string representation for this error code.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Timeout => "TIMEOUT",
@@ -35,7 +33,6 @@ impl HttpErrorCode {
         }
     }
 
-    /// Returns `true` if this error code represents a transient failure eligible for automatic retry.
     pub fn is_retryable(self) -> bool {
         matches!(self, Self::Timeout | Self::NetworkError)
     }
@@ -47,26 +44,17 @@ impl fmt::Display for HttpErrorCode {
     }
 }
 
-/// Serializable metadata attached to an [`HttpError`] for binary `postcard` and WASM exchange.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpErrorMeta {
-    /// Error classification code, if applicable.
     pub code: Option<HttpErrorCode>,
-    /// Human-readable error message with credentials stripped.
     pub message: String,
-    /// Normalized HTTP method of the failed request, if known.
     pub method: Option<String>,
-    /// Sanitized request URL of the failed request, if known.
     pub url: Option<String>,
-    /// Numeric HTTP response status code, if a response was received.
     pub status: Option<u16>,
-    /// Configured request timeout in milliseconds, if the request timed out.
     pub timeout: Option<u64>,
-    /// Sanitized underlying cause description, if any.
     pub cause: Option<String>,
 }
 
-/// Error returned by `Http` on timeouts, transport failures, aborted requests, or rejected statuses.
 #[derive(Clone)]
 pub struct HttpError {
     meta: Box<HttpErrorMeta>,
@@ -92,8 +80,8 @@ impl fmt::Debug for HttpError {
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.meta.cause {
-            Some(cause) if !cause.is_empty() && !self.meta.message.contains(cause.as_str()) => {
-                write!(f, "{}: {cause}", self.meta.message)
+            Some(c) if !c.is_empty() && !self.meta.message.contains(c.as_str()) => {
+                write!(f, "{}: {c}", self.meta.message)
             }
             _ => f.write_str(&self.meta.message),
         }
@@ -109,7 +97,22 @@ impl std::error::Error for HttpError {
 }
 
 impl HttpError {
-    /// Creates a new [`HttpError`], automatically sanitizing any embedded URL credentials.
+    fn from_meta(meta: HttpErrorMeta) -> Self {
+        Self {
+            meta: Box::new(meta),
+            response: None,
+            cause: None,
+        }
+    }
+
+    fn simple(code: HttpErrorCode, message: impl Into<String>) -> Self {
+        Self::from_meta(HttpErrorMeta {
+            code: Some(code),
+            message: sanitize_text(&message.into()),
+            ..Default::default()
+        })
+    }
+
     pub fn new(
         message: impl Into<String>,
         code: Option<HttpErrorCode>,
@@ -126,11 +129,10 @@ impl HttpError {
                 .map(|r| sanitize_url(&r.url))
         });
         let resolved_status = status.or_else(|| response.as_ref().map(|r| r.status));
-        let sanitized_message = sanitize_text(&message.into());
         Self {
             meta: Box::new(HttpErrorMeta {
                 code,
-                message: sanitized_message,
+                message: sanitize_text(&message.into()),
                 method,
                 url: resolved_url,
                 status: resolved_status,
@@ -151,11 +153,11 @@ impl HttpError {
             .filter(|u| !u.is_empty())
             .map(sanitize_url)
             .or_else(|| (!response.url.is_empty()).then(|| sanitize_url(&response.url)));
-        let status_text = response.status_text.trim();
-        let status_part = if status_text.is_empty() {
+        let st = response.status_text.trim();
+        let status_part = if st.is_empty() {
             format!("{}", response.status)
         } else {
-            format!("{} {}", response.status, status_text)
+            format!("{} {st}", response.status)
         };
         let message = match (&method, &display_url) {
             (Some(m), Some(u)) => format!("{m} {u} failed with status {status_part}"),
@@ -167,12 +169,10 @@ impl HttpError {
             method,
             url: display_url,
             status: Some(response.status),
-            timeout: None,
-            cause: None,
+            ..Default::default()
         }
     }
 
-    /// Creates a [`HttpErrorCode::StatusError`] formatted to match `@cordisjs/http`.
     pub fn status_error(
         method: Option<String>,
         url: Option<String>,
@@ -186,41 +186,32 @@ impl HttpError {
         }
     }
 
-    /// Creates a [`HttpErrorCode::StatusError`] from a borrowed [`HttpResponse`] without moving it.
     pub(crate) fn status_error_ref(
         method: Option<&str>,
         url: Option<&str>,
         response: &HttpResponse,
     ) -> Self {
-        let meta = Self::status_error_meta(method.map(str::to_owned), url, response);
-        Self {
-            meta: Box::new(meta),
-            response: None,
-            cause: None,
-        }
+        Self::from_meta(Self::status_error_meta(
+            method.map(str::to_owned),
+            url,
+            response,
+        ))
     }
 
-    /// Creates a [`HttpErrorCode::Timeout`] error formatted as `{method} {url} timed out after {timeout}ms`.
     pub fn timeout(method: impl Into<String>, url: &str, timeout_ms: u64) -> Self {
         let method = method.into();
         let display_url = sanitize_url(url);
         let message = format!("{method} {display_url} timed out after {timeout_ms}ms");
-        Self {
-            meta: Box::new(HttpErrorMeta {
-                code: Some(HttpErrorCode::Timeout),
-                message,
-                method: Some(method),
-                url: Some(display_url),
-                status: None,
-                timeout: Some(timeout_ms),
-                cause: None,
-            }),
-            response: None,
-            cause: None,
-        }
+        Self::from_meta(HttpErrorMeta {
+            code: Some(HttpErrorCode::Timeout),
+            message,
+            method: Some(method),
+            url: Some(display_url),
+            timeout: Some(timeout_ms),
+            ..Default::default()
+        })
     }
 
-    /// Creates a [`HttpErrorCode::NetworkError`] formatted as `{method} {url} failed` (with sanitized cause when present).
     pub fn network(
         method: impl Into<String>,
         url: &str,
@@ -242,110 +233,53 @@ impl HttpError {
                 message,
                 method: Some(method),
                 url: Some(display_url),
-                status: None,
-                timeout: None,
                 cause: cause_text,
+                ..Default::default()
             }),
             response: None,
             cause,
         }
     }
 
-    /// Creates a non-retryable [`HttpErrorCode::ConfigError`] with sanitized diagnostic text.
     pub fn config_error(message: impl Into<String>) -> Self {
-        Self {
-            meta: Box::new(HttpErrorMeta {
-                code: Some(HttpErrorCode::ConfigError),
-                message: sanitize_text(&message.into()),
-                method: None,
-                url: None,
-                status: None,
-                timeout: None,
-                cause: None,
-            }),
-            response: None,
-            cause: None,
-        }
+        Self::simple(HttpErrorCode::ConfigError, message)
     }
 
-    /// Creates a non-retryable [`HttpErrorCode::DecodeError`] with sanitized diagnostic text.
     pub fn decode_error(message: impl Into<String>) -> Self {
-        Self {
-            meta: Box::new(HttpErrorMeta {
-                code: Some(HttpErrorCode::DecodeError),
-                message: sanitize_text(&message.into()),
-                method: None,
-                url: None,
-                status: None,
-                timeout: None,
-                cause: None,
-            }),
-            response: None,
-            cause: None,
-        }
+        Self::simple(HttpErrorCode::DecodeError, message)
     }
 
-    /// Creates a non-retryable [`HttpErrorCode::RedirectError`] with sanitized URL and reason text.
     pub fn redirect_error(method: impl Into<String>, url: &str, reason: impl Into<String>) -> Self {
         let method = method.into();
         let display_url = sanitize_url(url);
-        let sanitized_reason = sanitize_text(&reason.into());
-        let cause_text = (!sanitized_reason.is_empty()).then_some(sanitized_reason);
+        let reason = sanitize_text(&reason.into());
+        let cause_text = (!reason.is_empty()).then_some(reason);
         let message = match &cause_text {
             Some(c) => format!("{method} {display_url} failed: {c}"),
             None => format!("{method} {display_url} redirect failed"),
         };
-        Self {
-            meta: Box::new(HttpErrorMeta {
-                code: Some(HttpErrorCode::RedirectError),
-                message,
-                method: Some(method),
-                url: Some(display_url),
-                status: None,
-                timeout: None,
-                cause: cause_text,
-            }),
-            response: None,
-            cause: None,
-        }
+        Self::from_meta(HttpErrorMeta {
+            code: Some(HttpErrorCode::RedirectError),
+            message,
+            method: Some(method),
+            url: Some(display_url),
+            cause: cause_text,
+            ..Default::default()
+        })
     }
 
-    /// Creates an invalid URL or configuration error classified as non-retryable [`HttpErrorCode::ConfigError`].
     pub fn invalid_url(message: impl Into<String>) -> Self {
         Self::config_error(message)
     }
 
-    /// Creates a non-retryable [`HttpErrorCode::Aborted`] error representing caller abort cancellation.
     pub fn aborted(reason: impl Into<String>) -> Self {
-        Self {
-            meta: Box::new(HttpErrorMeta {
-                code: Some(HttpErrorCode::Aborted),
-                message: sanitize_text(&reason.into()),
-                method: None,
-                url: None,
-                status: None,
-                timeout: None,
-                cause: None,
-            }),
-            response: None,
-            cause: None,
-        }
+        Self::simple(HttpErrorCode::Aborted, reason)
     }
 
-    /// Attaches an underlying cause error and records its sanitized text in [`HttpErrorMeta::cause`].
-    pub fn with_cause<E>(mut self, err: E) -> Self
-    where
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        let sanitized = sanitize_text(&err.to_string());
-        if !sanitized.is_empty() {
-            self.meta.cause = Some(sanitized);
-        }
-        self.cause = Some(Arc::new(err));
-        self
+    pub fn with_cause<E: std::error::Error + Send + Sync + 'static>(self, err: E) -> Self {
+        self.with_cause_arc(Arc::new(err))
     }
 
-    /// Attaches a shared cause error and records its sanitized text in [`HttpErrorMeta::cause`].
     pub fn with_cause_arc(
         mut self,
         err: Arc<dyn std::error::Error + Send + Sync + 'static>,
@@ -358,47 +292,30 @@ impl HttpError {
         self
     }
 
-    /// Returns the serializable error metadata.
     pub fn meta(&self) -> &HttpErrorMeta {
         &self.meta
     }
-
-    /// Returns the error classification code, if any.
     pub fn code(&self) -> Option<HttpErrorCode> {
         self.meta.code
     }
-
-    /// Returns the sanitized error message.
     pub fn message(&self) -> &str {
         &self.meta.message
     }
-
-    /// Returns the normalized HTTP method, if known.
     pub fn method(&self) -> Option<&str> {
         self.meta.method.as_deref()
     }
-
-    /// Returns the sanitized URL, if known.
     pub fn url(&self) -> Option<&str> {
         self.meta.url.as_deref()
     }
-
-    /// Returns the HTTP status code, if a response was received.
     pub fn status(&self) -> Option<u16> {
         self.meta.status
     }
-
-    /// Returns the timeout duration in ms, if timed out.
     pub fn timeout_ms(&self) -> Option<u64> {
         self.meta.timeout
     }
-
-    /// Returns the associated response, if any.
     pub fn response(&self) -> Option<&HttpResponse> {
         self.response.as_deref()
     }
-
-    /// Returns the underlying cause, if any.
     pub fn cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
         self.cause.as_deref()
     }

@@ -1,6 +1,7 @@
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use cordis_core::lock::lock;
@@ -14,25 +15,24 @@ use crate::event_stream::{EventStream, parse_unpin_event_stream_with_limit};
 use crate::events::AbortSubscription;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::request::{BodyChunk, BoxChunkStream};
-use super::request::{
+use super::{BodyChunk, BoxChunkStream};
+use super::{
     BoxByteStream, HttpRequestMeta, decode_json_bytes, encode_json_bytes, validate_json_bytes,
 };
+
+// ---------------------------------------------------------------------------
+// Response body, HttpResponse, and DecodedValue
+// ---------------------------------------------------------------------------
 
 struct AbortGuardedStream<S> {
     inner: S,
     guard: Option<AbortSubscription>,
 }
-
 impl<S: Stream + Unpin> Stream for AbortGuardedStream<S> {
     type Item = S::Item;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let poll = Pin::new(&mut self.inner).poll_next(cx);
-        if matches!(poll, std::task::Poll::Ready(None)) {
+        if matches!(poll, Poll::Ready(None)) {
             self.guard = None;
         }
         poll
@@ -55,29 +55,22 @@ enum ResponseStream {
     #[cfg(not(target_arch = "wasm32"))]
     Ntex(BoxChunkStream),
 }
-
 impl Stream for ResponseStream {
     type Item = Result<Bytes, HttpError>;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match &mut *self {
-            Self::Empty => std::task::Poll::Ready(None),
-            Self::Single(bytes) => std::task::Poll::Ready(bytes.take().map(Ok)),
-            Self::Bytes(stream) => stream.as_mut().poll_next(cx),
+            Self::Empty => Poll::Ready(None),
+            Self::Single(b) => Poll::Ready(b.take().map(Ok)),
+            Self::Bytes(s) => s.as_mut().poll_next(cx),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Ntex(stream) => stream
+            Self::Ntex(s) => s
                 .as_mut()
                 .poll_next(cx)
-                .map(|opt| opt.map(|item| item.map(BodyChunk::into_bytes))),
+                .map(|o| o.map(|i| i.map(BodyChunk::into_bytes))),
         }
     }
 }
 
-/// Maximum upfront buffer capacity pre-allocated from a server-supplied `Content-Length` header
-/// when accumulating multi-chunk response streams (1 MiB).
 const MAX_BODY_PREALLOC_BYTES: usize = 1024 * 1024;
 
 #[doc(hidden)]
@@ -87,20 +80,23 @@ pub fn multi_chunk_capacity(
     max_body_bytes: Option<usize>,
     initial_len: usize,
 ) -> usize {
-    let cap = match max_body_bytes {
-        Some(limit) => limit.min(MAX_BODY_PREALLOC_BYTES),
-        None => MAX_BODY_PREALLOC_BYTES,
-    };
-    let declared = declared_content_length.map(|n| n.min(cap as u64) as usize);
-    declared.unwrap_or(initial_len).max(initial_len)
+    let cap = max_body_bytes.map_or(MAX_BODY_PREALLOC_BYTES, |l| l.min(MAX_BODY_PREALLOC_BYTES));
+    declared_content_length
+        .map(|n| n.min(cap as u64) as usize)
+        .unwrap_or(initial_len)
+        .max(initial_len)
+}
+
+fn body_limit_err(limit: usize) -> HttpError {
+    HttpError::decode_error(format!(
+        "response body exceeds maximum size of {limit} bytes"
+    ))
 }
 
 /// HTTP response body supporting both buffered bytes and live streaming chunks.
 pub struct ResponseBody {
     inner: Mutex<ResponseBodyInner>,
-    /// Optional maximum byte limit enforced by [`Self::read_all`] (`None` = unlimited).
     max_body_bytes: Option<usize>,
-    /// Optional declared `Content-Length` from response headers for O(1) pre-check in [`Self::read_all`].
     declared_content_length: Option<u64>,
 }
 
@@ -114,91 +110,64 @@ impl fmt::Debug for ResponseBody {
 }
 
 impl ResponseBody {
-    /// Creates an empty response body.
-    pub fn empty() -> Self {
+    fn with_inner(inner: ResponseBodyInner, declared_content_length: Option<u64>) -> Self {
         Self {
-            inner: Mutex::new(ResponseBodyInner::Buffered(Some(Bytes::new()))),
+            inner: Mutex::new(inner),
             max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
-            declared_content_length: Some(0),
+            declared_content_length,
         }
     }
 
-    /// Creates a buffered response body from bytes.
+    pub fn empty() -> Self {
+        Self::with_inner(ResponseBodyInner::Buffered(Some(Bytes::new())), Some(0))
+    }
+
     pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
         let bytes = bytes.into();
         let len = bytes.len() as u64;
-        Self {
-            inner: Mutex::new(ResponseBodyInner::Buffered(Some(bytes))),
-            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
-            declared_content_length: Some(len),
-        }
+        Self::with_inner(ResponseBodyInner::Buffered(Some(bytes)), Some(len))
     }
 
-    /// Creates a streaming response body.
-    pub fn from_stream<S>(stream: S) -> Self
-    where
-        S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
-    {
-        Self {
-            inner: Mutex::new(ResponseBodyInner::Stream(Some(Box::pin(stream)))),
-            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
-            declared_content_length: None,
-        }
+    pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(
+        stream: S,
+    ) -> Self {
+        Self::with_inner(ResponseBodyInner::Stream(Some(Box::pin(stream))), None)
     }
 
-    /// Creates a buffered response body owning native `ntex::util::Bytes` without copying.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_ntex_bytes(bytes: ntex::util::Bytes) -> Self {
         let len = bytes.len() as u64;
-        Self {
-            inner: Mutex::new(ResponseBodyInner::NtexBuffered(Some(bytes))),
-            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
-            declared_content_length: Some(len),
-        }
+        Self::with_inner(ResponseBodyInner::NtexBuffered(Some(bytes)), Some(len))
     }
 
-    /// Creates a streaming response body carrying [`BodyChunk`] items without copying.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn from_ntex_stream<S>(stream: S) -> Self
-    where
-        S: Stream<Item = Result<BodyChunk, HttpError>> + Send + 'static,
-    {
-        Self {
-            inner: Mutex::new(ResponseBodyInner::NtexStream(Some(Box::pin(stream)))),
-            max_body_bytes: Some(DEFAULT_MAX_BODY_BYTES),
-            declared_content_length: None,
-        }
+    pub fn from_ntex_stream<S: Stream<Item = Result<BodyChunk, HttpError>> + Send + 'static>(
+        stream: S,
+    ) -> Self {
+        Self::with_inner(ResponseBodyInner::NtexStream(Some(Box::pin(stream))), None)
     }
 
-    /// Configures the maximum byte limit enforced by [`Self::read_all`]
-    /// (`None` or `Some(0)` disables the limit).
     pub fn with_max_body_bytes(mut self, max_body_bytes: Option<usize>) -> Self {
-        self.max_body_bytes = max_body_bytes.filter(|&n| n > 0);
+        self.set_max_body_bytes(max_body_bytes);
         self
     }
 
-    /// Updates the maximum byte limit enforced by [`Self::read_all`]
-    /// (`None` or `Some(0)` disables the limit).
     pub fn set_max_body_bytes(&mut self, max_body_bytes: Option<usize>) {
         self.max_body_bytes = max_body_bytes.filter(|&n| n > 0);
     }
 
-    /// Updates the declared `Content-Length` hint used for O(1) overflow rejection in [`Self::read_all`].
     #[doc(hidden)]
     pub fn set_declared_content_length(&mut self, content_length: Option<u64>) {
         self.declared_content_length = content_length;
     }
 
-    /// Returns the active [`Self::read_all`] byte limit, or `None` when disabled.
     pub fn max_body_bytes(&self) -> Option<usize> {
         self.max_body_bytes
     }
 
-    /// Returns `true` if this body is a buffered buffer known to be empty (0 bytes).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_known_empty(&self) -> bool {
-        let guard = lock(&self.inner);
-        match &*guard {
+        match &*lock(&self.inner) {
             ResponseBodyInner::Buffered(b) => b.as_ref().is_none_or(Bytes::is_empty),
             ResponseBodyInner::NtexBuffered(b) => b.as_ref().is_none_or(|v| v.is_empty()),
             ResponseBodyInner::Stream(s) => s.is_none(),
@@ -206,8 +175,6 @@ impl ResponseBody {
         }
     }
 
-    /// Replaces the inner body with a wrapped streaming body (e.g. streaming decompression)
-    /// and clears `declared_content_length`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn replace_with_stream(
         &mut self,
@@ -215,45 +182,35 @@ impl ResponseBody {
         max_body_bytes: Option<usize>,
     ) {
         *lock(&self.inner) = ResponseBodyInner::Stream(Some(stream));
-        self.max_body_bytes = max_body_bytes.filter(|&n| n > 0);
+        self.set_max_body_bytes(max_body_bytes);
         self.declared_content_length = None;
     }
 
-    /// Attaches an [`AbortSubscription`] to a streaming response body so the
-    /// subscription stays alive while chunks are being read and unregisters
-    /// immediately once the stream completes, is cancelled, or is dropped.
-    ///
-    /// For already-buffered or empty bodies, `guard` is dropped immediately.
     pub(crate) fn attach_abort_guard(&mut self, guard: AbortSubscription) {
-        let mut inner = lock(&self.inner);
-        match &mut *inner {
+        match &mut *lock(&self.inner) {
             ResponseBodyInner::Stream(slot) => {
-                if let Some(stream) = slot.take() {
+                if let Some(s) = slot.take() {
                     *slot = Some(Box::pin(AbortGuardedStream {
-                        inner: stream,
+                        inner: s,
                         guard: Some(guard),
                     }));
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
             ResponseBodyInner::NtexStream(slot) => {
-                if let Some(stream) = slot.take() {
+                if let Some(s) = slot.take() {
                     *slot = Some(Box::pin(AbortGuardedStream {
-                        inner: stream,
+                        inner: s,
                         guard: Some(guard),
                     }));
                 }
             }
-            ResponseBodyInner::Buffered(_) => {}
-            #[cfg(not(target_arch = "wasm32"))]
-            ResponseBodyInner::NtexBuffered(_) => {}
+            _ => {}
         }
     }
 
-    /// Cancels and drops any unread stream or buffer.
     pub fn cancel(&self) {
-        let mut guard = lock(&self.inner);
-        match &mut *guard {
+        match &mut *lock(&self.inner) {
             ResponseBodyInner::Buffered(b) => {
                 b.take();
             }
@@ -271,10 +228,8 @@ impl ResponseBody {
         }
     }
 
-    /// Takes the body as a [`BoxByteStream`].
     pub fn into_stream(&self) -> BoxByteStream {
-        let mut guard = lock(&self.inner);
-        match &mut *guard {
+        match &mut *lock(&self.inner) {
             ResponseBodyInner::Buffered(b) => match b.take() {
                 Some(bytes) if !bytes.is_empty() => {
                     Box::pin(stream::once(async move { Ok(bytes) }))
@@ -291,18 +246,15 @@ impl ResponseBody {
             },
             #[cfg(not(target_arch = "wasm32"))]
             ResponseBodyInner::NtexStream(s) => match s.take() {
-                Some(stream) => Box::pin(stream.map(|item| item.map(BodyChunk::into_bytes))),
+                Some(st) => Box::pin(st.map(|i| i.map(BodyChunk::into_bytes))),
                 None => Box::pin(stream::empty()),
             },
         }
     }
 
-    /// Takes the body as a [`BoxChunkStream`], preserving native `ntex::util::Bytes` ownership
-    /// without copying.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn into_chunk_stream(&self) -> BoxChunkStream {
-        let mut guard = lock(&self.inner);
-        match &mut *guard {
+        match &mut *lock(&self.inner) {
             ResponseBodyInner::NtexBuffered(b) => match b.take() {
                 Some(bytes) if !bytes.is_empty() => {
                     Box::pin(stream::once(async move { Ok(BodyChunk::Ntex(bytes)) }))
@@ -319,24 +271,21 @@ impl ResponseBody {
                 _ => Box::pin(stream::empty()),
             },
             ResponseBodyInner::Stream(s) => match s.take() {
-                Some(stream) => Box::pin(stream.map(|item| item.map(BodyChunk::Bytes))),
+                Some(st) => Box::pin(st.map(|i| i.map(BodyChunk::Bytes))),
                 None => Box::pin(stream::empty()),
             },
         }
     }
 
-    /// Takes the body as an internal `Unpin` stream without double-boxing `NtexStream` or buffered bodies.
     fn take_response_stream(&self) -> ResponseStream {
-        let mut guard = lock(&self.inner);
-        match &mut *guard {
+        match &mut *lock(&self.inner) {
             ResponseBodyInner::Buffered(b) => match b.take() {
                 Some(bytes) if !bytes.is_empty() => ResponseStream::Single(Some(bytes)),
                 _ => ResponseStream::Empty,
             },
-            ResponseBodyInner::Stream(s) => match s.take() {
-                Some(stream) => ResponseStream::Bytes(stream),
-                None => ResponseStream::Empty,
-            },
+            ResponseBodyInner::Stream(s) => s
+                .take()
+                .map_or(ResponseStream::Empty, ResponseStream::Bytes),
             #[cfg(not(target_arch = "wasm32"))]
             ResponseBodyInner::NtexBuffered(b) => match b.take() {
                 Some(bytes) if !bytes.is_empty() => {
@@ -345,55 +294,38 @@ impl ResponseBody {
                 _ => ResponseStream::Empty,
             },
             #[cfg(not(target_arch = "wasm32"))]
-            ResponseBodyInner::NtexStream(s) => match s.take() {
-                Some(stream) => ResponseStream::Ntex(stream),
-                None => ResponseStream::Empty,
-            },
+            ResponseBodyInner::NtexStream(s) => {
+                s.take().map_or(ResponseStream::Empty, ResponseStream::Ntex)
+            }
         }
     }
 
-    /// Reads the entire response body into memory, enforcing [`Self::max_body_bytes`] in O(1)
-    /// upfront (if `Content-Length` is known) and per chunk, cancelling the underlying stream
-    /// immediately on overflow.
     pub async fn read_all(&self) -> Result<Bytes, HttpError> {
         if let (Some(limit), Some(declared)) = (self.max_body_bytes, self.declared_content_length)
             && declared > limit as u64
         {
             self.cancel();
-            return Err(HttpError::decode_error(format!(
-                "response body exceeds maximum size of {limit} bytes"
-            )));
+            return Err(body_limit_err(limit));
         }
-        let taken = {
-            let mut guard = lock(&self.inner);
-            match &mut *guard {
-                ResponseBodyInner::Buffered(b) => {
-                    let bytes = b.take().unwrap_or_default();
-                    if let Some(limit) = self.max_body_bytes
-                        && bytes.len() > limit
-                    {
-                        return Err(HttpError::decode_error(format!(
-                            "response body exceeds maximum size of {limit} bytes"
-                        )));
-                    }
-                    return Ok(bytes);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                ResponseBodyInner::NtexBuffered(b) => {
-                    let bytes = b.take().map(Bytes::from_owner).unwrap_or_default();
-                    if let Some(limit) = self.max_body_bytes
-                        && bytes.len() > limit
-                    {
-                        return Err(HttpError::decode_error(format!(
-                            "response body exceeds maximum size of {limit} bytes"
-                        )));
-                    }
-                    return Ok(bytes);
-                }
-                ResponseBodyInner::Stream(s) => s.take().map(ResponseStream::Bytes),
-                #[cfg(not(target_arch = "wasm32"))]
-                ResponseBodyInner::NtexStream(s) => s.take().map(ResponseStream::Ntex),
+        let taken = match &mut *lock(&self.inner) {
+            ResponseBodyInner::Buffered(b) => {
+                let bytes = b.take().unwrap_or_default();
+                return match self.max_body_bytes {
+                    Some(limit) if bytes.len() > limit => Err(body_limit_err(limit)),
+                    _ => Ok(bytes),
+                };
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexBuffered(b) => {
+                let bytes = b.take().map(Bytes::from_owner).unwrap_or_default();
+                return match self.max_body_bytes {
+                    Some(limit) if bytes.len() > limit => Err(body_limit_err(limit)),
+                    _ => Ok(bytes),
+                };
+            }
+            ResponseBodyInner::Stream(s) => s.take().map(ResponseStream::Bytes),
+            #[cfg(not(target_arch = "wasm32"))]
+            ResponseBodyInner::NtexStream(s) => s.take().map(ResponseStream::Ntex),
         };
         let Some(mut stream) = taken else {
             return Ok(Bytes::new());
@@ -405,49 +337,32 @@ impl ResponseBody {
             if bytes.is_empty() {
                 continue;
             }
+            let total = out
+                .as_ref()
+                .map_or_else(|| first.as_ref().map_or(0, Bytes::len), Vec::len)
+                .saturating_add(bytes.len());
+            if let Some(limit) = self.max_body_bytes
+                && total > limit
+            {
+                drop(stream);
+                return Err(body_limit_err(limit));
+            }
             if let Some(vec) = &mut out {
-                if let Some(limit) = self.max_body_bytes
-                    && vec.len().saturating_add(bytes.len()) > limit
-                {
-                    drop(stream);
-                    return Err(HttpError::decode_error(format!(
-                        "response body exceeds maximum size of {limit} bytes"
-                    )));
-                }
                 vec.extend_from_slice(&bytes);
             } else if let Some(first_bytes) = first.take() {
-                let total = first_bytes.len().saturating_add(bytes.len());
-                if let Some(limit) = self.max_body_bytes
-                    && total > limit
-                {
-                    drop(stream);
-                    return Err(HttpError::decode_error(format!(
-                        "response body exceeds maximum size of {limit} bytes"
-                    )));
-                }
-                let capacity =
-                    multi_chunk_capacity(self.declared_content_length, self.max_body_bytes, total);
-                let mut vec = Vec::with_capacity(capacity);
+                let mut vec = Vec::with_capacity(multi_chunk_capacity(
+                    self.declared_content_length,
+                    self.max_body_bytes,
+                    total,
+                ));
                 vec.extend_from_slice(&first_bytes);
                 vec.extend_from_slice(&bytes);
                 out = Some(vec);
             } else {
-                if let Some(limit) = self.max_body_bytes
-                    && bytes.len() > limit
-                {
-                    drop(stream);
-                    return Err(HttpError::decode_error(format!(
-                        "response body exceeds maximum size of {limit} bytes"
-                    )));
-                }
                 first = Some(bytes);
             }
         }
-        if let Some(vec) = out {
-            Ok(Bytes::from(vec))
-        } else {
-            Ok(first.unwrap_or_default())
-        }
+        Ok(out.map_or_else(|| first.unwrap_or_default(), Bytes::from))
     }
 }
 
@@ -476,45 +391,12 @@ impl fmt::Debug for HttpResponse {
 }
 
 impl HttpResponse {
-    /// Creates a new [`HttpResponse`] with a buffered body.
-    pub fn new(status: u16, status_text: impl Into<String>, body: impl Into<Bytes>) -> Self {
-        Self {
-            url: String::new(),
-            status,
-            status_text: status_text.into(),
-            headers: HttpHeaders::new(),
-            body: ResponseBody::from_bytes(body),
-            meta: None,
-            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
-        }
-    }
-
-    /// Creates a new [`HttpResponse`] with an empty body.
-    pub fn empty(status: u16, status_text: impl Into<String>) -> Self {
-        Self {
-            url: String::new(),
-            status,
-            status_text: status_text.into(),
-            headers: HttpHeaders::new(),
-            body: ResponseBody::empty(),
-            meta: None,
-            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
-        }
-    }
-
-    /// Creates a new [`HttpResponse`] backed by a live byte stream.
-    pub fn streaming<S>(
+    fn build(
         status: u16,
         status_text: impl Into<String>,
         headers: HttpHeaders,
-        stream: S,
-    ) -> Self
-    where
-        S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
-    {
-        let content_length = parse_content_length_header(&headers);
-        let mut body = ResponseBody::from_stream(stream);
-        body.set_declared_content_length(content_length);
+        body: ResponseBody,
+    ) -> Self {
         Self {
             url: String::new(),
             status,
@@ -526,7 +408,35 @@ impl HttpResponse {
         }
     }
 
-    /// Creates a new [`HttpResponse`] backed by a native `ntex::util::Bytes` buffer.
+    pub fn new(status: u16, status_text: impl Into<String>, body: impl Into<Bytes>) -> Self {
+        Self::build(
+            status,
+            status_text,
+            HttpHeaders::new(),
+            ResponseBody::from_bytes(body),
+        )
+    }
+
+    pub fn empty(status: u16, status_text: impl Into<String>) -> Self {
+        Self::build(
+            status,
+            status_text,
+            HttpHeaders::new(),
+            ResponseBody::empty(),
+        )
+    }
+
+    pub fn streaming<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(
+        status: u16,
+        status_text: impl Into<String>,
+        headers: HttpHeaders,
+        stream: S,
+    ) -> Self {
+        let mut body = ResponseBody::from_stream(stream);
+        body.set_declared_content_length(parse_content_length_header(&headers));
+        Self::build(status, status_text, headers, body)
+    }
+
     #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_ntex_bytes(
@@ -534,61 +444,41 @@ impl HttpResponse {
         status_text: impl Into<String>,
         bytes: ntex::util::Bytes,
     ) -> Self {
-        Self {
-            url: String::new(),
+        Self::build(
             status,
-            status_text: status_text.into(),
-            headers: HttpHeaders::new(),
-            body: ResponseBody::from_ntex_bytes(bytes),
-            meta: None,
-            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
-        }
+            status_text,
+            HttpHeaders::new(),
+            ResponseBody::from_ntex_bytes(bytes),
+        )
     }
 
-    /// Creates a new [`HttpResponse`] backed by a live [`BodyChunk`] stream.
     #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn streaming_ntex<S>(
+    pub fn streaming_ntex<S: Stream<Item = Result<BodyChunk, HttpError>> + Send + 'static>(
         status: u16,
         status_text: impl Into<String>,
         headers: HttpHeaders,
         stream: S,
-    ) -> Self
-    where
-        S: Stream<Item = Result<BodyChunk, HttpError>> + Send + 'static,
-    {
-        let content_length = parse_content_length_header(&headers);
+    ) -> Self {
         let mut body = ResponseBody::from_ntex_stream(stream);
-        body.set_declared_content_length(content_length);
-        Self {
-            url: String::new(),
-            status,
-            status_text: status_text.into(),
-            headers,
-            body,
-            meta: None,
-            max_sse_event_bytes: Some(DEFAULT_MAX_SSE_EVENT_BYTES),
-        }
+        body.set_declared_content_length(parse_content_length_header(&headers));
+        Self::build(status, status_text, headers, body)
     }
 
-    /// Sets the response URL.
     pub fn with_url(mut self, url: impl Into<String>) -> Self {
         self.url = url.into();
         self
     }
-
     #[doc(hidden)]
     pub fn with_meta(mut self, meta: HttpRequestMeta) -> Self {
         self.meta = Some(meta);
         self
     }
-
     #[doc(hidden)]
     pub fn has_meta(&self) -> bool {
         self.meta.is_some()
     }
 
-    /// Sets a response header.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.set(name, value);
         if let Some(cl) = parse_content_length_header(&self.headers) {
@@ -597,7 +487,6 @@ impl HttpResponse {
         self
     }
 
-    /// Sets the full response header map.
     pub fn with_headers(mut self, headers: HttpHeaders) -> Self {
         self.headers = headers;
         if let Some(cl) = parse_content_length_header(&self.headers) {
@@ -606,19 +495,16 @@ impl HttpResponse {
         self
     }
 
-    /// Configures the maximum buffered response body size (`None` or `Some(0)` disables).
     pub fn with_max_body_bytes(mut self, max_body_bytes: Option<usize>) -> Self {
         self.body.set_max_body_bytes(max_body_bytes);
         self
     }
 
-    /// Configures the maximum SSE event/line buffer size (`None` or `Some(0)` disables).
     pub fn with_max_sse_event_bytes(mut self, max_sse_event_bytes: Option<usize>) -> Self {
         self.max_sse_event_bytes = max_sse_event_bytes.filter(|&n| n > 0);
         self
     }
 
-    /// Propagates resolved consumer-layer body and SSE limits onto this response.
     pub(crate) fn apply_consumer_limits(
         &mut self,
         max_body_bytes: Option<usize>,
@@ -631,69 +517,49 @@ impl HttpResponse {
         self.max_sse_event_bytes = max_sse_event_bytes.filter(|&n| n > 0);
     }
 
-    /// Returns `true` if the response status code is in the `2xx` (`200..300`) success range.
     #[inline]
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
     }
 
-    /// Turns a response with a client (`4xx`) or server (`5xx`) error status into an
-    /// [`HttpError`] (`HttpErrorCode::StatusError`), preserving request metadata and
-    /// attaching the response to the error.
-    ///
-    /// Informational (`1xx`), successful (`2xx`), and redirection (`3xx`) responses are
-    /// returned unchanged as `Ok(self)`.
     pub fn error_for_status(self) -> Result<Self, HttpError> {
         if (400..600).contains(&self.status) {
-            let (method, url) = match &self.meta {
-                Some(meta) => (Some(meta.method.clone()), Some(meta.url.clone())),
-                None => (None, None),
-            };
+            let (method, url) = self.meta.as_ref().map_or((None, None), |m| {
+                (Some(m.method.clone()), Some(m.url.clone()))
+            });
             Err(HttpError::status_error(method, url, self))
         } else {
             Ok(self)
         }
     }
 
-    /// Validates that the response status is not a client (`4xx`) or server (`5xx`) error
-    /// without consuming the response or its body.
-    ///
-    /// Informational (`1xx`), successful (`2xx`), and redirection (`3xx`) responses return
-    /// `Ok(self)`. On `4xx`/`5xx`, returns an [`HttpError`] (`HttpErrorCode::StatusError`)
-    /// carrying the status code and any recorded request method and sanitized URL.
     pub fn error_for_status_ref(&self) -> Result<&Self, HttpError> {
         if (400..600).contains(&self.status) {
-            let (method, url) = match &self.meta {
-                Some(meta) => (Some(meta.method.as_str()), Some(meta.url.as_str())),
-                None => (None, None),
-            };
+            let (method, url) = self.meta.as_ref().map_or((None, None), |m| {
+                (Some(m.method.as_str()), Some(m.url.as_str()))
+            });
             Err(HttpError::status_error_ref(method, url, self))
         } else {
             Ok(self)
         }
     }
 
-    /// Reads the response body as raw bytes.
     pub async fn bytes(&self) -> Result<Bytes, HttpError> {
         self.body.read_all().await
     }
 
-    /// Reads the response body as a UTF-8 string.
     pub async fn text(&self) -> Result<String, HttpError> {
         let bytes = self.body.read_all().await?;
-        match String::from_utf8(Vec::from(bytes)) {
-            Ok(text) => Ok(text),
-            Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
-        }
+        Ok(match String::from_utf8(Vec::from(bytes)) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        })
     }
 
-    /// Reads and parses the response body as external HTTP `application/json` directly into `T`.
     pub async fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
-        let bytes = self.body.read_all().await?;
-        decode_json_bytes(&bytes)
+        decode_json_bytes(&self.body.read_all().await?)
     }
 
-    /// Reads and decodes the response body as binary `postcard` directly into `T`.
     pub async fn postcard<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
         let bytes = self.body.read_all().await?;
         cordis_core::decode_postcard(&bytes).map_err(|e| {
@@ -702,27 +568,21 @@ impl HttpResponse {
         })
     }
 
-    /// Reads and validates the response body as external HTTP `application/json` bytes
-    /// without allocating a DOM tree.
     pub async fn json_bytes(&self) -> Result<Bytes, HttpError> {
         let bytes = self.body.read_all().await?;
         validate_json_bytes(&bytes)?;
         Ok(bytes)
     }
 
-    /// Consumes the response body as a raw byte stream.
     pub fn stream(&self) -> BoxByteStream {
         self.body.into_stream()
     }
 
-    /// Consumes the response body as a [`BoxChunkStream`], preserving native `ntex::util::Bytes`
-    /// chunks without copying.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn chunk_stream(&self) -> BoxChunkStream {
         self.body.into_chunk_stream()
     }
 
-    /// Consumes the response body as a parsed WHATWG Server-Sent Events stream.
     pub fn event_stream(&self) -> EventStream {
         parse_unpin_event_stream_with_limit(
             self.body.take_response_stream(),
@@ -730,7 +590,6 @@ impl HttpResponse {
         )
     }
 
-    /// Cancels any unread response body stream.
     pub fn cancel(&self) {
         self.body.cancel();
     }
@@ -738,15 +597,13 @@ impl HttpResponse {
 
 pub(crate) fn parse_content_length_header(headers: &HttpHeaders) -> Option<u64> {
     let raw = headers.get("content-length")?.trim();
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<u64>().ok()
+    (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse::<u64>().ok())
+        .flatten()
 }
 
 /// Decoded response value produced by shorthand methods when using default or built-in decoders.
 pub enum DecodedValue {
-    /// Validated raw `application/json` bytes (decoded lazily into typed structs without DOM allocation).
     Json(Bytes),
     Text(String),
     Bytes(Bytes),
@@ -772,12 +629,10 @@ impl fmt::Debug for DecodedValue {
 }
 
 impl DecodedValue {
-    /// Serializes a typed value into [`DecodedValue::Json`] bytes without DOM allocation.
     pub fn from_json<T: Serialize + ?Sized>(value: &T) -> Result<Self, HttpError> {
         Ok(Self::Json(encode_json_bytes(value)?))
     }
 
-    /// Extracts the decoded text string, if `Self::Text`.
     pub fn into_text(self) -> Result<String, HttpError> {
         match self {
             Self::Text(s) => Ok(s),
@@ -787,7 +642,6 @@ impl DecodedValue {
         }
     }
 
-    /// Deserializes the decoded JSON payload directly into `T`, if `Self::Json`.
     pub fn into_json<T: DeserializeOwned>(self) -> Result<T, HttpError> {
         match self {
             Self::Json(bytes) => decode_json_bytes(&bytes),
@@ -797,7 +651,6 @@ impl DecodedValue {
         }
     }
 
-    /// Extracts the raw validated JSON bytes, if `Self::Json`.
     pub fn into_json_bytes(self) -> Result<Bytes, HttpError> {
         match self {
             Self::Json(bytes) => Ok(bytes),
@@ -807,7 +660,6 @@ impl DecodedValue {
         }
     }
 
-    /// Extracts the decoded raw bytes, if `Self::Bytes`.
     pub fn into_bytes(self) -> Result<Bytes, HttpError> {
         match self {
             Self::Bytes(b) => Ok(b),
@@ -817,7 +669,6 @@ impl DecodedValue {
         }
     }
 
-    /// Extracts the response headers, if `Self::Headers`.
     pub fn into_headers(self) -> Result<HttpHeaders, HttpError> {
         match self {
             Self::Headers(h) => Ok(h),
@@ -827,7 +678,6 @@ impl DecodedValue {
         }
     }
 
-    /// Extracts the byte stream, if `Self::Stream`.
     pub fn into_stream(self) -> Result<BoxByteStream, HttpError> {
         match self {
             Self::Stream(s) => Ok(s),
@@ -837,7 +687,6 @@ impl DecodedValue {
         }
     }
 
-    /// Extracts the Server-Sent Events stream, if `Self::EventStream`.
     pub fn into_event_stream(self) -> Result<EventStream, HttpError> {
         match self {
             Self::EventStream(s) => Ok(s),
