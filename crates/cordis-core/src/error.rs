@@ -81,6 +81,7 @@ pub enum AccessErrorKind {
     NotProvided,
     CannotSetWithoutProvide,
     CannotSetInMultipleFibers,
+    CannotSetTransient,
     AlreadyRegistered,
     TypeMismatch,
 }
@@ -119,6 +120,7 @@ impl AccessError {
         not_provided => NotProvided, "service \"{}\" is not provided";
         cannot_set_without_provide => CannotSetWithoutProvide, "cannot set property \"{}\" without provide";
         cannot_set_in_multiple_fibers => CannotSetInMultipleFibers, "cannot set property \"{}\" in multiple fibers";
+        cannot_set_transient => CannotSetTransient, "cannot set transient service \"{}\"";
         already_registered(owner: &str) => AlreadyRegistered, "service \"{}\" has been registered at <{}>";
         type_mismatch(expected: &'static str) => TypeMismatch, "service \"{}\" does not match expected type `{}`";
     }
