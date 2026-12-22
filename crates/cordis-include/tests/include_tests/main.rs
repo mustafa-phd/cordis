@@ -17,6 +17,7 @@ use cordis_include::*;
 
 mod atomic_writes;
 mod basic;
+mod error_observability;
 mod incremental;
 mod overlays_and_concurrency;
 mod runtime;

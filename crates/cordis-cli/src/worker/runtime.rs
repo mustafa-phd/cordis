@@ -725,7 +725,15 @@ impl NativeRuntime {
         let rpc_bridges = &self._rpc_bridges;
         let _ = ctx
             .shutdown_with_teardown(signal_name, || async move {
-                let _ = include.dispose().await;
+                if let Err(err) = include.dispose().await {
+                    let message =
+                        format!("failed to dispose include config {}: {err}", include.url());
+                    if let Some(logger) = ctx.get_named::<Logger>("std:logger") {
+                        logger.error(vec![message.into()]);
+                    } else {
+                        eprintln!("{message}");
+                    }
+                }
                 dispose_preloaded_and_root(preloaded, ctx).await;
                 rpc_bridges.dispose();
                 Ok(())
