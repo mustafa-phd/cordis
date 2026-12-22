@@ -104,7 +104,7 @@ pub use integrity::{
 };
 pub use service::{
     CallableService, CheckFn, Located, Scoped, Service, ServiceChangePayload, ServiceEvent,
-    ServiceImpl, ServiceRegistry, locate,
+    ServiceImpl, ServiceRegistry, ServiceScope, locate,
 };
 
 pub async fn sleep_ms(ms: u64) {
