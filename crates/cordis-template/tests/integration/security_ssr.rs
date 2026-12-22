@@ -637,3 +637,266 @@ async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose()
     let after_dispose_doc = server.inject(InjectRequest::get("/doc/99")).await;
     assert_eq!(after_dispose_doc.status(), 404);
 }
+
+#[tokio::test]
+async fn render_ssr_document_async_executes_mixed_sync_and_async_head_hooks_with_streaming() {
+    use cordis_ssr::{PageInfo, RenderHead, h, style};
+    use cordis_template::{
+        render_to_ssr_html_with_head_async, render_via_ssr_document_stream_async,
+    };
+
+    let compiler = TemplateCompiler::new();
+    let page_tpl = compiler
+        .compile("<main><slot name=\"widget\"><em>Loading widget...</em></slot></main>")
+        .expect("compile async head template");
+
+    let mut head = RenderHead::new();
+    head.register_fn(|_| {
+        vec![
+            h("meta")
+                .attr("name", "description")
+                .attr("content", "sync-default"),
+            h("link")
+                .attr("rel", "stylesheet")
+                .attr("href", "/shared.css"),
+        ]
+    })
+    .register_async_fn(|info| {
+        let path = info.path.clone();
+        async move {
+            tokio::task::yield_now().await;
+            vec![
+                h("meta")
+                    .attr("name", "DESCRIPTION")
+                    .attr("content", format!("async-override:{path}")),
+                h("link")
+                    .attr("rel", "stylesheet")
+                    .attr("href", "/shared.css"),
+                style(".async{display:grid}"),
+            ]
+        }
+    });
+
+    let page = PageInfo::new("/reports", "Reports");
+    let render_ctx = RenderContext::new()
+        .with_options(RenderOptions::default().with_nonce("doc-nonce-42"))
+        .with_async_slot("widget", || async {
+            tokio::task::yield_now().await;
+            Ok("<section>ASYNC_WIDGET</section>".to_owned())
+        });
+
+    let mut stream = render_via_ssr_document_stream_async(
+        &page_tpl,
+        &HashMap::new(),
+        &render_ctx,
+        "en",
+        &page,
+        &head,
+    )
+    .await
+    .expect("async document stream");
+
+    let mut full = String::new();
+    while let Some(chunk) = stream.next().await {
+        full.push_str(&chunk.expect("chunk"));
+    }
+
+    assert!(full.starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(full.contains("<meta name=\"DESCRIPTION\" content=\"async-override:/reports\">"));
+    assert!(!full.contains("sync-default"));
+    assert_eq!(full.matches("/shared.css").count(), 1);
+    assert!(full.contains("<style>.async{display:grid}</style>"));
+    assert!(full.contains("nonce=\"doc-nonce-42\""));
+    assert!(full.contains("<section>ASYNC_WIDGET</section>"));
+
+    // Fragment helper also awaits async head hooks.
+    let frag = render_to_ssr_html_with_head_async(
+        &compiler.compile("<p>Frag</p>").unwrap(),
+        &HashMap::new(),
+        &RenderContext::new(),
+        &page,
+        &head,
+    )
+    .await
+    .expect("async fragment with head");
+    let composed = cordis_ssr::document(
+        "en",
+        h("head").child(h("title").text("Shell")),
+        h("body").child(frag),
+    );
+    let rendered = cordis_ssr::render_to_string(composed).await;
+    assert!(rendered.contains("<meta name=\"DESCRIPTION\" content=\"async-override:/reports\">"));
+    assert!(!rendered.contains("sync-default"));
+    assert!(rendered.contains("<p>Frag</p>"));
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn streaming_route_builder_injects_per_request_csp_nonce_async_slots_and_async_head() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use cordis_core::{Component, Context, CoreError, EffectOutput};
+    use cordis_server::{InjectRequest, Server, ServerConfig};
+    use cordis_ssr::{PageInfo, RenderHead, h};
+    use cordis_template::{
+        TemplateStreamRouteBuilder, mount_template_stream_route_with_context,
+        mount_template_stream_route_with_head,
+    };
+
+    let root = Context::new();
+    let server = Server::new_in_memory(&root, ServerConfig::default()).expect("server");
+
+    let templates = Arc::new(TemplateService::new());
+    templates
+        .register_template(
+            "pages/dashboard.astro",
+            "<main><h1>{props.title}</h1><slot name=\"feed\"><span>Loading...</span></slot></main>",
+        )
+        .expect("register dashboard template");
+    let _tpl_disp = root
+        .provide(Arc::clone(&templates))
+        .expect("provide template service");
+
+    let mut head = RenderHead::new();
+    head.register_async_fn(|info| {
+        let path = info.path.clone();
+        async move {
+            tokio::task::yield_now().await;
+            vec![
+                h("meta")
+                    .attr("name", "x-async-head")
+                    .attr("content", format!("async:{path}")),
+            ]
+        }
+    });
+    let head = Arc::new(head);
+    let nonce_counter = Arc::new(AtomicU64::new(1));
+
+    let head_for_plugin = Arc::clone(&head);
+    let counter_for_plugin = Arc::clone(&nonce_counter);
+    let plugin = Component::new(move |ctx: Context| -> Result<EffectOutput, CoreError> {
+        let counter_doc = Arc::clone(&counter_for_plugin);
+        TemplateStreamRouteBuilder::new("/app/:section", "pages/dashboard.astro")
+            .with_props(|req| {
+                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let mut props = HashMap::new();
+                props.insert("title".to_owned(), TemplateValue::String(section));
+                props
+            })
+            .with_head("en", Arc::clone(&head_for_plugin), |req| {
+                let section = req.params().get("section").unwrap_or("home").to_owned();
+                PageInfo::new(req.path().to_owned(), format!("App - {section}"))
+            })
+            .with_context(move |req, render_ctx| {
+                let seq = counter_doc.fetch_add(1, Ordering::Relaxed);
+                let nonce = format!("req-nonce-{seq}");
+                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let options = render_ctx.options.clone().with_nonce(nonce);
+                render_ctx
+                    .with_options(options)
+                    .with_async_slot("feed", move || {
+                        let section = section.clone();
+                        async move {
+                            tokio::task::yield_now().await;
+                            Ok(format!("<section>Feed for {section}</section>"))
+                        }
+                    })
+            })
+            .mount(&ctx)
+            .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        let counter_frag = Arc::clone(&counter_for_plugin);
+        mount_template_stream_route_with_context(
+            &ctx,
+            "/frag/:section",
+            "pages/dashboard.astro",
+            |req| {
+                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let mut props = HashMap::new();
+                props.insert("title".to_owned(), TemplateValue::String(section));
+                props
+            },
+            move |req, render_ctx| {
+                let seq = counter_frag.fetch_add(1, Ordering::Relaxed);
+                let nonce = format!("frag-nonce-{seq}");
+                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let options = render_ctx.options.clone().with_nonce(nonce);
+                render_ctx
+                    .with_options(options)
+                    .with_async_slot("feed", move || {
+                        let section = section.clone();
+                        async move { Ok(format!("<aside>Frag {section}</aside>")) }
+                    })
+            },
+        )
+        .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        // Existing mount_template_stream_route_with_head also awaits async head hooks.
+        mount_template_stream_route_with_head(
+            &ctx,
+            "/legacy-head/:section",
+            "pages/dashboard.astro",
+            "en",
+            Arc::clone(&head_for_plugin),
+            |req| {
+                let section = req.params().get("section").unwrap_or("home").to_owned();
+                let mut props = HashMap::new();
+                props.insert("title".to_owned(), TemplateValue::String(section.clone()));
+                (
+                    PageInfo::new(req.path().to_owned(), format!("Legacy {section}")),
+                    props,
+                )
+            },
+        )
+        .map_err(|e| CoreError::custom(e.to_string()))?;
+
+        Ok(EffectOutput::None)
+    })
+    .with_name("streaming-route-builder-test")
+    .with_inject(["std:server", TEMPLATE_SERVICE_NAME]);
+
+    let fiber = root.use_component(plugin).expect("mount plugin");
+    fiber.await_active().await.expect("plugin active");
+
+    // 1. Two consecutive requests to /app/:section get distinct CSP nonces on swap <script> tags,
+    //    async <head> metadata, and streamed per-request async slot content.
+    let res1 = server.inject(InjectRequest::get("/app/billing")).await;
+    assert_eq!(res1.status(), 200);
+    let html1 = res1.text();
+    assert!(html1.starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(html1.contains("<meta name=\"x-async-head\" content=\"async:/app/billing\">"));
+    assert!(html1.contains("<script nonce=\"req-nonce-1\">"));
+    assert!(html1.contains("<section>Feed for billing</section>"));
+
+    let res2 = server.inject(InjectRequest::get("/app/metrics")).await;
+    assert_eq!(res2.status(), 200);
+    let html2 = res2.text();
+    assert!(html2.contains("<meta name=\"x-async-head\" content=\"async:/app/metrics\">"));
+    assert!(html2.contains("<script nonce=\"req-nonce-2\">"));
+    assert!(!html2.contains("req-nonce-1"));
+    assert!(html2.contains("<section>Feed for metrics</section>"));
+
+    // 2. mount_template_stream_route_with_context injects per-request nonce and async slot.
+    let frag_res = server.inject(InjectRequest::get("/frag/profile")).await;
+    assert_eq!(frag_res.status(), 200);
+    let frag_html = frag_res.text();
+    assert!(frag_html.contains("<script nonce=\"frag-nonce-3\">"));
+    assert!(frag_html.contains("<aside>Frag profile</aside>"));
+
+    // 3. mount_template_stream_route_with_head now awaits async head hooks.
+    let legacy_res = server.inject(InjectRequest::get("/legacy-head/docs")).await;
+    assert_eq!(legacy_res.status(), 200);
+    let legacy_html = legacy_res.text();
+    assert!(
+        legacy_html.contains("<meta name=\"x-async-head\" content=\"async:/legacy-head/docs\">")
+    );
+
+    fiber.dispose().await.expect("dispose plugin");
+    assert_eq!(
+        server
+            .inject(InjectRequest::get("/app/billing"))
+            .await
+            .status(),
+        404
+    );
+}

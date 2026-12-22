@@ -466,6 +466,32 @@ impl SsrBridge {
         self.render_slot_inner(slot_name, &[], payload).await
     }
 
+    /// Binds a named WASM layout slot backed by [`Self::render_slot`] into a
+    /// [`cordis_template::RenderContext`] via [`cordis_template::RenderContext::with_async_slot`].
+    #[cfg(feature = "template-bridge")]
+    pub fn bind_async_slot(
+        &self,
+        ctx: cordis_template::RenderContext,
+        slot_name: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> cordis_template::RenderContext {
+        let bridge = self.clone();
+        let slot_name = slot_name.into();
+        let slot_for_task = slot_name.clone();
+        let payload = Arc::new(payload);
+        ctx.with_async_slot(slot_name, move || {
+            let bridge = bridge.clone();
+            let slot_for_task = slot_for_task.clone();
+            let payload = Arc::clone(&payload);
+            async move {
+                bridge
+                    .render_slot(&slot_for_task, &payload)
+                    .await
+                    .map_err(cordis_template::TemplateError::Render)
+            }
+        })
+    }
+
     /// Renders all guest providers registered for `slot_name` passing typed `0.2.0`
     /// [`WasmConfigEntry`] props to `cordis:plugin@0.2.0` `lifecycle.on-ssr-slot` providers (and
     /// falling back to `postcard`-encoded `props` for `0.1.0` providers). All guest output is
@@ -527,34 +553,37 @@ impl SsrBridge {
         }
 
         let max_output_bytes = self.max_output_bytes;
-        let mut dynamic_results = futures_util::stream::iter(snapshot.iter().filter_map(|entry| {
-            let SlotSnapshotSource::DynamicEvent {
-                event_name,
-                handle_slot,
-            } = &entry.source
-            else {
-                return None;
-            };
-            let event_name = Arc::clone(event_name);
-            let handle_slot = handle_slot.clone();
-            Some(async move {
-                let Some(handle) = handle_slot.as_ref().and_then(WasmPluginHandleSlot::get) else {
-                    return Ok(None);
+        let mut dynamic_results =
+            futures_util::stream::iter((0..snapshot.len()).filter_map(|idx| {
+                let entry = &snapshot[idx];
+                let SlotSnapshotSource::DynamicEvent {
+                    event_name,
+                    handle_slot,
+                } = &entry.source
+                else {
+                    return None;
                 };
-                let raw_text = handle
-                    .call_ssr_slot_with_legacy_payload(
-                        &event_name,
-                        slot_name,
-                        props,
-                        legacy_payload,
-                    )
-                    .await
-                    .map_err(|err| err.to_string())?;
-                let escaped = sanitize_guest_output(&raw_text, max_output_bytes)?;
-                Ok::<Option<String>, String>(Some(escaped))
-            })
-        }))
-        .buffered(DEFAULT_MAX_CONCURRENT_SLOT_PROVIDERS);
+                let event_name = Arc::clone(event_name);
+                let handle_slot = handle_slot.clone();
+                Some(async move {
+                    let Some(handle) = handle_slot.as_ref().and_then(WasmPluginHandleSlot::get)
+                    else {
+                        return Ok(None);
+                    };
+                    let raw_text = handle
+                        .call_ssr_slot_with_legacy_payload(
+                            &event_name,
+                            slot_name,
+                            props,
+                            legacy_payload,
+                        )
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    let escaped = sanitize_guest_output(&raw_text, max_output_bytes)?;
+                    Ok::<Option<String>, String>(Some(escaped))
+                })
+            }))
+            .buffered(DEFAULT_MAX_CONCURRENT_SLOT_PROVIDERS);
 
         let mut combined = String::new();
         for entry in snapshot.iter() {
