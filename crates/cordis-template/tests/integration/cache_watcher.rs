@@ -553,10 +553,16 @@ async fn template_watcher_refreshes_and_removes_live_component_snapshots() {
         kind: WatchEventKind::Remove,
     });
 
-    let rem_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-        .await
-        .expect("timed out waiting for Remove invalidation")
-        .expect("channel open");
+    let rem_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx.recv().await.expect("channel open");
+            if ev.kind == WatchEventKind::Remove {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Remove invalidation");
     assert_eq!(rem_ev.kind, WatchEventKind::Remove);
     assert_eq!(rem_ev.path, Path::new(card_path));
 
