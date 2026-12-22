@@ -61,3 +61,42 @@ fn decode_exact_rejects_trailing_bytes() {
     bytes.push(0xff);
     assert!(decode_exact::<u32>(&bytes).is_err());
 }
+
+#[test]
+fn diff_state_bytes_deduplicates_keys_keeping_last_and_updates_local() {
+    let req = WireDiffStateRequest {
+        before: vec![
+            (
+                "plugins/a".to_owned(),
+                wire_pkg("a", "1.0.0", "a@1.0.0", false, "/ws/a1"),
+            ),
+            (
+                "plugins/a".to_owned(),
+                wire_pkg("a", "2.0.0", "a@2.0.0", false, "/ws/a2"),
+            ),
+            (
+                "plugins/local".to_owned(),
+                wire_pkg("local", "0.1.0", "local@0.1.0", true, "/ws/local"),
+            ),
+        ],
+        after: vec![
+            (
+                "plugins/a".to_owned(),
+                wire_pkg("a", "2.0.0", "a@2.0.0", false, "/ws/a2"),
+            ),
+            (
+                "plugins/local".to_owned(),
+                wire_pkg("local", "0.1.0", "local@0.1.0", true, "/ws/local"),
+            ),
+        ],
+    };
+
+    let encoded = postcard::to_allocvec(&req).unwrap();
+    let out = diff_state_bytes(&encoded).unwrap();
+    let diff: WireStateDiff = decode_exact(&out).unwrap();
+
+    assert!(diff.added.is_empty());
+    assert!(diff.removed.is_empty());
+    assert_eq!(diff.updated.len(), 1);
+    assert_eq!(diff.updated[0].name, "local");
+}
