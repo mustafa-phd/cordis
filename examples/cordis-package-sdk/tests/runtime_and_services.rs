@@ -666,3 +666,71 @@ fn timer_cron_and_named_control_helpers_round_trip_postcard() {
     assert!(timer::cancel_named("daily-sync").unwrap());
     assert!(!timer::cancel_named("missing").unwrap());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ssr_template_value_variants_from_conversions_and_render_template_values() {
+    use cordis_package_sdk::BTreeMap;
+    use cordis_package_sdk::codec::{decode, encode};
+    use cordis_package_sdk::services::SERVICE_SSR;
+    use cordis_package_sdk::services::ssr::{self, TemplateValue};
+    use cordis_package_sdk::testing::TestHarness;
+
+    assert_eq!(TemplateValue::default(), TemplateValue::Null);
+    assert_eq!(TemplateValue::from(true), TemplateValue::Bool(true));
+    assert_eq!(TemplateValue::from(42i64), TemplateValue::Int(42));
+    assert_eq!(TemplateValue::from(-7i32), TemplateValue::Int(-7));
+    assert_eq!(TemplateValue::from(3.25f64), TemplateValue::Float(3.25));
+    assert_eq!(
+        TemplateValue::from("hello"),
+        TemplateValue::String("hello".to_owned())
+    );
+    assert_eq!(
+        TemplateValue::from(String::from("world")),
+        TemplateValue::String("world".to_owned())
+    );
+
+    let mut nested = BTreeMap::new();
+    nested.insert("k".to_owned(), TemplateValue::from("v"));
+    let mut props = BTreeMap::new();
+    props.insert("null".to_owned(), TemplateValue::Null);
+    props.insert("bool".to_owned(), TemplateValue::from(true));
+    props.insert("int".to_owned(), TemplateValue::from(-123456789i64));
+    props.insert("float".to_owned(), TemplateValue::from(2.5f64));
+    props.insert("string".to_owned(), TemplateValue::from("cordis"));
+    props.insert(
+        "list".to_owned(),
+        TemplateValue::from(vec![
+            TemplateValue::Null,
+            TemplateValue::from(false),
+            TemplateValue::from(9i64),
+        ]),
+    );
+    props.insert("map".to_owned(), TemplateValue::from(nested));
+
+    let encoded = encode(&props).expect("encode TemplateValue map");
+    let decoded: BTreeMap<String, TemplateValue> =
+        decode(&encoded).expect("decode TemplateValue map");
+    assert_eq!(decoded, props);
+
+    let harness = TestHarness::new();
+    harness.mock_service_typed::<ssr::RenderTemplateRequest, ssr::RenderTemplateResponse, _>(
+        SERVICE_SSR,
+        "render_template",
+        |req| {
+            let received: BTreeMap<String, TemplateValue> = decode(&req.props).unwrap();
+            assert_eq!(
+                received.get("string"),
+                Some(&TemplateValue::String("cordis".to_owned()))
+            );
+            assert_eq!(received.get("int"), Some(&TemplateValue::Int(-123456789)));
+            Ok(ssr::RenderTemplateResponse {
+                html: format!("<section>{}</section>", req.template_id),
+            })
+        },
+    );
+
+    let resp = ssr::render_template_values("pages/all_variants.astro", &props)
+        .expect("render_template_values must succeed");
+    assert_eq!(resp.html, "<section>pages/all_variants.astro</section>");
+}
