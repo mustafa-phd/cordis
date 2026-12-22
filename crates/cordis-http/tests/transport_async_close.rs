@@ -7,8 +7,8 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
-    ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpProxyScope, HttpResponse,
-    HttpTransport, NtexHttpTransport, WebSocketInit,
+    ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport,
+    NtexHttpTransport, WebSocketInit,
 };
 use futures_util::future::BoxFuture;
 use tokio::sync::Notify;
@@ -26,17 +26,11 @@ impl HttpTransport for AsyncYieldTransport {
         &self,
         url: Url,
         init: FetchInit,
-        _proxy_scope: Option<HttpProxyScope>,
     ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
         Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), "test", None)) })
     }
 
-    fn websocket(
-        &self,
-        _url: Url,
-        _init: WebSocketInit,
-        _proxy_scope: Option<HttpProxyScope>,
-    ) -> Result<ClientWebSocket, HttpError> {
+    fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
         Err(HttpError::config_error("unused in test"))
     }
 

@@ -18,9 +18,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::body::{HttpResponse, RequestBody};
-use crate::config::{
-    HttpConfig, HttpHeaders, ProxyDescriptor, RedirectMode, decode_percent_strict, sanitize_url,
-};
+use crate::config::{HttpConfig, HttpHeaders, RedirectMode, decode_percent_strict, sanitize_url};
 use crate::ssrf::HttpTlsConfig;
 
 macro_rules! fns { ($($it:item)*) => { $($it)* }; }
@@ -147,7 +145,6 @@ pub struct FetchInit {
     pub headers_timeout: Option<u64>,
     pub body_timeout: Option<u64>,
     pub signal: Option<AbortSignal>,
-    pub proxy: Option<ProxyDescriptor>,
     pub pinned_addrs: Option<Vec<SocketAddr>>,
     pub block_private_ips: bool,
     pub allow_loopback: bool,
@@ -158,7 +155,6 @@ pub struct FetchInit {
 pub struct WebSocketInit {
     pub headers: HttpHeaders,
     pub protocols: Vec<String>,
-    pub proxy: Option<ProxyDescriptor>,
     pub timeout: Option<u64>,
     pub max_payload: Option<usize>,
     pub channel_capacity: Option<usize>,

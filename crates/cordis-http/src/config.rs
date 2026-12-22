@@ -1,13 +1,11 @@
-//! HTTP headers, configuration, URL/proxy helpers, `NO_PROXY`, validation, retry policy, and cookies.
+//! HTTP headers, configuration, URL helpers, validation, retry policy, and cookies.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-#[cfg(not(target_arch = "wasm32"))]
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
@@ -25,7 +23,6 @@ macro_rules! pub_fns { ($($it:item)*) => { $($it)* }; }
 pub_fns! {
     pub(crate) fn is_valid_http_token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) }
     pub(crate) fn is_valid_http_field_value(s: &str) -> bool { s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80) }
-    pub(crate) fn decode_percent_lossy(input: &str) -> String { percent_encoding::percent_decode_str(input).decode_utf8_lossy().into_owned() }
     pub(crate) fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
         let b = input.as_bytes();
         if b.iter().enumerate().any(|(i, &c)| c == b'%' && (i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit())) { return Err("malformed percent-encoding"); }
@@ -46,13 +43,6 @@ pub_fns! {
         if !params.is_empty() { url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str()))); }
         Ok(url)
     }
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn encode_basic_auth(u: &str, p: &str) -> String {
-    format!(
-        "Basic {}",
-        BASE64_STANDARD.encode(format!("{u}:{p}").as_bytes())
-    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,96 +99,6 @@ pub fn merge_headers<'a, I: IntoIterator<Item = &'a HeaderPatch>>(patches: I) ->
         p.apply_to(&mut out);
         out
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SocksVersion {
-    V4,
-    V5,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SocksDnsMode {
-    Local,
-    Remote,
-}
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SocksProxyDescriptor {
-    pub version: SocksVersion,
-    pub host: String,
-    pub port: u16,
-    pub dns: SocksDnsMode,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub timeout: Option<u64>,
-}
-pub_fns! {
-    impl fmt::Debug for SocksProxyDescriptor { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("SocksProxyDescriptor").field("version", &self.version).field("host", &self.host).field("port", &self.port).field("dns", &self.dns).field("has_auth", &(self.username.is_some() || self.password.is_some())).finish() } }
-}
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ProxyDescriptor {
-    #[default]
-    Direct,
-    Http {
-        url: String,
-    },
-    Socks(SocksProxyDescriptor),
-}
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct HttpProxyScope {
-    pub registration_id: u64,
-    pub scheme: String,
-}
-pub type ProxyResolver = Arc<dyn Fn(&Url) -> ProxyDescriptor + Send + Sync>;
-
-#[derive(Debug, Clone, Default)]
-pub struct CompiledNoProxy {
-    wildcard: bool,
-    exact: HashMap<String, Vec<Option<u16>>>,
-    suffixes: HashMap<String, Vec<Option<u16>>>,
-    cidrs: Vec<(IpAddr, u8, Option<u16>)>,
-}
-impl CompiledNoProxy {
-    pub_fns! {
-        pub fn compile(entries: &[String]) -> Self {
-            let mut out = Self::default();
-            for t in entries.iter().flat_map(|r| r.split(',')).map(str::trim).filter(|s| !s.is_empty()) {
-                if t == "*" { out.wildcard = true; continue; }
-                if let Some((ip_s, pref_s)) = t.split_once('/') {
-                    let (ps, port) = split_port_opt(pref_s);
-                    if let (Ok(ip), Ok(p)) = (ip_s.parse::<IpAddr>(), ps.parse::<u8>()) && p <= if ip.is_ipv4() { 32 } else { 128 } { out.cidrs.push((ip, p, port)); continue; }
-                }
-                let (hp, port) = split_host_port_opt(t);
-                let norm = hp.trim_end_matches('.').to_ascii_lowercase();
-                let (host, add_suffix) = match norm.strip_prefix("*.").or_else(|| norm.strip_prefix('.')) { Some(suf) => (suf, true), None => (norm.as_str(), norm.parse::<IpAddr>().is_err()) };
-                if !host.is_empty() {
-                    out.exact.entry(host.to_owned()).or_default().push(port);
-                    if add_suffix { out.suffixes.entry(host.to_owned()).or_default().push(port); }
-                }
-            }
-            out
-        }
-        pub fn matches(&self, target: &Url) -> bool {
-            if self.wildcard { return true; }
-            let Some(raw) = target.host_str() else { return false; };
-            let host = raw.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase();
-            let port = target.port_or_known_default();
-            let ok = |ps: &[Option<u16>]| ps.iter().any(|p| p.is_none() || *p == port);
-            if self.exact.get(&host).is_some_and(|ps| ok(ps)) { return true; }
-            if let Ok(ip) = host.parse::<IpAddr>() { return self.cidrs.iter().any(|&(net, pref, p)| (p.is_none() || p == port) && ip_in_cidr(ip, net, pref)); }
-            let mut rest = host.as_str();
-            while let Some((_, tail)) = rest.split_once('.') {
-                if self.suffixes.get(tail).is_some_and(|ps| ok(ps)) { return true; }
-                rest = tail;
-            }
-            false
-        }
-    }
-}
-pub_fns! {
-    fn split_port_opt(s: &str) -> (&str, Option<u16>) { s.rsplit_once(':').and_then(|(a, b)| b.parse().ok().map(|p| (a, Some(p)))).unwrap_or((s, None)) }
-    fn split_host_port_opt(s: &str) -> (&str, Option<u16>) { if let Some(r) = s.strip_prefix('[') { r.split_once(']').map_or((s, None), |(ip, a)| (ip, a.strip_prefix(':').and_then(|p| p.parse().ok()))) } else if s.matches(':').count() == 1 { split_port_opt(s) } else { (s, None) } }
-    fn ip_in_cidr(ip: IpAddr, net: IpAddr, p: u8) -> bool { match (ip, net) { (IpAddr::V4(a), IpAddr::V4(b)) => p == 0 || (u32::from(a) & (u32::MAX << (32 - p))) == (u32::from(b) & (u32::MAX << (32 - p))), (IpAddr::V6(a), IpAddr::V6(b)) => p == 0 || (u128::from(a) & (u128::MAX << (128 - p))) == (u128::from(b) & (u128::MAX << (128 - p))), _ => false } }
-    pub fn bypass_proxy(target: &Url, no_proxy: &[String]) -> bool { !no_proxy.is_empty() && CompiledNoProxy::compile(no_proxy).matches(target) }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,8 +189,6 @@ pub struct HttpConfig {
     pub auto_decompress: Option<bool>,
     pub max_decompression_ratio: Option<usize>,
     pub keep_alive: Option<bool>,
-    pub proxy_agent: Option<String>,
-    pub no_proxy: Option<Vec<String>>,
     pub retry: Option<RetryConfig>,
     pub tls: Option<HttpTlsConfig>,
     pub block_private_ips: Option<bool>,
@@ -324,7 +222,7 @@ fn opt_limit(v: Option<usize>, d: usize) -> Option<usize> {
 }
 cfg_eq_merge!(
     copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, max_sse_event_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback];
-    clone: [base_url, proxy_agent, no_proxy, retry, tls];
+    clone: [base_url, retry, tls];
     eff: [
         effective_keep_alive(&self) -> bool : self.keep_alive.unwrap_or(true),
         effective_auto_decompress(&self) -> bool : self.auto_decompress.unwrap_or(true),
@@ -334,15 +232,13 @@ cfg_eq_merge!(
     ]
 );
 pub_fns! {
-    impl fmt::Debug for HttpConfig { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("proxy_agent", &self.proxy_agent.as_deref().map(sanitize_url)).field("tls", &self.tls).finish() } }
+    impl fmt::Debug for HttpConfig { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).finish() } }
 }
 impl HttpConfig {
     pub_fns! {
         pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self { configs.into_iter().fold(Self::default(), |a, c| a.merge(c)) }
         pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self { self.tls = Some(tls); self }
         pub fn with_cookie_store(mut self, s: Arc<dyn CookieStore>) -> Self { self.cookie_store = Some(s); self }
-        pub fn effective_no_proxy(&self) -> Option<Vec<String>> { self.no_proxy.clone().or_else(|| std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).ok().map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect())) }
-        pub fn bypass_proxy(&self, url: &Url) -> bool { self.effective_no_proxy().is_some_and(|np| bypass_proxy(url, &np)) }
     }
 }
 
@@ -374,9 +270,9 @@ impl RequestConfig {
         Self::default()
     }
     req_setters!(
-        cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, max_sse_event_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, cookie_store: Arc<dyn CookieStore>, no_proxy: Vec<String>, retry: RetryConfig];
+        cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, max_sse_event_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, cookie_store: Arc<dyn CookieStore>, retry: RetryConfig];
         top: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, response_type: ResponseType];
-        into_cfg: [base_url, proxy_agent];
+        into_cfg: [base_url];
         both: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
         custom: [
             method(m: impl Into<String>) => |self| self.method = Some(m.into()),
@@ -410,7 +306,6 @@ pub_fns! {
     pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
         let err = |p: &str, m: &str| Err(ConfigValidationError { path: p.into(), message: m.into() });
         if let Some(base) = &config.base_url && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "ws" | "wss")) { return err("base_url", "must be a valid http/https/ws/wss URL"); }
-        if let Some(p) = &config.proxy_agent && Url::parse(p).is_err() { return err("proxy_agent", &format!("must be a valid proxy URL: {}", sanitize_url(p))); }
         for (name, op) in config.headers.entries() {
             if !is_valid_http_token(name) { return err(&format!("headers.{name}"), "invalid HTTP header name"); }
             if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op && !is_valid_http_field_value(v) { return err(&format!("headers.{name}"), "invalid HTTP header value"); }

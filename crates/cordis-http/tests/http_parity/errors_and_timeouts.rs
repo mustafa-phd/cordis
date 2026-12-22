@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{
-    Http, HttpConfig, HttpErrorCode, HttpFetchEvent, ProxyDescriptor, RedirectMode, RequestConfig,
-    ResponseType, RetryConfig,
+    Http, HttpConfig, HttpErrorCode, HttpFetchEvent, RedirectMode, RequestConfig, ResponseType,
+    RetryConfig,
 };
 
 use crate::harness::spawn_http_server;
@@ -76,40 +76,7 @@ async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() 
         )
         .unwrap();
 
-    // 1. Invalid HTTP proxy descriptor -> ConfigError, 1 attempt (0 retries)
-    let _bad_http_proxy = http
-        .proxy(&["badhttp"], |_| ProxyDescriptor::Http {
-            url: "not a valid proxy url".to_owned(),
-        })
-        .unwrap();
-    fetch_attempts.store(0, Ordering::SeqCst);
-    let err = http
-        .request(
-            &format!("{base}/ok"),
-            RequestConfig::default()
-                .proxy_agent("badhttp://127.0.0.1:8080")
-                .retry(retry_cfg.clone()),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
-
-    // 2. Unsupported proxy scheme -> ConfigError, 1 attempt (0 retries)
-    fetch_attempts.store(0, Ordering::SeqCst);
-    let err = http
-        .request(
-            &format!("{base}/ok"),
-            RequestConfig::default()
-                .proxy_agent("ftpproxy://127.0.0.1:2121")
-                .retry(retry_cfg.clone()),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert_eq!(fetch_attempts.load(Ordering::SeqCst), 1);
-
-    // 3. Invalid HTTP method -> ConfigError, 1 attempt (0 retries)
+    // 1. Invalid HTTP method -> ConfigError, 1 attempt (0 retries)
     fetch_attempts.store(0, Ordering::SeqCst);
     let err = http
         .request(
@@ -189,7 +156,7 @@ async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() 
 }
 
 #[tokio::test]
-async fn credential_redaction_in_proxy_errors_and_response_urls() {
+async fn credential_redaction_in_response_urls() {
     let (base, server) = spawn_http_server(|_, path, _, _| async move {
         if path == "/empty" {
             return (204, vec![], Vec::new());
@@ -205,33 +172,7 @@ async fn credential_redaction_in_proxy_errors_and_response_urls() {
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
-    // 1. Malformed proxyAgent URL -> ConfigError with credentials stripped
-    let err = http
-        .request(
-            &format!("{base}/ok"),
-            RequestConfig::default().proxy_agent("http://proxy_u:proxy_p@bad host:99999"),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert!(!err.to_string().contains("proxy_u"));
-    assert!(!err.to_string().contains("proxy_p"));
-    assert!(err.to_string().contains("http://bad host:99999"));
-
-    // 2. Unregistered proxy scheme with credentials -> ConfigError with credentials stripped
-    let err = http
-        .request(
-            &format!("{base}/ok"),
-            RequestConfig::default().proxy_agent("unknown://proxy_u:proxy_p@127.0.0.1:8080"),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert!(!err.to_string().contains("proxy_u"));
-    assert!(!err.to_string().contains("proxy_p"));
-    assert!(err.to_string().contains("unknown://127.0.0.1:8080"));
-
-    // 3. Direct request HttpResponse.url must strip embedded URL credentials
+    // Direct request HttpResponse.url must strip embedded URL credentials
     let direct_url_with_creds = base.replace("http://", "http://alice:direct_secret@") + "/ok";
     let resp = http
         .request(&direct_url_with_creds, RequestConfig::default())
@@ -242,57 +183,6 @@ async fn credential_redaction_in_proxy_errors_and_response_urls() {
     assert!(!resp.url.contains("direct_secret"));
     assert_eq!(resp.url, format!("{base}/ok"));
 
-    // 4. HTTP forward-proxy HttpResponse.url (both body and empty 204 responses) must strip credentials
-    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
-    let proxy_task = tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for _ in 0..2 {
-            let (mut sock, _) = proxy_listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            if req.contains("/empty") {
-                sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
-            } else {
-                sock.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                )
-                .await
-                .unwrap();
-            }
-        }
-    });
-
-    let proxy_url = format!("http://puser:ppass@127.0.0.1:{}", proxy_addr.port());
-    let fwd_body_resp = http
-        .request(
-            "http://bob:fwd_secret@example.test/data",
-            RequestConfig::default().proxy_agent(proxy_url.clone()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(fwd_body_resp.status, 200);
-    assert!(!fwd_body_resp.url.contains("bob"));
-    assert!(!fwd_body_resp.url.contains("fwd_secret"));
-    assert_eq!(fwd_body_resp.url, "http://example.test/data");
-    assert_eq!(fwd_body_resp.text().await.unwrap(), "ok");
-
-    let fwd_empty_resp = http
-        .request(
-            "http://bob:fwd_secret@example.test/empty",
-            RequestConfig::default().proxy_agent(proxy_url),
-        )
-        .await
-        .unwrap();
-    assert_eq!(fwd_empty_resp.status, 204);
-    assert!(!fwd_empty_resp.url.contains("bob"));
-    assert!(!fwd_empty_resp.url.contains("fwd_secret"));
-    assert_eq!(fwd_empty_resp.url, "http://example.test/empty");
-
-    proxy_task.await.unwrap();
     server.abort();
 }
 

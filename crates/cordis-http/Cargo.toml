@@ -1,15 +1,11 @@
 [package]
 name = "cordis-http"
-description = "Pure-Rust HTTP, WebSocket, SSE, and proxy client service (std:http) for Cordis built on ntex, with built-in SOCKS4/4a/5/5h descriptors"
+description = "Pure-Rust HTTP, WebSocket, and SSE client service (std:http) for Cordis built on ntex"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-
-[features]
-default = ["socks"]
-socks = []
 
 [dependencies]
 base64 = "0.23"
@@ -30,7 +26,6 @@ url = { workspace = true, features = ["serde"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 brotli = { workspace = true }
 flate2 = { workspace = true }
-httparse = "1"
 ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }

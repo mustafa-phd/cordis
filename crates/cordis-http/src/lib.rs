@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
 use std::hash::Hash;
 
 pub mod body;
 pub mod config;
-pub mod proxy;
 pub mod service;
 pub mod ssrf;
 pub mod transport;
@@ -19,8 +20,7 @@ pub mod event_stream {
 }
 pub mod wire {
     pub use crate::config::{
-        bypass_proxy, default_port, normalize_method, resolve_url, sanitize_parsed_url,
-        sanitize_url,
+        default_port, normalize_method, resolve_url, sanitize_parsed_url, sanitize_url,
     };
     pub fn is_scheme_only(input: &str) -> bool {
         input.split_once(':').is_some_and(|(s, r)| {
@@ -36,7 +36,6 @@ pub use body::*;
 pub use bytes::Bytes;
 pub use config::cookie::*;
 pub use config::*;
-pub use proxy::*;
 pub use service::*;
 pub use ssrf::*;
 pub use transport::*;
@@ -61,21 +60,21 @@ pub(crate) fn next_entropy_bytes() -> [u8; 16] {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 macro_rules! lru_fns { ($($it:item)*) => { $($it)* }; }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct LruCache<K, V> {
     cap: usize,
     map: HashMap<K, V>,
     order: VecDeque<K>,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     lru_fns! {
         pub(crate) fn with_capacity(cap: usize) -> Self { let c = cap.min(64); Self { cap, map: HashMap::with_capacity(c), order: VecDeque::with_capacity(c) } }
         pub(crate) fn len(&self) -> usize { self.map.len() }
-        pub(crate) fn is_empty(&self) -> bool { self.map.is_empty() }
-        pub(crate) fn peek(&self, k: &K) -> Option<&V> { self.map.get(k) }
         pub(crate) fn get(&mut self, k: &K) -> Option<&V> { if self.map.contains_key(k) { self.touch(k); self.map.get(k) } else { None } }
-        pub(crate) fn evict_where<F: FnMut(&K) -> bool>(&mut self, mut p: F) -> Vec<V> { let ks: Vec<K> = self.order.iter().filter(|k| p(k)).cloned().collect(); let out = ks.into_iter().filter_map(|k| self.map.remove(&k)).collect(); self.order.retain(|k| self.map.contains_key(k)); out }
         pub(crate) fn drain_all(&mut self) -> Vec<V> { self.order.clear(); self.map.drain().map(|(_, v)| v).collect() }
         pub(crate) fn clear(&mut self) { self.map.clear(); self.order.clear(); }
         fn touch(&mut self, key: &K) { if let Some(p) = self.order.iter().position(|k| k == key) && let Some(k) = self.order.remove(p) { self.order.push_back(k); } }
