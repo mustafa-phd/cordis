@@ -22,12 +22,22 @@ pub(crate) enum HeadKey {
     LinkCanonical,
     /// `<link rel="stylesheet" href="...">`
     LinkStylesheet(String),
+    /// `<link rel="modulepreload" href="...">`
+    LinkModulePreload(String),
+    /// `<link rel="preload" href="..." as="...">`
+    LinkPreload {
+        href: String,
+        as_type: Option<String>,
+    },
 }
 
 impl HeadKey {
     #[inline]
-    pub(crate) fn is_stylesheet(&self) -> bool {
-        matches!(self, Self::LinkStylesheet(_))
+    pub(crate) fn is_emit_once(&self) -> bool {
+        matches!(
+            self,
+            Self::LinkStylesheet(_) | Self::LinkModulePreload(_) | Self::LinkPreload { .. }
+        )
     }
 }
 
@@ -68,25 +78,39 @@ pub(crate) fn head_key(node: &Html) -> Option<HeadKey> {
     if e.tag.eq_ignore_ascii_case("link") {
         let mut rel: Option<&str> = None;
         let mut href: Option<&str> = None;
+        let mut as_type: Option<&str> = None;
         for (attr_name, attr_val) in &e.attrs {
             if attr_name.eq_ignore_ascii_case("rel") {
                 if let Some(v) = attr_val {
                     rel = Some(v.as_ref());
                 }
-            } else if attr_name.eq_ignore_ascii_case("href")
+            } else if attr_name.eq_ignore_ascii_case("href") {
+                if let Some(v) = attr_val {
+                    href = Some(v.as_ref());
+                }
+            } else if attr_name.eq_ignore_ascii_case("as")
                 && let Some(v) = attr_val
             {
-                href = Some(v.as_ref());
+                as_type = Some(v.as_ref());
             }
         }
         if let Some(r) = rel {
             if r.eq_ignore_ascii_case("canonical") {
                 return Some(HeadKey::LinkCanonical);
             }
-            if r.eq_ignore_ascii_case("stylesheet")
-                && let Some(u) = href
-            {
-                return Some(HeadKey::LinkStylesheet(u.to_owned()));
+            if let Some(u) = href {
+                if r.eq_ignore_ascii_case("stylesheet") {
+                    return Some(HeadKey::LinkStylesheet(u.to_owned()));
+                }
+                if r.eq_ignore_ascii_case("modulepreload") {
+                    return Some(HeadKey::LinkModulePreload(u.to_owned()));
+                }
+                if r.eq_ignore_ascii_case("preload") {
+                    return Some(HeadKey::LinkPreload {
+                        href: u.to_owned(),
+                        as_type: as_type.map(str::to_ascii_lowercase),
+                    });
+                }
             }
         }
     }
@@ -95,7 +119,7 @@ pub(crate) fn head_key(node: &Html) -> Option<HeadKey> {
 
 /// O(1) hash-indexed head node collector that replaces earlier singleton
 /// metadata tags in place (preserving deterministic order) and emits duplicate
-/// stylesheet `<link>` tags at most once.
+/// `stylesheet`, `modulepreload`, and `preload` `<link>` tags at most once.
 #[derive(Default)]
 pub(crate) struct HeadCollector {
     nodes: Vec<Html>,
@@ -123,7 +147,7 @@ impl HeadCollector {
             }
             other => {
                 if let Some(key) = head_key(&other) {
-                    if key.is_stylesheet() {
+                    if key.is_emit_once() {
                         if self.index.contains_key(&key) {
                             return;
                         }
@@ -150,23 +174,25 @@ impl HeadCollector {
         }
     }
 
-    /// Records all collected stylesheet `href`s into `emitted`.
-    pub(crate) fn record_stylesheets(&self, emitted: &mut HashSet<String>) {
+    /// Records all collected emit-once head keys (`stylesheet`, `modulepreload`,
+    /// `preload`) into `emitted`.
+    pub(crate) fn record_emit_once(&self, emitted: &mut HashSet<HeadKey>) {
         for key in self.index.keys() {
-            if let HeadKey::LinkStylesheet(href) = key {
-                emitted.insert(href.clone());
+            if key.is_emit_once() {
+                emitted.insert(key.clone());
             }
         }
     }
 
     /// Consumes the collector into deduplicated head nodes, skipping any
-    /// stylesheet whose `href` was already emitted in `emitted` (and recording
-    /// newly emitted stylesheet `href`s).
-    pub(crate) fn into_vec_filtering_stylesheets(self, emitted: &mut HashSet<String>) -> Vec<Html> {
+    /// emit-once link whose key was already emitted in `emitted` (and recording
+    /// newly emitted keys).
+    pub(crate) fn into_vec_filtering_emit_once(self, emitted: &mut HashSet<HeadKey>) -> Vec<Html> {
         let mut out = Vec::with_capacity(self.nodes.len());
         for node in self.nodes {
-            if let Some(HeadKey::LinkStylesheet(href)) = head_key(&node)
-                && !emitted.insert(href)
+            if let Some(key) = head_key(&node)
+                && key.is_emit_once()
+                && !emitted.insert(key)
             {
                 continue;
             }
@@ -191,6 +217,13 @@ fn head_element_key(element: &HeadElement) -> Option<HeadKey> {
                 Some(HeadKey::LinkCanonical)
             } else if rel.eq_ignore_ascii_case("stylesheet") {
                 Some(HeadKey::LinkStylesheet(href.clone()))
+            } else if rel.eq_ignore_ascii_case("modulepreload") {
+                Some(HeadKey::LinkModulePreload(href.clone()))
+            } else if rel.eq_ignore_ascii_case("preload") {
+                Some(HeadKey::LinkPreload {
+                    href: href.clone(),
+                    as_type: None,
+                })
             } else {
                 None
             }
@@ -203,7 +236,8 @@ fn head_element_key(element: &HeadElement) -> Option<HeadKey> {
 ///
 /// Later singleton metadata tags (`<title>`, `<meta charset>`, `<meta name>`,
 /// `<meta property>`, `<link rel="canonical">`) replace earlier entries in place
-/// while duplicate `<link rel="stylesheet" href="...">` tags are emitted once.
+/// while duplicate `<link rel="stylesheet">`, `<link rel="modulepreload">`, and
+/// `<link rel="preload">` tags are emitted once.
 pub fn dedupe_head_nodes(items: impl IntoIterator<Item = Html>) -> Vec<Html> {
     let mut collector = HeadCollector::new();
     collector.extend(items);
@@ -214,8 +248,9 @@ pub fn dedupe_head_nodes(items: impl IntoIterator<Item = Html>) -> Vec<Html> {
 /// the same canonical [`HeadKey`] rules as [`dedupe_head_nodes`].
 ///
 /// Later `<meta name="...">` (ASCII case-insensitive) and `<link rel="canonical">`
-/// entries replace earlier entries in place, duplicate `<link rel="stylesheet" href="...">`
-/// entries are emitted once, and `<style>` blocks are preserved in order.
+/// entries replace earlier entries in place, duplicate `stylesheet`, `modulepreload`,
+/// and `preload` `<link>` entries are emitted once, and `<style>` blocks are
+/// preserved in order.
 pub fn dedupe_head_elements(items: impl IntoIterator<Item = HeadElement>) -> Vec<HeadElement> {
     let iter = items.into_iter();
     let (lower, _) = iter.size_hint();
@@ -223,7 +258,7 @@ pub fn dedupe_head_elements(items: impl IntoIterator<Item = HeadElement>) -> Vec
     let mut index: HashMap<HeadKey, usize> = HashMap::new();
     for element in iter {
         if let Some(key) = head_element_key(&element) {
-            if key.is_stylesheet() {
+            if key.is_emit_once() {
                 if index.contains_key(&key) {
                     continue;
                 }

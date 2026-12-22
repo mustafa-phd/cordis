@@ -20,6 +20,7 @@
 mod escape;
 mod head;
 mod html;
+mod manifest;
 mod stream;
 mod wasm;
 
@@ -36,9 +37,11 @@ pub use head::{
 pub use html::{
     ClientDirective, Element, FALLBACK, Html, SsrError, decode_island_props, document,
     encode_island_props, fragment, h, island, island_raw, island_raw_with_directive,
-    island_with_directive, raw, script_json, script_json_raw, style, suspense, text, try_suspense,
+    island_with_directive, modulepreload, preload, raw, script_json, script_json_raw,
+    script_module, style, stylesheet, suspense, text, try_suspense,
     try_suspense_with_error_fallback,
 };
+pub use manifest::{AssetEntry, AssetManifest};
 #[doc(hidden)]
 pub use stream::write_static_fallback_to_string;
 pub use stream::{

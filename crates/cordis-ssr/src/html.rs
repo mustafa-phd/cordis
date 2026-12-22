@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::escape::{escape_script_json, escape_style};
+use crate::escape::{escape_script_json, escape_style, sanitize_url_attr};
 
 /// Default error-boundary fallback markup emitted when a deferred `Suspense`
 /// future fails under [`crate::ErrorMode::Fallback`].
@@ -224,6 +224,50 @@ pub fn script_json_raw(id: &'static str, json: impl Into<Cow<'static, str>>) -> 
 pub fn script_json<T: Serialize>(id: &'static str, value: &T) -> Result<Html, SsrError> {
     let json = serialize_json(value)?;
     Ok(script_json_raw(id, json))
+}
+
+#[inline]
+fn sanitize_url_cow(url: Cow<'static, str>) -> Cow<'static, str> {
+    match sanitize_url_attr(&url) {
+        Cow::Borrowed(s) if s == url.as_ref() => url,
+        Cow::Borrowed("about:blank") => Cow::Borrowed("about:blank"),
+        sanitized => Cow::Owned(sanitized.into_owned()),
+    }
+}
+
+/// Creates a `<link rel="stylesheet" href="...">` element with `href` sanitized
+/// via [`sanitize_url_attr`].
+#[inline]
+pub fn stylesheet(href: impl Into<Cow<'static, str>>) -> Html {
+    let safe = sanitize_url_cow(href.into());
+    h("link").attr("rel", "stylesheet").attr("href", safe)
+}
+
+/// Creates a `<link rel="modulepreload" href="...">` element with `href`
+/// sanitized via [`sanitize_url_attr`].
+#[inline]
+pub fn modulepreload(href: impl Into<Cow<'static, str>>) -> Html {
+    let safe = sanitize_url_cow(href.into());
+    h("link").attr("rel", "modulepreload").attr("href", safe)
+}
+
+/// Creates a `<link rel="preload" href="..." as="...">` element with `href`
+/// sanitized via [`sanitize_url_attr`].
+#[inline]
+pub fn preload(href: impl Into<Cow<'static, str>>, as_type: impl Into<Cow<'static, str>>) -> Html {
+    let safe = sanitize_url_cow(href.into());
+    h("link")
+        .attr("rel", "preload")
+        .attr("href", safe)
+        .attr("as", as_type)
+}
+
+/// Creates a `<script type="module" src="..."></script>` element with `src`
+/// sanitized via [`sanitize_url_attr`].
+#[inline]
+pub fn script_module(src: impl Into<Cow<'static, str>>) -> Html {
+    let safe = sanitize_url_cow(src.into());
+    h("script").attr("type", "module").attr("src", safe)
 }
 
 /// Creates an [`Html::Island`] hydration boundary with binary `postcard`-encoded

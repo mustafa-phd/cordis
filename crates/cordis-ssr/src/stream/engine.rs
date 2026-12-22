@@ -14,7 +14,7 @@ use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 
-use crate::head::HeadCollector;
+use crate::head::{HeadCollector, HeadKey};
 use crate::html::{FALLBACK, Html, SsrError};
 
 use super::options::{ErrorMode, RenderOptions};
@@ -49,7 +49,7 @@ pub struct HtmlStream {
     /// Direct-indexed active Suspense slot table keyed by `id as usize`.
     /// `Some(error_fallback)` = pending boundary; `None` = resolved.
     active: Vec<Option<Option<Box<Html>>>>,
-    emitted_stylesheets: HashSet<String>,
+    emitted_head_keys: HashSet<HeadKey>,
     inflight: FuturesUnordered<InFlightFuture>,
     done: bool,
 }
@@ -72,8 +72,8 @@ impl HtmlStream {
             };
             write_stream_node(html, &mut shell, &mut ctx);
         }
-        let mut emitted_stylesheets = HashSet::new();
-        head_collector.record_stylesheets(&mut emitted_stylesheets);
+        let mut emitted_head_keys = HashSet::new();
+        head_collector.record_emit_once(&mut emitted_head_keys);
         let head_nodes = head_collector.into_vec();
         let head_est: usize = head_nodes.iter().map(estimate_html_size).sum();
         let mut head_buf = String::with_capacity(head_est);
@@ -174,7 +174,7 @@ impl HtmlStream {
             overall_sleep,
             next_id,
             active,
-            emitted_stylesheets,
+            emitted_head_keys,
             inflight,
             done: false,
         }
@@ -231,8 +231,7 @@ impl HtmlStream {
         }
         chunk.push_str("</template>");
 
-        let head_nodes =
-            head_collector.into_vec_filtering_stylesheets(&mut self.emitted_stylesheets);
+        let head_nodes = head_collector.into_vec_filtering_emit_once(&mut self.emitted_head_keys);
         if !head_nodes.is_empty() {
             let head_start = chunk.len();
             let _ = write!(chunk, "<template id=\"cordis-head-{id}\">");
@@ -302,7 +301,7 @@ impl HtmlStream {
             chunk.push_str("</template>");
 
             let head_nodes =
-                head_collector.into_vec_filtering_stylesheets(&mut self.emitted_stylesheets);
+                head_collector.into_vec_filtering_emit_once(&mut self.emitted_head_keys);
             if !head_nodes.is_empty() {
                 let head_start = chunk.len();
                 let _ = write!(chunk, "<template id=\"cordis-head-{id}\">");
