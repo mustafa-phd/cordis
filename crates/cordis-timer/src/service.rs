@@ -123,14 +123,17 @@ pub(crate) fn spawn_cron_task<F>(
     start_utc_ms: i64,
     next_run_atom: Option<Arc<AtomicI64>>,
     paused: Arc<AtomicBool>,
+    sub_state: Option<Arc<Mutex<TaskSubscriptionState>>>,
     callback: F,
 ) -> AbortHandle
 where
     F: Fn() + Send + Sync + 'static,
 {
+    let sub_guard = sub_state.map(TaskSubscriptionGuard::new);
     let cb = Arc::new(callback);
     let mut anchor_instant = Instant::now();
     let join = tokio::spawn(async move {
+        let _sub_guard = sub_guard;
         let Some(mut next_run_ms) = schedule.next_utc_millis_after(start_utc_ms) else {
             if let Some(ref atom) = next_run_atom {
                 atom.store(NO_NEXT_RUN, Ordering::Release);
@@ -241,9 +244,58 @@ impl TimerHandle {
     }
 }
 
-struct TimeoutSubscriptionState {
+pub(crate) struct TaskSubscriptionState {
     completed: bool,
     subscription: Option<TimerSubscription>,
+}
+
+impl TaskSubscriptionState {
+    fn new_shared() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            completed: false,
+            subscription: None,
+        }))
+    }
+
+    fn attach(state: &Arc<Mutex<Self>>, sub: TimerSubscription) {
+        let drop_sub = {
+            let mut guard = lock(state);
+            if guard.completed {
+                Some(sub)
+            } else {
+                guard.subscription = Some(sub);
+                None
+            }
+        };
+        // Drop outside the mutex to avoid re-entrant deadlocks.
+        drop(drop_sub);
+    }
+
+    fn clear(state: &Arc<Mutex<Self>>) {
+        let sub = {
+            let mut guard = lock(state);
+            guard.completed = true;
+            guard.subscription.take()
+        };
+        // Drop outside the mutex to avoid re-entrant deadlocks.
+        drop(sub);
+    }
+}
+
+struct TaskSubscriptionGuard {
+    state: Arc<Mutex<TaskSubscriptionState>>,
+}
+
+impl TaskSubscriptionGuard {
+    fn new(state: Arc<Mutex<TaskSubscriptionState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl Drop for TaskSubscriptionGuard {
+    fn drop(&mut self) {
+        TaskSubscriptionState::clear(&self.state);
+    }
 }
 
 /// Fiber-scoped timer service backed by `tokio::time` with an O(1) named timer registry.
@@ -299,21 +351,14 @@ impl TimerService {
         let cb_task = Arc::clone(&cb);
         let paused = Arc::new(AtomicBool::new(false));
         let paused_task = Arc::clone(&paused);
-        let sub_state = Arc::new(Mutex::new(TimeoutSubscriptionState {
-            completed: false,
-            subscription: None,
-        }));
-        let sub_state_task = Arc::clone(&sub_state);
+        let sub_state = TaskSubscriptionState::new_shared();
+        let sub_guard = TaskSubscriptionGuard::new(Arc::clone(&sub_state));
 
         let deadline = Instant::now() + delay;
         let join = tokio::spawn(async move {
+            let sub_guard = sub_guard;
             tokio::time::sleep_until(deadline).await;
-            let sub = {
-                let mut state = lock(&sub_state_task);
-                state.completed = true;
-                state.subscription.take()
-            };
-            drop(sub);
+            drop(sub_guard);
             if scope.is_disposed() || paused_task.load(Ordering::Acquire) {
                 return;
             }
@@ -325,33 +370,18 @@ impl TimerService {
         let abort = join.abort_handle();
         let abort_scope = abort.clone();
         let cb_scope = Arc::clone(&cb);
-        let subscription = self.scope.on_abort(move || {
+        if let Some(sub) = self.scope.on_abort(move || {
             abort_scope.abort();
             lock(&cb_scope).take();
-        });
-        if let Some(sub) = subscription {
-            let drop_sub = {
-                let mut state = lock(&sub_state);
-                if state.completed {
-                    Some(sub)
-                } else {
-                    state.subscription = Some(sub);
-                    None
-                }
-            };
-            drop(drop_sub);
+        }) {
+            TaskSubscriptionState::attach(&sub_state, sub);
         }
 
         let sub_state_handle = Arc::clone(&sub_state);
         TimerHandle::with_pause(paused, move || {
             abort.abort();
             lock(&cb).take();
-            let sub = {
-                let mut state = lock(&sub_state_handle);
-                state.completed = true;
-                state.subscription.take()
-            };
-            drop(sub);
+            TaskSubscriptionState::clear(&sub_state_handle);
         })
     }
 
@@ -400,9 +430,12 @@ impl TimerService {
         let scope = self.scope.clone();
         let paused = Arc::new(AtomicBool::new(false));
         let paused_task = Arc::clone(&paused);
+        let sub_state = TaskSubscriptionState::new_shared();
+        let sub_guard = TaskSubscriptionGuard::new(Arc::clone(&sub_state));
         let delay = normalize_interval_delay(delay);
         let start = Instant::now() + delay;
         let join = tokio::spawn(async move {
+            let _sub_guard = sub_guard;
             let mut ticker = tokio::time::interval_at(start, delay);
             loop {
                 ticker.tick().await;
@@ -417,13 +450,16 @@ impl TimerService {
 
         let abort = join.abort_handle();
         let abort_scope = abort.clone();
-        let subscription = self.scope.on_abort(move || {
+        if let Some(sub) = self.scope.on_abort(move || {
             abort_scope.abort();
-        });
+        }) {
+            TaskSubscriptionState::attach(&sub_state, sub);
+        }
 
+        let sub_state_handle = Arc::clone(&sub_state);
         TimerHandle::with_pause(paused, move || {
             abort.abort();
-            drop(subscription);
+            TaskSubscriptionState::clear(&sub_state_handle);
         })
     }
 
@@ -480,22 +516,27 @@ impl TimerService {
 
         let start_utc_ms = current_utc_ms();
         let paused = Arc::new(AtomicBool::new(false));
+        let sub_state = TaskSubscriptionState::new_shared();
         let abort = spawn_cron_task(
             self.scope.clone(),
             schedule.clone(),
             start_utc_ms,
             None,
             Arc::clone(&paused),
+            Some(Arc::clone(&sub_state)),
             callback,
         );
         let abort_scope = abort.clone();
-        let subscription = self.scope.on_abort(move || {
+        if let Some(sub) = self.scope.on_abort(move || {
             abort_scope.abort();
-        });
+        }) {
+            TaskSubscriptionState::attach(&sub_state, sub);
+        }
 
+        let sub_state_handle = Arc::clone(&sub_state);
         TimerHandle::with_pause(paused, move || {
             abort.abort();
-            drop(subscription);
+            TaskSubscriptionState::clear(&sub_state_handle);
         })
     }
 
