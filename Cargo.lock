@@ -418,7 +418,6 @@ dependencies = [
  "cordis-timer",
  "futures-util",
  "getrandom 0.4.4",
- "libc",
  "ntex",
  "postcard",
  "serde",
@@ -427,7 +426,6 @@ dependencies = [
  "toml",
  "url",
  "wat",
- "zeroize",
 ]
 
 [[package]]
@@ -480,7 +478,6 @@ dependencies = [
  "cordis-fs",
  "flate2",
  "futures-util",
- "getrandom 0.4.4",
  "httparse",
  "httpdate",
  "memchr",
@@ -581,7 +578,6 @@ dependencies = [
  "cordis-ssr",
  "flate2",
  "futures-util",
- "getrandom 0.4.4",
  "memchr",
  "ntex",
  "postcard",

@@ -192,18 +192,7 @@ impl Default for MultipartForm {
 }
 impl MultipartForm {
     pub fn new() -> Self {
-        let mut raw = [0u8; 16];
-        #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-        let _ = getrandom::fill(&mut raw);
-        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-        {
-            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let a = SEQ
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            raw[..8].copy_from_slice(&a.to_le_bytes());
-            raw[8..].copy_from_slice(&a.wrapping_mul(0xbf58_476d_1ce4_e5b9).to_le_bytes());
-        }
+        let raw = crate::next_entropy_bytes();
         let boundary = raw
             .iter()
             .fold(String::from("----cordis-formdata-"), |mut s, b| {

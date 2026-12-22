@@ -40,9 +40,6 @@ ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
-[target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
-getrandom = { workspace = true }
-
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-fs = { path = "../cordis-fs" }
 cordis-http = { path = "../cordis-http" }
