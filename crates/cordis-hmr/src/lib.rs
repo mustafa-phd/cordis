@@ -1,23 +1,6 @@
 #![forbid(unsafe_code)]
 
 //! Automatic WASM plugin hot reload for Cordis.
-//!
-//! Provides:
-//! - A registry of watched `.wasm` plugins mapping canonical paths to active `cordis-core`
-//!   [`cordis_core::Component`]s, [`cordis_core::Inject`] capabilities, and optional
-//!   [`cordis_package_wasm::WasmPluginObserver`] instances.
-//! - Filesystem watching via [`cordis_fs::Fs::watch`] (`cordis_fs::local` `notify` watcher +
-//!   `WatchFilter::Patterns`) with configurable `tokio::time` debouncing and serialized reload
-//!   transactions.
-//! - WASM-only enforcement rejecting forbidden native addon extensions (`.node`, `.so`, `.dylib`,
-//!   `.dll`, `.pyd`, `.sl`) using plain suffix checks with zero regular expressions.
-//! - Rollback-safe async compilation via `WasmPluginLoader::compile_file_async` before calling
-//!   `WasmPluginLoader::reload` (`ComponentRegistry::replace`).
-//! - Typed `postcard`-serializable [`ReloadEvent`] notifications and an optional loopback-only
-//!   (`127.0.0.1`) `ntex` binary control endpoint using `application/x-postcard` (zero JSON).
-//!
-//! On `wasm32` targets, only [`protocol`] types and suffix validators are compiled so
-//! workspace-wide `wasm32-unknown-unknown` builds succeed cleanly.
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub mod http;
