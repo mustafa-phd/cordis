@@ -3,15 +3,15 @@ mod sampler;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::console::ConsoleExporter;
 use crate::exporter::{ExportOutcome, Exporter, ExporterConfig};
 use crate::format::{Logger, expand_error};
 use crate::level::{
-    LogLevelFilter, LoggerLevel, max_enabled_level, resolve_env_log_filter,
-    resolve_env_log_filter_from,
+    DYNAMIC_MAX_LEVEL, LogLevelFilter, LoggerLevel, MAX_NUMERIC_LOG_LEVEL, max_enabled_level,
+    resolve_env_log_filter, resolve_env_log_filter_from,
 };
 use crate::lock::{lock, read, write};
 use crate::redact::{ActiveNodes, CompiledRedact, RedactConfig, redact_error_cow};
@@ -26,8 +26,26 @@ pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
 /// Clock source for timestamping log messages (injectable for deterministic testing).
 pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-const DYNAMIC_MAX_LEVEL: u8 = u8::MAX - 1;
-const _: () = assert!(DYNAMIC_MAX_LEVEL != LoggerLevel::Off.as_u8());
+#[inline]
+const fn pack_active_levels(max_active: u8, max_exporter_override: u8) -> u16 {
+    ((max_exporter_override as u16) << 8) | (max_active as u16)
+}
+
+#[inline]
+const fn unpack_active_levels(packed: u16) -> (u8, u8) {
+    (packed as u8, (packed >> 8) as u8)
+}
+
+#[inline]
+const fn clamp_static_level(level: u8) -> u8 {
+    if level == LoggerLevel::Off.as_u8() {
+        level
+    } else if level > MAX_NUMERIC_LOG_LEVEL {
+        MAX_NUMERIC_LOG_LEVEL
+    } else {
+        level
+    }
+}
 
 fn exporter_max_level(cfg: &ExporterConfig, env_filter: Option<&LogLevelFilter>) -> u8 {
     let fallback = env_filter.map_or(LoggerLevel::Info.as_u8(), |f| {
@@ -49,26 +67,44 @@ fn exporter_max_level(cfg: &ExporterConfig, env_filter: Option<&LogLevelFilter>)
     }
 }
 
+fn exporter_override_max_level(cfg: &ExporterConfig) -> u8 {
+    match &cfg.meta.levels {
+        None => LoggerLevel::Off.as_u8(),
+        Some(levels) => levels
+            .values()
+            .copied()
+            .fold(LoggerLevel::Off.as_u8(), max_enabled_level),
+    }
+}
+
 fn detect_static_config(exporter: &dyn Exporter) -> Option<Arc<ExporterConfig>> {
     let first = exporter.shared_config().ok()?;
     let second = exporter.shared_config().ok()?;
     Arc::ptr_eq(&first, &second).then_some(first)
 }
 
-fn recompute_max_active_level(
+fn recompute_active_levels(
     exporters: &[Arc<RegisteredExporter>],
     env_filter: Option<&LogLevelFilter>,
-) -> u8 {
-    let mut max_level = LoggerLevel::Off.as_u8();
+) -> (u8, u8) {
+    let mut max_active = LoggerLevel::Off.as_u8();
+    let mut max_exporter_override = LoggerLevel::Off.as_u8();
     for entry in exporters {
         match &entry.static_config {
             Some(cfg) => {
-                max_level = max_enabled_level(max_level, exporter_max_level(cfg, env_filter));
+                max_active = max_enabled_level(
+                    max_active,
+                    clamp_static_level(exporter_max_level(cfg, env_filter)),
+                );
+                max_exporter_override = max_enabled_level(
+                    max_exporter_override,
+                    clamp_static_level(exporter_override_max_level(cfg)),
+                );
             }
-            None => return DYNAMIC_MAX_LEVEL,
+            None => return (DYNAMIC_MAX_LEVEL, DYNAMIC_MAX_LEVEL),
         }
     }
-    max_level
+    (max_active, max_exporter_override)
 }
 
 struct RegisteredExporter {
@@ -100,7 +136,7 @@ struct RegistryState {
 
 struct ServiceState {
     sn_message: AtomicU64,
-    max_active_level: AtomicU8,
+    active_levels: AtomicU16,
     clock: ClockFn,
     empty_bindings: Arc<BTreeMap<String, LogValue>>,
     report_logger_name: Arc<str>,
@@ -134,7 +170,10 @@ impl LoggerService {
         let service = Self {
             state: Arc::new(ServiceState {
                 sn_message: AtomicU64::new(0),
-                max_active_level: AtomicU8::new(LoggerLevel::Off.as_u8()),
+                active_levels: AtomicU16::new(pack_active_levels(
+                    LoggerLevel::Off.as_u8(),
+                    LoggerLevel::Off.as_u8(),
+                )),
                 clock,
                 empty_bindings: Arc::new(BTreeMap::new()),
                 report_logger_name: Arc::from("logger"),
@@ -235,10 +274,12 @@ impl LoggerService {
     pub fn set_level_filter(&self, filter: Option<LogLevelFilter>) {
         let mut guard = write(&self.state.registry);
         guard.env_filter = filter.map(Arc::new);
-        let max_level = recompute_max_active_level(&guard.exporters, guard.env_filter.as_deref());
-        self.state
-            .max_active_level
-            .store(max_level, Ordering::Release);
+        let (max_active, max_exporter_override) =
+            recompute_active_levels(&guard.exporters, guard.env_filter.as_deref());
+        self.state.active_levels.store(
+            pack_active_levels(max_active, max_exporter_override),
+            Ordering::Release,
+        );
     }
 
     /// Returns a clone of the currently active runtime [`LogLevelFilter`], if any.
@@ -386,11 +427,13 @@ impl LoggerService {
             let mut next = (*guard.exporters).clone();
             next.push(Arc::clone(&entry));
             guard.exporter_index.insert(id, Arc::clone(&entry));
-            let max_level = recompute_max_active_level(&next, guard.env_filter.as_deref());
+            let (max_active, max_exporter_override) =
+                recompute_active_levels(&next, guard.env_filter.as_deref());
             guard.exporters = Arc::new(next);
-            self.state
-                .max_active_level
-                .store(max_level, Ordering::Release);
+            self.state.active_levels.store(
+                pack_active_levels(max_active, max_exporter_override),
+                Ordering::Release,
+            );
             (id, entry)
         };
         if !is_buffer {
@@ -427,11 +470,13 @@ impl LoggerService {
                 if guard.console_exporter_id == Some(id) {
                     guard.console_exporter_id = None;
                 }
-                let max_level = recompute_max_active_level(&next, guard.env_filter.as_deref());
+                let (max_active, max_exporter_override) =
+                    recompute_active_levels(&next, guard.env_filter.as_deref());
                 guard.exporters = Arc::new(next);
-                self.state
-                    .max_active_level
-                    .store(max_level, Ordering::Release);
+                self.state.active_levels.store(
+                    pack_active_levels(max_active, max_exporter_override),
+                    Ordering::Release,
+                );
             }
             entry
         };
@@ -452,9 +497,10 @@ impl LoggerService {
             guard.exporter_index.clear();
             guard.buffer_exporter_id = None;
             guard.console_exporter_id = None;
-            self.state
-                .max_active_level
-                .store(LoggerLevel::Off.as_u8(), Ordering::Release);
+            self.state.active_levels.store(
+                pack_active_levels(LoggerLevel::Off.as_u8(), LoggerLevel::Off.as_u8()),
+                Ordering::Release,
+            );
             old
         };
         for entry in old_exporters.iter() {
@@ -551,9 +597,13 @@ impl LoggerService {
         if level == off {
             return false;
         }
-        let max_active = self.state.max_active_level.load(Ordering::Acquire);
+        let (max_active, max_exporter_override) =
+            unpack_active_levels(self.state.active_levels.load(Ordering::Acquire));
         if max_active == DYNAMIC_MAX_LEVEL {
             return true;
+        }
+        if logger_level == Some(off) {
+            return max_exporter_override != off && level <= max_exporter_override;
         }
         let effective_max = logger_level.map_or(max_active, |ll| max_enabled_level(max_active, ll));
         effective_max != off && level <= effective_max
@@ -597,6 +647,9 @@ impl LoggerService {
         explicit_trace: Option<TraceContext>,
         ts_override: Option<u64>,
     ) {
+        if !self.is_level_enabled(level, logger_level) {
+            return;
+        }
         if args.len() == 1
             && let LogValue::Error(err) = &args[0]
         {

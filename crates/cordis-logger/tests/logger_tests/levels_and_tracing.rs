@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use sonic_rs::JsonValueTrait;
 
 use cordis_logger::{
-    ConsoleExporter, ExportOutcome, Exporter, ExporterConfig, LogError, LogLevelFilter, LogValue,
-    LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, TraceContext,
-    current_trace_context, parse_log_level_filter, resolve_env_log_filter_from,
-    scope_trace_context, spawn_with_trace_context, with_sync_trace_context,
+    ConsoleExporter, ExportOutcome, Exporter, ExporterConfig, ExporterMeta, LogError,
+    LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat,
+    RedactConfig, SamplingPolicy, TraceContext, current_trace_context, parse_log_level,
+    parse_log_level_filter, resolve_env_log_filter_from, scope_trace_context,
+    spawn_with_trace_context, with_sync_trace_context,
 };
 
 use crate::harness::SharedWriter;
@@ -841,4 +842,269 @@ fn logger_level_off_silences_errors_in_o1_and_supports_runtime_reload_and_spans(
     root.error(vec!["after-clear".into()]);
     assert_eq!(service.sequence_number(), sn_before);
     assert_eq!(clock_calls.load(Ordering::SeqCst), clock_before);
+}
+
+#[test]
+fn sentinel_log_levels_254_and_255_are_rejected_in_parsers_and_human_deserializers() {
+    // 1. parse_log_level accepts named levels (including "off") and 0..=253, rejects 254 and 255.
+    assert_eq!(parse_log_level("off"), Some(LoggerLevel::Off.as_u8()));
+    assert_eq!(parse_log_level(" OFF "), Some(LoggerLevel::Off.as_u8()));
+    assert_eq!(parse_log_level("0"), Some(0));
+    assert_eq!(parse_log_level("253"), Some(253));
+    assert_eq!(parse_log_level("254"), None);
+    assert_eq!(parse_log_level("255"), None);
+    assert_eq!(parse_log_level("256"), None);
+    assert_eq!(parse_log_level("-1"), None);
+
+    // 2. LogLevelFilter::parse / parse_strict reject 254 and 255 while accepting 253 and off.
+    let valid_filter = LogLevelFilter::parse_strict("253,muted=off,low=0").unwrap();
+    assert_eq!(valid_filter.default_level(), Some(253));
+    assert_eq!(
+        valid_filter.resolve("muted"),
+        Some(LoggerLevel::Off.as_u8())
+    );
+    assert_eq!(valid_filter.resolve("low"), Some(0));
+    assert!(LogLevelFilter::parse("254").is_none());
+    assert!(LogLevelFilter::parse("255").is_none());
+    assert!(LogLevelFilter::parse("http=254").is_none());
+    assert!(LogLevelFilter::parse("http=255").is_none());
+    assert!("info,http=254".parse::<LogLevelFilter>().is_err());
+    assert!("info,http=255".parse::<LogLevelFilter>().is_err());
+
+    // 3. ExporterMeta JSON deserialization (LevelEntry) accepts 0..=253 and "off", rejects 254/255.
+    let ok_meta: ExporterMeta =
+        sonic_rs::from_str(r#"{"levels":{"default":0,"max":253,"str_max":"253","muted":"off"}}"#)
+            .expect("valid ExporterMeta JSON");
+    let levels = ok_meta.levels.as_ref().unwrap();
+    assert_eq!(levels.get("default"), Some(&0));
+    assert_eq!(levels.get("max"), Some(&253));
+    assert_eq!(levels.get("str_max"), Some(&253));
+    assert_eq!(levels.get("muted"), Some(&LoggerLevel::Off.as_u8()));
+
+    for invalid_json in [
+        r#"{"levels":{"default":254}}"#,
+        r#"{"levels":{"default":255}}"#,
+        r#"{"levels":{"default":"254"}}"#,
+        r#"{"levels":{"default":"255"}}"#,
+        r#"{"levels":{"default":-1}}"#,
+        r#"{"levels":{"default":256}}"#,
+    ] {
+        assert!(
+            sonic_rs::from_str::<ExporterMeta>(invalid_json).is_err(),
+            "expected error for {invalid_json}"
+        );
+    }
+
+    // 4. SamplingPolicy.min_level uses the same LevelEntry validation.
+    let ok_sampling: SamplingPolicy =
+        sonic_rs::from_str(r#"{"tick_ms":1000,"initial":1,"thereafter":2,"min_level":253}"#)
+            .expect("valid SamplingPolicy with 253");
+    assert_eq!(ok_sampling.min_level, Some(253));
+    let off_sampling: SamplingPolicy =
+        sonic_rs::from_str(r#"{"tick_ms":1000,"initial":1,"thereafter":2,"min_level":"off"}"#)
+            .expect("valid SamplingPolicy with off");
+    assert_eq!(off_sampling.min_level, Some(LoggerLevel::Off.as_u8()));
+    for invalid_sampling in [
+        r#"{"tick_ms":1000,"initial":1,"thereafter":2,"min_level":254}"#,
+        r#"{"tick_ms":1000,"initial":1,"thereafter":2,"min_level":255}"#,
+        r#"{"tick_ms":1000,"initial":1,"thereafter":2,"min_level":"254"}"#,
+        r#"{"tick_ms":1000,"initial":1,"thereafter":2,"min_level":"255"}"#,
+    ] {
+        assert!(
+            sonic_rs::from_str::<SamplingPolicy>(invalid_sampling).is_err(),
+            "expected error for {invalid_sampling}"
+        );
+    }
+
+    // 5. Binary postcard deserialization still decodes LoggerLevel::Off (255) without error.
+    let bytes = postcard::to_allocvec(&ok_meta).expect("postcard encode ExporterMeta");
+    let decoded: ExporterMeta =
+        postcard::from_bytes(&bytes).expect("postcard decode ExporterMeta with Off");
+    assert_eq!(decoded, ok_meta);
+}
+
+#[test]
+fn silenced_logger_off_short_circuits_in_o1_and_preserves_exporter_override() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_clone = Arc::clone(&clock_calls);
+    let service = LoggerService::with_clock(Arc::new(move || {
+        clock_clone.fetch_add(1, Ordering::SeqCst);
+        1_700_000_020_000
+    }));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+    service.set_level_filter(LogLevelFilter::parse("debug"));
+
+    let default_writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        default_writer.clone(),
+    )));
+
+    let silenced = service.logger_with_options("muted", Some(LoggerLevel::Off.as_u8()), None);
+    silenced.error(vec!["muted-err".into()]);
+    silenced.warn(vec!["muted-warn".into()]);
+    silenced.info(vec!["muted-info".into()]);
+    silenced.debug(vec!["muted-dbg".into()]);
+    service.flush();
+    assert_eq!(service.sequence_number(), 0);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+    assert!(default_writer.take_string().is_empty());
+
+    // Register an exporter with explicit meta.levels overriding muted=debug.
+    let override_writer = SharedWriter::default();
+    let override_id = service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_level("muted", LoggerLevel::Debug.as_u8()),
+        override_writer.clone(),
+    )));
+
+    silenced.debug(vec!["override-dbg".into()]);
+    let other_silenced =
+        service.logger_with_options("other_muted", Some(LoggerLevel::Off.as_u8()), None);
+    other_silenced.error(vec!["still-muted".into()]);
+    service.flush();
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(override_writer.take_string(), "[D] muted override-dbg\n");
+    assert!(default_writer.take_string().is_empty());
+
+    // Removing the override exporter restores O(1) short-circuit with zero clock reads.
+    assert!(service.remove_exporter(override_id));
+    silenced.error(vec!["muted-again".into()]);
+    service.flush();
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn disabled_error_logs_skip_redaction_expansion_and_sequence_allocation() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_clone = Arc::clone(&clock_calls);
+    let service = LoggerService::with_clock(Arc::new(move || {
+        clock_clone.fetch_add(1, Ordering::SeqCst);
+        1_700_000_021_000
+    }));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+    service.set_level_filter(LogLevelFilter::parse("error"));
+    service.set_redact(Some(RedactConfig::new(["cause.token"])));
+
+    let make_nested_error = || {
+        let mut inner = LogError::new("inner failure");
+        inner
+            .properties
+            .insert("token".to_string(), LogValue::from("super-secret"));
+        let mut outer = LogError::new("outer failure");
+        outer.cause = Some(Box::new(inner));
+        outer
+    };
+
+    // 1. Level-filtered Error value (debug under error filter) skips expansion & sn allocation.
+    let logger = service.logger("errsvc");
+    logger.debug(vec![LogValue::Error(make_nested_error())]);
+    assert_eq!(service.sequence_number(), 0);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+    assert!(service.buffer_snapshot().is_empty());
+
+    // 2. Silenced logger (logger_level == Some(Off)) skips expansion & sn allocation even at Error.
+    let silenced = service.logger_with_options("errsvc", Some(LoggerLevel::Off.as_u8()), None);
+    silenced.error(vec![LogValue::Error(make_nested_error())]);
+    assert_eq!(service.sequence_number(), 0);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+    assert!(service.buffer_snapshot().is_empty());
+
+    // 3. Enabled Error log still redacts and expands into both outer + inner records.
+    logger.error(vec![LogValue::Error(make_nested_error())]);
+    assert_eq!(service.sequence_number(), 2);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 2);
+    let snapshot = service.buffer_snapshot();
+    assert_eq!(snapshot.len(), 2);
+    let inner_err = snapshot
+        .iter()
+        .find_map(|msg| match &msg.args[0] {
+            LogValue::Error(err) if err.message == "inner failure" => Some(err),
+            _ => None,
+        })
+        .expect("expanded inner error");
+    assert_eq!(
+        inner_err.properties.get("token"),
+        Some(&LogValue::from(cordis_logger::DEFAULT_REDACT_CENSOR))
+    );
+}
+
+#[test]
+fn programmatic_level_254_is_clamped_and_does_not_trigger_dynamic_fallback() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_clone = Arc::clone(&clock_calls);
+    let service = LoggerService::with_clock(Arc::new(move || {
+        clock_clone.fetch_add(1, Ordering::SeqCst);
+        1_700_000_022_000
+    }));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    // 1. LogLevelFilter::with_default(254) must clamp static max_active to 253 (not DYNAMIC_MAX_LEVEL).
+    service.set_level_filter(Some(LogLevelFilter::new().with_default(254)));
+
+    // If 254 had collided with DYNAMIC_MAX_LEVEL, silenced logger's span would read the clock.
+    let silenced = service.logger_with_options("muted", Some(LoggerLevel::Off.as_u8()), None);
+    {
+        let _guard = silenced.span("must.not.run");
+    }
+    silenced.error(vec!["muted-err".into()]);
+    // Direct log at sentinel level 254 is also gated off by clamped max_active (253).
+    service.log(
+        LoggerType::Debug,
+        254,
+        vec!["sentinel-254".into()],
+        "app",
+        None,
+        None,
+    );
+    assert_eq!(service.sequence_number(), 0);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+
+    // Valid max numeric level 253 still passes.
+    service.log(
+        LoggerType::Debug,
+        253,
+        vec!["valid-253".into()],
+        "app",
+        None,
+        None,
+    );
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+
+    // 2. ExporterConfig::with_level(..., 254) must also clamp without triggering DYNAMIC_MAX_LEVEL.
+    service.set_level_filter(LogLevelFilter::parse("error"));
+    let writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_level("custom", 254),
+        writer.clone(),
+    )));
+
+    service.log(
+        LoggerType::Debug,
+        254,
+        vec!["exp-sentinel-254".into()],
+        "custom",
+        None,
+        None,
+    );
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+
+    service.log(
+        LoggerType::Debug,
+        253,
+        vec!["exp-valid-253".into()],
+        "custom",
+        None,
+        None,
+    );
+    service.flush();
+    assert_eq!(service.sequence_number(), 2);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(writer.take_string(), "[D] custom exp-valid-253\n");
 }

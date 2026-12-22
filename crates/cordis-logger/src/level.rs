@@ -48,6 +48,14 @@ impl LoggerLevel {
     }
 }
 
+/// Sentinel stored in the service fast path when any registered exporter has dynamic config.
+pub(crate) const DYNAMIC_MAX_LEVEL: u8 = u8::MAX - 1;
+/// Highest valid numeric log level accepted by parsers and human-readable deserializers (`253`).
+pub(crate) const MAX_NUMERIC_LOG_LEVEL: u8 = DYNAMIC_MAX_LEVEL - 1;
+const _: () = assert!(DYNAMIC_MAX_LEVEL != LoggerLevel::Off.as_u8());
+const _: () = assert!(MAX_NUMERIC_LOG_LEVEL < DYNAMIC_MAX_LEVEL);
+const _: () = assert!(MAX_NUMERIC_LOG_LEVEL != LoggerLevel::Off.as_u8());
+
 /// Returns the higher (more verbose) of two `u8` log level thresholds, treating
 /// [`LoggerLevel::Off`] (`u8::MAX`) as lower than every enabled level.
 #[inline]
@@ -90,7 +98,7 @@ impl std::str::FromStr for LoggerLevel {
     }
 }
 
-/// Parses a string log level name (`off`, `error`, `warn`, `info`, `debug`) or numeric integer string into `u8`.
+/// Parses a string log level name (`off`, `error`, `warn`, `info`, `debug`) or numeric integer string (`0..=253`) into `u8`.
 pub fn parse_log_level(value: &str) -> Option<u8> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -99,7 +107,10 @@ pub fn parse_log_level(value: &str) -> Option<u8> {
     if let Some(level) = LoggerLevel::parse(trimmed) {
         return Some(level.as_u8());
     }
-    trimmed.parse::<u8>().ok()
+    trimmed
+        .parse::<u8>()
+        .ok()
+        .filter(|&level| level <= MAX_NUMERIC_LOG_LEVEL)
 }
 
 /// Looks up `name` in `lookup` by exact match first, then walks backwards over
