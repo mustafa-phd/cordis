@@ -7,11 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+wasm-host = ["dep:cordis-package-wasm"]
+
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 cordis-spec = { path = "../cordis-spec" }
-cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 futures-util = { workspace = true }
 postcard = { workspace = true }
 saphyr-parser = { workspace = true }
@@ -19,6 +22,7 @@ serde = { workspace = true, features = ["std"] }
 url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 
 [dev-dependencies]

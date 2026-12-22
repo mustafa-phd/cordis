@@ -450,7 +450,7 @@ async fn include_resolves_overlay_env_placeholders_and_aborts_on_missing_var() {
     include.dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn include_prevalidates_wasm_path_resolved_from_env_placeholder() {
     use cordis_fs::LocalFs;

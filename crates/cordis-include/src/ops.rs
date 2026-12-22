@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::engine::ConfigEngine;
 use crate::error::IncludeError;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use crate::host::WasmPluginTable;
 use crate::host::{self, ActiveIsolateMap, ComponentMap, NativeSpecHost, WasmExprEvaluator};
 use crate::io::interpolate_changes;
@@ -45,7 +45,7 @@ impl Include {
         components: ComponentMap,
         expr_evaluator: Option<WasmExprEvaluator>,
     ) -> Result<Self, IncludeError> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         {
             Self::start_internal(
                 ctx,
@@ -58,7 +58,7 @@ impl Include {
             )
             .await
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
         {
             Self::start_internal(ctx, fs, config, components, expr_evaluator).await
         }
@@ -66,7 +66,7 @@ impl Include {
 
     /// Start a new [`Include`] instance with an explicit [`cordis_package_wasm::WasmPluginLoader`]
     /// and optional WASM `!!js` expression evaluator.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub async fn start_with_wasm_loader(
         ctx: Context,
         fs: Fs,
@@ -90,7 +90,7 @@ impl Include {
     /// Start a new [`Include`] instance configured with a host
     /// [`cordis_package_wasm::WasmResourceProfile`] shared across manifest validation and lazy
     /// [`cordis_package_wasm::WasmPluginLoader`] startup.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub async fn start_with_wasm_profile(
         ctx: Context,
         fs: Fs,
@@ -117,10 +117,11 @@ impl Include {
         config: IncludeConfig,
         components: ComponentMap,
         expr_evaluator: Option<WasmExprEvaluator>,
-        #[cfg(not(target_arch = "wasm32"))] wasm_loader: Option<
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))] wasm_loader: Option<
             cordis_package_wasm::WasmPluginLoader,
         >,
-        #[cfg(not(target_arch = "wasm32"))] wasm_profile: cordis_package_wasm::WasmResourceProfile,
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+        wasm_profile: cordis_package_wasm::WasmResourceProfile,
     ) -> Result<Self, IncludeError> {
         let url = fs.resolve(PathInput::from(config.path.as_str()))?;
         let format = ConfigFormat::from_url(&url)?;
@@ -137,23 +138,23 @@ impl Include {
                     st.handle_spec_commit(id, next);
                 }
             });
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         let wasm_plugins = WasmPluginTable::new();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         let base_dir = (url.scheme() == "file")
             .then(|| url.to_file_path().ok())
             .flatten()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         let wasm_loader = match (wasm_loader, base_dir.as_ref()) {
             (Some(loader), Some(dir)) if loader.module_root().is_none() => {
                 Some(loader.with_module_root(dir.clone()))
             }
             (loader, _) => loader,
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         let validated_wasm_batch = host::new_shared_validated_wasm_batch();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         let spawner = host::build_spec_spawner_with_wasm_and_isolates(
             components.clone(),
             wasm_loader.clone(),
@@ -165,7 +166,7 @@ impl Include {
             Arc::clone(&global_realms),
             Some(Arc::clone(&on_commit)),
         );
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
         let spawner = host::build_spec_spawner_with_isolates(
             components.clone(),
             Arc::clone(&active_isolates),
@@ -174,7 +175,7 @@ impl Include {
         );
         let group = crate::group::Group::new(ctx.clone(), spawner).with_on_commit(on_commit);
         let mut host = NativeSpecHost::new(group, components).with_active_isolates(active_isolates);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         {
             host = host
                 .with_wasm_profile(wasm_profile)
@@ -335,7 +336,7 @@ impl Include {
 
     /// Returns the active [`WasmPluginTable`] recording all declarative `.wasm` plugins
     /// spawned by this [`Include`] instance.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn wasm_plugins(&self) -> WasmPluginTable {
         lock(&self.state.inner).host.wasm_plugins().clone()
     }

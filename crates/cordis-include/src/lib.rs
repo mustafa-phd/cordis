@@ -33,7 +33,7 @@ pub use host::{
     ActiveIsolateMap, ComponentMap, NativeSpecHost, WasmExprEvaluator, build_spec_spawner,
     decl_wasm_manifest_schema, is_native_dynamic_library, is_wasm_specifier,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 pub use host::{
     ActiveWasmPlugin, WasmPluginTable, build_spec_spawner_with_wasm,
     build_spec_spawner_with_wasm_profile, parse_decl_wasm_manifest, validate_decl_wasm_config,

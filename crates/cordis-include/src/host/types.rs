@@ -62,14 +62,33 @@ impl ComponentMap {
     }
 }
 
+const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] = &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
+
+#[inline]
+fn strip_query_and_fragment(path: &str) -> &str {
+    let without_frag = path.split('#').next().unwrap_or(path);
+    without_frag.split('?').next().unwrap_or(without_frag)
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let suf = suffix.as_bytes();
+    hay.len() >= suf.len() && hay[hay.len() - suf.len()..].eq_ignore_ascii_case(suf)
+}
+
 /// Returns whether `specifier` refers to a disallowed native dynamic library.
 pub fn is_native_dynamic_library(specifier: &str) -> bool {
-    cordis_package_wasm::is_forbidden_native_extension(specifier)
+    let clean = strip_query_and_fragment(specifier).trim();
+    FORBIDDEN_NATIVE_EXTENSIONS
+        .iter()
+        .any(|ext| ends_with_ignore_ascii_case(clean, ext))
 }
 
 /// Returns whether `specifier` refers to a WebAssembly module.
 pub fn is_wasm_specifier(specifier: &str) -> bool {
-    cordis_package_wasm::is_wasm_path(specifier)
+    let clean = strip_query_and_fragment(specifier).trim();
+    ends_with_ignore_ascii_case(clean, ".wasm")
 }
 
 pub(super) fn unwrap_raw(value: &ConfigValue) -> &ConfigValue {
