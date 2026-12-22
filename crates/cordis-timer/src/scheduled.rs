@@ -63,6 +63,11 @@ impl<A: Send + 'static> Clone for Scheduled<A> {
 }
 
 impl<A: Send + 'static> Scheduled<A> {
+    #[doc(hidden)]
+    pub fn is_worker_started(&self) -> bool {
+        lock(&self.inner).worker_started
+    }
+
     pub(crate) fn new_throttle(
         scope: CancellationScope,
         delay: Duration,

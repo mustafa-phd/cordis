@@ -17,13 +17,13 @@ use crate::scope::DisposeCallback;
 use crate::{CancellationScope, OverlapPolicy, TimerError};
 
 pub(crate) const NO_NEXT_RUN: i64 = i64::MIN;
-pub(crate) const WALL_CLOCK_RESYNC_THRESHOLD_MS: i64 = 1_000;
+pub const WALL_CLOCK_RESYNC_THRESHOLD_MS: i64 = 1_000;
 
 /// Computes the current cron virtual timestamp in O(1) from monotonic elapsed time,
 /// re-anchoring to wall-clock `wall_ms` only when `wall_ms` jumps forward past
 /// `virtual_now_ms + WALL_CLOCK_RESYNC_THRESHOLD_MS`.
 #[inline]
-pub(crate) fn resolve_cron_now_ms(
+pub fn resolve_cron_now_ms(
     anchor_instant: &mut Instant,
     virtual_base_ms: &mut i64,
     now_instant: Instant,
@@ -50,13 +50,13 @@ pub(crate) fn current_utc_ms() -> i64 {
 }
 
 /// RAII guard that releases an `AtomicBool` in-flight flag on normal completion, panic, or abort.
-pub(crate) struct InFlightGuard {
+pub struct InFlightGuard {
     in_flight: Arc<AtomicBool>,
 }
 
 impl InFlightGuard {
     #[inline]
-    pub(crate) fn try_acquire(in_flight: &Arc<AtomicBool>) -> Option<Self> {
+    pub fn try_acquire(in_flight: &Arc<AtomicBool>) -> Option<Self> {
         in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
@@ -186,7 +186,7 @@ where
     join.abort_handle()
 }
 
-pub(crate) fn normalize_interval_delay(delay: Duration) -> Duration {
+pub fn normalize_interval_delay(delay: Duration) -> Duration {
     if delay.is_zero() {
         Duration::from_millis(1)
     } else {
@@ -504,80 +504,5 @@ impl TimerService {
         Fut: Future<Output = ()> + Send + 'static,
     {
         self.cron_cb(schedule, make_async_dispatcher(callback, overlap, None))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn resolve_cron_now_ms_ignores_sub_threshold_wall_clock_ticks() {
-        let initial_anchor = Instant::now();
-        let initial_base_ms = 1_700_000_000_000_i64;
-        let mut anchor = initial_anchor;
-        let mut base_ms = initial_base_ms;
-
-        // 1ms and exact-threshold (1000ms) wall-clock ticks must not shift the anchor.
-        let now_1ms = resolve_cron_now_ms(
-            &mut anchor,
-            &mut base_ms,
-            initial_anchor,
-            initial_base_ms + 1,
-        );
-        assert_eq!(now_1ms, initial_base_ms);
-        assert_eq!(anchor, initial_anchor);
-        assert_eq!(base_ms, initial_base_ms);
-
-        let now_threshold = resolve_cron_now_ms(
-            &mut anchor,
-            &mut base_ms,
-            initial_anchor,
-            initial_base_ms + WALL_CLOCK_RESYNC_THRESHOLD_MS,
-        );
-        assert_eq!(now_threshold, initial_base_ms);
-        assert_eq!(anchor, initial_anchor);
-        assert_eq!(base_ms, initial_base_ms);
-
-        // Monotonic elapsed time advances virtual_now_ms even when wall clock barely moves.
-        tokio::time::advance(Duration::from_millis(750)).await;
-        let advanced = Instant::now();
-        let now_after_advance =
-            resolve_cron_now_ms(&mut anchor, &mut base_ms, advanced, initial_base_ms + 5);
-        assert_eq!(now_after_advance, initial_base_ms + 750);
-        assert_eq!(anchor, initial_anchor);
-        assert_eq!(base_ms, initial_base_ms);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn resolve_cron_now_ms_resyncs_on_forward_wall_jump_above_threshold() {
-        let initial_anchor = Instant::now();
-        let mut anchor = initial_anchor;
-        let mut base_ms = 1_700_000_000_000_i64;
-
-        tokio::time::advance(Duration::from_millis(500)).await;
-        let after_500 = Instant::now();
-        let jumped_wall_ms = base_ms + 500 + WALL_CLOCK_RESYNC_THRESHOLD_MS + 1;
-
-        let resolved = resolve_cron_now_ms(&mut anchor, &mut base_ms, after_500, jumped_wall_ms);
-        assert_eq!(resolved, jumped_wall_ms);
-        assert_eq!(anchor, after_500);
-        assert_eq!(base_ms, jumped_wall_ms);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn resolve_cron_now_ms_stays_monotonic_on_backward_wall_clock_step() {
-        let initial_anchor = Instant::now();
-        let mut anchor = initial_anchor;
-        let mut base_ms = 1_700_000_000_000_i64;
-
-        tokio::time::advance(Duration::from_millis(400)).await;
-        let after_400 = Instant::now();
-        let backward_wall_ms = base_ms - 60_000;
-
-        let resolved = resolve_cron_now_ms(&mut anchor, &mut base_ms, after_400, backward_wall_ms);
-        assert_eq!(resolved, 1_700_000_000_400);
-        assert_eq!(anchor, initial_anchor);
-        assert_eq!(base_ms, 1_700_000_000_000);
     }
 }

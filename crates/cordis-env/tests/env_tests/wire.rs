@@ -5,8 +5,8 @@ use cordis_env::{
     EnvSchema, EnvValidationIssue, EnvValueType, ExpandEnvRequest, LoadEnvRequest, LoadedEnv,
     ParseDotenvRequest, ParsedDotenv, ResolveEnvFilesRequest, ValidateEnvRequest,
     ValidateEnvResponse, expand_env_bytes, from_loaded, from_map, load_env_bytes,
-    parse_dotenv_bytes, parse_dotenv_with_diagnostics_bytes, resolve_env_files_bytes,
-    validate_env_bytes,
+    parse_dotenv_bytes, parse_dotenv_with_diagnostics_bytes, render_dotenv_example_bytes,
+    resolve_env_files_bytes, validate_env_bytes,
 };
 
 #[test]
@@ -448,4 +448,56 @@ fn postcard_wire_preserves_schema_secret_keys_and_deterministic_bytes() {
         !loaded_err.contains("not-a-pin-987654"),
         "CUSTOM_PIN leaked in from_loaded error: {loaded_err}"
     );
+}
+
+#[test]
+fn render_dotenv_example_bytes_round_trip() {
+    let schema = EnvSchema {
+        fields: BTreeMap::from([
+            (
+                "API_SECRET".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::String,
+                    required: true,
+                    default: Some("do-not-leak".into()),
+                    example: Some("also-do-not-leak".into()),
+                    description: Some("API signing secret".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "PORT".into(),
+                EnvFieldSchema {
+                    value_type: EnvValueType::Int,
+                    required: true,
+                    default: Some("8080".into()),
+                    example: Some("3000".into()),
+                    description: Some("Server port".into()),
+                    ..Default::default()
+                },
+            ),
+        ]),
+    };
+
+    let request_bytes = postcard::to_allocvec(&schema).unwrap();
+    let response_bytes = render_dotenv_example_bytes(&request_bytes).unwrap();
+    let rendered: String = postcard::from_bytes(&response_bytes).unwrap();
+
+    assert_eq!(rendered, schema.render_dotenv_example());
+    assert!(rendered.contains("PORT=3000\n"));
+    assert!(rendered.contains("API_SECRET=\n"));
+    assert!(!rendered.contains("do-not-leak"));
+}
+
+#[test]
+fn render_dotenv_example_bytes_empty_schema() {
+    let request_bytes = postcard::to_allocvec(&EnvSchema::default()).unwrap();
+    let response_bytes = render_dotenv_example_bytes(&request_bytes).unwrap();
+    let rendered: String = postcard::from_bytes(&response_bytes).unwrap();
+    assert_eq!(rendered, "");
+}
+
+#[test]
+fn render_dotenv_example_bytes_invalid_payload_returns_error() {
+    assert!(render_dotenv_example_bytes(&[0xff, 0xff]).is_err());
 }

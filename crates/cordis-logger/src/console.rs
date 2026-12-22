@@ -1,8 +1,6 @@
 mod style;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
 #[cfg(not(target_arch = "wasm32"))]
-mod writer;
+pub(crate) mod writer;
 
 use std::borrow::Cow;
 use std::io::Write;
@@ -306,7 +304,8 @@ impl ConsoleExporter {
         out
     }
 
-    fn render_pre_redacted_into(&self, message: &Message, output: &mut String) {
+    #[doc(hidden)]
+    pub fn render_pre_redacted_into(&self, message: &Message, output: &mut String) {
         if self.config.meta.format == OutputFormat::Json {
             if self.show_diff {
                 *lock(&self.last_timestamp) = Some(message.ts);
@@ -392,7 +391,8 @@ impl ConsoleExporter {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn write_owned_line_bytes(
+    #[doc(hidden)]
+    pub fn write_owned_line_bytes(
         &self,
         kind: LoggerType,
         bytes: Vec<u8>,

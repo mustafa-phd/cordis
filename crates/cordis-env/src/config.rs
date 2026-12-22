@@ -8,9 +8,6 @@
 mod de;
 mod tree;
 
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 
 use serde::de::DeserializeOwned;

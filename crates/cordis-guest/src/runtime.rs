@@ -9,8 +9,10 @@ use crate::codec::{
 };
 use crate::host;
 
-const ENCODE_SCRATCH_INITIAL_CAPACITY: usize = 256;
-const ENCODE_SCRATCH_MAX_RETAINED_CAPACITY: usize = 4 * 1024;
+#[doc(hidden)]
+pub const ENCODE_SCRATCH_INITIAL_CAPACITY: usize = 256;
+#[doc(hidden)]
+pub const ENCODE_SCRATCH_MAX_RETAINED_CAPACITY: usize = 4 * 1024;
 const DISPATCH_IDS_MAX_RETAINED_CAPACITY: usize = 512;
 
 type EventHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
@@ -189,7 +191,7 @@ mod state_cell {
         });
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn encode_scratch_capacity() -> Option<usize> {
         ENCODE_SCRATCH.with(|cell| cell.borrow().as_ref().map(Vec::capacity))
     }
@@ -406,65 +408,14 @@ pub fn run_disposers() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use crate::testing::TestHarness;
-    use alloc::vec;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn encode_scratch_capacity() -> Option<usize> {
+    state_cell::encode_scratch_capacity()
+}
 
-    #[test]
-    fn encode_scratch_shrinks_when_growing_above_4_kib() {
-        let harness = TestHarness::new();
-
-        // Initial small emit allocates and retains the scratch buffer.
-        emit("small:event", &42u32).unwrap();
-        let small_cap = state_cell::encode_scratch_capacity().expect("scratch buffer retained");
-        assert!(small_cap >= ENCODE_SCRATCH_INITIAL_CAPACITY);
-        assert!(small_cap <= ENCODE_SCRATCH_MAX_RETAINED_CAPACITY);
-
-        // Oversized (> 4 KiB) emit succeeds and shrinks the retained scratch buffer back <= 4 KiB.
-        let large_payload = vec![0xABu8; 16 * 1024];
-        emit("large:event", &large_payload).unwrap();
-        let shrunk_cap = state_cell::encode_scratch_capacity().expect("scratch buffer retained");
-        assert!(
-            shrunk_cap <= ENCODE_SCRATCH_MAX_RETAINED_CAPACITY,
-            "expected scratch capacity <= {ENCODE_SCRATCH_MAX_RETAINED_CAPACITY}, got {shrunk_cap}"
-        );
-        let emitted: Vec<Vec<u8>> = harness.emitted_events_typed("large:event").unwrap();
-        assert_eq!(emitted, vec![large_payload.clone()]);
-
-        // Same shrinkage guarantee holds for call_service.
-        harness.mock_service_typed::<Vec<u8>, usize, _>("blob", "len", |bytes| Ok(bytes.len()));
-        let len: usize = call_service("blob", "len", &large_payload).unwrap();
-        assert_eq!(len, 16 * 1024);
-        let shrunk_after_rpc =
-            state_cell::encode_scratch_capacity().expect("scratch buffer retained");
-        assert!(
-            shrunk_after_rpc <= ENCODE_SCRATCH_MAX_RETAINED_CAPACITY,
-            "expected scratch capacity <= {ENCODE_SCRATCH_MAX_RETAINED_CAPACITY}, got {shrunk_after_rpc}"
-        );
-
-        // Subsequent small emit continues to work cleanly.
-        emit("small:after", &"ok").unwrap();
-        let after: Vec<String> = harness.emitted_events_typed("small:after").unwrap();
-        assert_eq!(after, vec!["ok".to_string()]);
-    }
-
-    #[test]
-    fn dispatch_ids_scratch_restores_after_multi_handler_and_error() {
-        let harness = TestHarness::new();
-
-        on("multi", |_: ()| {}).unwrap();
-        on("multi", |_: ()| {}).unwrap();
-        harness.dispatch_event_typed("multi", &()).unwrap();
-        let cap = state_cell::with_state(|state| state.dispatch_ids_scratch.capacity());
-        assert!(cap >= 2);
-
-        on_reply::<(), (), _>("failing", |_| Err("boom".to_string())).unwrap();
-        on("failing", |_: ()| {}).unwrap();
-        let err = harness.dispatch_event_typed("failing", &()).unwrap_err();
-        assert_eq!(err, "boom");
-        let cap_after_err = state_cell::with_state(|state| state.dispatch_ids_scratch.capacity());
-        assert!(cap_after_err >= 2);
-    }
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn dispatch_ids_scratch_capacity() -> usize {
+    state_cell::with_state(|state| state.dispatch_ids_scratch.capacity())
 }

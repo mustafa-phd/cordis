@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 ///
 /// Prevents exponential concatenation chains (e.g. `V0=${V1}${V1}`) from
 /// exhausting heap memory or panicking during expansion.
-pub(super) const MAX_EXPANDED_VALUE_BYTES: usize = 1024 * 1024;
+pub const MAX_EXPANDED_VALUE_BYTES: usize = 1024 * 1024;
 
 /// Maximum recursion depth allowed while expanding nested fallbacks and
 /// referenced variable chains.

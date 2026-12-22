@@ -142,7 +142,6 @@ impl DisposerSlab {
         Some(callback)
     }
 
-    #[cfg(test)]
     fn occupied_len(&self) -> usize {
         self.slots
             .iter()
@@ -150,7 +149,6 @@ impl DisposerSlab {
             .count()
     }
 
-    #[cfg(test)]
     fn slot_count(&self) -> usize {
         self.slots.len()
     }
@@ -287,13 +285,13 @@ impl CancellationScope {
         callbacks.run_all_lifo();
     }
 
-    #[cfg(test)]
-    pub(crate) fn disposer_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn disposer_count(&self) -> usize {
         lock(&self.inner).callbacks.occupied_len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn slab_slot_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn slab_slot_count(&self) -> usize {
         lock(&self.inner).callbacks.slot_count()
     }
 }

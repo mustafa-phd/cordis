@@ -120,18 +120,20 @@ pub struct UnregisterHeadHookResponse {
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct RenderFragmentRequestRef<'a> {
-    fragment: &'a str,
-    path: &'a str,
-    props: &'a [u8],
+pub struct RenderFragmentRequestRef<'a> {
+    pub fragment: &'a str,
+    pub path: &'a str,
+    pub props: &'a [u8],
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct RegisterHeadHookRequestRef<'a> {
-    event_name: &'a str,
-    priority: i32,
+pub struct RegisterHeadHookRequestRef<'a> {
+    pub event_name: &'a str,
+    pub priority: i32,
 }
 
 /// Renders a named SSR fragment with typed `postcard`-encoded `props`.
@@ -239,25 +241,28 @@ pub struct UnregisterSlotProviderResponse {
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct RenderTemplateRequestRef<'a> {
-    template_id: &'a str,
-    props: &'a [u8],
+pub struct RenderTemplateRequestRef<'a> {
+    pub template_id: &'a str,
+    pub props: &'a [u8],
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-enum SlotProviderSourceRef<'a> {
+pub enum SlotProviderSourceRef<'a> {
     Text(&'a str),
     Event(&'a str),
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct RegisterSlotProviderRequestRef<'a> {
-    slot_name: &'a str,
-    source: SlotProviderSourceRef<'a>,
-    priority: i32,
+pub struct RegisterSlotProviderRequestRef<'a> {
+    pub slot_name: &'a str,
+    pub source: SlotProviderSourceRef<'a>,
+    pub priority: i32,
 }
 
 #[cfg(feature = "runtime")]
@@ -338,86 +343,4 @@ pub fn unregister_slot_provider(slot_id: u64) -> Result<bool, GuestError> {
         &UnregisterSlotProviderRequest { slot_id },
     )?;
     Ok(resp.removed)
-}
-
-#[cfg(all(test, feature = "runtime"))]
-mod tests {
-    use super::*;
-    use crate::codec::encode;
-    use alloc::string::ToString;
-    use alloc::vec;
-
-    #[test]
-    fn borrowed_ssr_requests_match_owned_postcard_bytes() {
-        assert_eq!(
-            encode(&RenderFragmentRequest {
-                fragment: "hero".to_string(),
-                path: "/docs/intro".to_string(),
-                props: vec![10, 20, 30],
-            })
-            .unwrap(),
-            encode(&RenderFragmentRequestRef {
-                fragment: "hero",
-                path: "/docs/intro",
-                props: &[10, 20, 30],
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&RegisterHeadHookRequest {
-                event_name: "ssr:head".to_string(),
-                priority: -5,
-            })
-            .unwrap(),
-            encode(&RegisterHeadHookRequestRef {
-                event_name: "ssr:head",
-                priority: -5,
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&RenderTemplateRequest {
-                template_id: "layout/main".to_string(),
-                props: vec![0, 1, 2, 3],
-            })
-            .unwrap(),
-            encode(&RenderTemplateRequestRef {
-                template_id: "layout/main",
-                props: &[0, 1, 2, 3],
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&RegisterSlotProviderRequest {
-                slot_name: "sidebar".to_string(),
-                source: SlotProviderSource::Text("Hello <world>".to_string()),
-                priority: 10,
-            })
-            .unwrap(),
-            encode(&RegisterSlotProviderRequestRef {
-                slot_name: "sidebar",
-                source: SlotProviderSourceRef::Text("Hello <world>"),
-                priority: 10,
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&RegisterSlotProviderRequest {
-                slot_name: "footer".to_string(),
-                source: SlotProviderSource::Event("slot:footer".to_string()),
-                priority: 25,
-            })
-            .unwrap(),
-            encode(&RegisterSlotProviderRequestRef {
-                slot_name: "footer",
-                source: SlotProviderSourceRef::Event("slot:footer"),
-                priority: 25,
-            })
-            .unwrap(),
-        );
-    }
 }

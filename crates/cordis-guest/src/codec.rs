@@ -68,7 +68,8 @@ impl From<GuestError> for String {
     }
 }
 
-const INITIAL_ENCODE_CAPACITY: usize = 256;
+#[doc(hidden)]
+pub const INITIAL_ENCODE_CAPACITY: usize = 256;
 
 struct BoundedMutVec<'a> {
     buf: &'a mut Vec<u8>,
@@ -106,7 +107,8 @@ impl Flavor for BoundedMutVec<'_> {
 
 /// Clears `buf` and encodes `value` into it as a `postcard` binary frame, rejecting payloads
 /// larger than `max_bytes` before writing beyond the limit.
-pub(crate) fn encode_into_bounded<T: Serialize + ?Sized>(
+#[doc(hidden)]
+pub fn encode_into_bounded<T: Serialize + ?Sized>(
     value: &T,
     buf: &mut Vec<u8>,
     max_bytes: usize,
@@ -193,51 +195,4 @@ pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, GuestError> {
 /// rejecting any trailing unread bytes.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
     decode_bounded(bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec;
-
-    #[test]
-    fn encode_into_bounded_clears_buffer_and_enforces_exact_boundary() {
-        let payload = vec![0x5Au8; 15];
-        let expected = encode(&payload).unwrap();
-        assert_eq!(expected.len(), 16); // 1-byte varint length (15) + 15 bytes
-
-        // Pre-existing contents are cleared before encoding.
-        let mut buf = vec![0xFFu8; 32];
-        encode_into_bounded(&payload, &mut buf, expected.len()).unwrap();
-        assert_eq!(buf, expected);
-
-        // One byte smaller than encoded length returns PayloadTooLarge and clears buf.
-        let err = encode_into_bounded(&payload, &mut buf, expected.len() - 1).unwrap_err();
-        assert_eq!(
-            err,
-            GuestError::PayloadTooLarge {
-                size: expected.len(),
-                limit: expected.len() - 1,
-            }
-        );
-        assert!(buf.is_empty());
-
-        // Zero-byte limit permits unit `()` and rejects any non-empty payload.
-        buf.extend_from_slice(&[1, 2, 3]);
-        encode_into_bounded(&(), &mut buf, 0).unwrap();
-        assert!(buf.is_empty());
-
-        let err = encode_into_bounded(&1u8, &mut buf, 0).unwrap_err();
-        assert_eq!(err, GuestError::PayloadTooLarge { size: 1, limit: 0 });
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn encode_bounded_presizes_buffer_capacity() {
-        let large_limit = encode_bounded(&42u32, 1024).unwrap();
-        assert!(large_limit.capacity() >= INITIAL_ENCODE_CAPACITY);
-
-        let small_limit = encode_bounded(&42u32, 16).unwrap();
-        assert!(small_limit.capacity() >= 16);
-    }
 }

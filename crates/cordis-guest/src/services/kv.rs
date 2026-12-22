@@ -94,45 +94,51 @@ pub struct KvListKeysResponse {
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct KvGetRequestRef<'a> {
-    store: &'a str,
-    key: &'a str,
+pub struct KvGetRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct KvSetRequestRef<'a> {
-    store: &'a str,
-    key: &'a str,
-    value: &'a [u8],
+pub struct KvSetRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+    pub value: &'a [u8],
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct KvDeleteRequestRef<'a> {
-    store: &'a str,
-    key: &'a str,
+pub struct KvDeleteRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct KvExistsRequestRef<'a> {
-    store: &'a str,
-    key: &'a str,
+pub struct KvExistsRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct KvListKeysRequestRef<'a> {
-    store: &'a str,
+pub struct KvListKeysRequestRef<'a> {
+    pub store: &'a str,
 }
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct KvListKeysPrefixRequestRef<'a> {
-    store: &'a str,
-    prefix: &'a str,
+pub struct KvListKeysPrefixRequestRef<'a> {
+    pub store: &'a str,
+    pub prefix: &'a str,
 }
 
 /// Reads raw bytes for `key` from `store`.
@@ -212,138 +218,4 @@ pub fn list_keys_with_prefix(store: &str, prefix: &str) -> Result<Vec<String>, G
         &KvListKeysPrefixRequestRef { store, prefix },
     )?;
     Ok(resp.keys)
-}
-
-#[cfg(all(test, feature = "runtime"))]
-mod tests {
-    use super::*;
-    use crate::codec::encode;
-    use alloc::string::ToString;
-    use alloc::vec;
-
-    #[test]
-    fn borrowed_kv_requests_match_owned_postcard_bytes() {
-        assert_eq!(
-            encode(&KvGetRequest {
-                store: "default".to_string(),
-                key: "session:42".to_string(),
-            })
-            .unwrap(),
-            encode(&KvGetRequestRef {
-                store: "default",
-                key: "session:42",
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&KvSetRequest {
-                store: "cache".to_string(),
-                key: "item:1".to_string(),
-                value: vec![1, 2, 3, 255],
-            })
-            .unwrap(),
-            encode(&KvSetRequestRef {
-                store: "cache",
-                key: "item:1",
-                value: &[1, 2, 3, 255],
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&KvSetRequest {
-                store: "cache".to_string(),
-                key: "empty".to_string(),
-                value: Vec::new(),
-            })
-            .unwrap(),
-            encode(&KvSetRequestRef {
-                store: "cache",
-                key: "empty",
-                value: &[],
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&KvDeleteRequest {
-                store: "default".to_string(),
-                key: "stale".to_string(),
-            })
-            .unwrap(),
-            encode(&KvDeleteRequestRef {
-                store: "default",
-                key: "stale",
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&KvExistsRequest {
-                store: "default".to_string(),
-                key: "probe".to_string(),
-            })
-            .unwrap(),
-            encode(&KvExistsRequestRef {
-                store: "default",
-                key: "probe",
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&KvListKeysRequest {
-                store: "sessions".to_string(),
-            })
-            .unwrap(),
-            encode(&KvListKeysRequestRef { store: "sessions" }).unwrap(),
-        );
-
-        assert_eq!(
-            encode(&KvListKeysPrefixRequest {
-                store: "sessions".to_string(),
-                prefix: "session:".to_string(),
-            })
-            .unwrap(),
-            encode(&KvListKeysPrefixRequestRef {
-                store: "sessions",
-                prefix: "session:",
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            encode(&KvListKeysPrefixRequest {
-                store: "sessions".to_string(),
-                prefix: String::new(),
-            })
-            .unwrap(),
-            encode(&KvListKeysPrefixRequestRef {
-                store: "sessions",
-                prefix: "",
-            })
-            .unwrap(),
-        );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn list_keys_with_prefix_calls_list_keys_prefix_rpc() {
-        let harness = crate::testing::TestHarness::new();
-        harness.mock_service_typed::<KvListKeysPrefixRequest, KvListKeysResponse, _>(
-            SERVICE_KV,
-            "list_keys_prefix",
-            |req| {
-                assert_eq!(req.store, "default");
-                assert_eq!(req.prefix, "session:");
-                Ok(KvListKeysResponse {
-                    keys: vec!["session:1".to_string(), "session:2".to_string()],
-                })
-            },
-        );
-
-        let keys = list_keys_with_prefix("default", "session:").unwrap();
-        assert_eq!(keys, vec!["session:1".to_string(), "session:2".to_string()]);
-    }
 }

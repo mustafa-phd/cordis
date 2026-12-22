@@ -2,14 +2,15 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::value::{LogError, LogValue, LoggerType, Message};
-
-use super::engine::redact_map_compiled;
-use super::trie::{
-    ExactChildren, SMALL_EXACT_THRESHOLD, StepResult, format_usize_stack, is_numeric_index,
-    step_active,
+use cordis_logger::__internal::{
+    ActiveNodes, CompiledRedact, ExactChildren, SMALL_EXACT_THRESHOLD, StepResult,
+    format_usize_stack, is_numeric_index, redact_map_compiled, redact_message_compiled,
+    redact_value_compiled, step_active,
 };
-use super::*;
+use cordis_logger::{
+    DEFAULT_REDACT_CENSOR, DEFAULT_REDACT_MAX_DEPTH, LogError, LogValue, LoggerType, Message,
+    RedactConfig, redact_message, redact_message_postcard, redact_value, redact_value_postcard,
+};
 
 fn obj<const N: usize>(entries: [(&str, LogValue); N]) -> LogValue {
     let mut map = BTreeMap::new();

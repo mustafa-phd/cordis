@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lock::lock;
 
-pub(crate) const SCRATCH_MAX_CAPACITY: usize = 64 * 1024;
+pub const SCRATCH_MAX_CAPACITY: usize = 64 * 1024;
 
 thread_local! {
     #[cfg(target_arch = "wasm32")]
@@ -20,12 +20,12 @@ thread_local! {
 #[cfg(not(target_arch = "wasm32"))]
 const THREAD_BUFFER_POOL_LIMIT: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const THREAD_SENDER_CACHE_LIMIT: usize = 8;
+pub const THREAD_SENDER_CACHE_LIMIT: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const RECYCLER_SHRINK_THRESHOLD: usize = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+pub static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(target_arch = "wasm32"))]
 static NEXT_BUFFER_POOL_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(target_arch = "wasm32"))]
@@ -39,7 +39,7 @@ pub(crate) struct CachedSender<T> {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
-pub(crate) struct ThreadRecycler {
+pub struct ThreadRecycler {
     tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     alive: Arc<AtomicBool>,
 }
@@ -53,21 +53,33 @@ impl ThreadRecycler {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type PendingRecyclerList = Arc<Mutex<HashMap<u64, ThreadRecycler>>>;
+pub type PendingRecyclerList = Arc<Mutex<HashMap<u64, ThreadRecycler>>>;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct WorkerRecyclers {
+pub struct WorkerRecyclers {
     map: HashMap<u64, ThreadRecycler>,
     last_prune_epoch: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WorkerRecyclers {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             map: HashMap::new(),
             last_prune_epoch: RECYCLER_DROP_EPOCH.load(Ordering::Acquire),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn contains_key(&self, id: &u64) -> bool {
+        self.map.contains_key(id)
     }
 
     #[inline]
@@ -86,6 +98,13 @@ impl WorkerRecyclers {
         {
             self.map.shrink_to(self.map.len().saturating_mul(2).max(16));
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for WorkerRecyclers {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -170,7 +189,7 @@ thread_local! {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn acquire_format_buffer() -> (String, u64) {
+pub fn acquire_format_buffer() -> (String, u64) {
     BUFFER_POOL.with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             pool.acquire()
@@ -182,7 +201,7 @@ pub(crate) fn acquire_format_buffer() -> (String, u64) {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn acquire_byte_buffer() -> (Vec<u8>, u64) {
+pub fn acquire_byte_buffer() -> (Vec<u8>, u64) {
     BUFFER_POOL.with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             pool.acquire_bytes()
@@ -204,7 +223,7 @@ pub(crate) fn release_format_buffer(buf: Vec<u8>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn current_thread_recycler() -> Option<(u64, ThreadRecycler)> {
+pub fn current_thread_recycler() -> Option<(u64, ThreadRecycler)> {
     BUFFER_POOL
         .try_with(|cell| {
             cell.try_borrow().ok().map(|pool| {
@@ -223,7 +242,7 @@ pub(crate) fn current_thread_recycler() -> Option<(u64, ThreadRecycler)> {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn register_pending_recycler(
+pub fn register_pending_recycler(
     pending_recyclers: &PendingRecyclerList,
     has_pending_recyclers: &AtomicBool,
     recycler: (u64, ThreadRecycler),
@@ -234,7 +253,7 @@ pub(crate) fn register_pending_recycler(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn worker_recycle_buffer(
+pub fn worker_recycle_buffer(
     recyclers: &mut WorkerRecyclers,
     pending_recyclers: &PendingRecyclerList,
     has_pending_recyclers: &AtomicBool,
@@ -286,111 +305,4 @@ pub(crate) fn with_scratch_buf<R>(
             f(&mut fallback)
         }
     })
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use std::sync::Barrier;
-
-    #[test]
-    fn register_pending_recycler_deduplicates_by_id() {
-        let pending: PendingRecyclerList = Arc::new(Mutex::new(HashMap::new()));
-        let has_pending = AtomicBool::new(false);
-        let (id, recycler) = current_thread_recycler().expect("thread recycler");
-
-        for _ in 0..32 {
-            register_pending_recycler(&pending, &has_pending, (id, recycler.clone()));
-        }
-
-        assert!(has_pending.load(Ordering::Acquire));
-        assert_eq!(lock(&pending).len(), 1);
-        assert!(lock(&pending).contains_key(&id));
-    }
-
-    #[test]
-    fn worker_recycle_buffer_unconditionally_drains_known_recycler_id() {
-        let pending: PendingRecyclerList = Arc::new(Mutex::new(HashMap::new()));
-        let has_pending = AtomicBool::new(false);
-        let mut recyclers = WorkerRecyclers::new();
-        let (id, recycler) = current_thread_recycler().expect("thread recycler");
-
-        // Initial registration and drain.
-        register_pending_recycler(&pending, &has_pending, (id, recycler.clone()));
-        worker_recycle_buffer(&mut recyclers, &pending, &has_pending, id, Vec::new());
-        assert!(recyclers.map.contains_key(&id));
-        assert!(lock(&pending).is_empty());
-        assert!(!has_pending.load(Ordering::Acquire));
-
-        // Repeated registrations for the already-known recycler_id must still be drained.
-        for _ in 0..16 {
-            register_pending_recycler(&pending, &has_pending, (id, recycler.clone()));
-            assert_eq!(lock(&pending).len(), 1);
-            worker_recycle_buffer(&mut recyclers, &pending, &has_pending, id, Vec::new());
-            assert!(lock(&pending).is_empty());
-            assert!(!has_pending.load(Ordering::Acquire));
-        }
-    }
-
-    #[test]
-    fn worker_recycle_buffer_preserves_zero_id_early_return() {
-        let pending: PendingRecyclerList = Arc::new(Mutex::new(HashMap::new()));
-        let has_pending = AtomicBool::new(false);
-        let mut recyclers = WorkerRecyclers::new();
-        let (id, recycler) = current_thread_recycler().expect("thread recycler");
-
-        register_pending_recycler(&pending, &has_pending, (id, recycler));
-        worker_recycle_buffer(&mut recyclers, &pending, &has_pending, 0, Vec::new());
-
-        assert!(has_pending.load(Ordering::Acquire));
-        assert_eq!(lock(&pending).len(), 1);
-        assert!(recyclers.map.is_empty());
-    }
-
-    #[test]
-    fn worker_recycle_buffer_evicts_exited_threads() {
-        let pending: PendingRecyclerList = Arc::new(Mutex::new(HashMap::new()));
-        let has_pending = Arc::new(AtomicBool::new(false));
-        let mut recyclers = WorkerRecyclers::new();
-        let (live_id, live_recycler) = current_thread_recycler().expect("thread recycler");
-        register_pending_recycler(&pending, &has_pending, (live_id, live_recycler));
-
-        let thread_count = 16;
-        let registered = Arc::new(Barrier::new(thread_count + 1));
-        let allow_exit = Arc::new(Barrier::new(thread_count + 1));
-        let exited_ids = Arc::new(Mutex::new(Vec::with_capacity(thread_count)));
-
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
-            let pending = Arc::clone(&pending);
-            let has_pending = Arc::clone(&has_pending);
-            let registered = Arc::clone(&registered);
-            let allow_exit = Arc::clone(&allow_exit);
-            let exited_ids = Arc::clone(&exited_ids);
-            handles.push(std::thread::spawn(move || {
-                let (tid, recycler) = current_thread_recycler().expect("worker thread recycler");
-                register_pending_recycler(&pending, &has_pending, (tid, recycler));
-                lock(&exited_ids).push(tid);
-                registered.wait();
-                allow_exit.wait();
-            }));
-        }
-
-        registered.wait();
-        worker_recycle_buffer(&mut recyclers, &pending, &has_pending, live_id, Vec::new());
-        assert_eq!(recyclers.map.len(), thread_count + 1);
-
-        allow_exit.wait();
-        for handle in handles {
-            handle.join().expect("thread join");
-        }
-
-        // Next recycle from the surviving thread prunes all exited threads.
-        worker_recycle_buffer(&mut recyclers, &pending, &has_pending, live_id, Vec::new());
-        assert_eq!(recyclers.map.len(), 1);
-        assert!(recyclers.map.contains_key(&live_id));
-        for tid in lock(&exited_ids).iter() {
-            assert!(!recyclers.map.contains_key(tid));
-        }
-    }
 }

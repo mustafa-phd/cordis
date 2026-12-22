@@ -1,10 +1,7 @@
 mod config;
-mod engine;
+pub(crate) mod engine;
 mod error;
-mod trie;
-
-#[cfg(test)]
-mod tests;
+pub(crate) mod trie;
 
 pub use config::{DEFAULT_REDACT_CENSOR, DEFAULT_REDACT_MAX_DEPTH, RedactConfig, merge_bindings};
 pub use engine::{

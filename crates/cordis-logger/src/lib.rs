@@ -72,3 +72,24 @@ pub use value::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use value::{scope_trace_context, spawn_with_trace_context};
+
+#[doc(hidden)]
+pub mod __internal {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::console::writer::{BackgroundConsoleWriter, ConsoleStream, WorkerSink};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::file::writer::{BackgroundFileWriter, RotatingFileSink};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::pool::{
+        NEXT_WRITER_ID, PendingRecyclerList, SCRATCH_MAX_CAPACITY, THREAD_SENDER_CACHE_LIMIT,
+        ThreadRecycler, WorkerRecyclers, acquire_byte_buffer, acquire_format_buffer,
+        current_thread_recycler, register_pending_recycler, worker_recycle_buffer,
+    };
+    pub use crate::redact::engine::{
+        redact_map_compiled, redact_message_compiled, redact_value_compiled,
+    };
+    pub use crate::redact::trie::{
+        ActiveNodes, CompiledRedact, ExactChildren, RedactTrieNode, SMALL_EXACT_THRESHOLD,
+        StepResult, format_usize_stack, is_numeric_index, step_active,
+    };
+}

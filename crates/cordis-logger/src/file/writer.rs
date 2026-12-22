@@ -53,7 +53,7 @@ impl SettlementEvent {
     }
 }
 
-pub(crate) struct RotatingFileSink {
+pub struct RotatingFileSink {
     path: PathBuf,
     dir: PathBuf,
     file_name: String,
@@ -67,7 +67,7 @@ pub(crate) struct RotatingFileSink {
 }
 
 impl RotatingFileSink {
-    pub(crate) fn open(
+    pub fn open(
         path: &Path,
         rotation: RotationPolicy,
         max_files: Option<usize>,
@@ -366,7 +366,7 @@ impl BatchSettlement {
     }
 }
 
-pub(crate) struct BackgroundFileWriter {
+pub struct BackgroundFileWriter {
     id: u64,
     sender: Mutex<Option<std::sync::mpsc::SyncSender<FileWriteOp>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -379,7 +379,7 @@ pub(crate) struct BackgroundFileWriter {
 }
 
 impl BackgroundFileWriter {
-    pub(crate) fn spawn(mut sink: RotatingFileSink, capacity: usize) -> Self {
+    pub fn spawn(mut sink: RotatingFileSink, capacity: usize) -> Self {
         let id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let cap = capacity.max(1);
         let (tx, rx) = std::sync::mpsc::sync_channel::<FileWriteOp>(cap);
@@ -604,7 +604,7 @@ impl BackgroundFileWriter {
         })
     }
 
-    pub(crate) fn enqueue(
+    pub fn enqueue(
         &self,
         bytes: Vec<u8>,
         ts_ms: u64,
@@ -666,7 +666,7 @@ impl BackgroundFileWriter {
         }
     }
 
-    pub(crate) fn flush(&self) {
+    pub fn flush(&self) {
         let tx = lock(&self.sender).clone();
         if let Some(tx) = tx {
             let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
@@ -676,11 +676,11 @@ impl BackgroundFileWriter {
         }
     }
 
-    pub(crate) fn dropped_count(&self) -> u64 {
+    pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn attach_settlement(
+    pub fn attach_settlement(
         &self,
         on_resolve: Arc<dyn Fn(u64) + Send + Sync>,
         on_reject: Arc<dyn Fn(u64, LogError) + Send + Sync>,
@@ -692,12 +692,12 @@ impl BackgroundFileWriter {
         self.has_settlement.store(true, Ordering::Release);
     }
 
-    pub(crate) fn detach_settlement(&self) {
+    pub fn detach_settlement(&self) {
         self.has_settlement.store(false, Ordering::Release);
         *lock(&self.settlement) = None;
     }
 
-    pub(crate) fn shutdown_and_join(&self) {
+    pub fn shutdown_and_join(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
         let writer_id = self.id;
         let _ = FILE_SENDER_CACHE.try_with(|cell| {
@@ -715,49 +715,12 @@ impl BackgroundFileWriter {
             let _ = handle.join();
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pool::acquire_byte_buffer;
+    pub fn pending_recyclers_is_empty(&self) -> bool {
+        lock(&self.pending_recyclers).is_empty()
+    }
 
-    #[test]
-    fn repeated_tls_cache_misses_across_many_file_writers_drain_pending_recyclers() {
-        let dir = std::env::temp_dir().join(format!(
-            "cordis-logger-file-writer-cache-miss-{}",
-            NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-
-        let writer_count = THREAD_SENDER_CACHE_LIMIT + 4;
-        let mut writers = Vec::with_capacity(writer_count);
-        for i in 0..writer_count {
-            let sink =
-                RotatingFileSink::open(&dir.join(format!("w{i}.log")), RotationPolicy::None, None)
-                    .expect("open file sink");
-            writers.push(BackgroundFileWriter::spawn(sink, 64));
-        }
-
-        for round in 0..12 {
-            for writer in &writers {
-                let (mut buf, recycler_id) = acquire_byte_buffer();
-                buf.extend_from_slice(format!("round-{round}\n").as_bytes());
-                let outcome = writer.enqueue(buf, 1_700_000_000_000, 0, false, recycler_id);
-                assert!(matches!(outcome, ExportOutcome::Delivered));
-            }
-        }
-
-        for writer in &writers {
-            writer.flush();
-            assert!(
-                lock(&writer.pending_recyclers).is_empty(),
-                "pending_recyclers should be drained after flush"
-            );
-            assert!(!writer.has_pending_recyclers.load(Ordering::Acquire));
-            writer.shutdown_and_join();
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
+    pub fn has_pending_recyclers_flag(&self) -> bool {
+        self.has_pending_recyclers.load(Ordering::Acquire)
     }
 }

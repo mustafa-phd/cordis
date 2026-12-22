@@ -33,6 +33,3 @@ pub mod server;
 pub mod ssr;
 pub mod timer;
 pub mod variables;
-
-#[cfg(all(test, feature = "runtime", not(target_arch = "wasm32")))]
-mod tests;

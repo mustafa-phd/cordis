@@ -43,9 +43,6 @@ mod scheduled;
 #[cfg(not(target_arch = "wasm32"))]
 mod service;
 
-#[cfg(test)]
-mod tests;
-
 pub use scope::CancellationScope;
 pub use types::{
     ConflictPolicy, NamedTimerError, NamedTimerInfo, NamedTimerKind, OverlapPolicy, TimerConfig,
@@ -58,3 +55,13 @@ pub use interval::IntervalStream;
 pub use scheduled::Scheduled;
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{TimerHandle, TimerService};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod __internal {
+    pub use crate::interval::{IntervalState, StreamDone, TickerDropGuard};
+    pub use crate::service::{
+        InFlightGuard, WALL_CLOCK_RESYNC_THRESHOLD_MS, normalize_interval_delay,
+        resolve_cron_now_ms,
+    };
+}
