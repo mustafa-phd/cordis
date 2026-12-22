@@ -5,3 +5,4 @@ mod helpers;
 mod lifecycle;
 mod manifest_and_integrity;
 mod offlock_validation;
+mod wasi_policy;
