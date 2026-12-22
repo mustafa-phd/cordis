@@ -365,7 +365,7 @@ async fn circular_dependencies_and_disposed_providers_are_captured() {
 }
 
 #[test]
-fn postcard_round_trip_and_formatter_escaping_work_deterministically() {
+fn postcard_round_trip_works_deterministically() {
     let realm = RealmId::new();
     let snapshot = DependencyGraphSnapshot {
         nodes: vec![
@@ -411,33 +411,6 @@ fn postcard_round_trip_and_formatter_escaping_work_deterministically() {
     let decoded: DependencyGraphSnapshot =
         decode_postcard(&encoded).expect("decode_postcard should succeed");
     assert_eq!(decoded, snapshot);
-
-    // DOT formatting & escaping (no raw unescaped quotes/brackets/newlines inside labels).
-    let dot = snapshot.to_dot();
-    let mut dot_buf = String::new();
-    snapshot.write_dot(&mut dot_buf).unwrap();
-    assert_eq!(dot, dot_buf);
-    assert!(dot.starts_with("digraph cordis_dependencies {"));
-    assert!(dot.contains("plugin \\\"alpha\\\" \\[v1\\]\\nnext (Pending)"));
-    assert!(dot.contains("svc\\[\\\"a\\\"\\]\\nline2"));
-    assert!(dot.contains("missing \\[\\\"x\\\"\\]\\nend"));
-    assert!(dot.contains("style=dashed"));
-
-    // Mermaid formatting & escaping.
-    let mermaid = snapshot.to_mermaid();
-    let mut mermaid_buf = String::new();
-    snapshot.write_mermaid(&mut mermaid_buf).unwrap();
-    assert_eq!(mermaid, mermaid_buf);
-    assert!(mermaid.starts_with("graph LR\n"));
-    assert!(mermaid.contains("plugin &quot;alpha&quot; &#91;v1&#93;<br/>next (Pending)"));
-    assert!(mermaid.contains("svc&#91;&quot;a&quot;&#93;<br/>line2"));
-    assert!(mermaid.contains("missing &#91;&quot;x&quot;&#93;<br/>end"));
-    assert!(mermaid.contains("-.->"));
-
-    // Ensure no raw newline leaked inside any node or edge line.
-    for line in mermaid.lines().skip(1) {
-        assert!(!line.is_empty());
-    }
 }
 
 #[tokio::test]

@@ -95,7 +95,8 @@ pub use diagnostics::{
     builtin_plugin_schema, check_yaml_content, collect_info, export_config_json_schema,
     extract_referenced_env_vars, format_check_report, format_dependency_graph,
     format_doctor_report, format_info, format_log_level, format_resolved_config, lookup_config_key,
-    redact_config_value, run_check, run_config, run_doctor,
+    redact_config_value, run_check, run_config, run_doctor, to_dot, to_mermaid, write_dot,
+    write_mermaid,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use diagnostics::{

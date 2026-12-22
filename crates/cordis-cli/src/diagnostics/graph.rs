@@ -1,6 +1,7 @@
 use std::collections::HashSet;
+use std::fmt;
 
-use cordis_core::{Component, Context, DependencyGraphSnapshot, EffectOutput};
+use cordis_core::{Component, Context, DependencyGraphSnapshot, EffectOutput, FiberState};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_include::parse_yaml;
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,6 +18,153 @@ use crate::config::EnvLoadOptions;
 // Dependency graph export (`--graph`)
 // ---------------------------------------------------------------------------
 
+fn fiber_state_label(state: FiberState) -> &'static str {
+    match state {
+        FiberState::Pending => "Pending",
+        FiberState::Loading => "Loading",
+        FiberState::Active => "Active",
+        FiberState::Failed => "Failed",
+        FiberState::Disposed => "Disposed",
+        FiberState::Unloading => "Unloading",
+        FiberState::Updating => "Updating",
+    }
+}
+
+/// Linear-time ASCII character escaping for Graphviz DOT double-quoted labels.
+///
+/// Escapes quotes, brackets, backslashes, and control whitespace without regex
+/// or temporary string allocations.
+fn write_dot_escaped(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
+    let mut start = 0;
+    for (idx, ch) in s.char_indices() {
+        let replacement = match ch {
+            '\\' => "\\\\",
+            '"' => "\\\"",
+            '[' => "\\[",
+            ']' => "\\]",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            _ => continue,
+        };
+        if start < idx {
+            out.write_str(&s[start..idx])?;
+        }
+        out.write_str(replacement)?;
+        start = idx + ch.len_utf8();
+    }
+    if start < s.len() {
+        out.write_str(&s[start..])?;
+    }
+    Ok(())
+}
+
+/// Linear-time ASCII character escaping for Mermaid node and edge labels.
+///
+/// Escapes quotes, brackets, braces, parentheses, angle brackets, pipes, backslashes,
+/// and newlines without regex or temporary string allocations.
+fn write_mermaid_escaped(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
+    let mut start = 0;
+    for (idx, ch) in s.char_indices() {
+        let replacement = match ch {
+            '"' => "&quot;",
+            '[' => "&#91;",
+            ']' => "&#93;",
+            '(' => "&#40;",
+            ')' => "&#41;",
+            '{' => "&#123;",
+            '}' => "&#125;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '|' => "&#124;",
+            '\\' => "&#92;",
+            '\n' => "<br/>",
+            '\r' => "",
+            '\t' => " ",
+            _ => continue,
+        };
+        if start < idx {
+            out.write_str(&s[start..idx])?;
+        }
+        out.write_str(replacement)?;
+        start = idx + ch.len_utf8();
+    }
+    if start < s.len() {
+        out.write_str(&s[start..])?;
+    }
+    Ok(())
+}
+
+/// Writes a [`DependencyGraphSnapshot`] in Graphviz DOT format directly into `out`.
+pub fn write_dot(snapshot: &DependencyGraphSnapshot, out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_str("digraph cordis_dependencies {\n  rankdir=LR;\n  node [shape=box];\n")?;
+    for node in &snapshot.nodes {
+        write!(out, "  f{} [label=\"", node.fiber_id)?;
+        write_dot_escaped(out, &node.name)?;
+        writeln!(out, " ({})\"];", fiber_state_label(node.state))?;
+    }
+    for (idx, edge) in snapshot.edges.iter().enumerate() {
+        if let Some(target) = edge.to_fiber_id {
+            write!(out, "  f{} -> f{} [label=\"", edge.from_fiber_id, target)?;
+            write_dot_escaped(out, &edge.service)?;
+            writeln!(out, " (r{})\"];", edge.realm_id.raw())?;
+        } else {
+            write!(out, "  missing_{idx} [label=\"")?;
+            write_dot_escaped(out, &edge.service)?;
+            writeln!(
+                out,
+                " (r{})\", style=dashed, shape=ellipse];",
+                edge.realm_id.raw()
+            )?;
+            write!(out, "  f{} -> missing_{idx} [label=\"", edge.from_fiber_id)?;
+            write_dot_escaped(out, &edge.service)?;
+            writeln!(out, " (r{})\", style=dashed];", edge.realm_id.raw())?;
+        }
+    }
+    out.write_str("}\n")
+}
+
+/// Writes a [`DependencyGraphSnapshot`] in Mermaid flowchart format directly into `out`.
+pub fn write_mermaid(snapshot: &DependencyGraphSnapshot, out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_str("graph LR\n")?;
+    for node in &snapshot.nodes {
+        write!(out, "  f{}[\"", node.fiber_id)?;
+        write_mermaid_escaped(out, &node.name)?;
+        writeln!(out, " ({})\"]", fiber_state_label(node.state))?;
+    }
+    for (idx, edge) in snapshot.edges.iter().enumerate() {
+        if let Some(target) = edge.to_fiber_id {
+            write!(out, "  f{} -->|\"", edge.from_fiber_id)?;
+            write_mermaid_escaped(out, &edge.service)?;
+            writeln!(out, " (r{})\"| f{}", edge.realm_id.raw(), target)?;
+        } else {
+            write!(out, "  missing_{idx}([\"")?;
+            write_mermaid_escaped(out, &edge.service)?;
+            writeln!(out, " (r{})\"])", edge.realm_id.raw())?;
+            write!(out, "  f{} -.->|\"", edge.from_fiber_id)?;
+            write_mermaid_escaped(out, &edge.service)?;
+            writeln!(out, " (r{})\"| missing_{idx}", edge.realm_id.raw())?;
+        }
+    }
+    Ok(())
+}
+
+/// Renders a [`DependencyGraphSnapshot`] as a Graphviz DOT string.
+pub fn to_dot(snapshot: &DependencyGraphSnapshot) -> String {
+    let cap = 64 + snapshot.nodes.len() * 48 + snapshot.edges.len() * 72;
+    let mut out = String::with_capacity(cap);
+    let _ = write_dot(snapshot, &mut out);
+    out
+}
+
+/// Renders a [`DependencyGraphSnapshot`] as a Mermaid flowchart string.
+pub fn to_mermaid(snapshot: &DependencyGraphSnapshot) -> String {
+    let cap = 16 + snapshot.nodes.len() * 40 + snapshot.edges.len() * 64;
+    let mut out = String::with_capacity(cap);
+    let _ = write_mermaid(snapshot, &mut out);
+    out
+}
+
 /// Rendered dependency graph output produced by `--graph`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphOutput {
@@ -28,7 +176,7 @@ pub enum GraphOutput {
 
 /// Formats a [`DependencyGraphSnapshot`] according to the requested [`GraphFormat`].
 ///
-/// - `dot` and `mermaid` delegate to `cordis-core`'s pure zero-regex formatters.
+/// - `dot` and `mermaid` render directly via pure zero-regex formatters.
 /// - `json` serializes using `sonic-rs` (on non-wasm32 targets).
 /// - `postcard` encodes using [`cordis_core::encode_postcard`].
 pub fn format_dependency_graph(
@@ -36,8 +184,8 @@ pub fn format_dependency_graph(
     format: GraphFormat,
 ) -> Result<GraphOutput, String> {
     match format {
-        GraphFormat::Dot => Ok(GraphOutput::Text(snapshot.to_dot())),
-        GraphFormat::Mermaid => Ok(GraphOutput::Text(snapshot.to_mermaid())),
+        GraphFormat::Dot => Ok(GraphOutput::Text(to_dot(snapshot))),
+        GraphFormat::Mermaid => Ok(GraphOutput::Text(to_mermaid(snapshot))),
         GraphFormat::Json => {
             #[cfg(not(target_arch = "wasm32"))]
             {
