@@ -13,7 +13,7 @@ pub use session::{WatchSession, start_watch, watch_path};
 
 #[doc(hidden)]
 pub mod __test_support {
-    pub use super::debounce::{DebounceQueue, run_event_loop};
+    pub use super::debounce::{DebounceQueue, run_async_event_loop, run_event_loop};
     pub use super::error::{compile_filter, passes_filter, policy_permits_path};
     pub use super::processor::{EventProcessor, WatchMsg};
     pub use super::registry::{OsWatcher, WatchRegistry, register_dir_tree, unwatch_dir_tree};
