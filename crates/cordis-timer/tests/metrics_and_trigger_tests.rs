@@ -41,7 +41,8 @@ mod native_metrics_and_trigger_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use cordis_timer::{CancellationScope, ConflictPolicy, OverlapPolicy, TimerService};
+    use cordis_core::Context;
+    use cordis_timer::{ConflictPolicy, OverlapPolicy, TimerService};
     use tokio::sync::Notify;
 
     async fn advance_and_settle(ms: u64) {
@@ -60,8 +61,8 @@ mod native_metrics_and_trigger_tests {
 
     #[tokio::test(start_paused = true)]
     async fn async_named_timer_tracks_last_run_run_count_skipped_count_and_running() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let gate = Arc::new(Notify::new());
         let g = Arc::clone(&gate);
@@ -141,8 +142,8 @@ mod native_metrics_and_trigger_tests {
 
     #[tokio::test(start_paused = true)]
     async fn async_named_timer_running_recovers_after_panic_and_handles_concurrent_allow() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         // 1. Panic recovery resets `running` to false via ActiveRunGuard.
         let should_panic = Arc::new(AtomicBool::new(true));
@@ -210,8 +211,8 @@ mod native_metrics_and_trigger_tests {
 
     #[tokio::test(start_paused = true)]
     async fn trigger_named_timer_works_for_cron_interval_and_paused_without_unpausing() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         // Missing timer returns false.
         assert!(!timer.trigger_named_timer("does-not-exist"));
@@ -273,8 +274,8 @@ mod native_metrics_and_trigger_tests {
 
     #[tokio::test(start_paused = true)]
     async fn trigger_named_timer_oneshot_timeout_fires_once_and_cleans_up() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope.clone());
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let hits = Arc::new(AtomicUsize::new(0));
         let h = Arc::clone(&hits);
@@ -308,8 +309,8 @@ mod native_metrics_and_trigger_tests {
 
     #[tokio::test(start_paused = true)]
     async fn trigger_named_timer_on_disposed_service_returns_false() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope.clone());
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let hits = Arc::new(AtomicUsize::new(0));
         let h = Arc::clone(&hits);
@@ -324,15 +325,15 @@ mod native_metrics_and_trigger_tests {
             )
             .unwrap();
 
-        scope.dispose();
+        ctx.fiber().dispose().await.unwrap();
         assert!(!timer.trigger_named_timer("job"));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn trigger_named_timer_allows_reentrant_get_and_cancel_without_deadlock() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let observed_running = Arc::new(AtomicBool::new(false));
         let observed_run_count = Arc::new(AtomicUsize::new(0));

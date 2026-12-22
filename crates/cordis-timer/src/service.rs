@@ -1,20 +1,22 @@
 use std::future::{Future, poll_fn};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
+use cordis_core::lock::lock;
+use cordis_core::{Context, Scoped, Service};
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::cron::{CronSchedule, system_time_to_unix_millis};
 use crate::interval::IntervalStream;
-use crate::lock::lock;
 use crate::registry::{NamedTimerMetrics, NamedTimerRegistry};
 use crate::scheduled::Scheduled;
-use crate::scope::DisposeCallback;
-use crate::{CancellationScope, OverlapPolicy, TimerError};
+use crate::scope::{DisposeCallback, TimerScope, TimerSubscription};
+use crate::{OverlapPolicy, TimerError};
 
 pub(crate) const NO_NEXT_RUN: i64 = i64::MIN;
 pub const WALL_CLOCK_RESYNC_THRESHOLD_MS: i64 = 1_000;
@@ -116,7 +118,7 @@ where
 }
 
 pub(crate) fn spawn_cron_task<F>(
-    scope: CancellationScope,
+    scope: TimerScope,
     schedule: CronSchedule,
     start_utc_ms: i64,
     next_run_atom: Option<Arc<AtomicI64>>,
@@ -239,28 +241,48 @@ impl TimerHandle {
     }
 }
 
-struct TimeoutDisposerState {
+struct TimeoutSubscriptionState {
     completed: bool,
-    disposer_id: Option<u64>,
+    subscription: Option<TimerSubscription>,
 }
 
-/// Scoped timer service backed by `tokio::time` with an O(1) named timer registry.
+/// Fiber-scoped timer service backed by `tokio::time` with an O(1) named timer registry.
 #[derive(Clone)]
 pub struct TimerService {
-    pub(crate) scope: CancellationScope,
+    pub(crate) scope: TimerScope,
     pub(crate) registry: Arc<Mutex<NamedTimerRegistry>>,
 }
 
+impl Service for TimerService {
+    const NAME: &'static str = "std:timer";
+    type Metadata = ();
+}
+
 impl TimerService {
-    pub fn new(scope: CancellationScope) -> Self {
+    /// Creates a [`TimerService`] bound to `ctx`'s [`cordis_core::Fiber`] abort signal.
+    pub fn for_context(ctx: &Context) -> Self {
         Self {
-            scope,
+            scope: TimerScope::from_context(ctx),
             registry: Arc::new(Mutex::new(NamedTimerRegistry::default())),
         }
     }
 
-    pub fn scope(&self) -> &CancellationScope {
-        &self.scope
+    /// Derives a caller-scoped [`TimerService`] from a resolved [`Scoped<TimerService>`] handle.
+    ///
+    /// Every timer created through the returned handle automatically binds to both
+    /// `scoped.use_site()` (caller fiber) and `scoped.def_site()` (provider fiber) while sharing
+    /// the provider's O(1) named timer registry.
+    pub fn from_scoped(scoped: &Scoped<TimerService>) -> Self {
+        Self {
+            scope: TimerScope::from_scoped(scoped),
+            registry: Arc::clone(&scoped.inner().registry),
+        }
+    }
+
+    /// Returns `true` if the owning fiber (or provider fiber for a scoped handle) has been disposed.
+    #[inline]
+    pub fn is_disposed(&self) -> bool {
+        self.scope.is_disposed()
     }
 
     /// Invoke `callback` once after `delay`, returning a [`TimerHandle`] that cancels it.
@@ -277,23 +299,21 @@ impl TimerService {
         let cb_task = Arc::clone(&cb);
         let paused = Arc::new(AtomicBool::new(false));
         let paused_task = Arc::clone(&paused);
-        let disposer_state = Arc::new(Mutex::new(TimeoutDisposerState {
+        let sub_state = Arc::new(Mutex::new(TimeoutSubscriptionState {
             completed: false,
-            disposer_id: None,
+            subscription: None,
         }));
-        let disposer_state_task = Arc::clone(&disposer_state);
+        let sub_state_task = Arc::clone(&sub_state);
 
         let deadline = Instant::now() + delay;
         let join = tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
-            let id = {
-                let mut state = lock(&disposer_state_task);
+            let sub = {
+                let mut state = lock(&sub_state_task);
                 state.completed = true;
-                state.disposer_id.take()
+                state.subscription.take()
             };
-            if let Some(id) = id {
-                scope.remove_disposer(id);
-            }
+            drop(sub);
             if scope.is_disposed() || paused_task.load(Ordering::Acquire) {
                 return;
             }
@@ -305,58 +325,52 @@ impl TimerService {
         let abort = join.abort_handle();
         let abort_scope = abort.clone();
         let cb_scope = Arc::clone(&cb);
-        let id = self.scope.on_dispose(move || {
+        let subscription = self.scope.on_abort(move || {
             abort_scope.abort();
             lock(&cb_scope).take();
         });
-        if let Some(id) = id {
-            let already_completed = {
-                let mut state = lock(&disposer_state);
+        if let Some(sub) = subscription {
+            let drop_sub = {
+                let mut state = lock(&sub_state);
                 if state.completed {
-                    true
+                    Some(sub)
                 } else {
-                    state.disposer_id = Some(id);
-                    false
+                    state.subscription = Some(sub);
+                    None
                 }
             };
-            if already_completed {
-                self.scope.remove_disposer(id);
-            }
+            drop(drop_sub);
         }
 
-        let scope_handle = self.scope.clone();
-        let disposer_state_handle = Arc::clone(&disposer_state);
+        let sub_state_handle = Arc::clone(&sub_state);
         TimerHandle::with_pause(paused, move || {
             abort.abort();
             lock(&cb).take();
-            let id = {
-                let mut state = lock(&disposer_state_handle);
+            let sub = {
+                let mut state = lock(&sub_state_handle);
                 state.completed = true;
-                state.disposer_id.take()
+                state.subscription.take()
             };
-            if let Some(id) = id {
-                scope_handle.remove_disposer(id);
-            }
+            drop(sub);
         })
     }
 
-    /// Resolve after `delay`, returning `Err(TimerError::Disposed)` if the scope is disposed first.
+    /// Resolve after `delay`, returning `Err(TimerError::Disposed)` if the owning fiber is disposed first.
     pub async fn timeout(&self, delay: Duration) -> Result<(), TimerError> {
         if self.scope.is_disposed() {
             return Err(TimerError::Disposed);
         }
 
-        let deadline = Instant::now() + delay;
-        let mut notified = pin!(self.scope.notify.notified());
-        notified.as_mut().enable();
-
-        if self.scope.is_disposed() {
+        let (tx, mut rx) = oneshot::channel::<()>();
+        let Some(_sub) = self.scope.on_abort(move || {
+            let _ = tx.send(());
+        }) else {
             return Err(TimerError::Disposed);
-        }
+        };
 
-        let mut sleep = pin!(tokio::time::sleep_until(deadline));
+        let mut sleep = pin!(tokio::time::sleep_until(Instant::now() + delay));
         let result = poll_fn(|cx| {
-            if notified.as_mut().poll(cx).is_ready() {
+            if Pin::new(&mut rx).poll(cx).is_ready() {
                 return Poll::Ready(Err(TimerError::Disposed));
             }
             if sleep.as_mut().poll(cx).is_ready() {
@@ -403,16 +417,13 @@ impl TimerService {
 
         let abort = join.abort_handle();
         let abort_scope = abort.clone();
-        let disposer_id = self.scope.on_dispose(move || {
+        let subscription = self.scope.on_abort(move || {
             abort_scope.abort();
         });
 
-        let scope_handle = self.scope.clone();
         TimerHandle::with_pause(paused, move || {
             abort.abort();
-            if let Some(id) = disposer_id {
-                scope_handle.remove_disposer(id);
-            }
+            drop(subscription);
         })
     }
 
@@ -478,16 +489,13 @@ impl TimerService {
             callback,
         );
         let abort_scope = abort.clone();
-        let disposer_id = self.scope.on_dispose(move || {
+        let subscription = self.scope.on_abort(move || {
             abort_scope.abort();
         });
 
-        let scope_handle = self.scope.clone();
         TimerHandle::with_pause(paused, move || {
             abort.abort();
-            if let Some(id) = disposer_id {
-                scope_handle.remove_disposer(id);
-            }
+            drop(subscription);
         })
     }
 

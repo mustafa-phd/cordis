@@ -614,6 +614,7 @@ dependencies = [
 name = "cordis-timer"
 version = "0.1.0"
 dependencies = [
+ "cordis-core",
  "postcard",
  "serde",
  "tokio",

@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
+use cordis_core::lock::lock;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::CancellationScope;
-use crate::lock::lock;
+use crate::scope::{TimerScope, TimerSubscription};
 
 #[derive(Clone, Copy)]
 enum ScheduleKind {
@@ -25,7 +25,7 @@ pub(crate) struct ScheduledInner<A> {
     pub(crate) worker_started: bool,
     last_call: Option<Instant>,
     generation: u64,
-    disposer_id: Option<u64>,
+    subscription: Option<TimerSubscription>,
 }
 
 struct WorkerExitGuard<A> {
@@ -39,9 +39,9 @@ impl<A> Drop for WorkerExitGuard<A> {
     }
 }
 
-/// Throttled or debounced callable handle with automatic scope cleanup and manual `dispose()`.
+/// Throttled or debounced callable handle with automatic fiber cleanup and manual `dispose()`.
 pub struct Scheduled<A: Send + 'static> {
-    scope: CancellationScope,
+    scope: TimerScope,
     kind: ScheduleKind,
     callback: Arc<dyn Fn(A) + Send + Sync>,
     pub(crate) inner: Arc<Mutex<ScheduledInner<A>>>,
@@ -69,7 +69,7 @@ impl<A: Send + 'static> Scheduled<A> {
     }
 
     pub(crate) fn new_throttle(
-        scope: CancellationScope,
+        scope: TimerScope,
         delay: Duration,
         no_trailing: bool,
         callback: Arc<dyn Fn(A) + Send + Sync>,
@@ -82,7 +82,7 @@ impl<A: Send + 'static> Scheduled<A> {
     }
 
     pub(crate) fn new_debounce(
-        scope: CancellationScope,
+        scope: TimerScope,
         delay: Duration,
         callback: Arc<dyn Fn(A) + Send + Sync>,
     ) -> Self {
@@ -90,7 +90,7 @@ impl<A: Send + 'static> Scheduled<A> {
     }
 
     fn create(
-        scope: CancellationScope,
+        scope: TimerScope,
         kind: ScheduleKind,
         callback: Arc<dyn Fn(A) + Send + Sync>,
     ) -> Self {
@@ -105,13 +105,13 @@ impl<A: Send + 'static> Scheduled<A> {
             worker_started: false,
             last_call: None,
             generation: 0,
-            disposer_id: None,
+            subscription: None,
         }));
 
         let inner_dispose = Arc::clone(&inner);
         let disposed_flag = Arc::clone(&disposed);
         let notify_dispose = Arc::clone(&notify);
-        let disposer_id = scope.on_dispose(move || {
+        let subscription = scope.on_abort(move || {
             let dropped_args = {
                 let mut guard = lock(&inner_dispose);
                 guard.disposed = true;
@@ -123,12 +123,16 @@ impl<A: Send + 'static> Scheduled<A> {
             notify_dispose.notify_one();
             drop(dropped_args);
         });
-        if let Some(id) = disposer_id {
+        let drop_sub = {
             let mut guard = lock(&inner);
-            if !guard.disposed {
-                guard.disposer_id = Some(id);
+            if guard.disposed {
+                subscription
+            } else {
+                guard.subscription = subscription;
+                None
             }
-        }
+        };
+        drop(drop_sub);
 
         Self {
             scope,
@@ -299,18 +303,16 @@ impl<A: Send + 'static> Scheduled<A> {
 
     /// Cancels any pending invocation and prevents future invocations.
     pub fn dispose(&self) {
-        let (disposer_id, dropped_args) = {
+        let (subscription, dropped_args) = {
             let mut guard = lock(&self.inner);
             guard.disposed = true;
             self.disposed.store(true, Ordering::Release);
             guard.generation = guard.generation.wrapping_add(1);
             guard.pending_deadline = None;
-            (guard.disposer_id.take(), guard.pending_args.take())
+            (guard.subscription.take(), guard.pending_args.take())
         };
         self.notify.notify_one();
-        if let Some(id) = disposer_id {
-            self.scope.remove_disposer(id);
-        }
+        drop(subscription);
         drop(dropped_args);
     }
 }

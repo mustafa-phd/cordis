@@ -2,13 +2,14 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use cordis_core::lock::lock;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::lock::lock;
+use crate::TimerError;
+use crate::scope::{TimerScope, TimerSubscription};
 use crate::service::normalize_interval_delay;
-use crate::{CancellationScope, TimerError};
 
 #[derive(Clone)]
 pub enum StreamDone {
@@ -20,7 +21,7 @@ pub struct IntervalState {
     pub done: Option<StreamDone>,
     pub waiters: VecDeque<oneshot::Sender<Result<Option<()>, TimerError>>>,
     pub abort: Option<AbortHandle>,
-    pub disposer_id: Option<u64>,
+    pub subscription: Option<TimerSubscription>,
 }
 
 pub struct TickerDropGuard {
@@ -46,12 +47,11 @@ impl Drop for TickerDropGuard {
 /// Async interval stream mirroring `packages/timer/src/index.ts:L85-L125`.
 #[derive(Clone)]
 pub struct IntervalStream {
-    scope: CancellationScope,
     state: Arc<Mutex<IntervalState>>,
 }
 
 impl IntervalStream {
-    pub(crate) fn new(scope: CancellationScope, delay: Duration) -> Self {
+    pub(crate) fn new(scope: TimerScope, delay: Duration) -> Self {
         let state = Arc::new(Mutex::new(IntervalState {
             done: if scope.is_disposed() {
                 Some(StreamDone::Error(TimerError::Disposed))
@@ -60,7 +60,7 @@ impl IntervalStream {
             },
             waiters: VecDeque::new(),
             abort: None,
-            disposer_id: None,
+            subscription: None,
         }));
 
         if !scope.is_disposed() {
@@ -91,7 +91,7 @@ impl IntervalStream {
             lock(&state).abort = Some(abort.clone());
 
             let state_dispose = Arc::clone(&state);
-            let disposer_id = scope.on_dispose(move || {
+            let subscription = scope.on_abort(move || {
                 abort.abort();
                 let waiters = {
                     let mut guard = lock(&state_dispose);
@@ -105,10 +105,19 @@ impl IntervalStream {
                     let _ = tx.send(Err(TimerError::Disposed));
                 }
             });
-            lock(&state).disposer_id = disposer_id;
+            let drop_sub = {
+                let mut guard = lock(&state);
+                if guard.done.is_some() {
+                    subscription
+                } else {
+                    guard.subscription = subscription;
+                    None
+                }
+            };
+            drop(drop_sub);
         }
 
-        Self { scope, state }
+        Self { state }
     }
 
     /// Awaits the next tick (`Ok(Some(()))`), stream completion (`Ok(None)`), or error.
@@ -130,7 +139,7 @@ impl IntervalStream {
 
     /// Gracefully terminates the stream, resolving all pending and future reads with `Ok(None)`.
     pub fn return_stream(&self) {
-        let (waiters, abort, disposer_id) = {
+        let (waiters, abort, subscription) = {
             let mut guard = lock(&self.state);
             if guard.done.is_none() {
                 guard.done = Some(StreamDone::Returned);
@@ -138,15 +147,13 @@ impl IntervalStream {
             (
                 std::mem::take(&mut guard.waiters),
                 guard.abort.take(),
-                guard.disposer_id.take(),
+                guard.subscription.take(),
             )
         };
         if let Some(a) = abort {
             a.abort();
         }
-        if let Some(id) = disposer_id {
-            self.scope.remove_disposer(id);
-        }
+        drop(subscription);
         for tx in waiters {
             let _ = tx.send(Ok(None));
         }
@@ -155,7 +162,7 @@ impl IntervalStream {
     /// Terminates the stream with an error, rejecting all pending and future reads.
     pub fn throw_stream(&self, reason: impl Into<String>) {
         let err = TimerError::Thrown(reason.into());
-        let (waiters, abort, disposer_id) = {
+        let (waiters, abort, subscription) = {
             let mut guard = lock(&self.state);
             if guard.done.is_none() {
                 guard.done = Some(StreamDone::Error(err.clone()));
@@ -163,15 +170,13 @@ impl IntervalStream {
             (
                 std::mem::take(&mut guard.waiters),
                 guard.abort.take(),
-                guard.disposer_id.take(),
+                guard.subscription.take(),
             )
         };
         if let Some(a) = abort {
             a.abort();
         }
-        if let Some(id) = disposer_id {
-            self.scope.remove_disposer(id);
-        }
+        drop(subscription);
         for tx in waiters {
             let _ = tx.send(Err(err.clone()));
         }

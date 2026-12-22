@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Cancellation-scoped timer service for Cordis.
+//! Fiber-scoped timer service for Cordis.
 //!
 //! Port of `@cordisjs/timer`:
-//! - [`CancellationScope`] for automatic cleanup of all timers registered under a scope
+//! - Direct `cordis-core` fiber scoping via [`TimerService::for_context`],
+//!   [`TimerService::from_scoped`], and [`TimerExt`] on `Scoped<TimerService>`
 //! - [`CronSchedule`] zero-dependency bitmask cron parser and O(1) UTC next-run calculator
 //! - [`TimerService`] on native targets (`tokio::time`) providing:
 //!   - `timeout` (future) and `timeout_cb` (callback + handle)
@@ -17,23 +18,15 @@
 //!     `cancel_named_timer`, `list_named_timers`, `named_timer_count`)
 //!   - `throttle` (monotonic clock, optional `no_trailing`, re-entrant safe)
 //!   - `debounce` (re-entrant safe)
-//! - Core configuration, cron, error, metadata, and scope types compile cleanly on `wasm32-unknown-unknown`.
+//! - Core configuration, cron, error, and metadata types compile cleanly on `wasm32-unknown-unknown`.
 
 pub mod cron;
 pub use cron::{CronError, CronField, CronSchedule};
 
-mod lock {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
-
-    #[inline]
-    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-        mutex.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-mod scope;
 mod types;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod ext;
 #[cfg(not(target_arch = "wasm32"))]
 mod interval;
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,14 +34,17 @@ mod registry;
 #[cfg(not(target_arch = "wasm32"))]
 mod scheduled;
 #[cfg(not(target_arch = "wasm32"))]
+mod scope;
+#[cfg(not(target_arch = "wasm32"))]
 mod service;
 
-pub use scope::CancellationScope;
 pub use types::{
     ConflictPolicy, NamedTimerError, NamedTimerInfo, NamedTimerKind, OverlapPolicy, TimerConfig,
     TimerError,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use ext::TimerExt;
 #[cfg(not(target_arch = "wasm32"))]
 pub use interval::IntervalStream;
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,6 +56,7 @@ pub use service::{TimerHandle, TimerService};
 #[doc(hidden)]
 pub mod __internal {
     pub use crate::interval::{IntervalState, StreamDone, TickerDropGuard};
+    pub use crate::scope::TimerSubscription;
     pub use crate::service::{
         InFlightGuard, WALL_CLOCK_RESYNC_THRESHOLD_MS, normalize_interval_delay,
         resolve_cron_now_ms,

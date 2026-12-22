@@ -1,6 +1,7 @@
 use super::common;
-use cordis_core::{Context, CoreError, EventOptions, FiberOptions, FiberSnapshot, Inject};
-use cordis_timer::CancellationScope;
+use cordis_core::{
+    Component, Context, CoreError, EffectOutput, EventOptions, FiberOptions, FiberSnapshot, Inject,
+};
 use cordis_wasm_host::{
     CancelTimerRequest, CancelTimerResponse, SERVICE_TIMER, ScheduleTimerRequest,
     ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmPluginConfig, WasmPluginLoader,
@@ -14,8 +15,7 @@ use std::time::Duration;
 #[tokio::test]
 async fn timer_bridge_enforces_event_allowlist_for_empty_and_restricted_plugins() {
     let ctx = Context::new();
-    let scope = CancellationScope::new();
-    let timer_svc = Arc::new(timer_rpc_service(scope.clone(), ctx.clone()));
+    let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
     ctx.provide_named(SERVICE_TIMER, timer_svc).unwrap();
 
     let fired = Arc::new(Mutex::new(Vec::<WasmEventEnvelope>::new()));
@@ -137,14 +137,13 @@ async fn timer_bridge_enforces_event_allowlist_for_empty_and_restricted_plugins(
     }
 
     fiber_res.dispose().await.unwrap();
-    scope.dispose();
+    ctx.fiber().dispose().await.unwrap();
 }
 
 #[tokio::test]
 async fn timer_bridge_propagates_event_hops_and_terminates_recursive_timer_loop() {
     let ctx = Context::new();
-    let scope = CancellationScope::new();
-    let timer_svc = Arc::new(timer_rpc_service(scope.clone(), ctx.clone()));
+    let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
     ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc))
         .unwrap();
 
@@ -262,18 +261,13 @@ async fn timer_bridge_propagates_event_hops_and_terminates_recursive_timer_loop(
     }
 
     fiber.dispose().await.unwrap();
-    scope.dispose();
+    ctx.fiber().dispose().await.unwrap();
 }
 
 #[tokio::test]
 async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown() {
     let ctx = Context::new();
-    let scope = CancellationScope::new();
-    let timer_svc = Arc::new(timer_rpc_service_with_global_limit(
-        scope.clone(),
-        ctx.clone(),
-        100,
-    ));
+    let timer_svc = Arc::new(timer_rpc_service_with_global_limit(ctx.clone(), 100));
     ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc))
         .unwrap();
 
@@ -513,7 +507,7 @@ async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown(
     );
 
     fiber_b.dispose().await.unwrap();
-    scope.dispose();
+    ctx.fiber().dispose().await.unwrap();
 }
 
 #[tokio::test]
@@ -523,8 +517,7 @@ async fn timer_bridge_schedules_utc_and_offset_cron_and_enforces_security() {
     };
 
     let ctx = Context::new();
-    let scope = CancellationScope::new();
-    let timer_svc = Arc::new(timer_rpc_service(scope.clone(), ctx.clone()));
+    let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
     ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc))
         .unwrap();
 
@@ -731,7 +724,7 @@ async fn timer_bridge_schedules_utc_and_offset_cron_and_enforces_security() {
         "disposed plugin cron timers must not fire after fiber teardown"
     );
 
-    scope.dispose();
+    ctx.fiber().dispose().await.unwrap();
 }
 
 #[tokio::test]
@@ -743,12 +736,16 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
     };
 
     let ctx = Context::new();
-    let scope = CancellationScope::new();
-    let timer_svc = Arc::new(timer_rpc_service_with_global_limit(
-        scope.clone(),
-        ctx.clone(),
-        4,
-    ));
+    let timer_svc_slot = Arc::new(Mutex::new(None));
+    let timer_svc_slot_clone = Arc::clone(&timer_svc_slot);
+    let bridge_comp = Component::new(move |bridge_ctx| {
+        let svc = Arc::new(timer_rpc_service_with_global_limit(bridge_ctx.clone(), 4));
+        *timer_svc_slot_clone.lock().unwrap() = Some(svc);
+        Ok(EffectOutput::None)
+    });
+    let bridge_fiber = ctx.use_component(bridge_comp).unwrap();
+    assert_eq!(bridge_fiber.settle().await, FiberSnapshot::Active);
+    let timer_svc = timer_svc_slot.lock().unwrap().clone().unwrap();
     ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc))
         .unwrap();
 
@@ -1205,8 +1202,8 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
         handle_b.call_event_typed("list_named", &()).await.unwrap();
     assert!(b_list_final.timers.is_empty());
 
-    // Disposing the CancellationScope rejects subsequent schedule_cron / schedule_named calls.
-    scope.dispose();
+    // Disposing the timer bridge fiber rejects subsequent schedule_cron / schedule_named calls.
+    bridge_fiber.dispose().await.unwrap();
     let disposed_err = handle_b
         .call_event_typed::<_, ScheduleTimerResponse>(
             "schedule_named",
