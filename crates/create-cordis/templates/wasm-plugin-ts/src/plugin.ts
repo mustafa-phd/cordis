@@ -16,7 +16,7 @@ export type ConfigValue =
   | { tag: 'float-val'; val: number }
   | { tag: 'string-val'; val: string }
   | { tag: 'array-val'; val: Uint32Array }
-  | { tag: 'object-val'; val: Array<{ key: string; node: number }> };
+  | { tag: 'object-val'; val: { key: string; node: number }[] };
 
 export interface ConfigEntry {
   key: string;
