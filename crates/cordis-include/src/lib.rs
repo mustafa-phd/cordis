@@ -31,7 +31,7 @@ pub use group::{
 };
 pub use host::{
     ActiveIsolateMap, ComponentMap, NativeSpecHost, WasmExprEvaluator, build_spec_spawner,
-    is_native_dynamic_library, is_wasm_specifier,
+    decl_wasm_manifest_schema, is_native_dynamic_library, is_wasm_specifier,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
