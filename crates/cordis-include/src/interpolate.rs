@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::SourceLocation;
+use crate::provenance::{
+    PRECEDENCE_ENV_INTERPOLATION, ProvenanceMap, ProvenanceSource, ValueProvenance,
+};
 use cordis_spec::value::{ConfigValue, PathSegment};
 use serde::{Deserialize, Serialize};
 
@@ -49,19 +52,34 @@ pub fn interpolate_env_with<E: EnvLookup>(
     base: &[PathSegment],
 ) -> InterpolateEnvResponse {
     let (mut path, mut issues) = (base.to_vec(), Vec::new());
-    let value = walk(v, env, &mut path, &mut issues, 0);
+    let value = walk(v, env, &mut path, None, &mut issues, None, 0);
     InterpolateEnvResponse { value, issues }
 }
-pub(crate) fn interpolate_env_items<E: EnvLookup>(
+
+pub(crate) fn interpolate_env_items_with_provenance<E: EnvLookup>(
     items: &[ConfigValue],
     env: &E,
     base: &[PathSegment],
+    mut provenance: Option<&mut ProvenanceMap>,
 ) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
-    let r = interpolate_env_with(&ConfigValue::Array(items.to_vec()), env, base);
-    match r.value {
-        ConfigValue::Array(out) => (out, r.issues),
-        _ => (Vec::new(), r.issues),
+    let (mut path, mut issues) = (base.to_vec(), Vec::new());
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        path.push(PathSegment::Index(idx));
+        let prov_prefix = item.spec_id().map(str::to_owned);
+        let val = walk(
+            item,
+            env,
+            &mut path,
+            prov_prefix.as_deref(),
+            &mut issues,
+            provenance.as_deref_mut(),
+            1,
+        );
+        path.pop();
+        out.push(val);
     }
+    (out, issues)
 }
 
 fn push_issue(
@@ -82,7 +100,9 @@ fn walk<E: EnvLookup>(
     v: &ConfigValue,
     env: &E,
     path: &mut Vec<PathSegment>,
+    prov_path: Option<&str>,
     issues: &mut Vec<InterpolationIssue>,
+    mut provenance: Option<&mut ProvenanceMap>,
     depth: usize,
 ) -> ConfigValue {
     if depth >= MAX_INTERPOLATION_DEPTH {
@@ -105,14 +125,28 @@ fn walk<E: EnvLookup>(
                 }
                 i += 1;
             }
+            let mut used_vars = Vec::new();
             let mut interp = Interp {
                 input: s,
                 braces,
                 env,
                 path,
                 issues,
+                used_vars: provenance.is_some().then_some(&mut used_vars),
             };
-            ConfigValue::String(interp.run(0, s.len(), depth))
+            let resolved = interp.run(0, s.len(), depth);
+            if !used_vars.is_empty()
+                && let (Some(map), Some(p)) = (provenance, prov_path)
+            {
+                map.insert(
+                    p.to_owned(),
+                    ValueProvenance::new(
+                        ProvenanceSource::EnvInterpolation { vars: used_vars },
+                        PRECEDENCE_ENV_INTERPOLATION,
+                    ),
+                );
+            }
+            ConfigValue::String(resolved)
         }
         ConfigValue::Array(items) => ConfigValue::Array(
             items
@@ -120,7 +154,16 @@ fn walk<E: EnvLookup>(
                 .enumerate()
                 .map(|(idx, item)| {
                     path.push(PathSegment::Index(idx));
-                    let val = walk(item, env, path, issues, depth + 1);
+                    let child_prov = prov_path.map(|p| format!("{p}.{idx}"));
+                    let val = walk(
+                        item,
+                        env,
+                        path,
+                        child_prov.as_deref(),
+                        issues,
+                        provenance.as_deref_mut(),
+                        depth + 1,
+                    );
                     path.pop();
                     val
                 })
@@ -131,7 +174,16 @@ fn walk<E: EnvLookup>(
                 .iter()
                 .map(|(k, v)| {
                     path.push(PathSegment::Key(k.clone()));
-                    let val = walk(v, env, path, issues, depth + 1);
+                    let child_prov = prov_path.map(|p| format!("{p}.{k}"));
+                    let val = walk(
+                        v,
+                        env,
+                        path,
+                        child_prov.as_deref(),
+                        issues,
+                        provenance.as_deref_mut(),
+                        depth + 1,
+                    );
                     path.pop();
                     (k.clone(), val)
                 })
@@ -147,9 +199,18 @@ struct Interp<'a, E: EnvLookup> {
     env: &'a E,
     path: &'a [PathSegment],
     issues: &'a mut Vec<InterpolationIssue>,
+    used_vars: Option<&'a mut Vec<String>>,
 }
 
 impl<E: EnvLookup> Interp<'_, E> {
+    fn record_var(&mut self, var: &str) {
+        if let Some(vars) = self.used_vars.as_deref_mut()
+            && !vars.iter().any(|existing| existing == var)
+        {
+            vars.push(var.to_owned());
+        }
+    }
+
     fn run(&mut self, start: usize, end: usize, depth: usize) -> String {
         if depth >= MAX_INTERPOLATION_DEPTH {
             push_issue(self.issues, "", self.path, DEPTH_MSG);
@@ -193,6 +254,7 @@ impl<E: EnvLookup> Interp<'_, E> {
         match op {
             Some((pos, kind)) if is_var(&expr[..pos]) => {
                 let var = &expr[..pos];
+                self.record_var(var);
                 if let Some(v) = self.env.get_var(var).filter(|v| !v.is_empty()) {
                     return Some(v.to_owned());
                 }
@@ -214,14 +276,17 @@ impl<E: EnvLookup> Interp<'_, E> {
                     Some(String::new())
                 }
             }
-            None if is_var(expr) => match self.env.get_var(expr) {
-                Some(v) => Some(v.to_owned()),
-                None => {
-                    let msg = format!("missing environment variable {expr}");
-                    push_issue(self.issues, expr, self.path, msg);
-                    Some(String::new())
+            None if is_var(expr) => {
+                self.record_var(expr);
+                match self.env.get_var(expr) {
+                    Some(v) => Some(v.to_owned()),
+                    None => {
+                        let msg = format!("missing environment variable {expr}");
+                        push_issue(self.issues, expr, self.path, msg);
+                        Some(String::new())
+                    }
                 }
-            },
+            }
             _ => None,
         }
     }

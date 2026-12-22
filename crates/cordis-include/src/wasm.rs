@@ -272,6 +272,25 @@ pub(crate) fn validate_wasm_actions_sync(
     Ok(())
 }
 
+pub(crate) async fn prevalidate_wasm_actions_async(
+    actions: Vec<GroupAction>,
+    base_dir: Option<PathBuf>,
+    loader: Option<WasmPluginLoader>,
+    components: ComponentMap,
+) -> Result<(), HostError> {
+    if !actions
+        .iter()
+        .any(|a| matches!(a, GroupAction::Create { .. } | GroupAction::Update { .. }))
+    {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        validate_wasm_actions_sync(&actions, base_dir.as_deref(), loader.as_ref(), &components)
+    })
+    .await
+    .map_err(|e| herr("WASM_PREVALIDATE_JOIN_ERROR", e))?
+}
+
 pub(crate) fn spawn_wasm_inner_fiber(
     inner_ctx: &Context,
     decl: &ConfigValue,
