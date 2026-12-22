@@ -1369,7 +1369,7 @@ async fn wasm_http_bridge_allow_loopback_still_blocks_private_and_metadata_ips()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_logger_bridge_enforces_host_attribution_and_forwards_structured_fields() {
     use crate::harness::build_on_event_rpc_calling_wasm;
-    use cordis_logger::LogValue;
+    use cordis_logger::{LogValue, LoggerType};
     use cordis_wasm_host::{LogRpcLevel, LogRpcRequest, SERVICE_LOGGER, WasmPluginManifest};
 
     let ws = TempWorkspace::new("cli-logger-attribution");
@@ -1435,10 +1435,12 @@ async fn wasm_logger_bridge_enforces_host_attribution_and_forwards_structured_fi
         .expect("logger#log RPC with empty target should succeed");
 
     let snapshot = logger_svc.buffer_snapshot();
+    let forged_msg = LogValue::String("structured-cli-log".to_owned());
     let forged_record = snapshot
         .iter()
-        .find(|r| format!("{:?}", r.args).contains("structured-cli-log"))
+        .find(|r| r.args.as_slice() == std::slice::from_ref(&forged_msg))
         .expect("expected structured-cli-log record");
+    assert_eq!(forged_record.kind, LoggerType::Warn);
     assert_eq!(forged_record.name.as_ref(), "verified-logger-plugin");
     assert_eq!(
         forged_record.bindings.get("plugin"),
@@ -1457,10 +1459,12 @@ async fn wasm_logger_bridge_enforces_host_attribution_and_forwards_structured_fi
         Some(&LogValue::String("gold".to_owned()))
     );
 
+    let empty_msg = LogValue::String("empty-target-cli-log".to_owned());
     let empty_record = snapshot
         .iter()
-        .find(|r| format!("{:?}", r.args).contains("empty-target-cli-log"))
+        .find(|r| r.args.as_slice() == std::slice::from_ref(&empty_msg))
         .expect("expected empty-target-cli-log record");
+    assert_eq!(empty_record.kind, LoggerType::Info);
     assert_eq!(empty_record.name.as_ref(), "verified-logger-plugin");
     assert_eq!(
         empty_record.bindings.get("plugin"),
@@ -1740,7 +1744,7 @@ async fn wasm_variables_bridge_enforces_allowed_variables_with_env_map_and_proce
     );
     proc_rt.shutdown(None).await;
 
-    // 3. WasmRpcBridges exposes read-only kv_store() and variables_store() accessors.
+    // 3. WasmRpcBridges read-only accessors point to the live stores backing SERVICE_KV and SERVICE_VARIABLES.
     let direct_ctx = cordis_core::Context::new();
     let bridges = cordis_cli::builtin_registry::register_wasm_rpc_bridges(
         &direct_ctx,
@@ -1756,11 +1760,41 @@ async fn wasm_variables_bridge_enforces_allowed_variables_with_env_map_and_proce
         bridges.variables_store().get(None, "APP_STAGE").as_deref(),
         Some("staging")
     );
-    bridges
-        .kv_store()
-        .set("inspect", "k".to_owned(), b"v".to_vec())
-        .unwrap();
+    let kv_svc = direct_ctx
+        .get_named::<cordis_wasm_host::WasmRpcService>(cordis_wasm_host::SERVICE_KV)
+        .expect("SERVICE_KV should be registered on ctx");
+    kv_svc
+        .call_with_context(
+            &cordis_wasm_host::WasmRpcCallerContext::host(),
+            "set",
+            encode_postcard(&cordis_wasm_host::KvSetRequest {
+                store: "inspect".to_owned(),
+                key: "k".to_owned(),
+                value: b"v".to_vec(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("host kv#set RPC should succeed");
     assert_eq!(bridges.kv_store().get("inspect", "k"), Some(b"v".to_vec()));
+
+    bridges.variables_store().set("RUNTIME_VAR", "live");
+    let vars_svc = direct_ctx
+        .get_named::<cordis_wasm_host::WasmRpcService>(SERVICE_VARIABLES)
+        .expect("SERVICE_VARIABLES should be registered on ctx");
+    let live_bytes = vars_svc
+        .call_with_context(
+            &cordis_wasm_host::WasmRpcCallerContext::host(),
+            "get",
+            encode_postcard(&VariableGetRequest {
+                key: "RUNTIME_VAR".to_owned(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("host variables#get RPC should read live store update");
+    let live_resp: VariableGetResponse = decode_postcard(&live_bytes).unwrap();
+    assert_eq!(live_resp.value.as_deref(), Some("live"));
     bridges.dispose();
     direct_ctx.fiber().dispose().await.unwrap();
 }
