@@ -46,6 +46,16 @@ impl CidrTrie {
         !self.v4_any && self.v4_buckets.is_empty() && !self.v6_any && self.v6_buckets.is_empty()
     }
 
+    #[doc(hidden)]
+    pub fn v4_bucket_count(&self) -> usize {
+        self.v4_buckets.len()
+    }
+
+    #[doc(hidden)]
+    pub fn is_v4_any(&self) -> bool {
+        self.v4_any
+    }
+
     /// Inserts a compiled [`Cidr`] prefix into the appropriate IPv4 or IPv6 prefix bucket.
     pub fn insert(&mut self, cidr: Cidr) {
         match cidr {
@@ -183,119 +193,5 @@ impl CompiledTrustProxy {
             Self::Hops(n) => hop_index < *n,
             Self::Cidrs(trie) => trie.contains(ip),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
-
-    #[test]
-    fn cidr_trie_matches_slash_zero_v4_and_v6() {
-        let mut v4_all = CidrTrie::new();
-        v4_all.insert(Cidr::parse("0.0.0.0/0").unwrap());
-        assert!(v4_all.contains(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
-        assert!(v4_all.contains(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99))));
-        assert!(v4_all.contains(IpAddr::V6("::ffff:198.51.100.1".parse().unwrap())));
-        assert!(!v4_all.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-
-        let mut v6_all = CidrTrie::new();
-        v6_all.insert(Cidr::parse("::/0").unwrap());
-        assert!(v6_all.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(v6_all.contains(IpAddr::V6("2001:db8::1".parse().unwrap())));
-        assert!(!v6_all.contains(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
-    }
-
-    #[test]
-    fn cidr_trie_matches_host_routes_slash_32_and_128() {
-        let mut trie = CidrTrie::new();
-        trie.insert(Cidr::parse("192.0.2.42/32").unwrap());
-        trie.insert(Cidr::parse("2001:db8::dead:beef/128").unwrap());
-
-        assert!(trie.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42))));
-        assert!(!trie.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 43))));
-        assert!(!trie.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 41))));
-        assert!(trie.contains(IpAddr::V6("2001:db8::dead:beef".parse().unwrap())));
-        assert!(!trie.contains(IpAddr::V6("2001:db8::dead:beee".parse().unwrap())));
-    }
-
-    #[test]
-    fn cidr_trie_overlapping_prefixes_parity_both_orders() {
-        let specs = [
-            "10.0.0.0/8",
-            "10.20.30.0/24",
-            "10.20.30.40/32",
-            "172.16.0.0/12",
-            "192.168.1.128/25",
-            "fc00::/7",
-            "fd12:3456:789a::/48",
-            "fd12:3456:789a::1/128",
-            "2001:db8::/32",
-        ];
-        let cidrs: Vec<Cidr> = specs.iter().map(|s| Cidr::parse(s).unwrap()).collect();
-
-        let mut forward = CidrTrie::new();
-        for &c in &cidrs {
-            forward.insert(c);
-        }
-        let mut reverse = CidrTrie::new();
-        for &c in cidrs.iter().rev() {
-            reverse.insert(c);
-        }
-
-        let probes: Vec<IpAddr> = [
-            "10.0.0.1",
-            "10.20.30.40",
-            "10.20.30.41",
-            "10.255.255.255",
-            "11.0.0.1",
-            "172.15.255.255",
-            "172.16.0.1",
-            "172.31.255.254",
-            "172.32.0.1",
-            "192.168.1.127",
-            "192.168.1.128",
-            "192.168.1.255",
-            "::ffff:10.20.30.40",
-            "::ffff:192.168.1.200",
-            "::ffff:192.168.1.1",
-            "fc00::1",
-            "fd12:3456:789a::1",
-            "fd12:3456:789a::2",
-            "fe00::1",
-            "2001:db8:ffff::1",
-            "2001:db9::1",
-        ]
-        .iter()
-        .map(|s| s.parse::<IpAddr>().unwrap())
-        .collect();
-
-        for ip in probes {
-            let expected = cidrs.iter().any(|c| c.contains(ip));
-            assert_eq!(forward.contains(ip), expected, "forward mismatch for {ip}");
-            assert_eq!(reverse.contains(ip), expected, "reverse mismatch for {ip}");
-        }
-    }
-
-    #[test]
-    fn cidr_trie_prefix_buckets_collapse_slash_zero_and_deduplicate() {
-        let mut trie = CidrTrie::new();
-        trie.insert(Cidr::parse("10.0.0.0/8").unwrap());
-        trie.insert(Cidr::parse("10.1.2.0/24").unwrap());
-        trie.insert(Cidr::parse("10.1.2.3/32").unwrap());
-        assert_eq!(trie.v4_buckets.len(), 3);
-
-        // Inserting 0.0.0.0/0 enables the O(1) fast path and clears narrower IPv4 buckets.
-        trie.insert(Cidr::parse("0.0.0.0/0").unwrap());
-        assert!(trie.v4_any);
-        assert!(trie.v4_buckets.is_empty());
-        assert!(trie.contains("198.51.100.7".parse().unwrap()));
-        assert!(trie.contains("::ffff:198.51.100.7".parse().unwrap()));
-        assert!(!trie.contains("2001:db8::1".parse().unwrap()));
-
-        // Subsequent IPv4 inserts remain a no-op under v4_any.
-        trie.insert(Cidr::parse("192.0.2.0/24").unwrap());
-        assert!(trie.v4_buckets.is_empty());
     }
 }

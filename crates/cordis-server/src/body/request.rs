@@ -268,7 +268,8 @@ impl Request {
 
     /// Creates a new [`Request`] backed by a lazily initialized native [`BoxChunkStream`].
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn from_lazy_chunk_stream<F>(
+    #[doc(hidden)]
+    pub fn from_lazy_chunk_stream<F>(
         method: impl Into<String>,
         url: impl Into<String>,
         headers: Headers,
@@ -415,7 +416,7 @@ impl Request {
         }
         self.inner
             .query
-            .get_or_init(|| parse_query_string(raw))
+            .get_or_init(|| super::form::parse_form_pairs(raw))
             .as_slice()
     }
 
@@ -1003,26 +1004,19 @@ impl Request {
         let stream = self.body_stream().await?;
         Multipart::from_stream(stream, boundary, limits)
     }
-}
 
-fn parse_query_string(raw: &str) -> Vec<(String, String)> {
-    if raw.is_empty() {
-        return Vec::new();
+    #[doc(hidden)]
+    pub fn is_query_cached(&self) -> bool {
+        self.inner.query.get().is_some()
     }
-    raw.split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => (
-                crate::http_util::decode_query_component(k),
-                crate::http_util::decode_query_component(v),
-            ),
-            None => (
-                crate::http_util::decode_query_component(pair),
-                String::new(),
-            ),
-        })
-        .collect()
-}
 
-#[cfg(test)]
-mod tests;
+    #[doc(hidden)]
+    pub fn is_query_index_cached(&self) -> bool {
+        self.inner.query_index.get().is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn has_extensions_map(&self) -> bool {
+        read(&self.inner.extensions).is_some()
+    }
+}

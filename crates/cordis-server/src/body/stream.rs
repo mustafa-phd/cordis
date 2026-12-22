@@ -330,7 +330,8 @@ impl TeeBodyStream {
     /// Consumes this [`TeeBodyStream`] into a [`NativeFinalizedBody`], preserving native
     /// `ntex::util::Bytes` chunks for zero-copy handoff into `ntex` responses.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) async fn into_native_body(self) -> NativeFinalizedBody {
+    #[doc(hidden)]
+    pub async fn into_native_body(self) -> NativeFinalizedBody {
         let mut guard = self.state.lock().await;
         if !guard.done
             && guard.buffer.is_empty()

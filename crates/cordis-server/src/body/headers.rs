@@ -115,8 +115,8 @@ impl Headers {
     /// (for example `ntex::http::header::HeaderName::as_str()`).
     ///
     /// Avoids allocating a duplicate key `String` when appending to an existing header entry.
-    #[cfg(any(not(target_arch = "wasm32"), test))]
-    pub(crate) fn append_lowercase(&mut self, lower_name: &str, value: impl Into<String>) {
+    #[doc(hidden)]
+    pub fn append_lowercase(&mut self, lower_name: &str, value: impl Into<String>) {
         debug_assert!(
             !lower_name.bytes().any(|b| b.is_ascii_uppercase()),
             "append_lowercase requires an already ASCII-lowercase header name"

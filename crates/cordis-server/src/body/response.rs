@@ -21,7 +21,8 @@ use super::stream::{BoxByteStream, TeeBodyStream};
 
 /// Internal finalized response body preserving native `ntex::util::Bytes` chunks on native targets.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) enum NativeFinalizedBody {
+#[doc(hidden)]
+pub enum NativeFinalizedBody {
     Empty,
     Bytes(Vec<u8>),
     Stream(BoxChunkStream),

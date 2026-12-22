@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::*;
+use cordis_server::protocol::*;
 
 #[test]
 fn resolve_cow_borrows_self_without_cloning_when_no_override() {

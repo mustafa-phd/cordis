@@ -464,7 +464,8 @@ impl RateLimitStore {
     }
 
     #[inline]
-    pub(crate) fn shard_index(&self, key: &str) -> usize {
+    #[doc(hidden)]
+    pub fn shard_index(&self, key: &str) -> usize {
         (self.hasher_state.hash_one(key) as usize) % self.shards.len()
     }
 }

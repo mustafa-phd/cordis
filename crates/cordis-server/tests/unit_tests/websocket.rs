@@ -5,8 +5,7 @@ use cordis_core::lock::lock;
 use ntex::util::Bytes as NtexBytes;
 use ntex::ws::Item;
 
-use super::types::WsControlCommand;
-use super::*;
+use cordis_server::websocket::*;
 
 #[test]
 fn ws_bounded_queue_overflow_emits_error_and_terminates_slow_peer() {
@@ -55,7 +54,7 @@ fn ws_control_path_close_and_ping_do_not_block_when_data_queue_is_full() {
 
     // Heartbeat Ping and Close use the dedicated control path and succeed immediately
     // even though data_tx has 0 remaining capacity.
-    assert!(ws.inner.ctrl_tx.send(WsControlCommand::Ping).is_ok());
+    assert!(ws.send_control(WsControlCommand::Ping));
     ws.close(Some(1000), Some("normal".to_owned()));
     assert_eq!(ws.ready_state(), WsReadyState::Closing);
 
@@ -86,7 +85,7 @@ fn ws_emit_message_zero_single_and_multi_listener_fanout() {
     let ws = ServerWebSocket::new_for_test();
 
     // Zero listeners: returns early without panicking.
-    ws.inner.emit_message(WsMessage::Text("dropped".to_owned()));
+    ws.emit_message(WsMessage::Text("dropped".to_owned()));
 
     // Single listener: receives moved payload.
     let received_a = Arc::new(Mutex::new(Vec::<WsMessage>::new()));
@@ -94,8 +93,8 @@ fn ws_emit_message_zero_single_and_multi_listener_fanout() {
     ws.on_message(move |msg| {
         lock(&a_cb).push(msg);
     });
-    ws.inner.emit_message(WsMessage::Text("hello".to_owned()));
-    ws.inner.emit_message(WsMessage::Binary(vec![1, 2, 3]));
+    ws.emit_message(WsMessage::Text("hello".to_owned()));
+    ws.emit_message(WsMessage::Binary(vec![1, 2, 3]));
     assert_eq!(
         *lock(&received_a),
         vec![
@@ -113,9 +112,7 @@ fn ws_emit_message_zero_single_and_multi_listener_fanout() {
             lock(&order_cb).push((tag, msg));
         });
     }
-    ws_multi
-        .inner
-        .emit_message(WsMessage::Text("broadcast".to_owned()));
+    ws_multi.emit_message(WsMessage::Text("broadcast".to_owned()));
     assert_eq!(
         *lock(&order),
         vec![
@@ -146,12 +143,12 @@ fn ws_reentrant_on_message_registration_applies_to_subsequent_frames() {
 
     // First frame registers the second listener without deadlocking; the new listener
     // does not run for the in-flight frame.
-    ws.inner.emit_message(WsMessage::Text("frame-1".to_owned()));
+    ws.emit_message(WsMessage::Text("frame-1".to_owned()));
     assert!(registered.load(Ordering::SeqCst));
     assert!(lock(&late_hits).is_empty());
 
     // Second frame invokes the newly registered listener.
-    ws.inner.emit_message(WsMessage::Text("frame-2".to_owned()));
+    ws.emit_message(WsMessage::Text("frame-2".to_owned()));
     assert_eq!(
         *lock(&late_hits),
         vec![WsMessage::Text("frame-2".to_owned())]
@@ -246,9 +243,7 @@ fn ws_emit_message_catches_listener_panic_and_runs_siblings() {
     // Single panicking listener (exercises the moved `last(msg)` fast path).
     let ws_single = ServerWebSocket::new_for_test();
     ws_single.on_message(|_| panic!("single-listener-boom"));
-    ws_single
-        .inner
-        .emit_message(WsMessage::Text("single".to_owned()));
+    ws_single.emit_message(WsMessage::Text("single".to_owned()));
 
     // Multi-listener fan-out where first and last listeners panic: middle sibling still runs.
     let ws = ServerWebSocket::new_for_test();
@@ -261,8 +256,7 @@ fn ws_emit_message_catches_listener_panic_and_runs_siblings() {
     });
     ws.on_message(|_| panic!("last-listener-boom"));
 
-    ws.inner
-        .emit_message(WsMessage::Text("survives".to_owned()));
+    ws.emit_message(WsMessage::Text("survives".to_owned()));
     assert_eq!(*lock(&seen), vec![WsMessage::Text("survives".to_owned())]);
 }
 
@@ -277,12 +271,12 @@ fn ws_emit_close_and_late_on_close_catch_panics_and_remain_idempotent() {
         lock(&close_cb).push((code, reason));
     });
 
-    ws.inner.emit_close(Some(1000), "bye".to_owned());
+    ws.emit_close(Some(1000), "bye".to_owned());
     assert_eq!(ws.ready_state(), WsReadyState::Closed);
     assert_eq!(*lock(&close_events), vec![(Some(1000), "bye".to_owned())]);
 
     // Subsequent emit_close is idempotent and does not re-fire listeners.
-    ws.inner.emit_close(Some(1011), "duplicate".to_owned());
+    ws.emit_close(Some(1011), "duplicate".to_owned());
     assert_eq!(*lock(&close_events), vec![(Some(1000), "bye".to_owned())]);
 
     // Late on_close listener on an already-closed socket catches panics without unwinding caller.
@@ -308,7 +302,7 @@ fn ws_emit_error_catches_listener_panic_and_runs_siblings() {
         lock(&seen_cb).push(err);
     });
 
-    ws.inner.emit_error("protocol fault".to_owned());
+    ws.emit_error("protocol fault".to_owned());
     assert_eq!(*lock(&seen), vec!["protocol fault".to_owned()]);
 }
 
@@ -324,8 +318,6 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
     use ntex::service::{Ctx, Pipeline, Service};
     use ntex::time::Seconds;
     use ntex::ws::{Codec as WsCodec, Message};
-
-    use super::ntex_service::CloseOnDrop;
 
     struct TestWsService {
         panic_on_item: bool,
@@ -390,7 +382,7 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 lock(&closed_cb).push((code, reason));
             });
 
-            let notified = ws.inner.closed_notify.notified();
+            let notified = ws.closed_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
@@ -398,7 +390,7 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
             // to trigger TestWsService::call and unwind out of Dispatcher::poll.
             client_io.write([0x81, 0x80, 0x00, 0x00, 0x00, 0x00]);
 
-            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner), dispatcher);
+            let guard = CloseOnDrop::for_socket(io_ref, codec, &ws, dispatcher);
             let res = std::panic::AssertUnwindSafe(async move {
                 let mut guard = guard;
                 if let Some(dispatcher) = guard.owner_mut() {
@@ -449,7 +441,7 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 lock(&closed_cb).push((code, reason));
             });
 
-            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner), dispatcher);
+            let guard = CloseOnDrop::for_socket(io_ref, codec, &ws, dispatcher);
             let mut cancelled_fut = Box::pin(async move {
                 let mut guard = guard;
                 if let Some(dispatcher) = guard.owner_mut() {
@@ -500,7 +492,7 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 lock(&closed_cb).push((code, reason));
             });
 
-            let mut guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner), dispatcher);
+            let mut guard = CloseOnDrop::for_socket(io_ref, codec, &ws, dispatcher);
             guard.disarm();
             drop(guard);
 
@@ -533,8 +525,8 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
                 lock(&closed_cb).push((code, reason));
             });
 
-            let guard = CloseOnDrop::new(io_ref, codec, Arc::clone(&ws.inner), dispatcher);
-            ws.inner.emit_close(Some(1000), "normal".to_owned());
+            let guard = CloseOnDrop::for_socket(io_ref, codec, &ws, dispatcher);
+            ws.emit_close(Some(1000), "normal".to_owned());
             drop(guard);
 
             assert_eq!(*lock(&closed), vec![(Some(1000), "normal".to_owned())]);

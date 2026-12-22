@@ -274,33 +274,3 @@ pub const fn sanitize_ws_close_code(code: u16) -> u16 {
         1000
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::proxy::ProxyConfig;
-
-    #[test]
-    fn blocked_header_filter_handles_more_than_16_connection_tokens() {
-        let mut tokens = Vec::new();
-        let mut incoming = Headers::new();
-        for i in 0..20 {
-            let name = format!("X-Hop-{i}");
-            tokens.push(name.clone());
-            incoming.append(name, format!("v{i}"));
-        }
-        incoming.set("Connection", tokens.join(", "));
-        incoming.set("X-Keep", "kept");
-
-        let policy = Policy::new(&ProxyConfig::new("http://127.0.0.1:8080/")).unwrap();
-        let patch = forward_request_headers(&incoming, &policy, RESERVED_REQUEST_HEADERS);
-        let merged = cordis_http::merge_headers([&patch]);
-        for i in 0..20 {
-            assert!(
-                merged.get(&format!("x-hop-{i}")).is_none(),
-                "x-hop-{i} should be stripped via Connection header"
-            );
-        }
-        assert_eq!(merged.get("x-keep"), Some("kept"));
-    }
-}

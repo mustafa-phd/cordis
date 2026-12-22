@@ -14,10 +14,9 @@ mod matcher;
 mod radix;
 mod types;
 
-#[cfg(test)]
-mod tests;
-
 pub use radix::RouteIndex;
+#[doc(hidden)]
+pub use types::MAX_GROUP_DEPTH;
 pub use types::{
     CompiledRoute, MAX_COMBINATIONS, RouteMatch, RouteParams, RoutePath, decode_uri_component,
     is_encoded,

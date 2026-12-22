@@ -9,8 +9,5 @@ mod compile;
 mod types;
 mod validate;
 
-#[cfg(test)]
-mod tests;
-
 pub use compile::CompiledRouteSchema;
 pub use types::{ResponseSchema, RouteSchema, SchemaType};

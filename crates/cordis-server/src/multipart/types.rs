@@ -181,7 +181,8 @@ impl FormData {
     }
 }
 
-pub(crate) fn sanitize_content_type(content_type: &str) -> &str {
+#[doc(hidden)]
+pub fn sanitize_content_type(content_type: &str) -> &str {
     let trimmed = content_type.trim();
     if trimmed.is_empty() || content_type.bytes().any(|b| b < 0x20 || b == 0x7f) {
         "application/octet-stream"
