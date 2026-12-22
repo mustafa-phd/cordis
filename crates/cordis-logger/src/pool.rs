@@ -32,7 +32,7 @@ static NEXT_BUFFER_POOL_ID: AtomicU64 = AtomicU64::new(1);
 static RECYCLER_DROP_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct CachedSender<T> {
+pub struct CachedSender<T> {
     pub(crate) writer_id: u64,
     pub(crate) tx: std::sync::mpsc::SyncSender<T>,
 }
