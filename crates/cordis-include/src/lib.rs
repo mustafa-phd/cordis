@@ -10,10 +10,21 @@ pub mod journal;
 mod ops;
 pub mod overlay;
 pub mod patch;
+pub mod plan;
 mod state;
 #[doc(hidden)]
 pub mod tree;
 pub mod yaml;
+
+pub use plan::group::{GroupAction, diff_group};
+pub use plan::host::{
+    DiagnosticWarning, HostError, ModuleHandle, SourceLocation, SpecHostBoundary,
+};
+pub use plan::isolate;
+pub use plan::isolate::{
+    IsolateNotification, IsolatePlan, IsolateSnapshot, IsolateTarget, NewGlobalRealm,
+    NewLocalRealm, ProviderSnapshot, RealmId, RealmTransfer, plan_isolate,
+};
 
 pub use engine::{ApplySnapshotResult, ConfigEngine, LoadReconcileError};
 pub use error::{IncludeError, IncludeErrorKind};

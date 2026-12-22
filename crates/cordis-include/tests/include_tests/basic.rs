@@ -613,7 +613,8 @@ async fn refresh_and_flush_dispose_removed_or_replaced_plugins_eagerly_without_s
 #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
 #[tokio::test]
 async fn wasm_host_disabled_rejects_unregistered_wasm_across_import_apply_and_spawn() {
-    use cordis_spec::{GROUP_NAME, GroupAction, SpecHostBoundary as _};
+    use cordis_include::{GroupAction, SpecHostBoundary as _};
+    use cordis_spec::GROUP_NAME;
 
     let spawned_sentinel = Arc::new(AtomicUsize::new(0));
     let spawned_sentinel_cb = Arc::clone(&spawned_sentinel);

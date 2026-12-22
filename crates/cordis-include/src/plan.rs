@@ -5,9 +5,8 @@ pub mod group {
 
     use serde::{Deserialize, Serialize};
 
-    use crate::value::{ConfigValue, deep_equal};
+    use cordis_spec::value::{ConfigValue, deep_equal};
 
-    /// Explicit lifecycle action emitted by keyed group reconciliation.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub enum GroupAction {
         Create { id: String, config: ConfigValue },
@@ -15,7 +14,6 @@ pub mod group {
         Remove { id: String },
     }
 
-    /// Computes the keyed diff between `prev` and `next` declaration lists.
     pub fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
         let prev_map: HashMap<&str, &ConfigValue> = prev
             .iter()
@@ -32,14 +30,15 @@ pub mod group {
                     id: id.to_owned(),
                     config: decl.clone(),
                 }),
-                Some(old) if !deep_equal(old, decl) => actions.push(GroupAction::Update {
-                    id: id.to_owned(),
-                    config: decl.clone(),
-                }),
+                Some(old) if !deep_equal(old, decl) => {
+                    actions.push(GroupAction::Update {
+                        id: id.to_owned(),
+                        config: decl.clone(),
+                    });
+                }
                 Some(_) => {}
             }
         }
-
         for decl in prev {
             if let Some(id) = decl.spec_id()
                 && !next_ids.contains(id)
@@ -56,26 +55,20 @@ pub mod isolate {
 
     use serde::{Deserialize, Serialize};
 
-    /// Opaque identifier for a service isolation realm.
     pub type RealmId = u32;
 
-    /// Target isolation mode for a service name in `SpecConfig.isolate`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum IsolateTarget {
-        /// `isolate: { [name]: true }` — isolated in a spec-local realm.
         Local,
-        /// `isolate: { [name]: "label" }` — isolated in a named global realm.
         Global(String),
     }
 
-    /// Snapshot of a service provider's registration in a given realm.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ProviderSnapshot {
         pub has_fiber: bool,
         pub inside: bool,
     }
 
-    /// Serializable input snapshot for computing an isolation update plan.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct IsolateSnapshot {
         pub parent_map: BTreeMap<String, RealmId>,
@@ -88,14 +81,12 @@ pub mod isolate {
         pub providers: BTreeMap<(String, RealmId), ProviderSnapshot>,
     }
 
-    /// A newly allocated local realm to be instantiated by the host.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct NewLocalRealm {
         pub name: String,
         pub realm_id: RealmId,
     }
 
-    /// A newly requested global realm to be resolved by the host (`Symbol.for(...)`).
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct NewGlobalRealm {
         pub name: String,
@@ -103,7 +94,6 @@ pub mod isolate {
         pub realm_id: RealmId,
     }
 
-    /// Explicit instruction to transfer a service implementation from `from_realm` to `to_realm`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct RealmTransfer {
         pub name: String,
@@ -111,7 +101,6 @@ pub mod isolate {
         pub to_realm: RealmId,
     }
 
-    /// Explicit notification instruction for a service whose isolation mapping changed.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct IsolateNotification {
         pub name: String,
@@ -120,7 +109,6 @@ pub mod isolate {
         pub inside: bool,
     }
 
-    /// Explicit isolation update plan computed in Rust and applied by the host.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct IsolatePlan {
         pub new_local_realms: Vec<NewLocalRealm>,
@@ -131,20 +119,19 @@ pub mod isolate {
         pub warnings: Vec<String>,
     }
 
-    /// Computes the exact isolation map update, service realm transfers, and notification diff.
     pub fn plan_isolate(snapshot: &IsolateSnapshot) -> IsolatePlan {
         let mut next_id = snapshot.next_realm_id;
-        let mut new_local_realms = Vec::new();
-        let mut new_global_realms = Vec::new();
+        let (mut new_local_realms, mut new_global_realms) = (Vec::new(), Vec::new());
         let mut new_own_entries = BTreeMap::new();
         let mut new_effective = snapshot.parent_map.clone();
 
         for (name, target) in &snapshot.spec_isolate {
             let realm_id = match target {
-                IsolateTarget::Local => {
-                    if let Some(&existing) = snapshot.existing_local_realms.get(name) {
-                        existing
-                    } else {
+                IsolateTarget::Local => snapshot
+                    .existing_local_realms
+                    .get(name)
+                    .copied()
+                    .unwrap_or_else(|| {
                         let id = next_id;
                         next_id += 1;
                         new_local_realms.push(NewLocalRealm {
@@ -152,13 +139,12 @@ pub mod isolate {
                             realm_id: id,
                         });
                         id
-                    }
-                }
-                IsolateTarget::Global(label) => {
-                    let key = (name.clone(), label.clone());
-                    if let Some(&existing) = snapshot.existing_global_realms.get(&key) {
-                        existing
-                    } else {
+                    }),
+                IsolateTarget::Global(label) => snapshot
+                    .existing_global_realms
+                    .get(&(name.clone(), label.clone()))
+                    .copied()
+                    .unwrap_or_else(|| {
                         let id = next_id;
                         next_id += 1;
                         new_global_realms.push(NewGlobalRealm {
@@ -167,8 +153,7 @@ pub mod isolate {
                             realm_id: id,
                         });
                         id
-                    }
-                }
+                    }),
             };
             new_own_entries.insert(name.clone(), realm_id);
             new_effective.insert(name.clone(), realm_id);
@@ -183,31 +168,30 @@ pub mod isolate {
             .chain(new_effective.keys())
             .map(String::as_str)
             .collect();
-
         let (mut notifications, mut transfers, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
 
         for name in all_names {
-            let old_realm = snapshot.old_map.get(name).copied();
-            let new_realm = new_effective.get(name).copied();
+            let (old_realm, new_realm) = (
+                snapshot.old_map.get(name).copied(),
+                new_effective.get(name).copied(),
+            );
             if old_realm == new_realm {
                 continue;
             }
-
             let mut diff_inside = None;
             for realm in [old_realm, new_realm].into_iter().flatten() {
-                let Some(provider) = snapshot.providers.get(&(name.to_owned(), realm)) else {
+                let Some(p) = snapshot.providers.get(&(name.to_owned(), realm)) else {
                     continue;
                 };
-                if !provider.has_fiber {
+                if !p.has_fiber {
                     warnings.push(format!("expected service {name} to be implemented"));
                     continue;
                 }
-                diff_inside = Some(provider.inside);
-                if !provider.inside {
+                diff_inside = Some(p.inside);
+                if !p.inside {
                     break;
                 }
             }
-
             if let Some(inside) = diff_inside {
                 if inside
                     && let (Some(from_realm), Some(to_realm)) = (old_realm, new_realm)
@@ -251,16 +235,36 @@ pub mod host {
 
     use super::group::GroupAction;
     use super::isolate::IsolatePlan;
-    use crate::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
+    use cordis_spec::value::{ConfigValue, PathSegment};
 
-    /// Opaque handle returned by a host after importing a plugin/component module.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SourceLocation {
+        pub filename: String,
+        pub line: usize,
+        pub column: usize,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DiagnosticWarning {
+        pub format: String,
+        pub args: Vec<String>,
+    }
+
+    impl DiagnosticWarning {
+        pub fn new(format: impl Into<String>, args: Vec<String>) -> Self {
+            Self {
+                format: format.into(),
+                args,
+            }
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ModuleHandle {
         pub id: String,
         pub resolved_specifier: String,
     }
 
-    /// Structured error returned across the `SpecHostBoundary`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HostError {
         pub code: String,
@@ -291,8 +295,6 @@ pub mod host {
 
     impl std::error::Error for HostError {}
 
-    /// Narrow host adapter trait separating pure Rust config state transitions from
-    /// runtime-specific behaviors.
     pub trait SpecHostBoundary {
         fn evaluate_expr(
             &mut self,

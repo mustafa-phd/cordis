@@ -1,8 +1,9 @@
+use cordis_include::DiagnosticWarning;
 use cordis_include::{
     ChangeValue, EmbeddedKey, EntryOwner, Journal, JournalRecord, ParentTarget, PatchOptions,
     apply_patches, merge_journal, route_journal,
 };
-use cordis_spec::{ConfigValue, DiagnosticWarning, GROUP_NAME};
+use cordis_spec::{ConfigValue, GROUP_NAME};
 
 use crate::common::{component, group, raw};
 

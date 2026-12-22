@@ -6,7 +6,8 @@ use cordis_core::lock::lock;
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, FiberErrorCode, FiberOptions, Spawner,
 };
-use cordis_spec::{ConfigValue, GroupAction};
+use cordis_include::GroupAction;
+use cordis_spec::ConfigValue;
 use futures_util::future::BoxFuture;
 
 use super::make_decl;

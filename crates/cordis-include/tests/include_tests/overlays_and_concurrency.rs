@@ -276,12 +276,12 @@ async fn locate_expr_returns_accurate_location_after_direct_commit_flush() {
         .unwrap();
     let mut reference_engine = ConfigEngine::new("memory:///cordis.yml");
     struct NoopHost;
-    impl cordis_spec::SpecHostBoundary for NoopHost {
+    impl cordis_include::SpecHostBoundary for NoopHost {
         fn evaluate_expr(
             &mut self,
             _expr: &str,
             _path: &[cordis_spec::PathSegment],
-            _location: Option<&cordis_spec::SourceLocation>,
+            _location: Option<&cordis_include::SourceLocation>,
         ) -> Result<ConfigValue, HostError> {
             Ok(ConfigValue::Null)
         }
@@ -289,21 +289,21 @@ async fn locate_expr_returns_accurate_location_after_direct_commit_flush() {
             &mut self,
             specifier: &str,
             _base_url: Option<&str>,
-        ) -> Result<cordis_spec::ModuleHandle, HostError> {
-            Ok(cordis_spec::ModuleHandle {
+        ) -> Result<cordis_include::ModuleHandle, HostError> {
+            Ok(cordis_include::ModuleHandle {
                 id: specifier.to_owned(),
                 resolved_specifier: specifier.to_owned(),
             })
         }
         fn apply_group_actions(
             &mut self,
-            _actions: &[cordis_spec::GroupAction],
+            _actions: &[cordis_include::GroupAction],
         ) -> Result<(), HostError> {
             Ok(())
         }
         fn apply_isolate_plan(
             &mut self,
-            _plan: &cordis_spec::IsolatePlan,
+            _plan: &cordis_include::IsolatePlan,
         ) -> Result<(), HostError> {
             Ok(())
         }

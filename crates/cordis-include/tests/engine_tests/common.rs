@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
-use cordis_spec::{
-    ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
-    PathSegment, SourceLocation, SpecHostBoundary,
+use cordis_include::{
+    DiagnosticWarning, GroupAction, HostError, IsolatePlan, ModuleHandle, SourceLocation,
+    SpecHostBoundary,
 };
+use cordis_spec::{ConfigValue, GROUP_NAME, PathSegment};
 
 pub(crate) fn raw(val: ConfigValue) -> ConfigValue {
     ConfigValue::RawValue(Box::new(val))

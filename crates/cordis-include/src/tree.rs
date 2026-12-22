@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use cordis_spec::{ConfigValue, DiagnosticWarning, GroupAction};
+use crate::{DiagnosticWarning, GroupAction};
+use cordis_spec::ConfigValue;
 
 use crate::journal::{ChangeValue, ParentTarget, TreeIndex, apply_changes};
 

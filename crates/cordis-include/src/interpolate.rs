@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
-use cordis_spec::value::{ConfigValue, PathSegment, SourceLocation};
+use crate::SourceLocation;
+use cordis_spec::value::{ConfigValue, PathSegment};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_INTERPOLATION_DEPTH: usize = 64;
