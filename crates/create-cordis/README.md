@@ -33,15 +33,15 @@ cargo run -p create-cordis -- my-app --template rust-app --dry-run
 
 ## CLI Flags
 
-| Flag                                 | Description                                                                                                                             |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `-d, --dry-run`                      | Preview planned actions and files without writing to disk                                                                               |
-| `-f, --forced, --force, --overwrite` | Overwrite an existing target directory (preserving `.git`)                                                                              |
-| `-g, --git`                          | Initialize a git repository in the scaffolded project                                                                                   |
-| `-h, --help`                         | Display help message and Cargo next steps                                                                                               |
+| Flag                                 | Description                                                                                                                                                                  |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-d, --dry-run`                      | Preview planned actions and files without writing to disk                                                                                                                    |
+| `-f, --forced, --force, --overwrite` | Overwrite an existing target directory (preserving `.git`)                                                                                                                   |
+| `-g, --git`                          | Initialize a git repository in the scaffolded project                                                                                                                        |
+| `-h, --help`                         | Display help message and Cargo next steps                                                                                                                                    |
 | `-t, --template <name>`              | Select built-in offline template (`rust-app`, `wasm-plugin`, `wasm-plugin-c`, `wasm-plugin-cpp`, `wasm-plugin-go`, `wasm-plugin-python`, `wasm-plugin-js`, `wasm-plugin-ts`) |
-| `-v, --version`                      | Display version number                                                                                                                  |
-| `-y, --yes`                          | Skip interactive prompts and use defaults (`cordis-app` / `rust-app`)                                                                   |
+| `-v, --version`                      | Display version number                                                                                                                                                       |
+| `-y, --yes`                          | Skip interactive prompts and use defaults (`cordis-app` / `rust-app`)                                                                                                        |
 
 ## Non-Interactive & Stdin EOF Behavior
 

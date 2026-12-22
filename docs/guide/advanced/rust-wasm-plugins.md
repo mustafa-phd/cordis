@@ -82,11 +82,11 @@ Key improvements in `0.2.0`:
 
 `cordis-package-wasm` defines three resource profiles via `WasmResourceProfile` (configured in `cordis.yml` via `profile:` or on `WasmPluginLoader::with_profile(...)`):
 
-| Profile | Max Module Size | Linear Memory Limit | Fuel per Call | Intended Languages |
-| :--- | :--- | :--- | :--- | :--- |
-| `minimal` | 32 MiB | 16 MiB | 5,000,000 | Tiny Rust / C micro-plugins |
-| `standard` | 32 MiB | 64 MiB | 10,000,000 | **Rust, C, C++, Go** |
-| `polyglot` | **64 MiB** | **128 MiB** | **100,000,000** | **Python (`componentize-py`), JS/TS (`jco` / StarlingMonkey)** |
+| Profile    | Max Module Size | Linear Memory Limit | Fuel per Call   | Intended Languages                                             |
+| :--------- | :-------------- | :------------------ | :-------------- | :------------------------------------------------------------- |
+| `minimal`  | 32 MiB          | 16 MiB              | 5,000,000       | Tiny Rust / C micro-plugins                                    |
+| `standard` | 32 MiB          | 64 MiB              | 10,000,000      | **Rust, C, C++, Go**                                           |
+| `polyglot` | **64 MiB**      | **128 MiB**         | **100,000,000** | **Python (`componentize-py`), JS/TS (`jco` / StarlingMonkey)** |
 
 Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/StarlingMonkey in `jco componentize`) commonly exceed 32 MiB on disk and require larger heap/fuel budgets during startup. All Python, JavaScript, and TypeScript templates default to `profile: polyglot` in `cordis.yml`.
 
