@@ -208,3 +208,133 @@ async fn form_endpoints_handle_typed_structs_pairs_maps_and_error_status_codes()
         sonic_rs::from_slice(oversized.body()).expect("valid error json");
     assert_eq!(oversized_json["code"], "PAYLOAD_TOO_LARGE");
 }
+
+#[tokio::test]
+async fn form_extractors_expose_structured_utf8_deserialization_and_capped_details() {
+    use cordis_server::error::MAX_ERROR_REASON_BYTES;
+    use sonic_rs::JsonValueTrait;
+
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+
+    server
+        .post(
+            &ctx,
+            "/oauth/token",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let payload: TokenRequest = req.form().await?;
+                    let body = sonic_rs::to_vec(&payload).expect("json serialize");
+                    Ok(Some(HttpResponseData::new(200, body)))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    server
+        .post(
+            &ctx,
+            "/webhook/pairs",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let pairs = req.form_pairs().await?;
+                    let body = sonic_rs::to_vec(&pairs).expect("json serialize");
+                    Ok(Some(HttpResponseData::new(200, body)))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    server
+        .post(
+            &ctx,
+            "/webhook/map",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let map = req.form_map().await?;
+                    let body = sonic_rs::to_vec(&map).expect("json serialize");
+                    Ok(Some(HttpResponseData::new(200, body)))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // 1. Invalid UTF-8 bytes across form, form_pairs, and form_map -> kind = "utf8".
+    for path in ["/oauth/token", "/webhook/pairs", "/webhook/map"] {
+        let resp = server
+            .inject(
+                InjectRequest::new("POST", path)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(vec![b'k', b'=', 0xff, 0xfe]),
+            )
+            .await;
+        assert_eq!(resp.status(), 400);
+        let json: sonic_rs::Value = sonic_rs::from_slice(resp.body()).expect("valid error json");
+        assert_eq!(json["status"], 400);
+        assert_eq!(json["message"], "Invalid form body");
+        assert_eq!(json["code"], "INVALID_FORM");
+        assert_eq!(json["details"]["kind"], "utf8");
+        let reason = json["details"]["reason"].as_str().expect("reason string");
+        assert!(
+            reason.contains("utf-8"),
+            "expected utf-8 cause for {path}, got: {reason}"
+        );
+    }
+
+    // 2. Deserialization type/variant mismatch -> kind = "data" with parser reason.
+    let bad_enum = server
+        .inject(
+            InjectRequest::new("POST", "/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(
+                    b"grant_type=unknown_grant&client_id=a&code=b&remember=true&expires_in=10"
+                        .to_vec(),
+                ),
+        )
+        .await;
+    assert_eq!(bad_enum.status(), 400);
+    let bad_enum_json: sonic_rs::Value =
+        sonic_rs::from_slice(bad_enum.body()).expect("valid error json");
+    assert_eq!(bad_enum_json["status"], 400);
+    assert_eq!(bad_enum_json["message"], "Invalid form body");
+    assert_eq!(bad_enum_json["code"], "INVALID_FORM");
+    assert_eq!(bad_enum_json["details"]["kind"], "data");
+    let enum_reason = bad_enum_json["details"]["reason"]
+        .as_str()
+        .expect("reason string");
+    assert!(
+        enum_reason.contains("unknown_grant"),
+        "expected variant cause in reason, got: {enum_reason}"
+    );
+
+    // 3. Long malformed enum variant is capped and does not echo huge raw payload.
+    let huge_variant = "x".repeat(1024);
+    let long_body =
+        format!("grant_type={huge_variant}&client_id=a&code=b&remember=true&expires_in=10");
+    let capped = server
+        .inject(
+            InjectRequest::new("POST", "/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(long_body.into_bytes()),
+        )
+        .await;
+    assert_eq!(capped.status(), 400);
+    let capped_json: sonic_rs::Value =
+        sonic_rs::from_slice(capped.body()).expect("valid error json");
+    assert_eq!(capped_json["details"]["kind"], "data");
+    let capped_reason = capped_json["details"]["reason"]
+        .as_str()
+        .expect("reason string");
+    assert!(
+        capped_reason.len() <= MAX_ERROR_REASON_BYTES,
+        "expected reason len <= {MAX_ERROR_REASON_BYTES}, got {}",
+        capped_reason.len()
+    );
+    assert!(
+        capped_reason.ends_with("..."),
+        "expected truncated ellipsis, got: {capped_reason}"
+    );
+}

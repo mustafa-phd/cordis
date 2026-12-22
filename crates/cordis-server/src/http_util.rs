@@ -556,6 +556,71 @@ pub fn to_json_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value).map_err(|err| err.to_string())
 }
 
+/// Classification of a JSON parsing or deserialization error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonErrorKind {
+    /// Malformed JSON syntax, unexpected EOF, or invalid UTF-8 bytes.
+    Syntax,
+    /// Valid JSON syntax that failed to deserialize into the target Rust type.
+    Data,
+}
+
+impl JsonErrorKind {
+    /// Returns the stable machine-readable kind string (`"syntax"` or `"data"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Syntax => "syntax",
+            Self::Data => "data",
+        }
+    }
+}
+
+/// Structured JSON parse error preserving classification, source position, and parser message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonParseError {
+    pub kind: JsonErrorKind,
+    pub reason: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+fn classify_json_error(err: sonic_rs::Error) -> JsonParseError {
+    let kind = if err.is_unmatched_type() || err.is_not_found() {
+        JsonErrorKind::Data
+    } else {
+        JsonErrorKind::Syntax
+    };
+    let line = (err.line() > 0).then_some(err.line());
+    let column = (err.column() > 0).then_some(err.column());
+    JsonParseError {
+        kind,
+        reason: err.to_string(),
+        line,
+        column,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[cold]
+fn classify_json_error(err: serde_json::Error) -> JsonParseError {
+    let kind = match err.classify() {
+        serde_json::error::Category::Data => JsonErrorKind::Data,
+        serde_json::error::Category::Syntax
+        | serde_json::error::Category::Eof
+        | serde_json::error::Category::Io => JsonErrorKind::Syntax,
+    };
+    let line = (err.line() > 0).then_some(err.line());
+    let column = (err.column() > 0).then_some(err.column());
+    JsonParseError {
+        kind,
+        reason: err.to_string(),
+        line,
+        column,
+    }
+}
+
 /// Deserializes `T` directly from JSON UTF-8 bytes without an intermediate `String` copy.
 ///
 /// Uses SIMD-accelerated `sonic-rs` on native targets and `serde_json` on `wasm32`,
@@ -571,6 +636,26 @@ pub fn from_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T
 #[doc(hidden)]
 pub fn from_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     serde_json::from_slice(bytes).map_err(|err| err.to_string())
+}
+
+/// Deserializes `T` directly from JSON UTF-8 bytes, classifying failures into syntax vs. data
+/// errors and preserving parser diagnostics without allocating on the success path.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn from_json_slice_detailed<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, JsonParseError> {
+    sonic_rs::from_slice(bytes).map_err(classify_json_error)
+}
+
+/// Deserializes `T` directly from JSON UTF-8 bytes, classifying failures into syntax vs. data
+/// errors and preserving parser diagnostics without allocating on the success path.
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub fn from_json_slice_detailed<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, JsonParseError> {
+    serde_json::from_slice(bytes).map_err(classify_json_error)
 }
 
 /// Streams JSON UTF-8 bytes directly through a [`serde::de::DeserializeSeed`] without
