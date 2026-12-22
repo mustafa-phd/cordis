@@ -1,12 +1,13 @@
 use super::helpers::{WasmEventDropHook, WasmPluginErrorHook, contextualize_wasmtime_error};
 use super::instance::{InstancePool, LivePluginInstance};
 use crate::abi::{
-    FsWatchEvent, HttpRequestEnvelope, HttpResponseEnvelope, WasmPluginAbiVersion, decode_postcard,
-    encode_postcard,
+    FsWatchEvent, HttpRequestEnvelope, HttpResponseEnvelope, SsrHeadElement, WasmConfigEntry,
+    WasmPluginAbiVersion, decode_postcard, encode_postcard,
 };
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
-    VersionedPlugin, from_wit_http_response, to_wit_http_request, to_wit_watch_event,
+    VersionedPlugin, from_wit_head_element, from_wit_http_response, to_wit_config_entries,
+    to_wit_http_request, to_wit_page_info, to_wit_watch_event,
 };
 use crate::limits::StoreDropTracker;
 use serde::Serialize;
@@ -297,6 +298,181 @@ impl WasmPluginHandle {
                 plugin
                     .cordis_plugin_lifecycle()
                     .call_on_fs_watch(&mut live.store, event_name, &wit_event)
+                    .await
+            }
+            VersionedPlugin::V0_1_0(_) => unreachable!("handled above"),
+        };
+
+        self.record_call_metrics(&live, initial_fuel, started);
+
+        match result {
+            Ok(guest_result) => {
+                self.return_instance(live);
+                guest_result.map_err(|msg| {
+                    WasmHostError::GuestError(msg).with_context(
+                        WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
+                            .with_event(event_name),
+                    )
+                })
+            }
+            Err(err) => {
+                let stderr_excerpt = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                let limits = live.limits.clone();
+                drop(live);
+                Err(contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Event,
+                    Some(event_name),
+                    &limits,
+                    err,
+                    stderr_excerpt,
+                ))
+            }
+        }
+    }
+
+    /// Invokes guest `lifecycle.on-ssr-head` with typed page info for `0.2.0` plugins, or falls
+    /// back to `postcard`-framed `lifecycle.on-event` for `0.1.0` plugins.
+    pub async fn call_ssr_head(
+        &self,
+        event_name: &str,
+        path: &str,
+        title: &str,
+    ) -> Result<Vec<SsrHeadElement>, WasmHostError> {
+        self.call_ssr_head_bounded(
+            event_name,
+            path,
+            title,
+            self.pool.factory.limits.max_payload_bytes,
+        )
+        .await
+    }
+
+    pub(crate) async fn call_ssr_head_bounded(
+        &self,
+        event_name: &str,
+        path: &str,
+        title: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<SsrHeadElement>, WasmHostError> {
+        if self.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+            let payload = encode_postcard(&(path, title))?;
+            let resp_bytes = self.call_event_bytes(event_name, &payload).await?;
+            if resp_bytes.len() > max_bytes {
+                return Err(WasmHostError::GuestError(format!(
+                    "ssr head hook response ({} bytes) exceeds max_head_bytes_per_hook ({max_bytes})",
+                    resp_bytes.len()
+                ))
+                .with_context(
+                    WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Decode)
+                        .with_event(event_name),
+                ));
+            }
+            return decode_postcard(&resp_bytes).map_err(|err| {
+                err.with_context(
+                    WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Decode)
+                        .with_event(event_name),
+                )
+            });
+        }
+
+        let (_permit, mut live) = self.checkout_instance(event_name, 0).await?;
+        let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
+        let started = std::time::Instant::now();
+        let wit_page = to_wit_page_info(path, title);
+
+        let result = match &live.bindings {
+            VersionedPlugin::V0_2_0(plugin) => {
+                plugin
+                    .cordis_plugin_lifecycle()
+                    .call_on_ssr_head(&mut live.store, event_name, &wit_page)
+                    .await
+            }
+            VersionedPlugin::V0_1_0(_) => unreachable!("handled above"),
+        };
+
+        self.record_call_metrics(&live, initial_fuel, started);
+
+        match result {
+            Ok(guest_result) => {
+                self.return_instance(live);
+                guest_result
+                    .map(|elements| elements.into_iter().map(from_wit_head_element).collect())
+                    .map_err(|msg| {
+                        WasmHostError::GuestError(msg).with_context(
+                            WasmErrorContext::new(
+                                self.plugin_name.as_ref(),
+                                WasmLifecycleStage::Event,
+                            )
+                            .with_event(event_name),
+                        )
+                    })
+            }
+            Err(err) => {
+                let stderr_excerpt = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                let limits = live.limits.clone();
+                drop(live);
+                Err(contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Event,
+                    Some(event_name),
+                    &limits,
+                    err,
+                    stderr_excerpt,
+                ))
+            }
+        }
+    }
+
+    /// Invokes guest `lifecycle.on-ssr-slot` with typed `list<config-entry>` props for `0.2.0`
+    /// plugins, or falls back to `postcard`-framed `lifecycle.on-event` for `0.1.0` plugins.
+    pub async fn call_ssr_slot(
+        &self,
+        event_name: &str,
+        slot_name: &str,
+        props: &[WasmConfigEntry],
+    ) -> Result<String, WasmHostError> {
+        if self.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+            let legacy_payload = if props.is_empty() {
+                Vec::new()
+            } else {
+                encode_postcard(props)?
+            };
+            return self
+                .call_ssr_slot_with_legacy_payload(event_name, slot_name, props, &legacy_payload)
+                .await;
+        }
+        self.call_ssr_slot_with_legacy_payload(event_name, slot_name, props, &[])
+            .await
+    }
+
+    pub(crate) async fn call_ssr_slot_with_legacy_payload(
+        &self,
+        event_name: &str,
+        slot_name: &str,
+        props: &[WasmConfigEntry],
+        legacy_payload: &[u8],
+    ) -> Result<String, WasmHostError> {
+        if self.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+            let resp_bytes = self.call_event_bytes(event_name, legacy_payload).await?;
+            return decode_postcard(&resp_bytes).map_err(|err| {
+                err.with_context(
+                    WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Decode)
+                        .with_event(event_name),
+                )
+            });
+        }
+
+        let (_permit, mut live) = self.checkout_instance(event_name, 0).await?;
+        let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
+        let started = std::time::Instant::now();
+        let wit_props = to_wit_config_entries(props);
+
+        let result = match &live.bindings {
+            VersionedPlugin::V0_2_0(plugin) => {
+                plugin
+                    .cordis_plugin_lifecycle()
+                    .call_on_ssr_slot(&mut live.store, event_name, slot_name, &wit_props)
                     .await
             }
             VersionedPlugin::V0_1_0(_) => unreachable!("handled above"),

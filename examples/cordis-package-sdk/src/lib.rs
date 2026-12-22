@@ -406,6 +406,21 @@ macro_rules! plugin_v2 {
                     Ok(())
                 }
 
+                fn on_ssr_head(
+                    _event_name: $crate::String,
+                    _page: $crate::v2::ssr::PageInfo,
+                ) -> Result<$crate::Vec<$crate::v2::ssr::HeadElement>, $crate::String> {
+                    Ok($crate::Vec::new())
+                }
+
+                fn on_ssr_slot(
+                    _event_name: $crate::String,
+                    _slot_name: $crate::String,
+                    _props: $crate::Vec<$crate::v2::types::ConfigEntry>,
+                ) -> Result<$crate::String, $crate::String> {
+                    Ok($crate::String::new())
+                }
+
                 fn dispose() -> Result<(), $crate::String> {
                     $crate::runtime::run_disposers_v2()
                 }
@@ -414,8 +429,11 @@ macro_rules! plugin_v2 {
             impl $crate::wit_v2::exports::cordis::plugin::config_schema::Guest
                 for __CordisPluginGuestV2
             {
-                fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
-                    Ok($crate::Vec::new())
+                fn schema() -> Result<
+                    Option<$crate::v2::config_schema::ConfigSchema>,
+                    $crate::String,
+                > {
+                    Ok(None)
                 }
             }
 
@@ -427,8 +445,9 @@ macro_rules! plugin_v2 {
         pub mod __cordis_plugin_v2_native {
             use super::*;
 
-            pub fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
-                Ok($crate::Vec::new())
+            pub fn schema() -> Result<Option<$crate::v2::config_schema::ConfigSchema>, $crate::String>
+            {
+                Ok(None)
             }
 
             pub fn init(
@@ -456,6 +475,21 @@ macro_rules! plugin_v2 {
                 _event: $crate::v2::fs::WatchEvent,
             ) -> Result<(), $crate::String> {
                 Ok(())
+            }
+
+            pub fn on_ssr_head(
+                _event_name: &str,
+                _page: $crate::v2::ssr::PageInfo,
+            ) -> Result<$crate::Vec<$crate::v2::ssr::HeadElement>, $crate::String> {
+                Ok($crate::Vec::new())
+            }
+
+            pub fn on_ssr_slot(
+                _event_name: &str,
+                _slot_name: &str,
+                _props: $crate::Vec<$crate::v2::types::ConfigEntry>,
+            ) -> Result<$crate::String, $crate::String> {
+                Ok($crate::String::new())
             }
 
             pub fn dispose() -> Result<(), $crate::String> {
@@ -504,6 +538,21 @@ macro_rules! export_plugin_v2 {
                     <$plugin as $crate::CordisPluginV2>::on_fs_watch(&event_name, event)
                 }
 
+                fn on_ssr_head(
+                    event_name: $crate::String,
+                    page: $crate::v2::ssr::PageInfo,
+                ) -> Result<$crate::Vec<$crate::v2::ssr::HeadElement>, $crate::String> {
+                    <$plugin as $crate::CordisPluginV2>::on_ssr_head(&event_name, page)
+                }
+
+                fn on_ssr_slot(
+                    event_name: $crate::String,
+                    slot_name: $crate::String,
+                    props: $crate::Vec<$crate::v2::types::ConfigEntry>,
+                ) -> Result<$crate::String, $crate::String> {
+                    <$plugin as $crate::CordisPluginV2>::on_ssr_slot(&event_name, &slot_name, props)
+                }
+
                 fn dispose() -> Result<(), $crate::String> {
                     <$plugin as $crate::CordisPluginV2>::dispose()
                 }
@@ -512,7 +561,10 @@ macro_rules! export_plugin_v2 {
             impl $crate::wit_v2::exports::cordis::plugin::config_schema::Guest
                 for __CordisTraitGuestV2
             {
-                fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                fn schema() -> Result<
+                    Option<$crate::v2::config_schema::ConfigSchema>,
+                    $crate::String,
+                > {
                     $crate::v2::__schema_trait_plugin_v2::<$plugin>()
                 }
             }
@@ -525,7 +577,8 @@ macro_rules! export_plugin_v2 {
         pub mod __cordis_plugin_v2_native {
             use super::*;
 
-            pub fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+            pub fn schema() -> Result<Option<$crate::v2::config_schema::ConfigSchema>, $crate::String>
+            {
                 $crate::v2::__schema_trait_plugin_v2::<$plugin>()
             }
 
@@ -554,6 +607,21 @@ macro_rules! export_plugin_v2 {
                 event: $crate::v2::fs::WatchEvent,
             ) -> Result<(), $crate::String> {
                 <$plugin as $crate::CordisPluginV2>::on_fs_watch(event_name, event)
+            }
+
+            pub fn on_ssr_head(
+                event_name: &str,
+                page: $crate::v2::ssr::PageInfo,
+            ) -> Result<$crate::Vec<$crate::v2::ssr::HeadElement>, $crate::String> {
+                <$plugin as $crate::CordisPluginV2>::on_ssr_head(event_name, page)
+            }
+
+            pub fn on_ssr_slot(
+                event_name: &str,
+                slot_name: &str,
+                props: $crate::Vec<$crate::v2::types::ConfigEntry>,
+            ) -> Result<$crate::String, $crate::String> {
+                <$plugin as $crate::CordisPluginV2>::on_ssr_slot(event_name, slot_name, props)
             }
 
             pub fn dispose() -> Result<(), $crate::String> {

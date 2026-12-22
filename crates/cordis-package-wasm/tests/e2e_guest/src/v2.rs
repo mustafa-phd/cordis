@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use cordis_package_sdk::v2::types::{
-    ConfigValue, Header, HttpRequestEnvelope, HttpResponseEnvelope,
+    ConfigEntry, ConfigField, ConfigValue, Header, HttpRequestEnvelope, HttpResponseEnvelope,
 };
 use cordis_package_sdk::v2::{self, CordisPluginV2};
 use cordis_package_sdk::{ConfigFieldType, ConfigSchema, export_plugin_v2};
@@ -57,12 +57,24 @@ impl CordisPluginV2 for E2ePluginV2 {
     type Config = v2::RawConfig;
 
     fn schema() -> Option<ConfigSchema> {
-        Some(
-            ConfigSchema::new()
-                .with_field("greeting", ConfigFieldType::String, false)
-                .with_field("retries", ConfigFieldType::Int, false)
-                .with_field("mount_route", ConfigFieldType::String, false),
-        )
+        #[cfg(feature = "v2-strict-schema")]
+        {
+            Some(
+                ConfigSchema::new()
+                    .with_field("api_key", ConfigFieldType::String, true)
+                    .with_field("retries", ConfigFieldType::Int, false)
+                    .with_strict(true),
+            )
+        }
+        #[cfg(not(feature = "v2-strict-schema"))]
+        {
+            Some(
+                ConfigSchema::new()
+                    .with_field("greeting", ConfigFieldType::String, false)
+                    .with_field("retries", ConfigFieldType::Int, false)
+                    .with_field("mount_route", ConfigFieldType::String, false),
+            )
+        }
     }
 
     fn init(config: v2::RawConfig) -> Result<Vec<u8>, String> {
@@ -122,6 +134,39 @@ impl CordisPluginV2 for E2ePluginV2 {
             ));
         });
         Ok(())
+    }
+
+    fn on_ssr_head(
+        event_name: &str,
+        page: v2::ssr::PageInfo,
+    ) -> Result<Vec<v2::ssr::HeadElement>, String> {
+        Ok(vec![
+            v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
+                name: "x-v2-hook".to_owned(),
+                content: format!("{event_name}:{}:{}", page.path, page.title),
+            }),
+            v2::ssr::HeadElement::Link(v2::ssr::LinkElement {
+                rel: "canonical".to_owned(),
+                href: format!("https://example.test{}", page.path),
+            }),
+            v2::ssr::HeadElement::Style(".v2-head{display:block}".to_owned()),
+        ])
+    }
+
+    fn on_ssr_slot(
+        event_name: &str,
+        slot_name: &str,
+        props: Vec<ConfigEntry>,
+    ) -> Result<String, String> {
+        let mut parts = Vec::with_capacity(props.len());
+        for entry in &props {
+            let formatted = format_config_value(&entry.value, &entry.nodes);
+            parts.push(format!("{}={formatted}", entry.key));
+        }
+        Ok(format!(
+            "<b>slot:{event_name}:{slot_name}:{}</b>",
+            parts.join(",")
+        ))
     }
 
     fn on_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -246,9 +291,117 @@ impl CordisPluginV2 for E2ePluginV2 {
             "cmd:ssr_render_template" => {
                 let resp = v2::ssr::render_template(&v2::ssr::RenderTemplateRequest {
                     template_id: "tpl".to_owned(),
-                    props: payload.to_vec(),
+                    props: vec![ConfigEntry {
+                        key: "raw".to_owned(),
+                        value: ConfigValue::StringVal(
+                            String::from_utf8_lossy(payload).into_owned(),
+                        ),
+                        nodes: Vec::new(),
+                    }],
                 })?;
                 Ok(resp.html.into_bytes())
+            }
+            "cmd:ssr_render_nested_template" => {
+                let resp = v2::ssr::render_template(&v2::ssr::RenderTemplateRequest {
+                    template_id: "user-card".to_owned(),
+                    props: vec![
+                        ConfigEntry {
+                            key: "user".to_owned(),
+                            value: ConfigValue::ObjectVal(vec![
+                                ConfigField {
+                                    key: "name".to_owned(),
+                                    node: 0,
+                                },
+                                ConfigField {
+                                    key: "roles".to_owned(),
+                                    node: 1,
+                                },
+                            ]),
+                            nodes: vec![
+                                ConfigValue::StringVal("Ada".to_owned()),
+                                ConfigValue::ArrayVal(vec![2, 3]),
+                                ConfigValue::StringVal("admin".to_owned()),
+                                ConfigValue::StringVal("editor".to_owned()),
+                            ],
+                        },
+                        ConfigEntry {
+                            key: "active".to_owned(),
+                            value: ConfigValue::BoolVal(true),
+                            nodes: Vec::new(),
+                        },
+                    ],
+                })?;
+                Ok(resp.html.into_bytes())
+            }
+            "cmd:ssr_register_head_hook" => {
+                let id = v2::ssr::register_head_hook("ssr:v2_head", 10)?;
+                Ok(id.to_string().into_bytes())
+            }
+            "cmd:ssr_register_slot_provider" => {
+                let id = v2::ssr::register_slot_provider(
+                    "sidebar",
+                    &v2::ssr::SlotProviderSource::Event("ssr:v2_slot".to_owned()),
+                    10,
+                )?;
+                Ok(id.to_string().into_bytes())
+            }
+            "cmd:timer_workflow" => {
+                let cron_id = v2::timer::schedule_cron(&v2::timer::ScheduleCronRequest {
+                    expression: "0 * * * *".to_owned(),
+                    utc_offset_secs: 0,
+                    event_name: "timer:tick".to_owned(),
+                    payload: b"cron".to_vec(),
+                })?;
+                let first_id = v2::timer::schedule_named(&v2::timer::ScheduleNamedTimerRequest {
+                    name: "job-a".to_owned(),
+                    kind: v2::timer::NamedTimerKind::Timeout(60_000),
+                    event_name: "timer:tick".to_owned(),
+                    payload: b"first".to_vec(),
+                    policy: v2::timer::ConflictPolicy::Reject,
+                })?;
+                let reject_err = v2::timer::schedule_named(&v2::timer::ScheduleNamedTimerRequest {
+                    name: "job-a".to_owned(),
+                    kind: v2::timer::NamedTimerKind::Timeout(60_000),
+                    event_name: "timer:tick".to_owned(),
+                    payload: b"dup".to_vec(),
+                    policy: v2::timer::ConflictPolicy::Reject,
+                })
+                .is_err();
+                let replaced_id =
+                    v2::timer::schedule_named(&v2::timer::ScheduleNamedTimerRequest {
+                        name: "job-a".to_owned(),
+                        kind: v2::timer::NamedTimerKind::Interval(60_000),
+                        event_name: "timer:tick".to_owned(),
+                        payload: b"second".to_vec(),
+                        policy: v2::timer::ConflictPolicy::Replace,
+                    })?;
+                let paused = v2::timer::pause_named("job-a")?;
+                let info_paused = v2::timer::get_named("job-a")?
+                    .ok_or_else(|| "expected job-a after pause".to_owned())?;
+                let resumed = v2::timer::resume_named("job-a")?;
+                let listed = v2::timer::list_named()?;
+                let listed_ok = listed.iter().any(|item| {
+                    item.name == "job-a" && !item.paused && item.timer_id == replaced_id
+                });
+                let cancelled_named = v2::timer::cancel_named("job-a")?;
+                let gone_after_cancel = v2::timer::get_named("job-a")?.is_none();
+                let cancelled_cron = v2::timer::cancel(cron_id)?;
+                Ok(format!(
+                    "cron={cron_id};first={first_id};replaced={replaced_id};reject_err={reject_err};paused={paused};info_paused={};resumed={resumed};listed_ok={listed_ok};cancelled_named={cancelled_named};gone={gone_after_cancel};cancelled_cron={cancelled_cron}",
+                    info_paused.paused
+                )
+                .into_bytes())
+            }
+            "cmd:timer_named_reject" => {
+                let name = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
+                let id = v2::timer::schedule_named(&v2::timer::ScheduleNamedTimerRequest {
+                    name: name.to_owned(),
+                    kind: v2::timer::NamedTimerKind::Timeout(60_000),
+                    event_name: "timer:tick".to_owned(),
+                    payload: Vec::new(),
+                    policy: v2::timer::ConflictPolicy::Reject,
+                })?;
+                Ok(id.to_string().into_bytes())
             }
             "cmd:pm_get" => {
                 let name = core::str::from_utf8(payload).map_err(|e| e.to_string())?;

@@ -1,4 +1,4 @@
-use crate::abi::decode_postcard;
+use crate::abi::{WasmConfigEntry, WasmConfigValue, decode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::limits::WasmResourceProfile;
 use cordis_core::Inject;
@@ -219,6 +219,108 @@ impl WasmConfigSchema {
             decode_postcard(config_bytes).map_err(|err| err.with_context(context()))?;
         self.validate_config_value(plugin_name, Some(&value))
             .map_err(|err| err.with_context(context()))
+    }
+
+    /// Validates typed `0.2.0` [`WasmConfigEntry`] items against this schema with O(1) field
+    /// lookup, returning a contextualized [`WasmHostError`] on failure.
+    pub fn validate_config_entries(
+        &self,
+        plugin_name: &str,
+        entries: &[WasmConfigEntry],
+    ) -> Result<(), WasmHostError> {
+        let context = || WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init);
+        if entries.is_empty() {
+            return self
+                .validate_config_value(plugin_name, None)
+                .map_err(|err| err.with_context(context()));
+        }
+        if entries.len() == 1 && entries[0].key.is_empty() {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "wasm plugin `{plugin_name}`: config must be an object when `config_schema` is declared, got {}",
+                wasm_config_value_kind(&entries[0].value)
+            ))
+            .with_context(context()));
+        }
+
+        let mut by_key: HashMap<&str, &WasmConfigValue> = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            by_key.insert(entry.key.as_str(), &entry.value);
+        }
+
+        for (field, spec) in &self.fields {
+            if spec.required {
+                match by_key.get(field.as_str()) {
+                    None | Some(WasmConfigValue::Null) => {
+                        return Err(WasmHostError::InvalidManifest(format!(
+                            "wasm plugin `{plugin_name}`: missing required config field `{field}` (expected {})",
+                            spec.field_type.as_str()
+                        ))
+                        .with_context(context()));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        for entry in entries {
+            if let Some(spec) = self.fields.get(&entry.key) {
+                if matches!(entry.value, WasmConfigValue::Null) {
+                    if spec.required {
+                        return Err(WasmHostError::InvalidManifest(format!(
+                            "wasm plugin `{plugin_name}`: required config field `{}` cannot be null",
+                            entry.key
+                        ))
+                        .with_context(context()));
+                    }
+                    continue;
+                }
+                if !matches_wasm_config_value_type(&entry.value, spec.field_type) {
+                    return Err(WasmHostError::InvalidManifest(format!(
+                        "wasm plugin `{plugin_name}`: config field `{}` expected {}, got {}",
+                        entry.key,
+                        spec.field_type.as_str(),
+                        wasm_config_value_kind(&entry.value)
+                    ))
+                    .with_context(context()));
+                }
+            } else if self.strict {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "wasm plugin `{plugin_name}`: unknown config field `{}` rejected by strict config_schema",
+                    entry.key
+                ))
+                .with_context(context()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn wasm_config_value_kind(value: &WasmConfigValue) -> &'static str {
+    match value {
+        WasmConfigValue::Null => "null",
+        WasmConfigValue::Bool(_) => "bool",
+        WasmConfigValue::Int(_) => "int",
+        WasmConfigValue::Float(_) => "float",
+        WasmConfigValue::String(_) => "string",
+        WasmConfigValue::Array(_) => "array",
+        WasmConfigValue::Object(_) => "object",
+    }
+}
+
+fn matches_wasm_config_value_type(value: &WasmConfigValue, expected: WasmConfigFieldType) -> bool {
+    match expected {
+        WasmConfigFieldType::String => matches!(value, WasmConfigValue::String(_)),
+        WasmConfigFieldType::Int => matches!(value, WasmConfigValue::Int(_)),
+        WasmConfigFieldType::Float => {
+            matches!(value, WasmConfigValue::Float(_) | WasmConfigValue::Int(_))
+        }
+        WasmConfigFieldType::Number => {
+            matches!(value, WasmConfigValue::Int(_) | WasmConfigValue::Float(_))
+        }
+        WasmConfigFieldType::Bool => matches!(value, WasmConfigValue::Bool(_)),
+        WasmConfigFieldType::Array => matches!(value, WasmConfigValue::Array(_)),
+        WasmConfigFieldType::Object => matches!(value, WasmConfigValue::Object(_)),
+        WasmConfigFieldType::Any => true,
     }
 }
 

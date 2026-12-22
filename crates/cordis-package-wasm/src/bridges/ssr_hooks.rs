@@ -1,5 +1,4 @@
 use super::ssr::SsrBridge;
-use crate::abi::{SsrHeadElement, decode_postcard, encode_postcard};
 use crate::host::WasmRpcCallerContext;
 use crate::loader::WasmPluginHandleSlot;
 use futures_util::StreamExt;
@@ -186,26 +185,23 @@ impl SsrBridge {
             return Vec::new();
         }
 
-        let payload = match encode_postcard(&(&page.path, &page.title)) {
-            Ok(bytes) => bytes,
-            Err(_) => return Vec::new(),
-        };
-        let payload_ref = payload.as_slice();
+        let page_path = page.path.as_str();
+        let page_title = page.title.as_str();
         let max_head_bytes_per_hook = self.max_head_bytes_per_hook;
         let max_head_elements_per_hook = self.max_head_elements_per_hook;
 
         let mut per_hook =
             futures_util::stream::iter(snapshot.iter().map(|(hook, slot)| async move {
                 let handle = slot.as_ref().and_then(WasmPluginHandleSlot::get)?;
-                let resp_bytes = handle
-                    .call_event_bytes(&hook.event_name, payload_ref)
+                let mut decoded = handle
+                    .call_ssr_head_bounded(
+                        &hook.event_name,
+                        page_path,
+                        page_title,
+                        max_head_bytes_per_hook,
+                    )
                     .await
                     .ok()?;
-                // Reject oversized wire payloads BEFORE postcard decoding to avoid unbounded allocations.
-                if resp_bytes.len() > max_head_bytes_per_hook {
-                    return None;
-                }
-                let mut decoded = decode_postcard::<Vec<SsrHeadElement>>(&resp_bytes).ok()?;
                 if decoded.len() > max_head_elements_per_hook {
                     decoded.truncate(max_head_elements_per_hook);
                 }

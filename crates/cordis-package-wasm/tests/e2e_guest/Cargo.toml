@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [features]
 default = []
 v2 = []
+v2-strict-schema = ["v2"]
 
 [dependencies]
 cordis-package-sdk = { path = "../../../../examples/cordis-package-sdk" }

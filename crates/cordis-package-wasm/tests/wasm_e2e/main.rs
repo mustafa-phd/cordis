@@ -13,3 +13,4 @@ mod harness;
 mod server_and_fs;
 mod wat_fixture;
 mod wit_v2;
+mod wit_v2_typed;

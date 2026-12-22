@@ -136,6 +136,29 @@ impl CordisPluginV2 for FullV2Plugin {
         events::emit("v2:watch_seen", event.path.as_bytes())
     }
 
+    fn on_ssr_head(event_name: &str, page: ssr::PageInfo) -> Result<Vec<ssr::HeadElement>, String> {
+        Ok(vec![ssr::HeadElement::Meta(ssr::MetaElement {
+            name: String::from(event_name),
+            content: format!("{}:{}", page.path, page.title),
+        })])
+    }
+
+    fn on_ssr_slot(
+        event_name: &str,
+        slot_name: &str,
+        props: Vec<types::ConfigEntry>,
+    ) -> Result<String, String> {
+        let label = props
+            .iter()
+            .find(|e| e.key == "label")
+            .and_then(|e| match &e.value {
+                types::ConfigValue::StringVal(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("empty");
+        Ok(format!("{event_name}:{slot_name}:{label}"))
+    }
+
     fn dispose() -> Result<(), String> {
         V2_PLUGIN_STATE.with(|slot| {
             slot.borrow_mut().disposed = true;
@@ -380,7 +403,7 @@ fn v2_all_remaining_capability_modules_round_trip() {
     harness.clear_logs();
     assert!(harness.logs().is_empty());
 
-    // 6. timer
+    // 6. timer (basic + cron + named)
     let tid = timer::schedule(&timer::ScheduleTimerRequest {
         delay_ms: 250,
         event_name: String::from("timer:ping"),
@@ -394,6 +417,59 @@ fn v2_all_remaining_capability_modules_round_trip() {
     assert!(timer::cancel(tid).unwrap());
     assert!(!timer::cancel(tid).unwrap());
     assert!(harness.timers().is_empty());
+
+    let cron_id = timer::schedule_cron(&timer::ScheduleCronRequest {
+        expression: String::from("*/5 * * * *"),
+        utc_offset_secs: 0,
+        event_name: String::from("timer:cron"),
+        payload: b"cron".to_vec(),
+    })
+    .unwrap();
+    assert!(timer::cancel(cron_id).unwrap());
+
+    let named_id = timer::schedule_named(&timer::ScheduleNamedTimerRequest {
+        name: String::from("sync-job"),
+        kind: timer::NamedTimerKind::Interval(1_000),
+        policy: timer::ConflictPolicy::Reject,
+        event_name: String::from("timer:sync"),
+        payload: Vec::new(),
+    })
+    .unwrap();
+    assert!(
+        timer::schedule_named(&timer::ScheduleNamedTimerRequest {
+            name: String::from("sync-job"),
+            kind: timer::NamedTimerKind::Timeout(500),
+            policy: timer::ConflictPolicy::Reject,
+            event_name: String::from("timer:sync"),
+            payload: Vec::new(),
+        })
+        .is_err()
+    );
+    let replaced_id = timer::schedule_named(&timer::ScheduleNamedTimerRequest {
+        name: String::from("sync-job"),
+        kind: timer::NamedTimerKind::Cron(timer::CronSchedule {
+            expression: String::from("0 * * * *"),
+            utc_offset_secs: 3600,
+        }),
+        policy: timer::ConflictPolicy::Replace,
+        event_name: String::from("timer:sync"),
+        payload: Vec::new(),
+    })
+    .unwrap();
+    assert_ne!(replaced_id, named_id);
+    assert!(timer::pause_named("sync-job").unwrap());
+    let info = timer::get_named("sync-job").unwrap().expect("named info");
+    assert_eq!(info.timer_id, replaced_id);
+    assert!(info.paused);
+    assert!(timer::resume_named("sync-job").unwrap());
+    assert!(!timer::get_named("sync-job").unwrap().unwrap().paused);
+    let listed = timer::list_named().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "sync-job");
+    assert!(timer::cancel_named("sync-job").unwrap());
+    assert!(!timer::cancel_named("sync-job").unwrap());
+    assert!(timer::get_named("sync-job").unwrap().is_none());
+    assert!(timer::list_named().unwrap().is_empty());
 
     // 7. server
     let rid = server::register_route("POST", "/v2/hook", "http:hook").unwrap();
@@ -430,7 +506,15 @@ fn v2_all_remaining_capability_modules_round_trip() {
             },
         )
         .mock_ssr_template(|req| {
-            let title: String = decode(&req.props).map_err(String::from)?;
+            let title = req
+                .props
+                .iter()
+                .find(|entry| entry.key == "title")
+                .and_then(|entry| match &entry.value {
+                    types::ConfigValue::StringVal(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .ok_or_else(|| String::from("missing title prop"))?;
             Ok(ssr::RenderTemplateResponse {
                 html: format!("<main id=\"{}\">{title}</main>", req.template_id),
             })
@@ -450,7 +534,11 @@ fn v2_all_remaining_capability_modules_round_trip() {
 
     let tpl = ssr::render_template(&ssr::RenderTemplateRequest {
         template_id: String::from("layout"),
-        props: encode(&String::from("Welcome")).unwrap(),
+        props: vec![types::ConfigEntry {
+            key: String::from("title"),
+            value: types::ConfigValue::StringVal(String::from("Welcome")),
+            nodes: Vec::new(),
+        }],
     })
     .unwrap();
     assert_eq!(tpl.html, "<main id=\"layout\">Welcome</main>");
@@ -555,14 +643,23 @@ fn cordis_plugin_v2_lifecycle_drivers_execute_end_to_end() {
     let harness = TestHarness::new();
     harness.seed_kv("items", "42", b"widget".to_vec());
 
-    // schema
+    // schema (typed WIT config-schema record)
     let schema = harness
         .schema_v2::<FullV2Plugin>()
         .expect("schema must exist");
     assert!(schema.strict);
-    let schema_bytes = harness.schema_v2_bytes::<FullV2Plugin>().unwrap();
-    let decoded_schema: ConfigSchema = decode(&schema_bytes).unwrap();
-    assert_eq!(decoded_schema, schema);
+    let wit_schema = harness
+        .schema_v2_wit::<FullV2Plugin>()
+        .unwrap()
+        .expect("wit schema must exist");
+    assert!(wit_schema.strict);
+    assert_eq!(wit_schema.fields.len(), 2);
+    assert!(
+        wit_schema
+            .fields
+            .iter()
+            .any(|f| f.name == "prefix" && f.required)
+    );
 
     // init
     let init_out = harness
@@ -626,6 +723,36 @@ fn cordis_plugin_v2_lifecycle_drivers_execute_end_to_end() {
         String::from_utf8(http_resp.body).unwrap(),
         "v2demo:http:v2_item:GET /items/42 id=42 kv=widget"
     );
+
+    // on_ssr_head_v2 & on_ssr_slot_v2
+    let head_els = harness
+        .on_ssr_head_v2::<FullV2Plugin>(
+            "ssr:head",
+            ssr::PageInfo {
+                path: String::from("/docs"),
+                title: String::from("Docs"),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        head_els,
+        vec![ssr::HeadElement::Meta(ssr::MetaElement {
+            name: String::from("ssr:head"),
+            content: String::from("/docs:Docs"),
+        })]
+    );
+    let slot_out = harness
+        .on_ssr_slot_v2::<FullV2Plugin>(
+            "slot:sidebar",
+            "sidebar",
+            vec![types::ConfigEntry {
+                key: String::from("label"),
+                value: types::ConfigValue::StringVal(String::from("Nav")),
+                nodes: Vec::new(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(slot_out, "slot:sidebar:sidebar:Nav");
 
     // on_fs_watch_v2
     harness
