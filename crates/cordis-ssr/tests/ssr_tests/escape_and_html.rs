@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::render_sync;
-use crate::*;
+use cordis_ssr::*;
 
 #[test]
 fn escape_text_zero_alloc_and_xss() {

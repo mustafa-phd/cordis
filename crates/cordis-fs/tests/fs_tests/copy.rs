@@ -5,12 +5,12 @@ use cordis_core::lock::lock;
 use futures_util::stream;
 use url::Url;
 
-use crate::entry::{CopyOptions, EntryType, Stats};
-use crate::error::{FsError, FsErrorCode, FsResult};
-use crate::provider::{BoxFuture, FsProvider, SupportedOps};
+use cordis_fs::entry::{CopyOptions, EntryType, Stats};
+use cordis_fs::error::{FsError, FsErrorCode, FsResult};
+use cordis_fs::provider::{BoxFuture, FsProvider, SupportedOps};
 
-use super::Fs;
-use super::copy::{COPY_DIRECTORY_CONCURRENCY, MAX_COPY_DEPTH};
+use cordis_fs::fs::Fs;
+use cordis_fs::fs::{COPY_DIRECTORY_CONCURRENCY, MAX_COPY_DEPTH};
 
 struct ConcurrentCopyProvider {
     state: Mutex<ConcurrentCopyState>,
@@ -124,10 +124,10 @@ impl FsProvider for ConcurrentCopyProvider {
         }
     }
 
-    fn capabilities(&self) -> crate::provider::Capabilities {
-        crate::provider::Capabilities {
+    fn capabilities(&self) -> cordis_fs::provider::Capabilities {
+        cordis_fs::provider::Capabilities {
             exclusive: true,
-            ..crate::provider::Capabilities::default()
+            ..cordis_fs::provider::Capabilities::default()
         }
     }
 
@@ -178,7 +178,7 @@ impl FsProvider for ConcurrentCopyProvider {
         })
     }
 
-    fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<crate::provider::DirEntryStream>> {
+    fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::provider::DirEntryStream>> {
         Box::pin(async move {
             let raw = Self::norm(&url);
             let state = lock(&self.state);
@@ -190,7 +190,7 @@ impl FsProvider for ConcurrentCopyProvider {
                     && !rest.is_empty()
                     && !rest.contains('/')
                 {
-                    items.push(Ok(crate::entry::DirEntry {
+                    items.push(Ok(cordis_fs::entry::DirEntry {
                         name: rest.to_owned(),
                         entry_type: if v.is_none() {
                             EntryType::Directory
@@ -205,14 +205,14 @@ impl FsProvider for ConcurrentCopyProvider {
                     && !rest.is_empty()
                     && !rest.contains('/')
                 {
-                    items.push(Ok(crate::entry::DirEntry {
+                    items.push(Ok(cordis_fs::entry::DirEntry {
                         name: rest.to_owned(),
                         entry_type: EntryType::Symlink,
                     }));
                 }
             }
             items.sort_by(|a, b| a.as_ref().unwrap().name.cmp(&b.as_ref().unwrap().name));
-            Ok(Box::pin(stream::iter(items)) as crate::provider::DirEntryStream)
+            Ok(Box::pin(stream::iter(items)) as cordis_fs::provider::DirEntryStream)
         })
     }
 
@@ -282,14 +282,14 @@ impl FsProvider for ConcurrentCopyProvider {
         })
     }
 
-    fn readlink(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::ReadlinkResult>> {
+    fn readlink(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::entry::ReadlinkResult>> {
         Box::pin(async move {
             let key = Self::norm(&url);
             let target =
                 lock(&self.state).links.get(&key).cloned().ok_or_else(|| {
                     FsError::new(FsErrorCode::NotFound, Some(url), "missing link")
                 })?;
-            Ok(crate::entry::ReadlinkResult { target })
+            Ok(cordis_fs::entry::ReadlinkResult { target })
         })
     }
 
@@ -301,7 +301,7 @@ impl FsProvider for ConcurrentCopyProvider {
         })
     }
 
-    fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::RealpathResult>> {
+    fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::entry::RealpathResult>> {
         Box::pin(async move {
             if !self.use_realpath {
                 return Err(FsError::not_supported(
@@ -314,7 +314,7 @@ impl FsProvider for ConcurrentCopyProvider {
             let resolved = Self::resolve_link_path(&state, &raw);
             let mut out = url;
             out.set_path(&resolved);
-            Ok(crate::entry::RealpathResult { url: out })
+            Ok(cordis_fs::entry::RealpathResult { url: out })
         })
     }
 }

@@ -39,6 +39,8 @@ pub use html::{
     island_with_directive, raw, script_json, script_json_raw, style, suspense, text, try_suspense,
     try_suspense_with_error_fallback,
 };
+#[doc(hidden)]
+pub use stream::write_static_fallback_to_string;
 pub use stream::{
     BoxByteStream, ByteStream, DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_RENDER_TIMEOUT, ErrorMode,
     HtmlStream, RenderOptions, into_box_byte_stream, render_byte_stream,
@@ -49,6 +51,3 @@ pub use wasm::{
     FragmentBody, FragmentRequest, FragmentResponse, HeadElement, decode_fragment_request,
     decode_fragment_response, encode_fragment_request, encode_fragment_response,
 };
-
-#[cfg(test)]
-mod tests;

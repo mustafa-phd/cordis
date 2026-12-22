@@ -22,12 +22,18 @@ use crate::watcher::{SharedHmrEvent, WasmHmr};
 
 pub use client_js::JS_CONTENT_TYPE;
 
-use client_js::HMR_CLIENT_JS;
+#[doc(hidden)]
+pub use client_js::HMR_CLIENT_JS;
+#[doc(hidden)]
+pub use guard::{
+    HmrCookieError, MAX_COOKIE_HEADER_BYTES, MAX_COOKIE_PAIRS, format_hmr_session_cookie,
+    generate_ephemeral_token, is_allowed_sec_fetch_site, is_loopback_authority,
+    is_valid_loopback_origin, is_valid_loopback_referer, scan_cookie_header_for_name,
+};
 use guard::{
-    format_hmr_session_cookie, generate_ephemeral_token, has_valid_bearer_token,
-    has_valid_loopback_host, has_valid_origin, has_valid_postcard_content_type,
-    has_valid_read_sec_fetch_site, has_valid_referer, has_valid_sec_fetch_site,
-    has_valid_session_cookie, validated_loopback_origin,
+    has_valid_bearer_token, has_valid_loopback_host, has_valid_origin,
+    has_valid_postcard_content_type, has_valid_read_sec_fetch_site, has_valid_referer,
+    has_valid_sec_fetch_site, has_valid_session_cookie, validated_loopback_origin,
 };
 
 /// Route path for triggering manual or supervisor-driven `.wasm` hot reloads.
@@ -52,8 +58,9 @@ pub const fn loopback_bind_addr(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EventWireFormat {
+pub enum EventWireFormat {
     Sse,
     Postcard,
 }
@@ -444,22 +451,25 @@ fn parse_last_event_id(req: &web::HttpRequest) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
-fn encode_shared_event_chunk(format: EventWireFormat, shared: &SharedHmrEvent) -> Bytes {
+#[doc(hidden)]
+pub fn encode_shared_event_chunk(format: EventWireFormat, shared: &SharedHmrEvent) -> Bytes {
     match format {
         EventWireFormat::Sse => shared.sse_frame(encode_sse_chunk),
         EventWireFormat::Postcard => shared.postcard_frame(encode_postcard_chunk),
     }
 }
 
-fn encode_event_chunk(format: EventWireFormat, env: &HmrEventEnvelope) -> Bytes {
+#[doc(hidden)]
+pub fn encode_event_chunk(format: EventWireFormat, env: &HmrEventEnvelope) -> Bytes {
     match format {
         EventWireFormat::Sse => encode_sse_chunk(env),
         EventWireFormat::Postcard => encode_postcard_chunk(env),
     }
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SseFormatError {
+pub enum SseFormatError {
     InvalidEventName,
     InvalidEventId,
 }
@@ -468,7 +478,8 @@ enum SseFormatError {
 ///
 /// Rejects `\r` and `\n` in `event`, rejects `\r`, `\n`, and `\0` in `id`, splits `data`
 /// on `\r\n`, `\r`, and `\n` into `data:` lines, and terminates the frame with a blank line.
-fn format_sse_event(id: &str, event: &str, data: &str) -> Result<Vec<u8>, SseFormatError> {
+#[doc(hidden)]
+pub fn format_sse_event(id: &str, event: &str, data: &str) -> Result<Vec<u8>, SseFormatError> {
     let id_bytes = id.as_bytes();
     if id_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | b'\0')) {
         return Err(SseFormatError::InvalidEventId);
@@ -525,7 +536,8 @@ fn encode_postcard_chunk(env: &HmrEventEnvelope) -> Bytes {
     Bytes::from(encode_postcard_frame(env).unwrap_or_default())
 }
 
-fn format_envelope_json(env: &HmrEventEnvelope) -> String {
+#[doc(hidden)]
+pub fn format_envelope_json(env: &HmrEventEnvelope) -> String {
     let mut out = String::with_capacity(192);
     let _ = write!(
         out,
@@ -618,87 +630,4 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_event_chunk_formats_sse_frames_with_local_formatter() {
-        let env = HmrEventEnvelope {
-            seq: 7,
-            timestamp_ms: 1_700_000_000_000,
-            event: ReloadEvent::Reloaded {
-                path: "/plugins/demo.wasm".to_owned(),
-                plugin_name: "demo".to_owned(),
-                replaced_fibers: 2,
-            },
-        };
-        let chunk = encode_event_chunk(EventWireFormat::Sse, &env);
-        let text = std::str::from_utf8(&chunk).expect("valid utf8");
-        let expected_json = format_envelope_json(&env);
-        assert_eq!(
-            text,
-            format!("id: 7\nevent: reloaded\ndata: {expected_json}\n\n")
-        );
-    }
-
-    #[test]
-    fn format_sse_event_splits_multiline_data_and_rejects_control_bytes() {
-        let multi = format_sse_event("42", "update", "line1\nline2\r\nline3\rline4")
-            .expect("valid multiline event");
-        assert_eq!(
-            multi,
-            b"id: 42\nevent: update\ndata: line1\ndata: line2\ndata: line3\ndata: line4\n\n"
-        );
-
-        assert_eq!(
-            format_sse_event("1", "ping", "").expect("empty data"),
-            b"id: 1\nevent: ping\ndata: \n\n"
-        );
-        assert_eq!(
-            format_sse_event("1", "ping", "a\n").expect("trailing newline"),
-            b"id: 1\nevent: ping\ndata: a\ndata: \n\n"
-        );
-
-        for bad_event in ["bad\rname", "bad\nname", "bad\r\nname", "\r", "\n"] {
-            assert_eq!(
-                format_sse_event("1", bad_event, "ok"),
-                Err(SseFormatError::InvalidEventName)
-            );
-        }
-        for bad_id in ["bad\rid", "bad\nid", "bad\0id", "a\r\nb", "\0"] {
-            assert_eq!(
-                format_sse_event(bad_id, "ok", "ok"),
-                Err(SseFormatError::InvalidEventId)
-            );
-        }
-    }
-
-    #[test]
-    fn encode_shared_event_chunk_populates_only_requested_format() {
-        let shared = SharedHmrEvent::new(HmrEventEnvelope {
-            seq: 9,
-            timestamp_ms: 1_700_000_000_000,
-            event: ReloadEvent::Reloaded {
-                path: "/plugins/demo.wasm".to_owned(),
-                plugin_name: "demo".to_owned(),
-                replaced_fibers: 1,
-            },
-        });
-        assert!(!shared.has_cached_sse());
-        assert!(!shared.has_cached_postcard());
-
-        let sse_a = encode_shared_event_chunk(EventWireFormat::Sse, &shared);
-        let sse_b = encode_shared_event_chunk(EventWireFormat::Sse, &shared);
-        assert_eq!(sse_a, sse_b);
-        assert!(shared.has_cached_sse());
-        assert!(!shared.has_cached_postcard());
-
-        let bin_a = encode_shared_event_chunk(EventWireFormat::Postcard, &shared);
-        let bin_b = encode_shared_event_chunk(EventWireFormat::Postcard, &shared);
-        assert_eq!(bin_a, bin_b);
-        assert!(shared.has_cached_postcard());
-    }
 }

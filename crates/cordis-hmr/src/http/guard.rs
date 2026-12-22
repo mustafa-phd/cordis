@@ -19,12 +19,15 @@ const MAX_REFERER_HEADER_BYTES: usize = 2048;
 const MAX_SEC_FETCH_SITE_BYTES: usize = 32;
 const MAX_AUTHORIZATION_HEADER_BYTES: usize = 4096;
 const MAX_CONTENT_TYPE_HEADER_BYTES: usize = 256;
-const MAX_COOKIE_HEADER_BYTES: usize = 4096;
-const MAX_COOKIE_PAIRS: usize = 64;
+#[doc(hidden)]
+pub const MAX_COOKIE_HEADER_BYTES: usize = 4096;
+#[doc(hidden)]
+pub const MAX_COOKIE_PAIRS: usize = 64;
 
 static TOKEN_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(super) fn generate_ephemeral_token() -> String {
+#[doc(hidden)]
+pub fn generate_ephemeral_token() -> String {
     let mut bytes = [0u8; 32];
     if std::fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -65,7 +68,8 @@ fn encode_hex_32(bytes: &[u8; 32]) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HmrCookieError {
+#[doc(hidden)]
+pub enum HmrCookieError {
     InvalidValue,
 }
 
@@ -77,7 +81,8 @@ const fn is_cookie_octet(b: u8) -> bool {
 
 /// Formats the `SameSite=Strict`, `HttpOnly`, `Path=/hmr/events` session cookie carrying
 /// the ephemeral HMR token after single-pass RFC 6265 `cookie-octet` validation.
-pub(super) fn format_hmr_session_cookie(token: &str) -> Result<String, HmrCookieError> {
+#[doc(hidden)]
+pub fn format_hmr_session_cookie(token: &str) -> Result<String, HmrCookieError> {
     if !token.bytes().all(is_cookie_octet) {
         return Err(HmrCookieError::InvalidValue);
     }
@@ -163,7 +168,8 @@ fn extract_session_cookie_from_headers(req: &web::HttpRequest) -> Option<&str> {
 
 /// Scans a single `Cookie` header value in O(min(len, MAX_COOKIE_HEADER_BYTES)) time with zero
 /// regular expressions and zero heap allocations, returning the first value matching `target_name`.
-fn scan_cookie_header_for_name<'a>(
+#[doc(hidden)]
+pub fn scan_cookie_header_for_name<'a>(
     header: &'a str,
     target_name: &str,
     pair_count: &mut usize,
@@ -324,11 +330,13 @@ pub(super) fn has_valid_postcard_content_type(req: &web::HttpRequest) -> bool {
         .eq_ignore_ascii_case(POSTCARD_CONTENT_TYPE)
 }
 
-fn is_allowed_sec_fetch_site(value: &str) -> bool {
+#[doc(hidden)]
+pub fn is_allowed_sec_fetch_site(value: &str) -> bool {
     value.eq_ignore_ascii_case("same-origin") || value.eq_ignore_ascii_case("none")
 }
 
-fn is_valid_loopback_origin(origin: &str) -> bool {
+#[doc(hidden)]
+pub fn is_valid_loopback_origin(origin: &str) -> bool {
     let authority = if let Some(rest) = strip_ascii_prefix_ignore_case(origin, "http://") {
         rest
     } else if let Some(rest) = strip_ascii_prefix_ignore_case(origin, "https://") {
@@ -339,7 +347,8 @@ fn is_valid_loopback_origin(origin: &str) -> bool {
     is_loopback_authority(authority)
 }
 
-fn is_valid_loopback_referer(referer: &str) -> bool {
+#[doc(hidden)]
+pub fn is_valid_loopback_referer(referer: &str) -> bool {
     let rest = if let Some(rest) = strip_ascii_prefix_ignore_case(referer, "http://") {
         rest
     } else if let Some(rest) = strip_ascii_prefix_ignore_case(referer, "https://") {
@@ -357,7 +366,8 @@ fn is_valid_loopback_referer(referer: &str) -> bool {
 
 /// Validates a loopback `host[:port]` authority (`127.0.0.1`, `localhost`, or `[::1]`) in O(1)
 /// time with zero regular expressions.
-fn is_loopback_authority(authority: &str) -> bool {
+#[doc(hidden)]
+pub fn is_loopback_authority(authority: &str) -> bool {
     if authority.is_empty() || authority.len() > MAX_HOST_HEADER_BYTES {
         return false;
     }
@@ -404,244 +414,5 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
         Some(tail)
     } else {
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ephemeral_tokens_are_64_hex_chars_and_unique() {
-        let t1 = generate_ephemeral_token();
-        let t2 = generate_ephemeral_token();
-        assert_eq!(t1.len(), 64);
-        assert_eq!(t2.len(), 64);
-        assert!(t1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        assert!(t2.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        assert_ne!(t1, t2);
-    }
-
-    #[test]
-    fn loopback_authority_accepts_only_loopback_hosts_and_valid_ports() {
-        for valid in [
-            "127.0.0.1",
-            "127.0.0.1:80",
-            "127.0.0.1:65535",
-            "localhost",
-            "LOCALHOST",
-            "localhost:3000",
-            "[::1]",
-            "[::1]:8080",
-        ] {
-            assert!(
-                is_loopback_authority(valid),
-                "expected loopback authority to be accepted: {valid}"
-            );
-        }
-
-        for invalid in [
-            "",
-            "0.0.0.0",
-            "127.0.0.2",
-            "evil.example",
-            "evil.example:8080",
-            "localhost.evil.example",
-            "127.0.0.1.evil.example",
-            "127.0.0.1@evil.example",
-            "user@127.0.0.1",
-            "127.0.0.1:",
-            "127.0.0.1:0",
-            "127.0.0.1:65536",
-            "127.0.0.1:abc",
-            "127.0.0.1:80:80",
-            "127.0.0.1:80/path",
-            "::1",
-            "[::1]:",
-            "[::1]:0",
-            "[::1]:99999",
-            "[::2]",
-        ] {
-            assert!(
-                !is_loopback_authority(invalid),
-                "expected non-loopback or malformed authority to be rejected: {invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn loopback_origin_validation_accepts_only_http_https_loopback() {
-        for valid in [
-            "http://127.0.0.1",
-            "http://127.0.0.1:3000",
-            "https://127.0.0.1:8443",
-            "http://localhost",
-            "HTTPS://LOCALHOST:5173",
-            "http://[::1]",
-            "https://[::1]:8080",
-        ] {
-            assert!(
-                is_valid_loopback_origin(valid),
-                "expected loopback origin to be accepted: {valid}"
-            );
-        }
-
-        for invalid in [
-            "",
-            "null",
-            "https://evil.example",
-            "http://localhost.evil.example",
-            "http://127.0.0.1:3000/path",
-            "http://user@127.0.0.1:3000",
-            "file://localhost",
-            "ws://127.0.0.1:3000",
-            "javascript://localhost",
-        ] {
-            assert!(
-                !is_valid_loopback_origin(invalid),
-                "expected untrusted origin to be rejected: {invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn loopback_referer_validation_accepts_only_http_https_loopback_urls() {
-        for valid in [
-            "http://127.0.0.1",
-            "http://127.0.0.1:3000/",
-            "http://127.0.0.1:3000/app/index.html?dev=1#top",
-            "https://localhost:5173/dashboard",
-            "HTTP://LOCALHOST/page",
-            "http://[::1]:3000/",
-            "https://[::1]/app?foo=bar",
-        ] {
-            assert!(
-                is_valid_loopback_referer(valid),
-                "expected loopback referer to be accepted: {valid}"
-            );
-        }
-
-        for invalid in [
-            "",
-            "https://evil.example/",
-            "http://localhost.evil.example/app",
-            "http://127.0.0.1.evil.example/",
-            "http://user@127.0.0.1:3000/",
-            "http://127.0.0.1:3000@evil.example/",
-            "http://127.0.0.1:3000\\evil.example/",
-            "file:///tmp/index.html",
-            "javascript://localhost/x",
-        ] {
-            assert!(
-                !is_valid_loopback_referer(invalid),
-                "expected untrusted referer to be rejected: {invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn sec_fetch_site_accepts_only_same_origin_and_none() {
-        assert!(is_allowed_sec_fetch_site("same-origin"));
-        assert!(is_allowed_sec_fetch_site("SAME-ORIGIN"));
-        assert!(is_allowed_sec_fetch_site("none"));
-        assert!(is_allowed_sec_fetch_site("NONE"));
-
-        for invalid in ["", "cross-site", "same-site", "same-origin, cross-site"] {
-            assert!(
-                !is_allowed_sec_fetch_site(invalid),
-                "expected Sec-Fetch-Site to be rejected: {invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn session_cookie_formatting_sets_httponly_samesite_strict_and_events_path() {
-        let header = format_hmr_session_cookie("abc123").expect("valid cookie");
-        assert_eq!(
-            header,
-            "cordis_hmr_session=abc123; Path=/hmr/events; HttpOnly; SameSite=Strict"
-        );
-
-        let token = generate_ephemeral_token();
-        let ephemeral_header = format_hmr_session_cookie(&token).expect("valid ephemeral token");
-        assert_eq!(
-            ephemeral_header,
-            format!("cordis_hmr_session={token}; Path=/hmr/events; HttpOnly; SameSite=Strict")
-        );
-
-        for invalid in [
-            "tok\r\nX-Injected: 1",
-            "tok\nval",
-            "tok\rval",
-            "tok\0val",
-            "tok\x1fval",
-            "tok\x7fval",
-            "tok with space",
-            "tok\twith\ttab",
-            "\"quoted\"",
-            "tok\"quote",
-            "tok; Evil=1",
-            "tok,comma",
-            "tok\\slash",
-            "tok\u{00e9}",
-        ] {
-            assert_eq!(
-                format_hmr_session_cookie(invalid),
-                Err(HmrCookieError::InvalidValue),
-                "expected invalid RFC 6265 token to be rejected: {invalid:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn bounded_cookie_scanner_extracts_first_match_and_enforces_limits() {
-        let mut count = 0;
-        assert_eq!(
-            scan_cookie_header_for_name(
-                "other=1; cordis_hmr_session=tok123; cordis_hmr_session=second",
-                HMR_SESSION_COOKIE_NAME,
-                &mut count
-            ),
-            Some("tok123")
-        );
-
-        let mut count = 0;
-        assert_eq!(
-            scan_cookie_header_for_name(
-                " cordis_hmr_session = \"quoted-tok\" ; theme=dark",
-                HMR_SESSION_COOKIE_NAME,
-                &mut count
-            ),
-            Some("quoted-tok")
-        );
-
-        let mut count = 0;
-        assert_eq!(
-            scan_cookie_header_for_name("other=1; foo=bar", HMR_SESSION_COOKIE_NAME, &mut count),
-            None
-        );
-
-        // Oversized Cookie header is rejected.
-        let oversized = format!(
-            "pad={}; {HMR_SESSION_COOKIE_NAME}=tok",
-            "a".repeat(MAX_COOKIE_HEADER_BYTES)
-        );
-        let mut count = 0;
-        assert_eq!(
-            scan_cookie_header_for_name(&oversized, HMR_SESSION_COOKIE_NAME, &mut count),
-            None
-        );
-
-        // Excessive cookie pairs before target are bounded and rejected.
-        let mut many_pairs = String::new();
-        for i in 0..=MAX_COOKIE_PAIRS {
-            many_pairs.push_str(&format!("k{i}=v; "));
-        }
-        many_pairs.push_str(&format!("{HMR_SESSION_COOKIE_NAME}=tok"));
-        let mut count = 0;
-        assert_eq!(
-            scan_cookie_header_for_name(&many_pairs, HMR_SESSION_COOKIE_NAME, &mut count),
-            None
-        );
     }
 }

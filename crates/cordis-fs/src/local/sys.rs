@@ -29,10 +29,3 @@ pub(super) fn check_write_access(c_path: &std::ffi::CStr) -> io::Result<()> {
         Err(io::Error::last_os_error())
     }
 }
-
-#[cfg(all(test, unix))]
-#[allow(unsafe_code)]
-pub(super) fn is_root() -> bool {
-    // SAFETY: `geteuid` has no preconditions and is always safe to call.
-    unsafe { libc::geteuid() == 0 }
-}

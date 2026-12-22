@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use super::*;
+use cordis_fs::glob::*;
 
 #[test]
 fn glob_pattern_dot_matches_literal_dot_only() {
@@ -209,8 +209,8 @@ fn glob_matcher_literal_fast_path_and_brace_edge_cases() {
         r"\{literal,brace\}.txt".to_owned(),
     ])
     .unwrap();
-    assert!(lit_only.nfa.is_none());
-    assert_eq!(lit_only.literals.len(), 4);
+    assert!(!lit_only.debug_has_nfa());
+    assert_eq!(lit_only.debug_literal_count(), 4);
     assert!(lit_only.is_match("exact/path.txt"));
     assert!(lit_only.is_match("leading/literal.md"));
     assert!(lit_only.is_match("escaped*star.txt"));

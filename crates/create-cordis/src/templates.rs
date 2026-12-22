@@ -7,9 +7,6 @@ mod wasm_plugin_go;
 mod wasm_plugin_js;
 mod wasm_plugin_python;
 
-#[cfg(test)]
-mod tests;
-
 pub use catalog::{
     BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES,
     TemplateFile,

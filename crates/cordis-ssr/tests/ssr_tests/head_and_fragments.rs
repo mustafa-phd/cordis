@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::render_sync;
-use crate::*;
+use cordis_ssr::*;
 
 #[test]
 fn render_head_hook_ordering_and_escaping() {

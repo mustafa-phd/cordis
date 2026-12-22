@@ -15,7 +15,7 @@ use super::error::{
 };
 
 /// Internal abstraction over OS directory watch registration to enable deterministic unit tests.
-pub(super) trait OsWatcher: Send {
+pub trait OsWatcher: Send {
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()>;
     fn unwatch(&mut self, path: &Path) -> notify::Result<()>;
 }
@@ -30,7 +30,7 @@ impl OsWatcher for RecommendedWatcher {
     }
 }
 
-pub(super) struct WatchRegistry {
+pub struct WatchRegistry {
     pub(super) notify_watcher: Option<Box<dyn OsWatcher>>,
     /// Maps each watched logical directory path to its canonical on-disk target directory.
     pub(super) logical_to_canonical: HashMap<PathBuf, PathBuf>,
@@ -45,7 +45,7 @@ pub(super) struct WatchRegistry {
 }
 
 impl WatchRegistry {
-    pub(super) fn new(notify_watcher: Box<dyn OsWatcher>) -> Self {
+    pub fn new(notify_watcher: Box<dyn OsWatcher>) -> Self {
         Self {
             notify_watcher: Some(notify_watcher),
             logical_to_canonical: HashMap::new(),
@@ -56,7 +56,7 @@ impl WatchRegistry {
         }
     }
 
-    pub(super) fn register_dir(
+    pub fn register_dir(
         &mut self,
         logical_dir: PathBuf,
         canonical_dir: PathBuf,
@@ -116,7 +116,7 @@ impl WatchRegistry {
     }
 
     /// Map a canonical OS event path to all logical paths aliasing it in O(1) per alias.
-    pub(super) fn map_canonical_event_path(&self, event_path: &Path) -> Vec<PathBuf> {
+    pub fn map_canonical_event_path(&self, event_path: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let (Some(parent), Some(file_name)) = (event_path.parent(), event_path.file_name())
             && let Some(parent_aliases) = self.canonical_to_logicals.get(parent)
@@ -135,16 +135,15 @@ impl WatchRegistry {
         out
     }
 
-    pub(super) fn watched_logical_dirs(&self) -> HashSet<PathBuf> {
+    pub fn watched_logical_dirs(&self) -> HashSet<PathBuf> {
         self.logical_to_canonical.keys().cloned().collect()
     }
 
-    #[cfg(test)]
-    pub(super) fn watched_canonical_dirs(&self) -> HashSet<PathBuf> {
+    pub fn watched_canonical_dirs(&self) -> HashSet<PathBuf> {
         self.canonical_refcounts.keys().cloned().collect()
     }
 
-    pub(super) fn dispose(&mut self) {
+    pub fn dispose(&mut self) {
         if let Some(mut nw) = self.notify_watcher.take() {
             for (canonical_dir, _) in self.canonical_refcounts.drain() {
                 let _ = nw.unwatch(&canonical_dir);
@@ -170,7 +169,7 @@ enum WalkFrame {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn register_dir_tree(
+pub fn register_dir_tree(
     registry: &mut WatchRegistry,
     watch_root: &Path,
     start_logical: &Path,
@@ -423,7 +422,7 @@ pub(super) fn register_dir_tree_with_canonical(
     Ok(discovered_files)
 }
 
-pub(super) fn unwatch_dir_tree(registry: &mut WatchRegistry, logical_path: &Path) -> bool {
+pub fn unwatch_dir_tree(registry: &mut WatchRegistry, logical_path: &Path) -> bool {
     if !registry.logical_to_canonical.contains_key(logical_path) {
         return false;
     }

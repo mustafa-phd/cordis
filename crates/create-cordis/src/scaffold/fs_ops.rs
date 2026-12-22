@@ -5,7 +5,8 @@ use crate::templates::{
     BuiltinTemplate, render_template_contents, to_valid_cargo_name, validate_template_rel_path,
 };
 
-pub(super) enum TargetState {
+#[doc(hidden)]
+pub enum TargetState {
     NotFound,
     EmptyDir,
     NonEmptyDir,
@@ -46,7 +47,8 @@ pub(super) fn inspect_target(root_dir: &Path, project: &str) -> Result<TargetSta
     }
 }
 
-pub(super) fn ensure_safe_overwrite_target(
+#[doc(hidden)]
+pub fn ensure_safe_overwrite_target(
     root_dir: &Path,
     cwd: &Path,
     project: &str,
@@ -68,7 +70,8 @@ pub(super) fn ensure_safe_overwrite_target(
     Ok(())
 }
 
-pub(super) fn prepare_dir(
+#[doc(hidden)]
+pub fn prepare_dir(
     root_dir: &Path,
     cwd: &Path,
     project: &str,
@@ -158,7 +161,8 @@ fn cleanup_partial_writes(created_files: &[PathBuf], created_dirs: &[PathBuf]) {
     }
 }
 
-pub(crate) fn write_template_files(
+#[doc(hidden)]
+pub fn write_template_files(
     root_dir: &Path,
     project: &str,
     tpl: BuiltinTemplate,

@@ -15,6 +15,9 @@ mod sys;
 pub mod watcher;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use provider::{CHUNK_SIZE, read_dir_batch, read_regular_chunk};
+#[cfg(not(target_arch = "wasm32"))]
 pub use provider::{LocalFs, MAX_LINKS};
 
 #[cfg(target_arch = "wasm32")]

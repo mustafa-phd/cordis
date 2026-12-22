@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use super::*;
+use create_cordis::templates::{
+    BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES,
+    is_valid_cargo_name, to_valid_cargo_name, validate_template_rel_path,
+};
 
 #[test]
 fn builtin_template_lookup_and_metadata() {

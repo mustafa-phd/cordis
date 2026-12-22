@@ -18,10 +18,10 @@ use super::mount::FsOp;
 use super::service::Fs;
 
 /// Maximum number of concurrent child operations during a recursive directory copy.
-pub(super) const COPY_DIRECTORY_CONCURRENCY: usize = 16;
+pub const COPY_DIRECTORY_CONCURRENCY: usize = 16;
 
 /// Maximum directory nesting depth allowed during a recursive copy.
-pub(super) const MAX_COPY_DEPTH: usize = 64;
+pub const MAX_COPY_DEPTH: usize = 64;
 
 #[derive(Clone, Default)]
 struct CopyAncestors {

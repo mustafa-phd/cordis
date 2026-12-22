@@ -6,5 +6,8 @@ mod reload;
 mod types;
 
 #[cfg(feature = "ntex")]
-pub(crate) use events::SharedHmrEvent;
+#[doc(hidden)]
+pub use events::SharedHmrEvent;
+#[doc(hidden)]
+pub use types::canonicalize_best_effort;
 pub use types::{WasmHmr, WatchedPlugin};

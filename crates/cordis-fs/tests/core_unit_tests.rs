@@ -1,0 +1,291 @@
+use cordis_fs::*;
+use url::Url;
+
+#[test]
+fn path_normalization_posix_windows_unc_and_segments() {
+    let file_base = Url::parse("file:///workspace/app/").unwrap();
+    assert_eq!(
+        resolve_path("foo/bar.txt", Some(&file_base))
+            .unwrap()
+            .as_str(),
+        "file:///workspace/app/foo/bar.txt"
+    );
+    assert_eq!(
+        resolve_path("../baz/", Some(&file_base)).unwrap().as_str(),
+        "file:///workspace/baz/"
+    );
+    assert_eq!(
+        resolve_path("/etc/hosts", Some(&file_base))
+            .unwrap()
+            .as_str(),
+        "file:///etc/hosts"
+    );
+    assert_eq!(
+        resolve_path(r"C:\Users\app\a.txt", Some(&file_base))
+            .unwrap()
+            .as_str(),
+        "file:///C:/Users/app/a.txt"
+    );
+    assert_eq!(
+        resolve_path(r"\\server\share\dir\file.txt", Some(&file_base))
+            .unwrap()
+            .as_str(),
+        "file://server/share/dir/file.txt"
+    );
+    // Special characters in path names are percent-encoded
+    assert_eq!(
+        resolve_path(["a#b?c%d.txt", r"x\y"], Some(&file_base))
+            .unwrap()
+            .as_str(),
+        "file:///workspace/app/a%23b%3Fc%25d.txt/x%5Cy"
+    );
+    // `is_url` requires >= 2-char scheme so `C:\foo` is not a URL
+    assert!(!is_url(r"C:\foo"));
+    assert!(is_url("memory:///a.txt"));
+    assert!(is_url("s3://bucket/key"));
+    // Segments reject empty, `.`, `..`, and `/`
+    assert_eq!(
+        resolve_path(["a/b"], Some(&file_base)).unwrap_err().code,
+        FsErrorCode::InvalidPath
+    );
+    assert_eq!(
+        resolve_path([".."], Some(&file_base)).unwrap_err().code,
+        FsErrorCode::InvalidPath
+    );
+    // `assert_location` rejects query, fragment, and `%2F`
+    let bad_q = Url::parse("memory:///a.txt?x=1").unwrap();
+    assert_eq!(
+        assert_location(&bad_q).unwrap_err().code,
+        FsErrorCode::InvalidPath
+    );
+    let bad_f = Url::parse("memory:///a.txt#frag").unwrap();
+    assert_eq!(
+        assert_location(&bad_f).unwrap_err().code,
+        FsErrorCode::InvalidPath
+    );
+    let bad_sep = Url::parse("memory:///a%2Fb.txt").unwrap();
+    assert_eq!(
+        assert_location(&bad_sep).unwrap_err().code,
+        FsErrorCode::InvalidPath
+    );
+}
+
+#[test]
+fn glob_filter_matches_and_negates() {
+    let filter = WatchFilter::Patterns(vec![
+        "src/**/*.ts".to_owned(),
+        "!src/**/*.spec.ts".to_owned(),
+    ]);
+    let pred = create_filter(&filter).unwrap();
+    assert!(pred("src", true));
+    assert!(pred("src/a.ts", false));
+    assert!(pred("src/nested/b.ts", false));
+    assert!(!pred("src/a.spec.ts", false));
+    assert!(!pred("lib/b.ts", false));
+
+    // Escaping root fails with InvalidPath
+    let bad = WatchFilter::Patterns(vec!["../outside".to_owned()]);
+    assert_eq!(
+        create_filter(&bad)
+            .err()
+            .expect("expected InvalidPath")
+            .code,
+        FsErrorCode::InvalidPath
+    );
+}
+
+#[test]
+fn postcard_serialization_roundtrip() {
+    let stats = Stats {
+        entry_type: EntryType::File,
+        size: 42,
+        mtime_ms: 1_700_000_000_000,
+        mode: Some(0o644),
+        ino: Some(12345),
+        dev: Some(99),
+        version: Some("rev-7".to_owned()),
+    };
+    let encoded = postcard::to_allocvec(&stats).unwrap();
+    let decoded: Stats = postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded, stats);
+
+    let err = FsError::new(
+        FsErrorCode::VersionMismatch,
+        Some(Url::parse("memory:///a.txt").unwrap()),
+        "mismatch",
+    );
+    let encoded_err = postcard::to_allocvec(&err).unwrap();
+    let decoded_err: FsError = postcard::from_bytes(&encoded_err).unwrap();
+    assert_eq!(decoded_err, err);
+
+    let write_opts = WriteOptions {
+        append: true,
+        ..WriteOptions::default()
+    };
+    let decoded_wo: WriteOptions =
+        postcard::from_bytes(&postcard::to_allocvec(&write_opts).unwrap()).unwrap();
+    assert_eq!(decoded_wo, write_opts);
+
+    let caps = Capabilities {
+        append: true,
+        ..Capabilities::default()
+    };
+    let decoded_caps: Capabilities =
+        postcard::from_bytes(&postcard::to_allocvec(&caps).unwrap()).unwrap();
+    assert_eq!(decoded_caps, caps);
+
+    let walk_opts = WalkOptions::default();
+    let decoded_walk: WalkOptions =
+        postcard::from_bytes(&postcard::to_allocvec(&walk_opts).unwrap()).unwrap();
+    assert_eq!(decoded_walk, walk_opts);
+
+    let glob_opts = GlobOptions::pattern("src/**/*.rs").with_exclude(["**/target/**"]);
+    let decoded_glob: GlobOptions =
+        postcard::from_bytes(&postcard::to_allocvec(&glob_opts).unwrap()).unwrap();
+    assert_eq!(decoded_glob, glob_opts);
+
+    let walk_entry = WalkEntry {
+        url: Url::parse("memory:///src/lib.rs").unwrap(),
+        relative_path: "src/lib.rs".to_owned(),
+        name: "lib.rs".to_owned(),
+        entry_type: EntryType::File,
+        depth: 2,
+    };
+    let decoded_entry: WalkEntry =
+        postcard::from_bytes(&postcard::to_allocvec(&walk_entry).unwrap()).unwrap();
+    assert_eq!(decoded_entry, walk_entry);
+}
+
+#[test]
+fn display_includes_url_when_present() {
+    let url = Url::parse("file:///workspace/missing.txt").unwrap();
+    let err = FsError::new(
+        FsErrorCode::NotFound,
+        Some(url),
+        "No such file or directory",
+    );
+    assert_eq!(
+        err.to_string(),
+        "FsError(NotFound, file:///workspace/missing.txt): No such file or directory"
+    );
+}
+
+#[test]
+fn display_omits_url_when_none() {
+    let err = FsError::new(FsErrorCode::InvalidPath, None, "path is invalid");
+    assert_eq!(err.to_string(), "FsError(InvalidPath): path is invalid");
+}
+
+#[test]
+fn display_keeps_consistent_header_when_message_mentions_url() {
+    let url = Url::parse("memory:///a.txt").unwrap();
+    let err = FsError::new(
+        FsErrorCode::VersionMismatch,
+        Some(url.clone()),
+        format!("expected version \"v1\" at {url}, found no entry"),
+    );
+    assert_eq!(
+        err.to_string(),
+        "FsError(VersionMismatch, memory:///a.txt): expected version \"v1\" at memory:///a.txt, found no entry"
+    );
+}
+
+#[test]
+fn intercept_denied_display_serialization_and_distinction_from_permission_denied() {
+    assert_ne!(FsErrorCode::InterceptDenied, FsErrorCode::PermissionDenied);
+    assert_eq!(FsErrorCode::InterceptDenied.to_string(), "InterceptDenied");
+
+    let url = Url::parse("file:///workspace/secret.env").unwrap();
+    let err = FsError::intercept_denied(Some(url.clone()), "blocked by intercept policy");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert_eq!(err.url(), Some(&url));
+    assert_eq!(
+        err.to_string(),
+        "FsError(InterceptDenied, file:///workspace/secret.env): blocked by intercept policy"
+    );
+
+    let encoded = postcard::to_allocvec(&err).unwrap();
+    let decoded: FsError = postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded, err);
+    assert_eq!(decoded.code, FsErrorCode::InterceptDenied);
+}
+
+#[test]
+fn permission_set_bitflags_and_ops() {
+    let rw = FsPermissionSet::READ | FsPermissionSet::WRITE;
+    assert!(rw.contains(FsPermissionSet::READ));
+    assert!(rw.contains(FsPermissionSet::WRITE));
+    assert!(!rw.contains(FsPermissionSet::WATCH));
+    assert_eq!(rw & FsPermissionSet::READ_WATCH, FsPermissionSet::READ);
+    assert!(FsPermissionSet::NONE.is_empty());
+    assert_eq!(
+        FsPermissionSet::from_bits_truncate(0xFF),
+        FsPermissionSet::ALL
+    );
+}
+
+#[test]
+fn prefix_trie_enforces_segment_boundaries_and_schemes() {
+    let intercept = FsIntercept::allow("file:///workspace/public", FsPermissionSet::READ)
+        .with_rule("file:///workspace/public/uploads/", FsPermissionSet::WRITE)
+        .with_scheme("memory", FsPermissionSet::READ_WATCH);
+    let policy = FsPolicy::compile(intercept).unwrap();
+
+    let pub_file = Url::parse("file:///workspace/public/index.html").unwrap();
+    let pub_dir = Url::parse("file:///workspace/public").unwrap();
+    let sibling_file = Url::parse("file:///workspace/public2/index.html").unwrap();
+    let upload_file = Url::parse("file:///workspace/public/uploads/a.bin").unwrap();
+    let mem_file = Url::parse("memory:///data/item.json").unwrap();
+
+    assert!(policy.permits(&pub_file, FsPermissionSet::READ));
+    assert!(!policy.permits(&pub_file, FsPermissionSet::WRITE));
+    assert!(policy.permits(&pub_dir, FsPermissionSet::READ));
+    assert!(!policy.permits(&sibling_file, FsPermissionSet::READ));
+    assert!(policy.permits(&upload_file, FsPermissionSet::READ));
+    assert!(policy.permits(&upload_file, FsPermissionSet::WRITE));
+    assert!(policy.permits(&upload_file, FsPermissionSet::READ | FsPermissionSet::WRITE));
+    assert!(!policy.permits(&upload_file, FsPermissionSet::WATCH));
+    assert!(policy.permits(&mem_file, FsPermissionSet::READ));
+    assert!(policy.permits(&mem_file, FsPermissionSet::WATCH));
+    assert!(!policy.permits(&mem_file, FsPermissionSet::WRITE));
+}
+
+#[test]
+fn nested_intersection_never_widens_parent() {
+    let outer = FsIntercept::allow(
+        "file:///workspace/",
+        FsPermissionSet::READ | FsPermissionSet::WRITE,
+    );
+    let inner = FsIntercept::allow("file:///workspace/docs/", FsPermissionSet::READ)
+        .with_rule("file:///etc/", FsPermissionSet::ALL)
+        .with_scheme("memory", FsPermissionSet::ALL);
+
+    let merged = outer.intersect(&inner);
+    let policy = FsPolicy::compile(merged).unwrap();
+
+    let doc = Url::parse("file:///workspace/docs/readme.md").unwrap();
+    let root_file = Url::parse("file:///workspace/secret.txt").unwrap();
+    let etc_file = Url::parse("file:///etc/hosts").unwrap();
+    let mem_file = Url::parse("memory:///a.txt").unwrap();
+
+    assert!(policy.permits(&doc, FsPermissionSet::READ));
+    assert!(!policy.permits(&doc, FsPermissionSet::WRITE));
+    assert!(!policy.permits(&root_file, FsPermissionSet::READ));
+    assert!(!policy.permits(&etc_file, FsPermissionSet::READ));
+    assert!(!policy.permits(&mem_file, FsPermissionSet::READ));
+
+    // Reversed order (narrow outer, wide inner) also stays narrow.
+    let reversed = inner.intersect(&outer);
+    let rev_policy = FsPolicy::compile(reversed).unwrap();
+    assert!(rev_policy.permits(&doc, FsPermissionSet::READ));
+    assert!(!rev_policy.permits(&doc, FsPermissionSet::WRITE));
+    assert!(!rev_policy.permits(&root_file, FsPermissionSet::READ));
+    assert!(!rev_policy.permits(&etc_file, FsPermissionSet::READ));
+}
+
+#[test]
+fn invalid_prefix_rejected_on_compile() {
+    let bad = FsIntercept::allow("not a valid url", FsPermissionSet::READ);
+    let err = FsPolicy::compile(bad).unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InvalidPath);
+}

@@ -14,9 +14,6 @@ mod nfa;
 mod parser;
 mod segment;
 
-#[cfg(test)]
-mod tests;
-
 pub use matcher::{
     GlobError, GlobMatcher, GlobPattern, MAX_AUTOMATON_STATES, MAX_BRACE_DEPTH, MAX_PATTERN_BYTES,
 };

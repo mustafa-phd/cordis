@@ -18,24 +18,24 @@ use super::registry::{
     WatchRegistry, register_dir_tree, register_dir_tree_with_canonical, unwatch_dir_tree,
 };
 
-pub(super) enum WatchMsg {
+pub enum WatchMsg {
     Event(Event),
     Error(notify::Error),
     Dispose,
 }
 
-pub(super) struct EventProcessor {
-    pub(super) watcher: Weak<Watcher>,
-    pub(super) registry: Arc<Mutex<WatchRegistry>>,
-    pub(super) canonical_root: PathBuf,
-    pub(super) target_file: PathBuf,
-    pub(super) is_file: bool,
-    pub(super) keep: Option<Arc<CompiledFilter>>,
-    pub(super) stop_flag: Arc<AtomicBool>,
+pub struct EventProcessor {
+    pub watcher: Weak<Watcher>,
+    pub registry: Arc<Mutex<WatchRegistry>>,
+    pub canonical_root: PathBuf,
+    pub target_file: PathBuf,
+    pub is_file: bool,
+    pub keep: Option<Arc<CompiledFilter>>,
+    pub stop_flag: Arc<AtomicBool>,
 }
 
 impl EventProcessor {
-    pub(super) fn process(&self, event: Event) -> Vec<(PathBuf, WatchEvent)> {
+    pub fn process(&self, event: Event) -> Vec<(PathBuf, WatchEvent)> {
         let Some(watcher) = self.watcher.upgrade() else {
             self.stop_flag.store(true, Ordering::Release);
             return Vec::new();

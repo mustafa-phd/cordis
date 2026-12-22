@@ -5,26 +5,26 @@ use std::sync::Arc;
 use url::Url;
 
 #[cfg(feature = "memory")]
-use crate::entry::{
+use cordis_fs::entry::{
     AccessMode, CopyOptions, EntryType, MkdirOptions, RemoveOptions, StatOptions, Stats,
     TransferOptions, WriteOptions, WriteResult,
 };
 #[cfg(feature = "memory")]
-use crate::error::{FsErrorCode, FsResult};
+use cordis_fs::error::{FsErrorCode, FsResult};
 #[cfg(feature = "memory")]
-use crate::intercept::{FsIntercept, FsPermissionSet};
+use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
 #[cfg(feature = "memory")]
-use crate::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
+use cordis_fs::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
 #[cfg(feature = "memory")]
-use crate::watcher::WatchOptions;
+use cordis_fs::watcher::WatchOptions;
 
 #[cfg(feature = "memory")]
-use super::Fs;
+use cordis_fs::fs::Fs;
 
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
-    use crate::memory::MemoryFs;
+    use cordis_fs::memory::MemoryFs;
 
     let fs = Fs::new();
     let mem = Arc::new(MemoryFs::new());
@@ -215,8 +215,8 @@ async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn nested_scoped_intercept_intersection_never_widens() {
-    use crate::memory::MemoryFs;
     use cordis_core::Context;
+    use cordis_fs::memory::MemoryFs;
 
     let ctx = Context::new();
     let fs = Fs::new();
@@ -312,7 +312,7 @@ async fn nested_scoped_intercept_intersection_never_widens() {
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn rename_copy_dual_endpoints_and_symlink_escape_are_blocked() {
-    use crate::memory::MemoryFs;
+    use cordis_fs::memory::MemoryFs;
 
     let fs = Fs::new();
     let mem = Arc::new(MemoryFs::new());
@@ -431,11 +431,11 @@ async fn rename_copy_dual_endpoints_and_symlink_escape_are_blocked() {
             }
         }
 
-        fn capabilities(&self) -> crate::provider::Capabilities {
-            crate::provider::Capabilities {
+        fn capabilities(&self) -> cordis_fs::provider::Capabilities {
+            cordis_fs::provider::Capabilities {
                 exclusive: true,
                 atomic: false,
-                ..crate::provider::Capabilities::default()
+                ..cordis_fs::provider::Capabilities::default()
             }
         }
 
@@ -459,13 +459,13 @@ async fn rename_copy_dual_endpoints_and_symlink_escape_are_blocked() {
             })
         }
 
-        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::RealpathResult>> {
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::entry::RealpathResult>> {
             let resolved = if url == self.link_url {
                 self.outside_target.clone()
             } else {
                 url
             };
-            Box::pin(async move { Ok(crate::entry::RealpathResult { url: resolved }) })
+            Box::pin(async move { Ok(cordis_fs::entry::RealpathResult { url: resolved }) })
         }
 
         fn write(
@@ -529,7 +529,7 @@ async fn rename_copy_dual_endpoints_and_symlink_escape_are_blocked() {
 #[tokio::test]
 async fn mount_is_rejected_on_restricted_and_deny_all_views() {
     let fs = Fs::new();
-    let mem = Arc::new(crate::MemoryFs::new());
+    let mem = Arc::new(cordis_fs::MemoryFs::new());
     let _root_guard = fs
         .mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>)
         .expect("unrestricted mount succeeds");

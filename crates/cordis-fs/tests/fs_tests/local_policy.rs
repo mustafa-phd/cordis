@@ -3,16 +3,16 @@ use std::sync::Arc;
 use url::Url;
 
 #[cfg(feature = "local")]
-use crate::entry::{
+use cordis_fs::entry::{
     AccessMode, CopyOptions, EntryType, MkdirOptions, RemoveOptions, StatOptions, WriteOptions,
 };
-use crate::error::{FsError, FsErrorCode, FsResult};
-use crate::intercept::{FsIntercept, FsPermissionSet};
-use crate::provider::{BoxFuture, FsProvider, SupportedOps};
+use cordis_fs::error::{FsError, FsErrorCode, FsResult};
+use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
+use cordis_fs::provider::{BoxFuture, FsProvider, SupportedOps};
 #[cfg(feature = "local")]
-use crate::watcher::WatchOptions;
+use cordis_fs::watcher::WatchOptions;
 
-use super::Fs;
+use cordis_fs::fs::Fs;
 
 #[cfg(feature = "local")]
 #[tokio::test]
@@ -39,7 +39,9 @@ async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
     let secret_url = Url::from_directory_path(&secret_dir).unwrap();
 
     let fs = Fs::new();
-    let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
 
     // Plant pre-existing symlinks using the unrestricted host handle.
     fs.symlink(
@@ -515,7 +517,9 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
 
     let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
     let fs = Fs::new();
-    let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
 
     let scoped = fs
         .with_intercept(FsIntercept::allow(
@@ -534,7 +538,7 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
         ready_cb.store(true, Ordering::SeqCst);
     });
 
-    let events = Arc::new(Mutex::new(Vec::<crate::WatchEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<cordis_fs::WatchEvent>::new()));
     let events_cb = Arc::clone(&events);
     let _unsub_ev = watcher.on_event(move |ev| {
         events_cb.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
@@ -620,11 +624,11 @@ async fn validate_symlink_target_fails_closed_on_symlink_loop_and_permission_den
             }
         }
 
-        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::entry::RealpathResult>> {
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::entry::RealpathResult>> {
             let code = self.realpath_err;
             Box::pin(async move {
                 if url.path().ends_with("/allowed/") || url.path().ends_with("/allowed") {
-                    return Ok(crate::entry::RealpathResult { url });
+                    return Ok(cordis_fs::entry::RealpathResult { url });
                 }
                 Err(FsError::new(
                     code,
@@ -685,7 +689,9 @@ async fn local_validate_symlink_target_fails_closed_on_loop_and_permission_denie
     let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
 
     let fs = Fs::new();
-    let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
 
     // Create a symlink loop inside allowed/: loop_a -> loop_b -> loop_a.
     fs.symlink("loop_b", allowed_url.join("loop_a").unwrap())
@@ -756,7 +762,9 @@ async fn local_fs_resolve_and_stat_respects_follow_and_policy() {
     let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
 
     let fs = Fs::new();
-    let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
 
     fs.symlink(
         "../secret/marker.txt",
@@ -876,7 +884,7 @@ async fn resolve_and_stat_redacts_denied_provider_error_url() {
             &self,
             _url: Url,
             _follow: bool,
-        ) -> BoxFuture<'_, FsResult<crate::entry::ResolveAndStatResult>> {
+        ) -> BoxFuture<'_, FsResult<cordis_fs::entry::ResolveAndStatResult>> {
             Box::pin(async move {
                 Err(FsError::new(
                     FsErrorCode::NotFound,
@@ -900,7 +908,7 @@ async fn resolve_and_stat_redacts_denied_provider_error_url() {
     let err = scoped
         .resolve_and_stat(
             requested.clone(),
-            crate::entry::StatOptions { follow: false },
+            cordis_fs::entry::StatOptions { follow: false },
         )
         .await
         .unwrap_err();

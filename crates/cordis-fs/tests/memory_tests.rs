@@ -1,18 +1,19 @@
-use cordis_core::lock::{lock, read};
+#![cfg(all(feature = "memory", not(target_arch = "wasm32")))]
+
+use cordis_core::lock::lock;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::{
+use cordis_fs::memory::*;
+use cordis_fs::{
     AccessMode, EntryType, Fs, FsErrorCode, FsProvider, ReadOptions, TransferOptions, WatchFilter,
     WatchOptions, WriteOptions, bytes_stream, collect_stream,
 };
 use futures_util::TryStreamExt;
 use url::Url;
-
-use super::*;
 
 #[tokio::test]
 async fn missing_root_read_stat_readdir_access_and_nested_not_found() {
@@ -83,7 +84,7 @@ async fn missing_root_read_stat_readdir_access_and_nested_not_found() {
     }
 
     // Still no roots materialized until a write occurs.
-    assert!(read(&mem.state).roots.is_empty());
+    assert_eq!(mem.debug_state_counts().0, 0);
 
     // Writing a top-level file on a fresh root succeeds and materializes the root.
     mem.write(
@@ -93,7 +94,7 @@ async fn missing_root_read_stat_readdir_access_and_nested_not_found() {
     )
     .await
     .unwrap();
-    assert_eq!(read(&mem.state).roots.len(), 1);
+    assert_eq!(mem.debug_state_counts().0, 1);
 }
 
 #[test]
@@ -226,10 +227,10 @@ async fn prefix_trie_watchers_delivery_disposal_and_rename() {
     w_unrelated.dispose();
     w_other_root.dispose();
 
-    let state = read(&mem.state);
-    assert_eq!(state.subscription_count, 0);
-    assert!(state.watch_roots.is_empty());
-    assert!(state.subscription_paths.is_empty());
+    let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
+    assert_eq!(sub_count, 0);
+    assert_eq!(watch_roots, 0);
+    assert_eq!(sub_paths, 0);
 }
 
 #[tokio::test]
@@ -251,10 +252,10 @@ async fn dropping_memory_watcher_without_dispose_frees_state_and_prunes_trie() {
     let watcher = fs.watch("memory:///dir/", WatchOptions::default()).unwrap();
     let weak_watcher = Arc::downgrade(&watcher);
     {
-        let state = read(&mem.state);
-        assert_eq!(state.subscription_count, 1);
-        assert!(!state.watch_roots.is_empty());
-        assert!(!state.subscription_paths.is_empty());
+        let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
+        assert_eq!(sub_count, 1);
+        assert!(watch_roots > 0);
+        assert!(sub_paths > 0);
     }
     drop(watcher);
     assert!(
@@ -262,14 +263,14 @@ async fn dropping_memory_watcher_without_dispose_frees_state_and_prunes_trie() {
         "Watcher must not be kept alive by MemoryState"
     );
     {
-        let state = read(&mem.state);
-        assert_eq!(state.subscription_count, 0);
-        assert!(state.watch_roots.is_empty());
-        assert!(state.subscription_paths.is_empty());
+        let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
+        assert_eq!(sub_count, 0);
+        assert_eq!(watch_roots, 0);
+        assert_eq!(sub_paths, 0);
     }
 
     // 2. Dead weak subscriptions whose disposer never ran are pruned by collect_notifications.
-    let raw_watcher = Arc::new(crate::Watcher::new(
+    let raw_watcher = Arc::new(cordis_fs::Watcher::new(
         Url::parse("memory:///dir/").unwrap(),
         WatchOptions::default(),
     ));
@@ -277,7 +278,7 @@ async fn dropping_memory_watcher_without_dispose_frees_state_and_prunes_trie() {
     let weak_raw = Arc::downgrade(&raw_watcher);
     drop(raw_watcher);
     assert!(weak_raw.upgrade().is_none());
-    assert_eq!(read(&mem.state).subscription_count, 1);
+    assert_eq!(mem.debug_state_counts().1, 1);
 
     fs.file("dir/a.txt")
         .unwrap()
@@ -285,32 +286,32 @@ async fn dropping_memory_watcher_without_dispose_frees_state_and_prunes_trie() {
         .await
         .unwrap();
     {
-        let state = read(&mem.state);
-        assert_eq!(state.subscription_count, 0);
-        assert!(state.watch_roots.is_empty());
-        assert!(state.subscription_paths.is_empty());
+        let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
+        assert_eq!(sub_count, 0);
+        assert_eq!(watch_roots, 0);
+        assert_eq!(sub_paths, 0);
     }
 
     // 3. Dead weak subscriptions are also pruned by collect_tree_notifications on rename.
-    let raw_tree_watcher = Arc::new(crate::Watcher::new(
+    let raw_tree_watcher = Arc::new(cordis_fs::Watcher::new(
         Url::parse("memory:///dst/").unwrap(),
         WatchOptions::default(),
     ));
     let _orphan_tree_disposer = mem.watch(Arc::clone(&raw_tree_watcher)).unwrap();
     drop(raw_tree_watcher);
-    assert_eq!(read(&mem.state).subscription_count, 1);
+    assert_eq!(mem.debug_state_counts().1, 1);
 
     fs.rename("src", "dst").await.unwrap();
     {
-        let state = read(&mem.state);
-        assert_eq!(state.subscription_count, 0);
-        assert!(state.watch_roots.is_empty());
-        assert!(state.subscription_paths.is_empty());
+        let (_, sub_count, watch_roots, sub_paths) = mem.debug_state_counts();
+        assert_eq!(sub_count, 0);
+        assert_eq!(watch_roots, 0);
+        assert_eq!(sub_paths, 0);
     }
 
     // 4. Dropping MemoryFs before Watcher::dispose() frees MemoryState and disposes cleanly.
     let live_watcher = fs.watch("memory:///dst/", WatchOptions::default()).unwrap();
-    let weak_state = Arc::downgrade(&mem.state);
+    let weak_state = mem.debug_state_weak();
     drop(mem);
     drop(fs);
     assert!(

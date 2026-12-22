@@ -18,8 +18,9 @@ use super::types::WasmHmr;
 /// Each wire format (`SSE` and length-prefixed `postcard`) is encoded at most once on first
 /// subscriber demand via [`OnceLock`], and subsequent subscribers clone the reference-counted
 /// [`Bytes`] buffer in O(1) time. Unused formats are never encoded.
+#[doc(hidden)]
 #[derive(Debug)]
-pub(crate) struct SharedHmrEvent {
+pub struct SharedHmrEvent {
     envelope: HmrEventEnvelope,
     #[cfg(feature = "ntex")]
     sse_frame: OnceLock<Bytes>,
@@ -28,7 +29,8 @@ pub(crate) struct SharedHmrEvent {
 }
 
 impl SharedHmrEvent {
-    pub(crate) fn new(envelope: HmrEventEnvelope) -> Self {
+    #[doc(hidden)]
+    pub fn new(envelope: HmrEventEnvelope) -> Self {
         Self {
             envelope,
             #[cfg(feature = "ntex")]
@@ -43,26 +45,30 @@ impl SharedHmrEvent {
     }
 
     #[cfg(feature = "ntex")]
-    pub(crate) fn sse_frame(&self, encode: impl FnOnce(&HmrEventEnvelope) -> Bytes) -> Bytes {
+    #[doc(hidden)]
+    pub fn sse_frame(&self, encode: impl FnOnce(&HmrEventEnvelope) -> Bytes) -> Bytes {
         self.sse_frame
             .get_or_init(|| encode(&self.envelope))
             .clone()
     }
 
     #[cfg(feature = "ntex")]
-    pub(crate) fn postcard_frame(&self, encode: impl FnOnce(&HmrEventEnvelope) -> Bytes) -> Bytes {
+    #[doc(hidden)]
+    pub fn postcard_frame(&self, encode: impl FnOnce(&HmrEventEnvelope) -> Bytes) -> Bytes {
         self.postcard_frame
             .get_or_init(|| encode(&self.envelope))
             .clone()
     }
 
-    #[cfg(all(test, feature = "ntex"))]
-    pub(crate) fn has_cached_sse(&self) -> bool {
+    #[cfg(feature = "ntex")]
+    #[doc(hidden)]
+    pub fn has_cached_sse(&self) -> bool {
         self.sse_frame.get().is_some()
     }
 
-    #[cfg(all(test, feature = "ntex"))]
-    pub(crate) fn has_cached_postcard(&self) -> bool {
+    #[cfg(feature = "ntex")]
+    #[doc(hidden)]
+    pub fn has_cached_postcard(&self) -> bool {
         self.postcard_frame.get().is_some()
     }
 }
@@ -227,70 +233,4 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-#[cfg(all(test, feature = "ntex"))]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use super::*;
-
-    #[test]
-    fn shared_hmr_event_caches_each_format_lazily_at_most_once() {
-        let shared = Arc::new(SharedHmrEvent::new(HmrEventEnvelope {
-            seq: 42,
-            timestamp_ms: 1_700_000_000_000,
-            event: ReloadEvent::Reloaded {
-                path: "/plugins/demo.wasm".to_owned(),
-                plugin_name: "demo".to_owned(),
-                replaced_fibers: 1,
-            },
-        }));
-
-        assert!(!shared.has_cached_sse());
-        assert!(!shared.has_cached_postcard());
-
-        let sse_encodes = Arc::new(AtomicUsize::new(0));
-        let postcard_encodes = Arc::new(AtomicUsize::new(0));
-
-        // 16 concurrent threads requesting SSE frames must encode at most once.
-        let mut handles = Vec::with_capacity(16);
-        for _ in 0..16 {
-            let ev = Arc::clone(&shared);
-            let counter = Arc::clone(&sse_encodes);
-            handles.push(std::thread::spawn(move || {
-                ev.sse_frame(|env| {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Bytes::from(format!("id: {}\n\n", env.seq))
-                })
-            }));
-        }
-        let mut results = Vec::with_capacity(16);
-        for h in handles {
-            results.push(h.join().unwrap());
-        }
-        for frame in &results {
-            assert_eq!(frame.as_ref(), b"id: 42\n\n");
-        }
-        assert_eq!(sse_encodes.load(Ordering::SeqCst), 1);
-        assert!(shared.has_cached_sse());
-        assert!(
-            !shared.has_cached_postcard(),
-            "unused postcard format must never encode"
-        );
-        assert_eq!(postcard_encodes.load(Ordering::SeqCst), 0);
-
-        // Requesting postcard format twice encodes once and reuses cached Bytes.
-        let p1 = shared.postcard_frame(|env| {
-            postcard_encodes.fetch_add(1, Ordering::SeqCst);
-            Bytes::from(crate::protocol::encode_postcard_frame(env).unwrap())
-        });
-        let p2 = shared.postcard_frame(|env| {
-            postcard_encodes.fetch_add(1, Ordering::SeqCst);
-            Bytes::from(crate::protocol::encode_postcard_frame(env).unwrap())
-        });
-        assert_eq!(p1, p2);
-        assert_eq!(postcard_encodes.load(Ordering::SeqCst), 1);
-        assert!(shared.has_cached_postcard());
-    }
 }

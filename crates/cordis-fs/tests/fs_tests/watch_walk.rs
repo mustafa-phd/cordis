@@ -7,19 +7,19 @@ use futures_util::StreamExt;
 use url::Url;
 
 #[cfg(feature = "memory")]
-use crate::entry::{MkdirOptions, Stats};
-use crate::entry::{TransferOptions, WriteOptions, WriteResult};
-use crate::error::{FsError, FsErrorCode, FsResult};
-use crate::intercept::{FsIntercept, FsPermissionSet};
-use crate::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
+use cordis_fs::entry::{MkdirOptions, Stats};
+use cordis_fs::entry::{TransferOptions, WriteOptions, WriteResult};
+use cordis_fs::error::{FsError, FsErrorCode, FsResult};
+use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
+use cordis_fs::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
 #[cfg(any(feature = "memory", all(feature = "local", unix)))]
-use crate::walk::{GlobOptions, WalkOptions};
-use crate::watcher::{WatchDisposer, WatchOptions, Watcher};
+use cordis_fs::walk::{GlobOptions, WalkOptions};
+use cordis_fs::watcher::{WatchDisposer, WatchOptions, Watcher};
 
-use super::Fs;
-use super::policy::canonicalize_local_watch_url;
+use cordis_fs::fs::Fs;
+use cordis_fs::fs::canonicalize_local_watch_url;
 #[cfg(feature = "memory")]
-use super::policy::split_parent_leaf;
+use cordis_fs::fs::split_parent_leaf;
 
 #[test]
 fn canonicalize_local_watch_url_fails_closed_on_errors_and_handles_not_a_directory() {
@@ -85,7 +85,7 @@ fn canonicalize_local_watch_url_fails_closed_on_errors_and_handles_not_a_directo
 fn restricted_watch_succeeds_on_memory_fs() {
     let fs = Fs::new();
     let _guard = fs
-        .mount("memory:", Arc::new(crate::MemoryFs::new()))
+        .mount("memory:", Arc::new(cordis_fs::MemoryFs::new()))
         .unwrap();
     let scoped = fs
         .with_intercept(FsIntercept::allow(
@@ -256,7 +256,9 @@ async fn append_file_fails_closed_on_symlink_outside_policy() {
     symlink("../secret/marker.txt", allowed_dir.join("escape.txt")).unwrap();
 
     let fs = Fs::new();
-    let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
     let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
     let scoped = fs
         .with_intercept(FsIntercept::allow(
@@ -281,8 +283,8 @@ async fn append_file_rejects_provider_without_append_capability() {
     struct NoAppendProvider;
 
     impl FsProvider for NoAppendProvider {
-        fn capabilities(&self) -> crate::provider::Capabilities {
-            crate::provider::Capabilities::default()
+        fn capabilities(&self) -> cordis_fs::provider::Capabilities {
+            cordis_fs::provider::Capabilities::default()
         }
 
         fn supported_ops(&self) -> SupportedOps {
@@ -316,14 +318,14 @@ async fn append_file_rejects_provider_without_append_capability() {
 async fn glob_rejects_invalid_and_over_budget_patterns() {
     let fs = Fs::new();
     let _guard = fs
-        .mount("memory:", Arc::new(crate::MemoryFs::new()))
+        .mount("memory:", Arc::new(cordis_fs::MemoryFs::new()))
         .unwrap();
 
     for bad in [
         "/abs/*.rs".to_owned(),
         "../escape/*.rs".to_owned(),
         "".to_owned(),
-        "a".repeat(crate::glob::MAX_PATTERN_BYTES + 1),
+        "a".repeat(cordis_fs::glob::MAX_PATTERN_BYTES + 1),
         format!("{}a{}", "{".repeat(20), "}".repeat(20)),
     ] {
         let err = fs
@@ -340,13 +342,13 @@ async fn walk_and_glob_lazy_drop_and_prefix_pruning_limit_readdir_calls() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingMemoryProvider {
-        inner: crate::MemoryFs,
+        inner: cordis_fs::MemoryFs,
         readdir_urls: Mutex<Vec<String>>,
         readdir_count: AtomicUsize,
     }
 
     impl FsProvider for CountingMemoryProvider {
-        fn capabilities(&self) -> crate::provider::Capabilities {
+        fn capabilities(&self) -> cordis_fs::provider::Capabilities {
             self.inner.capabilities()
         }
 
@@ -371,7 +373,7 @@ async fn walk_and_glob_lazy_drop_and_prefix_pruning_limit_readdir_calls() {
             self.inner.stat(url, follow)
         }
 
-        fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<crate::DirEntryStream>> {
+        fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::DirEntryStream>> {
             self.readdir_count.fetch_add(1, Ordering::SeqCst);
             self.readdir_urls
                 .lock()
@@ -382,7 +384,7 @@ async fn walk_and_glob_lazy_drop_and_prefix_pruning_limit_readdir_calls() {
     }
 
     let provider = Arc::new(CountingMemoryProvider {
-        inner: crate::MemoryFs::new(),
+        inner: cordis_fs::MemoryFs::new(),
         readdir_urls: Mutex::new(Vec::new()),
         readdir_count: AtomicUsize::new(0),
     });
@@ -471,7 +473,9 @@ async fn walk_fails_closed_on_policy_denied_and_cross_mount_symlink() {
 
     // 1. Policy-denied symlink target fails closed with InterceptDenied when follow_symlinks=true.
     let fs = Fs::new();
-    let _guard = fs.mount("file:", Arc::new(crate::LocalFs::new())).unwrap();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
     let scoped = fs
         .with_intercept(FsIntercept::allow(
             allowed_url.as_str(),
@@ -499,7 +503,7 @@ async fn walk_fails_closed_on_policy_denied_and_cross_mount_symlink() {
     // 2. Cross-mount symlink target fails closed with InvalidPath when follow_symlinks=true.
     let fs2 = Fs::new();
     let _guard2 = fs2
-        .mount(allowed_url.as_str(), Arc::new(crate::LocalFs::new()))
+        .mount(allowed_url.as_str(), Arc::new(cordis_fs::LocalFs::new()))
         .unwrap();
     let items2: Vec<_> = fs2
         .walk(
@@ -554,13 +558,13 @@ async fn glob_prefix_jump_enforces_symlink_and_mount_boundaries() {
     // Mount scoped directly to allowed_url (no FsIntercept policy).
     let mounted_fs = Fs::new();
     let _mount_guard = mounted_fs
-        .mount(allowed_url.as_str(), Arc::new(crate::LocalFs::new()))
+        .mount(allowed_url.as_str(), Arc::new(cordis_fs::LocalFs::new()))
         .unwrap();
 
     // Mount at file: with FsIntercept restricted to allowed_url.
     let policy_base = Fs::new();
     let _file_guard = policy_base
-        .mount("file:", Arc::new(crate::LocalFs::new()))
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
         .unwrap();
     let scoped_fs = policy_base
         .with_intercept(FsIntercept::allow(
@@ -689,7 +693,7 @@ async fn glob_prefix_jump_enforces_symlink_and_mount_boundaries() {
 async fn memory_glob_missing_and_file_static_prefixes_return_empty() {
     let fs = Fs::new();
     let _guard = fs
-        .mount("memory:", Arc::new(crate::MemoryFs::new()))
+        .mount("memory:", Arc::new(cordis_fs::MemoryFs::new()))
         .unwrap();
 
     fs.mkdir("memory:///ws/real_dir/", MkdirOptions { recursive: true })
@@ -780,12 +784,12 @@ async fn local_glob_missing_and_file_static_prefixes_and_symlink_checks() {
 
     let mounted_fs = Fs::new();
     let _mount_guard = mounted_fs
-        .mount(allowed_url.as_str(), Arc::new(crate::LocalFs::new()))
+        .mount(allowed_url.as_str(), Arc::new(cordis_fs::LocalFs::new()))
         .unwrap();
 
     let policy_base = Fs::new();
     let _file_guard = policy_base
-        .mount("file:", Arc::new(crate::LocalFs::new()))
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
         .unwrap();
     let scoped_fs = policy_base
         .with_intercept(FsIntercept::allow(
@@ -975,7 +979,7 @@ fn watch_dispose_removes_entries_in_o1_and_keeps_rerouting_live_only() {
 
     assert_eq!(disposes_a.load(Ordering::Relaxed), 50_000);
     assert_eq!(
-        fs.inner.state.read().unwrap().watchers.len(),
+        fs.debug_watcher_count(),
         0,
         "FsState::watchers must hold zero entries after 50,000 dispose cycles"
     );
@@ -985,11 +989,11 @@ fn watch_dispose_removes_entries_in_o1_and_keeps_rerouting_live_only() {
     let live = fs
         .watch("mem:///sub/live.txt", WatchOptions::default())
         .unwrap();
-    assert_eq!(fs.inner.state.read().unwrap().watchers.len(), 1);
+    assert_eq!(fs.debug_watcher_count(), 1);
 
     drop(_guard_a);
     assert_eq!(disposes_a.load(Ordering::Relaxed), 50_001);
-    assert_eq!(fs.inner.state.read().unwrap().watchers.len(), 1);
+    assert_eq!(fs.debug_watcher_count(), 1);
 
     let disposes_b = Arc::new(AtomicUsize::new(0));
     let provider_b = Arc::new(CountingWatchProvider {
@@ -1000,12 +1004,12 @@ fn watch_dispose_removes_entries_in_o1_and_keeps_rerouting_live_only() {
         .mount("mem:", Arc::clone(&provider_b) as Arc<dyn FsProvider>)
         .unwrap();
     assert_eq!(provider_b.watches.load(Ordering::Relaxed), 1);
-    assert_eq!(fs.inner.state.read().unwrap().watchers.len(), 1);
+    assert_eq!(fs.debug_watcher_count(), 1);
 
     live.dispose();
     assert_eq!(disposes_b.load(Ordering::Relaxed), 1);
     assert_eq!(
-        fs.inner.state.read().unwrap().watchers.len(),
+        fs.debug_watcher_count(),
         0,
         "unregister hook must remain intact after mount reroute disposer swap"
     );

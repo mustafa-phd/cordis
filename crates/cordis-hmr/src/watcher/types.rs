@@ -195,6 +195,7 @@ impl WasmHmr {
     }
 }
 
-pub(super) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+#[doc(hidden)]
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

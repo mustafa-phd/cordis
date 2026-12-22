@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::StreamExt;
 
-use crate::*;
+use cordis_ssr::*;
 
 #[tokio::test]
 async fn out_of_order_suspense_streams_fast_before_slow() {

@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex};
 use cordis_core::lock::lock;
 use url::Url;
 
-use crate::entry::{
+use cordis_fs::entry::{
     AccessMode, CopyOptions, EntryType, MkdirOptions, RemoveOptions, StatOptions, Stats,
     TransferOptions, WriteOptions, WriteResult,
 };
-use crate::error::{FsError, FsErrorCode, FsResult};
-use crate::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
-use crate::watcher::{WatchDisposer, WatchOptions, Watcher};
+use cordis_fs::error::{FsError, FsErrorCode, FsResult};
+use cordis_fs::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
+use cordis_fs::watcher::{WatchDisposer, WatchOptions, Watcher};
 
-use super::Fs;
+use cordis_fs::fs::Fs;
 
 struct MockProvider {
     ops: SupportedOps,
@@ -433,11 +433,11 @@ impl StagingWriteProvider {
 }
 
 impl FsProvider for StagingWriteProvider {
-    fn capabilities(&self) -> crate::provider::Capabilities {
-        crate::provider::Capabilities {
+    fn capabilities(&self) -> cordis_fs::provider::Capabilities {
+        cordis_fs::provider::Capabilities {
             atomic: self.atomic,
             exclusive: true,
-            ..crate::provider::Capabilities::default()
+            ..cordis_fs::provider::Capabilities::default()
         }
     }
 
@@ -492,7 +492,7 @@ impl FsProvider for StagingWriteProvider {
                     ));
                 }
             }
-            let data = crate::provider::collect_stream(body).await?;
+            let data = cordis_fs::provider::collect_stream(body).await?;
             lock(&self.files).insert(url.path().to_owned(), data);
             Ok(WriteResult::default())
         })
@@ -592,7 +592,7 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. MemoryFs (realpath: false) uses default fallback calling stat() directly.
-    let mem = Arc::new(crate::MemoryFs::new());
+    let mem = Arc::new(cordis_fs::MemoryFs::new());
     let fs = Fs::with_base_url("memory:///").unwrap();
     let _g = fs
         .mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>)
@@ -613,14 +613,14 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
 
     // 2. Custom provider with realpath: true uses default fallback calling realpath() then stat().
     struct AliasProvider {
-        inner: Arc<crate::MemoryFs>,
+        inner: Arc<cordis_fs::MemoryFs>,
         realpath_calls: Arc<AtomicUsize>,
         realpath_urls: Arc<std::sync::Mutex<Vec<String>>>,
         stat_calls: Arc<AtomicUsize>,
         stat_args: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
     }
     impl FsProvider for AliasProvider {
-        fn capabilities(&self) -> crate::Capabilities {
+        fn capabilities(&self) -> cordis_fs::Capabilities {
             self.inner.capabilities()
         }
         fn supported_ops(&self) -> SupportedOps {
@@ -628,7 +628,7 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
             ops.realpath = true;
             ops
         }
-        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<crate::RealpathResult>> {
+        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
             self.realpath_calls.fetch_add(1, Ordering::SeqCst);
             self.realpath_urls
                 .lock()
@@ -636,16 +636,16 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
                 .push(url.as_str().to_owned());
             Box::pin(async move {
                 if url.path() == "/alias.txt" {
-                    return Ok(crate::RealpathResult {
+                    return Ok(cordis_fs::RealpathResult {
                         url: Url::parse("custom:///real.txt").unwrap(),
                     });
                 }
                 if url.path() == "/dir-alias/" {
-                    return Ok(crate::RealpathResult {
+                    return Ok(cordis_fs::RealpathResult {
                         url: Url::parse("custom:///real-dir/").unwrap(),
                     });
                 }
-                Ok(crate::RealpathResult { url })
+                Ok(cordis_fs::RealpathResult { url })
             })
         }
         fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
@@ -721,8 +721,8 @@ async fn resolve_and_stat_default_fallback_works_for_memory_and_custom_realpath_
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_read_with_version_matches_stat_and_strips_bom() {
-    use crate::intercept::{FsIntercept, FsPermissionSet};
-    use crate::memory::MemoryFs;
+    use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
+    use cordis_fs::memory::MemoryFs;
 
     let fs = Fs::new();
     let mem = Arc::new(MemoryFs::new());
@@ -798,7 +798,7 @@ async fn memory_read_with_version_matches_stat_and_strips_bom() {
 #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn local_read_with_version_matches_stat_for_empty_small_and_large_files() {
-    use crate::local::LocalFs;
+    use cordis_fs::local::LocalFs;
 
     let temp_dir = std::env::temp_dir().join(format!(
         "cordis-fs-versioned-read-test-{}",
@@ -878,9 +878,9 @@ async fn local_read_with_version_matches_stat_for_empty_small_and_large_files() 
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn top_level_read_and_write_helpers_cover_bom_if_match_and_options() {
-    use crate::intercept::{FsIntercept, FsPermissionSet};
-    use crate::memory::MemoryFs;
-    use crate::provider::bytes_stream;
+    use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
+    use cordis_fs::memory::MemoryFs;
+    use cordis_fs::provider::bytes_stream;
 
     let fs = Fs::with_base_url("memory:///").unwrap();
     let _guard = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
@@ -991,8 +991,8 @@ async fn top_level_read_and_write_helpers_cover_bom_if_match_and_options() {
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn mkdtemp_supports_trailing_slash_and_name_prefixes_and_rejects_missing_parent_or_policy() {
-    use crate::intercept::{FsIntercept, FsPermissionSet};
-    use crate::memory::MemoryFs;
+    use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
+    use cordis_fs::memory::MemoryFs;
 
     let fs = Fs::with_base_url("memory:///workspace/").unwrap();
     let _guard = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
