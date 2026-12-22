@@ -1,24 +1,37 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use cordis_core::CoreError;
 use cordis_package_wasm::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmHostError,
     WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmResourceProfile,
-    WasmWasiPolicy, WasmWasiStdioMode, decode_hex_bytes,
+    WasmWasiPolicy, WasmWasiStdioMode, decode_hex_bytes, load_wasm_sidecar_manifest,
 };
 use cordis_spec::ConfigValue;
 
 use super::decl::parse_decl_inject;
 use super::types::unwrap_raw;
 
-/// Parses a declarative `.wasm` config entry into a validated [`WasmPluginManifest`].
-///
-/// Recognizes `inject`, `events` (or `allowed_events`), `allowed_outbound_hosts`
-/// (or `allowedOutboundHosts`), `allowed_env` (or `allowedEnv`), `allowed_kv_stores`
-/// (or `allowedKvStores`), `allowed_variables` (or `allowedVariables`),
-/// `fs_root` (or `fsRoot`), `limits`, `wasi`, `config_schema` (or `configSchema`),
-/// `blake3` (or `expected_blake3`), `sha256` (or `expected_sha256`), and `signature`.
-pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest, CoreError> {
+struct InlineDeclManifest {
+    specifier: String,
+    logical_name: String,
+    inject: Option<HashSet<String>>,
+    allowed_events: Option<HashSet<String>>,
+    allowed_outbound_hosts: Option<HashSet<String>>,
+    allowed_env: Option<HashSet<String>>,
+    allowed_kv_stores: Option<HashSet<String>>,
+    allowed_variables: Option<HashSet<String>>,
+    fs_root: Option<String>,
+    profile: Option<WasmResourceProfile>,
+    limits: Option<WasmManifestLimits>,
+    wasi: Option<WasmWasiPolicy>,
+    config_schema: Option<WasmConfigSchema>,
+    expected_blake3: Option<String>,
+    expected_sha256: Option<String>,
+    signature: Option<WasmManifestSignature>,
+}
+
+fn parse_decl_inline_fields(decl: &ConfigValue) -> Result<InlineDeclManifest, CoreError> {
     let decl = unwrap_raw(decl);
     let specifier = decl
         .get("name")
@@ -30,58 +43,78 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(specifier);
 
-    let inject = parse_decl_inject(decl);
-    let mut manifest = WasmPluginManifest::new(logical_name).with_inject(inject.names());
+    let inject = decl
+        .get("inject")
+        .filter(|v| !matches!(unwrap_raw(v), ConfigValue::Null))
+        .map(|_| {
+            parse_decl_inject(decl)
+                .names()
+                .iter()
+                .cloned()
+                .collect::<HashSet<String>>()
+        });
 
-    if let Some(events_raw) = decl.get("events").or_else(|| decl.get("allowed_events")) {
-        parse_decl_string_set(
-            specifier,
-            "events",
-            events_raw,
-            &mut manifest.allowed_events,
-        )?;
-    }
+    let allowed_events = if let Some(events_raw) = decl
+        .get("events")
+        .or_else(|| decl.get("allowed_events"))
+        .filter(|v| !matches!(unwrap_raw(v), ConfigValue::Null))
+    {
+        let mut set = HashSet::new();
+        parse_decl_string_set(specifier, "events", events_raw, &mut set)?;
+        Some(set)
+    } else {
+        None
+    };
 
-    if let Some(outbound_raw) = decl
+    let allowed_outbound_hosts = if let Some(outbound_raw) = decl
         .get("allowed_outbound_hosts")
         .or_else(|| decl.get("allowedOutboundHosts"))
+        .filter(|v| !matches!(unwrap_raw(v), ConfigValue::Null))
     {
-        parse_decl_string_set(
-            specifier,
-            "allowed_outbound_hosts",
-            outbound_raw,
-            &mut manifest.allowed_outbound_hosts,
-        )?;
-    }
+        let mut set = HashSet::new();
+        parse_decl_string_set(specifier, "allowed_outbound_hosts", outbound_raw, &mut set)?;
+        Some(set)
+    } else {
+        None
+    };
 
-    if let Some(env_raw) = decl.get("allowed_env").or_else(|| decl.get("allowedEnv")) {
-        parse_decl_string_set(specifier, "allowed_env", env_raw, &mut manifest.allowed_env)?;
-    }
+    let allowed_env = if let Some(env_raw) = decl
+        .get("allowed_env")
+        .or_else(|| decl.get("allowedEnv"))
+        .filter(|v| !matches!(unwrap_raw(v), ConfigValue::Null))
+    {
+        let mut set = HashSet::new();
+        parse_decl_string_set(specifier, "allowed_env", env_raw, &mut set)?;
+        Some(set)
+    } else {
+        None
+    };
 
-    if let Some(kv_raw) = decl
+    let allowed_kv_stores = if let Some(kv_raw) = decl
         .get("allowed_kv_stores")
         .or_else(|| decl.get("allowedKvStores"))
+        .filter(|v| !matches!(unwrap_raw(v), ConfigValue::Null))
     {
-        parse_decl_string_set(
-            specifier,
-            "allowed_kv_stores",
-            kv_raw,
-            &mut manifest.allowed_kv_stores,
-        )?;
-    }
+        let mut set = HashSet::new();
+        parse_decl_string_set(specifier, "allowed_kv_stores", kv_raw, &mut set)?;
+        Some(set)
+    } else {
+        None
+    };
 
-    if let Some(vars_raw) = decl
+    let allowed_variables = if let Some(vars_raw) = decl
         .get("allowed_variables")
         .or_else(|| decl.get("allowedVariables"))
+        .filter(|v| !matches!(unwrap_raw(v), ConfigValue::Null))
     {
-        parse_decl_string_set(
-            specifier,
-            "allowed_variables",
-            vars_raw,
-            &mut manifest.allowed_variables,
-        )?;
-    }
+        let mut set = HashSet::new();
+        parse_decl_string_set(specifier, "allowed_variables", vars_raw, &mut set)?;
+        Some(set)
+    } else {
+        None
+    };
 
+    let mut fs_root = None;
     if let Some(fs_root_raw) = decl.get("fs_root").or_else(|| decl.get("fsRoot")) {
         let fs_root_val = unwrap_raw(fs_root_raw);
         match fs_root_val {
@@ -93,7 +126,7 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
                         "wasm plugin `{specifier}`: `fs_root` cannot be empty"
                     )));
                 }
-                manifest.fs_root = Some(trimmed.to_owned());
+                fs_root = Some(trimmed.to_owned());
             }
             _ => {
                 return Err(CoreError::custom(format!(
@@ -103,17 +136,18 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    let mut profile = None;
     if let Some(profile_raw) = decl.get("profile") {
         let profile_val = unwrap_raw(profile_raw);
         match profile_val {
             ConfigValue::Null => {}
             ConfigValue::String(profile_str) => {
-                let profile = WasmResourceProfile::parse(profile_str).ok_or_else(|| {
+                let parsed = WasmResourceProfile::parse(profile_str).ok_or_else(|| {
                     CoreError::custom(format!(
                         "wasm plugin `{specifier}`: unknown resource profile `{profile_str}` (expected `minimal`, `standard`, or `polyglot`)"
                     ))
                 })?;
-                manifest.profile = Some(profile);
+                profile = Some(parsed);
             }
             _ => {
                 return Err(CoreError::custom(format!(
@@ -123,12 +157,13 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    let mut limits = None;
     if let Some(limits_raw) = decl.get("limits") {
         let limits_val = unwrap_raw(limits_raw);
         match limits_val {
             ConfigValue::Null => {}
             ConfigValue::Object(entries) => {
-                manifest.limits = Some(parse_decl_manifest_limits(specifier, entries.as_slice())?);
+                limits = Some(parse_decl_manifest_limits(specifier, entries.as_slice())?);
             }
             _ => {
                 return Err(CoreError::custom(format!(
@@ -138,12 +173,13 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    let mut wasi = None;
     if let Some(wasi_raw) = decl.get("wasi") {
         let wasi_val = unwrap_raw(wasi_raw);
         match wasi_val {
             ConfigValue::Null => {}
             ConfigValue::Object(entries) => {
-                manifest.wasi = Some(parse_decl_wasi_policy(specifier, entries.as_slice())?);
+                wasi = Some(parse_decl_wasi_policy(specifier, entries.as_slice())?);
             }
             _ => {
                 return Err(CoreError::custom(format!(
@@ -153,6 +189,7 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    let mut config_schema = None;
     if let Some(schema_raw) = decl
         .get("config_schema")
         .or_else(|| decl.get("configSchema"))
@@ -161,8 +198,7 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         match schema_val {
             ConfigValue::Null => {}
             ConfigValue::Object(entries) => {
-                manifest.config_schema =
-                    Some(parse_decl_config_schema(specifier, entries.as_slice())?);
+                config_schema = Some(parse_decl_config_schema(specifier, entries.as_slice())?);
             }
             _ => {
                 return Err(CoreError::custom(format!(
@@ -172,12 +208,13 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    let mut expected_blake3 = None;
     if let Some(blake3_raw) = decl.get("blake3").or_else(|| decl.get("expected_blake3")) {
         let blake3_val = unwrap_raw(blake3_raw);
         match blake3_val {
             ConfigValue::Null => {}
             ConfigValue::String(hex) => {
-                manifest.expected_blake3 = Some(hex.trim().to_ascii_lowercase());
+                expected_blake3 = Some(hex.trim().to_ascii_lowercase());
             }
             _ => {
                 return Err(CoreError::custom(format!(
@@ -187,12 +224,13 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    let mut expected_sha256 = None;
     if let Some(sha_raw) = decl.get("sha256").or_else(|| decl.get("expected_sha256")) {
         let sha_val = unwrap_raw(sha_raw);
         match sha_val {
             ConfigValue::Null => {}
             ConfigValue::String(hex) => {
-                manifest.expected_sha256 = Some(hex.trim().to_ascii_lowercase());
+                expected_sha256 = Some(hex.trim().to_ascii_lowercase());
             }
             _ => {
                 return Err(CoreError::custom(format!(
@@ -202,6 +240,7 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    let mut signature = None;
     if let Some(sig_raw) = decl.get("signature") {
         let sig_val = unwrap_raw(sig_raw);
         match sig_val {
@@ -240,15 +279,15 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
                         "wasm plugin `{specifier}`: invalid `signature.public_key`: {err}"
                     ))
                 })?;
-                let signature = decode_hex_bytes(signature_hex).map_err(|err| {
+                let sig_bytes = decode_hex_bytes(signature_hex).map_err(|err| {
                     CoreError::custom(format!(
                         "wasm plugin `{specifier}`: invalid `signature.signature`: {err}"
                     ))
                 })?;
-                manifest.signature = Some(WasmManifestSignature {
+                signature = Some(WasmManifestSignature {
                     algorithm,
                     public_key,
-                    signature,
+                    signature: sig_bytes,
                 });
             }
             _ => {
@@ -259,10 +298,261 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
         }
     }
 
+    Ok(InlineDeclManifest {
+        specifier: specifier.to_owned(),
+        logical_name: logical_name.to_owned(),
+        inject,
+        allowed_events,
+        allowed_outbound_hosts,
+        allowed_env,
+        allowed_kv_stores,
+        allowed_variables,
+        fs_root,
+        profile,
+        limits,
+        wasi,
+        config_schema,
+        expected_blake3,
+        expected_sha256,
+        signature,
+    })
+}
+
+fn reject_signed_override(specifier: &str, field: &str, sidecar_path: &Path) -> CoreError {
+    CoreError::custom(format!(
+        "wasm plugin `{specifier}`: inline field `{field}` cannot alter signed sidecar manifest {}",
+        sidecar_path.display()
+    ))
+}
+
+/// Resolves a declarative `.wasm` manifest by merging an optional loaded postcard sidecar
+/// manifest with inline YAML fields using deterministic precedence:
+/// - Signed sidecars (`signature.is_some()`): reject any inline field that alters a signed field
+///   (or signature/existing digest pin).
+/// - Unsigned sidecars: inline YAML fields override the corresponding sidecar fields while
+///   preserving omitted sidecar fields (including `config_schema`).
+pub(crate) fn resolve_decl_wasm_manifest_with_sidecar(
+    decl: &ConfigValue,
+    sidecar: Option<(PathBuf, WasmPluginManifest)>,
+) -> Result<WasmPluginManifest, CoreError> {
+    let inline = parse_decl_inline_fields(decl)?;
+    let specifier = inline.specifier.as_str();
+
+    let manifest = match sidecar {
+        None => WasmPluginManifest {
+            name: inline.logical_name,
+            inject: inline.inject.unwrap_or_default(),
+            allowed_events: inline.allowed_events.unwrap_or_default(),
+            allowed_outbound_hosts: inline.allowed_outbound_hosts.unwrap_or_default(),
+            allowed_env: inline.allowed_env.unwrap_or_default(),
+            allowed_kv_stores: inline.allowed_kv_stores.unwrap_or_default(),
+            allowed_variables: inline.allowed_variables.unwrap_or_default(),
+            fs_root: inline.fs_root,
+            profile: inline.profile,
+            limits: inline.limits,
+            wasi: inline.wasi,
+            config_schema: inline.config_schema,
+            expected_sha256: inline.expected_sha256,
+            expected_blake3: inline.expected_blake3,
+            signature: inline.signature,
+        },
+        Some((sidecar_path, mut manifest)) if manifest.signature.is_some() => {
+            if let Some(val) = inline.inject
+                && val != manifest.inject
+            {
+                return Err(reject_signed_override(specifier, "inject", &sidecar_path));
+            }
+            if let Some(val) = inline.allowed_events
+                && val != manifest.allowed_events
+            {
+                return Err(reject_signed_override(
+                    specifier,
+                    "allowed_events",
+                    &sidecar_path,
+                ));
+            }
+            if let Some(val) = inline.allowed_outbound_hosts
+                && val != manifest.allowed_outbound_hosts
+            {
+                return Err(reject_signed_override(
+                    specifier,
+                    "allowed_outbound_hosts",
+                    &sidecar_path,
+                ));
+            }
+            if let Some(val) = inline.allowed_env
+                && val != manifest.allowed_env
+            {
+                return Err(reject_signed_override(
+                    specifier,
+                    "allowed_env",
+                    &sidecar_path,
+                ));
+            }
+            if let Some(val) = inline.allowed_kv_stores
+                && val != manifest.allowed_kv_stores
+            {
+                return Err(reject_signed_override(
+                    specifier,
+                    "allowed_kv_stores",
+                    &sidecar_path,
+                ));
+            }
+            if let Some(val) = inline.allowed_variables
+                && val != manifest.allowed_variables
+            {
+                return Err(reject_signed_override(
+                    specifier,
+                    "allowed_variables",
+                    &sidecar_path,
+                ));
+            }
+            if let Some(val) = inline.fs_root
+                && manifest.fs_root.as_ref() != Some(&val)
+            {
+                return Err(reject_signed_override(specifier, "fs_root", &sidecar_path));
+            }
+            if let Some(val) = inline.profile
+                && manifest.profile != Some(val)
+            {
+                return Err(reject_signed_override(specifier, "profile", &sidecar_path));
+            }
+            if let Some(val) = inline.limits
+                && manifest.limits.as_ref() != Some(&val)
+            {
+                return Err(reject_signed_override(specifier, "limits", &sidecar_path));
+            }
+            if let Some(val) = inline.wasi
+                && manifest.wasi.as_ref() != Some(&val)
+            {
+                return Err(reject_signed_override(specifier, "wasi", &sidecar_path));
+            }
+            if let Some(val) = inline.config_schema
+                && manifest.config_schema.as_ref() != Some(&val)
+            {
+                return Err(reject_signed_override(
+                    specifier,
+                    "config_schema",
+                    &sidecar_path,
+                ));
+            }
+            if let Some(val) = inline.signature
+                && manifest.signature.as_ref() != Some(&val)
+            {
+                return Err(reject_signed_override(
+                    specifier,
+                    "signature",
+                    &sidecar_path,
+                ));
+            }
+            if let Some(val) = inline.expected_blake3 {
+                if let Some(ref existing) = manifest.expected_blake3 {
+                    if existing != &val {
+                        return Err(reject_signed_override(
+                            specifier,
+                            "expected_blake3",
+                            &sidecar_path,
+                        ));
+                    }
+                } else {
+                    manifest.expected_blake3 = Some(val);
+                }
+            }
+            if let Some(val) = inline.expected_sha256 {
+                if let Some(ref existing) = manifest.expected_sha256 {
+                    if existing != &val {
+                        return Err(reject_signed_override(
+                            specifier,
+                            "expected_sha256",
+                            &sidecar_path,
+                        ));
+                    }
+                } else {
+                    manifest.expected_sha256 = Some(val);
+                }
+            }
+            if manifest.name.trim().is_empty() {
+                manifest.name = inline.logical_name;
+            }
+            manifest
+        }
+        Some((_sidecar_path, mut manifest)) => {
+            if manifest.name.trim().is_empty() {
+                manifest.name = inline.logical_name;
+            }
+            if let Some(val) = inline.inject {
+                manifest.inject = val;
+            }
+            if let Some(val) = inline.allowed_events {
+                manifest.allowed_events = val;
+            }
+            if let Some(val) = inline.allowed_outbound_hosts {
+                manifest.allowed_outbound_hosts = val;
+            }
+            if let Some(val) = inline.allowed_env {
+                manifest.allowed_env = val;
+            }
+            if let Some(val) = inline.allowed_kv_stores {
+                manifest.allowed_kv_stores = val;
+            }
+            if let Some(val) = inline.allowed_variables {
+                manifest.allowed_variables = val;
+            }
+            if let Some(val) = inline.fs_root {
+                manifest.fs_root = Some(val);
+            }
+            if let Some(val) = inline.profile {
+                manifest.profile = Some(val);
+            }
+            if let Some(val) = inline.limits {
+                manifest.limits = Some(val);
+            }
+            if let Some(val) = inline.wasi {
+                manifest.wasi = Some(val);
+            }
+            if let Some(val) = inline.config_schema {
+                manifest.config_schema = Some(val);
+            }
+            if let Some(val) = inline.expected_blake3 {
+                manifest.expected_blake3 = Some(val);
+            }
+            if let Some(val) = inline.expected_sha256 {
+                manifest.expected_sha256 = Some(val);
+            }
+            if let Some(val) = inline.signature {
+                manifest.signature = Some(val);
+            }
+            manifest
+        }
+    };
+
     manifest
         .validate()
         .map_err(|err| CoreError::custom(format!("wasm plugin `{specifier}`: {err}")))?;
     Ok(manifest)
+}
+
+/// Discovers any adjacent postcard sidecar manifest for `wasm_path` and resolves it
+/// with inline YAML fields in `decl`.
+pub(crate) fn resolve_decl_wasm_manifest(
+    decl: &ConfigValue,
+    wasm_path: &Path,
+) -> Result<WasmPluginManifest, CoreError> {
+    let sidecar = load_wasm_sidecar_manifest(wasm_path).map_err(|err| {
+        CoreError::custom(format!("wasm plugin `{}`: {err}", wasm_path.display()))
+    })?;
+    resolve_decl_wasm_manifest_with_sidecar(decl, sidecar)
+}
+
+/// Parses a declarative `.wasm` config entry into a validated [`WasmPluginManifest`].
+///
+/// Recognizes `inject`, `events` (or `allowed_events`), `allowed_outbound_hosts`
+/// (or `allowedOutboundHosts`), `allowed_env` (or `allowedEnv`), `allowed_kv_stores`
+/// (or `allowedKvStores`), `allowed_variables` (or `allowedVariables`),
+/// `fs_root` (or `fsRoot`), `limits`, `wasi`, `config_schema` (or `configSchema`),
+/// `blake3` (or `expected_blake3`), `sha256` (or `expected_sha256`), and `signature`.
+pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest, CoreError> {
+    resolve_decl_wasm_manifest_with_sidecar(decl, None)
 }
 
 fn parse_decl_string_set(

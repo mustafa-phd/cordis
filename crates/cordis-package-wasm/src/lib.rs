@@ -109,10 +109,13 @@ pub use loader::{
     WasmSignatureVerifier, sha256_bytes, sha256_hex,
 };
 pub use manifest::{
-    WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
-    WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, WasmWasiStdioMode,
-    constant_time_eq_32, decode_hex_bytes, format_sha256_hex, parse_blake3_hex, parse_sha256_hex,
+    WASM_MANIFEST_SIDECAR_EXT, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema,
+    WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy,
+    WasmWasiStdioMode, constant_time_eq_32, decode_hex_bytes, format_sha256_hex, parse_blake3_hex,
+    parse_sha256_hex,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use manifest::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest};
 pub use signature::{
     VerifiedWasmArtifact, WASM_SIGNATURE_CONTEXT, WASM_SIGNATURE_ENVELOPE_VERSION,
     WASM_SIGNATURE_SIDECAR_EXT, WasmSignatureEnvelope, WasmTrustBundle, WasmTrustPolicy,

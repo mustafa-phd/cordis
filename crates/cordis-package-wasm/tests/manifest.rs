@@ -2128,3 +2128,311 @@ async fn guest_config_schema_updates_on_hot_reload_and_preserves_legacy_plugins(
     assert_eq!(fiber_empty_schema.settle().await, FiberSnapshot::Active);
     let _ = fiber_empty_schema.dispose().await;
 }
+
+#[test]
+fn validate_config_entries_covers_empty_root_types_strict_and_duplicates() {
+    use cordis_package_wasm::{
+        WasmConfigEntry, WasmConfigField, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue,
+    };
+
+    let optional_schema = WasmConfigSchema::new()
+        .with_field("name", WasmConfigFieldType::String, false)
+        .with_field("count", WasmConfigFieldType::Int, false)
+        .with_field("ratio", WasmConfigFieldType::Float, false)
+        .with_field("amount", WasmConfigFieldType::Number, false)
+        .with_field("enabled", WasmConfigFieldType::Bool, false)
+        .with_field("tags", WasmConfigFieldType::Array, false)
+        .with_field("meta", WasmConfigFieldType::Object, false)
+        .with_field("extra", WasmConfigFieldType::Any, false);
+
+    // Empty entries and single empty-key Null pass when no fields are required.
+    optional_schema
+        .validate_config_entries("opt-plugin", &[])
+        .expect("empty entries pass optional schema");
+    optional_schema
+        .validate_config_entries(
+            "opt-plugin",
+            &[WasmConfigEntry::scalar("", WasmConfigValue::Null)],
+        )
+        .expect("null root passes optional schema");
+
+    // All valid typed values pass.
+    optional_schema
+        .validate_config_entries(
+            "opt-plugin",
+            &[
+                WasmConfigEntry::scalar("name", WasmConfigValue::String("cordis".to_owned())),
+                WasmConfigEntry::scalar("count", WasmConfigValue::Int(42)),
+                WasmConfigEntry::scalar("ratio", WasmConfigValue::Int(2)),
+                WasmConfigEntry::scalar("amount", WasmConfigValue::Float(1.5)),
+                WasmConfigEntry::scalar("enabled", WasmConfigValue::Bool(true)),
+                WasmConfigEntry::scalar("tags", WasmConfigValue::Array(Vec::new())),
+                WasmConfigEntry::scalar(
+                    "meta",
+                    WasmConfigValue::Object(vec![WasmConfigField {
+                        key: "k".to_owned(),
+                        node: 0,
+                    }]),
+                ),
+                WasmConfigEntry::scalar("extra", WasmConfigValue::Null),
+                WasmConfigEntry::scalar("undeclared", WasmConfigValue::Bool(false)),
+            ],
+        )
+        .expect("valid entries pass non-strict schema");
+
+    // Non-object root (non-Null with empty key) fails.
+    let err = optional_schema
+        .validate_config_entries(
+            "opt-plugin",
+            &[WasmConfigEntry::scalar(
+                "",
+                WasmConfigValue::String("scalar-root".to_owned()),
+            )],
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("config must be an object"),
+        "expected non-object error, got: {err}"
+    );
+
+    // Multi-entry slice with an empty key fails.
+    let err = optional_schema
+        .validate_config_entries(
+            "opt-plugin",
+            &[
+                WasmConfigEntry::scalar("name", WasmConfigValue::String("ok".to_owned())),
+                WasmConfigEntry::scalar("", WasmConfigValue::Int(1)),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("config must be an object"),
+        "expected empty-key error in multi-entry slice, got: {err}"
+    );
+
+    // Duplicate keys fail consistently.
+    let err = optional_schema
+        .validate_config_entries(
+            "opt-plugin",
+            &[
+                WasmConfigEntry::scalar("name", WasmConfigValue::String("a".to_owned())),
+                WasmConfigEntry::scalar("name", WasmConfigValue::String("b".to_owned())),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate config field `name`"),
+        "expected duplicate key error, got: {err}"
+    );
+
+    // Strict schema with required field checks missing, null, mistyped, and unknown keys.
+    let strict_schema = WasmConfigSchema::new()
+        .with_strict(true)
+        .with_field("api_key", WasmConfigFieldType::String, true)
+        .with_field("retries", WasmConfigFieldType::Int, false);
+
+    assert!(
+        strict_schema
+            .validate_config_entries("strict-plugin", &[])
+            .is_err(),
+        "empty entries must fail when required field is missing"
+    );
+    assert!(
+        strict_schema
+            .validate_config_entries(
+                "strict-plugin",
+                &[WasmConfigEntry::scalar("", WasmConfigValue::Null)],
+            )
+            .is_err(),
+        "null root must fail when required field is missing"
+    );
+    assert!(
+        strict_schema
+            .validate_config_entries(
+                "strict-plugin",
+                &[WasmConfigEntry::scalar("api_key", WasmConfigValue::Null)],
+            )
+            .is_err(),
+        "null required field must fail"
+    );
+    assert!(
+        strict_schema
+            .validate_config_entries(
+                "strict-plugin",
+                &[
+                    WasmConfigEntry::scalar("api_key", WasmConfigValue::String("ok".to_owned())),
+                    WasmConfigEntry::scalar("retries", WasmConfigValue::Float(1.5)),
+                ],
+            )
+            .is_err(),
+        "float for int field must fail"
+    );
+    assert!(
+        strict_schema
+            .validate_config_entries(
+                "strict-plugin",
+                &[
+                    WasmConfigEntry::scalar("api_key", WasmConfigValue::String("ok".to_owned())),
+                    WasmConfigEntry::scalar("unknown", WasmConfigValue::Bool(true)),
+                ],
+            )
+            .is_err(),
+        "unknown field must fail in strict mode"
+    );
+    strict_schema
+        .validate_config_entries(
+            "strict-plugin",
+            &[
+                WasmConfigEntry::scalar("api_key", WasmConfigValue::String("ok".to_owned())),
+                WasmConfigEntry::scalar("retries", WasmConfigValue::Null),
+            ],
+        )
+        .expect("optional null field passes strict schema");
+}
+
+#[test]
+fn shared_sidecar_manifest_discovery_precedence_and_error_handling() {
+    use cordis_package_wasm::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest};
+
+    let temp = TempDir::new("sidecar-helper");
+    let wasm_path = temp.path.join("demo.wasm");
+    std::fs::write(&wasm_path, b"\0asm\x0d\x00\x01\x00").unwrap();
+
+    // No sidecar -> None.
+    assert!(find_wasm_sidecar_manifest(&wasm_path).is_none());
+    assert!(load_wasm_sidecar_manifest(&wasm_path).unwrap().is_none());
+
+    // `.manifest.postcard` discovered when `.wasm.postcard` is absent.
+    let alt_path = temp.path.join("demo.manifest.postcard");
+    let alt_manifest = WasmPluginManifest::new("from-alt").with_allowed_events(["evt.alt"]);
+    std::fs::write(&alt_path, encode_postcard(&alt_manifest).unwrap()).unwrap();
+    assert_eq!(
+        find_wasm_sidecar_manifest(&wasm_path),
+        Some(alt_path.clone())
+    );
+    let (loaded_path, loaded) = load_wasm_sidecar_manifest(&wasm_path).unwrap().unwrap();
+    assert_eq!(loaded_path, alt_path);
+    assert_eq!(loaded.name, "from-alt");
+
+    // `.wasm.postcard` takes precedence over `.manifest.postcard`.
+    let direct_path = temp.path.join("demo.wasm.postcard");
+    let direct_manifest =
+        WasmPluginManifest::new("from-direct").with_allowed_events(["evt.direct"]);
+    std::fs::write(&direct_path, encode_postcard(&direct_manifest).unwrap()).unwrap();
+    assert_eq!(
+        find_wasm_sidecar_manifest(&wasm_path),
+        Some(direct_path.clone())
+    );
+    let (loaded_path, loaded) = load_wasm_sidecar_manifest(&wasm_path).unwrap().unwrap();
+    assert_eq!(loaded_path, direct_path);
+    assert_eq!(loaded.name, "from-direct");
+
+    // Malformed postcard fails with InvalidManifest.
+    std::fs::write(&direct_path, b"not-valid-postcard-bytes").unwrap();
+    assert!(matches!(
+        load_wasm_sidecar_manifest(&wasm_path),
+        Err(WasmHostError::InvalidManifest(_))
+    ));
+
+    // Semantically invalid manifest (zero limit) fails with InvalidManifest.
+    let bad_manifest = WasmPluginManifest::new("bad-limit").with_limits(WasmManifestLimits {
+        max_memory_bytes: Some(0),
+        ..WasmManifestLimits::default()
+    });
+    std::fs::write(&direct_path, encode_postcard(&bad_manifest).unwrap()).unwrap();
+    assert!(matches!(
+        load_wasm_sidecar_manifest(&wasm_path),
+        Err(WasmHostError::InvalidManifest(_))
+    ));
+}
+
+#[tokio::test]
+async fn direct_embedder_into_component_with_manifest_enforces_config_schema() {
+    use cordis_core::FiberSnapshot;
+    use cordis_package_wasm::{WasmConfigFieldType, WasmConfigSchema};
+    use cordis_spec::ConfigValue;
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let wasm =
+        common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev: 42 }).unwrap(), &[]);
+    let compiled = loader.compile_bytes("direct-schema", &wasm).unwrap();
+
+    let manifest = WasmPluginManifest::new("direct-schema").with_config_schema(
+        WasmConfigSchema::new()
+            .with_strict(true)
+            .with_field("token", WasmConfigFieldType::String, true)
+            .with_field("retries", WasmConfigFieldType::Int, false),
+    );
+
+    let ctx = Context::new();
+
+    // Missing required field fails fast.
+    let comp_missing = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let fiber_missing = ctx
+        .components()
+        .use_component_with(
+            comp_missing,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_ne!(
+        fiber_missing.settle().await,
+        FiberSnapshot::Active,
+        "missing required field must fail manifest config_schema"
+    );
+
+    // Unknown strict field fails fast.
+    let comp_unknown = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let unknown_cfg = ConfigValue::object(vec![
+        ("token".to_owned(), ConfigValue::String("abc".to_owned())),
+        ("extra".to_owned(), ConfigValue::Bool(true)),
+    ]);
+    let fiber_unknown = ctx
+        .components()
+        .use_component_with(
+            comp_unknown,
+            Arc::new(WasmPluginConfig::from_value(&unknown_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_ne!(
+        fiber_unknown.settle().await,
+        FiberSnapshot::Active,
+        "unknown field must fail strict manifest config_schema"
+    );
+
+    // Valid config passes and activates cleanly.
+    let observer = WasmPluginObserver::new();
+    let comp_ok = loader
+        .into_component_with_manifest(compiled, &manifest, Some(observer.clone()))
+        .unwrap();
+    let ok_cfg = ConfigValue::object(vec![
+        ("token".to_owned(), ConfigValue::String("abc".to_owned())),
+        ("retries".to_owned(), ConfigValue::Int(3)),
+    ]);
+    let fiber_ok = ctx
+        .components()
+        .use_component_with(
+            comp_ok,
+            Arc::new(WasmPluginConfig::from_value(&ok_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_ok.settle().await, FiberSnapshot::Active);
+    assert_eq!(
+        observer
+            .latest_handle()
+            .unwrap()
+            .decode_init_output::<RevTag>()
+            .unwrap(),
+        RevTag { rev: 42 }
+    );
+    let _ = fiber_ok.dispose().await;
+}

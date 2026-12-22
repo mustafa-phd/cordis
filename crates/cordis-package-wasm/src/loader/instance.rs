@@ -186,6 +186,7 @@ pub(super) struct InstanceFactory {
     #[allow(dead_code)]
     pub(super) digest: Blake3Hash,
     pub(super) guest_schema: GuestSchemaCell,
+    pub(super) manifest_schema: Option<Arc<WasmConfigSchema>>,
     pub(super) plugin_name: Arc<str>,
     pub(super) ctx: Context,
     pub(super) inject: Inject,
@@ -220,6 +221,18 @@ impl InstanceFactory {
     pub(super) async fn instantiate_and_init(
         &self,
     ) -> Result<(LivePluginInstance, Vec<u8>), WasmHostError> {
+        let abi_version = self.plugin_pre.abi_version();
+        if let Some(schema) = self.manifest_schema.as_deref() {
+            match abi_version {
+                WasmPluginAbiVersion::V0_1_0 => {
+                    schema.validate_postcard_config(&self.plugin_name, &self.config_bytes)?;
+                }
+                WasmPluginAbiVersion::V0_2_0 => {
+                    schema.validate_config_entries(&self.plugin_name, &self.config_entries)?;
+                }
+            }
+        }
+
         let state = WasmStoreState::new_with_capabilities(
             Arc::clone(&self.plugin_name),
             self.ctx.clone(),
@@ -307,7 +320,6 @@ impl InstanceFactory {
             }
         };
 
-        let abi_version = self.plugin_pre.abi_version();
         let guest_schema = if let Some(cached) = self.guest_schema.get() {
             cached.clone()
         } else {

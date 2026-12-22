@@ -318,3 +318,120 @@ async fn v0_2_0_typed_ssr_head_slot_and_nested_template_props() {
 
     fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn v0_2_0_direct_embedder_into_component_with_manifest_enforces_manifest_config_schema() {
+    use cordis_package_wasm::{WasmConfigSchema, WasmPluginManifest};
+
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_file(&v2_path).expect("compile v2 guest");
+    assert_eq!(compiled.abi_version(), WasmPluginAbiVersion::V0_2_0);
+
+    let manifest = WasmPluginManifest::new("v2-manifest-schema").with_config_schema(
+        WasmConfigSchema::new()
+            .with_strict(true)
+            .with_field("api_key", WasmConfigFieldType::String, true)
+            .with_field("retries", WasmConfigFieldType::Int, false),
+    );
+
+    let ctx = Context::new();
+
+    // Missing required field fails fast before Wasmtime instantiation.
+    let missing_comp = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let missing_fiber = ctx
+        .components()
+        .use_component_with(
+            missing_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_ne!(
+        missing_fiber.settle().await,
+        FiberSnapshot::Active,
+        "missing required field must fail manifest config_schema"
+    );
+
+    // Mistyped field fails fast.
+    let mistyped_comp = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let mistyped_cfg = WasmPluginConfig::from_entries(vec![
+        WasmConfigEntry::scalar("api_key", WasmConfigValue::String("ok".to_owned())),
+        WasmConfigEntry::scalar("retries", WasmConfigValue::Bool(true)),
+    ]);
+    let mistyped_fiber = ctx
+        .components()
+        .use_component_with(
+            mistyped_comp,
+            Arc::new(mistyped_cfg),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_ne!(
+        mistyped_fiber.settle().await,
+        FiberSnapshot::Active,
+        "mistyped field must fail manifest config_schema"
+    );
+
+    // Unknown key rejected in strict mode.
+    let unknown_comp = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let unknown_cfg = WasmPluginConfig::from_entries(vec![
+        WasmConfigEntry::scalar("api_key", WasmConfigValue::String("ok".to_owned())),
+        WasmConfigEntry::scalar("extra", WasmConfigValue::Int(1)),
+    ]);
+    let unknown_fiber = ctx
+        .components()
+        .use_component_with(unknown_comp, Arc::new(unknown_cfg), FiberOptions::default())
+        .unwrap();
+    assert_ne!(
+        unknown_fiber.settle().await,
+        FiberSnapshot::Active,
+        "unknown field must fail strict manifest config_schema"
+    );
+
+    // Duplicate key rejected.
+    let dup_comp = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let dup_cfg = WasmPluginConfig::from_entries(vec![
+        WasmConfigEntry::scalar("api_key", WasmConfigValue::String("a".to_owned())),
+        WasmConfigEntry::scalar("api_key", WasmConfigValue::String("b".to_owned())),
+    ]);
+    let dup_fiber = ctx
+        .components()
+        .use_component_with(dup_comp, Arc::new(dup_cfg), FiberOptions::default())
+        .unwrap();
+    assert_ne!(
+        dup_fiber.settle().await,
+        FiberSnapshot::Active,
+        "duplicate key must fail manifest config_schema"
+    );
+
+    // Valid typed config passes manifest config_schema and activates cleanly.
+    let ok_observer = WasmPluginObserver::new();
+    let ok_comp = loader
+        .into_component_with_manifest(compiled, &manifest, Some(ok_observer.clone()))
+        .unwrap();
+    let ok_cfg = WasmPluginConfig::from_entries(vec![
+        WasmConfigEntry::scalar("api_key", WasmConfigValue::String("secret-xyz".to_owned())),
+        WasmConfigEntry::scalar("retries", WasmConfigValue::Int(2)),
+    ]);
+    let ok_fiber = ctx
+        .components()
+        .use_component_with(ok_comp, Arc::new(ok_cfg), FiberOptions::default())
+        .unwrap();
+    assert_eq!(ok_fiber.settle().await, FiberSnapshot::Active);
+    assert!(ok_observer.latest_handle().is_some());
+    ok_fiber.dispose().await.unwrap();
+}

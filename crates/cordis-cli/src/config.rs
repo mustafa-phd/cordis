@@ -792,7 +792,7 @@ pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
 
 /// Default binary `postcard` sidecar suffix for `--wasm` plugin manifests
 /// (e.g., `plugin.wasm` -> `plugin.wasm.postcard` or `plugin.manifest.postcard`).
-pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
+pub use cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT;
 
 /// Discovers an adjacent binary `postcard` sidecar manifest for a `.wasm` plugin path.
 ///
@@ -801,17 +801,7 @@ pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 /// parsed when explicitly supplied via `--wasm-manifest` / `WorkerConfig::wasm_manifests`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn find_wasm_sidecar_manifest(wasm_path: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut appended = wasm_path.as_os_str().to_os_string();
-    appended.push(".");
-    appended.push(WASM_MANIFEST_SIDECAR_EXT);
-    let direct = std::path::PathBuf::from(appended);
-    if direct.is_file() {
-        return Some(direct);
-    }
-
-    let stem = wasm_path.file_stem()?.to_str()?;
-    let alt = wasm_path.with_file_name(format!("{stem}.manifest.{WASM_MANIFEST_SIDECAR_EXT}"));
-    if alt.is_file() { Some(alt) } else { None }
+    cordis_package_wasm::find_wasm_sidecar_manifest(wasm_path)
 }
 
 /// Loads and validates a [`cordis_package_wasm::WasmPluginManifest`] from disk.
