@@ -13,7 +13,9 @@ use cordis_ssr::{ClientDirective, escape_attr, is_void_tag};
 pub use cordis_ssr::{is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded};
+use crate::codec::{
+    DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_with_limits,
+};
 use crate::css::CssScoper;
 use crate::error::{SourceSpan, TemplateError};
 use crate::parser::{
@@ -528,7 +530,21 @@ impl CompiledTemplate {
     }
 
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-        let template: Self = from_postcard_bounded(bytes)?;
+        Self::from_postcard_with_limits(
+            bytes,
+            DEFAULT_MAX_POSTCARD_BYTES,
+            DEFAULT_MAX_POSTCARD_DEPTH,
+        )
+    }
+
+    /// Decodes a [`CompiledTemplate`] from `postcard` bytes with explicit byte-length and
+    /// nesting-depth caps before validating decoded IR invariants.
+    pub fn from_postcard_with_limits(
+        bytes: &[u8],
+        max_bytes: usize,
+        max_depth: usize,
+    ) -> Result<Self, TemplateError> {
+        let template: Self = from_postcard_with_limits(bytes, max_bytes, max_depth)?;
         template.validate_decoded()?;
         Ok(template)
     }

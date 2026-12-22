@@ -10,8 +10,10 @@ use cordis_core::{CallableService, Component, Context, CoreError, EffectOutput, 
 use cordis_ssr::{Html, HtmlStream, PageInfo, RenderHead, RenderOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::cache::{CacheUpdateOutcome, SignedTemplateBundle, TemplateCache, TemplateId};
-use crate::codec::from_postcard_bounded;
+use crate::cache::{
+    CacheUpdateOutcome, SignedTemplateBundle, TemplateCache, TemplateId, TemplateTrustStore,
+};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, from_postcard_bounded};
 use crate::error::TemplateError;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler};
 use crate::render::{
@@ -26,11 +28,25 @@ use crate::vm::{BytecodeCache, HostRegistry, VmLimits};
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 
 /// Configuration for mounting [`TemplateService`] via [`template_component_with_config`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TemplateConfig {
     pub limits: VmLimits,
     pub public_key: Option<MlDsa65PublicKey>,
+    pub trust_store: TemplateTrustStore,
+    pub max_bundle_bytes: usize,
     pub render_options: RenderOptions,
+}
+
+impl Default for TemplateConfig {
+    fn default() -> Self {
+        Self {
+            limits: VmLimits::default(),
+            public_key: None,
+            trust_store: TemplateTrustStore::new(),
+            max_bundle_bytes: DEFAULT_MAX_POSTCARD_BYTES,
+            render_options: RenderOptions::default(),
+        }
+    }
 }
 
 /// Optional intercept metadata attached to `std:template` service calls.
@@ -242,7 +258,11 @@ impl TemplateService {
         let component_link = Arc::new(ComponentRegistryLink::new(Arc::clone(&components)));
         let mut cache = TemplateCache::new()
             .with_compiler(compiler)
-            .with_component_link(Arc::clone(&component_link));
+            .with_component_link(Arc::clone(&component_link))
+            .with_max_bundle_bytes(config.max_bundle_bytes);
+        if !config.trust_store.is_empty() || config.trust_store.revoked_len() > 0 {
+            cache = cache.with_trust_store(config.trust_store);
+        }
         if let Some(pk) = config.public_key {
             cache = cache.with_public_key(pk);
         }
@@ -300,6 +320,49 @@ impl TemplateService {
         Ok(outcome)
     }
 
+    pub fn with_trust_store(self, trust_store: TemplateTrustStore) -> Self {
+        self.set_trust_store(trust_store);
+        self
+    }
+
+    pub fn set_trust_store(&self, trust_store: TemplateTrustStore) {
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_trust_store(trust_store);
+    }
+
+    pub fn add_trusted_key(
+        &self,
+        public_key: MlDsa65PublicKey,
+    ) -> Result<Blake3Hash, TemplateError> {
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_trusted_key(public_key)
+    }
+
+    pub fn revoke_key(&self, key_id: Blake3Hash) -> bool {
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_key(key_id)
+    }
+
+    pub fn set_max_bundle_bytes(&self, max_bundle_bytes: usize) {
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_max_bundle_bytes(max_bundle_bytes);
+    }
+
+    pub fn max_bundle_bytes(&self) -> usize {
+        self.cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_bundle_bytes()
+    }
+
     pub fn load_signed_bundle(
         &self,
         bundle: &SignedTemplateBundle,
@@ -308,6 +371,16 @@ impl TemplateService {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .load_signed_bundle(bundle)
+    }
+
+    pub fn load_signed_bundle_postcard(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_signed_bundle_postcard(bytes)
     }
 
     pub fn get_by_path(&self, path: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> {
