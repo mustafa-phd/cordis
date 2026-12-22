@@ -31,7 +31,7 @@ pub use html::{
 pub use stream::write_static_fallback_to_string;
 pub use stream::{
     BoxByteStream, ByteStream, DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_RENDER_TIMEOUT, ErrorMode,
-    HtmlStream, RenderOptions, into_box_byte_stream, render_byte_stream,
+    HtmlStream, RenderOptions, StreamingMode, into_box_byte_stream, render_byte_stream,
     render_byte_stream_with_options, render_stream, render_stream_with_options, render_to_string,
     render_to_string_with_options, write_island_open, write_island_open_with_encoded_props,
 };
