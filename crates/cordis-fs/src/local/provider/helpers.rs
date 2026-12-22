@@ -489,7 +489,9 @@ fn open_confined_unix(
         Ok(fd) => (fd, rel),
         Err(err)
             if rel.as_os_str().is_empty()
-                && err.raw_os_error() == Some(libc::ENOTDIR)
+                && (err.raw_os_error() == Some(libc::ENOTDIR)
+                    || (err.raw_os_error() == Some(libc::ENOENT)
+                        && (spec.create || spec.create_new)))
                 && root.parent().is_some()
                 && root.file_name().is_some() =>
         {
