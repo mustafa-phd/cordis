@@ -1,11 +1,24 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Error returned by [`PackageManager`](super::PackageManager) operations.
 #[derive(Debug)]
 pub enum PackageManagerError {
     /// The configured workspace root does not exist or is not a directory.
     InvalidRoot(PathBuf),
+    /// A `Cargo.lock` path resolved outside the canonical workspace root or is not a regular file.
+    InvalidLockfilePath(PathBuf),
+    /// A `Cargo.lock` file exceeded the configured maximum byte size.
+    LockfileTooLarge {
+        path: PathBuf,
+        size: u64,
+        limit: u64,
+    },
+    /// Failed to parse a `Cargo.lock` file.
+    LockfileParse { path: PathBuf, message: String },
+    /// Operation exceeded the configured timeout.
+    Timeout(Duration),
     /// Filesystem I/O error.
     Io(std::io::Error),
 }
@@ -16,6 +29,28 @@ impl fmt::Display for PackageManagerError {
             Self::InvalidRoot(path) => {
                 write!(f, "workspace root is not a directory: {}", path.display())
             }
+            Self::InvalidLockfilePath(path) => {
+                write!(
+                    f,
+                    "lockfile path is invalid or escapes workspace root: {}",
+                    path.display()
+                )
+            }
+            Self::LockfileTooLarge { path, size, limit } => {
+                write!(
+                    f,
+                    "lockfile {} exceeds maximum size ({} bytes > {} bytes)",
+                    path.display(),
+                    size,
+                    limit
+                )
+            }
+            Self::LockfileParse { path, message } => {
+                write!(f, "failed to parse lockfile {}: {message}", path.display())
+            }
+            Self::Timeout(duration) => {
+                write!(f, "package manager operation timed out after {duration:?}")
+            }
             Self::Io(err) => err.fmt(f),
         }
     }
@@ -24,7 +59,11 @@ impl fmt::Display for PackageManagerError {
 impl std::error::Error for PackageManagerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::InvalidRoot(_) => None,
+            Self::InvalidRoot(_)
+            | Self::InvalidLockfilePath(_)
+            | Self::LockfileTooLarge { .. }
+            | Self::LockfileParse { .. }
+            | Self::Timeout(_) => None,
             Self::Io(err) => Some(err),
         }
     }
