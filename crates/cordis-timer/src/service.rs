@@ -1,13 +1,14 @@
+use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use cordis_core::lock::lock;
 use cordis_core::{Context, Scoped, Service};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -74,13 +75,106 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Lock-free O(1) tracker for in-flight async timer executions with async drain notification.
+#[derive(Default)]
+pub(crate) struct InFlightTracker {
+    active: AtomicUsize,
+    closed: AtomicBool,
+    drained: Notify,
+}
+
+/// RAII guard that decrements an [`InFlightTracker`] on normal completion, panic unwind, or task
+/// abort, notifying all drain waiters when the active count transitions back to zero.
+pub(crate) struct InFlightTrackerGuard {
+    tracker: Arc<InFlightTracker>,
+}
+
+impl InFlightTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires an in-flight guard in O(1) time before spawning a task.
+    #[inline]
+    pub(crate) fn acquire(self: &Arc<Self>) -> InFlightTrackerGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        InFlightTrackerGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    /// Acquires an in-flight guard if this tracker has not been closed by timer disposal.
+    #[inline]
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<InFlightTrackerGuard> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightTrackerGuard {
+            tracker: Arc::clone(self),
+        };
+        if self.closed.load(Ordering::SeqCst) {
+            drop(guard);
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Marks this tracker closed so no new executions can be acquired after disposal.
+    #[inline]
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits until all in-flight executions tracked by this instance have completed.
+    ///
+    /// Returns immediately in O(1) time when zero executions are active. Registers and enables
+    /// [`Notify::notified`] before checking `active == 0` so fast-completing jobs cannot cause
+    /// lost wakeups.
+    pub(crate) async fn wait(&self) {
+        if self.active.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        loop {
+            let mut notified = pin!(self.drained.notified());
+            notified.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits up to `timeout` for all in-flight executions to complete, returning
+    /// `Err(TimerError::Timeout)` if the deadline elapses while jobs remain active.
+    pub(crate) async fn wait_timeout(&self, timeout: Duration) -> Result<(), TimerError> {
+        if self.active.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        tokio::time::timeout(timeout, self.wait())
+            .await
+            .map_err(|_| TimerError::Timeout)
+    }
+}
+
+impl Drop for InFlightTrackerGuard {
+    fn drop(&mut self) {
+        if self.tracker.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.drained.notify_waiters();
+        }
+    }
+}
+
 /// Wraps an async callback into an O(1) synchronous dispatcher that spawns each execution on
-/// `tokio`, enforcing [`OverlapPolicy::Skip`] with an atomic RAII drop guard and optionally
-/// updating lock-free [`NamedTimerMetrics`].
+/// `tokio`, enforcing [`OverlapPolicy::Skip`] with an atomic RAII drop guard, tracking in-flight
+/// executions on both per-timer and service-wide [`InFlightTracker`]s, and optionally updating
+/// lock-free [`NamedTimerMetrics`].
 pub(crate) fn make_async_dispatcher<F, Fut>(
     callback: F,
     overlap: OverlapPolicy,
     metrics: Option<Arc<NamedTimerMetrics>>,
+    timer_tracker: Arc<InFlightTracker>,
+    service_tracker: Arc<InFlightTracker>,
 ) -> impl Fn() + Send + Sync + 'static
 where
     F: Fn() -> Fut + Send + Sync + 'static,
@@ -92,28 +186,30 @@ where
         OverlapPolicy::Skip => Some(Arc::new(AtomicBool::new(false))),
     };
     move || {
-        if let Some(ref flag) = in_flight {
+        let overlap_guard = if let Some(ref flag) = in_flight {
             let Some(guard) = InFlightGuard::try_acquire(flag) else {
                 if let Some(ref m) = metrics {
                     m.record_skip();
                 }
                 return;
             };
-            let active_guard = metrics.as_ref().map(NamedTimerMetrics::start_run);
-            let cb = Arc::clone(&cb);
-            tokio::spawn(async move {
-                let _guard = guard;
-                let _active_guard = active_guard;
-                cb().await;
-            });
+            Some(guard)
         } else {
-            let active_guard = metrics.as_ref().map(NamedTimerMetrics::start_run);
-            let cb = Arc::clone(&cb);
-            tokio::spawn(async move {
-                let _active_guard = active_guard;
-                cb().await;
-            });
-        }
+            None
+        };
+        let Some(timer_guard) = timer_tracker.try_acquire() else {
+            return;
+        };
+        let service_guard = service_tracker.acquire();
+        let active_guard = metrics.as_ref().map(NamedTimerMetrics::start_run);
+        let cb = Arc::clone(&cb);
+        tokio::spawn(async move {
+            let _service_guard = service_guard;
+            let _timer_guard = timer_guard;
+            let _overlap_guard = overlap_guard;
+            let _active_guard = active_guard;
+            cb().await;
+        });
     }
 }
 
@@ -204,6 +300,7 @@ pub fn normalize_interval_delay(delay: Duration) -> Duration {
 pub struct TimerHandle {
     dispose_fn: Arc<Mutex<Option<DisposeCallback>>>,
     paused: Arc<AtomicBool>,
+    in_flight: Arc<InFlightTracker>,
 }
 
 impl TimerHandle {
@@ -212,17 +309,45 @@ impl TimerHandle {
     }
 
     pub(crate) fn with_pause<F: FnOnce() + Send + 'static>(paused: Arc<AtomicBool>, f: F) -> Self {
+        Self::with_pause_and_tracker(paused, Arc::new(InFlightTracker::new()), f)
+    }
+
+    pub(crate) fn with_pause_and_tracker<F: FnOnce() + Send + 'static>(
+        paused: Arc<AtomicBool>,
+        in_flight: Arc<InFlightTracker>,
+        f: F,
+    ) -> Self {
         Self {
             dispose_fn: Arc::new(Mutex::new(Some(Box::new(f)))),
             paused,
+            in_flight,
         }
     }
 
     /// Cancels the timer immediately (idempotent).
     pub fn dispose(&self) {
+        self.in_flight.close();
         if let Some(f) = lock(&self.dispose_fn).take() {
             f();
         }
+    }
+
+    /// Cancels the timer immediately (idempotent) and waits until all in-flight async executions
+    /// spawned by this timer have completed.
+    ///
+    /// Returns immediately in O(1) time when zero executions are active.
+    pub async fn dispose_and_wait(&self) {
+        self.dispose();
+        self.in_flight.wait().await;
+    }
+
+    /// Cancels the timer immediately (idempotent) and waits up to `timeout` for all in-flight
+    /// async executions spawned by this timer to complete.
+    ///
+    /// Returns `Err(TimerError::Timeout)` if `timeout` elapses while executions remain active.
+    pub async fn dispose_and_wait_timeout(&self, timeout: Duration) -> Result<(), TimerError> {
+        self.dispose();
+        self.in_flight.wait_timeout(timeout).await
     }
 
     /// Temporarily suppresses timer firing in O(1) time without disposing the timer.
@@ -244,9 +369,61 @@ impl TimerHandle {
     }
 }
 
+struct ActiveAnonymousTimer {
+    abort: AbortHandle,
+    in_flight: Arc<InFlightTracker>,
+    sub_state: Arc<Mutex<TaskSubscriptionState>>,
+}
+
+#[derive(Default)]
+struct ActiveAnonymousTimers {
+    next_id: u64,
+    entries: HashMap<u64, ActiveAnonymousTimer>,
+}
+
+impl ActiveAnonymousTimers {
+    fn register(
+        timers: &Arc<Mutex<Self>>,
+        abort: AbortHandle,
+        in_flight: Arc<InFlightTracker>,
+        sub_state: &Arc<Mutex<TaskSubscriptionState>>,
+    ) {
+        let id = {
+            let mut guard = lock(timers);
+            guard.next_id = match guard.next_id.wrapping_add(1) {
+                0 => 1,
+                next => next,
+            };
+            let id = guard.next_id;
+            guard.entries.insert(
+                id,
+                ActiveAnonymousTimer {
+                    abort,
+                    in_flight,
+                    sub_state: Arc::clone(sub_state),
+                },
+            );
+            id
+        };
+        let completed = {
+            let mut state = lock(sub_state);
+            if state.completed {
+                true
+            } else {
+                state.active_registration = Some((Arc::clone(timers), id));
+                false
+            }
+        };
+        if completed {
+            lock(timers).entries.remove(&id);
+        }
+    }
+}
+
 pub(crate) struct TaskSubscriptionState {
     completed: bool,
     subscription: Option<TimerSubscription>,
+    active_registration: Option<(Arc<Mutex<ActiveAnonymousTimers>>, u64)>,
 }
 
 impl TaskSubscriptionState {
@@ -254,6 +431,7 @@ impl TaskSubscriptionState {
         Arc::new(Mutex::new(Self {
             completed: false,
             subscription: None,
+            active_registration: None,
         }))
     }
 
@@ -272,11 +450,14 @@ impl TaskSubscriptionState {
     }
 
     fn clear(state: &Arc<Mutex<Self>>) {
-        let sub = {
+        let (sub, active_reg) = {
             let mut guard = lock(state);
             guard.completed = true;
-            guard.subscription.take()
+            (guard.subscription.take(), guard.active_registration.take())
         };
+        if let Some((active_timers, id)) = active_reg {
+            lock(&active_timers).entries.remove(&id);
+        }
         // Drop outside the mutex to avoid re-entrant deadlocks.
         drop(sub);
     }
@@ -303,6 +484,8 @@ impl Drop for TaskSubscriptionGuard {
 pub struct TimerService {
     pub(crate) scope: TimerScope,
     pub(crate) registry: Arc<Mutex<NamedTimerRegistry>>,
+    pub(crate) in_flight: Arc<InFlightTracker>,
+    active_timers: Arc<Mutex<ActiveAnonymousTimers>>,
 }
 
 impl Service for TimerService {
@@ -316,6 +499,8 @@ impl TimerService {
         Self {
             scope: TimerScope::from_context(ctx),
             registry: Arc::new(Mutex::new(NamedTimerRegistry::default())),
+            in_flight: Arc::new(InFlightTracker::new()),
+            active_timers: Arc::new(Mutex::new(ActiveAnonymousTimers::default())),
         }
     }
 
@@ -323,11 +508,13 @@ impl TimerService {
     ///
     /// Every timer created through the returned handle automatically binds to both
     /// `scoped.use_site()` (caller fiber) and `scoped.def_site()` (provider fiber) while sharing
-    /// the provider's O(1) named timer registry.
+    /// the provider's O(1) named timer registry and in-flight execution tracker.
     pub fn from_scoped(scoped: &Scoped<TimerService>) -> Self {
         Self {
             scope: TimerScope::from_scoped(scoped),
             registry: Arc::clone(&scoped.inner().registry),
+            in_flight: Arc::clone(&scoped.inner().in_flight),
+            active_timers: Arc::clone(&scoped.inner().active_timers),
         }
     }
 
@@ -335,6 +522,41 @@ impl TimerService {
     #[inline]
     pub fn is_disposed(&self) -> bool {
         self.scope.is_disposed()
+    }
+
+    fn cancel_all_scheduled_timers(&self) {
+        self.cancel_all_named_timers();
+        let active_entries: Vec<ActiveAnonymousTimer> = {
+            let mut guard = lock(&self.active_timers);
+            if guard.entries.is_empty() {
+                Vec::new()
+            } else {
+                guard.entries.drain().map(|(_, entry)| entry).collect()
+            }
+        };
+        for entry in active_entries {
+            entry.in_flight.close();
+            entry.abort.abort();
+            TaskSubscriptionState::clear(&entry.sub_state);
+        }
+    }
+
+    /// Cancels all scheduled timers on this service so no new ticks are scheduled, and waits until
+    /// all currently in-flight async timer executions have completed.
+    ///
+    /// Returns immediately in O(1) time when zero async executions are active.
+    pub async fn drain(&self) {
+        self.cancel_all_scheduled_timers();
+        self.in_flight.wait().await;
+    }
+
+    /// Cancels all scheduled timers on this service so no new ticks are scheduled, and waits up to
+    /// `timeout` for all currently in-flight async timer executions to complete.
+    ///
+    /// Returns `Err(TimerError::Timeout)` if `timeout` elapses while executions remain active.
+    pub async fn drain_timeout(&self, timeout: Duration) -> Result<(), TimerError> {
+        self.cancel_all_scheduled_timers();
+        self.in_flight.wait_timeout(timeout).await
     }
 
     /// Invoke `callback` once after `delay`, returning a [`TimerHandle`] that cancels it.
@@ -368,6 +590,13 @@ impl TimerService {
         });
 
         let abort = join.abort_handle();
+        let timer_tracker = Arc::new(InFlightTracker::new());
+        ActiveAnonymousTimers::register(
+            &self.active_timers,
+            abort.clone(),
+            Arc::clone(&timer_tracker),
+            &sub_state,
+        );
         let abort_scope = abort.clone();
         let cb_scope = Arc::clone(&cb);
         if let Some(sub) = self.scope.on_abort(move || {
@@ -378,7 +607,7 @@ impl TimerService {
         }
 
         let sub_state_handle = Arc::clone(&sub_state);
-        TimerHandle::with_pause(paused, move || {
+        TimerHandle::with_pause_and_tracker(paused, timer_tracker, move || {
             abort.abort();
             lock(&cb).take();
             TaskSubscriptionState::clear(&sub_state_handle);
@@ -422,7 +651,20 @@ impl TimerService {
     where
         F: Fn() + Send + Sync + 'static,
     {
+        self.interval_cb_with_tracker(delay, Arc::new(InFlightTracker::new()), callback)
+    }
+
+    fn interval_cb_with_tracker<F>(
+        &self,
+        delay: Duration,
+        timer_tracker: Arc<InFlightTracker>,
+        callback: F,
+    ) -> TimerHandle
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
         if self.scope.is_disposed() {
+            timer_tracker.close();
             return TimerHandle::new(|| {});
         }
 
@@ -449,15 +691,23 @@ impl TimerService {
         });
 
         let abort = join.abort_handle();
+        ActiveAnonymousTimers::register(
+            &self.active_timers,
+            abort.clone(),
+            Arc::clone(&timer_tracker),
+            &sub_state,
+        );
         let abort_scope = abort.clone();
+        let tracker_scope = Arc::clone(&timer_tracker);
         if let Some(sub) = self.scope.on_abort(move || {
+            tracker_scope.close();
             abort_scope.abort();
         }) {
             TaskSubscriptionState::attach(&sub_state, sub);
         }
 
         let sub_state_handle = Arc::clone(&sub_state);
-        TimerHandle::with_pause(paused, move || {
+        TimerHandle::with_pause_and_tracker(paused, timer_tracker, move || {
             abort.abort();
             TaskSubscriptionState::clear(&sub_state_handle);
         })
@@ -476,7 +726,15 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.interval_cb(delay, make_async_dispatcher(callback, overlap, None))
+        let timer_tracker = Arc::new(InFlightTracker::new());
+        let dispatcher = make_async_dispatcher(
+            callback,
+            overlap,
+            None,
+            Arc::clone(&timer_tracker),
+            Arc::clone(&self.in_flight),
+        );
+        self.interval_cb_with_tracker(delay, timer_tracker, dispatcher)
     }
 
     /// Yield every `delay` as an async [`IntervalStream`], supporting concurrent reads,
@@ -510,7 +768,20 @@ impl TimerService {
     where
         F: Fn() + Send + Sync + 'static,
     {
+        self.cron_cb_with_tracker(schedule, Arc::new(InFlightTracker::new()), callback)
+    }
+
+    fn cron_cb_with_tracker<F>(
+        &self,
+        schedule: &CronSchedule,
+        timer_tracker: Arc<InFlightTracker>,
+        callback: F,
+    ) -> TimerHandle
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
         if self.scope.is_disposed() {
+            timer_tracker.close();
             return TimerHandle::new(|| {});
         }
 
@@ -526,15 +797,23 @@ impl TimerService {
             Some(Arc::clone(&sub_state)),
             callback,
         );
+        ActiveAnonymousTimers::register(
+            &self.active_timers,
+            abort.clone(),
+            Arc::clone(&timer_tracker),
+            &sub_state,
+        );
         let abort_scope = abort.clone();
+        let tracker_scope = Arc::clone(&timer_tracker);
         if let Some(sub) = self.scope.on_abort(move || {
+            tracker_scope.close();
             abort_scope.abort();
         }) {
             TaskSubscriptionState::attach(&sub_state, sub);
         }
 
         let sub_state_handle = Arc::clone(&sub_state);
-        TimerHandle::with_pause(paused, move || {
+        TimerHandle::with_pause_and_tracker(paused, timer_tracker, move || {
             abort.abort();
             TaskSubscriptionState::clear(&sub_state_handle);
         })
@@ -552,6 +831,14 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.cron_cb(schedule, make_async_dispatcher(callback, overlap, None))
+        let timer_tracker = Arc::new(InFlightTracker::new());
+        let dispatcher = make_async_dispatcher(
+            callback,
+            overlap,
+            None,
+            Arc::clone(&timer_tracker),
+            Arc::clone(&self.in_flight),
+        );
+        self.cron_cb_with_tracker(schedule, timer_tracker, dispatcher)
     }
 }

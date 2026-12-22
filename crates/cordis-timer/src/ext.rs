@@ -194,6 +194,17 @@ pub trait TimerExt {
 
     /// Returns metadata snapshots for all currently active named timers.
     fn list_named_timers(&self) -> Vec<NamedTimerInfo>;
+
+    /// Cancels all scheduled timers on the underlying service and waits until all in-flight async
+    /// executions have completed.
+    fn drain(&self) -> impl Future<Output = ()> + Send;
+
+    /// Cancels all scheduled timers on the underlying service and waits up to `timeout` for all
+    /// in-flight async executions to complete.
+    fn drain_timeout(
+        &self,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), TimerError>> + Send;
 }
 
 impl TimerExt for Scoped<TimerService> {
@@ -428,5 +439,18 @@ impl TimerExt for Scoped<TimerService> {
 
     fn list_named_timers(&self) -> Vec<NamedTimerInfo> {
         self.inner().list_named_timers()
+    }
+
+    fn drain(&self) -> impl Future<Output = ()> + Send {
+        let timer = TimerService::from_scoped(self);
+        async move { timer.drain().await }
+    }
+
+    fn drain_timeout(
+        &self,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), TimerError>> + Send {
+        let timer = TimerService::from_scoped(self);
+        async move { timer.drain_timeout(timeout).await }
     }
 }
