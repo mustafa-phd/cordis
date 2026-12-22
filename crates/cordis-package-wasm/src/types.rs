@@ -18,10 +18,6 @@ pub mod abi {
     pub use cordis_package_sdk::services::logger::{
         LogEntry as LogRpcRequest, LogLevel as LogRpcLevel,
     };
-    pub use cordis_package_sdk::services::package_manager::{
-        AgentInfoResponse, GetPackageRequest, GetPackageResponse, ListPackagesResponse,
-        PackageInfo, ResolvePackageRequest, ResolvePackageResponse,
-    };
     pub use cordis_package_sdk::services::server::{
         HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, RegisterRouteRequest,
         RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
@@ -45,8 +41,8 @@ pub mod abi {
         VariableGetRequest, VariableGetResponse, VariableListKeysResponse,
     };
     pub use cordis_package_sdk::services::{
-        SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER,
-        SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
+        SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR,
+        SERVICE_TIMER, SERVICE_VARIABLES,
     };
 
     pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, WasmHostError> {

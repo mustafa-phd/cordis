@@ -3,5 +3,5 @@ mod common;
 
 mod capability_defaults;
 mod core_bridges;
-mod server_and_package_manager;
+mod server_bridge;
 mod timer_security;

@@ -51,29 +51,25 @@ pub mod wasm_policy {
 }
 
 pub use abi::{
-    AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
-    EnvListResponse, FsWatchEvent, FsWatchEventKind, GetPackageRequest, GetPackageResponse,
-    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
-    KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteRequest, KvDeleteResponse,
-    KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvGetWithVersionRequest,
-    KvGetWithVersionResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest,
-    KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
-    ListPackagesResponse, LogRpcLevel, LogRpcRequest, POSTCARD_CONTENT_TYPE, PackageInfo,
+    CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse, EnvListResponse,
+    FsWatchEvent, FsWatchEventKind, HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest,
+    HttpRpcResponse, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteRequest,
+    KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse,
+    KvGetWithVersionRequest, KvGetWithVersionResponse, KvIncrementRequest, KvIncrementResponse,
+    KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest,
+    KvSetWithTtlRequest, KvVersionedValue, LogRpcLevel, LogRpcRequest, POSTCARD_CONTENT_TYPE,
     RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse,
     RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest,
-    RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, ResolvePackageRequest,
-    ResolvePackageResponse, SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
-    SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
-    ScheduleTimerRequest, ScheduleTimerResponse, SlotProviderSource, SsrFragmentBody,
-    SsrFragmentRequest, SsrFragmentResponse, SsrHeadElement, UnregisterHeadHookRequest,
-    UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse,
-    UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, VariableGetRequest,
-    VariableGetResponse, VariableListKeysResponse, WasmConfigEntry, WasmConfigField,
-    WasmConfigValue, WasmEventEnvelope, WasmPluginAbiVersion, WasmPluginConfig, decode_postcard,
-    encode_postcard,
+    RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, SERVICE_ENV,
+    SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER,
+    SERVICE_VARIABLES, ScheduleTimerRequest, ScheduleTimerResponse, SlotProviderSource,
+    SsrFragmentBody, SsrFragmentRequest, SsrFragmentResponse, SsrHeadElement,
+    UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterRouteRequest,
+    UnregisterRouteResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+    VariableGetRequest, VariableGetResponse, VariableListKeysResponse, WasmConfigEntry,
+    WasmConfigField, WasmConfigValue, WasmEventEnvelope, WasmPluginAbiVersion, WasmPluginConfig,
+    decode_postcard, encode_postcard,
 };
-#[cfg(all(not(target_arch = "wasm32"), feature = "package-manager-bridge"))]
-pub use bridges::package_manager_rpc_service;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use bridges::server_rpc_service_with_bridge;
 #[cfg(not(target_arch = "wasm32"))]

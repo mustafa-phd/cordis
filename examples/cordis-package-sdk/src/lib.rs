@@ -3,7 +3,7 @@
 //! Write a typed Cordis WASM plugin in under 40 lines using [`plugin!`] or [`CordisPlugin`] +
 //! [`export_plugin!`], with strict bounded `postcard` binary framing (zero JSON, minimal dependencies),
 //! O(1) event subscription and dispatch, typed host service clients (`http`, `timer`, `logger`,
-//! `env`, `server`, `ssr`, `package_manager`, and `fs_ext` filesystem mutations), and native host
+//! `env`, `server`, `ssr`, and `fs_ext` filesystem mutations), and native host
 //! test stubs (`testing::TestHarness`) for running unit tests with `cargo test`.
 //!
 //! # Quick Example
@@ -66,9 +66,9 @@ pub use runtime::{call_service, emit, has_service, on, on_dispose, on_reply, uns
 pub use serde::{Deserialize, Serialize};
 pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
-    SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER,
-    SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger,
-    package_manager, server, ssr, timer, variables,
+    SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER,
+    SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, ssr, timer,
+    variables,
 };
 pub use v2::CordisPluginV2;
 
@@ -178,11 +178,11 @@ pub mod prelude {
         ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, CordisPluginV2,
         DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HttpRequestEnvelope,
         HttpResponseEnvelope, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP,
-        SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR,
-        SERVICE_TIMER, SERVICE_VARIABLES, Serialize, String, ToString, Vec, call_service, decode,
-        decode_bounded, emit, encode, encode_bounded, env, export_plugin, export_plugin_v2, format,
-        fs, has_service, http, kv, logger, on, on_dispose, on_reply, package_manager, plugin,
-        plugin_v2, server, ssr, timer, unsubscribe, v2, variables, vec,
+        SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
+        Serialize, String, ToString, Vec, call_service, decode, decode_bounded, emit, encode,
+        encode_bounded, env, export_plugin, export_plugin_v2, format, fs, has_service, http, kv,
+        logger, on, on_dispose, on_reply, plugin, plugin_v2, server, ssr, timer, unsubscribe, v2,
+        variables, vec,
     };
 }
 

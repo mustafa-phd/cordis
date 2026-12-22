@@ -567,29 +567,6 @@ impl CordisPluginV2 for E2ePluginV2 {
                 })?;
                 Ok(id.to_string().into_bytes())
             }
-            "cmd:pm_get" => {
-                let name = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
-                let info = v2::package_manager::get(name)?;
-                Ok(info.map(|p| p.name).unwrap_or_default().into_bytes())
-            }
-            "cmd:pm_workflow" => {
-                let name = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
-                let found = v2::package_manager::get(name)?;
-                let listed = v2::package_manager::list_packages()?;
-                let resolved = v2::package_manager::resolve(name, None)?;
-                let agent = v2::package_manager::agent()?;
-                let found_str = found
-                    .map(|p| format!("{}@{}", p.name, p.version.unwrap_or_default()))
-                    .unwrap_or_else(|| "none".to_owned());
-                let listed_names: Vec<String> = listed.into_iter().map(|p| p.name).collect();
-                Ok(format!(
-                    "found={found_str};list={};resolved={};agent={}",
-                    listed_names.join(","),
-                    resolved.is_some(),
-                    agent.name
-                )
-                .into_bytes())
-            }
             "cmd:service_call" => v2::service::call("custom_svc", "echo", payload),
             "cmd:service_workflow" => {
                 let has_custom = v2::service::has_service("custom_svc");

@@ -15,8 +15,6 @@ pub const SERVICE_ENV: &str = "env";
 pub const SERVICE_SERVER: &str = "server";
 /// Canonical host RPC service name for server-side rendering hooks and fragments.
 pub const SERVICE_SSR: &str = "ssr";
-/// Canonical host RPC service name for workspace package manager queries.
-pub const SERVICE_PACKAGE_MANAGER: &str = "package_manager";
 /// Canonical host RPC service name for extended virtual filesystem mutations (`mkdir`, `remove`, `rename`).
 pub const SERVICE_FS_EXT: &str = "fs_ext";
 /// Canonical host RPC service name for isolated key-value storage.
@@ -28,7 +26,6 @@ pub mod env;
 pub mod http;
 pub mod kv;
 pub mod logger;
-pub mod package_manager;
 pub mod server;
 pub mod ssr;
 pub mod timer;

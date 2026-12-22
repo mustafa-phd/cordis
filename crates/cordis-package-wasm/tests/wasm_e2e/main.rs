@@ -1,13 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-#[cfg(any(
-    feature = "ssr-bridge",
-    all(
-        feature = "http-bridge",
-        feature = "ssr-bridge",
-        feature = "package-manager-bridge"
-    )
-))]
+#[cfg(feature = "ssr-bridge")]
 mod bridges_and_ssr;
 mod harness;
 mod server_and_fs;
