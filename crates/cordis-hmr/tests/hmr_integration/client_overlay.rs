@@ -3,8 +3,10 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_hmr::{
     HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME,
-    HMR_STATUS_ROUTE, HmrErrorEnvelope, HmrHttpControl, JS_CONTENT_TYPE, POSTCARD_CONTENT_TYPE,
-    ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr, decode_postcard,
+    HMR_STATUS_ROUTE, HmrError, HmrErrorEnvelope, HmrEventEnvelope, HmrHttpControl,
+    JS_CONTENT_TYPE, MAX_CUSTOM_EVENT_NAME_LEN, MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
+    POSTCARD_CONTENT_TYPE, ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr,
+    decode_postcard, decode_postcard_frame,
 };
 use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
 use ntex::http::StatusCode;
@@ -640,4 +642,122 @@ async fn cross_port_guard_blocks_non_loopback_origin_referer_cross_site_and_keep
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(resp)).unwrap();
     assert_eq!(env.code, "forbidden_origin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_custom_event_validates_replays_and_delivers_over_sse_and_postcard() {
+    let hmr = new_test_hmr();
+    let control = HmrHttpControl::new(hmr.clone());
+    let bearer = format!("Bearer {}", control.auth_token());
+
+    // 1. Invalid event names and oversized payloads are rejected without advancing seq.
+    let too_long_name = "a".repeat(MAX_CUSTOM_EVENT_NAME_LEN + 1);
+    for bad_name in [
+        "",
+        "bad event",
+        "bad\nname",
+        "bad/name",
+        too_long_name.as_str(),
+    ] {
+        assert!(matches!(
+            hmr.publish_custom_event(bad_name, "{}"),
+            Err(HmrError::InvalidCustomEventName(_))
+        ));
+    }
+    let oversized_payload = "x".repeat(MAX_CUSTOM_EVENT_PAYLOAD_BYTES + 1);
+    assert!(matches!(
+        hmr.publish_custom_event("island:update", oversized_payload),
+        Err(HmrError::CustomEventPayloadTooLarge { size, max })
+            if size == MAX_CUSTOM_EVENT_PAYLOAD_BYTES + 1 && max == MAX_CUSTOM_EVENT_PAYLOAD_BYTES
+    ));
+    assert_eq!(hmr.status().latest_seq, 0);
+
+    // 2. Connect both an SSE subscriber and an application/x-postcard subscriber.
+    let sse_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:8080")
+        .header("authorization", bearer.as_str())
+        .header("accept", SSE_CONTENT_TYPE)
+        .to_http_request();
+    let mut sse_body = control
+        .handle_ntex_request(&sse_req, Bytes::new())
+        .await
+        .take_body();
+    let sse_conn = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(sse_conn.contains("event: connected\n"), "got: {sse_conn}");
+
+    let bin_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:8080")
+        .header("authorization", bearer.as_str())
+        .header("accept", POSTCARD_CONTENT_TYPE)
+        .to_http_request();
+    let mut bin_body = control
+        .handle_ntex_request(&bin_req, Bytes::new())
+        .await
+        .take_body();
+    let (bin_conn, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut bin_body).await).unwrap();
+    assert!(matches!(
+        bin_conn.event,
+        ReloadEvent::Connected { latest_seq: 0 }
+    ));
+
+    // 3. Publish a valid custom event and verify both streams receive it.
+    let published = hmr
+        .publish_custom_event("plugin:island.refresh", "{\"island\":\"nav\",\"v\":2}")
+        .expect("valid custom event");
+    assert_eq!(published.seq, 1);
+    assert_eq!(
+        published.event,
+        ReloadEvent::Custom {
+            event: "plugin:island.refresh".to_owned(),
+            payload: "{\"island\":\"nav\",\"v\":2}".to_owned(),
+        }
+    );
+
+    let sse_custom = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(sse_custom.contains("id: 1\n"), "got: {sse_custom}");
+    assert!(sse_custom.contains("event: custom\n"), "got: {sse_custom}");
+    assert!(
+        sse_custom.contains("\"event\":\"plugin:island.refresh\""),
+        "got: {sse_custom}"
+    );
+    assert!(
+        sse_custom.contains("\"payload\":\"{\\\"island\\\":\\\"nav\\\",\\\"v\\\":2}\""),
+        "got: {sse_custom}"
+    );
+
+    let bin_custom_chunk = next_stream_chunk(&mut bin_body).await;
+    let (bin_custom_env, consumed): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&bin_custom_chunk).unwrap();
+    assert_eq!(consumed, bin_custom_chunk.len());
+    assert_eq!(bin_custom_env, published);
+
+    // 4. Custom events do not mutate reload/fail/skip counters and replay on Last-Event-ID.
+    let status = hmr.status();
+    assert_eq!(status.reloaded_count, 0);
+    assert_eq!(status.failed_count, 0);
+    assert_eq!(status.skipped_count, 0);
+    assert_eq!(status.latest_seq, 1);
+
+    let replay_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:8080")
+        .header("authorization", bearer.as_str())
+        .header("accept", SSE_CONTENT_TYPE)
+        .header("last-event-id", "0")
+        .to_http_request();
+    let mut replay_body = control
+        .handle_ntex_request(&replay_req, Bytes::new())
+        .await
+        .take_body();
+    let replay_conn =
+        String::from_utf8(next_stream_chunk(&mut replay_body).await.to_vec()).unwrap();
+    assert!(
+        replay_conn.contains("event: connected\n"),
+        "got: {replay_conn}"
+    );
+    let replayed = String::from_utf8(next_stream_chunk(&mut replay_body).await.to_vec()).unwrap();
+    assert_eq!(replayed, sse_custom);
 }

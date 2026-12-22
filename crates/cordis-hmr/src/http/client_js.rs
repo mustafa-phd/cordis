@@ -22,7 +22,90 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
   if (window.__CORDIS_HMR_CLIENT__) {
     return;
   }
-  window.__CORDIS_HMR_CLIENT__ = true;
+
+  var listeners = new Map();
+  var onceWrappers = new Map();
+
+  function addListener(eventName, handler) {
+    if (typeof eventName !== "string" || !eventName || typeof handler !== "function") {
+      return;
+    }
+    var bucket = listeners.get(eventName);
+    if (!bucket) {
+      bucket = new Set();
+      listeners.set(eventName, bucket);
+    }
+    bucket.add(handler);
+  }
+
+  function removeListener(eventName, handler) {
+    if (typeof eventName !== "string" || !eventName || typeof handler !== "function") {
+      return;
+    }
+    var bucket = listeners.get(eventName);
+    if (bucket) {
+      bucket.delete(handler);
+    }
+    var onceMap = onceWrappers.get(eventName);
+    if (onceMap) {
+      var wrapped = onceMap.get(handler);
+      if (wrapped) {
+        onceMap.delete(handler);
+        if (bucket) {
+          bucket.delete(wrapped);
+        }
+        if (onceMap.size === 0) {
+          onceWrappers.delete(eventName);
+        }
+      }
+    }
+    if (bucket && bucket.size === 0) {
+      listeners.delete(eventName);
+    }
+  }
+
+  function addOnceListener(eventName, handler) {
+    if (typeof eventName !== "string" || !eventName || typeof handler !== "function") {
+      return;
+    }
+    var onceMap = onceWrappers.get(eventName);
+    if (!onceMap) {
+      onceMap = new Map();
+      onceWrappers.set(eventName, onceMap);
+    }
+    if (onceMap.has(handler)) {
+      return;
+    }
+    function wrapper(data, envelope) {
+      removeListener(eventName, handler);
+      handler(data, envelope);
+    }
+    onceMap.set(handler, wrapper);
+    addListener(eventName, wrapper);
+  }
+
+  function dispatch(eventName, data, envelope) {
+    var bucket = listeners.get(eventName);
+    if (!bucket || bucket.size === 0) {
+      return;
+    }
+    var snapshot = Array.from(bucket);
+    for (var i = 0; i < snapshot.length; i += 1) {
+      try {
+        snapshot[i](data, envelope);
+      } catch (err) {
+        if (typeof console !== "undefined" && typeof console.error === "function") {
+          console.error("[cordis-hmr] listener error for \"" + eventName + "\":", err);
+        }
+      }
+    }
+  }
+
+  window.__CORDIS_HMR_CLIENT__ = Object.freeze({
+    on: addListener,
+    off: removeListener,
+    once: addOnceListener
+  });
 
   var OVERLAY_TAG = "cordis-error-overlay";
 
@@ -342,6 +425,14 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
 
   var source = new EventSource(EVENTS_URL, { withCredentials: true });
 
+  source.addEventListener("connected", function (ev) {
+    var payload = parsePayload(ev.data);
+    if (!payload) {
+      return;
+    }
+    dispatch("connected", payload.event, payload);
+  });
+
   source.addEventListener("failed", function (ev) {
     var payload = parsePayload(ev.data);
     if (!payload || !payload.event) {
@@ -358,14 +449,48 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
       };
     }
     showOverlay(err);
+    dispatch("failed", payload.event, payload);
   });
 
-  source.addEventListener("reloaded", function () {
+  source.addEventListener("reloaded", function (ev) {
     clearOverlay();
+    var payload = parsePayload(ev.data);
+    if (!payload) {
+      return;
+    }
+    dispatch("reloaded", payload.event, payload);
   });
 
-  source.addEventListener("full-reload", function () {
+  source.addEventListener("skipped", function (ev) {
+    var payload = parsePayload(ev.data);
+    if (!payload) {
+      return;
+    }
+    dispatch("skipped", payload.event, payload);
+  });
+
+  source.addEventListener("full-reload", function (ev) {
+    var payload = parsePayload(ev.data);
+    if (payload) {
+      dispatch("full-reload", payload.event, payload);
+    }
     window.location.reload();
+  });
+
+  source.addEventListener("custom", function (ev) {
+    var payload = parsePayload(ev.data);
+    if (!payload || !payload.event || typeof payload.event.event !== "string" || !payload.event.event) {
+      return;
+    }
+    var customName = payload.event.event;
+    var customData = {
+      event: customName,
+      payload: typeof payload.event.payload === "string" ? payload.event.payload : ""
+    };
+    dispatch(customName, customData, payload);
+    if (customName !== "custom") {
+      dispatch("custom", customData, payload);
+    }
   });
 })();
 "#;
