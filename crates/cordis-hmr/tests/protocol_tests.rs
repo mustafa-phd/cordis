@@ -2,9 +2,10 @@ use std::path::Path;
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_hmr::protocol::{
-    HmrError, HmrEventEnvelope, HmrReloadRequest, HmrStatusResponse, ReloadError, ReloadErrorPhase,
-    ReloadEvent, decode_postcard, decode_postcard_frame, encode_postcard, encode_postcard_frame,
-    is_forbidden_native_extension, is_wasm_path, validate_wasm_path,
+    HmrError, HmrEventEnvelope, HmrReloadRequest, HmrStatusResponse, MAX_CUSTOM_EVENT_NAME_LEN,
+    MAX_CUSTOM_EVENT_PAYLOAD_BYTES, ReloadError, ReloadErrorPhase, ReloadEvent, decode_postcard,
+    decode_postcard_frame, encode_postcard, encode_postcard_frame, is_forbidden_native_extension,
+    is_valid_custom_event_name, is_wasm_path, validate_custom_event, validate_wasm_path,
 };
 
 #[test]
@@ -94,4 +95,77 @@ fn postcard_roundtrip_for_protocol_messages() {
     let (decoded_env, consumed): (HmrEventEnvelope, usize) = decode_postcard_frame(&frame).unwrap();
     assert_eq!(consumed, frame.len());
     assert_eq!(decoded_env, envelope);
+
+    let custom_ev = ReloadEvent::Custom {
+        event: "plugin:island.state_updated-v1".to_owned(),
+        payload: "{\"count\":42,\"ok\":true}".to_owned(),
+    };
+    assert_eq!(custom_ev.event_type(), "custom");
+    let custom_bytes = encode_postcard(&custom_ev).unwrap();
+    let decoded_custom: ReloadEvent = decode_postcard(&custom_bytes).unwrap();
+    assert_eq!(decoded_custom, custom_ev);
+
+    let custom_env = HmrEventEnvelope {
+        seq: 6,
+        timestamp_ms: 1_700_000_000_123,
+        event: custom_ev,
+    };
+    let custom_frame = encode_postcard_frame(&custom_env).unwrap();
+    let (decoded_custom_env, custom_consumed): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&custom_frame).unwrap();
+    assert_eq!(custom_consumed, custom_frame.len());
+    assert_eq!(decoded_custom_env, custom_env);
+}
+
+#[test]
+fn validates_custom_event_names_and_payload_bounds_without_regex() {
+    for valid in [
+        "a",
+        "Z0",
+        "plugin:refresh",
+        "theme.tokens_updated-v2",
+        "cordis:hmr:island.1_2-3",
+        &"x".repeat(MAX_CUSTOM_EVENT_NAME_LEN),
+    ] {
+        assert!(
+            is_valid_custom_event_name(valid),
+            "expected valid custom event name: {valid:?}"
+        );
+        assert!(validate_custom_event(valid, "").is_ok());
+        assert!(validate_custom_event(valid, "{\"ok\":true}").is_ok());
+    }
+
+    let oversized_name = "a".repeat(MAX_CUSTOM_EVENT_NAME_LEN + 1);
+    for invalid in [
+        "",
+        "has space",
+        "bad\nnewline",
+        "bad\rcarriage",
+        "bad\ttab",
+        "bad\0null",
+        "slash/name",
+        "query?x=1",
+        "quote\"name",
+        "non_ascii_\u{00e9}",
+        oversized_name.as_str(),
+    ] {
+        assert!(
+            !is_valid_custom_event_name(invalid),
+            "expected invalid custom event name to be rejected: {invalid:?}"
+        );
+        assert!(matches!(
+            validate_custom_event(invalid, "ok"),
+            Err(HmrError::InvalidCustomEventName(_))
+        ));
+    }
+
+    let max_payload = "p".repeat(MAX_CUSTOM_EVENT_PAYLOAD_BYTES);
+    assert!(validate_custom_event("plugin:ok", &max_payload).is_ok());
+
+    let oversized_payload = "p".repeat(MAX_CUSTOM_EVENT_PAYLOAD_BYTES + 1);
+    assert!(matches!(
+        validate_custom_event("plugin:ok", &oversized_payload),
+        Err(HmrError::CustomEventPayloadTooLarge { size, max })
+            if size == MAX_CUSTOM_EVENT_PAYLOAD_BYTES + 1 && max == MAX_CUSTOM_EVENT_PAYLOAD_BYTES
+    ));
 }

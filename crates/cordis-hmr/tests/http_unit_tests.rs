@@ -125,6 +125,61 @@ fn client_js_uses_shadow_dom_eventsource_and_zero_unsafe_dom_or_regex() {
 }
 
 #[test]
+fn format_envelope_json_and_sse_framing_escape_custom_events() {
+    let env = HmrEventEnvelope {
+        seq: 11,
+        timestamp_ms: 1_700_000_000_555,
+        event: ReloadEvent::Custom {
+            event: "island:state.updated".to_owned(),
+            payload: "{\"msg\":\"hello\\n\\\"world\\\"\",\"tab\":\"\t\",\"ctrl\":\"\x01\"}"
+                .to_owned(),
+        },
+    };
+    let json = format_envelope_json(&env);
+    assert_eq!(
+        json,
+        "{\"seq\":11,\"timestamp_ms\":1700000000555,\"type\":\"custom\",\"event\":{\"event\":\"island:state.updated\",\"payload\":\"{\\\"msg\\\":\\\"hello\\\\n\\\\\\\"world\\\\\\\"\\\",\\\"tab\\\":\\\"\\t\\\",\\\"ctrl\\\":\\\"\\u0001\\\"}\"}}"
+    );
+
+    let chunk = encode_event_chunk(EventWireFormat::Sse, &env);
+    let text = std::str::from_utf8(&chunk).expect("valid utf8");
+    assert_eq!(text, format!("id: 11\nevent: custom\ndata: {json}\n\n"));
+
+    let shared = SharedHmrEvent::new(env);
+    assert!(!shared.has_cached_sse());
+    assert!(!shared.has_cached_postcard());
+    let sse_frame = encode_shared_event_chunk(EventWireFormat::Sse, &shared);
+    assert_eq!(sse_frame, chunk);
+    assert!(shared.has_cached_sse());
+    assert!(!shared.has_cached_postcard());
+}
+
+#[test]
+fn client_js_exposes_frozen_subscription_api_with_map_set_and_error_isolation() {
+    assert!(HMR_CLIENT_JS.contains("window.__CORDIS_HMR_CLIENT__ = Object.freeze("));
+    assert!(HMR_CLIENT_JS.contains("on: addListener"));
+    assert!(HMR_CLIENT_JS.contains("off: removeListener"));
+    assert!(HMR_CLIENT_JS.contains("once: addOnceListener"));
+    assert!(HMR_CLIENT_JS.contains("new Map()"));
+    assert!(HMR_CLIENT_JS.contains("new Set()"));
+    assert!(HMR_CLIENT_JS.contains("catch (err)"));
+
+    for ev_name in [
+        "\"connected\"",
+        "\"reloaded\"",
+        "\"failed\"",
+        "\"skipped\"",
+        "\"full-reload\"",
+        "\"custom\"",
+    ] {
+        assert!(
+            HMR_CLIENT_JS.contains(&format!("source.addEventListener({ev_name}")),
+            "expected HMR client JS to subscribe to EventSource event {ev_name}"
+        );
+    }
+}
+
+#[test]
 fn ephemeral_tokens_are_64_hex_chars_and_unique() {
     let t1 = generate_ephemeral_token();
     let t2 = generate_ephemeral_token();

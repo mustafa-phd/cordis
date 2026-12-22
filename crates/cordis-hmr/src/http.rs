@@ -593,6 +593,14 @@ pub fn format_envelope_json(env: &HmrEventEnvelope) -> String {
             push_json_string(&mut out, reason);
             out.push('}');
         }
+        ReloadEvent::Custom { event, payload } => {
+            out.reserve(event.len().saturating_add(payload.len()).saturating_add(32));
+            out.push_str("{\"event\":");
+            push_json_string(&mut out, event);
+            out.push_str(",\"payload\":");
+            push_json_string(&mut out, payload);
+            out.push('}');
+        }
     }
     out.push('}');
     out

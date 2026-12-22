@@ -9,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ntex::util::Bytes;
 use tokio::sync::broadcast;
 
-use crate::protocol::{HmrEventEnvelope, ReloadError, ReloadEvent};
+use crate::protocol::{
+    HmrError, HmrEventEnvelope, ReloadError, ReloadEvent, validate_custom_event,
+};
 
 use super::types::WasmHmr;
 
@@ -203,7 +205,9 @@ impl WasmHmr {
             ReloadEvent::Skipped { .. } => {
                 self.inner.skipped_count.fetch_add(1, Ordering::Relaxed);
             }
-            ReloadEvent::Connected { .. } | ReloadEvent::FullReload { .. } => {}
+            ReloadEvent::Connected { .. }
+            | ReloadEvent::FullReload { .. }
+            | ReloadEvent::Custom { .. } => {}
         }
         let shared = {
             let mut state = self
@@ -221,6 +225,21 @@ impl WasmHmr {
             shared
         };
         shared.envelope().clone()
+    }
+
+    /// Validates `event` name and `payload` size, records a [`ReloadEvent::Custom`] in the
+    /// bounded replay buffer, and broadcasts the sequenced [`HmrEventEnvelope`] through
+    /// [`SharedHmrEvent`] to all live subscribers (including HTTP SSE and `application/x-postcard`
+    /// streams).
+    pub fn publish_custom_event(
+        &self,
+        event: impl Into<String>,
+        payload: impl Into<String>,
+    ) -> Result<HmrEventEnvelope, HmrError> {
+        let event = event.into();
+        let payload = payload.into();
+        validate_custom_event(&event, &payload)?;
+        Ok(self.publish_event(ReloadEvent::Custom { event, payload }))
     }
 
     pub(super) fn emit_event(&self, event: ReloadEvent) -> ReloadEvent {

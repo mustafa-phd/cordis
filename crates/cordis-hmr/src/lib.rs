@@ -33,10 +33,11 @@ pub use http::{
 pub use protocol::{
     DEFAULT_DEBOUNCE, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_REPLAY_BUFFER_CAPACITY,
     FORBIDDEN_NATIVE_EXTENSIONS, HmrConfig, HmrError, HmrErrorEnvelope, HmrEventEnvelope,
-    HmrReloadRequest, HmrReloadResponse, HmrStatusResponse, MAX_POSTCARD_FRAME_BYTES,
-    POSTCARD_CONTENT_TYPE, ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE,
-    decode_postcard, decode_postcard_frame, encode_postcard, encode_postcard_frame,
-    is_forbidden_native_extension, is_wasm_path, validate_wasm_path,
+    HmrReloadRequest, HmrReloadResponse, HmrStatusResponse, MAX_CUSTOM_EVENT_NAME_LEN,
+    MAX_CUSTOM_EVENT_PAYLOAD_BYTES, MAX_POSTCARD_FRAME_BYTES, POSTCARD_CONTENT_TYPE, ReloadError,
+    ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, decode_postcard, decode_postcard_frame,
+    encode_postcard, encode_postcard_frame, is_forbidden_native_extension,
+    is_valid_custom_event_name, is_wasm_path, validate_custom_event, validate_wasm_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use watcher::{WasmHmr, WatchedPlugin};

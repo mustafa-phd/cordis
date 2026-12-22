@@ -31,6 +31,12 @@ pub const DEFAULT_REPLAY_BUFFER_CAPACITY: usize = 128;
 /// Maximum single binary frame payload size (16 MiB) for length-prefixed `postcard` frames.
 pub const MAX_POSTCARD_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum byte length of a custom HMR event name.
+pub const MAX_CUSTOM_EVENT_NAME_LEN: usize = 128;
+
+/// Maximum byte length of a custom HMR event payload (64 KiB).
+pub const MAX_CUSTOM_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
+
 /// Encodes `value` as a length-prefixed (`u32` big-endian) `postcard` binary frame.
 pub fn encode_postcard_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let payload = encode_postcard(value).map_err(|err| err.to_string())?;
@@ -88,6 +94,34 @@ pub fn validate_wasm_path(path: &Path) -> Result<(), HmrError> {
     Ok(())
 }
 
+/// Returns `true` if `name` is a valid custom HMR event name using plain ASCII checks (zero regex).
+///
+/// A valid name is non-empty, at most [`MAX_CUSTOM_EVENT_NAME_LEN`] bytes, and consists solely of
+/// ASCII alphanumeric characters plus `:`, `.`, `_`, and `-`.
+pub fn is_valid_custom_event_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CUSTOM_EVENT_NAME_LEN {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+}
+
+/// Validates a custom HMR event name and payload byte size with zero regular expressions.
+pub fn validate_custom_event(event: &str, payload: &str) -> Result<(), HmrError> {
+    if !is_valid_custom_event_name(event) {
+        return Err(HmrError::InvalidCustomEventName(event.to_owned()));
+    }
+    if payload.len() > MAX_CUSTOM_EVENT_PAYLOAD_BYTES {
+        return Err(HmrError::CustomEventPayloadTooLarge {
+            size: payload.len(),
+            max: MAX_CUSTOM_EVENT_PAYLOAD_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Configuration for the WASM hot-reload watcher and debounce loop.
 #[derive(Debug, Clone)]
 pub struct HmrConfig {
@@ -127,6 +161,15 @@ pub enum HmrError {
     Io(std::io::Error),
     /// Requested plugin path is not registered in the HMR registry.
     NotRegistered(PathBuf),
+    /// Custom HMR event name failed ASCII or length validation.
+    InvalidCustomEventName(String),
+    /// Custom HMR event payload exceeded [`MAX_CUSTOM_EVENT_PAYLOAD_BYTES`].
+    CustomEventPayloadTooLarge {
+        /// Actual payload size in bytes.
+        size: usize,
+        /// Maximum allowed payload size in bytes.
+        max: usize,
+    },
 }
 
 impl fmt::Display for HmrError {
@@ -148,6 +191,14 @@ impl fmt::Display for HmrError {
             Self::NotRegistered(p) => {
                 write!(f, "plugin path is not registered for HMR: {}", p.display())
             }
+            Self::InvalidCustomEventName(name) => write!(
+                f,
+                "invalid custom HMR event name {name:?}: expected 1..={MAX_CUSTOM_EVENT_NAME_LEN} ASCII alphanumeric or ':', '.', '_', '-' characters"
+            ),
+            Self::CustomEventPayloadTooLarge { size, max } => write!(
+                f,
+                "custom HMR event payload size {size} bytes exceeds maximum {max} bytes"
+            ),
         }
     }
 }
@@ -256,6 +307,13 @@ pub enum ReloadEvent {
         /// Reason the path was skipped.
         reason: String,
     },
+    /// A custom server or plugin notification broadcast to connected HMR subscribers.
+    Custom {
+        /// Validated ASCII custom event name (e.g. `plugin:state.updated`).
+        event: String,
+        /// Bounded UTF-8 event payload (e.g. serialized JSON or plain text).
+        payload: String,
+    },
 }
 
 impl ReloadEvent {
@@ -267,6 +325,7 @@ impl ReloadEvent {
             Self::Reloaded { .. } => "reloaded",
             Self::Failed { .. } => "failed",
             Self::Skipped { .. } => "skipped",
+            Self::Custom { .. } => "custom",
         }
     }
 }
