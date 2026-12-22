@@ -1,29 +1,20 @@
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`, `conformance`) for Cordis.
-//!
-//! Defines the 13-method [`FsProvider`] trait, [`Capabilities`] flags, all 15 [`FsErrorCode`]
-//! variants, URL/POSIX/Windows/UNC path normalization, Blob-style range slicing, POSIX glob
-//! watch filters, the [`Fs`] routing service, and built-in local/in-memory providers.
+
+mod control;
+mod core;
+mod search;
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
-pub mod entry;
-pub mod error;
-pub mod filter;
 pub mod fs;
-pub mod glob;
-pub mod intercept;
 #[cfg(feature = "local")]
 pub mod local;
 #[cfg(feature = "memory")]
 pub mod memory;
-pub mod path;
-pub mod provider;
-pub mod ref_;
-pub mod slice;
-pub mod version;
-pub mod walk;
-pub mod watcher;
-pub mod write;
+
+pub use control::{intercept, watcher};
+pub use core::{entry, error, path, provider, ref_, slice, version, write};
+pub use search::{filter, glob, walk};
 
 pub use entry::{
     AccessMode, CopyOptions, DirEntry, EntryRefData, EntryType, MkdirOptions, ReadOptions,
