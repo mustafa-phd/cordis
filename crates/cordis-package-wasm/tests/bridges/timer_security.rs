@@ -1226,3 +1226,300 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
 
     fiber_b.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn timer_bridge_paused_named_timeout_expiry_frees_name_and_quotas() {
+    use cordis_package_wasm::abi::{
+        ConflictPolicy, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
+        ScheduleNamedTimerRequest,
+    };
+
+    let ctx = Context::new();
+    let timer_svc = Arc::new(timer_rpc_service_with_global_limit(ctx.clone(), 2));
+    ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc))
+        .unwrap();
+
+    let fired = Arc::new(Mutex::new(Vec::<WasmEventEnvelope>::new()));
+    let fired_clone = Arc::clone(&fired);
+    let _sub = ctx
+        .events()
+        .on::<WasmEvent, _>(
+            move |env| {
+                fired_clone.lock().unwrap().push(env.clone());
+                Ok::<(), CoreError>(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    let wasm = common::build_service_dispatch_plugin_wasm(SERVICE_TIMER);
+    let loader = WasmPluginLoader::new(WasmResourceLimits {
+        max_active_timers: 1,
+        ..WasmResourceLimits::default()
+    })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_events(["named:paused", "named:reused", "named:hold", "named:global"]);
+
+    let compiled_a = loader.compile_bytes("paused-plugin-a", &wasm).unwrap();
+    let compiled_b = loader.compile_bytes("paused-plugin-b", &wasm).unwrap();
+    let compiled_c = loader.compile_bytes("paused-plugin-c", &wasm).unwrap();
+    let obs_a = WasmPluginObserver::new();
+    let obs_b = WasmPluginObserver::new();
+    let obs_c = WasmPluginObserver::new();
+
+    let fiber_a = ctx
+        .components()
+        .use_component_with(
+            loader.into_component_with_observer(
+                compiled_a,
+                Inject::from([SERVICE_TIMER]),
+                Some(obs_a.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    let fiber_b = ctx
+        .components()
+        .use_component_with(
+            loader.into_component_with_observer(
+                compiled_b,
+                Inject::from([SERVICE_TIMER]),
+                Some(obs_b.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    let fiber_c = ctx
+        .components()
+        .use_component_with(
+            loader.into_component_with_observer(
+                compiled_c,
+                Inject::from([SERVICE_TIMER]),
+                Some(obs_c.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber_c.settle().await, FiberSnapshot::Active);
+
+    let handle_a = obs_a.latest_handle().unwrap();
+    let handle_b = obs_b.latest_handle().unwrap();
+    let handle_c = obs_c.latest_handle().unwrap();
+
+    // Plugin A schedules a named one-shot timeout (A: 1/1, global: 1/2) and immediately pauses it.
+    let first: ScheduleTimerResponse = handle_a
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "once".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 40 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:paused".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let pause_resp: PauseNamedTimerResponse = handle_a
+        .call_event_typed(
+            "pause_named",
+            &NamedTimerRequest {
+                name: "once".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(pause_resp.paused);
+
+    // Plugin B fills the remaining global slot (B: 1/1, global: 2/2).
+    let _hold: ScheduleTimerResponse = handle_b
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "hold".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 60_000 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:hold".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // While "once" is still pending, duplicate name, per-plugin quota, and global quota are enforced.
+    let dup_err = handle_a
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "once".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 40 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:paused".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        dup_err.to_string().contains("already exists"),
+        "expected duplicate name rejection while pending, got: {dup_err}"
+    );
+
+    let per_plugin_err = handle_a
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "other".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 40 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:paused".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        per_plugin_err.to_string().contains("timer limit exceeded"),
+        "expected per-plugin quota rejection while pending, got: {per_plugin_err}"
+    );
+
+    let global_err = handle_c
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "blocked".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 60_000 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:global".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        global_err
+            .to_string()
+            .contains("global max 2 active timers reached"),
+        "expected global quota rejection while pending, got: {global_err}"
+    );
+
+    // Wait past "once"'s deadline while paused: it must not fire, and must free its slots
+    // automatically without calling get_named or list_named.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        fired.lock().unwrap().is_empty(),
+        "expired paused named timeout must not emit WasmEvent"
+    );
+
+    // 1. Global quota slot was freed automatically: Plugin C can now schedule without any pruning RPC.
+    let c_timer: ScheduleTimerResponse = handle_c
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "global-slot".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 60_000 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:global".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let cancel_c: CancelTimerResponse = handle_c
+        .call_event_typed(
+            "cancel_named",
+            &NamedTimerRequest {
+                name: "global-slot".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cancel_c.cancelled);
+    assert!(c_timer.timer_id > first.timer_id);
+
+    // 2. ConflictPolicy::Reject name reservation and per-plugin quota were freed automatically:
+    //    Plugin A can re-schedule the same name "once" with ConflictPolicy::Reject.
+    let second: ScheduleTimerResponse = handle_a
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "once".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 40 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:paused".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(second.timer_id > c_timer.timer_id);
+
+    // Pause "once" a second time and let it expire, then verify Plugin A can schedule a distinct name
+    // without calling get_named or list_named (proving per-plugin quota is freed independently).
+    let pause_second: PauseNamedTimerResponse = handle_a
+        .call_event_typed(
+            "pause_named",
+            &NamedTimerRequest {
+                name: "once".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(pause_second.paused);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        fired.lock().unwrap().is_empty(),
+        "second expired paused named timeout must not emit WasmEvent"
+    );
+
+    let reused: ScheduleTimerResponse = handle_a
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "fresh".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 30 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:reused".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(reused.timer_id > second.timer_id);
+
+    // Unpaused named one-shot timeout fires normally and frees its name and quota.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let events = fired.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_name, "named:reused");
+    }
+
+    let after_fire: ScheduleTimerResponse = handle_a
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "fresh".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 60_000 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:reused".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(after_fire.timer_id > reused.timer_id);
+
+    fiber_a.dispose().await.unwrap();
+    fiber_b.dispose().await.unwrap();
+    fiber_c.dispose().await.unwrap();
+    ctx.fiber().dispose().await.unwrap();
+}

@@ -39,6 +39,38 @@ struct TimerRegistryState {
     inner: Mutex<TimerRegistryInner>,
 }
 
+struct NamedTimeoutCleanupGuard {
+    state: Arc<TimerRegistryState>,
+    timer_id: u64,
+    armed: bool,
+}
+
+impl NamedTimeoutCleanupGuard {
+    fn new(state: Arc<TimerRegistryState>, timer_id: u64) -> Self {
+        Self {
+            state,
+            timer_id,
+            armed: true,
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.state.remove_fired(self.timer_id);
+        }
+    }
+}
+
+impl Drop for NamedTimeoutCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.state.remove_fired(self.timer_id);
+        }
+    }
+}
+
 fn map_named_timer_kind(kind: HostNamedTimerKind) -> NamedTimerKind {
     match kind {
         HostNamedTimerKind::Timeout { delay_ms } => NamedTimerKind::Timeout { delay_ms },
@@ -594,7 +626,8 @@ pub fn timer_rpc_service_with_global_limit(
 
                 let result = match parsed {
                     ParsedSchedule::Timeout(delay) => {
-                        let state_cleanup = Arc::clone(&state);
+                        let mut cleanup_guard =
+                            NamedTimeoutCleanupGuard::new(Arc::clone(&state), timer_id);
                         let event_name = req.event_name;
                         let event_payload = req.payload;
                         let ctx = ctx.clone();
@@ -603,7 +636,7 @@ pub fn timer_rpc_service_with_global_limit(
                             delay,
                             cordis_timer::ConflictPolicy::Replace,
                             move || {
-                                state_cleanup.remove_fired(timer_id);
+                                cleanup_guard.finish();
                                 let envelope = WasmEventEnvelope {
                                     event_name,
                                     payload: event_payload,
