@@ -415,6 +415,9 @@ fn spawn_inner_fiber(
                     .resolve_manifest_limits(&entry.manifest)
                     .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
                 loader
+                    .resolve_manifest_wasi_policy(&entry.manifest)
+                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+                loader
                     .resolve_manifest_fs_scope(&entry.manifest)
                     .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
             }
@@ -427,6 +430,9 @@ fn spawn_inner_fiber(
             }
             loader
                 .resolve_manifest_limits(&manifest)
+                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+            loader
+                .resolve_manifest_wasi_policy(&manifest)
                 .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
             loader
                 .resolve_manifest_fs_scope(&manifest)

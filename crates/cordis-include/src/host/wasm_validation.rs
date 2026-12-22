@@ -151,6 +151,9 @@ fn validate_manifest_and_config(
             .resolve_manifest_limits(&manifest)
             .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
         loader
+            .resolve_manifest_wasi_policy(&manifest)
+            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+        loader
             .resolve_manifest_fs_scope(&manifest)
             .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
         true

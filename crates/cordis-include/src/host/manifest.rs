@@ -4,7 +4,7 @@ use cordis_core::CoreError;
 use cordis_spec::ConfigValue;
 use cordis_wasm_host::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
-    WasmManifestSignature, WasmPluginManifest, decode_hex_bytes,
+    WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, WasmWasiStdioMode, decode_hex_bytes,
 };
 
 use super::decl::parse_decl_inject;
@@ -15,7 +15,7 @@ use super::types::unwrap_raw;
 /// Recognizes `inject`, `events` (or `allowed_events`), `allowed_outbound_hosts`
 /// (or `allowedOutboundHosts`), `allowed_env` (or `allowedEnv`), `allowed_kv_stores`
 /// (or `allowedKvStores`), `allowed_variables` (or `allowedVariables`),
-/// `fs_root` (or `fsRoot`), `limits`, `config_schema` (or `configSchema`),
+/// `fs_root` (or `fsRoot`), `limits`, `wasi`, `config_schema` (or `configSchema`),
 /// `blake3` (or `expected_blake3`), `sha256` (or `expected_sha256`), and `signature`.
 pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest, CoreError> {
     let decl = unwrap_raw(decl);
@@ -112,6 +112,21 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
             _ => {
                 return Err(CoreError::custom(format!(
                     "wasm plugin `{specifier}`: `limits` must be an object"
+                )));
+            }
+        }
+    }
+
+    if let Some(wasi_raw) = decl.get("wasi") {
+        let wasi_val = unwrap_raw(wasi_raw);
+        match wasi_val {
+            ConfigValue::Null => {}
+            ConfigValue::Object(entries) => {
+                manifest.wasi = Some(parse_decl_wasi_policy(specifier, entries.as_slice())?);
+            }
+            _ => {
+                return Err(CoreError::custom(format!(
+                    "wasm plugin `{specifier}`: `wasi` must be an object"
                 )));
             }
         }
@@ -270,17 +285,34 @@ fn parse_decl_string_set(
     }
 }
 
-fn parse_non_negative_u64(specifier: &str, key: &str, val: &ConfigValue) -> Result<u64, CoreError> {
+fn parse_non_negative_u64(
+    specifier: &str,
+    field_path: &str,
+    val: &ConfigValue,
+) -> Result<u64, CoreError> {
     match unwrap_raw(val) {
         ConfigValue::Int(n) if *n >= 0 => Ok(*n as u64),
         ConfigValue::Int(n) => Err(CoreError::custom(format!(
-            "wasm plugin `{specifier}`: `limits.{key}` must be non-negative, got {n}"
+            "wasm plugin `{specifier}`: `{field_path}` must be non-negative, got {n}"
         ))),
         other => Err(CoreError::custom(format!(
-            "wasm plugin `{specifier}`: `limits.{key}` must be an integer, got {}",
+            "wasm plugin `{specifier}`: `{field_path}` must be an integer, got {}",
             other.kind()
         ))),
     }
+}
+
+fn parse_non_negative_usize(
+    specifier: &str,
+    field_path: &str,
+    val: &ConfigValue,
+) -> Result<usize, CoreError> {
+    let n = parse_non_negative_u64(specifier, field_path, val)?;
+    usize::try_from(n).map_err(|_| {
+        CoreError::custom(format!(
+            "wasm plugin `{specifier}`: `{field_path}` out of range"
+        ))
+    })
 }
 
 fn parse_decl_manifest_limits(
@@ -292,7 +324,7 @@ fn parse_decl_manifest_limits(
         if matches!(unwrap_raw(val), ConfigValue::Null) {
             continue;
         }
-        let n = parse_non_negative_u64(specifier, key, val)?;
+        let n = parse_non_negative_u64(specifier, &format!("limits.{key}"), val)?;
         match key.as_str() {
             "max_memory_bytes" => {
                 limits.max_memory_bytes = Some(usize::try_from(n).map_err(|_| {
@@ -305,6 +337,20 @@ fn parse_decl_manifest_limits(
                 limits.max_payload_bytes = Some(usize::try_from(n).map_err(|_| {
                     CoreError::custom(format!(
                         "wasm plugin `{specifier}`: `limits.max_payload_bytes` out of range"
+                    ))
+                })?);
+            }
+            "max_stdio_line_bytes" => {
+                limits.max_stdio_line_bytes = Some(usize::try_from(n).map_err(|_| {
+                    CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `limits.max_stdio_line_bytes` out of range"
+                    ))
+                })?);
+            }
+            "max_stdio_buffer_bytes" => {
+                limits.max_stdio_buffer_bytes = Some(usize::try_from(n).map_err(|_| {
+                    CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `limits.max_stdio_buffer_bytes` out of range"
                     ))
                 })?);
             }
@@ -408,6 +454,149 @@ fn parse_decl_manifest_limits(
         .validate()
         .map_err(|err| CoreError::custom(format!("wasm plugin `{specifier}`: {err}")))?;
     Ok(limits)
+}
+
+fn parse_decl_wasi_policy(
+    specifier: &str,
+    entries: &[(String, ConfigValue)],
+) -> Result<WasmWasiPolicy, CoreError> {
+    let mut policy = WasmWasiPolicy::default();
+    for (key, raw_val) in entries {
+        let val = unwrap_raw(raw_val);
+        match key.as_str() {
+            "stdio_mode" => match val {
+                ConfigValue::Null => {}
+                ConfigValue::String(mode) => match mode.as_str() {
+                    "drop" => policy.stdio_mode = WasmWasiStdioMode::Drop,
+                    "bounded_logger" => policy.stdio_mode = WasmWasiStdioMode::BoundedLogger,
+                    other => {
+                        return Err(CoreError::custom(format!(
+                            "wasm plugin `{specifier}`: unknown `wasi.stdio_mode` {other:?} (expected \"drop\" or \"bounded_logger\")"
+                        )));
+                    }
+                },
+                other => {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `wasi.stdio_mode` must be a string, got {}",
+                        other.kind()
+                    )));
+                }
+            },
+            "allow_stdout" => match val {
+                ConfigValue::Null => {}
+                ConfigValue::Bool(b) => policy.allow_stdout = *b,
+                other => {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `wasi.allow_stdout` must be a boolean, got {}",
+                        other.kind()
+                    )));
+                }
+            },
+            "allow_stderr" => match val {
+                ConfigValue::Null => {}
+                ConfigValue::Bool(b) => policy.allow_stderr = *b,
+                other => {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `wasi.allow_stderr` must be a boolean, got {}",
+                        other.kind()
+                    )));
+                }
+            },
+            "allow_wall_clock" => match val {
+                ConfigValue::Null => {}
+                ConfigValue::Bool(b) => policy.allow_wall_clock = *b,
+                other => {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `wasi.allow_wall_clock` must be a boolean, got {}",
+                        other.kind()
+                    )));
+                }
+            },
+            "allow_monotonic_clock" => match val {
+                ConfigValue::Null => {}
+                ConfigValue::Bool(b) => policy.allow_monotonic_clock = *b,
+                other => {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `wasi.allow_monotonic_clock` must be a boolean, got {}",
+                        other.kind()
+                    )));
+                }
+            },
+            "env" => match val {
+                ConfigValue::Null => {}
+                ConfigValue::Object(env_entries) => {
+                    for (env_key, env_raw_val) in env_entries.as_slice() {
+                        match unwrap_raw(env_raw_val) {
+                            ConfigValue::String(s) => {
+                                policy.env.insert(env_key.clone(), s.clone());
+                            }
+                            other => {
+                                return Err(CoreError::custom(format!(
+                                    "wasm plugin `{specifier}`: `wasi.env.{env_key}` must be a string, got {}",
+                                    other.kind()
+                                )));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `wasi.env` must be an object, got {}",
+                        other.kind()
+                    )));
+                }
+            },
+            "args" => match val {
+                ConfigValue::Null => {}
+                ConfigValue::Array(items) => {
+                    for item in items {
+                        match unwrap_raw(item) {
+                            ConfigValue::String(s) => policy.args.push(s.clone()),
+                            other => {
+                                return Err(CoreError::custom(format!(
+                                    "wasm plugin `{specifier}`: `wasi.args` entries must be strings, got {}",
+                                    other.kind()
+                                )));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: `wasi.args` must be a list of strings, got {}",
+                        other.kind()
+                    )));
+                }
+            },
+            "max_stdio_line_bytes" => {
+                if !matches!(val, ConfigValue::Null) {
+                    policy.max_stdio_line_bytes = Some(parse_non_negative_usize(
+                        specifier,
+                        "wasi.max_stdio_line_bytes",
+                        val,
+                    )?);
+                }
+            }
+            "max_stdio_buffer_bytes" => {
+                if !matches!(val, ConfigValue::Null) {
+                    policy.max_stdio_buffer_bytes = Some(parse_non_negative_usize(
+                        specifier,
+                        "wasi.max_stdio_buffer_bytes",
+                        val,
+                    )?);
+                }
+            }
+            unknown => {
+                return Err(CoreError::custom(format!(
+                    "wasm plugin `{specifier}`: unknown WASI policy field `wasi.{unknown}`"
+                )));
+            }
+        }
+    }
+    policy
+        .validate()
+        .map_err(|err| CoreError::custom(format!("wasm plugin `{specifier}`: {err}")))?;
+    Ok(policy)
 }
 
 fn parse_decl_field_schema(
