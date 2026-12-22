@@ -21,8 +21,8 @@ use crate::journal::{
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use crate::journal::{flatten_ref, reconcile_ref};
 use crate::overlay::{overlay_layers_to_patches, parse_overlay_yaml};
-use crate::patch::apply_patches;
-use crate::state::{ConfigFormat, Include, IncludeInner, compute_composite_digest};
+use crate::patch::{PatchOptions, apply_patches};
+use crate::state::{ConfigFormat, Include, IncludeInner, IncludeState, compute_composite_digest};
 use crate::tree::IncrementalOutcome;
 use crate::yaml::{dump_yaml_array, parse_yaml_with_offsets};
 
@@ -47,6 +47,60 @@ pub(crate) fn interpolate_changes(
         return Err(LoadReconcileError::EnvInterpolation(issues));
     }
     Ok(out)
+}
+
+struct PatchSnapshot {
+    overlay_patches: Vec<PatchOptions>,
+    programmatic_patches: Vec<PatchOptions>,
+    engine_patches: Vec<PatchOptions>,
+}
+
+struct PendingJournalGuard<'a> {
+    state: &'a IncludeState,
+    batch: Option<Journal>,
+    patch_snapshot: Option<PatchSnapshot>,
+}
+
+impl<'a> PendingJournalGuard<'a> {
+    fn new(state: &'a IncludeState, batch: Journal) -> Self {
+        Self {
+            state,
+            batch: Some(batch),
+            patch_snapshot: None,
+        }
+    }
+
+    fn record_patch_snapshot(&mut self, inner: &IncludeInner) {
+        self.patch_snapshot = Some(PatchSnapshot {
+            overlay_patches: inner.overlay_patches.clone(),
+            programmatic_patches: inner.programmatic_patches.clone(),
+            engine_patches: inner.engine.patches().to_vec(),
+        });
+    }
+
+    fn commit(&mut self) {
+        self.batch = None;
+        self.patch_snapshot = None;
+    }
+}
+
+impl Drop for PendingJournalGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut batch) = self.batch.take() else {
+            return;
+        };
+        let mut inner = lock(&self.state.inner);
+        if let Some(snapshot) = self.patch_snapshot.take() {
+            inner.overlay_patches = snapshot.overlay_patches;
+            inner.programmatic_patches = snapshot.programmatic_patches;
+            inner.engine.set_patches(snapshot.engine_patches);
+        }
+        let later = std::mem::take(inner.engine.journal_mut());
+        for (id, record) in later.into_entries() {
+            merge_journal(&mut batch, &id, record);
+        }
+        *inner.engine.journal_mut() = batch;
+    }
 }
 
 impl Include {
@@ -401,6 +455,7 @@ impl Include {
             let batch: Journal = std::mem::take(inner.engine.journal_mut());
             (batch, route.data, route.patches, route.patched, unchanged)
         };
+        let mut journal_guard = PendingJournalGuard::new(&self.state, batch);
 
         if unchanged {
             if patched {
@@ -409,11 +464,8 @@ impl Include {
                 if !inner.engine.journal().is_empty() {
                     let _ = apply_journal(&mut candidate_tree, inner.engine.journal(), |_, _| true);
                 }
-                if let Err(err) = inner.engine.interpolate_tree(&candidate_tree) {
-                    drop(inner);
-                    self.restore_journal(batch);
-                    return Err(err.into());
-                }
+                inner.engine.interpolate_tree(&candidate_tree)?;
+                journal_guard.record_patch_snapshot(&inner);
                 let split_at = inner.overlay_patches.len().min(routed_patches.len());
                 inner.overlay_patches = routed_patches[..split_at].to_vec();
                 inner.programmatic_patches = routed_patches[split_at..].to_vec();
@@ -433,6 +485,7 @@ impl Include {
                     warnings.extend(res.warnings);
                 }
             }
+            journal_guard.commit();
             return Ok(());
         }
 
@@ -449,11 +502,7 @@ impl Include {
             if !inner.engine.journal().is_empty() {
                 let _ = apply_journal(&mut candidate_tree, inner.engine.journal(), |_, _| true);
             }
-            if let Err(err) = inner.engine.interpolate_tree(&candidate_tree) {
-                drop(inner);
-                self.restore_journal(batch);
-                return Err(err.into());
-            }
+            inner.engine.interpolate_tree(&candidate_tree)?;
         }
 
         let text = self.dump_declarations(&routed_data)?;
@@ -465,7 +514,6 @@ impl Include {
             .access(PathInput::from(self.state.url.clone()), AccessMode::Write)
             .await
         {
-            self.restore_journal(batch);
             if err.code == FsErrorCode::NotFound {
                 return Ok(());
             }
@@ -482,6 +530,7 @@ impl Include {
             .await
         {
             Ok(written_version) => {
+                journal_guard.commit();
                 let written_base_digest = blake3_hash(text.as_bytes());
                 let mut inner = lock(&self.state.inner);
                 let written_composite_digest =
@@ -538,31 +587,15 @@ impl Include {
                 warnings.extend(host.take_warnings());
                 Ok(())
             }
-            Err(IncludeError::Fs(err)) if err.code == FsErrorCode::NotFound => {
-                self.restore_journal(batch);
-                Ok(())
-            }
+            Err(IncludeError::Fs(err)) if err.code == FsErrorCode::NotFound => Ok(()),
             Err(IncludeError::StaleWrite) => {
-                self.restore_journal(batch);
                 self.state.stale_retries.fetch_add(1, Ordering::SeqCst);
                 self.state.dirty_read.store(true, Ordering::SeqCst);
                 self.state.dirty_write.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            Err(err) => {
-                self.restore_journal(batch);
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
-    }
-
-    fn restore_journal(&self, mut batch: Journal) {
-        let mut inner = lock(&self.state.inner);
-        let later = std::mem::take(inner.engine.journal_mut());
-        for (id, record) in later.into_entries() {
-            merge_journal(&mut batch, &id, record);
-        }
-        *inner.engine.journal_mut() = batch;
     }
 
     async fn write_atomic(
