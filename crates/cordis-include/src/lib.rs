@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Native Rust `Include` component and configuration engine for Cordis.
-//!
-//! Coordinates file reading, watching via [`cordis_fs::Watcher`], YAML/JSON parsing,
-//! patch overlays, three-way journal reconciliation, atomic temp-file writes with
-//! stale-write detection and retry, `settle()` convergence, and pending-spec
-//! dependency injection diagnostics on top of [`ConfigEngine`], [`cordis_spec`],
-//! [`crate::group::Group`], [`cordis_core::Context`], and [`cordis_fs::Fs`].
-
 pub mod engine;
 mod error;
 pub mod group;

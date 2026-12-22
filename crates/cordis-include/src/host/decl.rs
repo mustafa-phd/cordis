@@ -14,12 +14,9 @@ pub(super) fn parse_decl_inject(decl: &ConfigValue) -> Inject {
     let Some(raw) = decl.get("inject") else {
         return Inject::empty();
     };
-    let value = unwrap_raw(raw);
     let mut inject = Inject::empty();
-    match value {
-        ConfigValue::String(name) if !name.is_empty() => {
-            inject = inject.with_name(name.clone());
-        }
+    match unwrap_raw(raw) {
+        ConfigValue::String(name) if !name.is_empty() => inject = inject.with_name(name.clone()),
         ConfigValue::Array(items) => {
             for item in items {
                 if let Some(name) = unwrap_raw(item).as_str()
@@ -34,13 +31,10 @@ pub(super) fn parse_decl_inject(decl: &ConfigValue) -> Inject {
                 if service.is_empty() {
                     continue;
                 }
-                let spec = unwrap_raw(raw_spec);
-                match spec {
+                match unwrap_raw(raw_spec) {
                     ConfigValue::Bool(false) | ConfigValue::Null => {}
-                    ConfigValue::Bool(true) => {
-                        inject = inject.with_name(service.clone());
-                    }
-                    ConfigValue::Object(_) => {
+                    ConfigValue::Bool(true) => inject = inject.with_name(service.clone()),
+                    spec @ ConfigValue::Object(_) => {
                         if matches!(
                             spec.get("required").map(unwrap_raw),
                             Some(ConfigValue::Bool(false))
@@ -55,9 +49,7 @@ pub(super) fn parse_decl_inject(decl: &ConfigValue) -> Inject {
                             inject = inject.with_named_meta(service.clone(), spec.clone());
                         }
                     }
-                    other => {
-                        inject = inject.with_named_meta(service.clone(), other.clone());
-                    }
+                    other => inject = inject.with_named_meta(service.clone(), other.clone()),
                 }
             }
         }
@@ -67,8 +59,7 @@ pub(super) fn parse_decl_inject(decl: &ConfigValue) -> Inject {
 }
 
 pub(super) fn merge_component_inject(component_inject: &Inject, decl_inject: Inject) -> Inject {
-    let decl_names = decl_inject.names();
-    if decl_names.is_empty() {
+    if decl_inject.names().is_empty() {
         return component_inject.clone();
     }
     let mut merged = decl_inject;
@@ -136,13 +127,11 @@ pub struct SpecIsolateState {
 impl SpecIsolateState {
     #[doc(hidden)]
     pub fn new(global_realms: GlobalRealmMap) -> Self {
-        let mut plan_to_core = HashMap::new();
-        plan_to_core.insert(1, RealmId::new());
         Self {
             global_realms,
             local_plan_ids: BTreeMap::new(),
             global_plan_ids: BTreeMap::new(),
-            plan_to_core,
+            plan_to_core: HashMap::from([(1, RealmId::new())]),
             current_own_entries: BTreeMap::new(),
             spec_plan_realm_id: 1,
             next_plan_realm_id: 2,
@@ -151,19 +140,16 @@ impl SpecIsolateState {
 
     #[doc(hidden)]
     pub fn apply(&mut self, base_ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
-        let spec_isolate = parse_decl_isolate(decl)?;
-        let snapshot = IsolateSnapshot {
+        let plan = plan_isolate(&IsolateSnapshot {
             parent_map: BTreeMap::new(),
             old_map: self.current_own_entries.clone(),
-            spec_isolate,
+            spec_isolate: parse_decl_isolate(decl)?,
             existing_local_realms: self.local_plan_ids.clone(),
             existing_global_realms: self.global_plan_ids.clone(),
             spec_realm: self.spec_plan_realm_id,
             next_realm_id: self.next_plan_realm_id,
             providers: BTreeMap::new(),
-        };
-        let plan = plan_isolate(&snapshot);
-
+        });
         for local in &plan.new_local_realms {
             self.next_plan_realm_id = self.next_plan_realm_id.max(local.realm_id + 1);
             self.local_plan_ids
@@ -179,13 +165,13 @@ impl SpecIsolateState {
                 .insert((global.name.clone(), global.label.clone()), global.realm_id);
             self.plan_to_core.insert(global.realm_id, core_realm);
         }
-
-        let next_ctx = base_ctx.isolate_named_batch(plan.new_own_entries.iter().map(
-            |(service, plan_realm_id)| {
-                let core_realm = *self.plan_to_core.entry(*plan_realm_id).or_default();
-                (service.clone(), Some(core_realm))
-            },
-        ));
+        let next_ctx =
+            base_ctx.isolate_named_batch(plan.new_own_entries.iter().map(|(service, id)| {
+                (
+                    service.clone(),
+                    Some(*self.plan_to_core.entry(*id).or_default()),
+                )
+            }));
         self.current_own_entries = plan.new_own_entries;
         Ok(next_ctx)
     }
@@ -210,18 +196,12 @@ fn parse_fs_permissions(val: &ConfigValue) -> Result<FsPermissionSet, CoreError>
     match unwrap_raw(val) {
         ConfigValue::Null => Ok(FsPermissionSet::ALL),
         ConfigValue::String(s) => parse_fs_permission_token(s),
-        ConfigValue::Array(items) => {
-            let mut perms = FsPermissionSet::NONE;
-            for item in items {
-                let Some(token) = unwrap_raw(item).as_str() else {
-                    return Err(CoreError::custom(
-                        "intercept.std:fs: `permissions` entries must be strings",
-                    ));
-                };
-                perms |= parse_fs_permission_token(token)?;
-            }
-            Ok(perms)
-        }
+        ConfigValue::Array(items) => items.iter().try_fold(FsPermissionSet::NONE, |acc, item| {
+            let token = unwrap_raw(item).as_str().ok_or_else(|| {
+                CoreError::custom("intercept.std:fs: `permissions` entries must be strings")
+            })?;
+            Ok(acc | parse_fs_permission_token(token)?)
+        }),
         other => Err(CoreError::custom(format!(
             "intercept.std:fs: `permissions` must be a string or array, got {}",
             other.kind()
@@ -254,8 +234,30 @@ fn normalize_fs_rule_prefix(raw: &str) -> Result<String, CoreError> {
     if trimmed.is_empty() || cordis_fs::is_scheme_only(trimmed) || trimmed.contains("://") {
         return Ok(trimmed.to_owned());
     }
-    let url = normalize_fs_dir_url(trimmed)?;
-    Ok(url.as_str().to_owned())
+    Ok(normalize_fs_dir_url(trimmed)?.as_str().to_owned())
+}
+
+fn opt_fs_str<'a>(
+    spec: &'a ConfigValue,
+    key: &str,
+    alias: Option<&str>,
+) -> Result<Option<&'a str>, CoreError> {
+    let raw = spec.get(key).or_else(|| alias.and_then(|a| spec.get(a)));
+    match raw.map(unwrap_raw) {
+        None | Some(ConfigValue::Null) => Ok(None),
+        Some(ConfigValue::String(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(CoreError::custom(format!(
+            "intercept.std:fs: `{key}` must be a string, got {}",
+            other.kind()
+        ))),
+    }
+}
+
+fn flag_true(spec: &ConfigValue, key: &str, alias: &str) -> bool {
+    matches!(
+        spec.get(key).or_else(|| spec.get(alias)).map(unwrap_raw),
+        Some(ConfigValue::Bool(true))
+    )
 }
 
 #[doc(hidden)]
@@ -268,83 +270,33 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
             Ok(FsIntercept::allow(url.as_str(), FsPermissionSet::ALL).with_base_url(url))
         }
         ConfigValue::Object(_) => {
-            if matches!(
-                spec.get("deny_all")
-                    .or_else(|| spec.get("denyAll"))
-                    .map(unwrap_raw),
-                Some(ConfigValue::Bool(true))
-            ) {
+            if flag_true(spec, "deny_all", "denyAll") {
                 return Ok(FsIntercept::deny_all());
             }
-
-            let readonly = matches!(
-                spec.get("readonly")
-                    .or_else(|| spec.get("readOnly"))
-                    .map(unwrap_raw),
-                Some(ConfigValue::Bool(true))
-            );
             let default_perms = match spec.get("permissions") {
                 Some(val) => parse_fs_permissions(val)?,
-                None if readonly => FsPermissionSet::READ_WATCH,
+                None if flag_true(spec, "readonly", "readOnly") => FsPermissionSet::READ_WATCH,
                 None => FsPermissionSet::ALL,
             };
 
             let mut intercept = FsIntercept::unrestricted();
             let mut explicit_base_url = false;
-
-            if let Some(base_raw) = spec.get("base_url").or_else(|| spec.get("baseUrl")) {
-                match unwrap_raw(base_raw) {
-                    ConfigValue::Null => {}
-                    ConfigValue::String(s) => {
-                        intercept = intercept.with_base_url(normalize_fs_dir_url(s)?);
-                        explicit_base_url = true;
-                    }
-                    other => {
-                        return Err(CoreError::custom(format!(
-                            "intercept.std:fs: `base_url` must be a string, got {}",
-                            other.kind()
-                        )));
-                    }
+            if let Some(s) = opt_fs_str(spec, "base_url", Some("baseUrl"))? {
+                intercept = intercept.with_base_url(normalize_fs_dir_url(s)?);
+                explicit_base_url = true;
+            }
+            if let Some(s) = opt_fs_str(spec, "root", None)? {
+                let url = normalize_fs_dir_url(s)?;
+                intercept = intercept.with_rule(url.as_str(), default_perms);
+                if !explicit_base_url {
+                    intercept = intercept.with_base_url(url);
                 }
             }
-
-            if let Some(root_raw) = spec.get("root") {
-                match unwrap_raw(root_raw) {
-                    ConfigValue::Null => {}
-                    ConfigValue::String(s) => {
-                        let url = normalize_fs_dir_url(s)?;
-                        intercept = intercept.with_rule(url.as_str(), default_perms);
-                        if !explicit_base_url {
-                            intercept = intercept.with_base_url(url);
-                        }
-                    }
-                    other => {
-                        return Err(CoreError::custom(format!(
-                            "intercept.std:fs: `root` must be a string, got {}",
-                            other.kind()
-                        )));
-                    }
-                }
+            if let Some(s) = opt_fs_str(spec, "prefix", None)? {
+                intercept = intercept.with_rule(normalize_fs_rule_prefix(s)?, default_perms);
             }
-
-            if let Some(prefix_raw) = spec.get("prefix") {
-                match unwrap_raw(prefix_raw) {
-                    ConfigValue::Null => {}
-                    ConfigValue::String(s) => {
-                        let prefix = normalize_fs_rule_prefix(s)?;
-                        intercept = intercept.with_rule(prefix, default_perms);
-                    }
-                    other => {
-                        return Err(CoreError::custom(format!(
-                            "intercept.std:fs: `prefix` must be a string, got {}",
-                            other.kind()
-                        )));
-                    }
-                }
-            }
-
-            if let Some(scheme_raw) = spec.get("scheme") {
-                match unwrap_raw(scheme_raw) {
+            if let Some(raw) = spec.get("scheme") {
+                match unwrap_raw(raw) {
                     ConfigValue::Null => {}
                     ConfigValue::String(s) if !s.trim().is_empty() => {
                         intercept = intercept.with_scheme(s.trim(), default_perms);
@@ -357,9 +309,8 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
                     }
                 }
             }
-
-            if let Some(rules_raw) = spec.get("rules") {
-                match unwrap_raw(rules_raw) {
+            if let Some(raw) = spec.get("rules") {
+                match unwrap_raw(raw) {
                     ConfigValue::Null => {}
                     ConfigValue::Array(items) => {
                         for item in items {
@@ -377,12 +328,12 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
                                         "intercept.std:fs: rule requires a `prefix` string",
                                     )
                                 })?;
-                            let prefix = normalize_fs_rule_prefix(prefix_str)?;
                             let perms = match item.get("permissions") {
                                 Some(p) => parse_fs_permissions(p)?,
                                 None => default_perms,
                             };
-                            intercept = intercept.with_rule(prefix, perms);
+                            intercept =
+                                intercept.with_rule(normalize_fs_rule_prefix(prefix_str)?, perms);
                         }
                     }
                     other => {
@@ -393,7 +344,6 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
                     }
                 }
             }
-
             Ok(intercept)
         }
         other => Err(CoreError::custom(format!(
@@ -414,16 +364,12 @@ pub fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Contex
             let mut batch: Vec<(String, Arc<dyn Any + Send + Sync>)> =
                 Vec::with_capacity(entries.len().saturating_mul(2));
             for (service, raw_meta) in entries {
-                if service.is_empty() {
-                    continue;
-                }
                 let meta = unwrap_raw(raw_meta);
-                if matches!(meta, ConfigValue::Null) {
+                if service.is_empty() || matches!(meta, ConfigValue::Null) {
                     continue;
                 }
                 if service == Fs::NAME {
-                    let fs_intercept = parse_fs_intercept(meta)?;
-                    batch.push((Fs::NAME.to_owned(), Arc::new(fs_intercept)));
+                    batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta)?)));
                 } else {
                     batch.push((service.clone(), Arc::new(meta.clone())));
                     batch.push((service.clone(), Arc::new(Some(meta.clone()))));

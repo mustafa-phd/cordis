@@ -4,24 +4,17 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::Component;
 use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
+use cordis_core::lock::lock;
 use cordis_package_wasm::{WasmPluginManifest, WasmPluginObserver};
 
-/// Metadata for an active declarative `.wasm` plugin spawned by [`super::NativeSpecHost`].
 #[derive(Clone)]
 pub struct ActiveWasmPlugin {
-    /// Canonical filesystem path of the compiled `.wasm` artifact.
     pub path: PathBuf,
-    /// Original declarative module specifier from the config file.
     pub specifier: String,
-    /// Live `cordis-core` [`Component`] backing the spawned fiber.
     pub component: Component,
-    /// Per-plugin [`WasmPluginManifest`] enforced on load and preserved across hot reloads.
     pub manifest: Arc<WasmPluginManifest>,
-    /// Observer exposing the live `WasmPluginHandle` and `StoreDropTracker`.
     pub observer: WasmPluginObserver,
-    /// BLAKE3 digest of the compiled `.wasm` bytes.
     pub digest: Blake3Hash,
-    /// BLAKE3 key ID of the verified ML-DSA-65 signer, if signed.
     pub signer_key_id: Option<Blake3Hash>,
 }
 
@@ -37,153 +30,109 @@ struct WasmPluginTableInner {
     ledger: IntegrityLedger,
 }
 
-/// Thread-safe table mapping canonical `.wasm` file paths to active declarative plugins
-/// with O(1) fiber-keyed and reference-counted removal.
+impl WasmPluginTableInner {
+    fn log_load(&mut self, plugin: &ActiveWasmPlugin) {
+        let path_str = plugin.path.to_string_lossy().into_owned();
+        let _ = self.ledger.append_postcard(
+            "include.wasm.load",
+            &(path_str, plugin.digest, plugin.signer_key_id),
+        );
+    }
+
+    fn evict_path(&mut self, path: &Path) -> Option<ActiveWasmPlugin> {
+        if let Some(slot) = self.by_path.get_mut(path)
+            && slot.ref_count > 1
+        {
+            slot.ref_count -= 1;
+            return None;
+        }
+        let evicted = self.by_path.remove(path).map(|s| s.plugin)?;
+        let path_str = evicted.path.to_string_lossy().into_owned();
+        let _ = self
+            .ledger
+            .append_postcard("include.wasm.unload", &(path_str, evicted.digest));
+        Some(evicted)
+    }
+
+    fn insert_or_bump(&mut self, plugin: ActiveWasmPlugin, bump_ref: bool) {
+        self.log_load(&plugin);
+        let path = plugin.path.clone();
+        match self.by_path.get_mut(&path) {
+            Some(slot) => {
+                slot.plugin = plugin;
+                slot.ref_count = if bump_ref {
+                    slot.ref_count + 1
+                } else {
+                    slot.ref_count.max(1)
+                };
+            }
+            None => {
+                self.by_path.insert(
+                    path,
+                    WasmPluginSlot {
+                        plugin,
+                        ref_count: 1,
+                    },
+                );
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct WasmPluginTable {
     inner: Arc<Mutex<WasmPluginTableInner>>,
 }
 
 impl WasmPluginTable {
-    /// Creates an empty [`WasmPluginTable`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Records or updates an active `.wasm` plugin keyed by its canonical path.
     pub fn record(&self, plugin: ActiveWasmPlugin) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let path = plugin.path.clone();
-        let path_str = path.to_string_lossy().into_owned();
-        let digest = plugin.digest;
-        let signer_key_id = plugin.signer_key_id;
-        match inner.by_path.get_mut(&path) {
-            Some(slot) => {
-                slot.plugin = plugin;
-                slot.ref_count = slot.ref_count.max(1);
-            }
-            None => {
-                inner.by_path.insert(
-                    path,
-                    WasmPluginSlot {
-                        plugin,
-                        ref_count: 1,
-                    },
-                );
-            }
-        }
-        let _ = inner
-            .ledger
-            .append_postcard("include.wasm.load", &(path_str, digest, signer_key_id));
+        lock(&self.inner).insert_or_bump(plugin, false);
     }
 
-    /// Records an active `.wasm` plugin associated with `fiber_id` in O(1) time,
-    /// incrementing the reference count for its canonical path.
     pub fn record_for_fiber(&self, fiber_id: u64, plugin: ActiveWasmPlugin) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = lock(&self.inner);
         let path = plugin.path.clone();
-        let path_str = path.to_string_lossy().into_owned();
-        let digest = plugin.digest;
-        let signer_key_id = plugin.signer_key_id;
-
         if let Some(prev_path) = inner.by_fiber.insert(fiber_id, path.clone()) {
             if prev_path == path {
+                inner.log_load(&plugin);
                 if let Some(slot) = inner.by_path.get_mut(&path) {
                     slot.plugin = plugin;
-                    let _ = inner
-                        .ledger
-                        .append_postcard("include.wasm.load", &(path_str, digest, signer_key_id));
                     return;
                 }
-            } else if let Some(evicted) = decrement_path_slot(&mut inner.by_path, &prev_path) {
-                let evicted_path = evicted.path.to_string_lossy().into_owned();
-                let _ = inner
-                    .ledger
-                    .append_postcard("include.wasm.unload", &(evicted_path, evicted.digest));
+            } else {
+                inner.evict_path(&prev_path);
             }
         }
-
-        match inner.by_path.get_mut(&path) {
-            Some(slot) => {
-                slot.plugin = plugin;
-                slot.ref_count += 1;
-            }
-            None => {
-                inner.by_path.insert(
-                    path,
-                    WasmPluginSlot {
-                        plugin,
-                        ref_count: 1,
-                    },
-                );
-            }
-        }
-        let _ = inner
-            .ledger
-            .append_postcard("include.wasm.load", &(path_str, digest, signer_key_id));
+        inner.insert_or_bump(plugin, true);
     }
 
-    /// Removes the association for `fiber_id` in O(1) time, decrementing its path's
-    /// reference count and evicting the [`ActiveWasmPlugin`] entry when the count reaches zero.
     pub fn remove_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = lock(&self.inner);
         let path = inner.by_fiber.remove(&fiber_id)?;
-        let evicted = decrement_path_slot(&mut inner.by_path, &path);
-        if let Some(ref plugin) = evicted {
-            let evicted_path = plugin.path.to_string_lossy().into_owned();
-            let _ = inner
-                .ledger
-                .append_postcard("include.wasm.unload", &(evicted_path, plugin.digest));
-        }
-        evicted
+        inner.evict_path(&path)
     }
 
-    /// Decrements the reference count for `path` in O(1) time and evicts the entry
-    /// when its reference count reaches zero.
-    ///
-    /// Checks `by_path` directly under the lock first (zero syscalls for canonical paths or
-    /// empty tables) and only falls back to `std::fs::canonicalize` on a miss.
     pub fn remove(&self, path: &Path) -> Option<ActiveWasmPlugin> {
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = lock(&self.inner);
             if inner.by_path.contains_key(path) {
-                let evicted = decrement_path_slot(&mut inner.by_path, path);
-                if let Some(ref plugin) = evicted {
-                    let evicted_path = plugin.path.to_string_lossy().into_owned();
-                    let _ = inner
-                        .ledger
-                        .append_postcard("include.wasm.unload", &(evicted_path, plugin.digest));
-                }
-                return evicted;
+                return inner.evict_path(path);
             }
             if inner.by_path.is_empty() {
                 return None;
             }
         }
-
         let canonical = std::fs::canonicalize(path).ok()?;
-        if canonical == path {
-            return None;
-        }
-
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let evicted = decrement_path_slot(&mut inner.by_path, &canonical);
-        if let Some(ref plugin) = evicted {
-            let evicted_path = plugin.path.to_string_lossy().into_owned();
-            let _ = inner
-                .ledger
-                .append_postcard("include.wasm.unload", &(evicted_path, plugin.digest));
-        }
-        evicted
+        (canonical != path).then(|| lock(&self.inner).evict_path(&canonical))?
     }
 
-    /// Looks up an active `.wasm` plugin by canonical or raw path in O(1) time.
-    ///
-    /// Queries `by_path` directly under the lock first (zero syscalls for canonical paths or
-    /// empty tables) and only falls back to `std::fs::canonicalize` on a miss.
     pub fn get(&self, path: &Path) -> Option<ActiveWasmPlugin> {
         {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = lock(&self.inner);
             if let Some(slot) = inner.by_path.get(path) {
                 return Some(slot.plugin.clone());
             }
@@ -191,102 +140,52 @@ impl WasmPluginTable {
                 return None;
             }
         }
-
         let canonical = std::fs::canonicalize(path).ok()?;
-        if canonical == path {
-            return None;
-        }
-
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .by_path
-            .get(&canonical)
-            .map(|slot| slot.plugin.clone())
+        (canonical != path).then(|| {
+            lock(&self.inner)
+                .by_path
+                .get(&canonical)
+                .map(|s| s.plugin.clone())
+        })?
     }
 
-    /// Looks up an active `.wasm` plugin by its owning `fiber_id` in O(1) time.
     pub fn get_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = lock(&self.inner);
         let path = inner.by_fiber.get(&fiber_id)?;
-        inner.by_path.get(path).map(|slot| slot.plugin.clone())
+        inner.by_path.get(path).map(|s| s.plugin.clone())
     }
 
-    /// Returns all recorded canonical `.wasm` paths in sorted order.
     pub fn paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_path
-            .keys()
-            .cloned()
-            .collect();
+        let mut paths: Vec<PathBuf> = lock(&self.inner).by_path.keys().cloned().collect();
         paths.sort();
         paths
     }
 
-    /// Returns a snapshot of all recorded [`ActiveWasmPlugin`] entries.
     pub fn all(&self) -> Vec<ActiveWasmPlugin> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock(&self.inner)
             .by_path
             .values()
-            .map(|slot| slot.plugin.clone())
+            .map(|s| s.plugin.clone())
             .collect()
     }
 
-    /// Returns the number of recorded active `.wasm` plugins.
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_path
-            .len()
+        lock(&self.inner).by_path.len()
     }
 
-    /// Returns `true` if no `.wasm` plugins are currently recorded.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Returns a cloned snapshot of the plugin lifecycle [`IntegrityLedger`].
     pub fn ledger_snapshot(&self) -> IntegrityLedger {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ledger
-            .clone()
+        lock(&self.inner).ledger.clone()
     }
 
-    /// Returns the current head hash of the plugin lifecycle [`IntegrityLedger`] in O(1) time.
     pub fn ledger_head(&self) -> Blake3Hash {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ledger
-            .head()
+        lock(&self.inner).ledger.head()
     }
 
-    /// Verifies the hash chain of the plugin lifecycle [`IntegrityLedger`].
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ledger
-            .verify()
+        lock(&self.inner).ledger.verify()
     }
-}
-
-fn decrement_path_slot(
-    by_path: &mut HashMap<PathBuf, WasmPluginSlot>,
-    path: &Path,
-) -> Option<ActiveWasmPlugin> {
-    if let Some(slot) = by_path.get_mut(path)
-        && slot.ref_count > 1
-    {
-        slot.ref_count -= 1;
-        return None;
-    }
-    by_path.remove(path).map(|slot| slot.plugin)
 }

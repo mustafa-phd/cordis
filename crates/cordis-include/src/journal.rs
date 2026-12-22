@@ -17,19 +17,11 @@ const JOURNAL_XOF_CONTEXT: &str = "cordis:config:journal:lthash16:v2";
 #[doc(hidden)]
 pub fn hash_journal_entry(id: &str, record: &JournalRecord) -> Result<Blake3Hash, IntegrityError> {
     let record_digest = blake3_hash_postcard(record)?;
-    let mut hasher = Blake3Hasher::new();
-    hasher
-        .update(JOURNAL_ENTRY_DOMAIN)
+    let mut h = Blake3Hasher::new();
+    h.update(JOURNAL_ENTRY_DOMAIN)
         .update_len_prefixed(id.as_bytes())
         .update(record_digest.as_bytes());
-    Ok(hasher.finalize())
-}
-
-#[inline]
-fn expand_entry_lanes(entry_digest: &Blake3Hash, out: &mut [u8; LTHASH_BYTES]) {
-    let mut hasher = Blake3Hasher::new_derive_key(JOURNAL_XOF_CONTEXT);
-    hasher.update(entry_digest.as_bytes());
-    hasher.finalize_xof_into(out);
+    Ok(h.finalize())
 }
 
 /// Incremental 1024-lane `u16` wrapping-addition BLAKE3-XOF homomorphic accumulator.
@@ -41,40 +33,47 @@ pub struct LtHash16 {
 }
 
 impl LtHash16 {
+    #[inline]
+    fn apply_lanes(&mut self, entry_digest: &Blake3Hash, is_add: bool) {
+        let mut buf = [0u8; LTHASH_BYTES];
+        let mut h = Blake3Hasher::new_derive_key(JOURNAL_XOF_CONTEXT);
+        h.update(entry_digest.as_bytes());
+        h.finalize_xof_into(&mut buf);
+        let (chunks, _) = buf.as_chunks::<2>();
+        if is_add {
+            let lanes = self
+                .lanes
+                .get_or_insert_with(|| Box::new([0u16; LTHASH_LANES]));
+            for (l, &p) in lanes.iter_mut().zip(chunks) {
+                *l = l.wrapping_add(u16::from_le_bytes(p));
+            }
+            self.count += 1;
+        } else {
+            if let Some(lanes) = self.lanes.as_mut() {
+                for (l, &p) in lanes.iter_mut().zip(chunks) {
+                    *l = l.wrapping_sub(u16::from_le_bytes(p));
+                }
+            }
+            self.count = self.count.saturating_sub(1);
+        }
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn add(&mut self, entry_digest: &Blake3Hash) {
-        let mut buf = [0u8; LTHASH_BYTES];
-        expand_entry_lanes(entry_digest, &mut buf);
-        let lanes = self
-            .lanes
-            .get_or_insert_with(|| Box::new([0u16; LTHASH_LANES]));
-        let (chunks, _) = buf.as_chunks::<2>();
-        for (lane, &pair) in lanes.iter_mut().zip(chunks.iter()) {
-            *lane = lane.wrapping_add(u16::from_le_bytes(pair));
-        }
-        self.count += 1;
+        self.apply_lanes(entry_digest, true);
     }
 
     #[inline]
     fn sub(&mut self, entry_digest: &Blake3Hash) {
-        let mut buf = [0u8; LTHASH_BYTES];
-        expand_entry_lanes(entry_digest, &mut buf);
-        if let Some(lanes) = self.lanes.as_mut() {
-            let (chunks, _) = buf.as_chunks::<2>();
-            for (lane, &pair) in lanes.iter_mut().zip(chunks.iter()) {
-                *lane = lane.wrapping_sub(u16::from_le_bytes(pair));
-            }
-        }
-        self.count = self.count.saturating_sub(1);
+        self.apply_lanes(entry_digest, false);
     }
 
     #[doc(hidden)]
     #[inline]
     pub fn state_hash(&self) -> Blake3Hash {
-        let mut hasher = Blake3Hasher::new();
-        hasher
-            .update(JOURNAL_STATE_DOMAIN)
+        let mut h = Blake3Hasher::new();
+        h.update(JOURNAL_STATE_DOMAIN)
             .update(&self.count.to_le_bytes());
         if let Some(lanes) = &self.lanes {
             let mut buf = [0u8; LTHASH_BYTES];
@@ -82,11 +81,40 @@ impl LtHash16 {
             for (slot, &lane) in chunks.iter_mut().zip(lanes.iter()) {
                 *slot = lane.to_le_bytes();
             }
-            hasher.update(&buf);
+            h.update(&buf);
         } else {
-            hasher.update(&[0u8; LTHASH_BYTES]);
+            h.update(&[0u8; LTHASH_BYTES]);
         }
-        hasher.finalize()
+        h.finalize()
+    }
+}
+
+fn check_ledger_state(
+    acc: &LtHash16,
+    ledger: &IntegrityLedger,
+    extra_non_empty: bool,
+    force_mismatch: bool,
+) -> Result<(), IntegrityError> {
+    match ledger.head_entry() {
+        None if acc.count > 0 || extra_non_empty => Err(IntegrityError::Serialization(
+            "non-empty journal has empty integrity ledger".to_string(),
+        )),
+        None => Ok(()),
+        Some(head) => {
+            let actual = acc.state_hash();
+            if force_mismatch || actual != head.payload_hash {
+                return Err(IntegrityError::DigestMismatch {
+                    label: "journal entries".to_string(),
+                    expected: head.payload_hash,
+                    actual: if actual == head.payload_hash {
+                        Blake3Hash::ZERO
+                    } else {
+                        actual
+                    },
+                });
+            }
+            Ok(())
+        }
     }
 }
 
@@ -100,47 +128,17 @@ pub fn verify_journal_entries<'a>(
     let mut seen = HashSet::with_capacity(entries.size_hint().0);
     let mut duplicate = false;
     for (id, record) in entries {
-        if !seen.insert(id) {
-            duplicate = true;
-        }
-        let digest = hash_journal_entry(id, record)?;
-        acc.add(&digest);
+        duplicate |= !seen.insert(id);
+        acc.add(&hash_journal_entry(id, record)?);
     }
-    match ledger.head_entry() {
-        None => {
-            if acc.count > 0 {
-                return Err(IntegrityError::Serialization(
-                    "non-empty journal has empty integrity ledger".to_string(),
-                ));
-            }
-        }
-        Some(head) => {
-            let actual = acc.state_hash();
-            if duplicate || actual != head.payload_hash {
-                let reported = if actual == head.payload_hash {
-                    Blake3Hash::ZERO
-                } else {
-                    actual
-                };
-                return Err(IntegrityError::DigestMismatch {
-                    label: "journal entries".to_string(),
-                    expected: head.payload_hash,
-                    actual: reported,
-                });
-            }
-        }
-    }
-    Ok(())
+    check_ledger_state(&acc, ledger, false, duplicate)
 }
 
 /// Target parent group for an upsert journal record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParentTarget {
-    /// Entry stays in its current parent (`undefined` in JS).
     Unchanged,
-    /// Root list (`null` in JS).
     Root,
-    /// Specific group id (`string` in JS).
     Group(String),
 }
 
@@ -148,9 +146,9 @@ impl ParentTarget {
     #[inline]
     pub fn as_option(&self) -> Option<Option<&str>> {
         match self {
-            ParentTarget::Unchanged => None,
-            ParentTarget::Root => Some(None),
-            ParentTarget::Group(id) => Some(Some(id.as_str())),
+            Self::Unchanged => None,
+            Self::Root => Some(None),
+            Self::Group(id) => Some(Some(id.as_str())),
         }
     }
 }
@@ -158,9 +156,7 @@ impl ParentTarget {
 /// A single key mutation in a journal upsert record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ChangeValue {
-    /// Key is deleted (`undefined` in JS).
     Delete,
-    /// Key is set to the given value.
     Set(ConfigValue),
 }
 
@@ -169,19 +165,9 @@ pub enum ChangeValue {
 pub enum JournalRecord {
     Remove,
     Upsert {
-        /// The entry was created at runtime and is not in the file yet.
         created: bool,
-        /// The group to place the entry in, or `Unchanged` when it stays in its current parent.
         parent: ParentTarget,
-        /// Target sibling index within `parent`.
-        ///
-        /// When `parent` is `ParentTarget::Unchanged` (or matches the entry's current parent),
-        /// `None` means no position change, while `Some(pos)` triggers a same-parent sibling
-        /// reorder to index `pos` (clamped to the sibling list; use `Some(usize::MAX)` to move
-        /// to the end). When transferring to a different parent or creating a new entry, `None`
-        /// appends at the end.
         position: Option<usize>,
-        /// Ordered changed keys.
         changes: Vec<(String, ChangeValue)>,
     },
 }
@@ -210,7 +196,6 @@ pub struct JournalEntries<'a> {
 }
 
 impl<'a> JournalEntries<'a> {
-    /// Returns an iterator yielding `(&String, &JournalRecord)` in insertion order.
     #[inline]
     pub fn iter(&self) -> JournalEntriesIter<'a> {
         JournalEntriesIter {
@@ -221,13 +206,11 @@ impl<'a> JournalEntries<'a> {
         }
     }
 
-    /// Returns the number of live entries in the journal.
     #[inline]
     pub fn len(&self) -> usize {
         self.journal.len
     }
 
-    /// Returns `true` if the journal contains no live entries.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.journal.len == 0
@@ -261,8 +244,7 @@ impl<'a> Iterator for JournalEntriesIter<'a> {
         if self.remaining == 0 {
             return None;
         }
-        let idx = self.front?;
-        let slot = self.slots.get(idx)?;
+        let slot = self.slots.get(self.front?)?;
         self.remaining -= 1;
         self.front = if self.remaining == 0 {
             self.back = None;
@@ -292,8 +274,7 @@ impl DoubleEndedIterator for JournalEntriesIter<'_> {
         if self.remaining == 0 {
             return None;
         }
-        let idx = self.back?;
-        let slot = self.slots.get(idx)?;
+        let slot = self.slots.get(self.back?)?;
         self.remaining -= 1;
         self.back = if self.remaining == 0 {
             self.front = None;
@@ -308,10 +289,7 @@ impl DoubleEndedIterator for JournalEntriesIter<'_> {
 struct SerializeJournalEntries<'a>(JournalEntries<'a>);
 
 impl Serialize for SerializeJournalEntries<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for pair in self.0.iter() {
@@ -353,29 +331,83 @@ impl PartialEq for Journal {
 }
 
 impl Serialize for Journal {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("Journal", 2)?;
-        state.serialize_field("entries", &SerializeJournalEntries(self.entries()))?;
-        state.serialize_field("ledger", self.ledger())?;
-        state.end()
+        let mut s = serializer.serialize_struct("Journal", 2)?;
+        s.serialize_field("entries", &SerializeJournalEntries(self.entries()))?;
+        s.serialize_field("ledger", self.ledger())?;
+        s.end()
     }
 }
 
 impl<'de> Deserialize<'de> for Journal {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = JournalWire::deserialize(deserializer)?;
-        Self::verify_and_build_journal(wire.entries, wire.ledger).map_err(|err| {
-            serde::de::Error::custom(format!(
-                "journal integrity ledger verification failed: {err}"
-            ))
+        Self::verify_and_build_journal(wire.entries, wire.ledger).map_err(|e| {
+            serde::de::Error::custom(format!("journal integrity ledger verification failed: {e}"))
         })
+    }
+}
+
+fn rehash_slot(acc: &mut LtHash16, slot: &mut JournalSlot) {
+    slot.dirty = false;
+    if let Some(old) = slot.committed_digest.take() {
+        acc.sub(&old);
+    }
+    if let Some((id, record)) = slot.entry.as_ref() {
+        let digest =
+            hash_journal_entry(id, record).expect("journal entry postcard serialization failed");
+        acc.add(&digest);
+        slot.committed_digest = Some(digest);
+    }
+}
+
+fn merge_upsert_changes(
+    older: &mut Vec<(String, ChangeValue)>,
+    newer: Vec<(String, ChangeValue)>,
+    field_index: Option<&mut Option<HashMap<String, usize>>>,
+) {
+    if older.is_empty() {
+        *older = newer;
+        if let Some(fi) = field_index {
+            *fi = None;
+        }
+        return;
+    }
+    let has_index = field_index.as_ref().is_some_and(|fi| fi.is_some());
+    if !has_index && older.len() <= 8 && newer.len() <= 8 {
+        for (k, v) in newer {
+            if let Some((_, existing)) = older.iter_mut().find(|(ek, _)| ek == &k) {
+                *existing = v;
+            } else {
+                older.push((k, v));
+            }
+        }
+        return;
+    }
+    let build_index = |older: &[(String, ChangeValue)], extra: usize| {
+        let mut map = HashMap::with_capacity(older.len() + extra);
+        for (pos, (k, _)) in older.iter().enumerate() {
+            map.entry(k.clone()).or_insert(pos);
+        }
+        map
+    };
+    let mut local_index;
+    let idx_map = match field_index {
+        Some(fi) => fi.get_or_insert_with(|| build_index(older, newer.len())),
+        None => {
+            local_index = build_index(older, newer.len());
+            &mut local_index
+        }
+    };
+    for (k, v) in newer {
+        if let Some(&pos) = idx_map.get(&k) {
+            older[pos].1 = v;
+        } else {
+            let pos = older.len();
+            idx_map.insert(k.clone(), pos);
+            older.push((k, v));
+        }
     }
 }
 
@@ -384,18 +416,14 @@ impl Journal {
         Self::default()
     }
 
-    fn verify_and_build_journal(
+    fn build_from_entries(
         entries: Vec<(String, JournalRecord)>,
         ledger: IntegrityLedger,
-    ) -> Result<Self, IntegrityError> {
-        ledger.verify()?;
+    ) -> Result<(Self, bool), IntegrityError> {
         let mut slots = Vec::with_capacity(entries.len());
-        let mut head = None;
-        let mut tail = None;
-        let mut len = 0usize;
         let mut index = HashMap::with_capacity(entries.len());
+        let (mut head, mut tail, mut len, mut duplicate) = (None, None, 0usize, false);
         let mut acc = LtHash16::default();
-        let mut duplicate = false;
 
         for (id, record) in entries {
             let digest = hash_journal_entry(&id, &record)?;
@@ -410,57 +438,43 @@ impl Journal {
                 prev,
                 next: None,
             });
-            if let Some(prev_idx) = prev {
-                slots[prev_idx].next = Some(idx);
+            if let Some(p) = prev {
+                slots[p].next = Some(idx);
             } else {
                 head = Some(idx);
             }
             tail = Some(idx);
-            if index.insert(id, idx).is_some() {
-                duplicate = true;
-            }
+            duplicate |= index.insert(id, idx).is_some();
             len += 1;
         }
 
-        match ledger.head_entry() {
-            None => {
-                if acc.count > 0 {
-                    return Err(IntegrityError::Serialization(
-                        "non-empty journal has empty integrity ledger".to_string(),
-                    ));
-                }
-            }
-            Some(head_entry) => {
-                let actual = acc.state_hash();
-                if duplicate || actual != head_entry.payload_hash {
-                    let reported = if actual == head_entry.payload_hash {
-                        Blake3Hash::ZERO
-                    } else {
-                        actual
-                    };
-                    return Err(IntegrityError::DigestMismatch {
-                        label: "journal entries".to_string(),
-                        expected: head_entry.payload_hash,
-                        actual: reported,
-                    });
-                }
-            }
-        }
+        Ok((
+            Self {
+                slots,
+                head,
+                tail,
+                free_head: None,
+                len,
+                index,
+                acc,
+                ledger,
+                dirty_slots: Vec::new(),
+                pending_removals: Vec::new(),
+                pending_kind: None,
+                committed_cache: OnceLock::new(),
+            },
+            duplicate,
+        ))
+    }
 
-        Ok(Self {
-            slots,
-            head,
-            tail,
-            free_head: None,
-            len,
-            index,
-            acc,
-            ledger,
-            dirty_slots: Vec::new(),
-            pending_removals: Vec::new(),
-            pending_kind: None,
-            committed_cache: OnceLock::new(),
-        })
+    fn verify_and_build_journal(
+        entries: Vec<(String, JournalRecord)>,
+        ledger: IntegrityLedger,
+    ) -> Result<Self, IntegrityError> {
+        ledger.verify()?;
+        let (journal, duplicate) = Self::build_from_entries(entries, ledger)?;
+        check_ledger_state(&journal.acc, &journal.ledger, false, duplicate)?;
+        Ok(journal)
     }
 
     #[doc(hidden)]
@@ -468,48 +482,7 @@ impl Journal {
         entries: Vec<(String, JournalRecord)>,
         ledger: IntegrityLedger,
     ) -> Result<Self, IntegrityError> {
-        let mut slots = Vec::with_capacity(entries.len());
-        let mut index = HashMap::with_capacity(entries.len());
-        let mut head = None;
-        let mut tail = None;
-        let mut len = 0usize;
-        let mut acc = LtHash16::default();
-        for (id, record) in entries {
-            let digest = hash_journal_entry(&id, &record)?;
-            let idx = slots.len();
-            let prev = tail;
-            slots.push(JournalSlot {
-                entry: Some((id.clone(), record)),
-                committed_digest: Some(digest),
-                dirty: false,
-                field_index: None,
-                prev,
-                next: None,
-            });
-            if let Some(prev_idx) = prev {
-                slots[prev_idx].next = Some(idx);
-            } else {
-                head = Some(idx);
-            }
-            tail = Some(idx);
-            index.insert(id, idx);
-            len += 1;
-            acc.add(&digest);
-        }
-        Ok(Self {
-            slots,
-            head,
-            tail,
-            free_head: None,
-            len,
-            index,
-            acc,
-            ledger,
-            dirty_slots: Vec::new(),
-            pending_removals: Vec::new(),
-            pending_kind: None,
-            committed_cache: OnceLock::new(),
-        })
+        Ok(Self::build_from_entries(entries, ledger)?.0)
     }
 
     #[doc(hidden)]
@@ -521,8 +494,10 @@ impl Journal {
     #[doc(hidden)]
     #[inline]
     pub fn field_index_len(&self, id: &str) -> Option<usize> {
-        let &slot_idx = self.index.get(id)?;
-        self.slots[slot_idx].field_index.as_ref().map(HashMap::len)
+        self.slots[*self.index.get(id)?]
+            .field_index
+            .as_ref()
+            .map(HashMap::len)
     }
 
     #[doc(hidden)]
@@ -533,35 +508,9 @@ impl Journal {
 
     #[doc(hidden)]
     pub fn tamper_entry_unhashed(&mut self, id: &str, record: JournalRecord) {
-        if let Some(&slot_idx) = self.index.get(id) {
-            self.slots[slot_idx].entry = Some((id.to_owned(), record));
+        if let Some(&idx) = self.index.get(id) {
+            self.slots[idx].entry = Some((id.to_owned(), record));
         }
-    }
-
-    fn take_entries(&mut self) -> Vec<(String, JournalRecord)> {
-        self.adopt_committed_cache();
-        let mut out = Vec::with_capacity(self.len);
-        let mut cursor = self.head;
-        while let Some(idx) = cursor {
-            let Some(slot) = self.slots.get_mut(idx) else {
-                break;
-            };
-            cursor = slot.next;
-            if let Some(pair) = slot.entry.take() {
-                out.push(pair);
-            }
-        }
-        self.slots.clear();
-        self.head = None;
-        self.tail = None;
-        self.free_head = None;
-        self.len = 0;
-        self.index.clear();
-        self.acc = LtHash16::default();
-        self.dirty_slots.clear();
-        self.pending_removals.clear();
-        self.pending_kind = None;
-        out
     }
 
     #[inline]
@@ -579,11 +528,38 @@ impl Journal {
         }
     }
 
+    fn unlink_slot(
+        &mut self,
+        idx: usize,
+        clear_dirty: bool,
+    ) -> (Option<String>, Option<Blake3Hash>) {
+        let slot = &mut self.slots[idx];
+        let removed_id = slot.entry.take().map(|(id, _)| id);
+        slot.field_index = None;
+        if clear_dirty {
+            slot.dirty = false;
+        }
+        let (prev, next, digest) = (slot.prev, slot.next, slot.committed_digest.take());
+        match prev {
+            Some(p) => self.slots[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.slots[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.slots[idx].prev = None;
+        self.slots[idx].next = self.free_head;
+        self.free_head = Some(idx);
+        self.len -= 1;
+        (removed_id, digest)
+    }
+
     fn adopt_committed_cache(&mut self) {
-        if let Some(snapshot) = self.committed_cache.take() {
-            self.acc = snapshot.acc;
-            self.ledger = snapshot.ledger;
-            for (idx, digest) in snapshot.slot_digests {
+        if let Some(snap) = self.committed_cache.take() {
+            self.acc = snap.acc;
+            self.ledger = snap.ledger;
+            for (idx, digest) in snap.slot_digests {
                 if let Some(slot) = self.slots.get_mut(idx) {
                     slot.committed_digest = digest;
                     slot.dirty = false;
@@ -601,28 +577,25 @@ impl Journal {
         }
         Some(self.committed_cache.get_or_init(|| {
             let mut acc = self.acc.clone();
-            for old_digest in &self.pending_removals {
-                acc.sub(old_digest);
+            for old in &self.pending_removals {
+                acc.sub(old);
             }
             let mut slot_digests = Vec::with_capacity(self.dirty_slots.len());
             for &idx in &self.dirty_slots {
                 let slot = &self.slots[idx];
-                if let Some(old_digest) = slot.committed_digest.as_ref() {
-                    acc.sub(old_digest);
+                if let Some(old) = slot.committed_digest.as_ref() {
+                    acc.sub(old);
                 }
-                let new_digest = if let Some((id, record)) = slot.entry.as_ref() {
-                    let digest = hash_journal_entry(id, record)
+                let new_digest = slot.entry.as_ref().map(|(id, rec)| {
+                    let d = hash_journal_entry(id, rec)
                         .expect("journal entry postcard serialization failed");
-                    acc.add(&digest);
-                    Some(digest)
-                } else {
-                    None
-                };
+                    acc.add(&d);
+                    d
+                });
                 slot_digests.push((idx, new_digest));
             }
             let mut ledger = self.ledger.clone();
-            let kind = self.pending_kind.unwrap_or("journal.set");
-            ledger.append(kind, acc.state_hash());
+            ledger.append(self.pending_kind.unwrap_or("journal.set"), acc.state_hash());
             CommittedSnapshot {
                 acc,
                 ledger,
@@ -632,8 +605,8 @@ impl Journal {
     }
 
     fn append_ledger_state(&mut self, kind: &'static str) {
-        let payload_hash = self.acc.state_hash();
-        self.ledger.append(kind, payload_hash);
+        let h = self.acc.state_hash();
+        self.ledger.append(kind, h);
     }
 
     /// Flush any pending dirty slot mutations into the incremental `LtHash16` accumulator
@@ -643,90 +616,59 @@ impl Journal {
         if !self.is_dirty() {
             return;
         }
-        for old_digest in self.pending_removals.drain(..) {
-            self.acc.sub(&old_digest);
+        for old in self.pending_removals.drain(..) {
+            self.acc.sub(&old);
         }
         for idx in self.dirty_slots.drain(..) {
-            let slot = &mut self.slots[idx];
-            slot.dirty = false;
-            if let Some(old_digest) = slot.committed_digest.take() {
-                self.acc.sub(&old_digest);
-            }
-            if let Some((id, record)) = slot.entry.as_ref() {
-                let new_digest = hash_journal_entry(id, record)
-                    .expect("journal entry postcard serialization failed");
-                self.acc.add(&new_digest);
-                slot.committed_digest = Some(new_digest);
-            }
+            rehash_slot(&mut self.acc, &mut self.slots[idx]);
         }
         let kind = self.pending_kind.take().unwrap_or("journal.set");
         self.append_ledger_state(kind);
     }
 
-    /// Borrow the verifiable BLAKE3 hash-chain ledger recording journal transitions.
     #[inline]
     pub fn ledger(&self) -> &IntegrityLedger {
-        match self.materialize_committed() {
-            Some(snapshot) => &snapshot.ledger,
-            None => &self.ledger,
-        }
+        self.materialize_committed()
+            .map_or(&self.ledger, |s| &s.ledger)
     }
 
-    /// Return the current BLAKE3 head digest of the journal's integrity ledger in O(1) time
-    /// once clean (or after flushing any pending dirty slots).
     #[inline]
     pub fn ledger_head(&self) -> Blake3Hash {
         self.ledger().head()
     }
 
-    /// Borrow all journal entries in insertion order.
     #[inline]
     pub fn entries(&self) -> JournalEntries<'_> {
         JournalEntries { journal: self }
     }
 
-    /// Consume the journal and return its insertion-ordered entries.
     #[inline]
     pub fn into_entries(mut self) -> Vec<(String, JournalRecord)> {
-        self.take_entries()
-    }
-
-    /// Verify the journal's incremental `LtHash16` accumulator against the integrity ledger head
-    /// in O(1) time once clean (flushing any pending dirty slots first) without re-hashing
-    /// historical ledger entries or re-serializing clean live entries.
-    pub fn verify_head(&self) -> Result<(), IntegrityError> {
-        let (acc, ledger) = match self.materialize_committed() {
-            Some(snapshot) => (&snapshot.acc, &snapshot.ledger),
-            None => (&self.acc, &self.ledger),
-        };
-        match ledger.head_entry() {
-            None => {
-                if self.len > 0 || acc.count > 0 {
-                    return Err(IntegrityError::Serialization(
-                        "non-empty journal has empty integrity ledger".to_string(),
-                    ));
-                }
-            }
-            Some(head) => {
-                let actual = acc.state_hash();
-                if actual != head.payload_hash || acc.count != self.len as u64 {
-                    let reported = if actual == head.payload_hash {
-                        Blake3Hash::ZERO
-                    } else {
-                        actual
-                    };
-                    return Err(IntegrityError::DigestMismatch {
-                        label: "journal entries".to_string(),
-                        expected: head.payload_hash,
-                        actual: reported,
-                    });
-                }
+        self.adopt_committed_cache();
+        let mut out = Vec::with_capacity(self.len);
+        let mut cursor = self.head;
+        while let Some(idx) = cursor {
+            let Some(slot) = self.slots.get_mut(idx) else {
+                break;
+            };
+            cursor = slot.next;
+            if let Some(pair) = slot.entry.take() {
+                out.push(pair);
             }
         }
-        Ok(())
+        out
     }
 
-    /// Verify the journal's BLAKE3 hash-chain ledger and canonical entries state digest in O(n) time.
+    /// Verify the journal's incremental `LtHash16` accumulator against the integrity ledger head in O(1).
+    pub fn verify_head(&self) -> Result<(), IntegrityError> {
+        let (acc, ledger) = match self.materialize_committed() {
+            Some(s) => (&s.acc, &s.ledger),
+            None => (&self.acc, &self.ledger),
+        };
+        check_ledger_state(acc, ledger, self.len > 0, acc.count != self.len as u64)
+    }
+
+    /// Verify the journal's BLAKE3 hash-chain ledger and canonical entries state digest in O(n).
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         verify_journal_entries(
             self.entries().iter().map(|(k, v)| (k.as_str(), v)),
@@ -734,16 +676,13 @@ impl Journal {
         )
     }
 
-    /// Serialize this journal (including its BLAKE3 hash-chain ledger) to binary `postcard`.
     pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
-        postcard::to_allocvec(self).map_err(|err| IntegrityError::Serialization(err.to_string()))
+        postcard::to_allocvec(self).map_err(|e| IntegrityError::Serialization(e.to_string()))
     }
 
-    /// Deserialize a journal from binary `postcard` bytes, rejecting trailing bytes or
-    /// any tampered/broken BLAKE3 hash chain or state digest mismatch.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
         let (wire, trailing): (JournalWire, &[u8]) = postcard::take_from_bytes(bytes)
-            .map_err(|err| IntegrityError::Serialization(err.to_string()))?;
+            .map_err(|e| IntegrityError::Serialization(e.to_string()))?;
         if !trailing.is_empty() {
             return Err(IntegrityError::Serialization(
                 "unexpected trailing bytes after journal".to_string(),
@@ -754,10 +693,10 @@ impl Journal {
 
     #[inline]
     pub fn get(&self, id: &str) -> Option<&JournalRecord> {
-        let &slot_idx = self.index.get(id)?;
         self.slots
-            .get(slot_idx)
-            .and_then(|slot| slot.entry.as_ref())
+            .get(*self.index.get(id)?)?
+            .entry
+            .as_ref()
             .map(|(_, v)| v)
     }
 
@@ -773,32 +712,26 @@ impl Journal {
             self.mark_slot_dirty(slot_idx);
         } else {
             let prev = self.tail;
+            let new_slot = |dirty| JournalSlot {
+                entry: Some((id.clone(), record)),
+                committed_digest: None,
+                dirty,
+                field_index: None,
+                prev,
+                next: None,
+            };
             let slot_idx = if let Some(free_idx) = self.free_head {
                 self.free_head = self.slots[free_idx].next;
                 let was_dirty = self.slots[free_idx].dirty;
-                self.slots[free_idx] = JournalSlot {
-                    entry: Some((id.clone(), record)),
-                    committed_digest: None,
-                    dirty: was_dirty,
-                    field_index: None,
-                    prev,
-                    next: None,
-                };
+                self.slots[free_idx] = new_slot(was_dirty);
                 free_idx
             } else {
                 let idx = self.slots.len();
-                self.slots.push(JournalSlot {
-                    entry: Some((id.clone(), record)),
-                    committed_digest: None,
-                    dirty: false,
-                    field_index: None,
-                    prev,
-                    next: None,
-                });
+                self.slots.push(new_slot(false));
                 idx
             };
-            if let Some(prev_idx) = prev {
-                self.slots[prev_idx].next = Some(slot_idx);
+            if let Some(p) = prev {
+                self.slots[p].next = Some(slot_idx);
             } else {
                 self.head = Some(slot_idx);
             }
@@ -810,104 +743,66 @@ impl Journal {
         self.pending_kind = Some("journal.set");
     }
 
-    /// Merge `record` into the existing slot for `id` in place (or insert/delete as needed),
-    /// preserving exact [`merge_records`] semantics while maintaining an optional per-slot
-    /// field index once `changes.len() > 8` for O(1) amortized incremental updates.
+    /// Merge `record` into the existing slot for `id` in place (or insert/delete as needed).
     pub fn merge(&mut self, id: &str, record: JournalRecord) {
         self.adopt_committed_cache();
         let Some(&slot_idx) = self.index.get(id) else {
             self.set(id.to_string(), record);
             return;
         };
-        let should_delete = {
-            let slot = &mut self.slots[slot_idx];
-            let Some((_, existing)) = slot.entry.as_mut() else {
-                self.set(id.to_string(), record);
-                return;
-            };
-            match (existing, record) {
-                (JournalRecord::Upsert { created: true, .. }, JournalRecord::Remove) => true,
-                (existing_rec, JournalRecord::Remove) => {
-                    *existing_rec = JournalRecord::Remove;
-                    slot.field_index = None;
-                    false
+        let slot = &mut self.slots[slot_idx];
+        let Some((_, existing)) = slot.entry.as_mut() else {
+            self.set(id.to_string(), record);
+            return;
+        };
+        let should_delete = match (existing, record) {
+            (JournalRecord::Upsert { created: true, .. }, JournalRecord::Remove) => true,
+            (existing_rec, JournalRecord::Remove) => {
+                *existing_rec = JournalRecord::Remove;
+                slot.field_index = None;
+                false
+            }
+            (
+                existing_rec @ JournalRecord::Remove,
+                JournalRecord::Upsert {
+                    parent,
+                    position,
+                    changes,
+                    ..
+                },
+            ) => {
+                *existing_rec = JournalRecord::Upsert {
+                    created: false,
+                    parent,
+                    position,
+                    changes,
+                };
+                slot.field_index = None;
+                false
+            }
+            (
+                JournalRecord::Upsert {
+                    parent: op,
+                    position: opos,
+                    changes: oc,
+                    ..
+                },
+                JournalRecord::Upsert {
+                    parent: np,
+                    position: npos,
+                    changes: nc,
+                    ..
+                },
+            ) => {
+                let relocated = np != ParentTarget::Unchanged;
+                if relocated {
+                    *op = np;
                 }
-                (
-                    existing_rec @ JournalRecord::Remove,
-                    JournalRecord::Upsert {
-                        parent,
-                        position,
-                        changes,
-                        ..
-                    },
-                ) => {
-                    *existing_rec = JournalRecord::Upsert {
-                        created: false,
-                        parent,
-                        position,
-                        changes,
-                    };
-                    slot.field_index = None;
-                    false
+                if relocated || npos.is_some() {
+                    *opos = npos;
                 }
-                (
-                    JournalRecord::Upsert {
-                        parent: older_parent,
-                        position: older_position,
-                        changes: older_changes,
-                        ..
-                    },
-                    JournalRecord::Upsert {
-                        parent: newer_parent,
-                        position: newer_position,
-                        changes: newer_changes,
-                        ..
-                    },
-                ) => {
-                    let relocated = newer_parent != ParentTarget::Unchanged;
-                    if relocated {
-                        *older_parent = newer_parent;
-                    }
-                    if relocated || newer_position.is_some() {
-                        *older_position = newer_position;
-                    }
-                    if older_changes.is_empty() {
-                        *older_changes = newer_changes;
-                        slot.field_index = None;
-                    } else if slot.field_index.is_none()
-                        && older_changes.len() <= 8
-                        && newer_changes.len() <= 8
-                    {
-                        for (k, v) in newer_changes {
-                            if let Some((_, existing_val)) =
-                                older_changes.iter_mut().find(|(ek, _)| ek == &k)
-                            {
-                                *existing_val = v;
-                            } else {
-                                older_changes.push((k, v));
-                            }
-                        }
-                    } else {
-                        let idx_map = slot.field_index.get_or_insert_with(|| {
-                            let mut map =
-                                HashMap::with_capacity(older_changes.len() + newer_changes.len());
-                            for (pos, (k, _)) in older_changes.iter().enumerate() {
-                                map.entry(k.clone()).or_insert(pos);
-                            }
-                            map
-                        });
-                        for (k, v) in newer_changes {
-                            if let Some(&pos) = idx_map.get(&k) {
-                                older_changes[pos].1 = v;
-                            } else {
-                                let pos = older_changes.len();
-                                idx_map.insert(k.clone(), pos);
-                                older_changes.push((k, v));
-                            }
-                        }
-                    }
-                    false
-                }
+                merge_upsert_changes(oc, nc, Some(&mut slot.field_index));
+                false
             }
         };
         if should_delete {
@@ -923,25 +818,7 @@ impl Journal {
         let Some(slot_idx) = self.index.remove(id) else {
             return false;
         };
-        let (prev, next, committed_digest) = {
-            let slot = &mut self.slots[slot_idx];
-            slot.entry = None;
-            slot.field_index = None;
-            (slot.prev, slot.next, slot.committed_digest.take())
-        };
-        match prev {
-            Some(prev_idx) => self.slots[prev_idx].next = next,
-            None => self.head = next,
-        }
-        match next {
-            Some(next_idx) => self.slots[next_idx].prev = prev,
-            None => self.tail = prev,
-        }
-        self.slots[slot_idx].prev = None;
-        self.slots[slot_idx].next = self.free_head;
-        self.free_head = Some(slot_idx);
-        self.len -= 1;
-        if let Some(digest) = committed_digest {
+        if let (_, Some(digest)) = self.unlink_slot(slot_idx, false) {
             self.pending_removals.push(digest);
         }
         self.pending_kind = Some("journal.delete");
@@ -962,7 +839,6 @@ impl Journal {
 /// Borrowed flattened view of an entry in a tree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlatEntryRef<'a> {
-    /// The id of the parent group, or `None` for the root list.
     pub parent: Option<&'a str>,
     pub position: usize,
     pub options: &'a ConfigValue,
@@ -975,7 +851,6 @@ pub fn flatten_ref<'a>(data: &'a [ConfigValue]) -> HashMap<&'a str, FlatEntryRef
     result
 }
 
-/// Recursively index every entry in `data` by borrowed id into `result` without cloning nodes.
 pub fn flatten_ref_into<'a>(
     data: &'a [ConfigValue],
     parent: Option<&'a str>,
@@ -1006,7 +881,6 @@ pub fn flatten_ref_into<'a>(
 /// Flattened snapshot of an entry in a tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlatEntry {
-    /// The id of the parent group, or `None` for the root list.
     pub parent: Option<String>,
     pub position: usize,
     pub options: ConfigValue,
@@ -1024,25 +898,15 @@ pub fn flatten_into(
     parent: Option<&str>,
     result: &mut HashMap<String, FlatEntry>,
 ) {
-    for (position, options) in data.iter().enumerate() {
-        let (id, children) = options.spec_id_and_group_members();
-        if let Some(entry_id) = id {
-            if result.capacity() == 0 {
-                result.reserve(data.len() - position);
-            }
-            result.insert(
-                entry_id.to_owned(),
-                FlatEntry {
-                    parent: parent.map(str::to_owned),
-                    position,
-                    options: options.clone(),
-                },
-            );
-        }
-        if let Some(children) = children {
-            result.reserve(children.len());
-            flatten_into(children, id, result);
-        }
+    for (id, entry) in flatten_ref(data) {
+        result.insert(
+            id.to_owned(),
+            FlatEntry {
+                parent: entry.parent.or(parent).map(str::to_owned),
+                position: entry.position,
+                options: entry.options.clone(),
+            },
+        );
     }
 }
 
@@ -1080,10 +944,9 @@ fn detach_in_list(
 ) -> Option<(ConfigValue, Option<String>, usize)> {
     for idx in 0..list.len() {
         if list[idx].spec_id() == Some(id) {
-            let removed = list.remove(idx);
-            return Some((removed, parent.map(|s| s.to_string()), idx));
+            return Some((list.remove(idx), parent.map(str::to_string), idx));
         }
-        let child_parent = list[idx].spec_id().map(|s| s.to_string());
+        let child_parent = list[idx].spec_id().map(str::to_string);
         if let Some(children) = list[idx].group_members_mut()
             && let Some(found) = detach_in_list(children, id, child_parent.as_deref())
         {
@@ -1101,9 +964,9 @@ pub fn find_entry_mut<'a>(
 ) -> Option<(&'a mut ConfigValue, Option<String>)> {
     for item in list.iter_mut() {
         if item.spec_id() == Some(id) {
-            return Some((item, parent.map(|s| s.to_string())));
+            return Some((item, parent.map(str::to_string)));
         }
-        let child_parent = item.spec_id().map(|s| s.to_string());
+        let child_parent = item.spec_id().map(str::to_string);
         if let Some(children) = item.group_members_mut()
             && let Some(found) = find_entry_mut(children, id, child_parent.as_deref())
         {
@@ -1118,51 +981,35 @@ pub fn find_group_members_mut<'a>(
     list: &'a mut [ConfigValue],
     group_id: &str,
 ) -> Option<&'a mut Vec<ConfigValue>> {
-    for item in list.iter_mut() {
-        if item.spec_id() == Some(group_id) {
-            return item.group_members_mut();
-        }
-        if let Some(children) = item.group_members_mut()
-            && let Some(found) = find_group_members_mut(children, group_id)
-        {
-            return Some(found);
-        }
-    }
-    None
+    find_entry_mut(list, group_id, None)?.0.group_members_mut()
 }
 
-/// Insert `options` under `parent` (a group id, or `None` for the root list)
-/// at `position`, clamped to the length of the list. Returns `false` when
-/// `parent` does not exist or is not a group.
+/// Insert `options` under `parent` at `position`, clamped to the length of the list.
 pub fn place(
     data: &mut Vec<ConfigValue>,
     options: ConfigValue,
     parent: Option<&str>,
     position: Option<usize>,
 ) -> bool {
-    let target_list = match parent {
+    let target = match parent {
         None => data,
-        Some(group_id) => match find_group_members_mut(data, group_id) {
+        Some(gid) => match find_group_members_mut(data, gid) {
             Some(list) => list,
             None => return false,
         },
     };
-    let pos = position.map_or(target_list.len(), |p| p.min(target_list.len()));
-    target_list.insert(pos, options);
+    let pos = position.map_or(target.len(), |p| p.min(target.len()));
+    target.insert(pos, options);
     true
 }
 
-/// Location of a tree node identified by its `spec_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeLoc {
-    /// Parent group id, or `None` for the root list.
     parent: Option<String>,
-    /// Index within the parent list.
     pos: usize,
 }
 
-/// Single-pass index mapping each `spec_id` to its parent group id and child position,
-/// enabling O(depth) lookups, updates, removals, and transfers without full-tree DFS scans.
+/// Single-pass index mapping each `spec_id` to its parent group id and child position.
 #[derive(Debug, Clone, Default)]
 pub struct TreeIndex {
     nodes: HashMap<String, NodeLoc>,
@@ -1199,7 +1046,6 @@ impl TreeIndex {
         index
     }
 
-    /// Clear all indexed nodes while retaining `HashMap` capacity and resetting unindexed-group tracking.
     #[inline]
     pub fn clear(&mut self) {
         self.nodes.clear();
@@ -1248,31 +1094,21 @@ impl TreeIndex {
 
     /// Walk up the indexed parent chain for `id` and return `(root_id, root_pos)`.
     pub fn root_ancestor(&self, id: &str) -> Option<(String, usize)> {
-        let mut current = id;
-        let max_depth = self.nodes.len();
-        let mut steps = 0usize;
-        while let Some(loc) = self.nodes.get(current) {
-            steps += 1;
-            if steps > max_depth {
-                return None;
-            }
+        let (mut current, max_depth) = (id, self.nodes.len());
+        for _ in 0..max_depth {
+            let loc = self.nodes.get(current)?;
             match loc.parent.as_deref() {
-                Some(parent_id) => current = parent_id,
+                Some(p) => current = p,
                 None => return Some((current.to_owned(), loc.pos)),
             }
         }
         None
     }
 
-    /// Return the root-list position of `root_id` if it is a top-level entry within `entries_len`.
     #[inline]
     pub fn root_pos(&self, root_id: &str, entries_len: usize) -> Option<usize> {
         let loc = self.nodes.get(root_id)?;
-        if loc.parent.is_none() && loc.pos < entries_len {
-            Some(loc.pos)
-        } else {
-            None
-        }
+        (loc.parent.is_none() && loc.pos < entries_len).then_some(loc.pos)
     }
 
     #[inline]
@@ -1298,8 +1134,10 @@ impl TreeIndex {
 
     #[inline]
     pub(crate) fn remove_node(&mut self, id: &str, parent: Option<&str>) {
-        if let Some(loc) = self.nodes.get(id)
-            && loc.parent.as_deref() == parent
+        if self
+            .nodes
+            .get(id)
+            .is_some_and(|loc| loc.parent.as_deref() == parent)
         {
             self.nodes.remove(id);
         }
@@ -1347,19 +1185,18 @@ impl TreeIndex {
     }
 
     fn path_to(&self, id: &str) -> Option<Vec<usize>> {
-        let mut rev_path = Vec::with_capacity(4);
-        let mut current = id;
-        let max_depth = self.nodes.len();
+        let mut rev = Vec::with_capacity(4);
+        let (mut current, max_depth) = (id, self.nodes.len());
         while let Some(loc) = self.nodes.get(current) {
-            rev_path.push(loc.pos);
-            if rev_path.len() > max_depth {
+            rev.push(loc.pos);
+            if rev.len() > max_depth {
                 return None;
             }
             match loc.parent.as_deref() {
-                Some(parent_id) => current = parent_id,
+                Some(p) => current = p,
                 None => {
-                    rev_path.reverse();
-                    return Some(rev_path);
+                    rev.reverse();
+                    return Some(rev);
                 }
             }
         }
@@ -1381,31 +1218,26 @@ impl TreeIndex {
         if let Some(loc) = self.nodes.get(id)
             && loc.parent.is_none()
         {
-            if let Some(item) = data.get(loc.pos)
-                && item.spec_id() == Some(id)
-            {
+            if let Some(item) = data.get(loc.pos).filter(|v| v.spec_id() == Some(id)) {
                 return Some(item);
             }
-            return if self.has_unindexed_groups {
-                find_entry_ref(data, id)
-            } else {
-                None
-            };
+            return self
+                .has_unindexed_groups
+                .then(|| find_entry_ref(data, id))
+                .flatten();
         }
         if let Some(path) = self.path_to(id) {
             let mut list = data;
             for &idx in &path[..path.len() - 1] {
                 list = list.get(idx)?.group_members()?;
             }
-            let item = list.get(*path.last()?)?;
-            if item.spec_id() == Some(id) {
+            if let Some(item) = list.get(*path.last()?).filter(|v| v.spec_id() == Some(id)) {
                 return Some(item);
             }
         }
-        if self.has_unindexed_groups {
-            return find_entry_ref(data, id);
-        }
-        None
+        self.has_unindexed_groups
+            .then(|| find_entry_ref(data, id))
+            .flatten()
     }
 
     pub fn get_entry_mut<'a>(
@@ -1416,21 +1248,20 @@ impl TreeIndex {
         if let Some(loc) = self.nodes.get(id)
             && loc.parent.is_none()
         {
-            let item = data.get_mut(loc.pos)?;
-            return (item.spec_id() == Some(id)).then_some(item);
+            return data.get_mut(loc.pos).filter(|v| v.spec_id() == Some(id));
         }
         if let Some(path) = self.path_to(id) {
             let mut list = data;
             for &idx in &path[..path.len() - 1] {
                 list = list.get_mut(idx)?.group_members_mut()?.as_mut_slice();
             }
-            let item = list.get_mut(*path.last()?)?;
-            return (item.spec_id() == Some(id)).then_some(item);
+            return list
+                .get_mut(*path.last()?)
+                .filter(|v| v.spec_id() == Some(id));
         }
-        if self.has_unindexed_groups {
-            return find_entry_mut(data, id, None).map(|(entry, _)| entry);
-        }
-        None
+        self.has_unindexed_groups
+            .then(|| find_entry_mut(data, id, None).map(|(e, _)| e))
+            .flatten()
     }
 
     pub fn get_group_members_mut<'a>(
@@ -1448,8 +1279,8 @@ impl TreeIndex {
         start_pos: usize,
     ) {
         for (offset, sib) in siblings.iter().enumerate() {
-            if let Some(sib_id) = sib.spec_id()
-                && let Some(loc) = self.nodes.get_mut(sib_id)
+            if let Some(sid) = sib.spec_id()
+                && let Some(loc) = self.nodes.get_mut(sid)
                 && loc.parent.as_deref() == parent
             {
                 loc.pos = start_pos + offset;
@@ -1463,22 +1294,18 @@ impl TreeIndex {
         parent: Option<&str>,
         dead_indices: Vec<usize>,
     ) {
-        if dead_indices.is_empty() {
-            return;
-        }
-        let target_list = match parent {
+        let target = match parent {
             None => data,
-            Some(group_id) => match self.get_group_members_mut(data, group_id) {
+            Some(gid) => match self.get_group_members_mut(data, gid) {
                 Some(list) => list,
                 None => return,
             },
         };
-        let len = target_list.len();
-        let mut is_dead = vec![false; len];
+        let mut is_dead = vec![false; target.len()];
         let mut any_dead = false;
         for idx in dead_indices {
-            if idx < len {
-                is_dead[idx] = true;
+            if let Some(slot) = is_dead.get_mut(idx) {
+                *slot = true;
                 any_dead = true;
             }
         }
@@ -1491,67 +1318,80 @@ impl TreeIndex {
                 continue;
             }
             if write != read {
-                target_list.swap(write, read);
+                target.swap(write, read);
             }
-            if let Some(sib_id) = target_list[write].spec_id()
-                && let Some(loc) = self.nodes.get_mut(sib_id)
+            if let Some(sid) = target[write].spec_id()
+                && let Some(loc) = self.nodes.get_mut(sid)
                 && loc.parent.as_deref() == parent
             {
                 loc.pos = write;
             }
             write += 1;
         }
-        target_list.truncate(write);
+        target.truncate(write);
     }
 
-    /// Compact deferred tombstones for a single parent list in O(L) time.
     pub(crate) fn compact_parent(&mut self, data: &mut Vec<ConfigValue>, parent: Option<&str>) {
-        if self.tombstones.is_empty() {
-            return;
-        }
-        let key = parent.map(str::to_string);
-        if let Some(dead_indices) = self.tombstones.remove(&key) {
-            self.compact_list(data, parent, dead_indices);
+        if !self.tombstones.is_empty()
+            && let Some(dead) = self.tombstones.remove(&parent.map(str::to_string))
+        {
+            self.compact_list(data, parent, dead);
         }
     }
 
-    /// Compact all deferred tombstones across all parent lists in a single O(N) pass.
     #[doc(hidden)]
     pub fn compact(&mut self, data: &mut Vec<ConfigValue>) {
         if self.tombstones.is_empty() {
             return;
         }
-        let pending = std::mem::take(&mut self.tombstones);
-        for (parent, dead_indices) in pending {
-            self.compact_list(data, parent.as_deref(), dead_indices);
+        for (parent, dead) in std::mem::take(&mut self.tombstones) {
+            self.compact_list(data, parent.as_deref(), dead);
         }
     }
 
-    /// Detach an entry by replacing its slot with a tombstone in O(1) without shifting
-    /// trailing siblings. Call [`Self::compact`] before reading logical positions or
-    /// exposing `data` externally.
+    fn detach_impl(
+        &mut self,
+        data: &mut Vec<ConfigValue>,
+        id: &str,
+        deferred: bool,
+    ) -> Option<(ConfigValue, Option<String>, usize)> {
+        if !deferred && self.has_tombstones() {
+            self.compact(data);
+        }
+        if let Some(path) = self.path_to(id) {
+            let parent = self.nodes.get(id)?.parent.clone();
+            let pos = *path.last()?;
+            let target = Self::navigate_list_mut(data, &path[..path.len() - 1])?;
+            if target.get(pos).and_then(|v| v.spec_id()) == Some(id) {
+                let removed = if deferred {
+                    let r = std::mem::replace(&mut target[pos], ConfigValue::Null);
+                    self.tombstones.entry(parent.clone()).or_default().push(pos);
+                    r
+                } else {
+                    let r = target.remove(pos);
+                    self.update_sibling_positions(&target[pos..], parent.as_deref(), pos);
+                    r
+                };
+                self.unindex_subtree(&removed, parent.as_deref());
+                return Some((removed, parent, pos));
+            }
+        }
+        if self.has_unindexed_groups {
+            if deferred {
+                self.compact(data);
+            }
+            return detach_in_list(data, id, None);
+        }
+        None
+    }
+
     #[doc(hidden)]
     pub fn detach_deferred(
         &mut self,
         data: &mut Vec<ConfigValue>,
         id: &str,
     ) -> Option<(ConfigValue, Option<String>, usize)> {
-        if let Some(path) = self.path_to(id) {
-            let parent = self.nodes.get(id)?.parent.clone();
-            let pos = *path.last()?;
-            let target_list = Self::navigate_list_mut(data, &path[..path.len() - 1])?;
-            if target_list.get(pos).and_then(|v| v.spec_id()) == Some(id) {
-                let removed = std::mem::replace(&mut target_list[pos], ConfigValue::Null);
-                self.tombstones.entry(parent.clone()).or_default().push(pos);
-                self.unindex_subtree(&removed, parent.as_deref());
-                return Some((removed, parent, pos));
-            }
-        }
-        if self.has_unindexed_groups {
-            self.compact(data);
-            return detach_in_list(data, id, None);
-        }
-        None
+        self.detach_impl(data, id, true)
     }
 
     pub fn detach(
@@ -1559,24 +1399,7 @@ impl TreeIndex {
         data: &mut Vec<ConfigValue>,
         id: &str,
     ) -> Option<(ConfigValue, Option<String>, usize)> {
-        if self.has_tombstones() {
-            self.compact(data);
-        }
-        if let Some(path) = self.path_to(id) {
-            let parent = self.nodes.get(id)?.parent.clone();
-            let pos = *path.last()?;
-            let target_list = Self::navigate_list_mut(data, &path[..path.len() - 1])?;
-            if target_list.get(pos).and_then(|v| v.spec_id()) == Some(id) {
-                let removed = target_list.remove(pos);
-                self.update_sibling_positions(&target_list[pos..], parent.as_deref(), pos);
-                self.unindex_subtree(&removed, parent.as_deref());
-                return Some((removed, parent, pos));
-            }
-        }
-        if self.has_unindexed_groups {
-            return detach_in_list(data, id, None);
-        }
-        None
+        self.detach_impl(data, id, false)
     }
 
     pub fn place(
@@ -1589,19 +1412,19 @@ impl TreeIndex {
         if position.is_some() && self.has_tombstones_in(parent) {
             self.compact_parent(data, parent);
         }
-        let target_list = match parent {
+        let target = match parent {
             None => data,
-            Some(group_id) => match self.get_group_members_mut(data, group_id) {
+            Some(gid) => match self.get_group_members_mut(data, gid) {
                 Some(list) => list,
                 None => return Err(options),
             },
         };
-        let pos = position.map_or(target_list.len(), |p| p.min(target_list.len()));
-        target_list.insert(pos, options);
-        if pos + 1 < target_list.len() {
-            self.update_sibling_positions(&target_list[pos + 1..], parent, pos + 1);
+        let pos = position.map_or(target.len(), |p| p.min(target.len()));
+        target.insert(pos, options);
+        if pos + 1 < target.len() {
+            self.update_sibling_positions(&target[pos + 1..], parent, pos + 1);
         }
-        self.index_subtree(&target_list[pos], parent, pos);
+        self.index_subtree(&target[pos], parent, pos);
         Ok(pos)
     }
 }
@@ -1616,24 +1439,23 @@ pub struct Conflict {
 /// The changed keys of `options` relative to `legacy`, excluding `id`.
 pub fn diff_options(legacy: &ConfigValue, options: &ConfigValue) -> Vec<(String, ChangeValue)> {
     let mut changes = Vec::new();
-    if let Some(legacy_entries) = legacy.as_object_ref() {
-        for (k, old_val) in legacy_entries {
+    if let Some(entries) = legacy.as_object_ref() {
+        for (k, old_v) in entries {
             if k == "id" {
                 continue;
             }
             match options.get(k) {
-                Some(new_val) if deep_equal(old_val, new_val) => {}
-                Some(new_val) => changes.push((k.clone(), ChangeValue::Set(new_val.clone()))),
+                Some(new_v) if deep_equal(old_v, new_v) => {}
+                Some(new_v) => changes.push((k.clone(), ChangeValue::Set(new_v.clone()))),
                 None => changes.push((k.clone(), ChangeValue::Delete)),
             }
         }
     }
-    if let Some(option_entries) = options.as_object_ref() {
-        for (k, new_val) in option_entries {
-            if k == "id" || legacy.has_field(k) {
-                continue;
+    if let Some(entries) = options.as_object_ref() {
+        for (k, new_v) in entries {
+            if k != "id" && !legacy.has_field(k) {
+                changes.push((k.clone(), ChangeValue::Set(new_v.clone())));
             }
-            changes.push((k.clone(), ChangeValue::Set(new_val.clone())));
         }
     }
     changes
@@ -1663,58 +1485,29 @@ pub fn merge_records(older: Option<JournalRecord>, newer: JournalRecord) -> Opti
         }),
         (
             JournalRecord::Upsert {
-                created: older_created,
-                parent: older_parent,
-                position: older_position,
-                changes: mut older_changes,
+                created,
+                parent: op,
+                position: opos,
+                changes: mut oc,
             },
             JournalRecord::Upsert {
-                parent: newer_parent,
-                position: newer_position,
-                changes: newer_changes,
+                parent: np,
+                position: npos,
+                changes: nc,
                 ..
             },
         ) => {
-            let relocated = newer_parent != ParentTarget::Unchanged;
-            if older_changes.is_empty() {
-                older_changes = newer_changes;
-            } else if older_changes.len() <= 8 && newer_changes.len() <= 8 {
-                for (k, v) in newer_changes {
-                    if let Some((_, existing)) = older_changes.iter_mut().find(|(ek, _)| ek == &k) {
-                        *existing = v;
-                    } else {
-                        older_changes.push((k, v));
-                    }
-                }
-            } else {
-                let mut index: HashMap<String, usize> =
-                    HashMap::with_capacity(older_changes.len() + newer_changes.len());
-                for (pos, (k, _)) in older_changes.iter().enumerate() {
-                    index.entry(k.clone()).or_insert(pos);
-                }
-                for (k, v) in newer_changes {
-                    if let Some(&pos) = index.get(&k) {
-                        older_changes[pos].1 = v;
-                    } else {
-                        let pos = older_changes.len();
-                        index.insert(k.clone(), pos);
-                        older_changes.push((k, v));
-                    }
-                }
-            }
+            let relocated = np != ParentTarget::Unchanged;
+            merge_upsert_changes(&mut oc, nc, None);
             Some(JournalRecord::Upsert {
-                created: older_created,
-                parent: if relocated {
-                    newer_parent
+                created,
+                parent: if relocated { np } else { op },
+                position: if relocated || npos.is_some() {
+                    npos
                 } else {
-                    older_parent
+                    opos
                 },
-                position: if relocated || newer_position.is_some() {
-                    newer_position
-                } else {
-                    older_position
-                },
-                changes: older_changes,
+                changes: oc,
             })
         }
     }
@@ -1726,10 +1519,11 @@ pub fn merge_journal(journal: &mut Journal, id: &str, record: JournalRecord) {
 }
 
 /// Apply key changes to `options`, respecting an optional key filter.
-pub fn apply_changes<F>(options: &mut ConfigValue, changes: &[(String, ChangeValue)], mut filter: F)
-where
-    F: FnMut(&str) -> bool,
-{
+pub fn apply_changes<F: FnMut(&str) -> bool>(
+    options: &mut ConfigValue,
+    changes: &[(String, ChangeValue)],
+    mut filter: F,
+) {
     for (key, value) in changes {
         if !filter(key) {
             continue;
@@ -1746,18 +1540,13 @@ where
 }
 
 /// Overlay a journal onto `data` in place, returning any warnings emitted.
-/// `filter(id, key)` restricts which changes apply; `key` is `None` when asking
-/// about the entry as a whole (creation, removal, transfer).
-pub fn apply_journal<F>(
+pub fn apply_journal<F: FnMut(&str, Option<&str>) -> bool>(
     data: &mut Vec<ConfigValue>,
     journal: &Journal,
     mut filter: F,
-) -> Vec<DiagnosticWarning>
-where
-    F: FnMut(&str, Option<&str>) -> bool,
-{
+) -> Vec<DiagnosticWarning> {
     let mut warnings = Vec::new();
-    let mut tree_index = TreeIndex::build(data);
+    let mut idx = TreeIndex::build(data);
 
     for (id, record) in journal.entries() {
         if !filter(id, None) {
@@ -1765,7 +1554,7 @@ where
         }
         match record {
             JournalRecord::Remove => {
-                tree_index.detach_deferred(data, id);
+                idx.detach_deferred(data, id);
             }
             JournalRecord::Upsert {
                 parent,
@@ -1773,70 +1562,57 @@ where
                 changes,
                 ..
             } => {
-                let current_parent = tree_index.parent_of(id).map(|p| p.map(str::to_string));
-                let entry_opt = if current_parent.is_some() {
-                    let may_change_members =
-                        changes.iter().any(|(k, _)| k == "config" || k == "name");
-                    if may_change_members && tree_index.has_tombstones_in(Some(id)) {
-                        tree_index.compact_parent(data, Some(id));
+                let may_change_members = changes.iter().any(|(k, _)| k == "config" || k == "name");
+                let cur_parent = idx.parent_of(id).map(|p| p.map(str::to_string));
+                let entry_opt = if cur_parent.is_some() {
+                    if may_change_members && idx.has_tombstones_in(Some(id)) {
+                        idx.compact_parent(data, Some(id));
                     }
-                    tree_index
-                        .get_entry_mut(data, id)
-                        .map(|entry| (entry, current_parent.flatten()))
-                } else if tree_index.has_unindexed_groups() {
-                    if tree_index.has_tombstones() {
-                        tree_index.compact(data);
-                    }
+                    idx.get_entry_mut(data, id)
+                        .map(|e| (e, cur_parent.flatten()))
+                } else if idx.has_unindexed_groups() {
+                    idx.compact(data);
                     find_entry_mut(data, id, None)
                 } else {
                     None
                 };
 
                 if let Some((entry, current_parent)) = entry_opt {
-                    let may_change_members =
-                        changes.iter().any(|(k, _)| k == "config" || k == "name");
-                    if may_change_members && let Some(old_children) = entry.group_members() {
-                        tree_index.unindex_list(old_children, Some(id));
+                    if may_change_members && let Some(old) = entry.group_members() {
+                        idx.unindex_list(old, Some(id));
                     }
-                    apply_changes(entry, changes, |key| filter(id, Some(key)));
-                    if may_change_members && let Some(new_children) = entry.group_members() {
-                        tree_index.index_list(new_children, Some(id));
+                    apply_changes(entry, changes, |k| filter(id, Some(k)));
+                    if may_change_members && let Some(new) = entry.group_members() {
+                        idx.index_list(new, Some(id));
                     }
                     let target_parent = parent.as_option().unwrap_or(current_parent.as_deref());
                     let parent_changed = current_parent.as_deref() != target_parent;
-                    if (parent_changed || position.is_some()) && tree_index.has_tombstones() {
-                        tree_index.compact(data);
+                    if (parent_changed || position.is_some()) && idx.has_tombstones() {
+                        idx.compact(data);
                     }
-                    let position_changed = matches!(
-                        (*position, tree_index.position_of(id)),
-                        (Some(pos), Some(cur)) if pos != cur
-                    );
-                    if (parent_changed || position_changed)
-                        && let Some((detached, old_parent, old_pos)) = tree_index.detach(data, id)
-                        && let Err(detached) =
-                            tree_index.place(data, detached, target_parent, *position)
+                    let pos_changed =
+                        matches!((*position, idx.position_of(id)), (Some(p), Some(c)) if p != c);
+                    if (parent_changed || pos_changed)
+                        && let Some((detached, old_p, old_pos)) = idx.detach(data, id)
+                        && let Err(detached) = idx.place(data, detached, target_parent, *position)
                     {
                         warnings.push(DiagnosticWarning::new(
                             "cannot transfer entry %C: group %C not found",
                             vec![id.clone(), target_parent.unwrap_or("null").to_string()],
                         ));
-                        let _ =
-                            tree_index.place(data, detached, old_parent.as_deref(), Some(old_pos));
+                        let _ = idx.place(data, detached, old_p.as_deref(), Some(old_pos));
                     }
                 } else {
-                    let mut options = ConfigValue::object(vec![(
+                    let mut opts = ConfigValue::object(vec![(
                         "id".to_string(),
                         ConfigValue::String(id.clone()),
                     )]);
-                    apply_changes(&mut options, changes, |key| filter(id, Some(key)));
+                    apply_changes(&mut opts, changes, |k| filter(id, Some(k)));
                     let target_parent = match parent {
                         ParentTarget::Unchanged | ParentTarget::Root => None,
                         ParentTarget::Group(g) => Some(g.as_str()),
                     };
-                    if tree_index
-                        .place(data, options, target_parent, *position)
-                        .is_err()
-                    {
+                    if idx.place(data, opts, target_parent, *position).is_err() {
                         warnings.push(DiagnosticWarning::new(
                             "cannot place entry %C: group %C not found",
                             vec![id.clone(), target_parent.unwrap_or("null").to_string()],
@@ -1846,21 +1622,16 @@ where
             }
         }
     }
-    tree_index.compact(data);
+    idx.compact(data);
     warnings
 }
 
-/// Overlay `journal` onto `data` in place, verifying the journal's accumulator against
-/// its integrity ledger head in O(1) and appending a BLAKE3 hash-chained `"journal.apply"`
-/// transition to the ledger in O(1).
-pub fn apply_journal_with_ledger<F>(
+/// Overlay `journal` onto `data` in place, verifying the ledger head and recording `"journal.apply"`.
+pub fn apply_journal_with_ledger<F: FnMut(&str, Option<&str>) -> bool>(
     data: &mut Vec<ConfigValue>,
     journal: &mut Journal,
     filter: F,
-) -> Result<Vec<DiagnosticWarning>, IntegrityError>
-where
-    F: FnMut(&str, Option<&str>) -> bool,
-{
+) -> Result<Vec<DiagnosticWarning>, IntegrityError> {
     journal.flush();
     journal.verify_head()?;
     let warnings = apply_journal(data, journal, filter);
@@ -1875,10 +1646,10 @@ trait FlatMap {
 impl FlatMap for HashMap<String, FlatEntry> {
     #[inline]
     fn get_ref(&self, id: &str) -> Option<FlatEntryRef<'_>> {
-        self.get(id).map(|entry| FlatEntryRef {
-            parent: entry.parent.as_deref(),
-            position: entry.position,
-            options: &entry.options,
+        self.get(id).map(|e| FlatEntryRef {
+            parent: e.parent.as_deref(),
+            position: e.position,
+            options: &e.options,
         })
     }
 }
@@ -1890,18 +1661,13 @@ impl<'a> FlatMap for HashMap<&'a str, FlatEntryRef<'a>> {
     }
 }
 
-/// Three-way reconciliation of a journal against a new file state. The file
-/// wins every conflict: conflicting keys are dropped from the journal so that
-/// the tree follows the file, and each drop is reported.
-pub fn reconcile<F>(
+/// Three-way reconciliation of a journal against a new file state.
+pub fn reconcile<F: FnMut(&str, Option<&str>) -> bool>(
     journal: &mut Journal,
     base: &HashMap<String, FlatEntry>,
     theirs: &HashMap<String, FlatEntry>,
     file_owned: F,
-) -> Vec<Conflict>
-where
-    F: FnMut(&str, Option<&str>) -> bool,
-{
+) -> Vec<Conflict> {
     reconcile_impl(
         journal,
         base,
@@ -1911,17 +1677,13 @@ where
     )
 }
 
-/// Borrowed three-way reconciliation of a journal against a new file state
-/// without cloning flattened tree entries. Semantics are identical to [`reconcile`].
-pub fn reconcile_ref<'a, F>(
+/// Borrowed three-way reconciliation of a journal against a new file state.
+pub fn reconcile_ref<'a, F: FnMut(&str, Option<&str>) -> bool>(
     journal: &mut Journal,
     base: &HashMap<&'a str, FlatEntryRef<'a>>,
     theirs: &HashMap<&'a str, FlatEntryRef<'a>>,
     file_owned: F,
-) -> Vec<Conflict>
-where
-    F: FnMut(&str, Option<&str>) -> bool,
-{
+) -> Vec<Conflict> {
     reconcile_impl(
         journal,
         base,
@@ -1931,90 +1693,65 @@ where
     )
 }
 
-/// Reconcile a journal against a single unchanged base tree indexed by reference.
-///
-/// Equivalent to `reconcile_ref(journal, base, base, file_owned)` while avoiding
-/// duplicate map lookups and redundant equal-tree `deep_equal` comparisons.
 #[doc(hidden)]
-pub fn reconcile_same_base_ref<'a, F>(
+pub fn reconcile_same_base_ref<'a, F: FnMut(&str, Option<&str>) -> bool>(
     journal: &mut Journal,
     base: &HashMap<&'a str, FlatEntryRef<'a>>,
     file_owned: F,
-) -> Vec<Conflict>
-where
-    F: FnMut(&str, Option<&str>) -> bool,
-{
+) -> Vec<Conflict> {
     reconcile_impl(journal, base, base, true, file_owned)
 }
 
-fn reconcile_impl<M, F>(
+fn reconcile_impl<M: FlatMap, F: FnMut(&str, Option<&str>) -> bool>(
     journal: &mut Journal,
     base: &M,
     theirs: &M,
     same_base: bool,
     mut file_owned: F,
-) -> Vec<Conflict>
-where
-    M: FlatMap,
-    F: FnMut(&str, Option<&str>) -> bool,
-{
-    enum ReconcileOutcome {
-        Keep { changed: bool },
-        Remove,
-    }
-
+) -> Vec<Conflict> {
     let mut conflicts = Vec::new();
     journal.adopt_committed_cache();
-    for old_digest in journal.pending_removals.drain(..) {
-        journal.acc.sub(&old_digest);
+    for old in journal.pending_removals.drain(..) {
+        journal.acc.sub(&old);
     }
     journal.pending_kind = None;
 
     let mut cursor = journal.head;
     while let Some(idx) = cursor {
         let next_cursor = journal.slots[idx].next;
-
         let outcome = {
             let Some((ref id, ref mut record)) = journal.slots[idx].entry else {
                 cursor = next_cursor;
                 continue;
             };
-
             if !file_owned(id, None) {
-                ReconcileOutcome::Keep { changed: false }
+                Some(false)
             } else {
                 let (b, t) = if same_base {
-                    let entry = base.get_ref(id);
-                    (entry, entry)
+                    let e = base.get_ref(id);
+                    (e, e)
                 } else {
                     (base.get_ref(id), theirs.get_ref(id))
                 };
-
                 match record {
                     JournalRecord::Remove => match t {
-                        None => {
-                            // Already removed in file; drop from journal without conflict.
-                            ReconcileOutcome::Remove
-                        }
-                        Some(t_entry) => {
+                        None => None,
+                        Some(te)
                             if !same_base
-                                && b.is_none_or(|b_entry| {
-                                    !deep_equal(t_entry.options, b_entry.options)
-                                })
-                            {
-                                conflicts.push(Conflict {
-                                    id: id.clone(),
-                                    reason: if b.is_some() {
-                                        "modified in file, removed at runtime".to_string()
-                                    } else {
-                                        "added in file, removed at runtime".to_string()
-                                    },
-                                });
-                                ReconcileOutcome::Remove
-                            } else {
-                                ReconcileOutcome::Keep { changed: false }
-                            }
+                                && b.is_none_or(|be| !deep_equal(te.options, be.options)) =>
+                        {
+                            conflicts.push(Conflict {
+                                id: id.clone(),
+                                reason: if b.is_some() {
+                                    "modified in file, removed at runtime"
+                                } else {
+                                    "added in file, removed at runtime"
+                                }
+                                .to_string(),
+                            });
+                            None
                         }
+                        Some(_) => Some(false),
                     },
                     JournalRecord::Upsert {
                         created,
@@ -2022,27 +1759,22 @@ where
                         position,
                         changes,
                     } => {
-                        if let Some(t_entry) = t {
-                            let mut changed = false;
-                            if *created {
-                                *created = false;
-                                changed = true;
-                            }
-
+                        if let Some(te) = t {
+                            let mut changed = std::mem::replace(created, false);
                             if !same_base {
                                 let prev_len = changes.len();
-                                changes.retain(|(key, change_val)| {
+                                changes.retain(|(key, cv)| {
                                     if !file_owned(id, Some(key)) {
                                         return true;
                                     }
-                                    let bv = b.and_then(|entry| entry.options.get(key));
-                                    let tv = t_entry.options.get(key);
+                                    let bv = b.and_then(|e| e.options.get(key));
+                                    let tv = te.options.get(key);
                                     let bv_eq_tv = match (bv, tv) {
                                         (None, None) => true,
                                         (Some(x), Some(y)) => deep_equal(x, y),
                                         _ => false,
                                     };
-                                    let tv_eq_ours = match (tv, change_val) {
+                                    let tv_eq_ours = match (tv, cv) {
                                         (None, ChangeValue::Delete) => true,
                                         (Some(x), ChangeValue::Set(y)) => deep_equal(x, y),
                                         _ => false,
@@ -2058,14 +1790,11 @@ where
                                     });
                                     false
                                 });
-                                if changes.len() != prev_len {
-                                    changed = true;
-                                }
-
-                                if let Some(target_parent) = parent.as_option()
-                                    && let Some(b_entry) = b
-                                    && t_entry.parent != b_entry.parent
-                                    && t_entry.parent != target_parent
+                                changed |= changes.len() != prev_len;
+                                if let Some(tp) = parent.as_option()
+                                    && let Some(be) = b
+                                    && te.parent != be.parent
+                                    && te.parent != tp
                                 {
                                     conflicts.push(Conflict {
                                         id: id.clone(),
@@ -2077,19 +1806,13 @@ where
                                     changed = true;
                                 }
                             }
-
-                            let transferred = match parent.as_option() {
-                                Some(target_parent) => target_parent != t_entry.parent,
-                                None => false,
-                            };
-
+                            let transferred = parent.as_option().is_some_and(|tp| tp != te.parent);
                             if !same_base
                                 && !transferred
-                                && let Some(target_pos) = *position
-                                && let Some(b_entry) = b
-                                && (t_entry.parent != b_entry.parent
-                                    || t_entry.position != b_entry.position)
-                                && t_entry.position != target_pos
+                                && let Some(tp) = *position
+                                && let Some(be) = b
+                                && (te.parent != be.parent || te.position != be.position)
+                                && te.position != tp
                             {
                                 conflicts.push(Conflict {
                                     id: id.clone(),
@@ -2098,23 +1821,16 @@ where
                                 *position = None;
                                 changed = true;
                             }
-
-                            let reordered =
-                                position.is_some_and(|target_pos| target_pos != t_entry.position);
-                            if !changes.is_empty() || transferred || reordered {
-                                ReconcileOutcome::Keep { changed }
-                            } else {
-                                ReconcileOutcome::Remove
-                            }
+                            let reordered = position.is_some_and(|tp| tp != te.position);
+                            (!changes.is_empty() || transferred || reordered).then_some(changed)
                         } else if b.is_some() {
                             conflicts.push(Conflict {
                                 id: id.clone(),
                                 reason: "removed in file, modified at runtime".to_string(),
                             });
-                            ReconcileOutcome::Remove
+                            None
                         } else {
-                            // Created at runtime; nothing in the file to conflict with.
-                            ReconcileOutcome::Keep { changed: false }
+                            Some(false)
                         }
                     }
                 }
@@ -2122,58 +1838,25 @@ where
         };
 
         match outcome {
-            ReconcileOutcome::Keep { changed } => {
+            Some(changed) => {
                 let slot = &mut journal.slots[idx];
                 if changed || slot.dirty {
                     if changed {
                         slot.field_index = None;
                     }
-                    slot.dirty = false;
-                    if let Some(old_digest) = slot.committed_digest.take() {
-                        journal.acc.sub(&old_digest);
-                    }
-                    if let Some((id, record)) = slot.entry.as_ref() {
-                        let new_digest = hash_journal_entry(id, record)
-                            .expect("journal entry postcard serialization failed");
-                        journal.acc.add(&new_digest);
-                        slot.committed_digest = Some(new_digest);
-                    }
+                    rehash_slot(&mut journal.acc, slot);
                 }
             }
-            ReconcileOutcome::Remove => {
-                let (prev, next, removed_id, committed_digest) = {
-                    let slot = &mut journal.slots[idx];
-                    let removed_id = slot.entry.take().map(|(id, _)| id);
-                    slot.field_index = None;
-                    slot.dirty = false;
-                    (
-                        slot.prev,
-                        slot.next,
-                        removed_id,
-                        slot.committed_digest.take(),
-                    )
-                };
+            None => {
+                let (removed_id, old_digest) = journal.unlink_slot(idx, true);
                 if let Some(id) = removed_id {
                     journal.index.remove(&id);
                 }
-                match prev {
-                    Some(prev_idx) => journal.slots[prev_idx].next = next,
-                    None => journal.head = next,
-                }
-                match next {
-                    Some(next_idx) => journal.slots[next_idx].prev = prev,
-                    None => journal.tail = prev,
-                }
-                journal.slots[idx].prev = None;
-                journal.slots[idx].next = journal.free_head;
-                journal.free_head = Some(idx);
-                journal.len -= 1;
-                if let Some(old_digest) = committed_digest {
-                    journal.acc.sub(&old_digest);
+                if let Some(d) = old_digest {
+                    journal.acc.sub(&d);
                 }
             }
         }
-
         cursor = next_cursor;
     }
 
@@ -2182,7 +1865,6 @@ where
             slot.dirty = false;
         }
     }
-
     journal.append_ledger_state("journal.reconcile");
     conflicts
 }

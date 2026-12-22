@@ -36,8 +36,7 @@ pub(crate) fn interpolate_changes(
         match value {
             ChangeValue::Delete => out.push((key.clone(), ChangeValue::Delete)),
             ChangeValue::Set(val) => {
-                let base_path = [PathSegment::Key(key.clone())];
-                let res = interpolate_env_map(val, env, &base_path);
+                let res = interpolate_env_map(val, env, &[PathSegment::Key(key.clone())]);
                 issues.extend(res.issues);
                 out.push((key.clone(), ChangeValue::Set(res.value)));
             }
@@ -47,6 +46,38 @@ pub(crate) fn interpolate_changes(
         return Err(LoadReconcileError::EnvInterpolation(issues));
     }
     Ok(out)
+}
+
+pub(crate) fn combine_patches(a: &[PatchOptions], b: &[PatchOptions]) -> Vec<PatchOptions> {
+    let mut combined = Vec::with_capacity(a.len() + b.len());
+    combined.extend_from_slice(a);
+    combined.extend_from_slice(b);
+    combined
+}
+
+fn is_cache_fresh(
+    inner: &IncludeInner,
+    composite: Blake3Hash,
+    base: Blake3Hash,
+    content: &str,
+) -> bool {
+    !inner.env_dirty
+        && inner.cached_digest == Some(composite)
+        && inner.cached_base_digest == Some(base)
+        && inner.cached_content.as_deref() == Some(content)
+}
+
+fn validate_post_route_tree(
+    inner: &mut IncludeInner,
+    routed_data: &[ConfigValue],
+    patches: &[PatchOptions],
+) -> Result<(), IncludeError> {
+    let mut candidate = apply_patches(routed_data, patches).data;
+    if !inner.engine.journal().is_empty() {
+        let _ = apply_journal(&mut candidate, inner.engine.journal(), |_, _| true);
+    }
+    inner.engine.interpolate_tree(&candidate)?;
+    Ok(())
 }
 
 struct PatchSnapshot {
@@ -90,13 +121,12 @@ impl Drop for PendingJournalGuard<'_> {
             return;
         };
         let mut inner = lock(&self.state.inner);
-        if let Some(snapshot) = self.patch_snapshot.take() {
-            inner.overlay_patches = snapshot.overlay_patches;
-            inner.programmatic_patches = snapshot.programmatic_patches;
-            inner.engine.set_patches(snapshot.engine_patches);
+        if let Some(s) = self.patch_snapshot.take() {
+            inner.overlay_patches = s.overlay_patches;
+            inner.programmatic_patches = s.programmatic_patches;
+            inner.engine.set_patches(s.engine_patches);
         }
-        let later = std::mem::take(inner.engine.journal_mut());
-        for (id, record) in later.into_entries() {
+        for (id, record) in std::mem::take(inner.engine.journal_mut()).into_entries() {
             merge_journal(&mut batch, &id, record);
         }
         *inner.engine.journal_mut() = batch;
@@ -111,10 +141,10 @@ impl Include {
         match self.read_and_reconcile().await {
             Ok(()) => Ok(()),
             Err(IncludeError::Fs(err)) if err.code == FsErrorCode::NotFound => {
-                let Some(initial_decls) = initial else {
+                let Some(decls) = initial else {
                     return Err(IncludeError::NotFound(self.state.url.as_str().to_owned()));
                 };
-                let text = self.dump_declarations(&initial_decls)?;
+                let text = self.dump_declarations(&decls)?;
                 self.write_atomic(&text, None, None, None).await?;
                 self.read_and_reconcile().await
             }
@@ -128,32 +158,32 @@ impl Include {
             .state
             .fs
             .file(PathInput::from(self.state.url.clone()))?;
-        let base_future = base_file.text_with_version(None);
-        let overlay_futures =
-            self.state
-                .overlay_urls
-                .iter()
-                .enumerate()
-                .map(|(idx, maybe_url)| async move {
-                    let Some(overlay_url) = maybe_url else {
-                        return Ok((idx, None));
-                    };
-                    match self
-                        .state
-                        .fs
-                        .file(PathInput::from(overlay_url.clone()))?
-                        .text(None)
-                        .await
-                    {
-                        Ok(text) => {
-                            let digest = blake3_hash(text.as_bytes());
-                            Ok((idx, Some((overlay_url.as_str().to_owned(), text, digest))))
-                        }
-                        Err(err) if err.code == FsErrorCode::NotFound => Ok((idx, None)),
-                        Err(err) => Err(IncludeError::Fs(err)),
+        let overlay_futs = self
+            .state
+            .overlay_urls
+            .iter()
+            .enumerate()
+            .map(|(idx, u)| async move {
+                let Some(url) = u else {
+                    return Ok((idx, None));
+                };
+                match self
+                    .state
+                    .fs
+                    .file(PathInput::from(url.clone()))?
+                    .text(None)
+                    .await
+                {
+                    Ok(text) => {
+                        let digest = blake3_hash(text.as_bytes());
+                        Ok((idx, Some((url.as_str().to_owned(), text, digest))))
                     }
-                });
-        let (base_res, overlay_results) = join(base_future, join_all(overlay_futures)).await;
+                    Err(err) if err.code == FsErrorCode::NotFound => Ok((idx, None)),
+                    Err(err) => Err(IncludeError::Fs(err)),
+                }
+            });
+        let (base_res, overlay_results) =
+            join(base_file.text_with_version(None), join_all(overlay_futs)).await;
         let VersionedText {
             text: content,
             version,
@@ -163,170 +193,129 @@ impl Include {
         let mut overlay_texts: [Option<(String, String)>; 3] = [None, None, None];
         let mut overlay_digests: [Option<Blake3Hash>; 3] = [None, None, None];
         for res in overlay_results {
-            let (idx, entry) = res?;
-            if let Some((name, text, digest)) = entry {
+            if let (idx, Some((name, text, digest))) = res? {
                 overlay_digests[idx] = Some(digest);
                 overlay_texts[idx] = Some((name, text));
             }
         }
-
         let composite_digest = compute_composite_digest(base_digest, &overlay_digests);
 
-        // Early digest short-circuit under lock before doing any YAML parsing.
         {
             let mut inner = lock(&self.state.inner);
             inner.engine.journal().verify_head()?;
-            if !inner.env_dirty
-                && inner.cached_digest == Some(composite_digest)
-                && inner.cached_base_digest == Some(base_digest)
-                && inner.cached_content.as_deref() == Some(content.as_str())
-            {
+            if is_cache_fresh(&inner, composite_digest, base_digest, &content) {
                 inner.cached_version = version;
                 return Ok(());
             }
         }
 
-        // Parse base YAML once and compute overlay patches off-lock so concurrent
-        // `effective_tree()` readers are never blocked by YAML parsing.
         let (base_doc, base_offsets) = parse_yaml_with_offsets(&content);
         let base_valid =
             base_doc.errors.is_empty() && matches!(base_doc.value, ConfigValue::Array(_));
         let next_overlay_patches = if overlay_texts.iter().all(Option::is_none) {
             Vec::new()
         } else if base_valid && let ConfigValue::Array(base_items) = &base_doc.value {
-            let mut parsed_layers: Vec<Vec<ConfigValue>> = Vec::with_capacity(3);
-            for (overlay_name, overlay_text) in overlay_texts.iter().flatten() {
-                let layer_items = parse_overlay_yaml(overlay_name, overlay_text)
-                    .map_err(LoadReconcileError::Yaml)?;
-                parsed_layers.push(layer_items);
+            let mut parsed_layers = Vec::with_capacity(3);
+            for (name, text) in overlay_texts.iter().flatten() {
+                parsed_layers
+                    .push(parse_overlay_yaml(name, text).map_err(LoadReconcileError::Yaml)?);
             }
-            let layer_slices: Vec<&[ConfigValue]> =
-                parsed_layers.iter().map(Vec::as_slice).collect();
-            overlay_layers_to_patches(base_items, &layer_slices)
+            let slices: Vec<&[ConfigValue]> = parsed_layers.iter().map(Vec::as_slice).collect();
+            overlay_layers_to_patches(base_items, &slices)
         } else {
             Vec::new()
         };
 
-        // Off-lock async pre-validation of all enabled declarative `.wasm` entries so
-        // `Mutex<IncludeInner>` is never held across filesystem canonicalization or manifest
-        // parsing, and each plugin is validated once instead of 3x.
         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-        let prevalidated_wasm: Option<ValidatedWasmBatch> = if base_valid
-            && let ConfigValue::Array(base_items) = &base_doc.value
-        {
-            let snapshot = {
-                let mut inner = lock(&self.state.inner);
-                inner.engine.journal().verify_head()?;
-                if !inner.env_dirty
-                    && inner.cached_digest == Some(composite_digest)
-                    && inner.cached_base_digest == Some(base_digest)
-                    && inner.cached_content.as_deref() == Some(content.as_str())
-                {
-                    inner.cached_version = version;
-                    return Ok(());
-                }
-                let has_journal = !inner.engine.journal().is_empty();
-                let prev_base_data = (inner.cached_content.is_some() && has_journal)
-                    .then(|| inner.engine.base_data().to_vec());
-                (
-                    inner.engine.effective_tree().to_vec(),
-                    inner.programmatic_patches.clone(),
-                    has_journal.then(|| inner.engine.journal().clone()),
-                    prev_base_data,
-                    inner.host.base_dir().map(std::path::Path::to_path_buf),
-                    inner.host.wasm_loader().cloned(),
-                    inner.host.wasm_profile(),
-                    inner.host.components().clone(),
-                    inner.engine.env_snapshot(),
-                )
-            };
-            let (
-                prev_effective_tree,
-                programmatic_patches,
-                maybe_journal,
-                prev_base_data,
-                base_dir,
-                wasm_loader,
-                wasm_profile,
-                components,
-                env_snapshot,
-            ) = snapshot;
-
-            let owned_candidate_tree: Option<Vec<ConfigValue>> = if next_overlay_patches.is_empty()
-                && programmatic_patches.is_empty()
-                && maybe_journal.is_none()
-            {
-                None
-            } else {
-                let mut combined_patches =
-                    Vec::with_capacity(next_overlay_patches.len() + programmatic_patches.len());
-                combined_patches.extend(next_overlay_patches.iter().cloned());
-                combined_patches.extend(programmatic_patches);
-                let patch_res = apply_patches(base_items, &combined_patches);
-                let mut candidate_tree = patch_res.data;
-                if let Some(mut next_journal) = maybe_journal {
-                    if let Some(prev_base) = prev_base_data {
-                        let base_flat = flatten_ref(&prev_base);
-                        let next_flat = flatten_ref(base_items);
-                        let _ =
-                            reconcile_ref(&mut next_journal, &base_flat, &next_flat, |id, key| {
-                                patch_res.index.file_owned(id, key)
-                            });
+        let prevalidated_wasm: Option<ValidatedWasmBatch> =
+            if base_valid && let ConfigValue::Array(base_items) = &base_doc.value {
+                let (
+                    prev_eff,
+                    prog_patches,
+                    maybe_journal,
+                    prev_base,
+                    base_dir,
+                    loader,
+                    profile,
+                    comps,
+                    env,
+                ) = {
+                    let mut inner = lock(&self.state.inner);
+                    inner.engine.journal().verify_head()?;
+                    if is_cache_fresh(&inner, composite_digest, base_digest, &content) {
+                        inner.cached_version = version;
+                        return Ok(());
                     }
-                    let _ = apply_journal(&mut candidate_tree, &next_journal, |_, _| true);
+                    let has_j = !inner.engine.journal().is_empty();
+                    (
+                        inner.engine.effective_tree().to_vec(),
+                        inner.programmatic_patches.clone(),
+                        has_j.then(|| inner.engine.journal().clone()),
+                        (inner.cached_content.is_some() && has_j)
+                            .then(|| inner.engine.base_data().to_vec()),
+                        inner.host.base_dir().map(std::path::Path::to_path_buf),
+                        inner.host.wasm_loader().cloned(),
+                        inner.host.wasm_profile(),
+                        inner.host.components().clone(),
+                        inner.engine.env_snapshot(),
+                    )
+                };
+                let owned_candidate = if next_overlay_patches.is_empty()
+                    && prog_patches.is_empty()
+                    && maybe_journal.is_none()
+                {
+                    None
+                } else {
+                    let combined = combine_patches(&next_overlay_patches, &prog_patches);
+                    let patch_res = apply_patches(base_items, &combined);
+                    let mut tree = patch_res.data;
+                    if let Some(mut next_j) = maybe_journal {
+                        if let Some(prev_b) = prev_base {
+                            let _ = reconcile_ref(
+                                &mut next_j,
+                                &flatten_ref(&prev_b),
+                                &flatten_ref(base_items),
+                                |id, key| patch_res.index.file_owned(id, key),
+                            );
+                        }
+                        let _ = apply_journal(&mut tree, &next_j, |_, _| true);
+                    }
+                    Some(tree)
+                };
+                let slice = owned_candidate.as_deref().unwrap_or(base_items.as_slice());
+                let (interp, issues) = interpolate_env_items(slice, env.as_ref(), &[]);
+                if !issues.is_empty() {
+                    return Err(LoadReconcileError::EnvInterpolation(issues).into());
                 }
-                Some(candidate_tree)
+                let actions = cordis_spec::diff_group(&prev_eff, &interp);
+                Some(
+                    prevalidate_wasm_actions_async_with_profile(
+                        &actions,
+                        base_dir.as_deref(),
+                        loader.as_ref(),
+                        profile,
+                        &comps,
+                    )
+                    .await
+                    .map_err(LoadReconcileError::Host)?,
+                )
+            } else {
+                None
             };
-            let candidate_slice = owned_candidate_tree
-                .as_deref()
-                .unwrap_or(base_items.as_slice());
-            let (interpolated_candidate, issues) =
-                interpolate_env_items(candidate_slice, env_snapshot.as_ref(), &[]);
-            if !issues.is_empty() {
-                return Err(IncludeError::from(LoadReconcileError::EnvInterpolation(
-                    issues,
-                )));
-            }
-            let candidate_actions =
-                cordis_spec::diff_group(&prev_effective_tree, &interpolated_candidate);
-            let batch = prevalidate_wasm_actions_async_with_profile(
-                &candidate_actions,
-                base_dir.as_deref(),
-                wasm_loader.as_ref(),
-                wasm_profile,
-                &components,
-            )
-            .await
-            .map_err(|err| IncludeError::from(LoadReconcileError::Host(err)))?;
-            Some(batch)
-        } else {
-            None
-        };
 
         let should_write_after = {
             let mut inner = lock(&self.state.inner);
             inner.engine.journal().verify_head()?;
-            if !inner.env_dirty
-                && inner.cached_digest == Some(composite_digest)
-                && inner.cached_base_digest == Some(base_digest)
-                && inner.cached_content.as_deref() == Some(content.as_str())
-            {
+            if is_cache_fresh(&inner, composite_digest, base_digest, &content) {
                 inner.cached_version = version;
                 return Ok(());
             }
-
-            let prev_engine_patches = if base_valid {
+            let prev_engine_patches = base_valid.then(|| {
                 let prev = inner.engine.patches().to_vec();
-                let mut combined_patches = Vec::with_capacity(
-                    next_overlay_patches.len() + inner.programmatic_patches.len(),
-                );
-                combined_patches.extend(next_overlay_patches.iter().cloned());
-                combined_patches.extend(inner.programmatic_patches.iter().cloned());
-                inner.engine.set_patches(combined_patches);
-                Some(prev)
-            } else {
-                None
-            };
+                let combined = combine_patches(&next_overlay_patches, &inner.programmatic_patches);
+                inner.engine.set_patches(combined);
+                prev
+            });
 
             let IncludeInner {
                 engine,
@@ -372,8 +361,8 @@ impl Include {
             let mut layer_digests: Vec<(&str, Option<Blake3Hash>)> = Vec::with_capacity(4);
             layer_digests.push((self.state.url.as_str(), Some(base_digest)));
             for (idx, maybe_url) in self.state.overlay_urls.iter().enumerate() {
-                if let Some(overlay_url) = maybe_url {
-                    layer_digests.push((overlay_url.as_str(), overlay_digests[idx]));
+                if let Some(u) = maybe_url {
+                    layer_digests.push((u.as_str(), overlay_digests[idx]));
                 }
             }
             let _ = ledger.append_postcard(
@@ -402,9 +391,9 @@ impl Include {
                 if !actions.is_empty()
                     && let Err(err) = inner.host.apply_group_actions(&actions)
                 {
-                    // Resync active_tree from live group state so state never drifts.
-                    let live_tree = inner.host.group().config();
-                    inner.active_tree.rebuild(Arc::new(live_tree));
+                    inner
+                        .active_tree
+                        .rebuild(Arc::new(inner.host.group().config()));
                     return Err(err.into());
                 }
                 Ok(())
@@ -417,17 +406,19 @@ impl Include {
         let patch_res = apply_patches(inner.engine.base_data(), inner.engine.patches());
         inner.warnings.extend(patch_res.warnings);
         let mut next_tree = patch_res.data;
-        let journal_warnings =
-            apply_journal_with_ledger(&mut next_tree, inner.engine.journal_mut(), |_, _| true)?;
-        inner.warnings.extend(journal_warnings);
+        inner.warnings.extend(apply_journal_with_ledger(
+            &mut next_tree,
+            inner.engine.journal_mut(),
+            |_, _| true,
+        )?);
         let next_tree = inner.engine.interpolate_tree(&next_tree)?;
-        let prev_tree = inner.host.group().config();
-        let actions = cordis_spec::diff_group(&prev_tree, &next_tree);
+        let actions = cordis_spec::diff_group(&inner.host.group().config(), &next_tree);
         if !actions.is_empty()
             && let Err(err) = inner.host.apply_group_actions(&actions)
         {
-            let live_tree = inner.host.group().config();
-            inner.active_tree.rebuild(Arc::new(live_tree));
+            inner
+                .active_tree
+                .rebuild(Arc::new(inner.host.group().config()));
             return Err(err.into());
         }
         inner.active_tree.rebuild(Arc::new(next_tree));
@@ -451,13 +442,12 @@ impl Include {
             return Ok(());
         };
 
-        // Snapshot and drain the current journal batch.
         let (batch, routed_data, routed_patches, patched, unchanged) = {
             let mut inner = lock(&self.state.inner);
             let route = inner.engine.route_pending_journal();
             let unchanged = route.data.as_slice() == inner.engine.base_data();
             inner.warnings.extend(route.warnings);
-            let batch: Journal = std::mem::take(inner.engine.journal_mut());
+            let batch = std::mem::take(inner.engine.journal_mut());
             (batch, route.data, route.patches, route.patched, unchanged)
         };
         let mut journal_guard = PendingJournalGuard::new(&self.state, batch);
@@ -465,11 +455,7 @@ impl Include {
         if unchanged {
             if patched {
                 let mut inner = lock(&self.state.inner);
-                let mut candidate_tree = apply_patches(&routed_data, &routed_patches).data;
-                if !inner.engine.journal().is_empty() {
-                    let _ = apply_journal(&mut candidate_tree, inner.engine.journal(), |_, _| true);
-                }
-                inner.engine.interpolate_tree(&candidate_tree)?;
+                validate_post_route_tree(&mut inner, &routed_data, &routed_patches)?;
                 journal_guard.record_patch_snapshot(&inner);
                 let split_at = inner.overlay_patches.len().min(routed_patches.len());
                 inner.overlay_patches = routed_patches[..split_at].to_vec();
@@ -494,35 +480,28 @@ impl Include {
             return Ok(());
         }
 
-        // Validate interpolation of the merged post-route tree before writing to disk
-        // so an unresolvable placeholder never corrupts the file or drops the journal batch.
         {
             let mut inner = lock(&self.state.inner);
-            let effective_patches = if patched {
-                routed_patches.as_slice()
+            let eff_patches = if patched {
+                routed_patches.clone()
             } else {
-                inner.engine.patches()
+                inner.engine.patches().to_vec()
             };
-            let mut candidate_tree = apply_patches(&routed_data, effective_patches).data;
-            if !inner.engine.journal().is_empty() {
-                let _ = apply_journal(&mut candidate_tree, inner.engine.journal(), |_, _| true);
-            }
-            inner.engine.interpolate_tree(&candidate_tree)?;
+            validate_post_route_tree(&mut inner, &routed_data, &eff_patches)?;
         }
 
         let text = self.dump_declarations(&routed_data)?;
-
-        // Check write permission before atomic save (POSIX rename can overwrite read-only files).
         if let Err(err) = self
             .state
             .fs
             .access(PathInput::from(self.state.url.clone()), AccessMode::Write)
             .await
         {
-            if err.code == FsErrorCode::NotFound {
-                return Ok(());
-            }
-            return Err(IncludeError::Fs(err));
+            return if err.code == FsErrorCode::NotFound {
+                Ok(())
+            } else {
+                Err(IncludeError::Fs(err))
+            };
         }
 
         match self
@@ -562,8 +541,7 @@ impl Include {
                 ) {
                     Ok(res) => res,
                     Err(err) => {
-                        let live_tree = host.group().config();
-                        active_tree.rebuild(Arc::new(live_tree));
+                        active_tree.rebuild(Arc::new(host.group().config()));
                         drop(inner);
                         self.state.dirty_read.store(true, Ordering::SeqCst);
                         return Err(err.into());
@@ -614,7 +592,6 @@ impl Include {
             .state
             .fs
             .file(PathInput::from(self.state.url.clone()))?;
-
         if let Some(version) = expected_version {
             match file
                 .write(
@@ -631,43 +608,37 @@ impl Include {
                 Err(err) if err.code == FsErrorCode::VersionMismatch => {
                     return Err(IncludeError::StaleWrite);
                 }
-                Err(err) if err.code == FsErrorCode::NotSupported => {
-                    // Provider does not support conditional `if_match` writes; fall back to
-                    // digest/content-based stale check + unconditional atomic write below.
-                }
+                Err(err) if err.code == FsErrorCode::NotSupported => {}
                 Err(err) => return Err(IncludeError::Fs(err)),
             }
         }
-
         if expected_digest.is_some() || expected_content.is_some() {
             let current = file.text(None).await?;
-            let disk_changed = match (expected_digest, expected_content) {
-                (Some(digest), _) => blake3_hash(current.as_bytes()) != digest,
-                (None, Some(expected)) => current != expected,
+            let changed = match (expected_digest, expected_content) {
+                (Some(d), _) => blake3_hash(current.as_bytes()) != d,
+                (None, Some(e)) => current != e,
                 (None, None) => false,
             };
-            if disk_changed {
+            if changed {
                 return Err(IncludeError::StaleWrite);
             }
         }
-
-        let res = file
-            .write(
-                text,
-                WriteOptions {
-                    atomic: true,
-                    ..WriteOptions::default()
-                },
-            )
-            .await
-            .map_err(|err| {
-                if err.code == FsErrorCode::VersionMismatch {
-                    IncludeError::StaleWrite
-                } else {
-                    IncludeError::Fs(err)
-                }
-            })?;
-        Ok(res.version)
+        file.write(
+            text,
+            WriteOptions {
+                atomic: true,
+                ..WriteOptions::default()
+            },
+        )
+        .await
+        .map(|res| res.version)
+        .map_err(|err| {
+            if err.code == FsErrorCode::VersionMismatch {
+                IncludeError::StaleWrite
+            } else {
+                IncludeError::Fs(err)
+            }
+        })
     }
 
     fn dump_declarations(&self, data: &[ConfigValue]) -> Result<String, IncludeError> {

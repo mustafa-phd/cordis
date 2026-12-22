@@ -20,7 +20,7 @@ use cordis_package_wasm::manifest::{
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{
     WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,
-    WasmPluginLoader, WasmPluginObserver, WasmResourceProfile,
+    WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile,
 };
 use cordis_spec::{ConfigValue, GROUP_NAME};
 
@@ -57,7 +57,7 @@ struct WasmSpawnerState {
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 impl WasmSpawnerState {
     fn get_or_init_loader(&self) -> Result<WasmPluginLoader, CoreError> {
-        let mut guard = self.loader.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock(&self.loader);
         if let Some(loader) = guard.as_ref() {
             return Ok(loader.clone());
         }
@@ -81,10 +81,22 @@ impl WasmSpawnerState {
     }
 }
 
-/// Build a [`SpecSpawner`] that resolves declarative entries against `components`,
-/// supports nested `@cordisjs/group` declarations, enforces WASM-only specifiers,
-/// and applies full declarative spec semantics (`isolate`, `intercept`, `inject`,
-/// live `disabled`, and `CommitHook` write-back).
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+fn validate_manifest_with_loader(
+    loader: &WasmPluginLoader,
+    manifest: &WasmPluginManifest,
+) -> Result<(), CoreError> {
+    let map_err = |err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}"));
+    loader.resolve_manifest_limits(manifest).map_err(map_err)?;
+    loader
+        .resolve_manifest_wasi_policy(manifest)
+        .map_err(map_err)?;
+    loader
+        .resolve_manifest_fs_scope(manifest)
+        .map_err(map_err)?;
+    Ok(())
+}
+
 pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
     build_spec_spawner_with_isolates(
         components,
@@ -116,24 +128,16 @@ pub(crate) fn build_spec_spawner_with_isolates(
     }
     #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
     {
-        Arc::new(
-            move |parent_ctx: &Context, decl: ConfigValue, commit: CommitHook| {
-                spawn_decl_fiber(
-                    parent_ctx,
-                    decl,
-                    commit,
-                    &components,
-                    &active_isolates,
-                    &global_realms,
-                    &on_commit,
-                )
-            },
-        )
+        let env = SpecRuntimeEnv {
+            components,
+            active_isolates,
+            global_realms,
+            on_commit,
+        };
+        build_spec_spawner_from_env(env)
     }
 }
 
-/// Build a [`SpecSpawner`] wired with an optional [`WasmPluginLoader`], active
-/// [`WasmPluginTable`], and optional `base_dir` for resolving declarative `.wasm` plugins.
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 pub fn build_spec_spawner_with_wasm(
     components: ComponentMap,
@@ -150,9 +154,6 @@ pub fn build_spec_spawner_with_wasm(
     )
 }
 
-/// Build a [`SpecSpawner`] wired with an optional [`WasmPluginLoader`], host
-/// [`WasmResourceProfile`] used when lazily initializing a loader, active
-/// [`WasmPluginTable`], and optional `base_dir` for resolving declarative `.wasm` plugins.
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 pub fn build_spec_spawner_with_wasm_profile(
     components: ComponentMap,
@@ -193,50 +194,32 @@ pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
         }
         (loader, _) => loader,
     };
-    let wasm = WasmSpawnerState {
-        loader: Arc::new(Mutex::new(wasm_loader)),
-        wasm_profile,
-        plugins: wasm_plugins,
-        base_dir,
-        validated_batch,
-    };
-    build_spec_spawner_internal(components, wasm, active_isolates, global_realms, on_commit)
+    build_spec_spawner_from_env(SpecRuntimeEnv {
+        components,
+        active_isolates,
+        global_realms,
+        on_commit,
+        wasm: WasmSpawnerState {
+            loader: Arc::new(Mutex::new(wasm_loader)),
+            wasm_profile,
+            plugins: wasm_plugins,
+            base_dir,
+            validated_batch,
+        },
+    })
 }
 
-#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-fn build_spec_spawner_internal(
-    components: ComponentMap,
-    wasm: WasmSpawnerState,
-    active_isolates: ActiveIsolateMap,
-    global_realms: GlobalRealmMap,
-    on_commit: Option<GroupCommitCallback>,
-) -> SpecSpawner {
-    Arc::new(
-        move |parent_ctx: &Context, decl: ConfigValue, commit: CommitHook| {
-            spawn_decl_fiber(
-                parent_ctx,
-                decl,
-                commit,
-                &components,
-                &active_isolates,
-                &global_realms,
-                &on_commit,
-                &wasm,
-            )
-        },
-    )
+fn build_spec_spawner_from_env(env: SpecRuntimeEnv) -> SpecSpawner {
+    Arc::new(move |parent_ctx, decl, commit| spawn_decl_fiber(parent_ctx, decl, commit, &env))
 }
 
 fn apply_active_isolates(parent_ctx: &Context, active_isolates: &ActiveIsolateMap) -> Context {
     let entries: Vec<_> = {
-        let guard = active_isolates.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock(active_isolates);
         if guard.is_empty() {
             return parent_ctx.clone();
         }
-        guard
-            .iter()
-            .map(|(service, realm)| (service.clone(), Some(*realm)))
-            .collect()
+        guard.iter().map(|(s, r)| (s.clone(), Some(*r))).collect()
     };
     parent_ctx.isolate_named_batch(entries)
 }
@@ -274,16 +257,22 @@ fn build_committed_decl(
     committed_raw: &Arc<dyn Any + Send + Sync>,
 ) -> Option<ConfigValue> {
     let val = committed_raw.downcast_ref::<ConfigValue>()?;
-    let val_unwrapped = unwrap_raw(val);
-    if val_unwrapped.as_object().is_some()
-        && val_unwrapped.get("id") == current_decl.get("id")
-        && val_unwrapped.get("name").is_some()
+    let unwrapped = unwrap_raw(val);
+    if unwrapped.as_object().is_some()
+        && unwrapped.get("id") == current_decl.get("id")
+        && unwrapped.get("name").is_some()
     {
-        return Some(val_unwrapped.clone());
+        return Some(unwrapped.clone());
     }
-    let mut next_decl = current_decl.clone();
-    next_decl.set_field("config".to_owned(), val.clone());
-    Some(next_decl)
+    let mut next = current_decl.clone();
+    next.set_field("config".to_owned(), val.clone());
+    Some(next)
+}
+
+fn is_outer_stale(state: &SpecControllerState, outer: &Fiber, inner: &Fiber) -> bool {
+    state.disposed
+        || matches!(outer.state(), FiberState::Disposed | FiberState::Unloading)
+        || state.inner_fiber.as_ref().map(Fiber::id) != Some(inner.id())
 }
 
 fn make_inner_fiber_options(
@@ -292,63 +281,37 @@ fn make_inner_fiber_options(
     outer_fiber: Fiber,
     commit_hook: CommitHook,
 ) -> FiberOptions {
-    let commit_state = Arc::clone(&controller_state);
-    let commit_outer = outer_fiber.clone();
-    let commit_cb = Arc::clone(&commit_hook);
-
-    let dispose_state = controller_state;
-    let dispose_slot = inner_slot;
-    let dispose_outer = outer_fiber;
-    let dispose_cb = commit_hook;
-
+    let (c_state, c_outer, c_cb) = (
+        Arc::clone(&controller_state),
+        outer_fiber.clone(),
+        Arc::clone(&commit_hook),
+    );
     FiberOptions {
-        commit: Some(Arc::new(
-            move |inner: &Fiber, committed_raw: &Arc<dyn Any + Send + Sync>| {
-                let ptr = Arc::as_ptr(committed_raw) as *const () as usize;
-                let next_decl = {
-                    let mut state = lock(&commit_state);
-                    if state.pending_update_ptrs.remove(&ptr) {
-                        return;
-                    }
-                    if state.disposed
-                        || matches!(
-                            commit_outer.state(),
-                            FiberState::Disposed | FiberState::Unloading
-                        )
-                    {
-                        return;
-                    }
-                    if state.inner_fiber.as_ref().map(Fiber::id) != Some(inner.id()) {
-                        return;
-                    }
-                    let Some(next) = build_committed_decl(&state.current_decl, committed_raw)
-                    else {
-                        return;
-                    };
-                    if next == state.current_decl {
-                        return;
-                    }
-                    state.current_decl = next.clone();
-                    next
-                };
-                commit_cb(&commit_outer, next_decl);
-            },
-        )),
-        dispose: Some(Arc::new(move |inner: &Fiber| {
+        commit: Some(Arc::new(move |inner, committed_raw| {
+            let ptr = Arc::as_ptr(committed_raw) as *const () as usize;
             let next_decl = {
-                let mut state = lock(&dispose_state);
-                if state.detached_fibers.remove(&inner.id()) {
-                    return;
-                }
-                if state.disposed
-                    || matches!(
-                        dispose_outer.state(),
-                        FiberState::Disposed | FiberState::Unloading
-                    )
+                let mut state = lock(&c_state);
+                if state.pending_update_ptrs.remove(&ptr) || is_outer_stale(&state, &c_outer, inner)
                 {
                     return;
                 }
-                if state.inner_fiber.as_ref().map(Fiber::id) != Some(inner.id()) {
+                let Some(next) = build_committed_decl(&state.current_decl, committed_raw) else {
+                    return;
+                };
+                if next == state.current_decl {
+                    return;
+                }
+                state.current_decl = next.clone();
+                next
+            };
+            c_cb(&c_outer, next_decl);
+        })),
+        dispose: Some(Arc::new(move |inner| {
+            let next_decl = {
+                let mut state = lock(&controller_state);
+                if state.detached_fibers.remove(&inner.id())
+                    || is_outer_stale(&state, &outer_fiber, inner)
+                {
                     return;
                 }
                 state.inner_fiber = None;
@@ -356,7 +319,7 @@ fn make_inner_fiber_options(
                 {
                     state.wasm_manifest_inject = None;
                 }
-                *lock(&dispose_slot) = None;
+                *lock(&inner_slot) = None;
                 let mut next = state.current_decl.clone();
                 next.set_field("disabled".to_owned(), ConfigValue::Bool(true));
                 if next == state.current_decl {
@@ -365,7 +328,7 @@ fn make_inner_fiber_options(
                 state.current_decl = next.clone();
                 next
             };
-            dispose_cb(&dispose_outer, next_decl);
+            commit_hook(&outer_fiber, next_decl);
         })),
         ..FiberOptions::default()
     }
@@ -386,26 +349,11 @@ fn spawn_inner_fiber(
             "NATIVE_MODULE_REJECTED: native dynamic library `{name}` is forbidden"
         )));
     }
-
     let inner_ctx = apply_decl_intercepts(isolated_ctx, decl)?;
     let decl_inject = parse_decl_inject(decl);
 
     if name == GROUP_NAME {
-        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-        let spawner = build_spec_spawner_internal(
-            env.components.clone(),
-            env.wasm.clone(),
-            Arc::clone(&env.active_isolates),
-            Arc::clone(&env.global_realms),
-            env.on_commit.clone(),
-        );
-        #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
-        let spawner = build_spec_spawner_with_isolates(
-            env.components.clone(),
-            Arc::clone(&env.active_isolates),
-            Arc::clone(&env.global_realms),
-            env.on_commit.clone(),
-        );
+        let spawner = build_spec_spawner_from_env(env.clone());
         let on_commit = env.on_commit.clone();
         let group_comp = Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
             let mut group = Group::new(ctx.clone(), Arc::clone(&spawner));
@@ -413,21 +361,20 @@ fn spawn_inner_fiber(
                 group = group.with_on_commit(Arc::clone(cb));
             }
             group.reconcile(extract_group_items(&cfg))?;
-            let update_group = group.clone();
-            let _update_sub = ctx.fiber().on_update(move |next_cfg, _next| {
-                let update_group = update_group.clone();
+            let ug = group.clone();
+            let _sub = ctx.fiber().on_update(move |next_cfg, _| {
+                let ug = ug.clone();
                 Box::pin(async move {
                     let next_decl = next_cfg
                         .downcast::<ConfigValue>()
                         .map_err(|_| CoreError::custom("group update config type mismatch"))?;
-                    update_group.reconcile(extract_group_items(&next_decl))?;
+                    ug.reconcile(extract_group_items(&next_decl))?;
                     Ok(())
                 })
             })?;
-            let teardown_group = group.clone();
             Ok(EffectOutput::async_disposer(move || {
                 Box::pin(async move {
-                    teardown_group.dispose().await;
+                    group.dispose().await;
                     Ok(())
                 })
             }))
@@ -435,9 +382,8 @@ fn spawn_inner_fiber(
         .with_name(GROUP_NAME)
         .with_inject(decl_inject);
 
-        let fiber = inner_ctx.use_component_with(group_comp, Arc::new(decl.clone()), options)?;
         return Ok(SpawnedInnerFiber {
-            fiber,
+            fiber: inner_ctx.use_component_with(group_comp, Arc::new(decl.clone()), options)?,
             #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             wasm_manifest_inject: None,
         });
@@ -450,9 +396,8 @@ fn spawn_inner_fiber(
             let merged = merge_component_inject(component.inject_deps(), decl_inject);
             component.with_inject(merged)
         };
-        let fiber = inner_ctx.use_component_with(component, Arc::new(decl.clone()), options)?;
         return Ok(SpawnedInnerFiber {
-            fiber,
+            fiber: inner_ctx.use_component_with(component, Arc::new(decl.clone()), options)?,
             #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             wasm_manifest_inject: None,
         });
@@ -460,21 +405,45 @@ fn spawn_inner_fiber(
 
     #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     if is_wasm_specifier(&name) {
-        let loader = env.wasm.get_or_init_loader()?;
-        let decl_key = decl_validation_key(decl);
-        let (resolved_path, initial_manifest, sidecar_manifest_inject) = if let Some(entry) =
-            lookup_shared_validated_wasm(&env.wasm.validated_batch, &decl_key)
-        {
+        return spawn_wasm_inner_fiber(
+            &inner_ctx,
+            decl,
+            &name,
+            decl_inject,
+            env,
+            options,
+            controller_state,
+        );
+    }
+
+    #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+    if is_wasm_specifier(&name) {
+        return Err(CoreError::custom(format!(
+            "WASM_HOST_DISABLED: WASM module `{name}` cannot be loaded because the `wasm-host` feature is disabled on this target"
+        )));
+    }
+
+    Err(CoreError::custom(format!(
+        "MODULE_NOT_FOUND: component `{name}` not registered"
+    )))
+}
+
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+fn spawn_wasm_inner_fiber(
+    inner_ctx: &Context,
+    decl: &ConfigValue,
+    name: &str,
+    decl_inject: Inject,
+    env: &SpecRuntimeEnv,
+    options: FiberOptions,
+    controller_state: &Arc<Mutex<SpecControllerState>>,
+) -> Result<SpawnedInnerFiber, CoreError> {
+    let loader = env.wasm.get_or_init_loader()?;
+    let decl_key = decl_validation_key(decl);
+    let (resolved_path, initial_manifest, sidecar_manifest_inject) =
+        if let Some(entry) = lookup_shared_validated_wasm(&env.wasm.validated_batch, &decl_key) {
             if !entry.checked_with_loader {
-                loader
-                    .resolve_manifest_limits(&entry.manifest)
-                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
-                loader
-                    .resolve_manifest_wasi_policy(&entry.manifest)
-                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
-                loader
-                    .resolve_manifest_fs_scope(&entry.manifest)
-                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+                validate_manifest_with_loader(&loader, &entry.manifest)?;
             }
             let sidecar_inject = if decl_inject.names().is_empty() {
                 entry.manifest.to_inject()
@@ -485,12 +454,12 @@ fn spawn_inner_fiber(
                     DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
                 )
                 .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?
-                .map(|(_, sidecar)| sidecar.to_inject())
+                .map(|(_, s)| s.to_inject())
                 .unwrap_or_else(Inject::empty)
             };
             (entry.path, entry.manifest, sidecar_inject)
         } else {
-            let resolved_path = env.wasm.resolve_wasm_path(&name)?;
+            let resolved_path = env.wasm.resolve_wasm_path(name)?;
             let sidecar = load_wasm_sidecar_manifest_confined(
                 &resolved_path,
                 env.wasm.base_dir.as_deref(),
@@ -506,206 +475,210 @@ fn spawn_inner_fiber(
                     .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?,
             );
             if let Some(ref schema) = manifest.config_schema {
-                validate_decl_wasm_config(&name, decl.get("config"), schema)?;
+                validate_decl_wasm_config(name, decl.get("config"), schema)?;
             }
-            loader
-                .resolve_manifest_limits(&manifest)
-                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
-            loader
-                .resolve_manifest_wasi_policy(&manifest)
-                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
-            loader
-                .resolve_manifest_fs_scope(&manifest)
-                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+            validate_manifest_with_loader(&loader, &manifest)?;
             (resolved_path, manifest, sidecar_inject)
         };
 
-        let manifest_inject =
-            merge_component_inject(&sidecar_manifest_inject, initial_manifest.to_inject());
-        let inject = merge_component_inject(&manifest_inject, decl_inject);
-        let plugins_table = env.wasm.plugins.clone();
-        let base_dir = env.wasm.base_dir.clone();
-        let specifier = name.clone();
-        let initial_decl = decl.clone();
-        let initial_activation = Arc::new(AtomicBool::new(true));
-        let manifest_state = Arc::clone(controller_state);
+    let manifest_inject =
+        merge_component_inject(&sidecar_manifest_inject, initial_manifest.to_inject());
+    let inject = merge_component_inject(&manifest_inject, decl_inject);
+    let plugins_table = env.wasm.plugins.clone();
+    let base_dir = env.wasm.base_dir.clone();
+    let specifier = name.to_owned();
+    let initial_decl = decl.clone();
+    let initial_activation = Arc::new(AtomicBool::new(true));
+    let manifest_state = Arc::clone(controller_state);
 
-        let wrapper = Component::from_executor(Arc::new(move |ctx, raw_config| {
-            let resolved_path = resolved_path.clone();
-            let initial_manifest = Arc::clone(&initial_manifest);
-            let initial_decl = initial_decl.clone();
-            let initial_activation = Arc::clone(&initial_activation);
-            let base_dir = base_dir.clone();
-            let loader = loader.clone();
-            let plugins_table = plugins_table.clone();
-            let specifier = specifier.clone();
-            let manifest_state = Arc::clone(&manifest_state);
+    let wrapper = Component::from_executor(Arc::new(move |ctx, raw_config| {
+        let (resolved_path, initial_manifest, initial_decl, initial_activation) = (
+            resolved_path.clone(),
+            Arc::clone(&initial_manifest),
+            initial_decl.clone(),
+            Arc::clone(&initial_activation),
+        );
+        let (base_dir, loader, plugins_table, specifier, manifest_state) = (
+            base_dir.clone(),
+            loader.clone(),
+            plugins_table.clone(),
+            specifier.clone(),
+            Arc::clone(&manifest_state),
+        );
 
-            Box::pin(async move {
-                let current_decl = raw_config
-                    .downcast::<ConfigValue>()
-                    .map_err(|_| CoreError::custom("wasm declaration config type mismatch"))?;
+        Box::pin(async move {
+            let current_decl = raw_config
+                .downcast::<ConfigValue>()
+                .map_err(|_| CoreError::custom("wasm declaration config type mismatch"))?;
+            if is_decl_disabled(&current_decl) {
+                return Ok(EffectOutput::None);
+            }
 
-                if is_decl_disabled(&current_decl) {
-                    return Ok(EffectOutput::None);
-                }
-
-                let is_initial = initial_activation.swap(false, Ordering::AcqRel)
-                    && *current_decl == initial_decl;
-
-                let (manifest, compile_path) = if is_initial {
-                    (initial_manifest, resolved_path)
-                } else {
-                    let compile_path = if base_dir.is_some() {
-                        resolve_confined_wasm_path_async(&specifier, base_dir.as_deref())
-                            .await
-                            .map_err(|err| {
-                                CoreError::custom(format!("WASM_PATH_OUTSIDE_BASE_DIR: {err}"))
-                            })?
-                    } else {
-                        resolved_path
-                    };
-                    let path_for_sidecar = compile_path.clone();
-                    let base_for_sidecar = base_dir.clone();
-                    let sidecar = tokio::task::spawn_blocking(move || {
-                        load_wasm_sidecar_manifest_confined(
-                            &path_for_sidecar,
-                            base_for_sidecar.as_deref(),
-                            DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
-                        )
-                    })
-                    .await
-                    .map_err(|err| {
-                        CoreError::custom(format!(
-                            "INVALID_WASM_MANIFEST: failed to join sidecar manifest loader task: {err}"
-                        ))
-                    })?
-                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
-                    let refreshed_sidecar_inject = sidecar
-                        .as_ref()
-                        .map(|(_, m)| m.to_inject())
-                        .unwrap_or_else(Inject::empty);
-                    let manifest = Arc::new(
-                        resolve_decl_wasm_manifest_with_sidecar(&current_decl, sidecar).map_err(
-                            |err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")),
-                        )?,
-                    );
-                    if let Some(ref schema) = manifest.config_schema {
-                        validate_decl_wasm_config(&specifier, current_decl.get("config"), schema)?;
-                    }
-                    {
-                        let mut state = lock(&manifest_state);
-                        if state.inner_fiber.as_ref().map(Fiber::id) == Some(ctx.fiber().id()) {
-                            state.wasm_manifest_inject = Some(refreshed_sidecar_inject);
-                        }
-                    }
-                    (manifest, compile_path)
-                };
-
-                // Verify integrity pins and compile asynchronously via `tokio::fs` + `spawn_blocking`
-                // so we never block the async executor thread.
-                let compiled = loader
-                    .compile_file_with_manifest_async(&compile_path, &manifest)
-                    .await
-                    .map_err(|err| CoreError::custom(format!("WASM_COMPILE_FAILED: {err}")))?;
-                let digest = compiled.digest();
-                let signer_key_id = compiled.signer_key_id();
-
-                let wasm_config = match (compiled.abi_version(), current_decl.get("config")) {
-                    (WasmPluginAbiVersion::V0_2_0, Some(cfg_val)) => {
-                        WasmPluginConfig::from_entries(lower_config_value_to_entries(cfg_val)?)
-                    }
-                    (WasmPluginAbiVersion::V0_2_0, None) => WasmPluginConfig::empty(),
-                    (WasmPluginAbiVersion::V0_1_0, Some(cfg_val)) => {
-                        let bytes = postcard::to_allocvec(cfg_val).map_err(|err| {
-                            CoreError::custom(format!("WASM_CONFIG_ENCODE_FAILED: {err}"))
-                        })?;
-                        WasmPluginConfig::from_raw(bytes)
-                    }
-                    (WasmPluginAbiVersion::V0_1_0, None) => WasmPluginConfig::empty(),
-                };
-
-                let observer = WasmPluginObserver::new();
-                let inner_component = loader
-                    .into_component_with_manifest(compiled, &manifest, Some(observer.clone()))
-                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
-                let canonical_path = if base_dir.is_some() {
-                    compile_path
-                } else {
-                    tokio::fs::canonicalize(&compile_path)
+            let is_initial =
+                initial_activation.swap(false, Ordering::AcqRel) && *current_decl == initial_decl;
+            let (manifest, compile_path) = if is_initial {
+                (initial_manifest, resolved_path)
+            } else {
+                let compile_path = if base_dir.is_some() {
+                    resolve_confined_wasm_path_async(&specifier, base_dir.as_deref())
                         .await
-                        .unwrap_or(compile_path)
+                        .map_err(|err| {
+                            CoreError::custom(format!("WASM_PATH_OUTSIDE_BASE_DIR: {err}"))
+                        })?
+                } else {
+                    resolved_path
                 };
-
-                let outer_fiber_id = ctx.fiber().id();
-                let child_fiber = ctx.use_component_with(
-                    inner_component.clone(),
-                    Arc::new(wasm_config),
-                    FiberOptions::default(),
-                )?;
-
-                match child_fiber.settle().await {
-                    FiberSnapshot::Active => {
-                        plugins_table.record_for_fiber(
-                            outer_fiber_id,
-                            ActiveWasmPlugin {
-                                path: canonical_path,
-                                specifier,
-                                component: inner_component,
-                                manifest,
-                                observer,
-                                digest,
-                                signer_key_id,
-                            },
-                        );
-                    }
-                    FiberSnapshot::Failed { reason } => {
-                        let _ = child_fiber.dispose().await;
-                        return Err(CoreError::custom(reason));
-                    }
-                    other => {
-                        let _ = child_fiber.dispose().await;
-                        return Err(CoreError::custom(format!(
-                            "wasm plugin `{specifier}` failed to activate: {other:?}"
-                        )));
+                let (p, b) = (compile_path.clone(), base_dir.clone());
+                let sidecar = tokio::task::spawn_blocking(move || {
+                    load_wasm_sidecar_manifest_confined(
+                        &p,
+                        b.as_deref(),
+                        DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    CoreError::custom(format!(
+                        "INVALID_WASM_MANIFEST: failed to join sidecar manifest loader task: {err}"
+                    ))
+                })?
+                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+                let refreshed_inject = sidecar
+                    .as_ref()
+                    .map(|(_, m)| m.to_inject())
+                    .unwrap_or_else(Inject::empty);
+                let manifest = Arc::new(
+                    resolve_decl_wasm_manifest_with_sidecar(&current_decl, sidecar).map_err(
+                        |err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")),
+                    )?,
+                );
+                if let Some(ref schema) = manifest.config_schema {
+                    validate_decl_wasm_config(&specifier, current_decl.get("config"), schema)?;
+                }
+                {
+                    let mut state = lock(&manifest_state);
+                    if state.inner_fiber.as_ref().map(Fiber::id) == Some(ctx.fiber().id()) {
+                        state.wasm_manifest_inject = Some(refreshed_inject);
                     }
                 }
+                (manifest, compile_path)
+            };
 
-                Ok(EffectOutput::async_disposer(move || {
-                    let plugins_table = plugins_table.clone();
-                    let child_fiber = child_fiber.clone();
-                    Box::pin(async move {
-                        plugins_table.remove_by_fiber(outer_fiber_id);
-                        let _ = child_fiber.dispose().await;
-                        Ok(())
-                    })
-                }))
-            })
-        }))
-        .with_name(name)
-        .with_inject(inject);
+            let compiled = loader
+                .compile_file_with_manifest_async(&compile_path, &manifest)
+                .await
+                .map_err(|err| CoreError::custom(format!("WASM_COMPILE_FAILED: {err}")))?;
+            let (digest, signer_key_id) = (compiled.digest(), compiled.signer_key_id());
 
-        let fiber = inner_ctx.use_component_with(wrapper, Arc::new(decl.clone()), options)?;
-        return Ok(SpawnedInnerFiber {
-            fiber,
-            wasm_manifest_inject: Some(sidecar_manifest_inject),
-        });
-    }
+            let wasm_config = match (compiled.abi_version(), current_decl.get("config")) {
+                (WasmPluginAbiVersion::V0_2_0, Some(v)) => {
+                    WasmPluginConfig::from_entries(lower_config_value_to_entries(v)?)
+                }
+                (WasmPluginAbiVersion::V0_1_0, Some(v)) => {
+                    WasmPluginConfig::from_raw(postcard::to_allocvec(v).map_err(|err| {
+                        CoreError::custom(format!("WASM_CONFIG_ENCODE_FAILED: {err}"))
+                    })?)
+                }
+                (_, None) => WasmPluginConfig::empty(),
+            };
 
-    #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
-    if is_wasm_specifier(&name) {
-        return Err(CoreError::custom(format!(
-            "WASM_HOST_DISABLED: WASM module `{name}` cannot be loaded because the `wasm-host` feature is disabled on this target"
-        )));
-    }
+            let observer = WasmPluginObserver::new();
+            let inner_component = loader
+                .into_component_with_manifest(compiled, &manifest, Some(observer.clone()))
+                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+            let canonical_path = if base_dir.is_some() {
+                compile_path
+            } else {
+                tokio::fs::canonicalize(&compile_path)
+                    .await
+                    .unwrap_or(compile_path)
+            };
 
-    Err(CoreError::custom(format!(
-        "MODULE_NOT_FOUND: component `{name}` not registered"
-    )))
+            let outer_fiber_id = ctx.fiber().id();
+            let child_fiber = ctx.use_component_with(
+                inner_component.clone(),
+                Arc::new(wasm_config),
+                FiberOptions::default(),
+            )?;
+
+            match child_fiber.settle().await {
+                FiberSnapshot::Active => plugins_table.record_for_fiber(
+                    outer_fiber_id,
+                    ActiveWasmPlugin {
+                        path: canonical_path,
+                        specifier,
+                        component: inner_component,
+                        manifest,
+                        observer,
+                        digest,
+                        signer_key_id,
+                    },
+                ),
+                FiberSnapshot::Failed { reason } => {
+                    let _ = child_fiber.dispose().await;
+                    return Err(CoreError::custom(reason));
+                }
+                other => {
+                    let _ = child_fiber.dispose().await;
+                    return Err(CoreError::custom(format!(
+                        "wasm plugin `{specifier}` failed to activate: {other:?}"
+                    )));
+                }
+            }
+
+            Ok(EffectOutput::async_disposer(move || {
+                let (plugins_table, child_fiber) = (plugins_table.clone(), child_fiber.clone());
+                Box::pin(async move {
+                    plugins_table.remove_by_fiber(outer_fiber_id);
+                    let _ = child_fiber.dispose().await;
+                    Ok(())
+                })
+            }))
+        })
+    }))
+    .with_name(name)
+    .with_inject(inject);
+
+    Ok(SpawnedInnerFiber {
+        fiber: inner_ctx.use_component_with(wrapper, Arc::new(decl.clone()), options)?,
+        wasm_manifest_inject: Some(sidecar_manifest_inject),
+    })
 }
 
-async fn settle_inner_fiber(fiber: &Fiber) -> Result<(), CoreError> {
-    match fiber.settle().await {
+async fn spawn_and_settle_inner(
+    isolated_ctx: &Context,
+    decl: &ConfigValue,
+    env: &SpecRuntimeEnv,
+    controller_state: &Arc<Mutex<SpecControllerState>>,
+    inner_slot: &SpecInnerSlot,
+    outer_fiber: &Fiber,
+    commit: &CommitHook,
+) -> Result<(), CoreError> {
+    let options = make_inner_fiber_options(
+        Arc::clone(controller_state),
+        Arc::clone(inner_slot),
+        outer_fiber.clone(),
+        Arc::clone(commit),
+    );
+    let spawned = spawn_inner_fiber(
+        isolated_ctx,
+        decl,
+        env,
+        options,
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+        controller_state,
+    )?;
+    let inner = spawned.fiber;
+    {
+        let mut state = lock(controller_state);
+        state.inner_fiber = Some(inner.clone());
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+        {
+            state.wasm_manifest_inject = spawned.wasm_manifest_inject;
+        }
+        *lock(inner_slot) = Some(inner.clone());
+    }
+    match inner.settle().await {
         FiberSnapshot::Failed { reason } => Err(CoreError::custom(reason)),
         _ => Ok(()),
     }
@@ -734,68 +707,42 @@ async fn detach_and_dispose_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_decl_fiber(
     parent_ctx: &Context,
     decl: ConfigValue,
     commit: CommitHook,
-    components: &ComponentMap,
-    active_isolates: &ActiveIsolateMap,
-    global_realms: &GlobalRealmMap,
-    on_commit: &Option<GroupCommitCallback>,
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))] wasm: &WasmSpawnerState,
+    env: &SpecRuntimeEnv,
 ) -> Result<Fiber, CoreError> {
     let name = decl_name(&decl);
-
     if is_native_dynamic_library(&name) {
         return Err(CoreError::custom(format!(
             "NATIVE_MODULE_REJECTED: native dynamic library `{name}` is forbidden"
         )));
     }
-
-    let disabled = is_decl_disabled(&decl);
-    if !disabled && name != GROUP_NAME && !components.contains(&name) {
-        #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+    if !is_decl_disabled(&decl) && name != GROUP_NAME && !env.components.contains(&name) {
         if is_wasm_specifier(&name) {
+            #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
             return Err(CoreError::custom(format!(
                 "WASM_HOST_DISABLED: WASM module `{name}` cannot be loaded because the `wasm-host` feature is disabled on this target"
             )));
-        }
-        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-        let is_known_wasm = is_wasm_specifier(&name);
-        #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
-        let is_known_wasm = false;
-        if !is_known_wasm {
+        } else {
             return Err(CoreError::custom(format!(
                 "MODULE_NOT_FOUND: component `{name}` not registered"
             )));
         }
     }
 
-    let effective_parent = apply_active_isolates(parent_ctx, active_isolates);
     let inner_slot: SpecInnerSlot = Arc::new(Mutex::new(None));
-    let spec_parent =
-        effective_parent.extend_with(SPEC_INNER_FIBER_META_KEY, Arc::clone(&inner_slot));
-
-    let env = SpecRuntimeEnv {
-        components: components.clone(),
-        active_isolates: Arc::clone(active_isolates),
-        global_realms: Arc::clone(global_realms),
-        on_commit: on_commit.clone(),
-        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-        wasm: wasm.clone(),
-    };
+    let spec_parent = apply_active_isolates(parent_ctx, &env.active_isolates)
+        .extend_with(SPEC_INNER_FIBER_META_KEY, Arc::clone(&inner_slot));
+    let env = env.clone();
 
     let controller = Component::with_config_async::<ConfigValue, _>(move |ctx, initial_cfg| {
-        let env = env.clone();
-        let commit = Arc::clone(&commit);
-        let inner_slot = Arc::clone(&inner_slot);
-
+        let (env, commit, inner_slot) = (env.clone(), Arc::clone(&commit), Arc::clone(&inner_slot));
         Box::pin(async move {
             let initial_decl = (*initial_cfg).clone();
             let base_ctx = ctx.clone();
             let outer_fiber = ctx.fiber().clone();
-
             let mut isolate_state = SpecIsolateState::new(Arc::clone(&env.global_realms));
             let isolated_ctx = isolate_state.apply(&base_ctx, &initial_decl)?;
 
@@ -812,148 +759,109 @@ fn spawn_decl_fiber(
             }));
 
             if !is_decl_disabled(&initial_decl) {
-                let options = make_inner_fiber_options(
-                    Arc::clone(&controller_state),
-                    Arc::clone(&inner_slot),
-                    outer_fiber.clone(),
-                    Arc::clone(&commit),
-                );
-                let spawned = spawn_inner_fiber(
+                spawn_and_settle_inner(
                     &isolated_ctx,
                     &initial_decl,
                     &env,
-                    options,
-                    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
                     &controller_state,
-                )?;
-                let inner = spawned.fiber;
-                {
-                    let mut state = lock(&controller_state);
-                    state.inner_fiber = Some(inner.clone());
-                    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-                    {
-                        state.wasm_manifest_inject = spawned.wasm_manifest_inject;
-                    }
-                    *lock(&inner_slot) = Some(inner.clone());
-                }
-                settle_inner_fiber(&inner).await?;
+                    &inner_slot,
+                    &outer_fiber,
+                    &commit,
+                )
+                .await?;
             }
 
-            let update_state = Arc::clone(&controller_state);
-            let update_slot = Arc::clone(&inner_slot);
-            let update_env = env.clone();
-            let update_base_ctx = base_ctx.clone();
-            let update_outer_fiber = outer_fiber.clone();
-            let update_commit = Arc::clone(&commit);
-
-            let _update_sub = ctx.fiber().on_update(move |next_cfg, _restart| {
-                let update_state = Arc::clone(&update_state);
-                let update_slot = Arc::clone(&update_slot);
-                let update_env = update_env.clone();
-                let update_base_ctx = update_base_ctx.clone();
-                let update_outer_fiber = update_outer_fiber.clone();
-                let update_commit = Arc::clone(&update_commit);
-
+            let (u_state, u_slot, u_env, u_ctx, u_outer, u_commit) = (
+                Arc::clone(&controller_state),
+                Arc::clone(&inner_slot),
+                env,
+                base_ctx,
+                outer_fiber,
+                commit,
+            );
+            let _update_sub = ctx.fiber().on_update(move |next_cfg, _| {
+                let (u_state, u_slot, u_env, u_ctx, u_outer, u_commit) = (
+                    Arc::clone(&u_state),
+                    Arc::clone(&u_slot),
+                    u_env.clone(),
+                    u_ctx.clone(),
+                    u_outer.clone(),
+                    Arc::clone(&u_commit),
+                );
                 Box::pin(async move {
-                    let next_decl = next_cfg
+                    let next_decl = (*next_cfg
                         .downcast::<ConfigValue>()
-                        .map_err(|_| CoreError::custom("spec update config type mismatch"))?;
-                    let next_decl = (*next_decl).clone();
+                        .map_err(|_| CoreError::custom("spec update config type mismatch"))?)
+                    .clone();
 
-                    let (
-                        prev_decl,
-                        isolate_changed,
-                        intercept_changed,
-                        name_changed,
-                        inject_changed,
-                        has_inner,
-                    ) = {
-                        let state = lock(&update_state);
-                        if state.disposed || state.current_decl == next_decl {
+                    let (prev, iso_chg, icpt_chg, nm_chg, inj_chg, has_inner) = {
+                        let s = lock(&u_state);
+                        if s.disposed || s.current_decl == next_decl {
                             return Ok(());
                         }
-                        let prev = state.current_decl.clone();
-                        let iso = prev.get("isolate") != next_decl.get("isolate");
-                        let icpt = prev.get("intercept") != next_decl.get("intercept");
-                        let nm = decl_name(&prev) != decl_name(&next_decl);
-                        let inj = prev.get("inject") != next_decl.get("inject");
-                        let has = state.inner_fiber.is_some();
-                        (prev, iso, icpt, nm, inj, has)
+                        let p = s.current_decl.clone();
+                        (
+                            p.clone(),
+                            p.get("isolate") != next_decl.get("isolate"),
+                            p.get("intercept") != next_decl.get("intercept"),
+                            decl_name(&p) != decl_name(&next_decl),
+                            p.get("inject") != next_decl.get("inject"),
+                            s.inner_fiber.is_some(),
+                        )
                     };
 
-                    // Step 1: update per-spec isolate boundary first.
-                    let isolated_ctx = if isolate_changed {
-                        let mut state = lock(&update_state);
-                        let next_iso = state.isolate_state.apply(&update_base_ctx, &next_decl)?;
-                        state.effective_isolate_ctx = next_iso.clone();
+                    let isolated_ctx = if iso_chg {
+                        let mut s = lock(&u_state);
+                        let next_iso = s.isolate_state.apply(&u_ctx, &next_decl)?;
+                        s.effective_isolate_ctx = next_iso.clone();
                         next_iso
                     } else {
-                        lock(&update_state).effective_isolate_ctx.clone()
+                        lock(&u_state).effective_isolate_ctx.clone()
                     };
 
-                    // Step 2: handle disabled: true -> detach & dispose active inner fiber.
                     if is_decl_disabled(&next_decl) {
-                        lock(&update_state).current_decl = next_decl;
-                        detach_and_dispose_inner(&update_state, &update_slot).await;
+                        lock(&u_state).current_decl = next_decl;
+                        detach_and_dispose_inner(&u_state, &u_slot).await;
                         return Ok(());
                     }
 
-                    // Step 3: if no inner fiber, or isolate/intercept/name changed, respawn inner fiber.
-                    if !has_inner || isolate_changed || intercept_changed || name_changed {
-                        lock(&update_state).current_decl = next_decl.clone();
-                        detach_and_dispose_inner(&update_state, &update_slot).await;
-
-                        let options = make_inner_fiber_options(
-                            Arc::clone(&update_state),
-                            Arc::clone(&update_slot),
-                            update_outer_fiber.clone(),
-                            Arc::clone(&update_commit),
-                        );
-                        let spawned = spawn_inner_fiber(
+                    if !has_inner || iso_chg || icpt_chg || nm_chg {
+                        lock(&u_state).current_decl = next_decl.clone();
+                        detach_and_dispose_inner(&u_state, &u_slot).await;
+                        return spawn_and_settle_inner(
                             &isolated_ctx,
                             &next_decl,
-                            &update_env,
-                            options,
-                            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-                            &update_state,
-                        )?;
-                        let inner = spawned.fiber;
-                        {
-                            let mut state = lock(&update_state);
-                            state.inner_fiber = Some(inner.clone());
-                            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-                            {
-                                state.wasm_manifest_inject = spawned.wasm_manifest_inject;
-                            }
-                            *lock(&update_slot) = Some(inner.clone());
-                        }
-                        return settle_inner_fiber(&inner).await;
+                            &u_env,
+                            &u_state,
+                            &u_slot,
+                            &u_outer,
+                            &u_commit,
+                        )
+                        .await;
                     }
 
-                    // Step 4: live in-place update of existing inner fiber.
                     let (inner, wasm_manifest_inject) = {
-                        let mut state = lock(&update_state);
-                        state.current_decl = next_decl.clone();
+                        let mut s = lock(&u_state);
+                        s.current_decl = next_decl.clone();
                         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-                        let manifest_inject = state.wasm_manifest_inject.clone();
+                        let mi = s.wasm_manifest_inject.clone();
                         #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
-                        let manifest_inject: Option<()> = None;
-                        (state.inner_fiber.clone(), manifest_inject)
+                        let mi: Option<()> = None;
+                        (s.inner_fiber.clone(), mi)
                     };
                     let Some(inner) = inner else {
                         return Ok(());
                     };
 
-                    if inject_changed {
+                    if inj_chg {
                         let name = decl_name(&next_decl);
                         let decl_inject = parse_decl_inject(&next_decl);
-                        let effective_inject = if let Some(comp) = update_env.components.get(&name)
-                        {
+                        let effective = if let Some(comp) = u_env.components.get(&name) {
                             merge_component_inject(comp.inject_deps(), decl_inject)
                         } else {
                             #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-                            if let Some(ref manifest_inject) = wasm_manifest_inject {
-                                merge_component_inject(manifest_inject, decl_inject)
+                            if let Some(ref mi) = wasm_manifest_inject {
+                                merge_component_inject(mi, decl_inject)
                             } else {
                                 decl_inject
                             }
@@ -963,32 +871,29 @@ fn spawn_decl_fiber(
                                 decl_inject
                             }
                         };
-                        let _ = inner.set_inject(effective_inject);
+                        let _ = inner.set_inject(effective);
                     }
 
-                    if next_decl != prev_decl {
+                    if next_decl != prev {
                         let boxed: Arc<dyn Any + Send + Sync> = Arc::new(next_decl);
                         let ptr = Arc::as_ptr(&boxed) as *const () as usize;
-                        lock(&update_state).pending_update_ptrs.insert(ptr);
-                        let update_res = inner.update(boxed).await;
-                        lock(&update_state).pending_update_ptrs.remove(&ptr);
-                        if let Err(err) = update_res
+                        lock(&u_state).pending_update_ptrs.insert(ptr);
+                        let res = inner.update(boxed).await;
+                        lock(&u_state).pending_update_ptrs.remove(&ptr);
+                        if let Err(err) = res
                             && !matches!(err, CoreError::UpdateSuperseded(_))
                         {
                             return Err(err);
                         }
                     }
-
                     Ok(())
                 })
             })?;
 
-            let teardown_state = Arc::clone(&controller_state);
-            let teardown_slot = Arc::clone(&inner_slot);
             Ok(EffectOutput::async_disposer(move || {
                 Box::pin(async move {
-                    lock(&teardown_state).disposed = true;
-                    detach_and_dispose_inner(&teardown_state, &teardown_slot).await;
+                    lock(&controller_state).disposed = true;
+                    detach_and_dispose_inner(&controller_state, &inner_slot).await;
                     Ok(())
                 })
             }))
@@ -1001,6 +906,22 @@ fn spawn_decl_fiber(
 
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 const MAX_CONFIG_LOWER_DEPTH: usize = 64;
+
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+fn push_lowered_node(
+    value: &ConfigValue,
+    nodes: &mut Vec<WasmConfigValue>,
+    depth: usize,
+) -> Result<u32, CoreError> {
+    let lowered = lower_config_value_node(value, nodes, depth + 1)?;
+    let idx = u32::try_from(nodes.len()).map_err(|_| {
+        CoreError::custom(
+            "WASM_CONFIG_ENCODE_FAILED: declarative config node table exceeds u32::MAX",
+        )
+    })?;
+    nodes.push(lowered);
+    Ok(idx)
+}
 
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 fn lower_config_value_node(
@@ -1018,67 +939,48 @@ fn lower_config_value_node(
         ConfigValue::Bool(b) => Ok(WasmConfigValue::Bool(*b)),
         ConfigValue::Int(i) => Ok(WasmConfigValue::Int(*i)),
         ConfigValue::Float(f) => Ok(WasmConfigValue::Float(*f)),
-        ConfigValue::String(s) => Ok(WasmConfigValue::String(s.clone())),
-        ConfigValue::Array(items) => {
-            let mut indices = Vec::with_capacity(items.len());
-            for item in items {
-                let lowered = lower_config_value_node(item, nodes, depth + 1)?;
-                let idx = u32::try_from(nodes.len()).map_err(|_| {
-                    CoreError::custom(
-                        "WASM_CONFIG_ENCODE_FAILED: declarative config node table exceeds u32::MAX",
-                    )
-                })?;
-                nodes.push(lowered);
-                indices.push(idx);
-            }
-            Ok(WasmConfigValue::Array(indices))
-        }
-        ConfigValue::Object(map) => {
-            let mut fields = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                let lowered = lower_config_value_node(v, nodes, depth + 1)?;
-                let idx = u32::try_from(nodes.len()).map_err(|_| {
-                    CoreError::custom(
-                        "WASM_CONFIG_ENCODE_FAILED: declarative config node table exceeds u32::MAX",
-                    )
-                })?;
-                nodes.push(lowered);
-                fields.push(WasmConfigField {
-                    key: k.clone(),
-                    node: idx,
-                });
-            }
-            Ok(WasmConfigValue::Object(fields))
-        }
+        ConfigValue::String(s) | ConfigValue::JsExpr(s) => Ok(WasmConfigValue::String(s.clone())),
+        ConfigValue::Array(items) => Ok(WasmConfigValue::Array(
+            items
+                .iter()
+                .map(|item| push_lowered_node(item, nodes, depth))
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        ConfigValue::Object(map) => Ok(WasmConfigValue::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    Ok::<_, CoreError>(WasmConfigField {
+                        key: k.clone(),
+                        node: push_lowered_node(v, nodes, depth)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
         ConfigValue::RawValue(inner) => lower_config_value_node(inner, nodes, depth + 1),
-        ConfigValue::JsExpr(expr) => Ok(WasmConfigValue::String(expr.clone())),
         ConfigValue::Opaque(_) => Err(CoreError::custom(
             "WASM_CONFIG_ENCODE_FAILED: opaque host values cannot be lowered to WASM 0.2.0 config",
         )),
     }
 }
 
-/// Lowers a declarative [`ConfigValue`] into typed `cordis:plugin@0.2.0` [`WasmConfigEntry`] items
-/// without using `postcard` serialization.
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub fn lower_config_value_to_entries(
     cfg_val: &ConfigValue,
 ) -> Result<Vec<WasmConfigEntry>, CoreError> {
     match unwrap_raw(cfg_val) {
-        ConfigValue::Object(map) => {
-            let mut entries = Vec::with_capacity(map.len());
-            for (key, value) in map {
+        ConfigValue::Object(map) => map
+            .iter()
+            .map(|(key, value)| {
                 let mut nodes = Vec::new();
                 let lowered = lower_config_value_node(value, &mut nodes, 0)?;
-                entries.push(WasmConfigEntry {
+                Ok(WasmConfigEntry {
                     key: key.clone(),
                     value: lowered,
                     nodes,
-                });
-            }
-            Ok(entries)
-        }
+                })
+            })
+            .collect(),
         other => {
             let mut nodes = Vec::new();
             let lowered = lower_config_value_node(other, &mut nodes, 0)?;
