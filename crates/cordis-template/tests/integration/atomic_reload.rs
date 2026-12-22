@@ -373,8 +373,8 @@ fn reload_source_evicts_dependent_components_while_atomically_replacing_reloaded
         "reloaded Card component must remain registered"
     );
     assert!(
-        ctx.components.get("Wrapper").is_none(),
-        "dependent Wrapper component must be evicted"
+        ctx.components.get("Wrapper").is_some(),
+        "dependent Wrapper component must be atomically recompiled and retained"
     );
     assert_eq!(
         service.render(page_path, &HashMap::new()).unwrap().html,
@@ -474,5 +474,243 @@ fn concurrent_reload_source_never_drops_registered_component() {
     assert_eq!(
         final_render.html,
         format!("<main><div class=\"card\">v{reload_iterations}</div></main>")
+    );
+}
+
+#[test]
+fn reload_source_atomically_recompiles_transitive_dependents_and_preserves_lkg_on_error() {
+    let service = TemplateService::new();
+    let leaf_path = Path::new("components/Leaf.cordis");
+    let mid_path = Path::new("components/Mid.cordis");
+    let page_path = Path::new("pages/Home.cordis");
+
+    let leaf_id = service
+        .register_component("Leaf", leaf_path, "<span>v1</span>", PropSchema::new())
+        .expect("register Leaf")
+        .id();
+    let mid_id = service
+        .register_component(
+            "Mid",
+            mid_path,
+            "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<div><Leaf /></div>",
+            PropSchema::new(),
+        )
+        .expect("register Mid")
+        .id();
+    let page_id = service
+        .register_template(
+            page_path,
+            "---\nimport Mid from \"../components/Mid.cordis\";\n---\n<main><Mid /></main>",
+        )
+        .expect("register Home")
+        .id();
+
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<main><div><span>v1</span></div></main>"
+    );
+
+    // 1. Valid edit to Leaf atomically recompiles Leaf, Mid, and Home without dropping any of them
+    let (outcome, affected) = {
+        let cache = service.cache();
+        cache
+            .write()
+            .unwrap()
+            .reload_source(leaf_path, "<span>v2</span>")
+            .expect("reload Leaf v2")
+    };
+    assert!(matches!(outcome, CacheUpdateOutcome::Compiled { .. }));
+    assert!(affected.contains(&leaf_id));
+    assert!(affected.contains(&mid_id));
+    assert!(affected.contains(&page_id));
+
+    {
+        let cache = service.cache();
+        let guard = cache.read().unwrap();
+        assert!(guard.get_by_id(leaf_id).is_some());
+        assert!(guard.get_by_id(mid_id).is_some());
+        assert!(guard.get_by_id(page_id).is_some());
+    }
+    let ctx = service.render_context();
+    assert!(ctx.components.get("Leaf").is_some());
+    assert!(ctx.components.get("Mid").is_some());
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<main><div><span>v2</span></div></main>"
+    );
+
+    // 2. Broken syntax edit to Leaf fails compilation and preserves last-known-good cache & registry
+    let err = {
+        let cache = service.cache();
+        cache
+            .write()
+            .unwrap()
+            .reload_source(leaf_path, "{#if unclosed}<span>broken</span>")
+    };
+    assert!(err.is_err(), "broken syntax must fail reload_source");
+    {
+        let cache = service.cache();
+        let guard = cache.read().unwrap();
+        assert!(guard.get_by_id(leaf_id).is_some());
+        assert!(guard.get_by_id(mid_id).is_some());
+        assert!(guard.get_by_id(page_id).is_some());
+    }
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<main><div><span>v2</span></div></main>"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn watcher_preserves_last_known_good_cache_on_unreadable_and_invalid_utf8_files() {
+    use cordis_fs::{
+        Fs, MemoryFs, RemoveOptions, WatchEvent, WatchEventKind, WatchOptions, WriteOptions,
+    };
+    use cordis_template::TemplateWatcher;
+
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("mem:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+    fs.mkdir(
+        "mem:///templates",
+        cordis_fs::MkdirOptions { recursive: true },
+    )
+    .await
+    .expect("mkdir templates");
+    fs.write_file(
+        "mem:///templates/Badge.cordis",
+        b"<em>ok-v1</em>".as_slice(),
+        WriteOptions::default(),
+    )
+    .await
+    .expect("write Badge");
+    fs.write_file(
+        "mem:///templates/Page.cordis",
+        b"---\nimport Badge from \"./Badge.cordis\";\n---\n<p><Badge /></p>".as_slice(),
+        WriteOptions::default(),
+    )
+    .await
+    .expect("write Page");
+
+    let service = TemplateService::new();
+    let badge_path = Path::new("/templates/Badge.cordis");
+    let page_path = Path::new("/templates/Page.cordis");
+    let badge_id = service
+        .register_component("Badge", badge_path, "<em>ok-v1</em>", PropSchema::new())
+        .expect("register Badge")
+        .id();
+    let page_id = service
+        .register_template(
+            page_path,
+            "---\nimport Badge from \"./Badge.cordis\";\n---\n<p><Badge /></p>",
+        )
+        .expect("register Page")
+        .id();
+
+    let fs_watcher = fs
+        .watch(
+            "mem:///templates",
+            WatchOptions {
+                filter: None,
+                debounce_ms: None,
+            },
+        )
+        .expect("fs watch");
+    let badge_url = fs_watcher.url().join("/templates/Badge.cordis").unwrap();
+    let (evt_tx, mut evt_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _tpl_watcher = TemplateWatcher::attach_with_fs(
+        Arc::clone(&fs_watcher),
+        fs.clone(),
+        service.cache(),
+        Some(Arc::new(move |evt| {
+            let _ = evt_tx.send(evt);
+        })),
+    );
+
+    // 1. Invalid UTF-8 bytes emit an error event with empty invalidated list and preserve LKG cache
+    fs.write_file(
+        "mem:///templates/Badge.cordis",
+        vec![0xffu8, 0xfe, 0xfd],
+        WriteOptions::default(),
+    )
+    .await
+    .expect("write invalid utf8");
+    fs_watcher.emit_event(WatchEvent {
+        url: badge_url.clone(),
+        kind: WatchEventKind::Modify,
+    });
+    let utf8_evt = tokio::time::timeout(std::time::Duration::from_secs(2), evt_rx.recv())
+        .await
+        .expect("utf8 event timeout")
+        .expect("utf8 event");
+    assert!(utf8_evt.error.is_some(), "invalid UTF-8 must report error");
+    assert!(
+        utf8_evt.invalidated.is_empty(),
+        "invalid UTF-8 must not evict cached templates"
+    );
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<p><em>ok-v1</em></p>"
+    );
+
+    // 2. Transiently missing file emits an error event with empty invalidated list and preserves LKG
+    fs.remove("mem:///templates/Badge.cordis", RemoveOptions::default())
+        .await
+        .expect("remove Badge");
+    fs_watcher.emit_event(WatchEvent {
+        url: badge_url.clone(),
+        kind: WatchEventKind::Modify,
+    });
+    let missing_evt = tokio::time::timeout(std::time::Duration::from_secs(2), evt_rx.recv())
+        .await
+        .expect("missing event timeout")
+        .expect("missing event");
+    assert!(
+        missing_evt.error.is_some(),
+        "missing file must report error"
+    );
+    assert!(
+        missing_evt.invalidated.is_empty(),
+        "transient read error must not evict cached templates"
+    );
+    {
+        let cache = service.cache();
+        let guard = cache.read().unwrap();
+        assert!(guard.get_by_id(badge_id).is_some());
+        assert!(guard.get_by_id(page_id).is_some());
+    }
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<p><em>ok-v1</em></p>"
+    );
+
+    // 3. Writing valid content recovers cleanly and updates both Badge and Page atomically
+    fs.write_file(
+        "mem:///templates/Badge.cordis",
+        b"<em>ok-v2</em>".as_slice(),
+        WriteOptions::default(),
+    )
+    .await
+    .expect("write Badge v2");
+    fs_watcher.emit_event(WatchEvent {
+        url: badge_url,
+        kind: WatchEventKind::Modify,
+    });
+    let ok_evt = tokio::time::timeout(std::time::Duration::from_secs(2), evt_rx.recv())
+        .await
+        .expect("ok event timeout")
+        .expect("ok event");
+    assert!(
+        ok_evt.error.is_none(),
+        "valid reload should succeed: {:?}",
+        ok_evt.error
+    );
+    assert!(ok_evt.invalidated.contains(&badge_id));
+    assert!(ok_evt.invalidated.contains(&page_id));
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<p><em>ok-v2</em></p>"
     );
 }

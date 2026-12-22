@@ -1,50 +1,38 @@
-//! Buffered and in-order `FuturesOrdered` streaming renderer for compiled flat IR templates.
-//!
-//! Automatically applies context-aware escaping via `cordis-ssr` (`escape_text`,
-//! `escape_attr`, `escape_style`, `escape_template`, `escape_script_json`), resolves
-//! props and `<slot>` outlets in O(1) time via dense integer indices, and integrates
-//! with [`cordis_ssr::RenderOptions`], [`cordis_ssr::HtmlStream`], and
-//! [`cordis_ssr::render_stream_with_options`].
+//! Unified buffered and streaming IR renderer backed by `cordis-ssr`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt::{self, Write as _};
-#[cfg(not(target_arch = "wasm32"))]
-use std::future::Future;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_ssr::{
-    ClientDirective, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions,
-    SsrError, encode_island_props, fragment, h, raw, render_stream_with_options,
-    render_to_string_with_options as ssr_render_to_string_with_options, sanitize_srcset_attr,
-    sanitize_url_attr, try_suspense, write_escaped_attr, write_escaped_script_json,
-    write_escaped_style, write_escaped_template, write_escaped_text,
-    write_island_open_with_encoded_props,
+    ClientDirective, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError,
+    StreamingMode, encode_island_props, fragment, h, raw, render_stream_with_options,
+    sanitize_srcset_attr, sanitize_url_attr, try_suspense, try_suspense_with_error_fallback,
+    write_escaped_attr, write_escaped_script_json, write_escaped_style, write_escaped_template,
+    write_escaped_text, write_island_open_with_encoded_props,
 };
-use futures_util::future::BoxFuture;
-use futures_util::stream::{FuturesOrdered, Stream, StreamExt};
+use futures_util::{
+    future::BoxFuture,
+    stream::{Stream, StreamExt},
+};
 
-use crate::error::{SourceSpan, TemplateError, VmErrorKind};
+use crate::error::TemplateError;
 use crate::ir::{
     AttrSanitizer, CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, IrOp, PropArg, PropBinding,
 };
 use crate::value::TemplateValue;
 use crate::vm::{
-    BytecodeChunk, EvalValue, HostRegistry, LocalEnv, VmBudget, VmLimits,
-    eval_expression_borrowed_with_budget, execute_chunk_with_budget,
+    CompiledScript, HostRegistry, VmBudget, VmLimits, eval_script_expr, eval_script_iterable,
+    eval_script_truthy, run_frontmatter,
 };
 
-/// Default maximum nested component rendering depth to prevent infinite recursion.
 pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
-
-/// Async slot producer callback returning rendered HTML for a named or default slot.
 pub type AsyncSlotProducer =
     Arc<dyn Fn() -> BoxFuture<'static, Result<String, TemplateError>> + Send + Sync>;
 
-/// Runtime rendering context shared across buffered and streaming template renders.
 #[derive(Clone)]
 pub struct RenderContext {
     pub components: Arc<ComponentLibrary>,
@@ -54,388 +42,87 @@ pub struct RenderContext {
     pub max_component_depth: usize,
     pub async_slots: HashMap<String, AsyncSlotProducer>,
 }
-
 impl Default for RenderContext {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl RenderContext {
-    pub fn new() -> Self {
-        Self {
-            components: Arc::new(ComponentLibrary::new()),
-            hosts: Arc::new(HostRegistry::new()),
-            limits: VmLimits::default(),
-            options: RenderOptions::default(),
-            max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
-            async_slots: HashMap::new(),
-        }
+    crate::m! {
+        pub fn new() -> Self { Self { components: Arc::new(ComponentLibrary::new()), hosts: Arc::new(HostRegistry::new()), limits: VmLimits::default(), options: RenderOptions::default(), max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new() } }
+        pub fn with_components(mut self, c: Arc<ComponentLibrary>) -> Self { self.components = c; self }
+        pub fn with_hosts(mut self, h: Arc<HostRegistry>) -> Self { self.hosts = h; self }
+        pub fn with_limits(mut self, l: VmLimits) -> Self { self.limits = l; self }
+        pub fn with_options(mut self, o: RenderOptions) -> Self { self.options = o; self }
     }
-
-    pub fn with_components(mut self, components: Arc<ComponentLibrary>) -> Self {
-        self.components = components;
-        self
-    }
-
-    pub fn with_hosts(mut self, hosts: Arc<HostRegistry>) -> Self {
-        self.hosts = hosts;
-        self
-    }
-
-    pub fn with_limits(mut self, limits: VmLimits) -> Self {
-        self.limits = limits;
-        self
-    }
-
-    pub fn with_options(mut self, options: RenderOptions) -> Self {
-        self.options = options;
-        self
-    }
-
-    pub fn with_async_slot<F, Fut>(mut self, slot_name: impl Into<String>, producer: F) -> Self
+    pub fn with_async_slot<F, Fut>(mut self, name: impl Into<String>, producer: F) -> Self
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<String, TemplateError>> + Send + 'static,
     {
         self.async_slots
-            .insert(slot_name.into(), Arc::new(move || Box::pin(producer())));
+            .insert(name.into(), Arc::new(move || Box::pin(producer())));
         self
     }
 }
 
-// ---------------------------------------------------------------------------
-// Output sink & IR Evaluator
-// ---------------------------------------------------------------------------
-
-enum OutputSegment {
+enum Seg {
     Ready(String),
-    Pending {
-        fallback: Option<String>,
-        fut: BoxFuture<'static, Result<String, TemplateError>>,
-    },
+    Pending(
+        Option<String>,
+        BoxFuture<'static, Result<String, TemplateError>>,
+    ),
 }
-
-enum RenderSink<'a> {
-    Direct(&'a mut String),
-    Segments {
-        segments: &'a mut Vec<OutputSegment>,
-        initial_capacity: usize,
-    },
+struct Out {
+    segs: Vec<Seg>,
+    allow_async: bool,
+    cap: usize,
 }
-
-impl RenderSink<'_> {
-    #[inline]
-    fn target_buf(&mut self) -> &mut String {
-        match self {
-            Self::Direct(out) => out,
-            Self::Segments {
-                segments,
-                initial_capacity,
-            } => {
-                if !matches!(segments.last(), Some(OutputSegment::Ready(_))) {
-                    let cap = std::mem::take(initial_capacity);
-                    segments.push(OutputSegment::Ready(String::with_capacity(cap)));
-                }
-                match segments.last_mut() {
-                    Some(OutputSegment::Ready(buf)) => buf,
-                    _ => unreachable!(),
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn push_str(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.target_buf().push_str(text);
-        }
-    }
-
-    #[inline]
-    fn push_with(&mut self, text: &str, f: fn(&str, &mut String)) {
-        if !text.is_empty() {
-            f(text, self.target_buf());
-        }
-    }
-
-    fn push_pending(
-        &mut self,
-        fallback: Option<String>,
-        fut: BoxFuture<'static, Result<String, TemplateError>>,
-    ) -> Result<(), TemplateError> {
-        match self {
-            Self::Direct(_) => Err(TemplateError::Render(
-                "template contains async slots; use render_to_string_async or render_stream"
-                    .to_owned(),
-            )),
-            Self::Segments { segments, .. } => {
-                segments.push(OutputSegment::Pending { fallback, fut });
-                Ok(())
-            }
-        }
+impl Out {
+    crate::m! {
+        fn new(allow_async: bool, cap: usize) -> Self { Self { segs: Vec::with_capacity(if allow_async { 4 } else { 1 }), allow_async, cap } }
+        fn push(&mut self, s: &str) { if !s.is_empty() { self.buf().push_str(s); } }
+        fn esc(&mut self, s: &str, f: fn(&str, &mut String)) { if !s.is_empty() { f(s, self.buf()); } }
+        fn into_string(mut self) -> String { match self.segs.pop() { Some(Seg::Ready(s)) => s, _ => String::new() } }
+        fn buf(&mut self) -> &mut String { if !matches!(self.segs.last(), Some(Seg::Ready(_))) { self.segs.push(Seg::Ready(String::with_capacity(std::mem::take(&mut self.cap)))); } match self.segs.last_mut() { Some(Seg::Ready(b)) => b, _ => unreachable!() } }
+        fn pending(&mut self, fb: Option<String>, fut: BoxFuture<'static, Result<String, TemplateError>>) -> Result<(), TemplateError> { if !self.allow_async { return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into())); } self.segs.push(Seg::Pending(fb, fut)); Ok(()) }
     }
 }
 
-impl fmt::Write for RenderSink<'_> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.push_str(s);
-        Ok(())
-    }
+crate::m! {
+    fn write_val(v: &TemplateValue, out: &mut Out, f: impl FnOnce(&str, &mut Out)) { match v { TemplateValue::Null => {} TemplateValue::Bool(b) => out.push(if *b { "true" } else { "false" }), TemplateValue::Int(n) => { let _ = write!(out.buf(), "{n}"); } TemplateValue::Float(fl) => { let _ = write!(out.buf(), "{fl}"); } TemplateValue::String(s) => f(s, out), _ => f(&v.to_json_string(), out) } }
+    fn write_attr(s: &str, san: AttrSanitizer, out: &mut Out) { match san { AttrSanitizer::Plain => out.esc(s, write_escaped_attr), AttrSanitizer::Url => out.esc(sanitize_url_attr(s).as_ref(), write_escaped_attr), AttrSanitizer::Srcset => out.esc(sanitize_srcset_attr(s).as_ref(), write_escaped_attr) } }
 }
 
-#[inline]
-fn expr_span(chunk: &BytecodeChunk) -> SourceSpan {
-    chunk.spans.first().copied().unwrap_or_default()
-}
-
-#[inline]
-fn charge_borrowed_for_render(
-    val: &EvalValue<'_>,
-    budget: &mut VmBudget,
-    span: SourceSpan,
-) -> Result<(), TemplateError> {
-    if let EvalValue::Borrowed(v) = val {
-        let weight = v.alloc_weight_capped(budget.remaining_allocations());
-        budget.charge_alloc(weight, span)?;
-    }
-    Ok(())
-}
-
-#[inline]
-fn write_display_value(
-    val: &TemplateValue,
-    sink: &mut RenderSink<'_>,
-    write_str_fn: impl FnOnce(&str, &mut RenderSink<'_>),
-) {
-    match val {
-        TemplateValue::Null => {}
-        TemplateValue::Bool(b) => sink.push_str(if *b { "true" } else { "false" }),
-        TemplateValue::Int(n) => {
-            let _ = write!(sink, "{n}");
-        }
-        TemplateValue::Float(f) => {
-            let _ = write!(sink, "{f}");
-        }
-        TemplateValue::String(s) => write_str_fn(s, sink),
-        TemplateValue::List(_) | TemplateValue::Map(_) => write_str_fn(&val.to_json_string(), sink),
-    }
-}
-
-#[inline]
-fn write_sanitized_attr(s: &str, sanitizer: AttrSanitizer, sink: &mut RenderSink<'_>) {
-    match sanitizer {
-        AttrSanitizer::Plain => sink.push_with(s, write_escaped_attr),
-        AttrSanitizer::Url => sink.push_with(sanitize_url_attr(s).as_ref(), write_escaped_attr),
-        AttrSanitizer::Srcset => {
-            sink.push_with(sanitize_srcset_attr(s).as_ref(), write_escaped_attr);
-        }
-    }
-}
-
-#[inline]
-fn write_script_json_value(val: &TemplateValue, sink: &mut RenderSink<'_>) {
-    match val {
-        TemplateValue::Null => sink.push_str("null"),
-        TemplateValue::Bool(b) => sink.push_str(if *b { "true" } else { "false" }),
-        TemplateValue::Int(n) => {
-            let _ = write!(sink, "{n}");
-        }
-        TemplateValue::Float(f) if f.is_finite() => {
-            let _ = write!(sink, "{f}");
-        }
-        TemplateValue::Float(_) => sink.push_str("null"),
-        _ => sink.push_with(&val.to_json_string(), write_escaped_script_json),
-    }
-}
-
-fn eval_prop_arg(
-    arg: &PropArg,
-    env: &LocalEnv<'_>,
-    budget: &mut VmBudget,
-    ctx: &RenderContext,
-) -> Result<TemplateValue, TemplateError> {
-    match arg {
-        PropArg::Static(v) => Ok(v.clone()),
-        PropArg::Expr(chunk) => {
-            eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?
-                .into_owned(budget, expr_span(chunk))
-        }
-    }
-}
-
-fn eval_child_props_map(
-    props: &[PropBinding],
-    env: &LocalEnv<'_>,
-    budget: &mut VmBudget,
-    ctx: &RenderContext,
-) -> Result<HashMap<String, TemplateValue>, TemplateError> {
-    let mut map = HashMap::with_capacity(props.len());
-    for b in props {
-        map.insert(b.name.clone(), eval_prop_arg(&b.arg, env, budget, ctx)?);
-    }
-    Ok(map)
-}
-
-enum ProvidedProps {
-    Mask(u64),
-    Vec(Vec<bool>),
-}
-
-impl ProvidedProps {
-    fn new(count: usize) -> Self {
-        if count <= 64 {
-            Self::Mask(0)
-        } else {
-            Self::Vec(vec![false; count])
-        }
-    }
-
-    #[inline]
-    fn mark(&mut self, i: usize) {
-        match self {
-            Self::Mask(m) => *m |= 1u64 << i,
-            Self::Vec(v) => v[i] = true,
-        }
-    }
-
-    #[inline]
-    fn is_set(&self, i: usize) -> bool {
-        match self {
-            Self::Mask(m) => (*m & (1u64 << i)) != 0,
-            Self::Vec(v) => v[i],
-        }
-    }
-}
-
-fn bind_direct_component_locals(
-    child: &CompiledTemplate,
-    props: &[PropBinding],
-    env: &LocalEnv<'_>,
-    budget: &mut VmBudget,
-    ctx: &RenderContext,
-) -> Result<Vec<TemplateValue>, TemplateError> {
-    let prop_count = child.prop_schema.len();
-    let mut locals = Vec::with_capacity(usize::from(child.local_count).max(1 + prop_count));
-    locals.resize(1 + prop_count, TemplateValue::Null);
-    let mut provided = ProvidedProps::new(prop_count);
-
-    for binding in props {
-        if let Some(idx) = child.prop_schema.index_of(&binding.name) {
-            let slot_idx = usize::from(idx);
-            locals[1 + slot_idx] = eval_prop_arg(&binding.arg, env, budget, ctx)?;
-            provided.mark(slot_idx);
-        } else if let PropArg::Expr(chunk) = &binding.arg {
-            let val = eval_expression_borrowed_with_budget(chunk, env, &ctx.hosts, budget)?;
-            charge_borrowed_for_render(&val, budget, expr_span(chunk))?;
-        }
-    }
-    for (i, default) in child.prop_schema.defaults.iter().enumerate() {
-        if let Some(default_val) = default
-            && !provided.is_set(i)
-        {
-            locals[1 + i] = default_val.clone();
-        }
-    }
-    Ok(locals)
-}
-
-enum SlotContent {
-    Ready(String),
-    Segments(Vec<OutputSegment>),
-}
-
-struct EvalState<'a> {
-    emitted_styles: &'a mut HashSet<Blake3Hash>,
+type Scopes = Vec<HashMap<String, (TemplateValue, bool)>>;
+struct Eval<'a> {
+    styles: &'a mut HashSet<Blake3Hash>,
     budget: &'a mut VmBudget,
     ctx: &'a RenderContext,
     depth: usize,
 }
 
-impl EvalState<'_> {
-    fn check_depth(&self, next_depth: usize) -> Result<(), TemplateError> {
-        if next_depth > self.ctx.max_component_depth {
-            return Err(TemplateError::Render(format!(
-                "maximum component nesting depth ({}) exceeded",
-                self.ctx.max_component_depth
-            )));
-        }
-        Ok(())
+impl Eval<'_> {
+    crate::m! {
+        fn chk(&self, next: usize) -> Result<(), TemplateError> { if next > self.ctx.max_component_depth { return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth))); } Ok(()) }
+        fn expr(&mut self, sc: &CompiledScript, env: &mut Scopes) -> Result<TemplateValue, TemplateError> { eval_script_expr(sc, env, &self.ctx.hosts, self.budget) }
+        fn props_map(&mut self, props: &[PropBinding], env: &mut Scopes) -> Result<HashMap<String, TemplateValue>, TemplateError> { let mut m = HashMap::with_capacity(props.len()); for p in props { let v = match &p.value { PropArg::Static(v) => v.clone(), PropArg::Expr(e) => self.expr(e, env)? }; m.insert(p.name.clone(), v); } Ok(m) }
+        fn eval_tpl(&mut self, tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, slots: &mut HashMap<String, Vec<Seg>>, out: &mut Out) -> Result<(), TemplateError> { self.chk(self.depth)?; let mut root = HashMap::with_capacity(1 + tpl.prop_schema.len()); root.insert("props".to_owned(), (TemplateValue::Map(props.clone()), true)); tpl.prop_schema.bind_into(props, &mut root); let mut env = vec![root]; if let Some(fm) = &tpl.frontmatter { run_frontmatter(fm, &mut env, &self.ctx.hosts, self.budget)?; } self.ops(&tpl.ops, &mut env, slots, out) }
     }
 
-    fn eval_expr<'e>(
-        &mut self,
-        chunk: &BytecodeChunk,
-        env: &'e LocalEnv<'e>,
-    ) -> Result<EvalValue<'e>, TemplateError> {
-        let val = eval_expression_borrowed_with_budget(chunk, env, &self.ctx.hosts, self.budget)?;
-        charge_borrowed_for_render(&val, self.budget, expr_span(chunk))?;
-        Ok(val)
-    }
-
-    fn eval_template(
-        &mut self,
-        template: &CompiledTemplate,
-        props: &HashMap<String, TemplateValue>,
-        sink: &mut RenderSink<'_>,
-    ) -> Result<(), TemplateError> {
-        self.check_depth(self.depth)?;
-        let mut initial_locals = Vec::with_capacity(
-            usize::from(template.local_count).max(1 + template.prop_schema.len()),
-        );
-        initial_locals.push(if template.uses_props_map {
-            TemplateValue::Map(props.clone())
-        } else {
-            TemplateValue::Null
-        });
-        template
-            .prop_schema
-            .bind_map_into(props, &mut initial_locals);
-        let locals = self.run_frontmatter(template, initial_locals)?;
-        let mut dense_slots: Vec<Option<SlotContent>> = (0..template.slot_schema.names.len())
-            .map(|_| None)
-            .collect();
-        self.eval_ops(
-            &template.ops,
-            &LocalEnv::Base(&locals),
-            &mut dense_slots,
-            sink,
-        )
-    }
-
-    fn run_frontmatter(
-        &mut self,
-        template: &CompiledTemplate,
-        initial_locals: Vec<TemplateValue>,
-    ) -> Result<Vec<TemplateValue>, TemplateError> {
-        let mut locals = if let Some(fm) = &template.frontmatter {
-            execute_chunk_with_budget(fm, initial_locals, &self.ctx.hosts, self.budget)?.locals
-        } else {
-            initial_locals
-        };
-        let needed = usize::from(template.local_count);
-        if locals.len() < needed {
-            locals.resize(needed, TemplateValue::Null);
-        }
-        Ok(locals)
-    }
-
-    fn eval_ops(
+    fn ops(
         &mut self,
         ops: &[IrOp],
-        env: &LocalEnv<'_>,
-        dense_slots: &mut [Option<SlotContent>],
-        sink: &mut RenderSink<'_>,
+        env: &mut Scopes,
+        slots: &mut HashMap<String, Vec<Seg>>,
+        out: &mut Out,
     ) -> Result<(), TemplateError> {
         for op in ops {
             match op {
-                IrOp::StaticHtml(html) => sink.push_str(html),
-                IrOp::TextExpr { expr, .. } => {
-                    let val = self.eval_expr(expr, env)?;
-                    write_display_value(val.as_ref(), sink, |s, sk| {
-                        sk.push_with(s, write_escaped_text);
-                    });
+                IrOp::StaticHtml(h) => out.push(h),
+                IrOp::TextExpr(e) => {
+                    let v = self.expr(e, env)?;
+                    write_val(&v, out, |s, k| k.esc(s, write_escaped_text));
                 }
                 IrOp::AttrExpr {
                     name,
@@ -443,410 +130,202 @@ impl EvalState<'_> {
                     standalone,
                     sanitizer,
                 } => {
-                    let val = self.eval_expr(expr, env)?;
-                    if *standalone {
-                        match val.as_ref() {
-                            TemplateValue::Null | TemplateValue::Bool(false) => {}
-                            TemplateValue::Bool(true) => {
-                                sink.push_str(" ");
-                                sink.push_str(name);
+                    let v = self.expr(expr, env)?;
+                    if !*standalone {
+                        write_val(&v, out, |s, k| write_attr(s, *sanitizer, k));
+                        continue;
+                    }
+                    match &v {
+                        TemplateValue::Null | TemplateValue::Bool(false) => {}
+                        TemplateValue::Bool(true) => {
+                            out.push(" ");
+                            out.push(name);
+                        }
+                        o => {
+                            out.push(" ");
+                            out.push(name);
+                            out.push("=\"");
+                            write_val(o, out, |s, k| write_attr(s, *sanitizer, k));
+                            out.push("\"");
+                        }
+                    }
+                }
+                IrOp::StyleExpr(e) => {
+                    let v = self.expr(e, env)?;
+                    write_val(&v, out, |s, k| k.esc(s, write_escaped_style));
+                }
+                IrOp::StyleBlock { dedup_id, ops }
+                    if dedup_id.is_none_or(|id| self.styles.insert(id)) =>
+                {
+                    let mut lt = false;
+                    for sop in ops {
+                        match sop {
+                            IrOp::StaticHtml(h) if !h.is_empty() => {
+                                if lt && h.starts_with('/') {
+                                    out.push("\\");
+                                }
+                                out.push(h);
+                                lt = h.ends_with('<');
                             }
-                            other => {
-                                sink.push_str(" ");
-                                sink.push_str(name);
-                                sink.push_str("=\"");
-                                write_display_value(other, sink, |s, sk| {
-                                    write_sanitized_attr(s, *sanitizer, sk);
-                                });
-                                sink.push_str("\"");
+                            IrOp::StyleExpr(e) => {
+                                let s = self.expr(e, env)?.to_display_string();
+                                if !s.is_empty() {
+                                    if lt && s.starts_with('/') {
+                                        out.push("\\");
+                                    }
+                                    out.esc(&s, write_escaped_style);
+                                    lt = s.ends_with('<');
+                                }
+                            }
+                            o => {
+                                self.ops(std::slice::from_ref(o), env, slots, out)?;
+                                lt = false;
                             }
                         }
-                    } else {
-                        write_display_value(val.as_ref(), sink, |s, sk| {
-                            write_sanitized_attr(s, *sanitizer, sk);
-                        });
                     }
                 }
-                IrOp::StyleExpr(expr) => {
-                    let val = self.eval_expr(expr, env)?;
-                    write_display_value(val.as_ref(), sink, |s, sk| {
-                        sk.push_with(s, write_escaped_style);
-                    });
-                }
-                IrOp::StyleBlock { dedup_id, ops } => {
-                    if dedup_id.is_none_or(|id| self.emitted_styles.insert(id)) {
-                        self.eval_style_ops(ops, env, dense_slots, sink)?;
+                IrOp::StyleBlock { .. } => {}
+                IrOp::ScriptJsonExpr(e) => match self.expr(e, env)? {
+                    TemplateValue::Null => out.push("null"),
+                    TemplateValue::Bool(b) => out.push(if b { "true" } else { "false" }),
+                    TemplateValue::Int(n) => {
+                        let _ = write!(out.buf(), "{n}");
                     }
-                }
-                IrOp::ScriptJsonExpr(expr) => {
-                    let val = self.eval_expr(expr, env)?;
-                    write_script_json_value(val.as_ref(), sink);
-                }
+                    TemplateValue::Float(f) if f.is_finite() => {
+                        let _ = write!(out.buf(), "{f}");
+                    }
+                    TemplateValue::Float(_) => out.push("null"),
+                    o => out.esc(&o.to_json_string(), write_escaped_script_json),
+                },
                 IrOp::RawExpr { expr, in_template } => {
-                    let val = self.eval_expr(expr, env)?;
-                    write_display_value(val.as_ref(), sink, |s, sk| {
+                    let v = self.expr(expr, env)?;
+                    write_val(&v, out, |s, k| {
                         if *in_template {
-                            sk.push_with(s, write_escaped_template);
+                            k.esc(s, write_escaped_template);
                         } else {
-                            sk.push_str(s);
+                            k.push(s);
                         }
                     });
                 }
                 IrOp::Conditional { branches, else_ops } => {
-                    let mut matched = false;
+                    let mut hit = false;
                     for b in branches {
-                        let cond = eval_expression_borrowed_with_budget(
-                            &b.condition,
-                            env,
-                            &self.ctx.hosts,
-                            self.budget,
-                        )?;
-                        if cond.as_ref().is_truthy() {
-                            self.eval_ops(&b.ops, env, dense_slots, sink)?;
-                            matched = true;
+                        if eval_script_truthy(&b.condition, env, &self.ctx.hosts, self.budget)? {
+                            self.ops(&b.ops, env, slots, out)?;
+                            hit = true;
                             break;
                         }
                     }
-                    if !matched && !else_ops.is_empty() {
-                        self.eval_ops(else_ops, env, dense_slots, sink)?;
+                    if !hit {
+                        self.ops(else_ops, env, slots, out)?;
                     }
                 }
                 IrOp::Loop {
                     iterable,
-                    item_slot,
-                    index_slot,
+                    item,
+                    index,
                     span,
                     body,
                     else_ops,
                 } => {
-                    let iter_val = eval_expression_borrowed_with_budget(
-                        iterable,
-                        env,
-                        &self.ctx.hosts,
-                        self.budget,
-                    )?;
-                    match iter_val.as_ref() {
-                        TemplateValue::List(items) if items.is_empty() => {
-                            if !else_ops.is_empty() {
-                                self.eval_ops(else_ops, env, dense_slots, sink)?;
-                            }
-                        }
-                        TemplateValue::List(items) => {
-                            for (i, item) in items.iter().enumerate() {
-                                self.budget.charge_loop_iteration(*span)?;
-                                let loop_env = LocalEnv::LoopFrame {
-                                    parent: env,
-                                    item_slot: *item_slot,
-                                    item,
-                                    index_slot: *index_slot,
-                                    index: TemplateValue::Int(i as i64),
-                                };
-                                self.eval_ops(body, &loop_env, dense_slots, sink)?;
-                            }
-                        }
-                        TemplateValue::Map(map) if map.is_empty() => {
-                            if !else_ops.is_empty() {
-                                self.eval_ops(else_ops, env, dense_slots, sink)?;
-                            }
-                        }
-                        TemplateValue::Map(map) => {
-                            self.budget.charge_alloc(map.len(), *span)?;
-                            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-                            keys.sort_unstable();
-                            for (i, key) in keys.into_iter().enumerate() {
-                                self.budget.charge_loop_iteration(*span)?;
-                                let key_val = TemplateValue::String(key.to_owned());
-                                let loop_env = LocalEnv::LoopFrame {
-                                    parent: env,
-                                    item_slot: *item_slot,
-                                    item: &key_val,
-                                    index_slot: *index_slot,
-                                    index: TemplateValue::Int(i as i64),
-                                };
-                                self.eval_ops(body, &loop_env, dense_slots, sink)?;
-                            }
-                        }
-                        other => {
-                            return Err(TemplateError::vm(
-                                VmErrorKind::TypeMismatch(format!(
-                                    "cannot iterate over {}",
-                                    other.type_name()
-                                )),
-                                *span,
-                            ));
-                        }
-                    }
-                }
-                IrOp::SlotOutlet {
-                    name,
-                    slot_index,
-                    fallback,
-                } => {
-                    let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
-                    let handled = match dense_slots.get_mut(usize::from(*slot_index)) {
-                        Some(Some(SlotContent::Ready(s))) => {
-                            sink.push_str(s);
-                            true
-                        }
-                        Some(entry @ Some(SlotContent::Segments(_))) => {
-                            if let Some(SlotContent::Segments(segs)) = entry.take() {
-                                for seg in segs {
-                                    match seg {
-                                        OutputSegment::Ready(s) => sink.push_str(&s),
-                                        OutputSegment::Pending { fallback, fut } => {
-                                            sink.push_pending(fallback, fut)?;
-                                        }
-                                    }
-                                }
-                            }
-                            true
-                        }
-                        _ => false,
-                    };
-                    if handled {
+                    let items =
+                        eval_script_iterable(iterable, env, &self.ctx.hosts, self.budget, *span)?;
+                    if items.is_empty() {
+                        self.ops(else_ops, env, slots, out)?;
                         continue;
                     }
-                    if let Some(producer) = self.ctx.async_slots.get(key) {
-                        let fallback_html = if !fallback.is_empty()
-                            && matches!(sink, RenderSink::Segments { .. })
+                    for (i, val) in items.into_iter().enumerate() {
+                        self.budget.charge_loop_iteration(*span)?;
+                        let mut frame = HashMap::with_capacity(2);
+                        frame.insert(item.clone(), (val, true));
+                        if let Some(idx_name) = index {
+                            frame.insert(idx_name.clone(), (TemplateValue::Int(i as i64), true));
+                        }
+                        env.push(frame);
+                        let r = self.ops(body, env, slots, out);
+                        env.pop();
+                        r?;
+                    }
+                }
+                IrOp::SlotOutlet { name, fallback } => {
+                    let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
+                    if let Some(segs) = slots.get_mut(key) {
+                        if segs.len() == 1
+                            && let Seg::Ready(s) = &segs[0]
+                        {
+                            out.push(s);
+                        } else {
+                            for s in std::mem::take(segs) {
+                                match s {
+                                    Seg::Ready(t) => out.push(&t),
+                                    Seg::Pending(fb, f) => out.pending(fb, f)?,
+                                }
+                            }
+                        }
+                    } else if let Some(prod) = self.ctx.async_slots.get(key) {
+                        let fb = if !fallback.is_empty()
+                            && out.allow_async
                             && self.depth < self.ctx.max_component_depth
                         {
-                            let mut fb_buf = String::new();
-                            let mut fb_styles = self.emitted_styles.clone();
-                            let mut fb_state = EvalState {
-                                emitted_styles: &mut fb_styles,
+                            let (mut fb_out, mut st) = (Out::new(false, 0), self.styles.clone());
+                            Eval {
+                                styles: &mut st,
                                 budget: self.budget,
                                 ctx: self.ctx,
                                 depth: self.depth + 1,
-                            };
-                            fb_state.eval_ops(
-                                fallback,
-                                env,
-                                dense_slots,
-                                &mut RenderSink::Direct(&mut fb_buf),
-                            )?;
-                            (!fb_buf.is_empty()).then_some(fb_buf)
+                            }
+                            .ops(fallback, env, slots, &mut fb_out)?;
+                            let s = fb_out.into_string();
+                            (!s.is_empty()).then_some(s)
                         } else {
                             None
                         };
-                        sink.push_pending(fallback_html, producer())?;
+                        out.pending(fb, prod())?;
                     } else if !fallback.is_empty() {
-                        self.check_depth(self.depth + 1)?;
+                        self.chk(self.depth + 1)?;
                         self.depth += 1;
-                        let res = self.eval_ops(fallback, env, dense_slots, sink);
+                        let r = self.ops(fallback, env, slots, out);
                         self.depth -= 1;
-                        res?;
+                        r?;
                     }
                 }
                 IrOp::ComponentCall {
                     name,
                     props,
-                    slots,
+                    slots: cs,
                     client,
                 } => {
-                    self.eval_component_call(
-                        name,
-                        props,
-                        slots,
-                        client.as_ref(),
-                        env,
-                        dense_slots,
-                        sink,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_component_call(
-        &mut self,
-        name: &str,
-        props: &[PropBinding],
-        slots: &HashMap<String, Vec<IrOp>>,
-        client: Option<&ClientDirective>,
-        env: &LocalEnv<'_>,
-        dense_slots: &mut [Option<SlotContent>],
-        sink: &mut RenderSink<'_>,
-    ) -> Result<(), TemplateError> {
-        let mut island_props = if let Some(directive) = client {
-            let child_props = eval_child_props_map(props, env, self.budget, self.ctx)?;
-            let encoded = encode_island_props(&child_props)
-                .map_err(|e| TemplateError::Codec(e.to_string()))?;
-            write_island_open_with_encoded_props(
-                name,
-                &encoded,
-                Some(directive),
-                sink.target_buf(),
-            );
-            if matches!(directive, ClientDirective::Only(_)) {
-                sink.push_str("</cordis-island>");
-                return Ok(());
-            }
-            Some(child_props)
-        } else {
-            None
-        };
-
-        let Some(child) = self.ctx.components.get(name) else {
-            return Err(TemplateError::Render(format!(
-                "component `<{name}>` is not registered"
-            )));
-        };
-        self.check_depth(self.depth + 1)?;
-
-        let initial_locals = if let Some(mut child_props) = island_props.take() {
-            let mut locals =
-                Vec::with_capacity(usize::from(child.local_count).max(1 + child.prop_schema.len()));
-            locals.push(TemplateValue::Null);
-            if child.uses_props_map {
-                child.prop_schema.bind_map_into(&child_props, &mut locals);
-                locals[0] = TemplateValue::Map(child_props);
-            } else {
-                for (i, prop_name) in child.prop_schema.names.iter().enumerate() {
-                    let val = child_props
-                        .remove(prop_name)
-                        .or_else(|| {
-                            child
-                                .prop_schema
-                                .defaults
-                                .get(i)
-                                .and_then(Option::as_ref)
-                                .cloned()
-                        })
-                        .unwrap_or(TemplateValue::Null);
-                    locals.push(val);
-                }
-            }
-            locals
-        } else if child.uses_props_map {
-            let child_props = eval_child_props_map(props, env, self.budget, self.ctx)?;
-            let mut locals =
-                Vec::with_capacity(usize::from(child.local_count).max(1 + child.prop_schema.len()));
-            locals.push(TemplateValue::Null);
-            child.prop_schema.bind_map_into(&child_props, &mut locals);
-            locals[0] = TemplateValue::Map(child_props);
-            locals
-        } else {
-            bind_direct_component_locals(child, props, env, self.budget, self.ctx)?
-        };
-
-        let mut child_dense_slots: Vec<Option<SlotContent>> =
-            (0..child.slot_schema.names.len()).map(|_| None).collect();
-        self.depth += 1;
-        let slot_res: Result<(), TemplateError> = (|| {
-            for (slot_name, slot_ops) in slots {
-                let Some(idx) = child.slot_schema.index_of(slot_name) else {
-                    continue;
-                };
-                if self.ctx.async_slots.is_empty() {
-                    let mut buf = String::new();
-                    self.eval_ops(
-                        slot_ops,
-                        env,
-                        dense_slots,
-                        &mut RenderSink::Direct(&mut buf),
-                    )?;
-                    if !buf.is_empty() {
-                        child_dense_slots[usize::from(idx)] = Some(SlotContent::Ready(buf));
+                    let cp = self.props_map(props, env)?;
+                    if let Some(dir) = client {
+                        let enc = encode_island_props(&cp)
+                            .map_err(|e| TemplateError::Codec(e.to_string()))?;
+                        write_island_open_with_encoded_props(name, &enc, Some(dir), out.buf());
+                        if matches!(dir, ClientDirective::Only(_)) {
+                            out.push("</cordis-island>");
+                            continue;
+                        }
                     }
-                } else {
-                    let mut segs = Vec::new();
-                    self.eval_ops(
-                        slot_ops,
-                        env,
-                        dense_slots,
-                        &mut RenderSink::Segments {
-                            segments: &mut segs,
-                            initial_capacity: 0,
-                        },
-                    )?;
-                    child_dense_slots[usize::from(idx)] = match segs.len() {
-                        0 => None,
-                        1 if matches!(segs[0], OutputSegment::Ready(_)) => match segs.pop() {
-                            Some(OutputSegment::Ready(s)) if !s.is_empty() => {
-                                Some(SlotContent::Ready(s))
-                            }
-                            _ => None,
-                        },
-                        _ => Some(SlotContent::Segments(segs)),
-                    };
-                }
-            }
-            let child_locals = self.run_frontmatter(child, initial_locals)?;
-            self.eval_ops(
-                &child.ops,
-                &LocalEnv::Base(&child_locals),
-                &mut child_dense_slots,
-                sink,
-            )
-        })();
-        self.depth -= 1;
-        slot_res?;
-
-        if client.is_some() {
-            sink.push_str("</cordis-island>");
-        }
-        Ok(())
-    }
-
-    fn eval_style_ops(
-        &mut self,
-        ops: &[IrOp],
-        env: &LocalEnv<'_>,
-        dense_slots: &mut [Option<SlotContent>],
-        sink: &mut RenderSink<'_>,
-    ) -> Result<(), TemplateError> {
-        let mut trailing_lt = false;
-        for op in ops {
-            match op {
-                IrOp::StaticHtml(html) if !html.is_empty() => {
-                    if trailing_lt && html.starts_with('/') {
-                        sink.push_str("\\");
-                    }
-                    sink.push_str(html);
-                    trailing_lt = html.ends_with('<');
-                }
-                IrOp::StaticHtml(_) => {}
-                IrOp::StyleExpr(expr) => {
-                    let val = self.eval_expr(expr, env)?;
-                    match val.as_ref() {
-                        TemplateValue::Null => {}
-                        TemplateValue::Bool(b) => {
-                            sink.push_str(if *b { "true" } else { "false" });
-                            trailing_lt = false;
-                        }
-                        TemplateValue::Int(n) => {
-                            let _ = write!(sink, "{n}");
-                            trailing_lt = false;
-                        }
-                        TemplateValue::Float(f) => {
-                            let _ = write!(sink, "{f}");
-                            trailing_lt = false;
-                        }
-                        other => {
-                            let owned;
-                            let css: &str = match other {
-                                TemplateValue::String(s) => s,
-                                _ => {
-                                    owned = other.to_json_string();
-                                    &owned
-                                }
-                            };
-                            if !css.is_empty() {
-                                if trailing_lt && css.starts_with('/') {
-                                    sink.push_str("\\");
-                                }
-                                sink.push_with(css, write_escaped_style);
-                                trailing_lt = css.ends_with('<');
+                    let child = self.ctx.components.get(name).ok_or_else(|| {
+                        TemplateError::Render(format!("component `<{name}>` is not registered"))
+                    })?;
+                    self.chk(self.depth + 1)?;
+                    let mut child_slots = HashMap::with_capacity(cs.len());
+                    self.depth += 1;
+                    let res = (|| {
+                        for (sn, sops) in cs {
+                            let mut so = Out::new(!self.ctx.async_slots.is_empty(), 0);
+                            self.ops(sops, env, slots, &mut so)?;
+                            if !so.segs.is_empty() {
+                                child_slots.insert(sn.clone(), so.segs);
                             }
                         }
+                        self.eval_tpl(child, &cp, &mut child_slots, out)
+                    })();
+                    self.depth -= 1;
+                    res?;
+                    if client.is_some() {
+                        out.push("</cordis-island>");
                     }
-                }
-                other => {
-                    trailing_lt = false;
-                    self.eval_ops(std::slice::from_ref(other), env, dense_slots, sink)?;
                 }
             }
         }
@@ -854,501 +333,190 @@ impl EvalState<'_> {
     }
 }
 
-fn eval_to_segments(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-) -> Result<Vec<OutputSegment>, TemplateError> {
-    let mut segments = Vec::new();
-    let mut emitted_styles = HashSet::new();
-    let mut budget = VmBudget::new(ctx.limits);
-    let mut state = EvalState {
-        emitted_styles: &mut emitted_styles,
-        budget: &mut budget,
-        ctx,
-        depth: 0,
-    };
-    state.eval_template(
-        template,
-        props,
-        &mut RenderSink::Segments {
-            segments: &mut segments,
-            initial_capacity: template.estimated_size,
-        },
-    )?;
-    Ok(segments)
+crate::m! {
+    fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, allow_async: bool) -> Result<Out, TemplateError> {
+        let (mut out, mut styles, mut budget) = (Out::new(allow_async, tpl.estimated_size), HashSet::new(), VmBudget::new(ctx.limits));
+        Eval { styles: &mut styles, budget: &mut budget, ctx, depth: 0 }.eval_tpl(tpl, props, &mut HashMap::new(), &mut out)?;
+        Ok(out)
+    }
+    pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> { Ok(eval_root(tpl, props, ctx, false)?.into_string()) }
+    fn map_err(e: TemplateError) -> SsrError { match e { TemplateError::Render(m) => SsrError::Deferred(m), o => SsrError::Deferred(o.to_string()) } }
 }
 
-// ---------------------------------------------------------------------------
-// Public Rendering & Streaming API
-// ---------------------------------------------------------------------------
-
-/// Evaluates a [`CompiledTemplate`] into a pre-sized buffered `String` synchronously.
-pub fn render_to_string(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-) -> Result<String, TemplateError> {
-    let mut out = String::with_capacity(template.estimated_size);
-    let mut emitted_styles = HashSet::new();
-    let mut budget = VmBudget::new(ctx.limits);
-    let mut state = EvalState {
-        emitted_styles: &mut emitted_styles,
-        budget: &mut budget,
-        ctx,
-        depth: 0,
-    };
-    state.eval_template(template, props, &mut RenderSink::Direct(&mut out))?;
-    Ok(out)
-}
-
-/// Evaluates a [`CompiledTemplate`] (including any async slots) into a single buffered `String`.
-pub async fn render_to_string_async(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-) -> Result<String, TemplateError> {
-    if ctx.async_slots.is_empty() {
-        return render_to_string(template, props, ctx);
-    }
-    let mut stream = render_stream(template, props, ctx)?;
-    if stream.pending.is_empty() && stream.queue.len() <= 1 {
-        return Ok(match stream.queue.pop_front() {
-            Some(StreamItem::Ready(html)) => html,
-            _ => String::new(),
-        });
-    }
-    let mut out = match stream.queue.front() {
-        Some(StreamItem::Ready(_)) => match stream.queue.pop_front() {
-            Some(StreamItem::Ready(mut first)) => {
-                first.reserve(template.estimated_size.saturating_sub(first.len()));
-                first
-            }
-            _ => unreachable!(),
-        },
-        _ => String::with_capacity(template.estimated_size),
-    };
-    while let Some(chunk) = stream.next().await {
-        out.push_str(&chunk?);
-    }
-    Ok(out)
-}
-
-#[derive(Clone, Copy)]
-enum TimeoutReason {
-    Boundary,
-    Overall,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct RenderDeadline {
-    deadline: Option<tokio::time::Instant>,
-    total: Option<Duration>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl RenderDeadline {
-    fn new(render_timeout: Option<Duration>) -> Self {
-        let deadline = render_timeout.and_then(|dur| {
-            tokio::runtime::Handle::try_current()
-                .ok()
-                .map(|_| tokio::time::Instant::now() + dur)
-        });
-        Self {
-            deadline,
-            total: render_timeout,
-        }
-    }
-
-    fn remaining(&self) -> Option<Duration> {
-        self.deadline
-            .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
-    }
-
-    fn sleep(&self) -> Option<Pin<Box<tokio::time::Sleep>>> {
-        self.deadline.map(|d| Box::pin(tokio::time::sleep_until(d)))
-    }
-
-    fn overall_timeout_error(&self) -> TemplateError {
-        TemplateError::Render(format!(
-            "overall render timeout exceeded after {}ms",
-            self.total.map_or(0, |d| d.as_millis())
-        ))
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-struct RenderDeadline;
-
-#[cfg(target_arch = "wasm32")]
-impl RenderDeadline {
-    fn new(_: Option<Duration>) -> Self {
-        Self
-    }
-    fn remaining(&self) -> Option<Duration> {
-        None
-    }
-}
-
-fn effective_timeout(
-    boundary: Option<Duration>,
-    remaining_overall: Option<Duration>,
-) -> Option<(Duration, TimeoutReason)> {
-    match (boundary, remaining_overall) {
-        (Some(b), Some(o)) if o <= b => Some((o, TimeoutReason::Overall)),
-        (Some(b), _) => Some((b, TimeoutReason::Boundary)),
-        (None, Some(o)) => Some((o, TimeoutReason::Overall)),
-        (None, None) => None,
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn await_with_timeout(
-    fut: BoxFuture<'static, Result<String, TemplateError>>,
-    limit: Option<(Duration, TimeoutReason)>,
-    slot_idx: usize,
-) -> Result<String, TemplateError> {
-    let Some((dur, reason)) = limit else {
-        return fut.await;
-    };
-    if tokio::runtime::Handle::try_current().is_err() {
-        return fut.await;
-    }
-    match tokio::time::timeout(dur, fut).await {
-        Ok(res) => res,
-        Err(_) => Err(TemplateError::Render(match reason {
-            TimeoutReason::Boundary => {
-                format!(
-                    "async slot {slot_idx} timed out after {}ms",
-                    dur.as_millis()
-                )
-            }
-            TimeoutReason::Overall => {
-                format!("overall render timeout exceeded while awaiting async slot {slot_idx}")
-            }
-        })),
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn await_with_timeout(
-    fut: BoxFuture<'static, Result<String, TemplateError>>,
-    _: Option<(Duration, TimeoutReason)>,
-    _: usize,
-) -> Result<String, TemplateError> {
-    fut.await
-}
-
-/// In-order HTML stream backed by a single shared [`FuturesOrdered`] queue.
 pub struct TemplateStream {
-    queue: VecDeque<StreamItem>,
-    pending: FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>,
-    error_mode: ErrorMode,
-    #[cfg(not(target_arch = "wasm32"))]
-    deadline: RenderDeadline,
-    #[cfg(not(target_arch = "wasm32"))]
-    overall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    timed_out: bool,
-    failed: bool,
+    inner: HtmlStream,
 }
-
-enum StreamItem {
-    Ready(String),
-    Pending { fallback: Option<String> },
-}
-
 impl Stream for TemplateStream {
     type Item = Result<String, TemplateError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.failed {
-            return Poll::Ready(None);
-        }
-        loop {
-            match self.queue.front() {
-                None => return Poll::Ready(None),
-                Some(StreamItem::Ready(_)) => {
-                    if let Some(StreamItem::Ready(chunk)) = self.queue.pop_front()
-                        && !chunk.is_empty()
-                    {
-                        return Poll::Ready(Some(Ok(chunk)));
-                    }
-                }
-                Some(StreamItem::Pending { .. }) => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if self.timed_out {
-                        if let Some(StreamItem::Pending { fallback }) = self.queue.pop_front() {
-                            let html = fallback.unwrap_or_else(|| FALLBACK.to_owned());
-                            if !html.is_empty() {
-                                return Poll::Ready(Some(Ok(html)));
-                            }
-                        }
-                        continue;
-                    }
-
-                    match self.pending.poll_next_unpin(cx) {
-                        Poll::Pending => {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(sleep) = self.overall_sleep.as_mut()
-                                && sleep.as_mut().poll(cx).is_ready()
-                            {
-                                self.overall_sleep = None;
-                                self.pending = FuturesOrdered::new();
-                                match self.error_mode {
-                                    ErrorMode::Fallback => {
-                                        self.timed_out = true;
-                                        continue;
-                                    }
-                                    ErrorMode::Strict => {
-                                        self.failed = true;
-                                        self.queue.clear();
-                                        return Poll::Ready(Some(Err(self
-                                            .deadline
-                                            .overall_timeout_error())));
-                                    }
-                                }
-                            }
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(None) => {
-                            self.queue.pop_front();
-                        }
-                        Poll::Ready(Some(Ok(chunk))) => {
-                            self.queue.pop_front();
-                            if !chunk.is_empty() {
-                                return Poll::Ready(Some(Ok(chunk)));
-                            }
-                        }
-                        Poll::Ready(Some(Err(err))) => {
-                            let fallback = match self.queue.pop_front() {
-                                Some(StreamItem::Pending { fallback }) => fallback,
-                                _ => None,
-                            };
-                            match self.error_mode {
-                                ErrorMode::Fallback => {
-                                    let html = fallback.unwrap_or_else(|| FALLBACK.to_owned());
-                                    if !html.is_empty() {
-                                        return Poll::Ready(Some(Ok(html)));
-                                    }
-                                }
-                                ErrorMode::Strict => {
-                                    self.failed = true;
-                                    self.queue.clear();
-                                    self.pending = FuturesOrdered::new();
-                                    #[cfg(not(target_arch = "wasm32"))]
-                                    {
-                                        self.overall_sleep = None;
-                                    }
-                                    return Poll::Ready(Some(Err(err)));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    crate::m! {
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.inner).poll_next(cx).map(|o| o.map(|r| r.map_err(|e| match e { SsrError::Deferred(m) | SsrError::Timeout(m) => TemplateError::Render(m), o => TemplateError::Render(o.to_string()) })))
         }
     }
 }
 
-/// Compiles runtime segments of a [`CompiledTemplate`] into an in-order [`TemplateStream`].
-pub fn render_stream(
-    template: &CompiledTemplate,
+crate::m! {
+    pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
+        let html = if ctx.async_slots.is_empty() { let s = render_to_string(tpl, props, ctx)?; if s.is_empty() { Html::Empty } else { raw(s) } } else { render_to_ssr_html(tpl, props, ctx)? };
+        Ok(TemplateStream { inner: render_stream_with_options(html, ctx.options.clone().with_streaming_mode(StreamingMode::InOrder)) })
+    }
+}
+
+pub async fn render_to_string_async(
+    tpl: &CompiledTemplate,
     props: &HashMap<String, TemplateValue>,
     ctx: &RenderContext,
-) -> Result<TemplateStream, TemplateError> {
+) -> Result<String, TemplateError> {
     if ctx.async_slots.is_empty() {
-        let html = render_to_string(template, props, ctx)?;
-        let mut queue = VecDeque::with_capacity(usize::from(!html.is_empty()));
-        if !html.is_empty() {
-            queue.push_back(StreamItem::Ready(html));
-        }
-        return Ok(TemplateStream {
-            queue,
-            pending: FuturesOrdered::new(),
-            error_mode: ctx.options.error_mode,
-            #[cfg(not(target_arch = "wasm32"))]
-            deadline: RenderDeadline::new(None),
-            #[cfg(not(target_arch = "wasm32"))]
-            overall_sleep: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            timed_out: false,
-            failed: false,
-        });
+        return render_to_string(tpl, props, ctx);
     }
+    let (mut st, mut out) = (
+        render_stream(tpl, props, ctx)?,
+        String::with_capacity(tpl.estimated_size),
+    );
+    while let Some(c) = st.next().await {
+        out.push_str(&c?);
+    }
+    Ok(out)
+}
 
-    let segments = eval_to_segments(template, props, ctx)?;
-    let mut queue = VecDeque::with_capacity(segments.len());
-    let mut pending: FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>> =
-        FuturesOrdered::new();
-    let deadline = RenderDeadline::new(ctx.options.render_timeout);
-    let mut slot_idx = 0usize;
+enum SlotState {
+    Pending(BoxFuture<'static, Result<String, TemplateError>>),
+    Done(Option<Result<Html, SsrError>>),
+}
+struct SharedSlot {
+    slots: Arc<Mutex<Vec<SlotState>>>,
+    idx: usize,
+}
+impl std::future::Future for SharedSlot {
+    type Output = Result<Html, SsrError>;
+    crate::m! {
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            for st in g.iter_mut() { if let SlotState::Pending(f) = st && let Poll::Ready(r) = f.as_mut().poll(cx) { *st = SlotState::Done(Some(r.map(raw).map_err(map_err))); } }
+            if let SlotState::Done(s) = &mut g[self.idx] { Poll::Ready(s.take().unwrap_or(Ok(Html::Empty))) } else { Poll::Pending }
+        }
+    }
+}
 
-    for seg in segments {
-        match seg {
-            OutputSegment::Ready(s) if !s.is_empty() => {
-                if let Some(StreamItem::Ready(prev)) = queue.back_mut() {
-                    prev.push_str(&s);
-                } else {
-                    queue.push_back(StreamItem::Ready(s));
+crate::m! {
+    pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> {
+        let out = eval_root(tpl, props, ctx, true)?;
+        let n_pend = out.segs.iter().filter(|s| matches!(s, Seg::Pending(..))).count();
+        let shared = (n_pend > 1).then(|| Arc::new(Mutex::new(Vec::with_capacity(n_pend))));
+        let mut nodes = Vec::with_capacity(out.segs.len());
+        for seg in out.segs {
+            match seg {
+                Seg::Ready(s) if !s.is_empty() => nodes.push(raw(s)),
+                Seg::Ready(_) => {}
+                Seg::Pending(fb, fut) => {
+                    let mapped: BoxFuture<'static, Result<Html, SsrError>> = match &shared {
+                        Some(slots) => { let mut g = slots.lock().unwrap_or_else(|e| e.into_inner()); let idx = g.len(); g.push(SlotState::Pending(fut)); drop(g); Box::pin(SharedSlot { slots: Arc::clone(slots), idx }) }
+                        None => Box::pin(async move { fut.await.map(raw).map_err(map_err) }),
+                    };
+                    nodes.push(match fb { Some(f) if !f.is_empty() => try_suspense_with_error_fallback(raw(f.clone()), raw(f), mapped), _ => try_suspense(Html::Empty, mapped) });
                 }
             }
-            OutputSegment::Ready(_) => {}
-            OutputSegment::Pending { fallback, fut } => {
-                let limit = effective_timeout(ctx.options.boundary_timeout, deadline.remaining());
-                pending.push_back(Box::pin(await_with_timeout(fut, limit, slot_idx)));
-                slot_idx += 1;
-                queue.push_back(StreamItem::Pending { fallback });
-            }
         }
+        Ok(match nodes.len() { 0 => Html::Empty, 1 => nodes.pop().unwrap_or(Html::Empty), _ => fragment(nodes) })
     }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let overall_sleep = (!pending.is_empty()).then(|| deadline.sleep()).flatten();
-
-    Ok(TemplateStream {
-        queue,
-        pending,
-        error_mode: ctx.options.error_mode,
-        #[cfg(not(target_arch = "wasm32"))]
-        deadline,
-        #[cfg(not(target_arch = "wasm32"))]
-        overall_sleep,
-        #[cfg(not(target_arch = "wasm32"))]
-        timed_out: false,
-        failed: false,
-    })
-}
-
-/// Converts a [`CompiledTemplate`] into a streaming-capable [`cordis_ssr::Html`] tree.
-pub fn render_to_ssr_html(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-) -> Result<Html, TemplateError> {
-    let segments = eval_to_segments(template, props, ctx)?;
-    let mut nodes = Vec::with_capacity(segments.len());
-    for seg in segments {
-        match seg {
-            OutputSegment::Ready(s) if !s.is_empty() => nodes.push(raw(s)),
-            OutputSegment::Ready(_) => {}
-            OutputSegment::Pending { fallback, fut } => {
-                let fb = match fallback {
-                    Some(fb) if !fb.is_empty() => raw(fb),
-                    _ => Html::Empty,
-                };
-                nodes.push(try_suspense(fb, async move {
-                    fut.await
-                        .map(raw)
-                        .map_err(|e| SsrError::Deferred(e.to_string()))
-                }));
-            }
-        }
-    }
-    Ok(match nodes.len() {
-        0 => Html::Empty,
-        1 => nodes.pop().unwrap_or(Html::Empty),
-        _ => fragment(nodes),
-    })
-}
-
-pub fn render_to_ssr_html_with_head(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-    page: &PageInfo,
-    head: &RenderHead,
-) -> Result<Html, TemplateError> {
-    let body = render_to_ssr_html(template, props, ctx)?;
-    let head_nodes = head.collect(page);
-    Ok(if head_nodes.is_empty() {
-        body
-    } else {
-        fragment([Html::Head(head_nodes), body])
-    })
-}
-
-pub fn render_to_ssr_document(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-    lang: &'static str,
-    page: &PageInfo,
-    head: &RenderHead,
-) -> Result<Html, TemplateError> {
-    let body = render_to_ssr_html(template, props, ctx)?;
-    Ok(head.document(lang, page, h("body").child(body)))
-}
-
-pub fn render_via_ssr_document_stream(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-    lang: &'static str,
-    page: &PageInfo,
-    head: &RenderHead,
-) -> Result<HtmlStream, TemplateError> {
-    let doc = render_to_ssr_document(template, props, ctx, lang, page, head)?;
-    Ok(render_stream_with_options(doc, ctx.options.clone()))
-}
-
-pub async fn render_to_ssr_html_with_head_async(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-    page: &PageInfo,
-    head: &RenderHead,
-) -> Result<Html, TemplateError> {
-    let body = render_to_ssr_html(template, props, ctx)?;
-    let head_nodes = head.collect_async(page).await;
-    Ok(if head_nodes.is_empty() {
-        body
-    } else {
-        fragment([Html::Head(head_nodes), body])
-    })
-}
-
-pub async fn render_to_ssr_document_async(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-    lang: &'static str,
-    page: &PageInfo,
-    head: &RenderHead,
-) -> Result<Html, TemplateError> {
-    let body = render_to_ssr_html(template, props, ctx)?;
-    Ok(head.document_async(lang, page, h("body").child(body)).await)
 }
 
 pub async fn render_via_ssr_document_stream_async(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
+    t: &CompiledTemplate,
+    p: &HashMap<String, TemplateValue>,
+    c: &RenderContext,
     lang: &'static str,
     page: &PageInfo,
     head: &RenderHead,
 ) -> Result<HtmlStream, TemplateError> {
-    let doc = render_to_ssr_document_async(template, props, ctx, lang, page, head).await?;
-    Ok(render_stream_with_options(doc, ctx.options.clone()))
+    let doc = head
+        .document_async(lang, page, h("body").child(render_to_ssr_html(t, p, c)?))
+        .await;
+    Ok(render_stream_with_options(doc, c.options.clone()))
 }
 
-pub fn render_via_ssr_stream(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-) -> Result<HtmlStream, TemplateError> {
-    Ok(render_stream_with_options(
-        render_to_ssr_html(template, props, ctx)?,
-        ctx.options.clone(),
-    ))
-}
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+mod server_impl {
+    use super::*;
+    use crate::runtime::TemplateService;
+    use cordis_core::{Context as CordisContext, Scoped};
+    use cordis_server::{
+        HttpError, HttpMiddleware, HttpRoute, Request, Response, RouteNext, RouteOptions,
+        RoutePath, Server, ServerError,
+    };
 
-pub async fn render_via_ssr_string(
-    template: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-) -> Result<String, TemplateError> {
-    ssr_render_to_string_with_options(render_to_ssr_html(template, props, ctx)?, &ctx.options)
-        .await
-        .map_err(|e| TemplateError::Render(e.to_string()))
+    type PropsFn = Arc<dyn Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync>;
+    type PageFn = Arc<dyn Fn(&Request) -> PageInfo + Send + Sync>;
+    type ContextFn = Arc<dyn Fn(&Request, RenderContext) -> RenderContext + Send + Sync>;
+
+    crate::m! {
+        fn resolve(ctx: &CordisContext) -> Result<(Scoped<Server>, Scoped<TemplateService>), TemplateError> {
+            let s = ctx.get_service::<Server>().ok_or_else(|| TemplateError::Render("cordis-server `Server` service is not registered on Context".into()))?;
+            let t = ctx.get_service::<TemplateService>().ok_or_else(|| TemplateError::Render("std:template `TemplateService` is not registered on Context".into()))?;
+            Ok((s, t))
+        }
+        fn map_err(e: TemplateError) -> ServerError { match e { TemplateError::Cache(m) => HttpError::new(404, Some(m)).into(), o => ServerError::internal(o.to_string()) } }
+        fn get_404(t: &Scoped<TemplateService>, id: &str) -> Result<Arc<CompiledTemplate>, ServerError> { t.get_by_path(id).ok_or_else(|| HttpError::new(404, Some(format!("template `{id}` not found in cache"))).into()) }
+        pub fn mount_template_route<F>(ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F) -> Result<Arc<HttpRoute>, TemplateError> where F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static {
+            let (server, templates) = resolve(ctx)?;
+            let (tid, pfn) = (Arc::<str>::from(template_id.into()), Arc::new(props_fn));
+            let h: HttpMiddleware = Arc::new(move |req, res, _| { let (t, id, f) = (templates.clone(), Arc::clone(&tid), Arc::clone(&pfn)); Box::pin(async move { res.set_html(&t.render(id.as_ref(), &f(&req)).map_err(map_err)?.html); Ok(None) }) });
+            server.get(ctx, path, h, RouteOptions::new()).map_err(|e| TemplateError::Render(e.to_string()))
+        }
+        pub fn mount_template_stream_route<F>(ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F) -> Result<Arc<HttpRoute>, TemplateError> where F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static {
+            TemplateStreamRouteBuilder::new(path, template_id).with_props(props_fn).mount(ctx)
+        }
+        pub fn mount_template_stream_route_with_head<F>(ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, lang: &'static str, head: Arc<RenderHead>, page_props_fn: F) -> Result<Arc<HttpRoute>, TemplateError> where F: Fn(&Request) -> (PageInfo, HashMap<String, TemplateValue>) + Send + Sync + 'static {
+            let (server, templates) = resolve(ctx)?;
+            let (tid, f) = (Arc::<str>::from(template_id.into()), Arc::new(page_props_fn));
+            let h: HttpMiddleware = Arc::new(move |req, res, _| { let (t, id, hd, f) = (templates.clone(), Arc::clone(&tid), Arc::clone(&head), Arc::clone(&f)); Box::pin(async move { let tpl = get_404(&t, id.as_ref())?; let (page, props) = f(&req); let rc = t.render_context(); let body = render_to_ssr_html(&tpl, &props, &rc).map_err(map_err)?; let doc = hd.document_async(lang, &page, super::h("body").child(body)).await; res.set_html_stream_with_options(doc, rc.options); Ok(None) }) });
+            server.get(ctx, path, h, RouteOptions::new()).map_err(|e| TemplateError::Render(e.to_string()))
+        }
+        pub fn mount_template_stream_route_with_context<P, C>(ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: P, context_fn: C) -> Result<Arc<HttpRoute>, TemplateError> where P: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static, C: Fn(&Request, RenderContext) -> RenderContext + Send + Sync + 'static {
+            TemplateStreamRouteBuilder::new(path, template_id).with_props(props_fn).with_context(context_fn).mount(ctx)
+        }
+    }
+
+    pub struct TemplateStreamRouteBuilder {
+        path: RoutePath,
+        template_id: String,
+        props_fn: PropsFn,
+        context_fn: Option<ContextFn>,
+        head: Option<(&'static str, Arc<RenderHead>, PageFn)>,
+        route_options: RouteOptions,
+    }
+    impl TemplateStreamRouteBuilder {
+        crate::m! {
+            pub fn new(path: impl Into<RoutePath>, template_id: impl Into<String>) -> Self { Self { path: path.into(), template_id: template_id.into(), props_fn: Arc::new(|_| HashMap::new()), context_fn: None, head: None, route_options: RouteOptions::new() } }
+            pub fn with_route_options(mut self, route_options: RouteOptions) -> Self { self.route_options = route_options; self }
+            pub fn with_props<F>(mut self, f: F) -> Self where F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static { self.props_fn = Arc::new(f); self }
+            pub fn with_context<F>(mut self, f: F) -> Self where F: Fn(&Request, RenderContext) -> RenderContext + Send + Sync + 'static { self.context_fn = Some(Arc::new(f)); self }
+            pub fn with_head<F>(mut self, lang: &'static str, head: Arc<RenderHead>, f: F) -> Self where F: Fn(&Request) -> PageInfo + Send + Sync + 'static { self.head = Some((lang, head, Arc::new(f))); self }
+            pub fn mount(self, ctx: &CordisContext) -> Result<Arc<HttpRoute>, TemplateError> {
+                let (server, templates) = resolve(ctx)?;
+                let (tid, pfn, cfn, hcfg) = (Arc::<str>::from(self.template_id), self.props_fn, self.context_fn, self.head);
+                let h: HttpMiddleware = Arc::new(move |req: Request, res: Response, _: RouteNext| {
+                    let (t, id, pf, cf) = (templates.clone(), Arc::clone(&tid), Arc::clone(&pfn), cfn.as_ref().map(Arc::clone));
+                    let hc = hcfg.as_ref().map(|(l, hd, pf)| (*l, Arc::clone(hd), Arc::clone(pf)));
+                    Box::pin(async move {
+                        let tpl = get_404(&t, id.as_ref())?;
+                        let props = pf(&req);
+                        let base = t.render_context();
+                        let rc = match cf { Some(f) => f(&req, base), None => base };
+                        let body = render_to_ssr_html(&tpl, &props, &rc).map_err(map_err)?;
+                        let html = match hc { Some((l, hd, pf)) => hd.document_async(l, &pf(&req), super::h("body").child(body)).await, None => body };
+                        res.set_html_stream_with_options(html, rc.options);
+                        Ok(None)
+                    })
+                });
+                server.get(ctx, self.path, h, self.route_options).map_err(|e| TemplateError::Render(e.to_string()))
+            }
+        }
+    }
 }
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub use server_impl::{
+    TemplateStreamRouteBuilder, mount_template_route, mount_template_stream_route,
+    mount_template_stream_route_with_context, mount_template_stream_route_with_head,
+};

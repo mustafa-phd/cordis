@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cordis_core::integrity::blake3_hash;
 use cordis_ssr::{ErrorMode, FALLBACK, RenderOptions};
 use cordis_template::{
-    ComponentLibrary, HostRegistry, RenderContext, TemplateCompiler, TemplateError,
-    TemplateService, TemplateValue, VmErrorKind, VmLimits, compile_frontmatter, execute_chunk,
-    render_to_string, render_via_ssr_stream,
+    ComponentLibrary, DEFAULT_MAX_POSTCARD_BYTES, HostRegistry, RenderContext, TemplateCompiler,
+    TemplateError, TemplateService, TemplateValue, VmErrorKind, VmLimits, compile_frontmatter,
+    render_to_string,
 };
 use futures_util::StreamExt;
 
@@ -15,147 +14,35 @@ use futures_util::StreamExt;
 // ===========================================================================
 
 #[test]
-fn vm_postcard_malformed_iter_slots_rejected_without_panic_or_mutation() {
-    use cordis_template::{
-        BytecodeChunk, Op, SourceSpan, VmBudget, eval_expression, eval_expression_with_budget,
-    };
+fn vm_rejects_malformed_expressions_and_statements_without_panic() {
+    use cordis_template::{SourceSpan, compile_expression, eval_expression};
 
     let hosts = HostRegistry::new();
     let limits = VmLimits::default();
+    let env = HashMap::from([("x".to_owned(), TemplateValue::Int(7))]);
 
-    // 1. Out-of-bounds IterInit iter_slot=99 round-tripped through postcard
-    let malformed_iter_init = BytecodeChunk {
-        hash: blake3_hash(b"bad-iter-init"),
-        ops: vec![
-            Op::LoadConst(0),
-            Op::IterInit {
-                iter_slot: 99,
-                idx_slot: 0,
-            },
-        ],
-        spans: vec![SourceSpan::new(1, 1, 0), SourceSpan::new(1, 5, 4)],
-        constants: vec![TemplateValue::List(vec![TemplateValue::Int(1)])],
-        local_count: 1,
-        slot_map: HashMap::new(),
-        imports: Vec::new(),
-    };
-    let bytes = malformed_iter_init.to_postcard().expect("encode chunk");
-    let decoded = BytecodeChunk::from_postcard(&bytes).expect("decode chunk");
-    let err = execute_chunk(&decoded, vec![TemplateValue::Int(7)], &hosts, &limits).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            TemplateError::Vm {
-                kind: VmErrorKind::InvalidBytecode(_),
-                ..
-            }
-        ),
-        "expected InvalidBytecode for out-of-bounds IterInit iter_slot, got {err:?}"
-    );
-
-    // 2. Out-of-bounds IterInit idx_slot=99 (while iter_slot=0 is in bounds)
-    let malformed_idx_init = BytecodeChunk {
-        hash: blake3_hash(b"bad-iter-idx-init"),
-        ops: vec![
-            Op::LoadConst(0),
-            Op::IterInit {
-                iter_slot: 0,
-                idx_slot: 99,
-            },
-        ],
-        spans: vec![SourceSpan::new(1, 1, 0), SourceSpan::new(1, 5, 4)],
-        constants: vec![TemplateValue::List(vec![TemplateValue::Int(1)])],
-        local_count: 1,
-        slot_map: HashMap::new(),
-        imports: Vec::new(),
-    };
-    let bytes = malformed_idx_init.to_postcard().expect("encode");
-    let decoded = BytecodeChunk::from_postcard(&bytes).expect("decode");
-    let err = execute_chunk(&decoded, vec![TemplateValue::Int(7)], &hosts, &limits).unwrap_err();
-    assert!(matches!(
-        err,
-        TemplateError::Vm {
-            kind: VmErrorKind::InvalidBytecode(_),
-            ..
-        }
-    ));
-
-    // 3. Out-of-bounds IterNext (iter_slot, idx_slot, and item_slot)
-    for (iter_slot, idx_slot, item_slot) in [(99, 0, 0), (0, 99, 0), (0, 1, 99)] {
-        let bad_next = BytecodeChunk {
-            hash: blake3_hash(b"bad-iter-next"),
-            ops: vec![Op::IterNext {
-                iter_slot,
-                idx_slot,
-                item_slot,
-                jump_end: 1,
-            }],
-            spans: vec![SourceSpan::new(2, 1, 10)],
-            constants: Vec::new(),
-            local_count: 2,
-            slot_map: HashMap::new(),
-            imports: Vec::new(),
-        };
-        let bytes = bad_next.to_postcard().expect("encode");
-        let decoded = BytecodeChunk::from_postcard(&bytes).expect("decode");
-        let err = execute_chunk(
-            &decoded,
-            vec![
-                TemplateValue::List(vec![TemplateValue::Int(1)]),
-                TemplateValue::Int(0),
-            ],
-            &hosts,
-            &limits,
-        )
-        .unwrap_err();
+    for bad_expr in ["", "   ", "1 2", "let x = 1;", "const y = 2;", "x = 3"] {
+        let err = compile_expression(bad_expr, SourceSpan::default(), &limits)
+            .expect_err(&format!("expected parse error for `{bad_expr}`"));
         assert!(
-            matches!(
-                err,
-                TemplateError::Vm {
-                    kind: VmErrorKind::InvalidBytecode(_),
-                    ..
-                }
-            ),
-            "expected InvalidBytecode for IterNext ({iter_slot}, {idx_slot}, {item_slot}), got {err:?}"
+            matches!(err, TemplateError::Parse { .. }),
+            "expected Parse error for `{bad_expr}`, got {err:?}"
         );
     }
 
-    // 4. Borrowed-mode mutation rejection via eval_expression & eval_expression_with_budget
-    let locals = vec![
-        TemplateValue::List(vec![TemplateValue::Int(1)]),
-        TemplateValue::Int(0),
-    ];
-    let store_chunk = BytecodeChunk {
-        hash: blake3_hash(b"borrowed-store"),
-        ops: vec![Op::LoadConst(0), Op::StoreLocal(0)],
-        spans: vec![SourceSpan::default(), SourceSpan::default()],
-        constants: vec![TemplateValue::Int(42)],
-        local_count: 1,
-        slot_map: HashMap::new(),
-        imports: Vec::new(),
-    };
+    let div_err = eval_expression("1 / 0", &env, &hosts, &limits).unwrap_err();
     assert!(matches!(
-        eval_expression(&store_chunk, &locals, &hosts, &limits),
-        Err(TemplateError::Vm {
-            kind: VmErrorKind::InvalidBytecode(_),
+        div_err,
+        TemplateError::Vm {
+            kind: VmErrorKind::DivisionByZero,
             ..
-        })
-    ));
-    let mut budget = VmBudget::new(limits);
-    assert!(matches!(
-        eval_expression_with_budget(&store_chunk, &locals, &hosts, &mut budget),
-        Err(TemplateError::Vm {
-            kind: VmErrorKind::InvalidBytecode(_),
-            ..
-        })
+        }
     ));
 }
 
 #[test]
 fn render_enforces_shared_cumulative_vm_budget_across_expressions_and_components() {
-    use cordis_template::{
-        VmBudget, compile_expression, eval_expression_with_budget, execute_chunk_with_budget,
-    };
+    use cordis_template::{VmBudget, eval_expression};
 
     // 1. Multi-expression template exhausts shared fuel cumulatively even though each expression is tiny
     let compiler = TemplateCompiler::new();
@@ -228,20 +115,24 @@ fn render_enforces_shared_cumulative_vm_budget_across_expressions_and_components
         "expected cumulative FuelExhausted across nested components, got {err:?}"
     );
 
-    // 4. Direct VmBudget tracking across execute_chunk_with_budget + eval_expression_with_budget
+    // 4. Direct VmBudget initialization and eval_expression indexing
     let hosts = HostRegistry::new();
     let limits = VmLimits::default();
-    let mut budget = VmBudget::new(limits);
-    let fm = compile_frontmatter("const x = [10, 20, 30];", &limits).expect("compile fm");
-    let frame = execute_chunk_with_budget(&fm, Vec::new(), &hosts, &mut budget).expect("exec fm");
-    let fuel_after_fm = budget.fuel_used();
-    assert!(fuel_after_fm > 0);
-    let expr = compile_expression("x[1]", &fm.slot_map, Default::default(), &limits)
-        .expect("compile expr");
-    let val =
-        eval_expression_with_budget(&expr, &frame.locals, &hosts, &mut budget).expect("eval expr");
+    let budget = VmBudget::new(limits);
+    assert_eq!(budget.limits(), limits);
+    assert_eq!(budget.fuel_used(), 0);
+    assert_eq!(budget.fuel_remaining(), limits.max_fuel);
+    assert_eq!(budget.remaining_allocations(), limits.max_allocations);
+    let env = HashMap::from([(
+        "x".to_owned(),
+        TemplateValue::List(vec![
+            TemplateValue::Int(10),
+            TemplateValue::Int(20),
+            TemplateValue::Int(30),
+        ]),
+    )]);
+    let val = eval_expression("x[1]", &env, &hosts, &limits).expect("eval expr");
     assert_eq!(val, TemplateValue::Int(20));
-    assert!(budget.fuel_used() > fuel_after_fm);
 
     // 5. alloc_weight_capped stops early when exceeding cap on deeply nested lists
     let mut deep = TemplateValue::String("payload".to_owned());
@@ -469,8 +360,10 @@ async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breako
         .compile("<article><h1>Hello {props.name}</h1></article>")
         .expect("compile sync");
     let sync_props = HashMap::from([("name".to_owned(), TemplateValue::from("Cordis"))]);
-    let mut sync_stream =
-        render_via_ssr_stream(&sync_tpl, &sync_props, &RenderContext::new()).expect("sync stream");
+    let mut sync_stream = cordis_ssr::render_stream_with_options(
+        render_to_ssr_html(&sync_tpl, &sync_props, &RenderContext::new()).expect("sync html"),
+        RenderOptions::default(),
+    );
     let mut sync_chunks = Vec::new();
     while let Some(c) = sync_stream.next().await {
         sync_chunks.push(c.expect("sync chunk"));
@@ -515,9 +408,13 @@ async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breako
             }
         });
 
-    let mut stream = service
-        .render_ssr_stream_with_context("pages/stream.cordis", &HashMap::new(), &ctx)
-        .expect("service ssr stream");
+    let stream_tpl = service
+        .get_by_path("pages/stream.cordis")
+        .expect("registered stream template");
+    let mut stream = cordis_ssr::render_stream_with_options(
+        render_to_ssr_html(&stream_tpl, &HashMap::new(), &ctx).expect("service ssr html"),
+        ctx.options.clone(),
+    );
 
     // Initial shell flushes immediately before either async slot resolves
     let shell_chunk = stream
@@ -574,9 +471,10 @@ async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breako
         .with_async_slot("slow", || async {
             Err(TemplateError::Render("slot-err".to_owned()))
         });
-    let mut fb_stream = service
-        .render_ssr_stream_with_context("pages/stream.cordis", &HashMap::new(), &fb_ctx)
-        .expect("fallback service stream");
+    let mut fb_stream = cordis_ssr::render_stream_with_options(
+        render_to_ssr_html(&stream_tpl, &HashMap::new(), &fb_ctx).expect("fallback ssr html"),
+        fb_ctx.options.clone(),
+    );
     let mut fb_out = String::new();
     while let Some(c) = fb_stream.next().await {
         fb_out.push_str(&c.expect("fallback chunk ok"));
@@ -589,9 +487,10 @@ async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breako
         .with_async_slot("slow", || async {
             Err(TemplateError::Render("strict-slot-err".to_owned()))
         });
-    let mut strict_stream = service
-        .render_ssr_stream_with_context("pages/stream.cordis", &HashMap::new(), &strict_ctx)
-        .expect("strict service stream");
+    let mut strict_stream = cordis_ssr::render_stream_with_options(
+        render_to_ssr_html(&stream_tpl, &HashMap::new(), &strict_ctx).expect("strict ssr html"),
+        strict_ctx.options.clone(),
+    );
     let mut saw_strict_err = false;
     while let Some(c) = strict_stream.next().await {
         if c.is_err() {
@@ -612,7 +511,7 @@ async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breako
 
 #[test]
 fn vm_compile_unary_chains_are_iterative_depth_bounded_and_order_preserving() {
-    use cordis_template::{Op, compile_expression, eval_expression};
+    use cordis_template::{compile_expression, eval_expression};
 
     let hosts = HostRegistry::new();
     let limits = VmLimits {
@@ -620,39 +519,28 @@ fn vm_compile_unary_chains_are_iterative_depth_bounded_and_order_preserving() {
         ..VmLimits::default()
     };
 
-    // 1. Mixed unary chain within max_depth preserves exact reverse emission order and result
-    let expr = "const a = !false; const b = -(-5); const c = !!true; const d = !-0;";
-    let chunk = compile_frontmatter(expr, &limits).expect("small unary chains compile");
-    let frame = execute_chunk(&chunk, vec![], &hosts, &limits).expect("execute unary chains");
-    assert_eq!(
-        frame.get_slot(chunk.slot_map["a"]),
-        Some(&TemplateValue::Bool(true))
-    );
-    assert_eq!(
-        frame.get_slot(chunk.slot_map["b"]),
-        Some(&TemplateValue::Int(5))
-    );
-    assert_eq!(
-        frame.get_slot(chunk.slot_map["c"]),
-        Some(&TemplateValue::Bool(true))
-    );
-    assert_eq!(
-        frame.get_slot(chunk.slot_map["d"]),
-        Some(&TemplateValue::Bool(true))
-    );
+    // 1. Mixed unary chain within max_depth preserves exact evaluation order and result
+    let tpl_src = "---\nconst a = !false; const b = -(-5); const c = !!true; const d = !-0;\n---\n<p>{a}|{b}|{c}|{d}</p>";
+    let tpl = TemplateCompiler::new()
+        .with_limits(limits)
+        .compile(tpl_src)
+        .expect("small unary chains compile");
+    let html = render_to_string(
+        &tpl,
+        &HashMap::new(),
+        &RenderContext::new().with_limits(limits),
+    )
+    .expect("execute unary chains");
+    assert_eq!(html, "<p>true|5|true|true</p>");
 
-    // Verify exact bytecode order for mixed unary chain `!-true` -> LoadConst(true), Neg? No, `-!true` or `!(-1)`
-    let mixed = compile_expression("!-1", &HashMap::new(), Default::default(), &limits)
-        .expect("mixed unary compiles");
-    assert_eq!(mixed.ops, vec![Op::LoadConst(0), Op::Neg, Op::Not]);
     assert_eq!(
-        eval_expression(&mixed, &[], &hosts, &limits).expect("eval !-1"),
+        eval_expression("!-1", &HashMap::new(), &hosts, &limits).expect("eval !-1"),
         TemplateValue::Bool(false)
     );
 
     // 2. Massive unary chain (50,000 prefixes) must fail cleanly with DepthExceeded (no stack overflow)
     let long_bang = format!("{}true", "!".repeat(50_000));
-    let err = compile_expression(&long_bang, &HashMap::new(), Default::default(), &limits)
+    let err = compile_expression(&long_bang, Default::default(), &limits)
         .expect_err("long `!` chain must exceed max_depth");
     assert!(
         matches!(
@@ -684,8 +572,8 @@ fn vm_compile_unary_chains_are_iterative_depth_bounded_and_order_preserving() {
 fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
     use cordis_core::integrity::MlDsa65Keypair;
     use cordis_template::{
-        BytecodeChunk, CompiledTemplate, DEFAULT_MAX_POSTCARD_DEPTH, SignedTemplateBundle,
-        TemplateRequest, TemplateResponse, from_postcard_bounded, from_postcard_with_max_depth,
+        CompiledTemplate, DEFAULT_MAX_POSTCARD_DEPTH, SignedTemplateBundle, TemplateRequest,
+        TemplateResponse, from_postcard_bounded, from_postcard_with_limits,
     };
 
     // Build a raw postcard payload for 300 nested TemplateValue::List([List([...Null])])
@@ -714,21 +602,7 @@ fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
         .expect_err("deep TemplateRequest postcard must fail");
     assert!(matches!(err, TemplateError::Codec(_)));
 
-    // 3. BytecodeChunk::from_postcard rejects deeply nested constant
-    let mut chunk_bytes = Vec::new();
-    chunk_bytes.extend_from_slice(&[0u8; 32]); // hash: Blake3Hash ([u8; 32])
-    chunk_bytes.push(0); // ops: len 0
-    chunk_bytes.push(0); // spans: len 0
-    chunk_bytes.push(1); // constants: len 1
-    chunk_bytes.extend_from_slice(&deep_value_bytes);
-    chunk_bytes.push(0); // local_count: 0
-    chunk_bytes.push(0); // slot_map: len 0
-    chunk_bytes.push(0); // imports: len 0
-    let err = BytecodeChunk::from_postcard(&chunk_bytes)
-        .expect_err("deep BytecodeChunk postcard must fail");
-    assert!(matches!(err, TemplateError::Codec(_)));
-
-    // 4. Trailing bytes rejected on all six template decoders
+    // 3. Trailing bytes rejected on all template decoders
     let mut val_bytes = TemplateValue::Int(42).to_postcard().expect("encode val");
     val_bytes.push(0xFF);
     assert!(matches!(
@@ -745,15 +619,6 @@ fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
     req_ok.push(0x00);
     assert!(matches!(
         TemplateRequest::from_postcard(&req_ok),
-        Err(TemplateError::Codec(_))
-    ));
-
-    let mut chunk_ok = BytecodeChunk::empty(HashMap::new())
-        .to_postcard()
-        .expect("encode chunk");
-    chunk_ok.push(0xAA);
-    assert!(matches!(
-        BytecodeChunk::from_postcard(&chunk_ok),
         Err(TemplateError::Codec(_))
     ));
 
@@ -796,7 +661,7 @@ fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
         Err(TemplateError::Codec(_))
     ));
 
-    // 5. Public bounded postcard helpers and TemplateValue::from_postcard_map
+    // 4. Public bounded postcard helpers and TemplateValue::from_postcard_map
     assert_eq!(DEFAULT_MAX_POSTCARD_DEPTH, 128);
     let mut deep_map_bytes = vec![1, 1, b'k']; // map len = 1, key = "k"
     deep_map_bytes.extend_from_slice(&deep_value_bytes);
@@ -817,7 +682,7 @@ fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
         nested_4
     );
     assert!(matches!(
-        from_postcard_with_max_depth::<TemplateValue>(&nested_4_bytes, 2),
+        from_postcard_with_limits::<TemplateValue>(&nested_4_bytes, DEFAULT_MAX_POSTCARD_BYTES, 2),
         Err(TemplateError::Codec(_))
     ));
 
@@ -834,132 +699,45 @@ fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
 }
 
 #[test]
-fn compiled_template_from_postcard_validates_schemas_locals_and_bind_map_is_panic_free() {
-    use cordis_template::{BytecodeChunk, CompiledTemplate, IrOp, PropSchema, SlotSchema};
+fn compiled_template_from_postcard_validates_ir_depth_and_limits() {
+    use cordis_template::{CompiledTemplate, DEFAULT_MAX_HTML_DEPTH, IrOp, PropSchema};
 
     let base = TemplateCompiler::new()
-        .compile("<slot />")
+        .compile("<p>{title}</p>")
         .expect("compile base");
 
-    // 1. Truncated PropSchema::defaults rejected by from_postcard, and bind_map never panics
-    let mut bad_defaults = base.clone();
-    bad_defaults.prop_schema = PropSchema {
+    // 1. Deeply nested IrOp tree (> DEFAULT_MAX_HTML_DEPTH) rejected by CompiledTemplate::from_postcard
+    let mut deep_op = IrOp::StaticHtml("leaf".to_owned());
+    for _ in 0..=DEFAULT_MAX_HTML_DEPTH + 2 {
+        deep_op = IrOp::SlotOutlet {
+            name: None,
+            fallback: vec![deep_op],
+        };
+    }
+    let mut deep_tpl = base.clone();
+    deep_tpl.ops = vec![deep_op];
+    let encoded_deep = deep_tpl.to_postcard().expect("encode deep tpl");
+    assert!(matches!(
+        CompiledTemplate::from_postcard(&encoded_deep),
+        Err(TemplateError::Codec(_))
+    ));
+
+    // 2. Oversized payload rejected by from_postcard_with_limits
+    let encoded_ok = base.to_postcard().expect("encode ok");
+    assert!(matches!(
+        CompiledTemplate::from_postcard_with_limits(&encoded_ok, 4, 128),
+        Err(TemplateError::Codec(_))
+    ));
+
+    // 3. Truncated PropSchema::defaults renders safely without panicking
+    let mut truncated = base;
+    truncated.prop_schema = PropSchema {
         names: vec!["title".to_owned(), "subtitle".to_owned()],
-        index_by_name: HashMap::from([("title".to_owned(), 0), ("subtitle".to_owned(), 1)]),
-        defaults: vec![Some(TemplateValue::from("Hi"))], // len 1 != 2
+        defaults: vec![Some(TemplateValue::from("Hi"))],
     };
-    bad_defaults.local_count = 3;
-    assert_eq!(
-        bad_defaults.prop_schema.bind_map(&HashMap::new()),
-        vec![TemplateValue::from("Hi"), TemplateValue::Null]
-    );
-    let encoded = bad_defaults.to_postcard().expect("encode bad defaults");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
-
-    // 2. Non-bijective PropSchema::index_by_name rejected
-    let mut bad_bijection = base.clone();
-    bad_bijection.prop_schema = PropSchema {
-        names: vec!["a".to_owned(), "b".to_owned()],
-        index_by_name: HashMap::from([("a".to_owned(), 1), ("b".to_owned(), 0)]),
-        defaults: vec![None, None],
-    };
-    bad_bijection.local_count = 3;
-    let encoded = bad_bijection.to_postcard().expect("encode bad bijection");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
-
-    // 3. Reserved "props" in PropSchema rejected
-    let mut bad_props_name = base.clone();
-    bad_props_name.prop_schema = PropSchema {
-        names: vec!["props".to_owned()],
-        index_by_name: HashMap::from([("props".to_owned(), 0)]),
-        defaults: vec![None],
-    };
-    bad_props_name.local_count = 2;
-    let encoded = bad_props_name.to_postcard().expect("encode reserved props");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
-
-    // 4. Non-bijective SlotSchema rejected
-    let mut bad_slot_schema = base.clone();
-    bad_slot_schema.slot_schema = SlotSchema {
-        names: vec!["header".to_owned()],
-        index_by_name: HashMap::from([("other".to_owned(), 0)]),
-    };
-    let encoded = bad_slot_schema
-        .to_postcard()
-        .expect("encode bad slot schema");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
-
-    // 5. local_count too small / props_slot out of bounds / frontmatter local_count too large
-    let mut bad_local_count = base.clone();
-    bad_local_count.local_count = 0;
-    let encoded = bad_local_count
-        .to_postcard()
-        .expect("encode bad local_count");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
-
-    let mut bad_props_slot = base.clone();
-    bad_props_slot.props_slot = 5;
-    bad_props_slot.local_count = 2;
-    let encoded = bad_props_slot.to_postcard().expect("encode bad props_slot");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
-
-    let mut bad_fm = base.clone();
-    let mut fm = BytecodeChunk::empty(HashMap::new());
-    fm.local_count = 10;
-    bad_fm.frontmatter = Some(fm);
-    bad_fm.local_count = 2;
-    let encoded = bad_fm.to_postcard().expect("encode bad fm");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
-
-    // 6. Out-of-bounds SlotOutlet slot_index rejected
-    let mut bad_outlet = base.clone();
-    bad_outlet.ops = vec![IrOp::SlotOutlet {
-        name: None,
-        slot_index: 99,
-        fallback: Vec::new(),
-    }];
-    let encoded = bad_outlet.to_postcard().expect("encode bad outlet");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
-
-    // 7. Out-of-bounds Loop item_slot rejected
-    let mut bad_loop = base;
-    bad_loop.ops = vec![IrOp::Loop {
-        iterable: BytecodeChunk::empty(HashMap::new()),
-        item_slot: 42,
-        index_slot: None,
-        span: Default::default(),
-        body: Vec::new(),
-        else_ops: Vec::new(),
-    }];
-    let encoded = bad_loop.to_postcard().expect("encode bad loop");
-    assert!(matches!(
-        CompiledTemplate::from_postcard(&encoded),
-        Err(TemplateError::Codec(_))
-    ));
+    let rendered = render_to_string(&truncated, &HashMap::new(), &RenderContext::new())
+        .expect("render with truncated defaults");
+    assert_eq!(rendered, "<p>Hi</p>");
 }
 
 #[test]
@@ -1003,9 +781,7 @@ fn deep_write_json_and_compute_template_hash_run_iteratively_without_stack_overf
 
     // Verify iterative compute_template_hash succeeds without stack overflow and is deterministic
     let mut schema1 = PropSchema::new();
-    schema1
-        .try_define_with_default("deep", Some(val))
-        .expect("define deep prop");
+    schema1.define_with_default("deep", Some(val));
     let h1 = compute_template_hash("<p>hi</p>", &schema1);
     let h2 = compute_template_hash("<p>hi</p>", &schema1);
     assert_eq!(h1, h2);
@@ -1017,95 +793,29 @@ fn deep_write_json_and_compute_template_hash_run_iteratively_without_stack_overf
 }
 
 #[test]
-fn slot_schema_overflow_props_collision_and_u16_max_slot_boundaries() {
-    use cordis_template::{
-        BytecodeChunk, PropSchema, SlotSchema, compile_expression,
-        compile_frontmatter_with_prebound,
-    };
+fn prop_schema_deduplication_defaults_and_large_schema_rendering() {
+    use cordis_template::PropSchema;
 
-    // 1. SlotSchema::register returns Err past u16::MAX instead of panicking
-    let mut slots = SlotSchema::default();
-    for i in 0..=usize::from(u16::MAX) {
-        let name = format!("s{i}");
-        assert_eq!(slots.register(&name).expect("within u16"), i as u16);
-    }
-    // Re-registering an existing slot succeeds in O(1)
-    assert_eq!(slots.register("s0").expect("existing slot"), 0);
-    // Registering one more distinct slot returns Err(TemplateError::Compile)
-    assert!(matches!(
-        slots.register("overflow_slot"),
-        Err(TemplateError::Compile { .. })
-    ));
-
-    // 2. "props" collision rejected in PropSchema::try_define_with_default and compile_with_props
     let mut schema = PropSchema::new();
-    assert!(matches!(
-        schema.try_define("props"),
-        Err(TemplateError::Compile { .. })
-    ));
-    assert!(matches!(
-        schema.try_define_with_default("props", Some(TemplateValue::Int(1))),
-        Err(TemplateError::Compile { .. })
-    ));
+    assert!(schema.is_empty());
+    schema.define("a");
+    schema.define_with_default("a", Some(TemplateValue::from("override")));
+    assert_eq!(schema.len(), 1);
+    assert!(!schema.is_empty());
 
-    let manual_props_schema = PropSchema {
-        names: vec!["props".to_owned()],
-        index_by_name: HashMap::from([("props".to_owned(), 0)]),
-        defaults: vec![None],
-    };
-    assert!(matches!(
-        TemplateCompiler::new().compile_with_props("<p>{props}</p>", manual_props_schema),
-        Err(TemplateError::Compile { .. })
-    ));
+    let schema = schema
+        .with_prop("b")
+        .with_default("c", TemplateValue::Int(99));
+    assert_eq!(schema.len(), 3);
 
-    // 3. PropSchema with len() == u16::MAX (65,535) rejected by try_define_with_default and compile_with_props
-    let mut full_names = Vec::with_capacity(usize::from(u16::MAX));
-    let mut full_index = HashMap::with_capacity(usize::from(u16::MAX));
-    let mut full_defaults = Vec::with_capacity(usize::from(u16::MAX));
-    for i in 0..usize::from(u16::MAX) {
-        let name = format!("p{i}");
-        full_index.insert(name.clone(), i as u16);
-        full_names.push(name);
-        full_defaults.push(None);
-    }
-    let mut full_schema = PropSchema {
-        names: full_names,
-        index_by_name: full_index,
-        defaults: full_defaults,
-    };
-    assert!(matches!(
-        full_schema.try_define("extra"),
-        Err(TemplateError::Compile { .. })
-    ));
-    assert!(matches!(
-        TemplateCompiler::new().compile_with_props("<p>hi</p>", full_schema),
-        Err(TemplateError::Compile { .. })
-    ));
-
-    // 4. compile_frontmatter_with_prebound rejects > 65,535 prebound locals
-    let too_many_prebound: Vec<String> = (0..=usize::from(u16::MAX))
-        .map(|i| format!("v{i}"))
-        .collect();
-    assert!(matches!(
-        compile_frontmatter_with_prebound("const x = 1;", &too_many_prebound, &VmLimits::default()),
-        Err(TemplateError::Compile { .. })
-    ));
-
-    // 5. compile_expression and BytecodeChunk::try_empty reject u16::MAX slot index; BytecodeChunk::empty is panic-free
-    let max_slot_map = HashMap::from([("max".to_owned(), u16::MAX)]);
-    assert!(matches!(
-        compile_expression(
-            "1 + 1",
-            &max_slot_map,
-            Default::default(),
-            &VmLimits::default()
-        ),
-        Err(TemplateError::Compile { .. })
-    ));
-    assert!(matches!(
-        BytecodeChunk::try_empty(max_slot_map.clone()),
-        Err(TemplateError::Compile { .. })
-    ));
-    let empty_chunk = BytecodeChunk::empty(max_slot_map);
-    assert_eq!(empty_chunk.local_count, u16::MAX);
+    let tpl = TemplateCompiler::new()
+        .compile_with_props("<p>{a}|{b}|{c}</p>", schema)
+        .expect("compile schema");
+    let html = render_to_string(
+        &tpl,
+        &HashMap::from([("b".to_owned(), TemplateValue::from("val"))]),
+        &RenderContext::new(),
+    )
+    .expect("render schema");
+    assert_eq!(html, "<p>override|val|99</p>");
 }
