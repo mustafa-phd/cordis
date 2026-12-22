@@ -31,6 +31,7 @@ yarn format
 Matches `.github/workflows/rust.yml` (applicable whenever a `Cargo.toml` is present in the repository):
 
 ```bash
+yarn rust:lock:check
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
