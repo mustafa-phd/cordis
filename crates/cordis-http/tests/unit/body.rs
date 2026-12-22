@@ -309,11 +309,70 @@ async fn http_response_error_for_status_ref_preserves_body_for_reading() {
 
 #[test]
 fn multi_chunk_capacity_respects_declared_content_length_and_limit() {
+    const ONE_MIB: usize = 1024 * 1024;
+    const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+
     assert_eq!(multi_chunk_capacity(Some(1024), Some(2048), 100), 1024);
     assert_eq!(multi_chunk_capacity(Some(4096), Some(2048), 100), 2048);
     assert_eq!(multi_chunk_capacity(Some(50), Some(2048), 100), 100);
     assert_eq!(multi_chunk_capacity(None, Some(2048), 100), 100);
     assert_eq!(multi_chunk_capacity(Some(1024), None, 100), 1024);
+
+    // Forged Content-Length headers with unlimited body cap at 1 MiB.
+    assert_eq!(multi_chunk_capacity(Some(u64::MAX), None, 2), ONE_MIB);
+    assert_eq!(
+        multi_chunk_capacity(Some(isize::MAX as u64), None, 2),
+        ONE_MIB
+    );
+
+    // Finite limits larger than 1 MiB still cap preallocation at 1 MiB.
+    assert_eq!(
+        multi_chunk_capacity(Some(SIXTEEN_MIB as u64), Some(SIXTEEN_MIB), 2),
+        ONE_MIB
+    );
+    assert_eq!(
+        multi_chunk_capacity(Some(u64::MAX), Some(SIXTEEN_MIB), 2),
+        ONE_MIB
+    );
+    assert_eq!(
+        multi_chunk_capacity(Some(isize::MAX as u64), Some(SIXTEEN_MIB), 2),
+        ONE_MIB
+    );
+
+    // When initial_len already exceeds 1 MiB, initial_len takes precedence.
+    let two_mib = 2 * ONE_MIB;
+    assert_eq!(multi_chunk_capacity(Some(u64::MAX), None, two_mib), two_mib);
+    assert_eq!(
+        multi_chunk_capacity(Some(SIXTEEN_MIB as u64), Some(SIXTEEN_MIB), two_mib),
+        two_mib
+    );
+    assert_eq!(multi_chunk_capacity(None, None, two_mib), two_mib);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn multi_chunk_read_all_handles_forged_content_length_with_no_limit() {
+    for forged_len in [u64::MAX, isize::MAX as u64] {
+        let mut body = ResponseBody::from_stream(stream::iter(vec![
+            Ok(Bytes::from_static(b"a")),
+            Ok(Bytes::from_static(b"b")),
+        ]))
+        .with_max_body_bytes(None);
+        body.set_declared_content_length(Some(forged_len));
+
+        let read = body.read_all().await.unwrap();
+        assert_eq!(read.as_ref(), b"ab");
+    }
+
+    // Finite max_body_bytes still rejects forged Content-Length upfront in O(1).
+    let mut limited = ResponseBody::from_stream(stream::iter(vec![
+        Ok(Bytes::from_static(b"a")),
+        Ok(Bytes::from_static(b"b")),
+    ]))
+    .with_max_body_bytes(Some(16 * 1024 * 1024));
+    limited.set_declared_content_length(Some(u64::MAX));
+    let err = limited.read_all().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -4,6 +4,7 @@ mod form;
 mod request;
 mod response;
 
+pub(crate) use form::encode_query_pairs;
 #[cfg(not(target_arch = "wasm32"))]
 pub use request::{BodyChunk, BoxChunkStream, BoxNtexByteStream};
 pub use request::{BoxByteStream, HttpRequestMeta, RequestBody};
