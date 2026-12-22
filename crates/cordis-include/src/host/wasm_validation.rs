@@ -4,9 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::integrity::{Blake3Hash, Blake3Hasher};
 use cordis_core::lock::lock;
+use cordis_package_wasm::manifest::{
+    DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, load_wasm_sidecar_manifest_confined,
+};
 use cordis_package_wasm::{
     WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile,
-    load_wasm_sidecar_manifest,
 };
 use cordis_spec::{ConfigValue, GROUP_NAME, GroupAction, HostError};
 
@@ -284,16 +286,22 @@ pub async fn prevalidate_wasm_actions_async_with_profile(
                     }
                 })?;
         let path_for_sidecar = path.clone();
-        let sidecar =
-            tokio::task::spawn_blocking(move || load_wasm_sidecar_manifest(&path_for_sidecar))
-                .await
-                .map_err(|err| {
-                    HostError::new(
-                        "INVALID_WASM_MANIFEST",
-                        format!("failed to join sidecar manifest loader task: {err}"),
-                    )
-                })?
-                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+        let base_for_sidecar = canonical_base.clone();
+        let sidecar = tokio::task::spawn_blocking(move || {
+            load_wasm_sidecar_manifest_confined(
+                &path_for_sidecar,
+                base_for_sidecar.as_deref(),
+                DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
+            )
+        })
+        .await
+        .map_err(|err| {
+            HostError::new(
+                "INVALID_WASM_MANIFEST",
+                format!("failed to join sidecar manifest loader task: {err}"),
+            )
+        })?
+        .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
         let (manifest, checked_with_loader) =
             validate_manifest_and_config(decl, &name, sidecar, wasm_loader, wasm_profile)?;
         batch.insert(
@@ -428,7 +436,7 @@ fn validate_decl_tree_sync(
             }
         })?;
 
-    let manifest = resolve_decl_wasm_manifest(decl, &path)
+    let manifest = resolve_decl_wasm_manifest(decl, &path, resolved_base)
         .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
     let (manifest, checked_with_loader) =
         validate_resolved_manifest_and_config(decl, &name, manifest, wasm_loader, wasm_profile)?;
