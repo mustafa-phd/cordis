@@ -1,7 +1,9 @@
 use super::cordis;
 use super::events::{HopsGuard, SharedWasmEvent};
 use super::fs_scope::WasmFsScope;
-use super::matcher::{OutboundHostMatcher, format_capability_denial};
+use super::matcher::{
+    CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, format_capability_denial_with_source,
+};
 use super::resources::{PluginResourceRegistry, UNCACHED_SERVICE_EPOCH};
 use super::rpc::{WasmRpcCallerContext, WasmRpcService};
 use crate::abi::{SERVICE_LOGGER, encode_postcard};
@@ -207,6 +209,7 @@ pub struct WasmStoreState {
     ctx: Context,
     inject: Inject,
     fs_scope: Option<WasmFsScope>,
+    capability_source: CapabilitySource,
     allowed_events: Arc<HashSet<String>>,
     max_payload_bytes: usize,
     max_event_hops: u8,
@@ -249,6 +252,88 @@ impl WasmStoreState {
         limits: &WasmResourceLimits,
         wasi_policy: &WasmWasiPolicy,
         fs_scope: Option<WasmFsScope>,
+        allowed_events: Arc<HashSet<String>>,
+        allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
+        allowed_env: Option<Arc<HashSet<String>>>,
+        allowed_kv_stores: Option<Arc<HashSet<String>>>,
+        allowed_variables: Option<Arc<HashSet<String>>>,
+        event_tx: mpsc::Sender<SharedWasmEvent>,
+        observer: Option<WasmPluginObserver>,
+        handle_slot: Option<WasmPluginHandleSlot>,
+        resources: Arc<PluginResourceRegistry>,
+        drop_tracker: Option<&Arc<StoreDropTracker>>,
+        logger: Option<Arc<LoggerService>>,
+    ) -> Self {
+        Self::new_with_source(
+            plugin_name,
+            ctx,
+            inject,
+            limits,
+            wasi_policy,
+            fs_scope,
+            CapabilitySource::Loader,
+            allowed_events,
+            allowed_outbound_hosts,
+            allowed_env,
+            allowed_kv_stores,
+            allowed_variables,
+            event_tx,
+            observer,
+            handle_slot,
+            resources,
+            drop_tracker,
+            logger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_capabilities(
+        plugin_name: Arc<str>,
+        ctx: Context,
+        inject: Inject,
+        limits: &WasmResourceLimits,
+        wasi_policy: &WasmWasiPolicy,
+        fs_scope: Option<WasmFsScope>,
+        capabilities: &WasmCapabilitySet,
+        capability_source: CapabilitySource,
+        event_tx: mpsc::Sender<SharedWasmEvent>,
+        observer: Option<WasmPluginObserver>,
+        handle_slot: Option<WasmPluginHandleSlot>,
+        resources: Arc<PluginResourceRegistry>,
+        drop_tracker: Option<&Arc<StoreDropTracker>>,
+        logger: Option<Arc<LoggerService>>,
+    ) -> Self {
+        Self::new_with_source(
+            plugin_name,
+            ctx,
+            inject,
+            limits,
+            wasi_policy,
+            fs_scope,
+            capability_source,
+            Arc::clone(&capabilities.allowed_events),
+            Some(Arc::clone(&capabilities.allowed_outbound_hosts)),
+            Some(Arc::clone(&capabilities.allowed_env)),
+            Some(Arc::clone(&capabilities.allowed_kv_stores)),
+            Some(Arc::clone(&capabilities.allowed_variables)),
+            event_tx,
+            observer,
+            handle_slot,
+            resources,
+            drop_tracker,
+            logger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_source(
+        plugin_name: Arc<str>,
+        ctx: Context,
+        inject: Inject,
+        limits: &WasmResourceLimits,
+        wasi_policy: &WasmWasiPolicy,
+        fs_scope: Option<WasmFsScope>,
+        capability_source: CapabilitySource,
         allowed_events: Arc<HashSet<String>>,
         allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
         allowed_env: Option<Arc<HashSet<String>>>,
@@ -314,6 +399,7 @@ impl WasmStoreState {
             plugin_name: Some(Arc::clone(&plugin_name)),
             ctx: Some(ctx.clone()),
             plugin_handle: handle_slot,
+            capability_source,
             allowed_events: Some(Arc::clone(&allowed_events)),
             allowed_outbound_hosts,
             allowed_env,
@@ -340,6 +426,7 @@ impl WasmStoreState {
             ctx,
             inject,
             fs_scope,
+            capability_source,
             allowed_events,
             max_payload_bytes: limits.max_payload_bytes,
             max_event_hops: limits.max_event_hops,
@@ -512,11 +599,12 @@ impl WasmStoreState {
 
     pub(super) fn check_event_capability(&self, event_name: &str) -> Result<(), String> {
         if !self.allowed_events.contains(event_name) {
-            return Err(format_capability_denial(
+            return Err(format_capability_denial_with_source(
                 Some(self.plugin_name.as_ref()),
                 "event",
                 event_name,
                 "allowed_events",
+                self.capability_source,
             ));
         }
         Ok(())
@@ -524,11 +612,12 @@ impl WasmStoreState {
 
     pub(super) fn require_fs_scope(&self, target_path: &str) -> Result<&WasmFsScope, String> {
         self.fs_scope.as_ref().ok_or_else(|| {
-            format_capability_denial(
+            format_capability_denial_with_source(
                 Some(self.plugin_name.as_ref()),
                 "filesystem path",
                 target_path,
                 "fs_root",
+                self.capability_source,
             )
         })
     }
@@ -556,11 +645,12 @@ impl WasmStoreState {
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
         if !self.inject.contains(&service_name) {
-            return Err(format_capability_denial(
+            return Err(format_capability_denial_with_source(
                 Some(self.plugin_name.as_ref()),
                 "service",
                 &service_name,
                 "inject",
+                self.capability_source,
             ));
         }
         self.check_payload_size(payload.len())?;

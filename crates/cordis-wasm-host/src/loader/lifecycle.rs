@@ -12,14 +12,13 @@ use super::runtime::WasmPluginLoader;
 use crate::abi::{WasmConfigEntry, WasmPluginAbiVersion, decode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
-    OutboundHostMatcher, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin, WasmFsScope,
-    WasmStoreState,
+    CapabilitySource, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin, WasmCapabilitySet,
+    WasmFsScope, WasmStoreState,
 };
 use crate::limits::WasmResourceLimits;
 use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy};
 use cordis_core::{Component, ComponentRegistry, Context, CoreError, EffectOutput, Fiber, Inject};
 use futures_util::future::join_all;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, mpsc};
@@ -40,18 +39,16 @@ impl WasmPluginLoader {
         let schema_ctx = Context::new();
         let schema_resources =
             PluginResourceRegistry::new(&schema_ctx, self.limits.max_subscriptions);
-        let state = WasmStoreState::new(
+        let deny_all = WasmCapabilitySet::deny_all();
+        let state = WasmStoreState::new_with_capabilities(
             Arc::from(compiled.name()),
             schema_ctx,
             Inject::default(),
             &self.limits,
             &WasmWasiPolicy::default(),
             None,
-            Arc::new(HashSet::new()),
-            None,
-            None,
-            Some(Arc::new(HashSet::new())),
-            Some(Arc::new(HashSet::new())),
+            &deny_all,
+            CapabilitySource::Loader,
             event_tx,
             None,
             None,
@@ -207,11 +204,8 @@ impl WasmPluginLoader {
             self.limits.clone(),
             self.wasi_policy.clone(),
             self.fs_scope.clone(),
-            Arc::clone(&self.allowed_events),
-            None,
-            None,
-            Some(Arc::new(HashSet::new())),
-            Some(Arc::new(HashSet::new())),
+            self.capabilities.clone(),
+            CapabilitySource::Loader,
             observer,
         )
     }
@@ -233,13 +227,7 @@ impl WasmPluginLoader {
         let limits = self.resolve_manifest_limits(manifest)?;
         let wasi_policy = self.resolve_manifest_wasi_policy_with_limits(manifest, &limits)?;
         let fs_scope = self.resolve_manifest_fs_scope(manifest)?;
-        let allowed_events = Arc::new(manifest.allowed_events.clone());
-        let allowed_outbound_hosts = Arc::new(OutboundHostMatcher::compile(
-            manifest.allowed_outbound_hosts.iter().map(String::as_str),
-        )?);
-        let allowed_env = Arc::new(manifest.allowed_env.clone());
-        let allowed_kv_stores = Arc::new(manifest.allowed_kv_stores.clone());
-        let allowed_variables = Arc::new(manifest.allowed_variables.clone());
+        let capabilities = WasmCapabilitySet::from_manifest(manifest)?;
         let inject = manifest.to_inject();
         if !manifest.name.trim().is_empty() {
             compiled.name = manifest.name.clone();
@@ -250,11 +238,8 @@ impl WasmPluginLoader {
             limits,
             wasi_policy,
             fs_scope,
-            allowed_events,
-            Some(allowed_outbound_hosts),
-            Some(allowed_env),
-            Some(allowed_kv_stores),
-            Some(allowed_variables),
+            capabilities,
+            CapabilitySource::Manifest,
             observer,
         ))
     }
@@ -267,11 +252,8 @@ impl WasmPluginLoader {
         limits: WasmResourceLimits,
         wasi_policy: WasmWasiPolicy,
         fs_scope: Option<WasmFsScope>,
-        allowed_events: Arc<HashSet<String>>,
-        allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
-        allowed_env: Option<Arc<HashSet<String>>>,
-        allowed_kv_stores: Option<Arc<HashSet<String>>>,
-        allowed_variables: Option<Arc<HashSet<String>>>,
+        capabilities: WasmCapabilitySet,
+        capability_source: CapabilitySource,
         observer: Option<WasmPluginObserver>,
     ) -> Component {
         let engine = self.engine.clone();
@@ -291,11 +273,7 @@ impl WasmPluginLoader {
             let limits = limits.clone();
             let wasi_policy = wasi_policy.clone();
             let fs_scope = fs_scope.clone();
-            let allowed_events = Arc::clone(&allowed_events);
-            let allowed_outbound_hosts = allowed_outbound_hosts.clone();
-            let allowed_env = allowed_env.clone();
-            let allowed_kv_stores = allowed_kv_stores.clone();
-            let allowed_variables = allowed_variables.clone();
+            let capabilities = capabilities.clone();
             let tick_epoch = Arc::clone(&tick_epoch);
             let ledger = Arc::clone(&ledger);
             let plugin_name = Arc::clone(&plugin_name);
@@ -342,11 +320,8 @@ impl WasmPluginLoader {
                     wasi_policy,
                     fs_scope,
                     logger,
-                    allowed_events,
-                    allowed_outbound_hosts,
-                    allowed_env,
-                    allowed_kv_stores,
-                    allowed_variables,
+                    capabilities,
+                    capability_source,
                     event_tx,
                     observer: observer.clone(),
                     handle_slot: handle_slot.clone(),

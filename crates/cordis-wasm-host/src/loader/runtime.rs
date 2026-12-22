@@ -4,13 +4,13 @@ use super::helpers::{
     verify_manifest_integrity_with_digest,
 };
 use crate::error::WasmHostError;
-use crate::host::{Plugin, WasmFsScope, WasmStoreState, v2};
+use crate::host::{Plugin, WasmCapabilitySet, WasmFsScope, WasmStoreState, v2};
 use crate::limits::WasmResourceLimits;
 use crate::manifest::{WasmPluginManifest, WasmWasiPolicy};
 use crate::signature::{WasmTrustPolicy, WasmTrustStore};
 use cordis_core::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
 use cordis_logger::LoggerService;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -63,7 +63,7 @@ pub struct WasmPluginLoader {
     pub(super) logger: Option<Arc<LoggerService>>,
     pub(super) module_root: Option<PathBuf>,
     pub(super) canonical_module_root: Arc<OnceLock<PathBuf>>,
-    pub(super) allowed_events: Arc<HashSet<String>>,
+    pub(super) capabilities: WasmCapabilitySet,
     pub(super) signature_verifier: Option<WasmSignatureVerifier>,
     pub(super) trust_policy: WasmTrustPolicy,
     pub(super) trust_store: Arc<WasmTrustStore>,
@@ -151,7 +151,7 @@ impl WasmPluginLoader {
             logger: None,
             module_root: None,
             canonical_module_root: Arc::new(OnceLock::new()),
-            allowed_events: Arc::new(HashSet::new()),
+            capabilities: WasmCapabilitySet::deny_all(),
             signature_verifier: None,
             trust_policy: WasmTrustPolicy::Strict,
             trust_store: Arc::new(WasmTrustStore::new()),
@@ -337,10 +337,66 @@ impl WasmPluginLoader {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut allowed = (*self.allowed_events).clone();
-        allowed.extend(topics.into_iter().map(Into::into));
-        self.allowed_events = Arc::new(allowed);
+        self.capabilities = self.capabilities.with_allowed_events(topics);
         self
+    }
+
+    /// Validates and grants outbound HTTP host patterns for manifest-free mounts.
+    ///
+    /// Patterns are validated eagerly using [`crate::OutboundHostMatcher::compile`].
+    /// Outbound HTTP requests are deny-by-default unless hosts are explicitly permitted
+    /// via this builder method.
+    pub fn with_allowed_outbound_hosts<I, S>(mut self, hosts: I) -> Result<Self, WasmHostError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.capabilities = self.capabilities.with_allowed_outbound_hosts(hosts)?;
+        Ok(self)
+    }
+
+    /// Grants environment variable key capabilities for manifest-free mounts.
+    ///
+    /// Environment reads are deny-by-default unless keys are explicitly permitted via
+    /// this builder method (and permitted by the host `env` bridge allowlist).
+    pub fn with_allowed_env<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.capabilities = self.capabilities.with_allowed_env(keys);
+        self
+    }
+
+    /// Grants KV store capabilities for manifest-free mounts.
+    ///
+    /// KV store access is deny-by-default unless store names are explicitly permitted
+    /// via this builder method.
+    pub fn with_allowed_kv_stores<I, S>(mut self, stores: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.capabilities = self.capabilities.with_allowed_kv_stores(stores);
+        self
+    }
+
+    /// Grants scoped runtime variable key capabilities for manifest-free mounts.
+    ///
+    /// Variable reads are deny-by-default unless keys are explicitly permitted via
+    /// this builder method.
+    pub fn with_allowed_variables<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.capabilities = self.capabilities.with_allowed_variables(keys);
+        self
+    }
+
+    /// Returns the loader's configured [`WasmCapabilitySet`] used for manifest-free mounts.
+    pub fn capabilities(&self) -> &WasmCapabilitySet {
+        &self.capabilities
     }
 
     /// Attaches a post-quantum signature verifier used to validate [`WasmManifestSignature`]

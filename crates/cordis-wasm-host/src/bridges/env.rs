@@ -2,7 +2,7 @@ use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
     EnvGetRequest, EnvGetResponse, EnvListResponse, SERVICE_ENV, decode_postcard, encode_postcard,
 };
-use crate::host::{WasmRpcService, format_capability_denial};
+use crate::host::{WasmRpcService, format_capability_denial_with_source};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -37,11 +37,12 @@ where
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
                 caller.check_env_key(&req.key)?;
                 if !allowed.contains(&req.key) {
-                    return Err(format_capability_denial(
+                    return Err(format_capability_denial_with_source(
                         caller.plugin_name(),
                         "env key",
                         &req.key,
                         "allowed_env",
+                        caller.capability_source(),
                     ));
                 }
                 let value = lookup(&req.key);

@@ -261,7 +261,8 @@ async fn env_bridge_enforces_explicit_allowlist_and_blocks_host_secrets() {
     let wasm = common::build_service_calling_plugin_wasm(SERVICE_ENV, "get", None);
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_env(["APP_MODE", "OPTIONAL_FLAG"]);
     let compiled = loader.compile_bytes("env-caller", &wasm).unwrap();
 
     // Allowed key succeeds.

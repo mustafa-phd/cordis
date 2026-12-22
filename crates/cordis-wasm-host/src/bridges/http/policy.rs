@@ -1,5 +1,7 @@
 use super::dns_cache::{DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DnsCache};
-use crate::host::{OutboundHostMatcher, WasmRpcCallerContext, format_capability_denial};
+use crate::host::{
+    OutboundHostMatcher, WasmRpcCallerContext, format_capability_denial_with_source,
+};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -188,11 +190,12 @@ impl WasmHttpPolicy {
             && !host_matcher.is_allowed(&parsed)
         {
             let target = parsed.host_str().unwrap_or(trimmed);
-            return Err(format_capability_denial(
+            return Err(format_capability_denial_with_source(
                 caller.plugin_name(),
                 "outbound host",
                 target,
                 "allowed_outbound_hosts",
+                caller.capability_source(),
             ));
         }
         caller.check_outbound_host(&parsed)?;
