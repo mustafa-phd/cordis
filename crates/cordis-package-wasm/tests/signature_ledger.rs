@@ -339,17 +339,17 @@ async fn compile_file_with_manifest_sync_and_async_validation_sidecar_and_name_f
         Err(WasmHostError::DigestMismatch { .. })
     ));
 
-    // 4. Strict unsigned manifest -> UnsignedPluginRejected + wasm.rejected ledger entries.
+    // 4. Strict missing .wasm.sig -> MissingSignature + wasm.rejected ledger entries.
     let before_missing = loader.ledger_snapshot().len();
     assert!(matches!(
         loader.compile_file_with_manifest(&wasm_path, &blank_name_manifest),
-        Err(WasmHostError::UnsignedPluginRejected { .. })
+        Err(WasmHostError::MissingSignature { .. })
     ));
     assert!(matches!(
         loader
             .compile_file_with_manifest_async(&wasm_path, &blank_name_manifest)
             .await,
-        Err(WasmHostError::UnsignedPluginRejected { .. })
+        Err(WasmHostError::MissingSignature { .. })
     ));
     let snap_after_missing = loader.ledger_snapshot();
     assert_eq!(snap_after_missing.len(), before_missing + 2);
@@ -362,15 +362,17 @@ async fn compile_file_with_manifest_sync_and_async_validation_sidecar_and_name_f
         "wasm.rejected"
     );
 
-    // 5. Corrupt .wasm.sig -> InvalidSignatureEnvelope on compile_file / compile_file_async.
+    // 5. Corrupt .wasm.sig -> InvalidSignatureEnvelope + wasm.rejected ledger entries.
     std::fs::write(&sig_path, b"corrupt-postcard-bytes").unwrap();
     let before_corrupt = loader.ledger_snapshot().len();
     assert!(matches!(
-        loader.compile_file(&wasm_path),
+        loader.compile_file_with_manifest(&wasm_path, &blank_name_manifest),
         Err(WasmHostError::InvalidSignatureEnvelope { .. })
     ));
     assert!(matches!(
-        loader.compile_file_async(&wasm_path).await,
+        loader
+            .compile_file_with_manifest_async(&wasm_path, &blank_name_manifest)
+            .await,
         Err(WasmHostError::InvalidSignatureEnvelope { .. })
     ));
     let snap_after_corrupt = loader.ledger_snapshot();
@@ -384,8 +386,7 @@ async fn compile_file_with_manifest_sync_and_async_validation_sidecar_and_name_f
         "wasm.rejected"
     );
 
-    // 6. Valid sidecar .wasm.sig -> succeeds for compile_file/compile_file_async,
-    //    but compile_file_with_manifest under Strict still rejects unsigned manifests.
+    // 6. Valid sidecar .wasm.sig -> blank manifest name falls back to file stem.
     let envelope = WasmSignatureEnvelope::sign(
         kp.secret_key(),
         &wasm_bytes,
@@ -394,26 +395,20 @@ async fn compile_file_with_manifest_sync_and_async_validation_sidecar_and_name_f
     .unwrap();
     std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
 
-    let compiled_sync = loader.compile_file(&wasm_path).unwrap();
+    let compiled_sync = loader
+        .compile_file_with_manifest(&wasm_path, &blank_name_manifest)
+        .unwrap();
     assert_eq!(compiled_sync.name(), "stem-fallback");
     assert_eq!(compiled_sync.digest(), digest);
     assert_eq!(compiled_sync.signer_key_id(), Some(expected_key_id));
 
-    let compiled_async = loader.compile_file_async(&wasm_path).await.unwrap();
+    let compiled_async = loader
+        .compile_file_with_manifest_async(&wasm_path, &blank_name_manifest)
+        .await
+        .unwrap();
     assert_eq!(compiled_async.name(), "stem-fallback");
     assert_eq!(compiled_async.digest(), digest);
     assert_eq!(compiled_async.signer_key_id(), Some(expected_key_id));
-
-    assert!(matches!(
-        loader.compile_file_with_manifest(&wasm_path, &blank_name_manifest),
-        Err(WasmHostError::UnsignedPluginRejected { .. })
-    ));
-    assert!(matches!(
-        loader
-            .compile_file_with_manifest_async(&wasm_path, &blank_name_manifest)
-            .await,
-        Err(WasmHostError::UnsignedPluginRejected { .. })
-    ));
 
     // 7. Inline manifest ML-DSA-65 signature works without sidecar .wasm.sig and preserves signer_key_id.
     std::fs::remove_file(&sig_path).unwrap();
@@ -783,4 +778,123 @@ async fn v0_2_0_strict_ml_dsa_65_signature_blake3_pin_and_ledger_verification() 
         snap.len()
     );
     assert!(snap.entries().iter().any(|e| e.kind == "wasm.rejected"));
+}
+
+#[tokio::test]
+async fn strict_manifest_file_compilation_verifies_sidecar_binding_missing_and_skip_if_digest() {
+    let dir = TempDir::new("manifest-sidecar-strict");
+    let wasm_bytes = build_plugin(77);
+    let digest = blake3_hash(&wasm_bytes);
+    let wasm_path = dir.path().join("plugin.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let expected_key_id = kp.public_key().key_id();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trusted_key(kp.public_key().clone())
+        .with_module_root(dir.path());
+    assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
+
+    let manifest = WasmPluginManifest::new("my-plugin");
+
+    // 1. Missing sidecar -> MissingSignature (sync & async).
+    assert!(matches!(
+        loader.compile_file_with_manifest(&wasm_path, &manifest),
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&wasm_path, &manifest)
+            .await,
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+
+    // 2. Unbound sidecar (plugin_name = None) -> PluginNameMismatch (sync & async).
+    let unbound_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
+    std::fs::write(&sig_path, unbound_env.to_postcard().unwrap()).unwrap();
+    assert!(matches!(
+        loader.compile_file_with_manifest(&wasm_path, &manifest),
+        Err(WasmHostError::PluginNameMismatch {
+            ref expected,
+            actual: None,
+        }) if expected == "my-plugin"
+    ));
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_async(&wasm_path, &manifest)
+            .await,
+        Err(WasmHostError::PluginNameMismatch {
+            ref expected,
+            actual: None,
+        }) if expected == "my-plugin"
+    ));
+
+    // 3. Valid bound sidecar -> succeeds sync & async and preserves signer_key_id.
+    let bound_env =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("my-plugin".to_owned()))
+            .unwrap();
+    std::fs::write(&sig_path, bound_env.to_postcard().unwrap()).unwrap();
+
+    let compiled_sync = loader
+        .compile_file_with_manifest(&wasm_path, &manifest)
+        .expect("valid bound sidecar must compile sync");
+    assert_eq!(compiled_sync.name(), "my-plugin");
+    assert_eq!(compiled_sync.digest(), digest);
+    assert_eq!(compiled_sync.signer_key_id(), Some(expected_key_id));
+
+    let compiled_async = loader
+        .compile_file_with_manifest_async(&wasm_path, &manifest)
+        .await
+        .expect("valid bound sidecar must compile async");
+    assert_eq!(compiled_async.name(), "my-plugin");
+    assert_eq!(compiled_async.digest(), digest);
+    assert_eq!(compiled_async.signer_key_id(), Some(expected_key_id));
+
+    // 4. Unchanged digest with valid sidecar skips recompilation (Ok(None)).
+    let skipped = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(digest))
+        .await
+        .expect("valid unchanged sidecar must skip");
+    assert!(skipped.is_none());
+
+    // 5. skip_if_digest still rejects revoked signing key (UntrustedKey).
+    let revoked_loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_module_root(dir.path());
+    assert!(matches!(
+        revoked_loader
+            .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(digest))
+            .await,
+        Err(WasmHostError::UntrustedKey { .. })
+    ));
+
+    // 6. skip_if_digest still rejects tampered sidecar signature (InvalidSignature).
+    let mut tampered_env = bound_env.clone();
+    let mut sig_bytes = *tampered_env.signature.as_bytes();
+    sig_bytes[0] ^= 0xff;
+    tampered_env.signature = cordis_core::integrity::MlDsa65Signature::from_bytes(sig_bytes);
+    std::fs::write(&sig_path, tampered_env.to_postcard().unwrap()).unwrap();
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(digest))
+            .await,
+        Err(WasmHostError::InvalidSignature { .. })
+    ));
+
+    // 7. In-memory compile_bytes_with_manifest(_async) remains strict (UnsignedPluginRejected).
+    assert!(matches!(
+        loader.compile_bytes_with_manifest(&manifest, &wasm_bytes),
+        Err(WasmHostError::UnsignedPluginRejected { .. })
+    ));
+    assert!(matches!(
+        loader
+            .compile_bytes_with_manifest_async(&manifest, wasm_bytes)
+            .await,
+        Err(WasmHostError::UnsignedPluginRejected { .. })
+    ));
+
+    assert!(loader.verify_ledger().is_ok());
+    assert!(revoked_loader.verify_ledger().is_ok());
 }

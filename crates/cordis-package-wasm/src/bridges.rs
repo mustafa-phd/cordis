@@ -167,11 +167,19 @@ pub const DEFAULT_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 pub const DEFAULT_DNS_CACHE_MAX_ENTRIES: usize = 256;
 pub const DEFAULT_MAX_HTTP_REDIRECTS: usize = 5;
 
-#[derive(Debug)]
 struct PolicyDnsCache {
     ttl: Duration,
     max_entries: usize,
     inner: SsrfDnsCache,
+}
+
+impl std::fmt::Debug for PolicyDnsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyDnsCache")
+            .field("ttl", &self.ttl)
+            .field("max_entries", &self.max_entries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PolicyDnsCache {
@@ -181,9 +189,7 @@ impl PolicyDnsCache {
             max_entries,
             inner: SsrfDnsCache::with_config(DnsCacheConfig {
                 capacity: max_entries,
-                allowed_ttl: ttl,
-                blocked_ttl: ttl.min(Duration::from_secs(10)),
-                ..DnsCacheConfig::default()
+                ttl,
             }),
         }
     }
@@ -376,18 +382,22 @@ impl WasmHttpPolicy {
                     && !self.dns_cache_ttl.is_zero()
                     && self.dns_cache_max_entries > 0
                 {
-                    self.current_dns_cache()
-                        .resolve_host_port_with_loopback(domain, port, self.allow_loopback)
-                        .await
-                        .map_err(|e| match e {
-                            SsrfError::BlockedHostname => format!(
-                                "ssrf protection denied outbound request to loopback host \"{domain}\""
-                            ),
-                            SsrfError::BlockedIp(ip) => format!(
-                                "ssrf protection denied outbound request to forbidden IP address {ip}"
-                            ),
-                            other => format!("failed to resolve outbound host \"{domain}\": {other}"),
-                        })?
+                    Arc::from(
+                        self.current_dns_cache()
+                            .resolve_host_port_with_loopback(domain, port, self.allow_loopback)
+                            .await
+                            .map_err(|e| match e {
+                                SsrfError::BlockedHostname { .. } => format!(
+                                    "ssrf protection denied outbound request to loopback host \"{domain}\""
+                                ),
+                                SsrfError::BlockedIp { ip, .. } => format!(
+                                    "ssrf protection denied outbound request to forbidden IP address {ip}"
+                                ),
+                                other => {
+                                    format!("failed to resolve outbound host \"{domain}\": {other}")
+                                }
+                            })?,
+                    )
                 } else {
                     let addrs = tokio::net::lookup_host((domain, port)).await.map_err(|e| {
                         format!("failed to resolve outbound host \"{domain}\": {e}")

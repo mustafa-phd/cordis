@@ -288,13 +288,13 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
     ));
     assert!(matches!(
         loader.compile_file_with_manifest(&missing_wasm, &missing_manifest),
-        Err(WasmHostError::UnsignedPluginRejected { .. })
+        Err(WasmHostError::MissingSignature { .. })
     ));
     assert!(matches!(
         loader
             .compile_file_with_manifest_async(&missing_wasm, &missing_manifest)
             .await,
-        Err(WasmHostError::UnsignedPluginRejected { .. })
+        Err(WasmHostError::MissingSignature { .. })
     ));
 
     // 2. Valid in-root .wasm.sig succeeds (sync & async).
@@ -342,13 +342,13 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
         ));
         assert!(matches!(
             loader.compile_file_with_manifest(&escaped_wasm, &escaped_manifest),
-            Err(WasmHostError::UnsignedPluginRejected { .. })
+            Err(WasmHostError::CapabilityDenied(_))
         ));
         assert!(matches!(
             loader
                 .compile_file_with_manifest_async(&escaped_wasm, &escaped_manifest)
                 .await,
-            Err(WasmHostError::UnsignedPluginRejected { .. })
+            Err(WasmHostError::CapabilityDenied(_))
         ));
 
         // 4. Symlinked .wasm.sig inside module_root pointing to non-.wasm.sig target -> CapabilityDenied.
