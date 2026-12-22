@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_hmr::{HmrError, ReloadErrorPhase, ReloadEvent, WasmHmr, encode_postcard};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmManifestLimits, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
     WasmTrustPolicy, sha256_hex,
 };
@@ -52,7 +52,7 @@ async fn rejects_forbidden_native_addon_extensions() {
 #[tokio::test]
 async fn strict_hmr_verifies_ml_dsa_65_signature_records_blake3_ledger_and_rolls_back_on_bad_sig() {
     use cordis_core::integrity::{Blake3Hash, MlDsa65Keypair, blake3_hash};
-    use cordis_wasm_host::{WasmSignatureEnvelope, WasmTrustStore};
+    use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
 
     let temp = TempDir::new("strict-sig-ledger");
     let wasm_path = temp.path().join("signed_hmr.wasm");
@@ -315,7 +315,7 @@ async fn strict_debounced_reload_skips_unchanged_without_sig_or_compile_and_enfo
     use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
     use cordis_fs::PathInput;
     use cordis_hmr::HmrConfig;
-    use cordis_wasm_host::{WasmSignatureEnvelope, WasmTrustStore};
+    use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
     use url::Url;
 
     use super::common::setup_local_fs;

@@ -461,7 +461,7 @@ fn run_doctor_internal(
                         .to_string(),
                 ),
             });
-            cordis_wasm_host::WasmTrustStore::new()
+            cordis_package_wasm::WasmTrustStore::new()
         }
     };
 
@@ -478,8 +478,8 @@ fn run_doctor_internal(
         });
     } else {
         #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-        let wasm_loader = cordis_wasm_host::WasmPluginLoader::with_defaults()
-            .map(|l| l.with_trust_policy(cordis_wasm_host::WasmTrustPolicy::AllowUnsigned));
+        let wasm_loader = cordis_package_wasm::WasmPluginLoader::with_defaults()
+            .map(|l| l.with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned));
         for plugin in &valid_wasm_plugins {
             let resolved = resolve_plugin_disk_path(plugin, base_dir);
             let configured_id = valid_wasm_plugin_ids.get(plugin).map(String::as_str);
@@ -535,9 +535,9 @@ fn verify_wasm_plugin_file(
     configured_id: Option<&str>,
     resolved: &std::path::Path,
     allow_unsigned_wasm: bool,
-    trust_store: &cordis_wasm_host::WasmTrustStore,
+    trust_store: &cordis_package_wasm::WasmTrustStore,
     #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))] wasm_loader: Option<
-        &cordis_wasm_host::WasmPluginLoader,
+        &cordis_package_wasm::WasmPluginLoader,
     >,
 ) -> DoctorCheck {
     let label = format!("WASM plugin ({configured})");
@@ -626,7 +626,7 @@ fn verify_wasm_plugin_file(
     }
 
     let digest = cordis_core::integrity::blake3_hash(&bytes);
-    let sig_path = cordis_wasm_host::WasmSignatureEnvelope::sidecar_path_for(resolved);
+    let sig_path = cordis_package_wasm::WasmSignatureEnvelope::sidecar_path_for(resolved);
     if !sig_path.is_file() {
         if allow_unsigned_wasm {
             return DoctorCheck {
@@ -679,7 +679,7 @@ fn verify_wasm_plugin_file(
         }
     };
 
-    let envelope = match cordis_wasm_host::WasmSignatureEnvelope::from_postcard(&sig_bytes) {
+    let envelope = match cordis_package_wasm::WasmSignatureEnvelope::from_postcard(&sig_bytes) {
         Ok(env) => env,
         Err(err) => {
             return DoctorCheck {
@@ -737,7 +737,7 @@ fn verify_wasm_plugin_file(
             ),
             fix: None,
         },
-        Err(err @ cordis_wasm_host::WasmHostError::PluginNameMismatch { .. }) => DoctorCheck {
+        Err(err @ cordis_package_wasm::WasmHostError::PluginNameMismatch { .. }) => DoctorCheck {
             name: label,
             status: CheckStatus::Fail,
             detail: format!(
@@ -770,7 +770,7 @@ fn verify_wasm_plugin_file(
 fn verify_ledger_file(
     path: &std::path::Path,
     allow_unsigned_ledger: bool,
-    trust_store: &cordis_wasm_host::WasmTrustStore,
+    trust_store: &cordis_package_wasm::WasmTrustStore,
 ) -> DoctorCheck {
     let label = format!("Integrity ledger ({})", path.display());
     let bytes = match std::fs::read(path) {

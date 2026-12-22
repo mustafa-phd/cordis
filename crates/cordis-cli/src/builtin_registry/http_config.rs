@@ -4,8 +4,8 @@ use std::sync::Arc;
 use cordis_core::{Component, CoreError, EffectOutput};
 use cordis_http::{Http, HttpConfig, RedirectMode, RetryConfig, validate_http_config};
 use cordis_include::ComponentMap;
+use cordis_package_wasm::SERVICE_HTTP;
 use cordis_spec::ConfigValue;
-use cordis_wasm_host::SERVICE_HTTP;
 
 use super::config_parsers::{
     parse_bool_strict, parse_string_list_strict, parse_string_strict, parse_u16_strict,
@@ -234,7 +234,7 @@ pub(super) fn register_http_component(
         ));
         let generation = http_bridge.set_active(active_rpc);
         if ctx
-            .get_named::<cordis_wasm_host::WasmRpcService>(SERVICE_HTTP)
+            .get_named::<cordis_package_wasm::WasmRpcService>(SERVICE_HTTP)
             .is_none()
             && let Err(err) =
                 ctx.provide_named(SERVICE_HTTP, Arc::new(http_bridge.as_rpc_service()))

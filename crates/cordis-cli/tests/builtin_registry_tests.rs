@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use cordis_core::Context;
 use cordis_fs::Fs;
+use cordis_package_wasm::{ServerRouteRegistry, WasmPluginLoader};
 use cordis_spec::ConfigValue;
 #[cfg(feature = "template")]
 use cordis_template::TemplateService;
-use cordis_wasm_host::{ServerRouteRegistry, WasmPluginLoader};
 
 use cordis_cli::builtin_registry::*;
 use cordis_logger::LoggerService;
@@ -139,7 +139,7 @@ async fn builtin_fs_component_rejects_unknown_config_keys() {
 #[cfg(feature = "http")]
 #[tokio::test]
 async fn late_binding_http_bridge_swaps_and_restores_by_generation() {
-    use cordis_wasm_host::{SERVICE_HTTP, WasmRpcService};
+    use cordis_package_wasm::{SERVICE_HTTP, WasmRpcService};
 
     let bridge = LateBindingHttpBridge::new();
     let rpc = bridge.as_rpc_service();

@@ -5,8 +5,8 @@ use cordis_cli::{
 };
 use cordis_core::FiberState;
 use cordis_logger::LoggerService;
+use cordis_package_wasm::encode_postcard;
 use cordis_spec::ConfigValue;
-use cordis_wasm_host::encode_postcard;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 

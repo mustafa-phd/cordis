@@ -7,7 +7,7 @@ packages/*/*/wasm/
 crates/*/pkg/
 examples/*/pkg/
 examples/*/target/
-crates/cordis-wasm-host/tests/e2e_guest/target/
+crates/cordis-package-wasm/tests/e2e_guest/target/
 
 /external
 /docs/.release

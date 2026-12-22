@@ -6,7 +6,7 @@ use cordis_cli::{
     spawn_tty_shortcut_listener,
 };
 use cordis_logger::LoggerService;
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 
 use crate::native_build::{
     RevPayload, TempDir, build_static_component_wasm, write_executable_script,

@@ -1,6 +1,6 @@
 # {{project_name}}
 
-Minimal Cordis WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-guest`, `serde`, and binary `postcard`.
+Minimal Cordis WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-package-sdk`, `serde`, and binary `postcard`.
 
 ## Development
 

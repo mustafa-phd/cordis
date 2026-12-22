@@ -11,12 +11,12 @@ use cordis_core::lock::lock;
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState,
 };
-use cordis_spec::{ConfigValue, GROUP_NAME};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,
     WasmPluginLoader, WasmPluginObserver, WasmResourceProfile,
 };
+use cordis_spec::{ConfigValue, GROUP_NAME};
 
 use super::decl::{
     SpecIsolateState, apply_decl_intercepts, merge_component_inject, parse_decl_inject,

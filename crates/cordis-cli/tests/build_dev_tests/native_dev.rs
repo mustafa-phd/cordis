@@ -5,7 +5,7 @@ use cordis_cli::*;
 use cordis_core::FiberState;
 use cordis_fs::CompiledWatchFilter;
 use cordis_logger::LoggerService;
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 
 use crate::cli_and_config::args;
 
@@ -358,13 +358,13 @@ fi
     assert!(summary.is_ok(), "signed build must succeed");
 
     let output_wasm = tmp.path().join("dist/counter.wasm");
-    let output_sig = cordis_wasm_host::WasmSignatureEnvelope::sidecar_path_for(&output_wasm);
+    let output_sig = cordis_package_wasm::WasmSignatureEnvelope::sidecar_path_for(&output_wasm);
     assert!(output_wasm.exists(), "output .wasm must exist");
     assert!(output_sig.exists(), "detached .wasm.sig sidecar must exist");
 
     // Verify signature envelope decodes cleanly and matches the ephemeral key_id.
     let sig_bytes = std::fs::read(&output_sig).unwrap();
-    let envelope = cordis_wasm_host::WasmSignatureEnvelope::from_postcard(&sig_bytes)
+    let envelope = cordis_package_wasm::WasmSignatureEnvelope::from_postcard(&sig_bytes)
         .expect("valid postcard WasmSignatureEnvelope");
     assert_eq!(
         envelope.key_id,

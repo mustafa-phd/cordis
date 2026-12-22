@@ -1,6 +1,6 @@
-# Wasmtime Component Model Plugin Example (`cordis-wasm-host`)
+# Wasmtime Component Model Plugin Example (`cordis-package-wasm`)
 
-A minimal, standalone Rust `1.100.1` host example demonstrating how `cordis-wasm-host` loads a `cordis:plugin@0.1.0` WebAssembly Component Model plugin under `WasmTrustPolicy::Strict` with FIPS 204 ML-DSA-65 + BLAKE3 signature verification, passes binary `postcard`-encoded configuration, mediates capability-scoped `WasmRpcService` calls, dispatches `lifecycle.on-event`, and deterministically drops the Wasmtime store on `Fiber::dispose()`.
+A minimal, standalone Rust `1.100.1` host example demonstrating how `cordis-package-wasm` loads a `cordis:plugin@0.1.0` WebAssembly Component Model plugin under `WasmTrustPolicy::Strict` with FIPS 204 ML-DSA-65 + BLAKE3 signature verification, passes binary `postcard`-encoded configuration, mediates capability-scoped `WasmRpcService` calls, dispatches `lifecycle.on-event`, and deterministically drops the Wasmtime store on `Fiber::dispose()`.
 
 ## Prerequisites
 
@@ -44,4 +44,4 @@ cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -
 
 - [Rust Quickstart](../../docs/guide/rust-quickstart.md)
 - [WebAssembly Component Model Plugins](../../docs/guide/advanced/rust-wasm-plugins.md)
-- WIT contract: [`crates/cordis-wasm-host/wit/cordis-plugin.wit`](../../crates/cordis-wasm-host/wit/cordis-plugin.wit)
+- WIT contract: [`crates/cordis-package-wasm/wit/cordis-plugin.wit`](../../crates/cordis-package-wasm/wit/cordis-plugin.wit)

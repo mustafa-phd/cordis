@@ -9,11 +9,11 @@ use cordis_include::{
     ComponentMap, Group, Include, IncludeConfig, NativeSpecHost, WasmPluginTable,
     build_spec_spawner_with_wasm, parse_decl_wasm_manifest,
 };
-use cordis_spec::{ConfigValue, GroupAction, SpecHostBoundary as _};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy,
     WasmTrustStore, WasmWasiPolicy, WasmWasiStdioMode, sign_manifest_ml_dsa_65_signature,
 };
+use cordis_spec::{ConfigValue, GroupAction, SpecHostBoundary as _};
 
 use crate::helpers::{TempDir, build_config_echo_plugin_wasm};
 

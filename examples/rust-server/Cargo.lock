@@ -368,21 +368,13 @@ name = "cordis-fs"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
- "cordis-guest",
+ "cordis-package-sdk",
  "futures-util",
  "libc",
  "notify",
  "serde",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "cordis-guest"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
 ]
 
 [[package]]
@@ -397,19 +389,24 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
- "httpdate",
  "memchr",
  "ntex",
- "percent-encoding",
  "postcard",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sonic-rs",
  "tokio",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "cordis-package-sdk"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
 ]
 
 [[package]]
@@ -421,16 +418,13 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
- "cordis-guest",
  "cordis-http",
- "cordis-ssr",
+ "cordis-package-sdk",
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
- "httpdate",
  "memchr",
  "ntex",
- "percent-encoding",
  "postcard",
  "rustls",
  "serde",
@@ -447,19 +441,6 @@ dependencies = [
  "cordis-core",
  "postcard",
  "serde",
-]
-
-[[package]]
-name = "cordis-ssr"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "postcard",
- "serde",
- "serde_json",
- "sonic-rs",
- "tokio",
 ]
 
 [[package]]
@@ -2161,15 +2142,6 @@ dependencies = [
  "rustls-pki-types",
  "schannel",
  "security-framework",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]

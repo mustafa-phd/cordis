@@ -4,7 +4,7 @@ description: Build and run a native Rust Cordis HTTP server on ntex + tokio, inv
 
 # Rust Quickstart
 
-Cordis provides a native Rust runtime built around `cordis-core`, `cordis-server` (`ntex` + `tokio`), `cordis-fs`, `cordis-cli`, and `cordis-wasm-host` (Wasmtime Component Model with binary `postcard` framing and ML-DSA-65 signature verification). You can run native Rust servers and sandboxed WebAssembly plugins without installing Node.js.
+Cordis provides a native Rust runtime built around `cordis-core`, `cordis-server` (`ntex` + `tokio`), `cordis-fs`, `cordis-cli`, and `cordis-package-wasm` (Wasmtime Component Model with binary `postcard` framing and ML-DSA-65 signature verification). You can run native Rust servers and sandboxed WebAssembly plugins without installing Node.js.
 
 ## Prerequisites
 
@@ -114,9 +114,9 @@ cargo run --locked -p cordis-cli -- sign-wasm ./my_plugin.wasm --key ./cordis.ml
 cargo run --locked -p cordis-cli -- verify-wasm ./my_plugin.wasm --trust-key ./cordis.ml-dsa-65.pk
 ```
 
-## 3. Load a Wasmtime Component Plugin (`cordis-wasm-host`)
+## 3. Load a Wasmtime Component Plugin (`cordis-package-wasm`)
 
-Cordis enforces a **WASM-only plugin policy**: native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`) are rejected by `WasmPluginLoader`, and all cross-boundary payloads use compact binary **`postcard`** serialization over the versioned `cordis:plugin@0.1.0` WIT world (`crates/cordis-wasm-host/wit/cordis-plugin.wit`).
+Cordis enforces a **WASM-only plugin policy**: native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`) are rejected by `WasmPluginLoader`, and all cross-boundary payloads use compact binary **`postcard`** serialization over the versioned `cordis:plugin@0.1.0` WIT world (`crates/cordis-package-wasm/wit/cordis-plugin.wit`).
 
 Run the standalone Wasmtime host + guest example in [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin):
 
@@ -148,7 +148,7 @@ use std::path::Path;
 use std::sync::Arc;
 use cordis_core::integrity::MlDsa65Keypair;
 use cordis_core::{Context, FiberOptions, Inject};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     decode_postcard, encode_postcard, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
     WasmRpcService, WasmSignatureEnvelope,
 };

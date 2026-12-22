@@ -1,6 +1,6 @@
 [package]
 name = "cordis-hmr"
-description = "Automatic WASM plugin hot reload for Cordis backed by cordis-fs and cordis-wasm-host"
+description = "Automatic WASM plugin hot reload for Cordis backed by cordis-fs and cordis-package-wasm"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,7 @@ ntex = ["dep:ntex"]
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
-cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false }
+cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

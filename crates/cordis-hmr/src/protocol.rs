@@ -4,20 +4,20 @@ use std::time::Duration;
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_fs::FsError;
-use cordis_wasm_host::WasmHostError;
+use cordis_package_wasm::WasmHostError;
 use serde::{Deserialize, Serialize};
 
 /// Canonical MIME content type for `postcard`-encoded HMR control frames.
-pub use cordis_wasm_host::POSTCARD_CONTENT_TYPE;
+pub use cordis_package_wasm::POSTCARD_CONTENT_TYPE;
 
 /// Canonical MIME content type for browser Server-Sent Events streams.
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 
-/// Binary `postcard` helpers re-exported from `cordis-wasm-host`.
-pub use cordis_wasm_host::{decode_postcard, encode_postcard};
+/// Binary `postcard` helpers re-exported from `cordis-package-wasm`.
+pub use cordis_package_wasm::{decode_postcard, encode_postcard};
 
 /// Forbidden native dynamic library extensions rejected by the WASM-only policy.
-pub use cordis_wasm_host::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
+pub use cordis_package_wasm::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
 
 /// Default debounce window coalescing rapid or partial `.wasm` filesystem writes.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
@@ -77,10 +77,10 @@ pub fn decode_postcard_frame<T: for<'de> Deserialize<'de>>(
 
 /// Returns `true` if `path` ends with a forbidden native addon extension
 /// (`.node`, `.so`, `.dylib`, `.dll`, `.pyd`, `.sl`) using plain suffix checks (zero regex).
-pub use cordis_wasm_host::is_forbidden_native_extension;
+pub use cordis_package_wasm::is_forbidden_native_extension;
 
 /// Returns `true` if `path` ends with `.wasm` (case-insensitive, zero regex).
-pub use cordis_wasm_host::is_wasm_path;
+pub use cordis_package_wasm::is_wasm_path;
 
 /// Validates that `path` is a `.wasm` file and not a forbidden native dynamic library.
 pub fn validate_wasm_path(path: &Path) -> Result<(), HmrError> {
@@ -155,7 +155,7 @@ pub enum HmrError {
     NonWasmPath(PathBuf),
     /// Filesystem or watcher error from `cordis-fs`.
     Fs(FsError),
-    /// WASM compilation or host runtime error from `cordis-wasm-host`.
+    /// WASM compilation or host runtime error from `cordis-package-wasm`.
     WasmHost(WasmHostError),
     /// Local I/O error.
     Io(std::io::Error),

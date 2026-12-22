@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use cordis_logger::{LogLevelFilter, OutputFormat};
-use cordis_wasm_host::WasmResourceProfile;
+use cordis_package_wasm::WasmResourceProfile;
 
 use super::types::{GraphFormat, ScaffoldActionOptions};
 use crate::config::{

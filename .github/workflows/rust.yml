@@ -54,10 +54,11 @@ jobs:
         with:
           workspaces: |
             . -> target
+            examples/cordis-package-sdk -> target
             examples/wasm-plugin -> target
             examples/rust-server -> target
             examples/wasmtime-plugin -> target
-            crates/cordis-wasm-host/tests/e2e_guest -> target
+            crates/cordis-package-wasm/tests/e2e_guest -> target
 
       - name: Format Check
         if: steps.detect.outputs.has_cargo == 'true'
@@ -98,6 +99,26 @@ jobs:
       - name: Doctests (all features)
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo test --locked --workspace --all-features --doc
+
+      - name: Example Package SDK Format Check
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo fmt --manifest-path examples/cordis-package-sdk/Cargo.toml -- --check
+
+      - name: Example Package SDK Clippy
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --all-targets -- -D warnings
+
+      - name: Example Package SDK Clippy (wasm32-unknown-unknown)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Example Package SDK Clippy (wasm32-wasip2)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --target wasm32-wasip2 -- -D warnings
+
+      - name: Example Package SDK Test
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo test --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --all-targets
 
       - name: Example WASM Plugin Format Check
         if: steps.detect.outputs.has_cargo == 'true'
@@ -141,12 +162,12 @@ jobs:
 
       - name: E2E Guest Format Check
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo fmt --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml -- --check
+        run: cargo fmt --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml -- --check
 
       - name: E2E Guest Clippy
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo clippy --locked --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml --all-targets -- -D warnings
 
       - name: E2E Guest Clippy (wasm32-wasip2)
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo clippy --locked --manifest-path crates/cordis-wasm-host/tests/e2e_guest/Cargo.toml --target wasm32-wasip2 -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml --target wasm32-wasip2 -- -D warnings

@@ -15,7 +15,7 @@ runtime = [
   "dep:cordis-include",
   "dep:cordis-logger",
   "dep:cordis-spec",
-  "dep:cordis-wasm-host",
+  "dep:cordis-package-wasm",
   "dep:create-cordis",
   "dep:futures-util",
   "dep:sonic-rs",
@@ -23,13 +23,13 @@ runtime = [
   "dep:url",
 ]
 full-services = ["server", "http", "timer", "ssr", "template", "hmr", "package-manager"]
-server = ["dep:cordis-server", "cordis-wasm-host?/ntex"]
-http = ["dep:cordis-http", "cordis-wasm-host?/http-bridge"]
+server = ["dep:cordis-server", "cordis-package-wasm?/ntex"]
+http = ["dep:cordis-http", "cordis-package-wasm?/http-bridge"]
 timer = ["dep:cordis-timer"]
-ssr = ["dep:cordis-ssr", "cordis-wasm-host?/ssr-bridge"]
+ssr = ["dep:cordis-ssr", "cordis-package-wasm?/ssr-bridge"]
 template = ["dep:cordis-template"]
 hmr = ["dep:cordis-hmr", "cordis-hmr?/ntex", "dep:ntex"]
-package-manager = ["dep:cordis-package-manager", "cordis-wasm-host?/package-manager-bridge"]
+package-manager = ["dep:cordis-package-manager", "cordis-package-wasm?/package-manager-bridge"]
 
 [[bin]]
 name = "cordis"
@@ -83,7 +83,7 @@ cordis-env = { path = "../cordis-env", optional = true }
 cordis-include = { path = "../cordis-include", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
-cordis-wasm-host = { path = "../cordis-wasm-host", default-features = false, optional = true }
+cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 create-cordis = { path = "../create-cordis", optional = true }
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true }

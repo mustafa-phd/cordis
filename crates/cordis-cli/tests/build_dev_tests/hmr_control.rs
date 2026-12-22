@@ -14,7 +14,7 @@ use cordis_hmr::{
     decode_postcard,
 };
 use cordis_logger::LoggerService;
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -606,11 +606,11 @@ fi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dev_hmr_server_binds_concurrent_ephemeral_ports_without_conflict() {
     let ctx_a = cordis_core::Context::new();
-    let loader_a = cordis_wasm_host::WasmPluginLoader::with_defaults().unwrap();
+    let loader_a = cordis_package_wasm::WasmPluginLoader::with_defaults().unwrap();
     let hmr_a = cordis_hmr::WasmHmr::with_defaults(ctx_a, loader_a);
 
     let ctx_b = cordis_core::Context::new();
-    let loader_b = cordis_wasm_host::WasmPluginLoader::with_defaults().unwrap();
+    let loader_b = cordis_package_wasm::WasmPluginLoader::with_defaults().unwrap();
     let hmr_b = cordis_hmr::WasmHmr::with_defaults(ctx_b, loader_b);
 
     let srv_a = DevHmrServer::start(hmr_a.clone(), 0)

@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::group::Group;
 use cordis_core::{Context, RealmId};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
 use cordis_spec::{
     ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
     PathSegment, SourceLocation, SpecHostBoundary,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_wasm_host::{WasmPluginLoader, WasmResourceProfile};
 
 use super::types::{
     ActiveIsolateMap, ComponentMap, WasmExprEvaluator, is_native_dynamic_library, is_wasm_specifier,

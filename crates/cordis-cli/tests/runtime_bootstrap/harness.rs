@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 use serde::{Deserialize, Serialize};
 
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
@@ -342,16 +342,16 @@ pub(crate) fn build_live_server_route_wasm(
     event_name: &str,
     body_text: &str,
 ) -> Vec<u8> {
-    let reg_req = cordis_wasm_host::RegisterRouteRequest {
+    let reg_req = cordis_package_wasm::RegisterRouteRequest {
         method: "GET".to_owned(),
         path: path.to_owned(),
         event_name: event_name.to_owned(),
     };
     let req_bytes = encode_postcard(&reg_req).unwrap();
-    let http_resp = cordis_wasm_host::HttpResponseEnvelope::text(body_text);
+    let http_resp = cordis_package_wasm::HttpResponseEnvelope::text(body_text);
     let resp_bytes = encode_postcard(&http_resp).unwrap();
 
-    let svc = cordis_wasm_host::SERVICE_SERVER;
+    let svc = cordis_package_wasm::SERVICE_SERVER;
     let method = "register_route";
     let svc_hex = escape_wat_bytes(svc.as_bytes());
     let meth_hex = escape_wat_bytes(method.as_bytes());

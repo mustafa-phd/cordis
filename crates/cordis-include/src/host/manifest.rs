@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
 use cordis_core::CoreError;
-use cordis_spec::ConfigValue;
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmHostError,
     WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmResourceProfile,
     WasmWasiPolicy, WasmWasiStdioMode, decode_hex_bytes,
 };
+use cordis_spec::ConfigValue;
 
 use super::decl::parse_decl_inject;
 use super::types::unwrap_raw;

@@ -3,14 +3,14 @@
 //! - `cordis manifest compile|inspect|validate`: converts JSON manifests (parsed with `sonic-rs`)
 //!   into validated binary `.postcard` sidecars (`WasmPluginManifest`) and inspects/validates them.
 
-/// Exact contents of `crates/cordis-wasm-host/wit/cordis-plugin.wit` embedded read-only at compile time.
-pub const CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-wasm-host/wit/cordis-plugin.wit");
+/// Exact contents of `crates/cordis-package-wasm/wit/cordis-plugin.wit` embedded read-only at compile time.
+pub const CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/cordis-plugin.wit");
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::path::{Path, PathBuf};
 
-    use cordis_wasm_host::{WasmPluginManifest, encode_postcard};
+    use cordis_package_wasm::{WasmPluginManifest, encode_postcard};
     use serde::Serialize;
 
     use super::CORDIS_PLUGIN_WIT;

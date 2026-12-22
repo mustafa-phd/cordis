@@ -8,7 +8,7 @@ use cordis_hmr::{
     POSTCARD_CONTENT_TYPE, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr, decode_postcard,
     decode_postcard_frame, encode_postcard, loopback_bind_addr,
 };
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmTrustPolicy,
 };
 use ntex::http::StatusCode;

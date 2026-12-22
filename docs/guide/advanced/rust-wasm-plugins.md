@@ -6,7 +6,7 @@ description: Author multi-language WebAssembly Component Model plugins (cordis:p
 
 Cordis enforces a **WASM-only external plugin policy**. Native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`) are rejected by `WasmPluginLoader` so every external plugin runs inside a capability-scoped Wasmtime Component Model sandbox with deterministic resource limits and post-quantum signature verification.
 
-Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / `wasm32-wasip2`) can author Cordis plugins against the versioned WIT contract [`crates/cordis-wasm-host/wit/cordis-plugin.wit`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-wasm-host/wit/cordis-plugin.wit).
+Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / `wasm32-wasip2`) can author Cordis plugins against the versioned WIT contract [`crates/cordis-package-wasm/wit/cordis-plugin.wit`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm/wit/cordis-plugin.wit).
 
 ## Runnable Examples & Offline Scaffolder
 
@@ -20,22 +20,22 @@ cargo run -p create-cordis -- my-python-plugin --template wasm-plugin-python --y
 cargo run -p create-cordis -- my-js-plugin     --template wasm-plugin-js     --yes
 ```
 
-Every scaffolded WASM template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-wasm-host/wit/cordis-plugin.wit` at compile time so the guest contract stays in sync with the host.
+Every scaffolded WASM template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/cordis-plugin.wit` at compile time so the guest contract stays in sync with the host.
 
 Complete standalone examples in this repository:
 
-- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Rust (`cordis-guest`, `wasm32-wasip2`)
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Rust (`cordis-package-sdk`, `wasm32-wasip2`)
 - [`examples/wasm-plugin-c`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-c) — C (`wit-bindgen c`, `wasi-sdk`)
 - [`examples/wasm-plugin-go`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-go) — Go (TinyGo `-target=wasip2`, `wit-bindgen-go`)
 - [`examples/wasm-plugin-python`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-python) — Python (`componentize-py`)
 - [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-js) — JavaScript / TypeScript (`jco componentize`)
-- [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Native Rust Wasmtime host (`cordis-wasm-host`) with strict ML-DSA-65 verification
+- [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Native Rust Wasmtime host (`cordis-package-wasm`) with strict ML-DSA-65 verification
 
 See also the [Rust Quickstart](../rust-quickstart.md).
 
 ## The `cordis:plugin@0.1.0` WIT Contract
 
-Every Cordis plugin targets the `plugin` world in `crates/cordis-wasm-host/wit/cordis-plugin.wit`:
+Every Cordis plugin targets the `plugin` world in `crates/cordis-package-wasm/wit/cordis-plugin.wit`:
 
 ```wit
 package cordis:plugin@0.1.0;
@@ -91,7 +91,7 @@ pub struct PluginResponse {
 
 ## Authoring by Language
 
-### Rust (`cordis-guest` + `wasm32-wasip2`)
+### Rust (`cordis-package-sdk` + `wasm32-wasip2`)
 
 Prerequisites: Rust `1.100.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 
@@ -100,7 +100,7 @@ Prerequisites: Rust `1.100.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cordis-guest = "0.1.0"
+cordis-package-sdk = "0.1.0"
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 ```
@@ -108,7 +108,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 ```rust
 #![forbid(unsafe_code)]
 
-use cordis_guest::prelude::*;
+use cordis_package_sdk::prelude::*;
 
 fn apply(config: PluginConfig) -> Result<(), String> {
     let greeting = config.greeting;
@@ -219,7 +219,7 @@ CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-go/build/cordis_example_wasm_plugin
 
 ## Workspace WASM Crates & Runtime Support
 
-- [`crates/cordis-wasm-host`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-wasm-host) — Wasmtime Component Model host runtime with `cordis:plugin@0.1.0` WIT interfaces, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
-- [`crates/cordis-guest`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-guest) — Ergonomic Rust guest SDK targeting `wasm32-wasip2` with native `TestHarness` support.
+- [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@0.1.0` WIT interfaces, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
+- [`examples/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/examples/cordis-package-sdk) — Ergonomic Rust guest SDK targeting `wasm32-wasip2` with native `TestHarness` support.
 - [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`run`, `dev`, `build`, `check`, `doctor`, `keygen`, `sign-wasm`, `verify-wasm`).
 - [`crates/create-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/create-cordis) — Offline scaffolder for `rust-app` and multi-language WASM Component Model plugins.

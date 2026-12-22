@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::Component;
 use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
-use cordis_wasm_host::{WasmPluginManifest, WasmPluginObserver};
+use cordis_package_wasm::{WasmPluginManifest, WasmPluginObserver};
 
 /// Metadata for an active declarative `.wasm` plugin spawned by [`super::NativeSpecHost`].
 #[derive(Clone)]

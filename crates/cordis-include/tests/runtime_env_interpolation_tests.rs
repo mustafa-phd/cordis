@@ -454,7 +454,7 @@ async fn include_resolves_overlay_env_placeholders_and_aborts_on_missing_var() {
 #[tokio::test]
 async fn include_prevalidates_wasm_path_resolved_from_env_placeholder() {
     use cordis_fs::LocalFs;
-    use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
+    use cordis_package_wasm::{WasmPluginLoader, WasmTrustPolicy};
     use url::Url;
 
     let tmp_dir = std::env::temp_dir().join(format!(

@@ -56,7 +56,7 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(r_explicit.cwd.join("my-svc/src/main.rs").exists());
     assert!(r_explicit.cwd.join("my-svc/cordis.yml").exists());
 
-    // 3. Explicit --template wasm-plugin (Wasmtime Component Model via cordis-guest)
+    // 3. Explicit --template wasm-plugin (Wasmtime Component Model via cordis-package-sdk)
     let r2 = run_cli(&["my-plugin", "--template", "wasm-plugin", "--yes"], None);
     assert_eq!(r2.code, 0, "output: {}", r2.output);
     let cargo2 = std::fs::read_to_string(r2.cwd.join("my-plugin/Cargo.toml")).unwrap();
@@ -69,14 +69,14 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(cargo2.contains("edition = \"2024\""));
     assert!(cargo2.contains("rust-version = \"1.100.1\""));
     assert!(cargo2.contains("cdylib"));
-    assert!(cargo2.contains("cordis-guest"));
+    assert!(cargo2.contains("cordis-package-sdk"));
     assert!(cargo2.contains("serde"));
     assert!(cargo2.contains("postcard"));
     assert!(cargo2.contains("unsafe_code = \"forbid\""));
     assert!(cargo2.contains("overflow-checks = true"));
     assert!(!cargo2.contains("regex"));
     assert!(lib2.contains("#![forbid(unsafe_code)]"));
-    assert!(lib2.contains("cordis_guest::prelude::*"));
+    assert!(lib2.contains("cordis_package_sdk::prelude::*"));
     assert!(lib2.contains("plugin!(PluginConfig, apply)"));
     assert!(lib2.contains("postcard::from_bytes"));
     assert!(lib2.contains("my-plugin"));
@@ -160,7 +160,8 @@ fn public_helpers_and_postcard_round_trip() {
 #[test]
 fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
     let canonical_wit = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-wasm-host/wit/cordis-plugin.wit"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../cordis-package-wasm/wit/cordis-plugin.wit"),
     )
     .expect("read canonical cordis-plugin.wit");
 

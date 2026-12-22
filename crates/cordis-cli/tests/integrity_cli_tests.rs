@@ -199,7 +199,7 @@ mod native {
     };
     use cordis_core::integrity::{IntegrityLedger, blake3_hash};
     use cordis_logger::LoggerService;
-    use cordis_wasm_host::{
+    use cordis_package_wasm::{
         WasmPluginLoader, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustStore,
     };
     use serde::{Deserialize, Serialize};
@@ -1228,7 +1228,7 @@ mod native {
         //    must NEVER overwrite the existing sidecar.
         let mut custom_manifest = WasmPluginManifest::new("my-plugin");
         custom_manifest.inject.insert("logger".to_string());
-        let custom_bytes = cordis_wasm_host::encode_postcard(&custom_manifest).unwrap();
+        let custom_bytes = cordis_package_wasm::encode_postcard(&custom_manifest).unwrap();
         std::fs::write(&sidecar_path, &custom_bytes).unwrap();
 
         let rebuild_exit = run_build(&build_opts, &BTreeMap::new())

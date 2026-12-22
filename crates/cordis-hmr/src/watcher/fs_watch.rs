@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
-use cordis_wasm_host::WasmSignatureEnvelope;
+use cordis_package_wasm::WasmSignatureEnvelope;
 use tokio::sync::mpsc;
 
 use crate::protocol::{HmrError, ReloadEvent, is_wasm_path};

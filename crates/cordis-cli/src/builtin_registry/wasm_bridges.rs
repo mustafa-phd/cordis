@@ -9,19 +9,19 @@ use cordis_core::{Context, CoreError};
 #[cfg(feature = "http")]
 use cordis_http::{Http, HttpConfig};
 use cordis_logger::{LogValue, Logger};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     KvStore, LogRpcLevel, SERVICE_ENV, SERVICE_KV, SERVICE_LOGGER, SERVICE_VARIABLES,
     ServerRouteRegistry, VariablesStore, env_rpc_service, env_rpc_service_process, kv_rpc_service,
     logger_rpc_service_with_sink, variables_rpc_service,
 };
 #[cfg(feature = "http")]
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     SERVICE_HTTP, WasmHttpPolicy, WasmRpcService, http_client_rpc_service_with_policy,
 };
 #[cfg(feature = "server")]
-use cordis_wasm_host::{SERVICE_SERVER, server_rpc_service};
+use cordis_package_wasm::{SERVICE_SERVER, server_rpc_service};
 #[cfg(feature = "timer")]
-use cordis_wasm_host::{SERVICE_TIMER, timer_rpc_service};
+use cordis_package_wasm::{SERVICE_TIMER, timer_rpc_service};
 
 /// Named service key under which [`WasmHttpBridge`] is provided when `@cordisjs/server` starts.
 pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
@@ -194,7 +194,7 @@ impl WasmRpcBridges {
     }
 }
 
-/// Registers binary `postcard` [`cordis_wasm_host::WasmRpcService`] host bridges on `ctx`.
+/// Registers binary `postcard` [`cordis_package_wasm::WasmRpcService`] host bridges on `ctx`.
 ///
 /// - `logger`: forwards structured logs (including host-verified attribution and `entry.fields`)
 ///   into the runtime [`Logger`].

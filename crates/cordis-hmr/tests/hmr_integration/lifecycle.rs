@@ -5,7 +5,7 @@ use std::time::Duration;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_fs::PathInput;
 use cordis_hmr::{HmrConfig, ReloadErrorPhase, ReloadEvent, WasmHmr, encode_postcard};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmTrustPolicy,
 };
 use url::Url;

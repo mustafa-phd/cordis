@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::integrity::{Blake3Hash, Blake3Hasher};
 use cordis_core::lock::lock;
-use cordis_spec::{ConfigValue, GROUP_NAME, GroupAction, HostError};
-use cordis_wasm_host::{
+use cordis_package_wasm::{
     WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile,
 };
+use cordis_spec::{ConfigValue, GROUP_NAME, GroupAction, HostError};
 
 use super::manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
 use super::types::{

@@ -5,8 +5,8 @@ use cordis_core::{Context, FiberState};
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{Fs, FsProvider};
 use cordis_include::{ComponentMap, Include, IncludeConfig};
+use cordis_package_wasm::{WasmPluginLoader, WasmTrustPolicy};
 use cordis_spec::ConfigValue;
-use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
 
 use crate::helpers::{TempDir, build_config_echo_plugin_wasm};
 

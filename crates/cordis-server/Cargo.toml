@@ -23,7 +23,7 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs", optional = true }
-cordis-guest = { workspace = true }
+cordis-package-sdk = { workspace = true }
 cordis-http = { path = "../cordis-http", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }

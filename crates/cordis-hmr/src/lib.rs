@@ -5,7 +5,7 @@
 //! Provides:
 //! - A registry of watched `.wasm` plugins mapping canonical paths to active `cordis-core`
 //!   [`cordis_core::Component`]s, [`cordis_core::Inject`] capabilities, and optional
-//!   [`cordis_wasm_host::WasmPluginObserver`] instances.
+//!   [`cordis_package_wasm::WasmPluginObserver`] instances.
 //! - Filesystem watching via [`cordis_fs::Fs::watch`] (`cordis_fs::local` `notify` watcher +
 //!   `WatchFilter::Patterns`) with configurable `tokio::time` debouncing and serialized reload
 //!   transactions.

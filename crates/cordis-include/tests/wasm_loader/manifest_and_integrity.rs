@@ -5,7 +5,7 @@ use cordis_core::{Context, FiberState};
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{Fs, FsProvider};
 use cordis_include::{ComponentMap, Include, IncludeConfig};
-use cordis_wasm_host::{WasmPluginLoader, WasmTrustPolicy};
+use cordis_package_wasm::{WasmPluginLoader, WasmTrustPolicy};
 
 use crate::helpers::{TempDir, build_config_echo_plugin_wasm};
 
@@ -13,7 +13,7 @@ use crate::helpers::{TempDir, build_config_echo_plugin_wasm};
 async fn declarative_wasm_manifest_enforces_fields_and_stores_arc_manifest() {
     let temp = TempDir::new("wasm-manifest-ok");
     let wasm_bytes = build_config_echo_plugin_wasm();
-    let wasm_hash = cordis_wasm_host::sha256_hex(&wasm_bytes);
+    let wasm_hash = cordis_package_wasm::sha256_hex(&wasm_bytes);
     let wasm_path = temp.path.join("manifest-echo.wasm");
     std::fs::write(&wasm_path, &wasm_bytes).unwrap();
     let canonical_path = std::fs::canonicalize(&wasm_path).unwrap();
@@ -55,7 +55,7 @@ async fn declarative_wasm_manifest_enforces_fields_and_stores_arc_manifest() {
     std::mem::forget(guard);
 
     let ws_scope =
-        cordis_wasm_host::WasmFsScope::new(fs.clone(), url::Url::parse("memory:///").unwrap())
+        cordis_package_wasm::WasmFsScope::new(fs.clone(), url::Url::parse("memory:///").unwrap())
             .unwrap();
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
@@ -166,9 +166,11 @@ async fn declarative_wasm_manifest_fails_fast_before_spawning_first_plugin() {
         let guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>);
         std::mem::forget(guard);
 
-        let ws_scope =
-            cordis_wasm_host::WasmFsScope::new(fs.clone(), url::Url::parse("memory:///").unwrap())
-                .unwrap();
+        let ws_scope = cordis_package_wasm::WasmFsScope::new(
+            fs.clone(),
+            url::Url::parse("memory:///").unwrap(),
+        )
+        .unwrap();
         let loader = WasmPluginLoader::with_defaults()
             .unwrap()
             .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
@@ -337,7 +339,7 @@ async fn include_ledger_records_reconcile_write_and_rejects_tampered_journal_pos
 #[tokio::test]
 async fn declarative_wasm_plugin_verifies_ml_dsa_65_signature_and_blake3_pin_and_records_ledger() {
     use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
-    use cordis_wasm_host::{
+    use cordis_package_wasm::{
         WasmHostError, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustStore,
     };
 
@@ -689,7 +691,7 @@ fn parse_decl_wasm_manifest_rejects_invalid_v020_limits_and_allowlist_entries() 
 #[tokio::test]
 async fn declarative_wasm_v020_manifest_passes_inline_ml_dsa_65_verification() {
     use cordis_core::integrity::MlDsa65Keypair;
-    use cordis_wasm_host::{
+    use cordis_package_wasm::{
         WasmManifestLimits, WasmPluginManifest, WasmTrustStore, sign_manifest_ml_dsa_65_signature,
     };
 

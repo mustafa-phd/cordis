@@ -5,9 +5,9 @@ use cordis_include::host::{
     ComponentMap, decl_validation_key, lower_config_value_to_entries,
     prevalidate_wasm_actions_async, validate_wasm_actions_sync,
 };
+use cordis_package_wasm::WasmConfigValue;
 use cordis_spec::group::GroupAction;
 use cordis_spec::value::{ConfigValue, GROUP_NAME};
-use cordis_wasm_host::WasmConfigValue;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 

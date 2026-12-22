@@ -1,6 +1,6 @@
 use cordis_cli::{NativeRuntime, WorkerConfig};
 use cordis_logger::LoggerService;
-use cordis_wasm_host::encode_postcard;
+use cordis_package_wasm::encode_postcard;
 
 use crate::harness::{BuildMeta, TempWorkspace, build_static_wasm};
 
@@ -43,13 +43,13 @@ async fn cli_loads_postcard_sidecar_and_json_manifests_and_preserves_manifest_ac
     std::fs::write(&json_wasm_path, &json_wasm_bytes).unwrap();
 
     // 1. Binary postcard sidecar manifest (auto-discovered as `<plugin>.wasm.postcard`).
-    let sidecar_manifest = cordis_wasm_host::WasmPluginManifest::new("sidecar")
+    let sidecar_manifest = cordis_package_wasm::WasmPluginManifest::new("sidecar")
         .with_inject(["logger"])
         .with_allowed_events(["sidecar:tick"])
         .with_fs_root("sub-sidecar")
-        .with_limits(cordis_wasm_host::WasmManifestLimits {
+        .with_limits(cordis_package_wasm::WasmManifestLimits {
             max_payload_bytes: Some(512),
-            ..cordis_wasm_host::WasmManifestLimits::default()
+            ..cordis_package_wasm::WasmManifestLimits::default()
         });
     std::fs::write(
         &sidecar_manifest_path,
@@ -58,7 +58,7 @@ async fn cli_loads_postcard_sidecar_and_json_manifests_and_preserves_manifest_ac
     .unwrap();
 
     // 2. Explicit JSON manifest (parsed with sonic-rs) with SHA-256 pin.
-    let json_hash = cordis_wasm_host::sha256_hex(&json_wasm_bytes);
+    let json_hash = cordis_package_wasm::sha256_hex(&json_wasm_bytes);
     let json_manifest = format!(
         r#"{{
   "name": "explicit-json",

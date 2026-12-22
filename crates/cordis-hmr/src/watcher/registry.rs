@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use cordis_core::Component;
 use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
-use cordis_wasm_host::{WasmPluginManifest, WasmPluginObserver};
+use cordis_package_wasm::{WasmPluginManifest, WasmPluginObserver};
 
 use crate::protocol::{HmrError, HmrStatusResponse, validate_wasm_path};
 

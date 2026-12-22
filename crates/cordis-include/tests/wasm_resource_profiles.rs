@@ -8,9 +8,9 @@ use cordis_include::host::{
     prevalidate_wasm_actions_async_with_profile, validate_wasm_actions_sync_with_profile,
 };
 use cordis_include::{Group, Include, IncludeConfig, WasmPluginTable, parse_decl_wasm_manifest};
+use cordis_package_wasm::WasmResourceProfile;
 use cordis_spec::group::GroupAction;
 use cordis_spec::value::ConfigValue;
-use cordis_wasm_host::WasmResourceProfile;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
