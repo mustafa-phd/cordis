@@ -261,11 +261,9 @@ async fn locate_expr_returns_accurate_location_after_direct_commit_flush() {
         cordis_spec::PathSegment::Key("config".into()),
         cordis_spec::PathSegment::Key("expr".into()),
     ];
-    let loc = {
-        let inner = lock(&include.state.inner);
-        inner.engine.locate_expr(&path, "1 + 2", 0)
-    };
-    let loc = loc.expect("locate_expr must lazily parse after direct commit");
+    let loc = include
+        .locate_expr(&path, "1 + 2", 0)
+        .expect("locate_expr must lazily parse after direct commit");
     assert_eq!(loc.filename, "memory:///cordis.yml");
     assert!(loc.line >= 8, "expected updated line number, got {loc:?}");
 
@@ -963,8 +961,7 @@ async fn off_lock_single_parse_overlay_reload_preserves_locate_expr_and_digest_s
         cordis_spec::PathSegment::Key("config".into()),
         cordis_spec::PathSegment::Key("expr".into()),
     ];
-    let loc = lock(&include.state.inner)
-        .engine
+    let loc = include
         .locate_expr(&path, "10 + 20", 0)
         .expect("locate_expr should resolve from pre-parsed base AST");
     assert_eq!(loc.filename, "memory:///cordis.yml");

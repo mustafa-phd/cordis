@@ -168,6 +168,13 @@ impl Group {
         lock(&self.state).dying.len()
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn config_index_snapshot(&self) -> (Vec<ConfigValue>, HashMap<String, usize>) {
+        let state = lock(&self.state);
+        (state.config.clone(), state.config_index.clone())
+    }
+
     /// Diff `next` against the current declarations via [`cordis_spec::diff_group`]
     /// and apply the resulting lifecycle actions.
     pub fn reconcile(&self, next: Vec<ConfigValue>) -> Result<Vec<GroupAction>, CoreError> {

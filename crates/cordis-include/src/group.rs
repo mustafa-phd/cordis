@@ -10,8 +10,7 @@ mod group;
 mod signal;
 mod validation;
 
-#[cfg(test)]
-mod tests;
-
 pub use group::{CommitHook, GROUP_META_KEY, Group, GroupCommitCallback, SpecSpawner};
+#[doc(hidden)]
+pub use validation::decl_id;
 pub use validation::{GroupValidationIssue, validate_group_config};

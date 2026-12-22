@@ -19,17 +19,20 @@ use super::wasm_path::{
 
 /// Single pre-validated declarative `.wasm` entry handed off from off-lock pre-validation
 /// (or synchronous batch fallback) to [`super::NativeSpecHost`] and [`super::spawner`].
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct ValidatedWasmEntry {
-    pub(crate) path: PathBuf,
+pub struct ValidatedWasmEntry {
+    #[doc(hidden)]
+    pub path: PathBuf,
     pub(crate) manifest: Arc<WasmPluginManifest>,
     pub(crate) checked_with_loader: bool,
 }
 
 /// Batch of pre-validated declarative `.wasm` entries keyed by deterministic BLAKE3 digest
 /// of each unwrapped declaration [`ConfigValue`].
+#[doc(hidden)]
 #[derive(Clone, Default)]
-pub(crate) struct ValidatedWasmBatch {
+pub struct ValidatedWasmBatch {
     entries: HashMap<Blake3Hash, ValidatedWasmEntry>,
 }
 
@@ -38,7 +41,8 @@ impl ValidatedWasmBatch {
         Self::default()
     }
 
-    pub(crate) fn get(&self, key: &Blake3Hash) -> Option<&ValidatedWasmEntry> {
+    #[doc(hidden)]
+    pub fn get(&self, key: &Blake3Hash) -> Option<&ValidatedWasmEntry> {
         self.entries.get(key)
     }
 
@@ -75,7 +79,8 @@ pub(crate) fn publish_shared_validated_wasm(
 
 /// Computes a deterministic, zero-allocation BLAKE3 key for an unwrapped declarative
 /// [`ConfigValue`] entry so `ValidatedWasmBatch` lookups are O(1) and collision-free.
-pub(crate) fn decl_validation_key(decl: &ConfigValue) -> Blake3Hash {
+#[doc(hidden)]
+pub fn decl_validation_key(decl: &ConfigValue) -> Blake3Hash {
     let mut hasher = Blake3Hasher::new();
     hash_config_value(&mut hasher, unwrap_raw(decl));
     hasher.finalize()
@@ -194,7 +199,8 @@ fn extract_group_items_slice(decl: &ConfigValue) -> &[ConfigValue] {
 ///
 /// Canonicalizes `base_dir` at most once per call using `tokio::fs::canonicalize` and validates
 /// every entry before `Mutex<IncludeInner>` is acquired.
-pub(crate) async fn prevalidate_wasm_actions_async(
+#[doc(hidden)]
+pub async fn prevalidate_wasm_actions_async(
     actions: &[GroupAction],
     base_dir: Option<&Path>,
     wasm_loader: Option<&WasmPluginLoader>,
@@ -260,7 +266,8 @@ pub(crate) async fn prevalidate_wasm_actions_async(
 /// or entries missing from `prevalidated`, canonicalizes `base_dir` at most once per call and
 /// populates the returned [`ValidatedWasmBatch`] so `spawn_inner_fiber` and initial activation
 /// still avoid redundant passes.
-pub(crate) fn validate_wasm_actions_sync(
+#[doc(hidden)]
+pub fn validate_wasm_actions_sync(
     actions: &[GroupAction],
     base_dir: Option<&Path>,
     wasm_loader: Option<&WasmPluginLoader>,
@@ -358,115 +365,4 @@ fn validate_decl_tree_sync(
         },
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    fn make_temp_dir(prefix: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cordis-wasm-val-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[tokio::test]
-    async fn prevalidate_async_hands_off_single_pass_batch_without_sync_revalidation() {
-        let dir = make_temp_dir("handoff");
-        let plugin_a = dir.join("a.wasm");
-        let plugin_b = dir.join("nested").join("b.wasm");
-        std::fs::create_dir_all(plugin_b.parent().unwrap()).unwrap();
-        std::fs::write(&plugin_a, b"\0asm\x01\0\0\0").unwrap();
-        std::fs::write(&plugin_b, b"\0asm\x01\0\0\0").unwrap();
-        let canonical_a = std::fs::canonicalize(&plugin_a).unwrap();
-        let canonical_b = std::fs::canonicalize(&plugin_b).unwrap();
-
-        let decl_a = ConfigValue::object(vec![
-            ("id".to_owned(), ConfigValue::String("a".to_owned())),
-            (
-                "name".to_owned(),
-                ConfigValue::String("./a.wasm".to_owned()),
-            ),
-        ]);
-        let decl_b = ConfigValue::object(vec![
-            ("id".to_owned(), ConfigValue::String("b".to_owned())),
-            (
-                "name".to_owned(),
-                ConfigValue::String("./nested/b.wasm".to_owned()),
-            ),
-        ]);
-        let decl_disabled = ConfigValue::object(vec![
-            ("id".to_owned(), ConfigValue::String("disabled".to_owned())),
-            (
-                "name".to_owned(),
-                ConfigValue::String("../outside/never.wasm".to_owned()),
-            ),
-            ("disabled".to_owned(), ConfigValue::Bool(true)),
-        ]);
-        let group_decl = ConfigValue::object(vec![
-            ("id".to_owned(), ConfigValue::String("grp".to_owned())),
-            (
-                "name".to_owned(),
-                ConfigValue::String(GROUP_NAME.to_owned()),
-            ),
-            (
-                "config".to_owned(),
-                ConfigValue::Array(vec![decl_b.clone(), decl_disabled]),
-            ),
-        ]);
-
-        let actions = vec![
-            GroupAction::Create {
-                id: "a".to_owned(),
-                config: decl_a.clone(),
-            },
-            GroupAction::Create {
-                id: "grp".to_owned(),
-                config: group_decl,
-            },
-        ];
-
-        let components = ComponentMap::new();
-        let batch = prevalidate_wasm_actions_async(&actions, Some(&dir), None, &components)
-            .await
-            .expect("off-lock async pre-validation must succeed");
-
-        let entry_a = batch
-            .get(&decl_validation_key(&decl_a))
-            .expect("top-level plugin must be in batch");
-        assert_eq!(entry_a.path, canonical_a);
-        let entry_b = batch
-            .get(&decl_validation_key(&decl_b))
-            .expect("nested group plugin must be in batch");
-        assert_eq!(entry_b.path, canonical_b);
-
-        // Remove the directory completely: sync validation with the pre-validated batch must
-        // succeed with ZERO filesystem syscalls because every entry hits the batch in O(1).
-        std::fs::remove_dir_all(&dir).unwrap();
-        let reused =
-            validate_wasm_actions_sync(&actions, Some(&dir), None, &components, Some(batch))
-                .expect("sync handoff must reuse pre-validated batch with zero syscalls");
-        assert_eq!(
-            reused.get(&decl_validation_key(&decl_a)).unwrap().path,
-            canonical_a
-        );
-        assert_eq!(
-            reused.get(&decl_validation_key(&decl_b)).unwrap().path,
-            canonical_b
-        );
-
-        // Without a pre-validated batch, sync fallback must fail closed on the missing directory.
-        let err = validate_wasm_actions_sync(&actions, Some(&dir), None, &components, None)
-            .err()
-            .expect("direct sync fallback without batch must fail closed when base_dir is missing");
-        assert_eq!(err.code, "WASM_PATH_OUTSIDE_BASE_DIR");
-    }
 }

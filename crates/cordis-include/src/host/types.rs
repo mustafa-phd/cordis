@@ -9,7 +9,8 @@ use cordis_spec::{ConfigValue, HostError, PathSegment, SourceLocation};
 pub type ActiveIsolateMap = Arc<Mutex<BTreeMap<String, RealmId>>>;
 
 /// Shared O(1) registry of named global isolation realms keyed by `(service_name, label)`.
-pub(crate) type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
+#[doc(hidden)]
+pub type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
 
 /// Context metadata key storing the active inner [`Fiber`] slot for a spec controller fiber.
 pub(crate) const SPEC_INNER_FIBER_META_KEY: &str = "cordis.spec.inner_fiber";

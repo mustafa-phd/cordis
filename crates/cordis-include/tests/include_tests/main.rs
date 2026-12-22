@@ -13,7 +13,7 @@ use cordis_fs::{
 use cordis_spec::{ConfigValue, DiagnosticWarning, HostError};
 use url::Url;
 
-use crate::*;
+use cordis_include::*;
 
 mod atomic_writes;
 mod basic;

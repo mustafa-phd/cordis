@@ -39,7 +39,8 @@ impl Include {
         }
     }
 
-    pub(crate) async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
+    #[doc(hidden)]
+    pub async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
         let base_file = self
             .state
             .fs

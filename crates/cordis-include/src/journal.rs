@@ -14,7 +14,8 @@ const JOURNAL_ENTRY_DOMAIN: &[u8] = b"cordis:config:journal:entry:v2\0";
 const JOURNAL_STATE_DOMAIN: &[u8] = b"cordis:config:journal:state:v2\0";
 const JOURNAL_XOF_CONTEXT: &str = "cordis:config:journal:lthash16:v2";
 
-fn hash_journal_entry(id: &str, record: &JournalRecord) -> Result<Blake3Hash, IntegrityError> {
+#[doc(hidden)]
+pub fn hash_journal_entry(id: &str, record: &JournalRecord) -> Result<Blake3Hash, IntegrityError> {
     let record_digest = blake3_hash_postcard(record)?;
     let mut hasher = Blake3Hasher::new();
     hasher
@@ -32,15 +33,17 @@ fn expand_entry_lanes(entry_digest: &Blake3Hash, out: &mut [u8; LTHASH_BYTES]) {
 }
 
 /// Incremental 1024-lane `u16` wrapping-addition BLAKE3-XOF homomorphic accumulator.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default)]
-struct LtHash16 {
+pub struct LtHash16 {
     lanes: Option<Box<[u16; LTHASH_LANES]>>,
     count: u64,
 }
 
 impl LtHash16 {
+    #[doc(hidden)]
     #[inline]
-    fn add(&mut self, entry_digest: &Blake3Hash) {
+    pub fn add(&mut self, entry_digest: &Blake3Hash) {
         let mut buf = [0u8; LTHASH_BYTES];
         expand_entry_lanes(entry_digest, &mut buf);
         let lanes = self
@@ -66,8 +69,9 @@ impl LtHash16 {
         self.count = self.count.saturating_sub(1);
     }
 
+    #[doc(hidden)]
     #[inline]
-    fn state_hash(&self) -> Blake3Hash {
+    pub fn state_hash(&self) -> Blake3Hash {
         let mut hasher = Blake3Hasher::new();
         hasher
             .update(JOURNAL_STATE_DOMAIN)
@@ -86,7 +90,8 @@ impl LtHash16 {
     }
 }
 
-fn verify_journal_entries<'a>(
+#[doc(hidden)]
+pub fn verify_journal_entries<'a>(
     entries: impl Iterator<Item = (&'a str, &'a JournalRecord)>,
     ledger: &IntegrityLedger,
 ) -> Result<(), IntegrityError> {
@@ -458,52 +463,22 @@ impl Journal {
         })
     }
 
-    #[cfg(test)]
-    fn from_parts(
+    #[doc(hidden)]
+    pub fn from_parts(
         entries: Vec<(String, JournalRecord)>,
         ledger: IntegrityLedger,
     ) -> Result<Self, IntegrityError> {
-        let mut journal = Self {
-            slots: Vec::with_capacity(entries.len()),
-            head: None,
-            tail: None,
-            free_head: None,
-            len: 0,
-            index: HashMap::with_capacity(entries.len()),
-            acc: LtHash16::default(),
-            ledger,
-            dirty_slots: Vec::new(),
-            pending_removals: Vec::new(),
-            pending_kind: None,
-            committed_cache: OnceLock::new(),
-        };
-        journal.load_entries(entries)?;
-        Ok(journal)
-    }
-
-    #[cfg(test)]
-    fn load_entries(
-        &mut self,
-        entries: Vec<(String, JournalRecord)>,
-    ) -> Result<(), IntegrityError> {
-        self.committed_cache.take();
-        self.slots.clear();
-        self.head = None;
-        self.tail = None;
-        self.free_head = None;
-        self.len = 0;
-        self.index.clear();
-        self.acc = LtHash16::default();
-        self.dirty_slots.clear();
-        self.pending_removals.clear();
-        self.pending_kind = None;
-        self.slots.reserve(entries.len());
-        self.index.reserve(entries.len());
+        let mut slots = Vec::with_capacity(entries.len());
+        let mut index = HashMap::with_capacity(entries.len());
+        let mut head = None;
+        let mut tail = None;
+        let mut len = 0usize;
+        let mut acc = LtHash16::default();
         for (id, record) in entries {
             let digest = hash_journal_entry(&id, &record)?;
-            let idx = self.slots.len();
-            let prev = self.tail;
-            self.slots.push(JournalSlot {
+            let idx = slots.len();
+            let prev = tail;
+            slots.push(JournalSlot {
                 entry: Some((id.clone(), record)),
                 committed_digest: Some(digest),
                 dirty: false,
@@ -512,16 +487,55 @@ impl Journal {
                 next: None,
             });
             if let Some(prev_idx) = prev {
-                self.slots[prev_idx].next = Some(idx);
+                slots[prev_idx].next = Some(idx);
             } else {
-                self.head = Some(idx);
+                head = Some(idx);
             }
-            self.tail = Some(idx);
-            self.index.insert(id, idx);
-            self.len += 1;
-            self.acc.add(&digest);
+            tail = Some(idx);
+            index.insert(id, idx);
+            len += 1;
+            acc.add(&digest);
         }
-        Ok(())
+        Ok(Self {
+            slots,
+            head,
+            tail,
+            free_head: None,
+            len,
+            index,
+            acc,
+            ledger,
+            dirty_slots: Vec::new(),
+            pending_removals: Vec::new(),
+            pending_kind: None,
+            committed_cache: OnceLock::new(),
+        })
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn field_index_len(&self, id: &str) -> Option<usize> {
+        let &slot_idx = self.index.get(id)?;
+        self.slots[slot_idx].field_index.as_ref().map(HashMap::len)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn raw_ledger_len(&self) -> usize {
+        self.ledger.len()
+    }
+
+    #[doc(hidden)]
+    pub fn tamper_entry_unhashed(&mut self, id: &str, record: JournalRecord) {
+        if let Some(&slot_idx) = self.index.get(id) {
+            self.slots[slot_idx].entry = Some((id.to_owned(), record));
+        }
     }
 
     fn take_entries(&mut self) -> Vec<(String, JournalRecord)> {
@@ -1193,13 +1207,20 @@ impl TreeIndex {
         self.tombstones.clear();
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn node_capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
     #[inline]
     pub(crate) fn has_tombstones(&self) -> bool {
         !self.tombstones.is_empty()
     }
 
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn has_tombstones_in(&self, parent: Option<&str>) -> bool {
+    pub fn has_tombstones_in(&self, parent: Option<&str>) -> bool {
         self.tombstones
             .get(&parent.map(str::to_string))
             .is_some_and(|v| !v.is_empty())
@@ -1495,7 +1516,8 @@ impl TreeIndex {
     }
 
     /// Compact all deferred tombstones across all parent lists in a single O(N) pass.
-    pub(crate) fn compact(&mut self, data: &mut Vec<ConfigValue>) {
+    #[doc(hidden)]
+    pub fn compact(&mut self, data: &mut Vec<ConfigValue>) {
         if self.tombstones.is_empty() {
             return;
         }
@@ -1508,7 +1530,8 @@ impl TreeIndex {
     /// Detach an entry by replacing its slot with a tombstone in O(1) without shifting
     /// trailing siblings. Call [`Self::compact`] before reading logical positions or
     /// exposing `data` externally.
-    pub(crate) fn detach_deferred(
+    #[doc(hidden)]
+    pub fn detach_deferred(
         &mut self,
         data: &mut Vec<ConfigValue>,
         id: &str,
@@ -1912,7 +1935,8 @@ where
 ///
 /// Equivalent to `reconcile_ref(journal, base, base, file_owned)` while avoiding
 /// duplicate map lookups and redundant equal-tree `deep_equal` comparisons.
-pub(crate) fn reconcile_same_base_ref<'a, F>(
+#[doc(hidden)]
+pub fn reconcile_same_base_ref<'a, F>(
     journal: &mut Journal,
     base: &HashMap<&'a str, FlatEntryRef<'a>>,
     file_owned: F,
@@ -2161,1226 +2185,4 @@ where
 
     journal.append_ledger_state("journal.reconcile");
     conflicts
-}
-
-#[cfg(test)]
-mod tests {
-    use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger, LedgerEntry};
-    use serde::Serialize;
-
-    use cordis_spec::value::ConfigValue;
-
-    use super::*;
-
-    fn sample_entry(id: &str, port: i64) -> ConfigValue {
-        ConfigValue::object(vec![
-            ("id".to_string(), ConfigValue::String(id.to_string())),
-            ("name".to_string(), ConfigValue::String(format!("./{id}"))),
-            (
-                "config".to_string(),
-                ConfigValue::object(vec![("port".to_string(), ConfigValue::Int(port))]),
-            ),
-        ])
-    }
-
-    #[test]
-    fn journal_records_hash_chained_transitions_and_round_trips() {
-        let mut journal = Journal::new();
-        assert!(journal.ledger().is_empty());
-        assert_eq!(journal.ledger_head(), Blake3Hash::ZERO);
-
-        journal.set(
-            "a",
-            JournalRecord::Upsert {
-                created: false,
-                parent: ParentTarget::Unchanged,
-                position: None,
-                changes: vec![("disabled".into(), ChangeValue::Set(ConfigValue::Bool(true)))],
-            },
-        );
-        let h0 = journal.ledger_head();
-        assert_ne!(h0, Blake3Hash::ZERO);
-        assert_eq!(journal.ledger().len(), 1);
-        assert_eq!(journal.ledger().get(0).unwrap().kind, "journal.set");
-
-        journal.set("b", JournalRecord::Remove);
-        let h1 = journal.ledger_head();
-        assert_ne!(h1, h0);
-        assert_eq!(journal.ledger().len(), 2);
-        assert_eq!(journal.ledger().get(1).unwrap().prev_hash, h0);
-
-        assert!(journal.delete("b"));
-        let h2 = journal.ledger_head();
-        assert_eq!(journal.ledger().len(), 3);
-        assert_eq!(journal.ledger().get(2).unwrap().kind, "journal.delete");
-        assert_eq!(journal.ledger().get(2).unwrap().prev_hash, h1);
-
-        // Deleting a non-existent entry does not append a ledger entry.
-        assert!(!journal.delete("missing"));
-        assert_eq!(journal.ledger().len(), 3);
-        assert_eq!(journal.ledger_head(), h2);
-
-        // apply_journal_with_ledger appends a hash-chained apply transition.
-        let mut data = vec![sample_entry("a", 80)];
-        let warnings = apply_journal_with_ledger(&mut data, &mut journal, |_, _| true).unwrap();
-        assert!(warnings.is_empty());
-        assert_eq!(journal.ledger().len(), 4);
-        assert_eq!(journal.ledger().get(3).unwrap().kind, "journal.apply");
-        assert_eq!(journal.ledger().get(3).unwrap().prev_hash, h2);
-        let h3 = journal.ledger_head();
-
-        // reconcile appends a hash-chained reconcile transition.
-        let base_flat = flatten(&[sample_entry("a", 80)]);
-        let theirs_flat = flatten(&[sample_entry("a", 80)]);
-        let conflicts = reconcile(&mut journal, &base_flat, &theirs_flat, |_, _| true);
-        assert!(conflicts.is_empty());
-        assert_eq!(journal.ledger().len(), 5);
-        assert_eq!(journal.ledger().get(4).unwrap().kind, "journal.reconcile");
-        assert_eq!(journal.ledger().get(4).unwrap().prev_hash, h3);
-
-        assert!(journal.verify_ledger().is_ok());
-
-        // Postcard round-trip preserves entries and verified ledger.
-        let bytes = journal.to_postcard().unwrap();
-        let restored = Journal::from_postcard(&bytes).unwrap();
-        assert_eq!(restored, journal);
-        assert_eq!(restored.ledger(), journal.ledger());
-        assert_eq!(restored.ledger_head(), journal.ledger_head());
-
-        // Standard postcard::from_bytes also verifies the chain.
-        let restored_std: Journal = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(restored_std.ledger_head(), journal.ledger_head());
-    }
-
-    #[test]
-    fn journal_deserialization_rejects_tampered_or_broken_chains() {
-        #[derive(Serialize)]
-        struct RawJournalWire {
-            entries: Vec<(String, JournalRecord)>,
-            ledger: IntegrityLedger,
-        }
-
-        let mut journal = Journal::new();
-        journal.set("a", JournalRecord::Remove);
-        // Flush between writes to produce a two-block ledger chain for link-break testing.
-        journal.flush();
-        journal.set("b", JournalRecord::Remove);
-
-        // 1. Tampered entry_hash
-        let mut bad_entries = journal.ledger().entries().to_vec();
-        bad_entries[0].entry_hash = Blake3Hash::from_bytes([0xFF; 32]);
-        let wire = RawJournalWire {
-            entries: journal.clone().into_entries(),
-            ledger: IntegrityLedger::from_entries_unverified(bad_entries),
-        };
-        let raw = postcard::to_allocvec(&wire).unwrap();
-        assert!(postcard::from_bytes::<Journal>(&raw).is_err());
-        assert!(Journal::from_postcard(&raw).is_err());
-
-        // 2. Tampered payload_hash with recomputed entry_hash (breaks link at entry 1)
-        let mut broken_link = journal.ledger().entries().to_vec();
-        broken_link[0].payload_hash = Blake3Hash::from_bytes([0xAA; 32]);
-        broken_link[0].entry_hash = LedgerEntry::compute_entry_hash(
-            broken_link[0].seq,
-            &broken_link[0].prev_hash,
-            &broken_link[0].payload_hash,
-            &broken_link[0].kind,
-        );
-        let wire = RawJournalWire {
-            entries: journal.clone().into_entries(),
-            ledger: IntegrityLedger::from_entries_unverified(broken_link),
-        };
-        let raw = postcard::to_allocvec(&wire).unwrap();
-        assert!(postcard::from_bytes::<Journal>(&raw).is_err());
-
-        // 3. Stripped ledger on non-empty journal
-        let wire = RawJournalWire {
-            entries: journal.clone().into_entries(),
-            ledger: IntegrityLedger::new(),
-        };
-        let raw = postcard::to_allocvec(&wire).unwrap();
-        assert!(postcard::from_bytes::<Journal>(&raw).is_err());
-
-        // 4. Trailing bytes rejected by from_postcard
-        let mut valid_bytes = journal.to_postcard().unwrap();
-        valid_bytes.push(0x42);
-        assert!(Journal::from_postcard(&valid_bytes).is_err());
-    }
-
-    #[test]
-    fn journal_rejects_tampered_entries_with_valid_ledger() {
-        #[derive(Serialize)]
-        struct RawJournalWire {
-            entries: Vec<(String, JournalRecord)>,
-            ledger: IntegrityLedger,
-        }
-
-        let mut legitimate = Journal::new();
-        legitimate.set("original-entry", JournalRecord::Remove);
-        let valid_ledger = legitimate.ledger().clone();
-
-        let assert_tampered_rejected = |tampered_entries: Vec<(String, JournalRecord)>| {
-            let tampered_wire = RawJournalWire {
-                entries: tampered_entries.clone(),
-                ledger: valid_ledger.clone(),
-            };
-            let tampered_bytes = postcard::to_allocvec(&tampered_wire).unwrap();
-
-            assert!(postcard::from_bytes::<Journal>(&tampered_bytes).is_err());
-            assert!(matches!(
-                Journal::from_postcard(&tampered_bytes),
-                Err(IntegrityError::DigestMismatch { .. })
-            ));
-
-            // Direct verify_ledger check on an in-memory tampered Journal.
-            let tampered_journal =
-                Journal::from_parts(tampered_entries, valid_ledger.clone()).unwrap();
-            assert!(matches!(
-                tampered_journal.verify_ledger(),
-                Err(IntegrityError::DigestMismatch { .. })
-            ));
-        };
-
-        // 1. Replacing an entry while keeping a valid ledger
-        assert_tampered_rejected(vec![(
-            "tampered-marker-entry".into(),
-            JournalRecord::Remove,
-        )]);
-
-        // 2. Adding an extra entry while keeping a valid ledger
-        assert_tampered_rejected(vec![
-            ("original-entry".into(), JournalRecord::Remove),
-            ("injected-entry".into(), JournalRecord::Remove),
-        ]);
-
-        // 3. Deleting all entries while keeping a valid ledger from a non-empty state
-        assert_tampered_rejected(Vec::new());
-    }
-
-    #[test]
-    fn empty_journal_and_all_deleted_journal_verify_and_round_trip() {
-        // Fresh empty journal with empty ledger
-        let empty = Journal::new();
-        assert!(empty.verify_ledger().is_ok());
-        let empty_bytes = empty.to_postcard().unwrap();
-        let restored_empty = Journal::from_postcard(&empty_bytes).unwrap();
-        assert!(restored_empty.is_empty());
-        assert!(restored_empty.ledger().is_empty());
-
-        // Journal where entries were set and then all deleted (empty entries, non-empty ledger).
-        // With lazy coalescing, uncommitted mutations before inspection produce 1 coalesced block.
-        let mut emptied = Journal::new();
-        emptied.set("a", JournalRecord::Remove);
-        assert!(emptied.delete("a"));
-        assert!(emptied.is_empty());
-        assert_eq!(emptied.ledger().len(), 1);
-        assert!(emptied.verify_ledger().is_ok());
-
-        let emptied_bytes = emptied.to_postcard().unwrap();
-        let restored_emptied = Journal::from_postcard(&emptied_bytes).unwrap();
-        assert!(restored_emptied.is_empty());
-        assert_eq!(restored_emptied.ledger(), emptied.ledger());
-        let restored_std: Journal = postcard::from_bytes(&emptied_bytes).unwrap();
-        assert_eq!(restored_std, emptied);
-    }
-
-    #[test]
-    fn tree_index_helpers_clear_unindexed_groups_root_ancestor_and_root_pos() {
-        fn group_entry(id: Option<&str>, members: Vec<ConfigValue>) -> ConfigValue {
-            let mut fields = vec![
-                (
-                    "name".to_string(),
-                    ConfigValue::String(cordis_spec::value::GROUP_NAME.to_string()),
-                ),
-                (
-                    "config".to_string(),
-                    ConfigValue::RawValue(Box::new(ConfigValue::Array(members))),
-                ),
-            ];
-            if let Some(id_str) = id {
-                fields.insert(
-                    0,
-                    ("id".to_string(), ConfigValue::String(id_str.to_string())),
-                );
-            }
-            ConfigValue::object(fields)
-        }
-
-        let tree = vec![
-            sample_entry("r0", 80),
-            group_entry(
-                Some("g1"),
-                vec![group_entry(Some("g2"), vec![sample_entry("leaf", 81)])],
-            ),
-            group_entry(None, vec![sample_entry("unindexed_leaf", 82)]),
-        ];
-
-        let mut index = TreeIndex::build(&tree);
-        assert!(index.has_unindexed_groups());
-        assert!(index.contains("r0"));
-        assert!(index.contains("g1"));
-        assert!(index.contains("g2"));
-        assert!(index.contains("leaf"));
-        assert!(!index.contains("unindexed_leaf"));
-
-        // root_ancestor resolves root and deeply nested descendants
-        assert_eq!(index.root_ancestor("r0"), Some(("r0".to_string(), 0)));
-        assert_eq!(index.root_ancestor("g1"), Some(("g1".to_string(), 1)));
-        assert_eq!(index.root_ancestor("g2"), Some(("g1".to_string(), 1)));
-        assert_eq!(index.root_ancestor("leaf"), Some(("g1".to_string(), 1)));
-        assert_eq!(index.root_ancestor("missing"), None);
-
-        // root_pos returns position only for top-level entries within bounds
-        assert_eq!(index.root_pos("r0", tree.len()), Some(0));
-        assert_eq!(index.root_pos("g1", tree.len()), Some(1));
-        assert_eq!(index.root_pos("g1", 1), None);
-        assert_eq!(index.root_pos("g2", tree.len()), None);
-        assert_eq!(index.root_pos("leaf", tree.len()), None);
-        assert_eq!(index.root_pos("missing", tree.len()), None);
-
-        // clear resets nodes and has_unindexed_groups while retaining HashMap capacity
-        let capacity_before = index.nodes.capacity();
-        assert!(capacity_before > 0);
-        index.clear();
-        assert!(!index.has_unindexed_groups());
-        assert!(!index.contains("r0"));
-        assert!(!index.contains("leaf"));
-        assert_eq!(index.root_ancestor("r0"), None);
-        assert_eq!(index.root_pos("r0", tree.len()), None);
-        assert_eq!(index.nodes.capacity(), capacity_before);
-    }
-
-    fn sample_upsert(val: i64) -> JournalRecord {
-        JournalRecord::Upsert {
-            created: false,
-            parent: ParentTarget::Unchanged,
-            position: None,
-            changes: vec![("port".into(), ChangeValue::Set(ConfigValue::Int(val)))],
-        }
-    }
-
-    #[test]
-    fn lthash_incremental_journal_rejects_tampered_duplicated_injected_and_missing_entries() {
-        let mut journal = Journal::new();
-        journal.set("a", sample_upsert(1));
-        journal.set("b", sample_upsert(2));
-        journal.set("c", sample_upsert(3));
-
-        let ledger = journal.ledger();
-        let baseline: Vec<(String, JournalRecord)> = journal.clone().into_entries();
-        let verify = |items: &[(String, JournalRecord)]| {
-            verify_journal_entries(items.iter().map(|(k, v)| (k.as_str(), v)), ledger)
-        };
-        verify(&baseline).unwrap();
-
-        // Modified entry
-        let mut modified = baseline.clone();
-        modified[1].1 = sample_upsert(999);
-        assert!(matches!(
-            verify(&modified),
-            Err(IntegrityError::DigestMismatch { .. })
-        ));
-
-        // Injected extra entry
-        let mut injected = baseline.clone();
-        injected.push(("d".to_string(), sample_upsert(4)));
-        assert!(matches!(
-            verify(&injected),
-            Err(IntegrityError::DigestMismatch { .. })
-        ));
-
-        // Duplicated entry
-        let mut duplicated = baseline.clone();
-        duplicated.push(baseline[0].clone());
-        assert!(matches!(
-            verify(&duplicated),
-            Err(IntegrityError::DigestMismatch { .. })
-        ));
-
-        // Missing entry
-        let mut missing = baseline.clone();
-        missing.pop();
-        assert!(matches!(
-            verify(&missing),
-            Err(IntegrityError::DigestMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn emptied_journal_with_non_empty_ledger_round_trips_and_verifies() {
-        let mut journal = Journal::new();
-        journal.set("only", sample_upsert(1));
-        assert!(journal.delete("only"));
-        assert!(journal.is_empty());
-        assert!(!journal.ledger().is_empty());
-
-        journal.verify_ledger().unwrap();
-
-        let bytes = cordis_core::encode_postcard(&journal).unwrap();
-        let decoded: Journal = cordis_core::decode_postcard(&bytes).unwrap();
-        assert!(decoded.is_empty());
-        assert_eq!(decoded.ledger().len(), journal.ledger().len());
-        decoded.verify_ledger().unwrap();
-    }
-
-    #[test]
-    fn linked_slots_preserve_insertion_order_across_middle_deletes_and_reuse_free_slots() {
-        let mut journal = Journal::new();
-        for i in 0..6 {
-            let id = format!("k{i}");
-            journal.set(&id, sample_upsert(i as i64));
-        }
-
-        // Delete middle, head, and tail entries.
-        assert!(journal.delete("k2"));
-        assert!(journal.delete("k0"));
-        assert!(journal.delete("k5"));
-        let remaining: Vec<String> = journal.entries().iter().map(|(k, _)| k.clone()).collect();
-        assert_eq!(remaining, vec!["k1", "k3", "k4"]);
-
-        let slots_before_reuse = journal.slots.len();
-        // Insert 3 new entries -> should reuse the 3 freed slots without growing `slots`.
-        journal.set("k6", sample_upsert(6));
-        journal.set("k7", sample_upsert(7));
-        journal.set("k8", sample_upsert(8));
-        assert_eq!(journal.slots.len(), slots_before_reuse);
-
-        // Updating an existing entry in-place preserves its position.
-        journal.set("k3", sample_upsert(33));
-        let order: Vec<String> = journal.entries().iter().map(|(k, _)| k.clone()).collect();
-        assert_eq!(order, vec!["k1", "k3", "k4", "k6", "k7", "k8"]);
-
-        journal.verify_ledger().unwrap();
-    }
-
-    #[test]
-    fn ten_thousand_journal_mutations_complete_linearly_and_verify() {
-        let mut journal = Journal::new();
-        for i in 0..5_000u64 {
-            let id = format!("item-{i}");
-            journal.set(&id, sample_upsert(i as i64));
-        }
-        // Update 2,500 entries in place and delete 2,500 entries from the middle.
-        for i in 0..2_500u64 {
-            let id = format!("item-{i}");
-            journal.set(&id, sample_upsert((i + 10_000) as i64));
-        }
-        for i in 2_500..5_000u64 {
-            let id = format!("item-{i}");
-            assert!(journal.delete(&id));
-        }
-
-        assert_eq!(journal.len(), 2_500);
-        // All 10,000 mutations coalesce into a single ledger block on read/flush.
-        assert_eq!(journal.ledger().len(), 1);
-        journal.verify_ledger().unwrap();
-    }
-
-    #[test]
-    fn single_pass_deserialization_rejects_broken_ledger_duplicates_empty_ledger_and_supports_mutations()
-     {
-        #[derive(Serialize)]
-        struct RawJournalWire {
-            entries: Vec<(String, JournalRecord)>,
-            ledger: IntegrityLedger,
-        }
-
-        // 1. Fail-fast on broken ledger hash chain (even with mismatched entries) for both
-        // from_postcard and Deserialize.
-        let mut base = Journal::new();
-        base.set("a", sample_upsert(1));
-        // Flush between writes to produce two chained blocks so index 1 can be broken.
-        base.flush();
-        base.set("b", sample_upsert(2));
-        let mut broken_entries = base.ledger().entries().to_vec();
-        broken_entries[1] = LedgerEntry {
-            prev_hash: Blake3Hash::ZERO,
-            ..broken_entries[1].clone()
-        };
-        let broken_ledger = IntegrityLedger::from_entries_unverified(broken_entries);
-        let broken_wire = RawJournalWire {
-            entries: vec![("wrong".to_string(), sample_upsert(999))],
-            ledger: broken_ledger,
-        };
-        let broken_bytes = postcard::to_allocvec(&broken_wire).unwrap();
-        assert!(matches!(
-            Journal::from_postcard(&broken_bytes),
-            Err(IntegrityError::BrokenLink { index: 1, .. })
-        ));
-        assert!(postcard::from_bytes::<Journal>(&broken_bytes).is_err());
-
-        // 2. Duplicate entry IDs rejected with DigestMismatch even when LtHash16 matches head.payload_hash.
-        let dup_entries = vec![
-            ("dup".to_string(), sample_upsert(10)),
-            ("dup".to_string(), sample_upsert(20)),
-        ];
-        let mut dup_acc = LtHash16::default();
-        for (id, rec) in &dup_entries {
-            dup_acc.add(&hash_journal_entry(id, rec).unwrap());
-        }
-        let mut colliding_ledger = IntegrityLedger::new();
-        colliding_ledger.append("journal.set", dup_acc.state_hash());
-        let expected_hash = colliding_ledger.head_entry().unwrap().payload_hash;
-        let dup_wire = RawJournalWire {
-            entries: dup_entries,
-            ledger: colliding_ledger,
-        };
-        let dup_bytes = postcard::to_allocvec(&dup_wire).unwrap();
-        match Journal::from_postcard(&dup_bytes) {
-            Err(IntegrityError::DigestMismatch {
-                label,
-                expected,
-                actual,
-            }) => {
-                assert_eq!(label, "journal entries");
-                assert_eq!(expected, expected_hash);
-                assert_eq!(actual, Blake3Hash::ZERO);
-            }
-            other => panic!("expected DigestMismatch with ZERO fallback, got {other:?}"),
-        }
-        assert!(postcard::from_bytes::<Journal>(&dup_bytes).is_err());
-
-        // 3. Non-empty entries with an empty ledger rejected by both deserializers.
-        let empty_ledger_wire = RawJournalWire {
-            entries: vec![("orphan".to_string(), sample_upsert(1))],
-            ledger: IntegrityLedger::new(),
-        };
-        let empty_ledger_bytes = postcard::to_allocvec(&empty_ledger_wire).unwrap();
-        assert!(matches!(
-            Journal::from_postcard(&empty_ledger_bytes),
-            Err(IntegrityError::Serialization(_))
-        ));
-        assert!(postcard::from_bytes::<Journal>(&empty_ledger_bytes).is_err());
-
-        // 4. Valid round-trip via both from_postcard and Deserialize followed by set/delete mutations.
-        let valid_bytes = base.to_postcard().unwrap();
-        for mut restored in [
-            Journal::from_postcard(&valid_bytes).unwrap(),
-            postcard::from_bytes::<Journal>(&valid_bytes).unwrap(),
-        ] {
-            assert_eq!(restored, base);
-            restored.verify_ledger().unwrap();
-            restored.set("a", sample_upsert(100));
-            restored.set("c", sample_upsert(3));
-            assert!(restored.delete("b"));
-            assert_eq!(restored.len(), 2);
-            restored.verify_ledger().unwrap();
-        }
-    }
-
-    #[test]
-    fn verify_head_accepts_valid_states_and_rejects_mismatched_accumulator_or_empty_ledger() {
-        // 1. Fresh empty journal passes O(1) verify_head.
-        let mut journal = Journal::new();
-        journal.verify_head().unwrap();
-
-        // 2. Populated, applied, reconciled, and emptied journals pass verify_head.
-        journal.set("a", sample_upsert(10));
-        journal.set("b", sample_upsert(20));
-        journal.verify_head().unwrap();
-
-        let mut data = vec![sample_entry("a", 80), sample_entry("b", 81)];
-        apply_journal_with_ledger(&mut data, &mut journal, |_, _| true).unwrap();
-        journal.verify_head().unwrap();
-
-        assert!(journal.delete("a"));
-        assert!(journal.delete("b"));
-        assert!(journal.is_empty());
-        assert!(!journal.ledger().is_empty());
-        journal.verify_head().unwrap();
-        journal.verify_ledger().unwrap();
-
-        // 3. Non-empty journal with empty ledger is rejected with Serialization error.
-        let orphan =
-            Journal::from_parts(vec![("a".into(), sample_upsert(1))], IntegrityLedger::new())
-                .unwrap();
-        assert!(matches!(
-            orphan.verify_head(),
-            Err(IntegrityError::Serialization(_))
-        ));
-
-        // 4. Mismatched accumulator vs head payload_hash is rejected in O(1) by both
-        // verify_head and apply_journal_with_ledger without mutating data or ledger.
-        let mut valid = Journal::new();
-        for i in 0..100u64 {
-            valid.set(format!("k{i}"), sample_upsert(i as i64));
-        }
-        let mut mismatched = Journal::from_parts(
-            vec![("tampered".into(), sample_upsert(999))],
-            valid.ledger().clone(),
-        )
-        .unwrap();
-        let expected_hash = valid.ledger().head_entry().unwrap().payload_hash;
-        match mismatched.verify_head() {
-            Err(IntegrityError::DigestMismatch {
-                label,
-                expected,
-                actual,
-            }) => {
-                assert_eq!(label, "journal entries");
-                assert_eq!(expected, expected_hash);
-                assert_ne!(actual, expected_hash);
-            }
-            other => panic!("expected DigestMismatch, got {other:?}"),
-        }
-
-        let ledger_len_before = mismatched.ledger().len();
-        let mut untouched = vec![sample_entry("tampered", 80)];
-        let snapshot = untouched.clone();
-        assert!(matches!(
-            apply_journal_with_ledger(&mut untouched, &mut mismatched, |_, _| true),
-            Err(IntegrityError::DigestMismatch { .. })
-        ));
-        assert_eq!(untouched, snapshot);
-        assert_eq!(mismatched.ledger().len(), ledger_len_before);
-    }
-
-    #[test]
-    fn sequential_set_and_apply_journal_with_ledger_scales_linearly() {
-        let mut journal = Journal::new();
-        let mut data = vec![sample_entry("a", 80)];
-
-        for i in 0..1_000i64 {
-            journal.set(
-                "a",
-                JournalRecord::Upsert {
-                    created: false,
-                    parent: ParentTarget::Unchanged,
-                    position: None,
-                    changes: vec![(
-                        "config".to_string(),
-                        ChangeValue::Set(ConfigValue::object(vec![(
-                            "port".to_string(),
-                            ConfigValue::Int(80 + i),
-                        )])),
-                    )],
-                },
-            );
-            let warnings = apply_journal_with_ledger(&mut data, &mut journal, |_, _| true).unwrap();
-            assert!(warnings.is_empty());
-        }
-
-        assert_eq!(journal.len(), 1);
-        assert_eq!(journal.ledger().len(), 2_000);
-        journal.verify_head().unwrap();
-        journal.verify_ledger().unwrap();
-    }
-
-    fn sample_group(id: &str, members: Vec<ConfigValue>) -> ConfigValue {
-        ConfigValue::object(vec![
-            ("id".to_string(), ConfigValue::String(id.to_string())),
-            (
-                "name".to_string(),
-                ConfigValue::String(cordis_spec::value::GROUP_NAME.to_string()),
-            ),
-            (
-                "config".to_string(),
-                ConfigValue::RawValue(Box::new(ConfigValue::Array(members))),
-            ),
-        ])
-    }
-
-    #[test]
-    fn unindex_subtree_clears_stale_tombstones_on_group_remove_and_same_id_reinsert() {
-        let mut data = vec![sample_group(
-            "g1",
-            vec![sample_entry("c1", 80), sample_entry("c2", 81)],
-        )];
-        let mut index = TreeIndex::build(&data);
-
-        // Detach child c1 (records tombstone index 0 for group g1), then detach group g1.
-        assert!(index.detach_deferred(&mut data, "c1").is_some());
-        assert!(index.has_tombstones_in(Some("g1")));
-        assert!(index.detach_deferred(&mut data, "g1").is_some());
-        assert!(!index.has_tombstones_in(Some("g1")));
-
-        // Reinsert a fresh group with the same ID and live children before compaction.
-        let replacement = sample_group(
-            "g1",
-            vec![sample_entry("live1", 90), sample_entry("live2", 91)],
-        );
-        index.place(&mut data, replacement, None, None).unwrap();
-
-        // Compacting must not replay the stale slot-0 tombstone against the new group g1.
-        index.compact(&mut data);
-        assert_eq!(data.len(), 1);
-        let members = data[0].group_members().expect("g1 should remain a group");
-        let member_ids: Vec<Option<&str>> = members.iter().map(ConfigValue::spec_id).collect();
-        assert_eq!(member_ids, vec![Some("live1"), Some("live2")]);
-        assert_eq!(index.position_of("live1"), Some(0));
-        assert_eq!(index.position_of("live2"), Some(1));
-    }
-
-    #[test]
-    fn unindex_subtree_clears_descendant_tombstones_on_ancestor_remove_and_same_id_reinsert() {
-        let mut data = vec![sample_group(
-            "outer",
-            vec![sample_group(
-                "inner",
-                vec![sample_entry("gc1", 80), sample_entry("gc2", 81)],
-            )],
-        )];
-
-        // In a single journal: remove grandchild gc1 (tombstones slot 0 in "inner"),
-        // remove ancestor "outer" (unindexes "outer" and descendant "inner"),
-        // then reinsert "inner" at root with new live children.
-        let mut journal = Journal::new();
-        journal.set("gc1", JournalRecord::Remove);
-        journal.set("outer", JournalRecord::Remove);
-        journal.set(
-            "inner",
-            JournalRecord::Upsert {
-                created: true,
-                parent: ParentTarget::Root,
-                position: None,
-                changes: vec![
-                    (
-                        "name".to_string(),
-                        ChangeValue::Set(ConfigValue::String(
-                            cordis_spec::value::GROUP_NAME.to_string(),
-                        )),
-                    ),
-                    (
-                        "config".to_string(),
-                        ChangeValue::Set(ConfigValue::RawValue(Box::new(ConfigValue::Array(
-                            vec![sample_entry("fresh1", 100), sample_entry("fresh2", 101)],
-                        )))),
-                    ),
-                ],
-            },
-        );
-
-        let warnings = apply_journal(&mut data, &journal, |_, _| true);
-        assert!(warnings.is_empty());
-        assert_eq!(data.len(), 1);
-        assert_eq!(data[0].spec_id(), Some("inner"));
-        let members = data[0]
-            .group_members()
-            .expect("reinserted inner should be a group");
-        let member_ids: Vec<Option<&str>> = members.iter().map(ConfigValue::spec_id).collect();
-        assert_eq!(member_ids, vec![Some("fresh1"), Some("fresh2")]);
-    }
-
-    #[test]
-    fn in_place_merge_journal_matches_merge_records_semantics_across_all_transitions() {
-        let transitions: Vec<(&str, Vec<JournalRecord>)> = vec![
-            // Upsert(created: true) + Remove => deleted
-            (
-                "created_then_removed",
-                vec![
-                    JournalRecord::Upsert {
-                        created: true,
-                        parent: ParentTarget::Root,
-                        position: Some(0),
-                        changes: vec![("k1".into(), ChangeValue::Set(ConfigValue::Int(1)))],
-                    },
-                    JournalRecord::Remove,
-                ],
-            ),
-            // Upsert(created: false) + Remove => Remove
-            (
-                "existing_then_removed",
-                vec![
-                    JournalRecord::Upsert {
-                        created: false,
-                        parent: ParentTarget::Unchanged,
-                        position: None,
-                        changes: vec![("k1".into(), ChangeValue::Set(ConfigValue::Int(1)))],
-                    },
-                    JournalRecord::Remove,
-                ],
-            ),
-            // Remove + Upsert(created: true) => Upsert(created: false, ...)
-            (
-                "removed_then_recreated",
-                vec![
-                    JournalRecord::Remove,
-                    JournalRecord::Upsert {
-                        created: true,
-                        parent: ParentTarget::Group("g1".into()),
-                        position: Some(2),
-                        changes: vec![("k1".into(), ChangeValue::Set(ConfigValue::Int(7)))],
-                    },
-                ],
-            ),
-            // Upsert + Upsert with parent relocation, position override, and key overwrites/deletes
-            (
-                "upsert_relocate_and_overwrite",
-                vec![
-                    JournalRecord::Upsert {
-                        created: true,
-                        parent: ParentTarget::Group("g1".into()),
-                        position: Some(1),
-                        changes: vec![
-                            ("a".into(), ChangeValue::Set(ConfigValue::Int(1))),
-                            ("b".into(), ChangeValue::Set(ConfigValue::Int(2))),
-                        ],
-                    },
-                    JournalRecord::Upsert {
-                        created: false,
-                        parent: ParentTarget::Unchanged,
-                        position: Some(4),
-                        changes: vec![
-                            ("b".into(), ChangeValue::Delete),
-                            ("c".into(), ChangeValue::Set(ConfigValue::Int(3))),
-                        ],
-                    },
-                    JournalRecord::Upsert {
-                        created: false,
-                        parent: ParentTarget::Root,
-                        position: None,
-                        changes: vec![("a".into(), ChangeValue::Set(ConfigValue::Int(99)))],
-                    },
-                    JournalRecord::Upsert {
-                        created: false,
-                        parent: ParentTarget::Unchanged,
-                        position: None,
-                        changes: vec![("d".into(), ChangeValue::Set(ConfigValue::Bool(true)))],
-                    },
-                ],
-            ),
-        ];
-
-        for (id, ops) in transitions {
-            let mut journal = Journal::new();
-            let mut expected: Option<JournalRecord> = None;
-            for op in ops {
-                expected = merge_records(expected, op.clone());
-                merge_journal(&mut journal, id, op);
-                assert_eq!(journal.get(id), expected.as_ref(), "mismatch for {id}");
-            }
-            journal.verify_head().unwrap();
-            journal.verify_ledger().unwrap();
-        }
-    }
-
-    #[test]
-    fn in_place_merge_journal_promotes_field_index_preserves_order_and_matches_batched_upsert() {
-        let mut incremental = Journal::new();
-        let mut batched_changes = Vec::new();
-
-        // Insert 256 sequential single-field edits, crossing the >8 field index threshold,
-        // then overwrite existing keys to verify O(1) index updates preserve insertion order.
-        for i in 0..256i64 {
-            let key = format!("field_{i}");
-            merge_journal(
-                &mut incremental,
-                "cfg",
-                JournalRecord::Upsert {
-                    created: i == 0,
-                    parent: if i == 0 {
-                        ParentTarget::Root
-                    } else {
-                        ParentTarget::Unchanged
-                    },
-                    position: if i == 0 { Some(0) } else { None },
-                    changes: vec![(key.clone(), ChangeValue::Set(ConfigValue::Int(i)))],
-                },
-            );
-            batched_changes.push((key, ChangeValue::Set(ConfigValue::Int(i))));
-        }
-
-        // Verify per-slot field_index was allocated once changes.len() > 8.
-        let slot_idx = incremental.index["cfg"];
-        assert!(incremental.slots[slot_idx].field_index.is_some());
-        assert_eq!(
-            incremental.slots[slot_idx]
-                .field_index
-                .as_ref()
-                .unwrap()
-                .len(),
-            256
-        );
-
-        // Overwrite early, middle, and late keys in place.
-        for (idx, val) in [(0usize, 1000i64), (127, 2000), (255, 3000)] {
-            let key = format!("field_{idx}");
-            merge_journal(
-                &mut incremental,
-                "cfg",
-                JournalRecord::Upsert {
-                    created: false,
-                    parent: ParentTarget::Unchanged,
-                    position: None,
-                    changes: vec![(key, ChangeValue::Set(ConfigValue::Int(val)))],
-                },
-            );
-            batched_changes[idx].1 = ChangeValue::Set(ConfigValue::Int(val));
-        }
-
-        let mut batched = Journal::new();
-        batched.set(
-            "cfg",
-            JournalRecord::Upsert {
-                created: true,
-                parent: ParentTarget::Root,
-                position: Some(0),
-                changes: batched_changes,
-            },
-        );
-
-        // Exact record equality (including key order) and identical coalesced ledger head.
-        assert_eq!(incremental.get("cfg"), batched.get("cfg"));
-        assert_eq!(incremental.ledger().len(), 1);
-        assert_eq!(batched.ledger().len(), 1);
-        assert_eq!(incremental.ledger_head(), batched.ledger_head());
-
-        incremental.verify_head().unwrap();
-        incremental.verify_ledger().unwrap();
-
-        let bytes = incremental.to_postcard().unwrap();
-        let restored = Journal::from_postcard(&bytes).unwrap();
-        assert_eq!(restored, batched);
-        assert_eq!(restored.ledger_head(), batched.ledger_head());
-    }
-
-    #[test]
-    fn lazy_flush_coalesces_slot_reuse_and_preserves_tamper_detection() {
-        let mut journal = Journal::new();
-
-        // Burst 1: set, update, flush explicitly.
-        journal.set("a", sample_upsert(1));
-        journal.set("b", sample_upsert(2));
-        journal.set("a", sample_upsert(10));
-        assert!(journal.ledger.is_empty());
-        journal.flush();
-        assert_eq!(journal.ledger.len(), 1);
-        let h1 = journal.ledger_head();
-        journal.verify_head().unwrap();
-        journal.verify_ledger().unwrap();
-
-        // Burst 2: delete committed slot "b" and immediately reuse its freed slot with "c"
-        // before flushing, plus delete & recreate an uncommitted slot "d".
-        assert!(journal.delete("b"));
-        journal.set("c", sample_upsert(3));
-        journal.set("d", sample_upsert(4));
-        assert!(journal.delete("d"));
-        journal.set("e", sample_upsert(5));
-
-        // Reading ledger_head() via &self materializes the coalesced block; subsequent
-        // mutation adopts it and chains onto h2.
-        let h2 = journal.ledger_head();
-        assert_ne!(h2, h1);
-        assert_eq!(journal.ledger().len(), 2);
-        assert_eq!(journal.ledger().get(1).unwrap().prev_hash, h1);
-        journal.verify_head().unwrap();
-        journal.verify_ledger().unwrap();
-
-        // Mutation after &self read adopts the cached snapshot cleanly.
-        merge_journal(&mut journal, "a", sample_upsert(100));
-        let h3 = journal.ledger_head();
-        assert_ne!(h3, h2);
-        assert_eq!(journal.ledger().len(), 3);
-        assert_eq!(journal.ledger().get(2).unwrap().prev_hash, h2);
-
-        // Round-trip via to_postcard / from_postcard and verify tamper detection.
-        let bytes = journal.to_postcard().unwrap();
-        let restored = Journal::from_postcard(&bytes).unwrap();
-        assert_eq!(restored, journal);
-        assert_eq!(restored.ledger_head(), h3);
-        restored.verify_head().unwrap();
-        restored.verify_ledger().unwrap();
-
-        // Tampering an entry in memory on a clean journal is caught by verify_ledger().
-        let mut tampered = restored.clone();
-        let a_idx = tampered.index["a"];
-        tampered.slots[a_idx].entry = Some(("a".to_string(), sample_upsert(999_999)));
-        assert!(matches!(
-            tampered.verify_ledger(),
-            Err(IntegrityError::DigestMismatch { .. })
-        ));
-
-        // Tampering serialized bytes is caught by from_postcard().
-        let mut tampered_bytes = bytes;
-        let last = tampered_bytes.len() - 1;
-        tampered_bytes[last] ^= 0xFF;
-        assert!(Journal::from_postcard(&tampered_bytes).is_err());
-    }
-
-    #[test]
-    fn reconcile_ref_and_same_base_match_reconcile_exactly() {
-        let group = |id: &str, members: Vec<ConfigValue>| {
-            ConfigValue::object(vec![
-                ("id".to_string(), ConfigValue::String(id.to_string())),
-                (
-                    "name".to_string(),
-                    ConfigValue::String(cordis_spec::value::GROUP_NAME.to_string()),
-                ),
-                ("config".to_string(), ConfigValue::Array(members)),
-            ])
-        };
-        let entry_with_nan = |id: &str, port: i64| {
-            ConfigValue::object(vec![
-                ("id".to_string(), ConfigValue::String(id.to_string())),
-                ("name".to_string(), ConfigValue::String(format!("./{id}"))),
-                ("score".to_string(), ConfigValue::Float(f64::NAN)),
-                (
-                    "config".to_string(),
-                    ConfigValue::object(vec![("port".to_string(), ConfigValue::Int(port))]),
-                ),
-            ])
-        };
-
-        let base_tree = vec![
-            entry_with_nan("keep_nan", 1000),
-            sample_entry("key_conflict", 2000),
-            sample_entry("rm_modified", 3000),
-            sample_entry("rm_gone", 4000),
-            sample_entry("mod_removed", 5000),
-            sample_entry("noop_created", 6000),
-            group(
-                "g1",
-                vec![sample_entry("mover", 7000), sample_entry("reord", 8000)],
-            ),
-            group("g2", vec![]),
-        ];
-
-        let theirs_tree = vec![
-            entry_with_nan("keep_nan", 1000),
-            sample_entry("key_conflict", 2001),
-            sample_entry("rm_modified", 3001),
-            sample_entry("rm_added", 9000),
-            sample_entry("noop_created", 6000),
-            group("g1", vec![sample_entry("reord", 8000)]),
-            group("g2", vec![sample_entry("mover", 7000)]),
-        ];
-
-        let build_journal = || {
-            let mut j = Journal::new();
-            j.set("keep_nan", JournalRecord::Remove);
-            j.set(
-                "key_conflict",
-                JournalRecord::Upsert {
-                    created: false,
-                    parent: ParentTarget::Unchanged,
-                    position: None,
-                    changes: vec![
-                        (
-                            "config".to_string(),
-                            ChangeValue::Set(ConfigValue::object(vec![(
-                                "port".to_string(),
-                                ConfigValue::Int(2999),
-                            )])),
-                        ),
-                        (
-                            "disabled".to_string(),
-                            ChangeValue::Set(ConfigValue::Bool(true)),
-                        ),
-                    ],
-                },
-            );
-            j.set("rm_modified", JournalRecord::Remove);
-            j.set("rm_gone", JournalRecord::Remove);
-            j.set("rm_added", JournalRecord::Remove);
-            j.set(
-                "mod_removed",
-                JournalRecord::Upsert {
-                    created: false,
-                    parent: ParentTarget::Unchanged,
-                    position: None,
-                    changes: vec![(
-                        "disabled".to_string(),
-                        ChangeValue::Set(ConfigValue::Bool(true)),
-                    )],
-                },
-            );
-            j.set(
-                "noop_created",
-                JournalRecord::Upsert {
-                    created: true,
-                    parent: ParentTarget::Unchanged,
-                    position: None,
-                    changes: vec![],
-                },
-            );
-            j.set(
-                "runtime_only",
-                JournalRecord::Upsert {
-                    created: true,
-                    parent: ParentTarget::Root,
-                    position: None,
-                    changes: vec![(
-                        "name".to_string(),
-                        ChangeValue::Set(ConfigValue::String("./rt".into())),
-                    )],
-                },
-            );
-            j.set(
-                "mover",
-                JournalRecord::Upsert {
-                    created: false,
-                    parent: ParentTarget::Root,
-                    position: Some(0),
-                    changes: vec![],
-                },
-            );
-            j.set(
-                "reord",
-                JournalRecord::Upsert {
-                    created: false,
-                    parent: ParentTarget::Unchanged,
-                    position: Some(3),
-                    changes: vec![],
-                },
-            );
-            j
-        };
-
-        // 1. Diverging trees: reconcile vs reconcile_ref
-        let mut j_owned = build_journal();
-        let mut j_ref = build_journal();
-
-        let base_owned = flatten(&base_tree);
-        let theirs_owned = flatten(&theirs_tree);
-        let c_owned = reconcile(&mut j_owned, &base_owned, &theirs_owned, |id, key| {
-            !(id == "key_conflict" && key == Some("disabled"))
-        });
-
-        let base_ref = flatten_ref(&base_tree);
-        let theirs_ref = flatten_ref(&theirs_tree);
-        let c_ref = reconcile_ref(&mut j_ref, &base_ref, &theirs_ref, |id, key| {
-            !(id == "key_conflict" && key == Some("disabled"))
-        });
-
-        assert_eq!(c_ref, c_owned);
-        assert!(!c_ref.is_empty());
-        assert_eq!(j_ref, j_owned);
-        assert_eq!(j_ref.ledger_head(), j_owned.ledger_head());
-        assert_eq!(j_ref.ledger(), j_owned.ledger());
-        j_ref.verify_ledger().unwrap();
-
-        // 2. Identical trees: reconcile(&base, &base_clone) vs reconcile_ref vs reconcile_same_base_ref
-        let mut j_same_owned = build_journal();
-        let mut j_same_ref = build_journal();
-        let mut j_same_fast = build_journal();
-
-        let base_owned_copy = flatten(&base_tree);
-        let c_same_owned = reconcile(&mut j_same_owned, &base_owned, &base_owned_copy, |_, _| {
-            true
-        });
-        let c_same_ref = reconcile_ref(&mut j_same_ref, &base_ref, &base_ref, |_, _| true);
-        let c_same_fast = reconcile_same_base_ref(&mut j_same_fast, &base_ref, |_, _| true);
-
-        assert!(c_same_owned.is_empty());
-        assert_eq!(c_same_ref, c_same_owned);
-        assert_eq!(c_same_fast, c_same_owned);
-        assert_eq!(j_same_ref, j_same_owned);
-        assert_eq!(j_same_fast, j_same_owned);
-        assert_eq!(j_same_ref.ledger_head(), j_same_owned.ledger_head());
-        assert_eq!(j_same_fast.ledger_head(), j_same_owned.ledger_head());
-        assert_eq!(j_same_fast.ledger(), j_same_owned.ledger());
-        j_same_fast.verify_ledger().unwrap();
-    }
-
-    #[test]
-    fn incremental_reconcile_preserves_lthash_across_clean_dirty_deleted_and_modified_slots() {
-        let base_tree = vec![
-            sample_entry("clean_keep", 80),
-            sample_entry("clean_drop", 81),
-            sample_entry("dirty_keep", 82),
-            sample_entry("dirty_conflict", 83),
-            sample_entry("created_now_in_file", 84),
-        ];
-        let theirs_tree = vec![
-            sample_entry("clean_keep", 80),
-            // clean_drop removed in file -> conflict drops journal entry
-            sample_entry("dirty_keep", 82),
-            ConfigValue::object(vec![
-                (
-                    "id".to_string(),
-                    ConfigValue::String("dirty_conflict".to_string()),
-                ),
-                (
-                    "name".to_string(),
-                    ConfigValue::String("./dirty_conflict".to_string()),
-                ),
-                (
-                    "config".to_string(),
-                    ConfigValue::object(vec![("port".to_string(), ConfigValue::Int(999))]),
-                ),
-                ("k0".to_string(), ConfigValue::Int(100)),
-            ]),
-            sample_entry("created_now_in_file", 84),
-        ];
-
-        let mut j = Journal::new();
-        // Clean committed entries
-        j.set("clean_keep", sample_upsert(1000));
-        j.set("clean_drop", sample_upsert(1001));
-        j.set("deleted_before_reconcile", sample_upsert(1002));
-        j.flush();
-
-        // Pending removal + dirty uncommitted entries (including > 8 changes to populate field_index)
-        assert!(j.delete("deleted_before_reconcile"));
-        j.set("dirty_keep", sample_upsert(2000));
-        let many_changes: Vec<(String, ChangeValue)> = (0..10)
-            .map(|i| (format!("k{i}"), ChangeValue::Set(ConfigValue::Int(i))))
-            .collect();
-        j.set(
-            "dirty_conflict",
-            JournalRecord::Upsert {
-                created: false,
-                parent: ParentTarget::Unchanged,
-                position: None,
-                changes: many_changes,
-            },
-        );
-        // Trigger field_index population on dirty_conflict via merge
-        j.merge(
-            "dirty_conflict",
-            JournalRecord::Upsert {
-                created: false,
-                parent: ParentTarget::Unchanged,
-                position: None,
-                changes: vec![("k1".into(), ChangeValue::Set(ConfigValue::Int(11)))],
-            },
-        );
-        j.set(
-            "created_now_in_file",
-            JournalRecord::Upsert {
-                created: true,
-                parent: ParentTarget::Unchanged,
-                position: None,
-                changes: vec![("disabled".into(), ChangeValue::Set(ConfigValue::Bool(true)))],
-            },
-        );
-
-        let base_ref = flatten_ref(&base_tree);
-        let theirs_ref = flatten_ref(&theirs_tree);
-        let conflicts = reconcile_ref(&mut j, &base_ref, &theirs_ref, |_, _| true);
-
-        // clean_drop (removed in file) + dirty_conflict (k0 modified in both)
-        assert_eq!(conflicts.len(), 2);
-        assert!(j.get("clean_drop").is_none());
-        assert!(j.get("deleted_before_reconcile").is_none());
-        assert!(j.get("clean_keep").is_some());
-        assert!(j.get("dirty_keep").is_some());
-        assert!(matches!(
-            j.get("created_now_in_file"),
-            Some(JournalRecord::Upsert { created: false, .. })
-        ));
-
-        // Verify both O(1) verify_head and full O(N) verify_ledger
-        j.verify_head().unwrap();
-        j.verify_ledger().unwrap();
-
-        // Subsequent merge on dirty_conflict (whose changes shrunk from 10 to 9) must work cleanly
-        j.merge(
-            "dirty_conflict",
-            JournalRecord::Upsert {
-                created: false,
-                parent: ParentTarget::Unchanged,
-                position: None,
-                changes: vec![("k9".into(), ChangeValue::Set(ConfigValue::Int(99)))],
-            },
-        );
-        j.verify_head().unwrap();
-        j.verify_ledger().unwrap();
-
-        // Second reconcile with no changes must keep verify_head/verify_ledger intact
-        let conflicts2 = reconcile_same_base_ref(&mut j, &theirs_ref, |_, _| true);
-        assert!(conflicts2.is_empty());
-        j.verify_head().unwrap();
-        j.verify_ledger().unwrap();
-    }
 }

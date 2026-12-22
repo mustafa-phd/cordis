@@ -19,11 +19,9 @@ mod ops;
 pub mod overlay;
 pub mod patch;
 mod state;
-mod tree;
+#[doc(hidden)]
+pub mod tree;
 pub mod yaml;
-
-#[cfg(test)]
-mod tests;
 
 pub use engine::{ApplySnapshotResult, ConfigEngine, LoadReconcileError};
 pub use error::IncludeError;

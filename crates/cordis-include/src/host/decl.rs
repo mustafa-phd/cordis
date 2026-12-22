@@ -122,7 +122,8 @@ fn parse_decl_isolate(decl: &ConfigValue) -> Result<BTreeMap<String, IsolateTarg
     }
 }
 
-pub(super) struct SpecIsolateState {
+#[doc(hidden)]
+pub struct SpecIsolateState {
     global_realms: GlobalRealmMap,
     local_plan_ids: BTreeMap<String, cordis_spec::RealmId>,
     global_plan_ids: BTreeMap<(String, String), cordis_spec::RealmId>,
@@ -133,7 +134,8 @@ pub(super) struct SpecIsolateState {
 }
 
 impl SpecIsolateState {
-    pub(super) fn new(global_realms: GlobalRealmMap) -> Self {
+    #[doc(hidden)]
+    pub fn new(global_realms: GlobalRealmMap) -> Self {
         let mut plan_to_core = HashMap::new();
         plan_to_core.insert(1, RealmId::new());
         Self {
@@ -147,11 +149,8 @@ impl SpecIsolateState {
         }
     }
 
-    pub(super) fn apply(
-        &mut self,
-        base_ctx: &Context,
-        decl: &ConfigValue,
-    ) -> Result<Context, CoreError> {
+    #[doc(hidden)]
+    pub fn apply(&mut self, base_ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
         let spec_isolate = parse_decl_isolate(decl)?;
         let snapshot = IsolateSnapshot {
             parent_map: BTreeMap::new(),
@@ -259,7 +258,8 @@ fn normalize_fs_rule_prefix(raw: &str) -> Result<String, CoreError> {
     Ok(url.as_str().to_owned())
 }
 
-fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> {
+#[doc(hidden)]
+pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> {
     let spec = unwrap_raw(spec);
     match spec {
         ConfigValue::Null => Ok(FsIntercept::unrestricted()),
@@ -403,10 +403,8 @@ fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> {
     }
 }
 
-pub(super) fn apply_decl_intercepts(
-    ctx: &Context,
-    decl: &ConfigValue,
-) -> Result<Context, CoreError> {
+#[doc(hidden)]
+pub fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
     let Some(raw) = decl.get("intercept") else {
         return Ok(ctx.clone());
     };
@@ -437,101 +435,5 @@ pub(super) fn apply_decl_intercepts(
             "intercept must be an object, got {}",
             other.kind()
         ))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    struct OptionalCustomSvc;
-    impl Service for OptionalCustomSvc {
-        const NAME: &'static str = "custom";
-        type Metadata = Option<ConfigValue>;
-
-        fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
-            values.last().cloned().flatten()
-        }
-    }
-
-    #[test]
-    fn apply_decl_intercepts_batches_fs_and_non_fs_entries() {
-        let root = Context::new();
-        root.provide(Arc::new(OptionalCustomSvc)).unwrap();
-        root.provide(Arc::new(Fs::new())).unwrap();
-
-        let empty_decl = ConfigValue::object(vec![(
-            "intercept".to_owned(),
-            ConfigValue::object(Vec::new()),
-        )]);
-        let unchanged = apply_decl_intercepts(&root, &empty_decl).unwrap();
-        assert!(root.ptr_eq(&unchanged));
-
-        let decl = ConfigValue::object(vec![(
-            "intercept".to_owned(),
-            ConfigValue::object(vec![
-                (
-                    "std:fs".to_owned(),
-                    ConfigValue::String("memory:///sandbox".to_owned()),
-                ),
-                (
-                    "custom".to_owned(),
-                    ConfigValue::object(vec![(
-                        "mode".to_owned(),
-                        ConfigValue::String("strict".to_owned()),
-                    )]),
-                ),
-                ("skipped".to_owned(), ConfigValue::Null),
-            ]),
-        )]);
-        let next = apply_decl_intercepts(&root, &decl).unwrap();
-        assert!(!root.ptr_eq(&next));
-
-        let opt_resolved = next
-            .service::<OptionalCustomSvc>()
-            .unwrap()
-            .resolve_intercept();
-        assert_eq!(
-            opt_resolved
-                .as_ref()
-                .and_then(|v| v.get("mode"))
-                .and_then(ConfigValue::as_str),
-            Some("strict")
-        );
-
-        let fs_resolved = next.service::<Fs>().unwrap().resolve_intercept();
-        let expected_fs =
-            parse_fs_intercept(&ConfigValue::String("memory:///sandbox".to_owned())).unwrap();
-        assert_eq!(fs_resolved, expected_fs);
-
-        let bad_fs_decl = ConfigValue::object(vec![(
-            "intercept".to_owned(),
-            ConfigValue::object(vec![("std:fs".to_owned(), ConfigValue::Bool(true))]),
-        )]);
-        assert!(apply_decl_intercepts(&root, &bad_fs_decl).is_err());
-    }
-
-    #[test]
-    fn spec_isolate_state_apply_batches_entries() {
-        let root = Context::new();
-        let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
-        let mut state = SpecIsolateState::new(global_realms);
-
-        let decl = ConfigValue::object(vec![(
-            "isolate".to_owned(),
-            ConfigValue::object(vec![
-                ("svc_a".to_owned(), ConfigValue::Bool(true)),
-                (
-                    "svc_b".to_owned(),
-                    ConfigValue::String("shared-label".to_owned()),
-                ),
-            ]),
-        )]);
-        let isolated = state.apply(&root, &decl).unwrap();
-        assert!(!root.ptr_eq(&isolated));
-        assert!(isolated.realm_of("svc_a").is_some());
-        assert!(isolated.realm_of("svc_b").is_some());
-        assert_ne!(isolated.realm_of("svc_a"), isolated.realm_of("svc_b"));
     }
 }

@@ -7,8 +7,7 @@ use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptio
 use cordis_spec::{ConfigValue, GroupAction};
 
 use super::make_decl;
-use crate::group::validation::decl_id;
-use crate::group::{CommitHook, Group, SpecSpawner};
+use cordis_include::group::{CommitHook, Group, SpecSpawner, decl_id};
 
 #[tokio::test]
 async fn write_back_commit_hook_updates_active_child_and_ignores_stale() {
@@ -114,10 +113,10 @@ async fn config_index_stays_consistent_across_swap_remove_updates_and_commit_hoo
     assert!(cfg.contains(&make_decl("d", "comp", 400)));
 
     // Verify internal index matches config positions exactly.
-    let state = lock(&group.state);
-    assert_eq!(state.config_index.len(), state.config.len());
-    for (id, &idx) in &state.config_index {
-        assert_eq!(decl_id(&state.config[idx]), Some(id.as_str()));
+    let (config, config_index) = group.config_index_snapshot();
+    assert_eq!(config_index.len(), config.len());
+    for (id, idx) in config_index {
+        assert_eq!(decl_id(&config[idx]), Some(id.as_str()));
     }
 }
 

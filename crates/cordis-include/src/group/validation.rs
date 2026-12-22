@@ -5,7 +5,8 @@ use cordis_core::CoreError;
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 
-pub(crate) fn decl_id(decl: &ConfigValue) -> Option<&str> {
+#[doc(hidden)]
+pub fn decl_id(decl: &ConfigValue) -> Option<&str> {
     decl.get("id").and_then(ConfigValue::as_str)
 }
 
