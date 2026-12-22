@@ -174,6 +174,7 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
                     id: Some("demo".to_string()),
                     source: "./plugins/demo".to_string(),
                     toolchain: None,
+                    world: None,
                     sign_key: None,
                     watch: vec!["src".to_string()],
                     watch_ignore: Vec::new(),

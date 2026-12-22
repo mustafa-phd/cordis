@@ -110,7 +110,7 @@ pub use limits::{
 pub use loader::{
     CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmEventDropHook, WasmPluginErrorHook,
     WasmPluginHandle, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginObserver,
-    WasmSignatureVerifier, sha256_bytes, sha256_hex,
+    WasmSignatureVerifier, sha256_bytes, sha256_hex, validate_wasm_component_header,
 };
 pub use manifest::{
     WASM_MANIFEST_SIDECAR_EXT, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema,

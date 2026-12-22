@@ -15,6 +15,7 @@ fn make_rust_spec(
         id: Some(id.to_string()),
         source: rel_source.to_string(),
         toolchain: Some(PluginToolchain::Rust),
+        world: None,
         sign_key: None,
         watch: Vec::new(),
         watch_ignore: Vec::new(),

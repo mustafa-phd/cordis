@@ -1120,6 +1120,7 @@ mod native {
             path: cfg_path.to_string_lossy().into_owned(),
             release: true,
             target: cordis_cli::DEFAULT_WASM_BUILD_TARGET.to_string(),
+            world: None,
             jobs: Some(1),
             sign_key: Some(sk_path.to_string_lossy().into_owned()),
             env: EnvLoadOptions {

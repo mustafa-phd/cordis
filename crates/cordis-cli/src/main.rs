@@ -28,8 +28,8 @@ fn main() {
     use std::path::PathBuf;
 
     use cordis_cli::{
-        CORDIS_PLUGIN_WIT, Cli, CliAction, CliError, ConfigOutput, GraphOutput, ManifestAction,
-        Supervisor, WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec, build_cli,
+        Cli, CliAction, CliError, ConfigOutput, GraphOutput, ManifestAction, Supervisor,
+        WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec, build_cli,
         build_dependency_graph_for_config, collect_info, extra_env_pairs, format_check_report,
         format_dependency_graph, format_doctor_report, format_error, format_info,
         format_keygen_output, format_manifest_compile_output, format_manifest_inspect_output,
@@ -243,12 +243,13 @@ fn main() {
             Ok(out) => {
                 if let Some(out_path) = out.out_path {
                     println!(
-                        "Wrote cordis:plugin@0.1.0 WIT contract to {} ({} bytes)",
+                        "Wrote cordis:plugin@{} WIT contract to {} ({} bytes)",
+                        out.version,
                         out_path.display(),
                         out.bytes_written
                     );
                 } else {
-                    print!("{CORDIS_PLUGIN_WIT}");
+                    print!("{}", out.content);
                 }
             }
             Err(err) => {

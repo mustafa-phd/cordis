@@ -176,6 +176,24 @@ impl fmt::Display for PluginToolchain {
     }
 }
 
+/// Default WIT world targeted by polyglot toolchain presets.
+pub const DEFAULT_WIT_WORLD: &str = "plugin";
+
+/// Supported WIT worlds for polyglot plugin builds.
+pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "plugin-with-schema"];
+
+/// Validates a WIT world name (`plugin` or `plugin-with-schema`) and returns its canonical name.
+pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {
+    match raw.trim() {
+        "plugin" => Ok("plugin"),
+        "plugin-with-schema" => Ok("plugin-with-schema"),
+        other => Err(format!(
+            "unsupported WIT world \"{other}\" (expected one of: {})",
+            SUPPORTED_WIT_WORLDS.join(", ")
+        )),
+    }
+}
+
 /// Declarative source-to-WASM build configuration for a single Cordis plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginBuildConfig {
@@ -188,6 +206,10 @@ pub struct PluginBuildConfig {
     /// When omitted or `auto` and `build` is empty, `cordis-cli` deterministically probes marker files.
     #[serde(default)]
     pub toolchain: Option<PluginToolchain>,
+    /// Optional WIT world targeted by polyglot presets (`plugin` or `plugin-with-schema`).
+    /// Defaults to `plugin` when omitted and not overridden via `--world`.
+    #[serde(default)]
+    pub world: Option<String>,
     /// Optional ML-DSA-65 secret key path used to sign this plugin's `.wasm` output (`.wasm.sig`).
     #[serde(default)]
     pub sign_key: Option<String>,
@@ -230,6 +252,12 @@ impl PluginBuildConfig {
         validate_wasm_plugin_path(&self.output)?;
         if let Some(ref artifact) = self.artifact {
             validate_wasm_plugin_path(artifact)?;
+        }
+        if let Some(ref world) = self.world {
+            validate_wit_world(world).map_err(|reason| PluginPolicyError {
+                path: self.output.clone(),
+                reason,
+            })?;
         }
         if let Some(ref sign_key) = self.sign_key
             && sign_key.trim().is_empty()
@@ -389,6 +417,25 @@ fn collect_plugin_builds(
                     }
                 };
 
+                let world = match value.get("world") {
+                    None | Some(ConfigValue::Null) => None,
+                    Some(v) => {
+                        let Some(raw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            return Err(PluginBuildConfigError::InvalidField {
+                                entry: entry_label,
+                                message: "`world` must be a non-empty string (plugin, plugin-with-schema)".to_string(),
+                            });
+                        };
+                        let canonical = validate_wit_world(raw).map_err(|message| {
+                            PluginBuildConfigError::InvalidField {
+                                entry: entry_label.clone(),
+                                message,
+                            }
+                        })?;
+                        Some(canonical.to_string())
+                    }
+                };
+
                 let sign_key_raw = value
                     .get("sign_key")
                     .filter(|v| !matches!(v, ConfigValue::Null))
@@ -435,6 +482,7 @@ fn collect_plugin_builds(
                     id,
                     source,
                     toolchain,
+                    world,
                     sign_key,
                     watch,
                     watch_ignore,

@@ -204,6 +204,7 @@ fn o1_source_watch_index_resolves_nested_paths_without_linear_scans() {
             id: Some("a".to_string()),
             source: "./plugins/a".to_string(),
             toolchain: None,
+            world: None,
             sign_key: None,
             watch: vec!["../../shared/common.rs".to_string()],
             watch_ignore: Vec::new(),
@@ -217,6 +218,7 @@ fn o1_source_watch_index_resolves_nested_paths_without_linear_scans() {
             id: Some("b".to_string()),
             source: "./plugins/b".to_string(),
             toolchain: None,
+            world: None,
             sign_key: None,
             watch: vec!["../../shared/common.rs".to_string()],
             watch_ignore: Vec::new(),
@@ -304,6 +306,7 @@ async fn build_all_plugins_compiles_in_parallel_and_reports_diagnostics_on_failu
             id: Some("a".to_string()),
             source: "./a".to_string(),
             toolchain: None,
+            world: None,
             sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
@@ -321,6 +324,7 @@ async fn build_all_plugins_compiles_in_parallel_and_reports_diagnostics_on_failu
             id: Some("b".to_string()),
             source: "./b".to_string(),
             toolchain: None,
+            world: None,
             sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
@@ -360,6 +364,7 @@ async fn build_all_plugins_compiles_in_parallel_and_reports_diagnostics_on_failu
         id: Some("a".to_string()),
         source: "./a".to_string(),
         toolchain: None,
+        world: None,
         sign_key: None,
         watch: Vec::new(),
         watch_ignore: Vec::new(),
@@ -395,6 +400,7 @@ async fn prebuild_rust_security_gate_rejects_build_scripts_proc_macros_and_cargo
             id: Some(id.to_string()),
             source: dir.to_string(),
             toolchain: Some(PluginToolchain::Rust),
+            world: None,
             sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
@@ -823,6 +829,7 @@ async fn valid_rust_plugin_passes_gate_and_discovers_cargo_lib_name_from_toml() 
         id: Some("my-plugin".to_string()),
         source: "./my-plugin".to_string(),
         toolchain: Some(PluginToolchain::Rust),
+        world: None,
         sign_key: None,
         watch: Vec::new(),
         watch_ignore: Vec::new(),
@@ -844,6 +851,156 @@ async fn valid_rust_plugin_passes_gate_and_discovers_cargo_lib_name_from_toml() 
     assert_eq!(success.plugin_id, "my-plugin");
     assert_eq!(
         std::fs::read(tmp.path().join("dist/my-plugin.wasm")).unwrap(),
+        wasm_bytes
+    );
+}
+
+#[tokio::test]
+async fn component_model_header_accepted_and_core_module_rejected_in_atomic_write_and_finalize() {
+    let tmp = TempDir::new("component-header-validation");
+    let dest = tmp.path().join("dist/plugin.wasm");
+
+    // 1. `atomic_write_wasm` accepts 8-byte Component Model header (`\0asm\x0d\x00\x01\x00`)
+    let component_header: &[u8] = b"\0asm\x0d\x00\x01\x00";
+    atomic_write_wasm(&dest, component_header)
+        .await
+        .expect("8-byte Component Model header must be accepted");
+    assert_eq!(std::fs::read(&dest).unwrap(), component_header);
+
+    // 2. `atomic_write_wasm` rejects core WebAssembly module (`\0asm\x01\x00\x00\x00`)
+    let core_module: &[u8] = b"\0asm\x01\x00\x00\x00";
+    let err = atomic_write_wasm(&dest, core_module)
+        .await
+        .expect_err("core WebAssembly module must be rejected by atomic_write_wasm");
+    assert!(
+        matches!(err, BuildError::InvalidArtifact { .. }),
+        "expected BuildError::InvalidArtifact, got: {err:?}"
+    );
+
+    // 3. `finalize_wasm_artifact` via `build_single_plugin` rejects core WebAssembly modules
+    let plug_dir = tmp.path().join("plug");
+    std::fs::create_dir_all(&plug_dir).unwrap();
+    std::fs::write(plug_dir.join("core.wasm"), core_module).unwrap();
+    std::fs::write(plug_dir.join("comp.wasm"), component_header).unwrap();
+
+    let core_cfg = vec![PluginBuildConfig {
+        id: Some("core-plug".to_string()),
+        source: "./plug".to_string(),
+        toolchain: Some(PluginToolchain::C),
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: vec![
+            "cp".to_string(),
+            "core.wasm".to_string(),
+            "staged.wasm".to_string(),
+        ],
+        output: "./dist/core-plug.wasm".to_string(),
+        artifact: Some("./staged.wasm".to_string()),
+    }];
+    let core_spec = resolve_plugin_builds(&core_cfg, tmp.path(), &BuildRunOptions::default())
+        .unwrap()
+        .remove(0);
+    let err = build_single_plugin(&core_spec)
+        .await
+        .expect_err("core module produced by build must be rejected by finalize_wasm_artifact");
+    assert!(
+        matches!(err, BuildError::InvalidArtifact { .. }),
+        "expected BuildError::InvalidArtifact, got: {err:?}"
+    );
+    assert!(
+        !tmp.path().join("dist/core-plug.wasm").exists(),
+        "rejected core module must not be written to output_path"
+    );
+
+    // 4. `finalize_wasm_artifact` accepts Component Model header
+    let comp_cfg = vec![PluginBuildConfig {
+        id: Some("comp-plug".to_string()),
+        source: "./plug".to_string(),
+        toolchain: Some(PluginToolchain::C),
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: vec![
+            "cp".to_string(),
+            "comp.wasm".to_string(),
+            "staged.wasm".to_string(),
+        ],
+        output: "./dist/comp-plug.wasm".to_string(),
+        artifact: Some("./staged.wasm".to_string()),
+    }];
+    let comp_spec = resolve_plugin_builds(&comp_cfg, tmp.path(), &BuildRunOptions::default())
+        .unwrap()
+        .remove(0);
+    let ok = build_single_plugin(&comp_spec)
+        .await
+        .expect("Component Model binary must be accepted by finalize_wasm_artifact");
+    assert_eq!(ok.bytes_written, component_header.len());
+    assert_eq!(
+        std::fs::read(tmp.path().join("dist/comp-plug.wasm")).unwrap(),
+        component_header
+    );
+}
+
+#[tokio::test]
+async fn discover_cargo_wasm_artifact_locates_parent_workspace_target_dir() {
+    let tmp = TempDir::new("cargo-workspace-discovery");
+    // Workspace root Cargo.toml with `[workspace]`
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"plugins/ws-plugin\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+
+    // Member plugin crate with NO local target/ directory
+    let member_dir = tmp.path().join("plugins/ws-plugin");
+    std::fs::create_dir_all(member_dir.join("src")).unwrap();
+    std::fs::write(
+        member_dir.join("Cargo.toml"),
+        "[package]\nname = \"ws-plugin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+    )
+    .unwrap();
+    std::fs::write(member_dir.join("src/lib.rs"), "").unwrap();
+
+    // Built `.wasm` lives under workspace root `target/wasm32-wasip2/debug/ws_plugin.wasm`
+    let ws_target_dir = tmp.path().join("target/wasm32-wasip2/debug");
+    std::fs::create_dir_all(&ws_target_dir).unwrap();
+    let wasm_bytes =
+        build_static_component_wasm(&encode_postcard(&RevPayload { rev: 99 }).unwrap());
+    std::fs::write(ws_target_dir.join("ws_plugin.wasm"), &wasm_bytes).unwrap();
+
+    let cfg = vec![PluginBuildConfig {
+        id: Some("ws-plugin".to_string()),
+        source: "./plugins/ws-plugin".to_string(),
+        toolchain: Some(PluginToolchain::Rust),
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: Vec::new(),
+        output: "./dist/ws-plugin.wasm".to_string(),
+        artifact: None,
+    }];
+    let mut spec = resolve_plugin_builds(&cfg, tmp.path(), &BuildRunOptions::default())
+        .expect("resolve workspace member spec")
+        .remove(0);
+    assert!(spec.uses_default_cargo);
+    spec.command_argv = vec!["true".to_string()];
+
+    let success = build_single_plugin(&spec)
+        .await
+        .expect("must discover .wasm artifact in parent Cargo workspace target/");
+    assert_eq!(success.plugin_id, "ws-plugin");
+    assert_eq!(
+        std::fs::read(tmp.path().join("dist/ws-plugin.wasm")).unwrap(),
         wasm_bytes
     );
 }

@@ -20,6 +20,7 @@ use super::types::{
     SignWasmOptions, VerifyWasmOptions, WitOptions,
 };
 use crate::config::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, WorkerConfig};
+use crate::tooling_cli::{DEFAULT_WIT_VERSION, resolve_wit_contract};
 use crate::{
     ArgvInput, Cli, CliConfig, CliError, CommandAlias, CommandConfig, Input, OptionConfig,
     SUPPORTED_SHELLS, Shell, Value, generate_completions,
@@ -596,11 +597,11 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         Ok(None)
     });
 
-    // `cordis wit [--out <path>]` (and `cordis wit export [--out <path>]`)
+    // `cordis wit [--version <0.2.0|0.1.0>] [--out <path>]` (and `cordis wit export ...`)
     let wit_cmd = cli
         .command(
             "wit",
-            "Export the embedded cordis:plugin@0.1.0 WIT contract to stdout or a file",
+            "Export the embedded cordis:plugin WIT contract (0.2.0 by default, or 0.1.0) to stdout or a file",
             CommandConfig::default(),
         )
         .expect("wit command should register");
@@ -611,6 +612,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             OptionConfig::default(),
         )
         .expect("--out option should register");
+    wit_cmd
+        .option(
+            "--version [version:string]",
+            "WIT contract version to export (0.2.0 or 0.1.0; defaults to 0.2.0)",
+            OptionConfig::default(),
+        )
+        .expect("--version option should register");
     wit_cmd.alias("wit.export", CommandAlias::default());
     let wit_slot = Arc::clone(&pending_action);
     wit_cmd.action(move |argv| {
@@ -619,7 +627,21 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
             Some(_) => return Err("--out requires a non-empty file path".to_string()),
         };
-        *lock(&wit_slot) = Some(CliAction::Wit(WitOptions { out_path }));
+        let raw_version = match argv.options.get("version") {
+            None => DEFAULT_WIT_VERSION,
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+            Some(_) => {
+                return Err(
+                    "--version requires a WIT contract version (valid versions: 0.2.0, 0.1.0)"
+                        .to_string(),
+                );
+            }
+        };
+        let (canonical_version, _) = resolve_wit_contract(raw_version)?;
+        *lock(&wit_slot) = Some(CliAction::Wit(WitOptions {
+            out_path,
+            version: canonical_version.to_string(),
+        }));
         Ok(None)
     });
 
@@ -882,7 +904,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| build_default_path.clone());
-        let (release, target, jobs) = extract_build_flags(argv)?;
+        let (release, target, world, jobs) = extract_build_flags(argv)?;
         let sign_key = match argv.options.get("signKey") {
             None => None,
             Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -894,6 +916,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             path,
             release,
             target,
+            world,
             jobs,
             sign_key,
             env,
@@ -959,7 +982,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     let dev_slot = Arc::clone(&pending_action);
     let dev_base_config = base_config;
     dev_cmd.action(move |argv| {
-        let (release, target, jobs) = extract_build_flags(argv)?;
+        let (release, target, world, jobs) = extract_build_flags(argv)?;
         let debounce_ms = extract_posint_option(argv, "debounce", "--debounce")?
             .unwrap_or(DEFAULT_DEV_DEBOUNCE_MS);
         let hmr_port =
@@ -985,6 +1008,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             config: worker_config,
             release,
             target,
+            world,
             debounce_ms,
             hmr_port,
             jobs,

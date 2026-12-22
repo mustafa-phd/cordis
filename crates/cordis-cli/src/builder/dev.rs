@@ -577,6 +577,7 @@ pub async fn run_dev(
     let run_opts = BuildRunOptions {
         release: options.release,
         target: options.target.clone(),
+        world: options.world.clone(),
         jobs: options.jobs,
         sign_key: options.sign_key.clone(),
         watch_ignore: options.watch_ignore.clone(),

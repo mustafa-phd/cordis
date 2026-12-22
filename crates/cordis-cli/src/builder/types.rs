@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use cordis_include::{interpolate_env, parse_yaml};
 
-use super::toolchain::{preset_build_command, resolve_plugin_toolchain};
+use super::toolchain::{preset_build_steps, resolve_plugin_toolchain};
 use super::watch::normalize_watch_extension;
 use crate::config::{
-    DEFAULT_WASM_BUILD_TARGET, PluginBuildConfig, PluginBuildConfigError, PluginPolicyError,
-    PluginToolchain, extract_plugin_builds, validate_wasm_plugin_path,
+    DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, PluginBuildConfig, PluginBuildConfigError,
+    PluginPolicyError, PluginToolchain, extract_plugin_builds, validate_wasm_plugin_path,
+    validate_wit_world,
 };
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -22,6 +23,8 @@ pub struct BuildRunOptions {
     pub release: bool,
     /// Target triple for presets that accept a target (Rust, C/C++, Go/TinyGo; defaults to `wasm32-wasip2`).
     pub target: String,
+    /// Optional WIT world override (`plugin` or `plugin-with-schema`) applied to polyglot presets.
+    pub world: Option<String>,
     /// Maximum number of independent plugins to compile concurrently.
     pub jobs: Option<usize>,
     /// Optional ML-DSA-65 secret key path to sign built `.wasm` artifacts (`.wasm.sig`).
@@ -37,6 +40,7 @@ impl Default for BuildRunOptions {
         Self {
             release: false,
             target: DEFAULT_WASM_BUILD_TARGET.to_string(),
+            world: None,
             jobs: None,
             sign_key: None,
             watch_ignore: Vec::new(),
@@ -70,14 +74,35 @@ pub struct ResolvedPluginBuild {
     pub output_path: PathBuf,
     /// Optional intermediate `.wasm` artifact path produced by the build command.
     pub artifact_path: Option<PathBuf>,
-    /// Explicit argument vector passed directly to `tokio::process::Command` (never a shell).
+    /// Ordered sequence of prerequisite argument vectors executed directly via
+    /// `tokio::process::Command` (never a shell) before `command_argv`.
+    pub pre_command_steps: Vec<Vec<String>>,
+    /// Primary (final) explicit argument vector passed directly to `tokio::process::Command`
+    /// (never a shell).
     pub command_argv: Vec<String>,
     /// Whether `command_argv` was synthesized as the default `cargo build` command.
     pub uses_default_cargo: bool,
+    /// Whether this build uses a synthesized preset (as opposed to an explicit `build: [...]` argv).
+    pub uses_preset_build: bool,
+    /// Whether post-build artifact discovery should fall back to scanning `source_dir/build/`.
+    pub uses_build_dir_discovery: bool,
     /// Active target triple for toolchain presets that accept a target triple.
     pub target: String,
+    /// Resolved WIT world (`plugin` or `plugin-with-schema`) targeted by polyglot presets.
+    pub world: String,
     /// Whether release profile is active for toolchain presets.
     pub release: bool,
+}
+
+impl ResolvedPluginBuild {
+    /// Returns the ordered sequence of direct `argv` steps executed for this plugin build.
+    pub fn command_steps(&self) -> Vec<&[String]> {
+        let mut steps: Vec<&[String]> = self.pre_command_steps.iter().map(Vec::as_slice).collect();
+        if !self.command_argv.is_empty() {
+            steps.push(self.command_argv.as_slice());
+        }
+        steps
+    }
 }
 
 /// Error produced while loading, validating, or executing a plugin build.
@@ -305,6 +330,14 @@ pub fn resolve_plugin_builds(
         }
 
         let toolchain = resolve_plugin_toolchain(cfg.toolchain, &source_dir);
+        let raw_world = options
+            .world
+            .as_deref()
+            .or(cfg.world.as_deref())
+            .unwrap_or(DEFAULT_WIT_WORLD);
+        let world = validate_wit_world(raw_world)
+            .map_err(BuildError::Config)?
+            .to_string();
         let sign_key_path = options
             .sign_key
             .as_deref()
@@ -317,19 +350,29 @@ pub fn resolve_plugin_builds(
                     .map(|raw| resolve_relative_path(base_dir, Path::new(raw.trim())))
             });
 
-        let (command_argv, uses_default_cargo, preset_artifact) = if cfg.build.is_empty() {
-            let (argv, preset_art) = preset_build_command(
-                toolchain,
-                &source_dir,
-                &output_path,
-                &options.target,
-                options.release,
-            );
-            let is_cargo = matches!(toolchain, PluginToolchain::Rust | PluginToolchain::Auto);
-            (argv, is_cargo, preset_art)
-        } else {
-            (cfg.build.clone(), false, None)
-        };
+        let uses_preset_build = cfg.build.is_empty();
+        let (pre_command_steps, command_argv, uses_default_cargo, preset_artifact) =
+            if uses_preset_build {
+                let (mut steps, preset_art) = preset_build_steps(
+                    toolchain,
+                    &source_dir,
+                    &output_path,
+                    &options.target,
+                    options.release,
+                    &world,
+                );
+                let final_argv = steps.pop().unwrap_or_default();
+                let is_cargo = matches!(toolchain, PluginToolchain::Rust | PluginToolchain::Auto);
+                (steps, final_argv, is_cargo, preset_art)
+            } else {
+                (Vec::new(), cfg.build.clone(), false, None)
+            };
+
+        let uses_build_dir_discovery = uses_preset_build
+            && artifact_path.is_none()
+            && matches!(toolchain, PluginToolchain::C | PluginToolchain::Cpp)
+            && (source_dir.join("Makefile").is_file()
+                || source_dir.join("CMakeLists.txt").is_file());
 
         let artifact_path = artifact_path.or(preset_artifact);
 
@@ -345,9 +388,13 @@ pub fn resolve_plugin_builds(
             watch_extensions,
             output_path,
             artifact_path,
+            pre_command_steps,
             command_argv,
             uses_default_cargo,
+            uses_preset_build,
+            uses_build_dir_discovery,
             target: options.target.clone(),
+            world,
             release: options.release,
         });
     }
