@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -52,6 +52,28 @@ pub struct IncludeConfig {
     pub patches: Vec<PatchOptions>,
     /// Whether to watch the file for external changes via [`cordis_fs::Watcher`].
     pub watch: bool,
+    /// Optional explicit environment variable snapshot used for `${VAR}` interpolation.
+    /// When `None`, `Include` snapshots the current process environment (`std::env::vars()`).
+    pub env: Option<Arc<HashMap<String, String>>>,
+}
+
+impl IncludeConfig {
+    /// Sets an explicit O(1) environment snapshot for `${VAR}` interpolation.
+    #[must_use]
+    pub fn with_env(mut self, env: Arc<HashMap<String, String>>) -> Self {
+        self.env = Some(env);
+        self
+    }
+
+    /// Sets an explicit environment snapshot by converting a `BTreeMap<String, String>`
+    /// into an `Arc<HashMap<String, String>>` for O(1) lookup.
+    #[must_use]
+    pub fn with_env_btree(mut self, env: &BTreeMap<String, String>) -> Self {
+        let map: HashMap<String, String> =
+            env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.env = Some(Arc::new(map));
+        self
+    }
 }
 
 /// Structured diagnostic record for a declarative spec currently in [`cordis_core::FiberState::Pending`].

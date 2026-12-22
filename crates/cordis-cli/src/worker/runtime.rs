@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use super::errors::{
-    StartupErrorKind, classify_config_startup_error, classify_io_error_kind, io_err,
+    StartupErrorKind, classify_include_startup_error, classify_io_error_kind, io_err,
     is_not_found_message, startup_io_err,
 };
 use super::helpers::{
@@ -389,6 +389,13 @@ impl NativeRuntime {
             }
         }
 
+        let include_env = shared_env_map.as_ref().map(|m| {
+            Arc::new(
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<HashMap<String, String>>(),
+            )
+        });
         let builtin_components = build_builtin_components(BuiltinServiceContext {
             fs: fs.clone(),
             loader: loader.clone(),
@@ -414,6 +421,7 @@ impl NativeRuntime {
                 initial: None,
                 patches: Vec::new(),
                 watch: false,
+                env: include_env,
             },
             builtin_components,
             loader.clone(),
@@ -428,7 +436,8 @@ impl NativeRuntime {
                 let detail = err.to_string();
                 let kind = classify_io_error_kind(&detail, std::io::ErrorKind::InvalidInput);
                 let msg = format!("failed to load config {:?}: {detail}", config.path);
-                return Err(classify_config_startup_error(
+                return Err(classify_include_startup_error(
+                    &err,
                     kind,
                     &config.path,
                     &detail,
@@ -444,7 +453,8 @@ impl NativeRuntime {
             let detail = err.to_string();
             let kind = classify_io_error_kind(&detail, std::io::ErrorKind::InvalidInput);
             let msg = format!("failed to settle config {:?}: {detail}", config.path);
-            return Err(classify_config_startup_error(
+            return Err(classify_include_startup_error(
+                &err,
                 kind,
                 &config.path,
                 &detail,

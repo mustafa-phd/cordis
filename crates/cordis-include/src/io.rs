@@ -11,6 +11,8 @@ use crate::engine::LoadReconcileError;
 use crate::error::IncludeError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::host::{ValidatedWasmBatch, prevalidate_wasm_actions_async};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::interpolate::interpolate_env_items;
 use crate::journal::{Journal, apply_journal_with_ledger, merge_journal};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::journal::{apply_journal, flatten_ref, reconcile_ref};
@@ -151,6 +153,7 @@ impl Include {
                     inner.host.base_dir().map(std::path::Path::to_path_buf),
                     inner.host.wasm_loader().cloned(),
                     inner.host.components().clone(),
+                    inner.engine.env_snapshot(),
                 )
             };
             let (
@@ -161,6 +164,7 @@ impl Include {
                 base_dir,
                 wasm_loader,
                 components,
+                env_snapshot,
             ) = snapshot;
 
             let owned_candidate_tree: Option<Vec<ConfigValue>> = if next_overlay_patches.is_empty()
@@ -191,7 +195,15 @@ impl Include {
             let candidate_slice = owned_candidate_tree
                 .as_deref()
                 .unwrap_or(base_items.as_slice());
-            let candidate_actions = cordis_spec::diff_group(&prev_effective_tree, candidate_slice);
+            let (interpolated_candidate, issues) =
+                interpolate_env_items(candidate_slice, env_snapshot.as_ref(), &[]);
+            if !issues.is_empty() {
+                return Err(IncludeError::from(LoadReconcileError::EnvInterpolation(
+                    issues,
+                )));
+            }
+            let candidate_actions =
+                cordis_spec::diff_group(&prev_effective_tree, &interpolated_candidate);
             let batch = prevalidate_wasm_actions_async(
                 &candidate_actions,
                 base_dir.as_deref(),
@@ -216,14 +228,18 @@ impl Include {
                 return Ok(());
             }
 
-            if base_valid {
+            let prev_engine_patches = if base_valid {
+                let prev = inner.engine.patches().to_vec();
                 let mut combined_patches = Vec::with_capacity(
                     next_overlay_patches.len() + inner.programmatic_patches.len(),
                 );
                 combined_patches.extend(next_overlay_patches.iter().cloned());
                 combined_patches.extend(inner.programmatic_patches.iter().cloned());
                 inner.engine.set_patches(combined_patches);
-            }
+                Some(prev)
+            } else {
+                None
+            };
 
             let IncludeInner {
                 engine,
@@ -247,7 +263,15 @@ impl Include {
             let res = engine.load_parsed_and_reconcile(&content, base_doc, base_offsets, host);
             #[cfg(not(target_arch = "wasm32"))]
             host.clear_prevalidated_wasm_batch();
-            let res = res?;
+            let res = match res {
+                Ok(res) => res,
+                Err(err) => {
+                    if let Some(prev) = prev_engine_patches {
+                        engine.set_patches(prev);
+                    }
+                    return Err(err.into());
+                }
+            };
             active_tree.rebuild(res.effective_tree);
             *cached_content = Some(content);
             *cached_base_digest = Some(base_digest);
@@ -307,6 +331,7 @@ impl Include {
         let journal_warnings =
             apply_journal_with_ledger(&mut next_tree, inner.engine.journal_mut(), |_, _| true)?;
         inner.warnings.extend(journal_warnings);
+        let next_tree = inner.engine.interpolate_tree(&next_tree)?;
         let prev_tree = inner.host.group().config();
         let actions = cordis_spec::diff_group(&prev_tree, &next_tree);
         if !actions.is_empty()

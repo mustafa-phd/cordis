@@ -216,3 +216,81 @@ fn deeply_nested_array_returns_depth_limit_issue_without_stack_overflow() {
     );
     assert_eq!(resp.issues[0].path[0], PathSegment::Key("cfg".into()));
 }
+
+#[test]
+fn interpolate_env_map_matches_btree_interpolation_semantics() {
+    let btree_env: BTreeMap<String, String> = BTreeMap::from([
+        ("HOST".into(), "api.internal".into()),
+        ("PORT".into(), "8443".into()),
+        ("EMPTY".into(), String::new()),
+        ("TOP_SECRET".into(), "super-secret-value-999".into()),
+    ]);
+    let hash_env: std::collections::HashMap<String, String> = btree_env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let config = ConfigValue::object(vec![
+        ("plain".into(), ConfigValue::String("no-dollar-here".into())),
+        (
+            "url".into(),
+            ConfigValue::String("https://${HOST}:${PORT:-443}/v1".into()),
+        ),
+        (
+            "fallback".into(),
+            ConfigValue::String("${EMPTY:-default-port}".into()),
+        ),
+        (
+            "escaped".into(),
+            ConfigValue::String("$${LITERAL_VAR}".into()),
+        ),
+        (
+            "raw".into(),
+            ConfigValue::RawValue(Box::new(ConfigValue::String("${MISSING_RAW}".into()))),
+        ),
+        ("expr".into(), ConfigValue::JsExpr("${MISSING_JS}".into())),
+        (
+            "missing_req".into(),
+            ConfigValue::String("${REQ_TOKEN:?token is required}".into()),
+        ),
+    ]);
+
+    let base_path = [PathSegment::Key("root".into())];
+    let btree_resp = interpolate_env(&config, &btree_env, &base_path);
+    let hash_resp = cordis_include::interpolate_env_map(&config, &hash_env, &base_path);
+
+    assert_eq!(hash_resp, btree_resp);
+    assert_eq!(
+        hash_resp.value.get("plain"),
+        Some(&ConfigValue::String("no-dollar-here".into()))
+    );
+    assert_eq!(
+        hash_resp.value.get("url"),
+        Some(&ConfigValue::String("https://api.internal:8443/v1".into()))
+    );
+    assert_eq!(
+        hash_resp.value.get("fallback"),
+        Some(&ConfigValue::String("default-port".into()))
+    );
+    assert_eq!(
+        hash_resp.value.get("escaped"),
+        Some(&ConfigValue::String("${LITERAL_VAR}".into()))
+    );
+    assert_eq!(
+        hash_resp.value.get("raw"),
+        Some(&ConfigValue::RawValue(Box::new(ConfigValue::String(
+            "${MISSING_RAW}".into()
+        ))))
+    );
+    assert_eq!(
+        hash_resp.value.get("expr"),
+        Some(&ConfigValue::JsExpr("${MISSING_JS}".into()))
+    );
+    assert_eq!(hash_resp.issues.len(), 1);
+    assert_eq!(hash_resp.issues[0].key, "REQ_TOKEN");
+    assert!(
+        !hash_resp.issues[0]
+            .message
+            .contains("super-secret-value-999")
+    );
+}

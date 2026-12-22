@@ -39,7 +39,8 @@ pub use host::{
     validate_decl_wasm_config,
 };
 pub use interpolate::{
-    InterpolateEnvResponse, InterpolationIssue, MAX_INTERPOLATION_DEPTH, interpolate_env,
+    EnvLookup, InterpolateEnvResponse, InterpolationIssue, MAX_INTERPOLATION_DEPTH,
+    interpolate_env, interpolate_env_map, interpolate_env_with,
 };
 pub use journal::{
     ChangeValue, Conflict, FlatEntry, FlatEntryRef, Journal, JournalEntries, JournalEntriesIter,
