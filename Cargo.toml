@@ -35,7 +35,6 @@ panic = "unwind"
 blake3 = { version = "1.8.9", default-features = false }
 brotli = { version = "9", default-features = false, features = ["std"] }
 bytes = "1"
-cargo-lock = { version = "11.1.0", default-features = false }
 cordis-package-sdk = { path = "examples/cordis-package-sdk", default-features = false }
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"] }
 flate2 = "1.1"

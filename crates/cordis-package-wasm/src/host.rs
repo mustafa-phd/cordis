@@ -1,25 +1,23 @@
 use crate::abi::{
-    AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, ConflictPolicy, EnvGetRequest,
-    EnvGetResponse, EnvListResponse, FsWatchEvent, FsWatchEventKind, GetNamedTimerResponse,
-    GetPackageRequest, GetPackageResponse, HttpRequestEnvelope, HttpResponseEnvelope,
-    HttpRpcRequest, HttpRpcResponse, KvCompareAndSwapRequest, KvCompareAndSwapResponse,
-    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest,
-    KvGetResponse, KvGetWithVersionRequest, KvGetWithVersionResponse, KvIncrementRequest,
-    KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse,
-    KvSetRequest, KvSetWithTtlRequest, ListNamedTimersResponse, ListPackagesResponse, LogRpcLevel,
-    LogRpcRequest, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PackageInfo,
-    PauseNamedTimerResponse, RegisterHeadHookRequest, RegisterHeadHookResponse,
-    RegisterRouteRequest, RegisterRouteResponse, RegisterSlotProviderRequest,
-    RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
-    RenderTemplateRequest, RenderTemplateResponse, ResolvePackageRequest, ResolvePackageResponse,
+    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, EnvGetRequest, EnvGetResponse,
+    EnvListResponse, FsWatchEvent, FsWatchEventKind, GetNamedTimerResponse, HttpRequestEnvelope,
+    HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, KvCompareAndSwapRequest,
+    KvCompareAndSwapResponse, KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse,
+    KvGetRequest, KvGetResponse, KvGetWithVersionRequest, KvGetWithVersionResponse,
+    KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
+    KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, ListNamedTimersResponse, LogRpcLevel,
+    LogRpcRequest, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
+    RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse,
+    RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest,
+    RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse,
     ResumeNamedTimerResponse, SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
-    SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
-    ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
-    SlotProviderSource, SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest,
-    UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse,
-    UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, VariableGetRequest,
-    VariableGetResponse, VariableListKeysResponse, WasmConfigEntry, WasmConfigField,
-    WasmConfigValue, WasmEventEnvelope, WasmPluginAbiVersion, decode_postcard, encode_postcard,
+    SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, ScheduleCronRequest,
+    ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, SlotProviderSource,
+    SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest, UnregisterHeadHookResponse,
+    UnregisterRouteRequest, UnregisterRouteResponse, UnregisterSlotProviderRequest,
+    UnregisterSlotProviderResponse, VariableGetRequest, VariableGetResponse,
+    VariableListKeysResponse, WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmEventEnvelope,
+    WasmPluginAbiVersion, decode_postcard, encode_postcard,
 };
 #[cfg(feature = "ssr-bridge")]
 use crate::bridges::SsrBridge;
@@ -96,7 +94,6 @@ pub(crate) mod v2 {
                 "cordis:plugin/env@0.2.0": super::cordis::plugin::env,
                 "cordis:plugin/server@0.2.0": super::cordis::plugin::server,
                 "cordis:plugin/ssr@0.2.0": super::cordis::plugin::ssr,
-                "cordis:plugin/package-manager@0.2.0": super::cordis::plugin::package_manager,
                 "cordis:plugin/kv@0.2.0": super::cordis::plugin::kv,
                 "cordis:plugin/variables@0.2.0": super::cordis::plugin::variables,
             },
@@ -2330,25 +2327,6 @@ pub(crate) struct TypedEnvBridge {
     pub(crate) list: CallerNullaryFn<Vec<String>>,
 }
 
-#[cfg(feature = "package-manager-bridge")]
-type AsyncNullaryFn<R> =
-    Arc<dyn Fn() -> BoxFuture<'static, Result<R, String>> + Send + Sync + 'static>;
-#[cfg(feature = "package-manager-bridge")]
-type AsyncUnaryFn<A, R> =
-    Arc<dyn Fn(A) -> BoxFuture<'static, Result<R, String>> + Send + Sync + 'static>;
-#[cfg(feature = "package-manager-bridge")]
-type AsyncBinaryFn<A, B, R> =
-    Arc<dyn Fn(A, B) -> BoxFuture<'static, Result<R, String>> + Send + Sync + 'static>;
-
-#[cfg(feature = "package-manager-bridge")]
-#[derive(Clone)]
-pub(crate) struct TypedPackageManagerBridge {
-    pub(crate) get: AsyncUnaryFn<String, Option<PackageInfo>>,
-    pub(crate) list: AsyncNullaryFn<Vec<PackageInfo>>,
-    pub(crate) resolve: AsyncBinaryFn<String, Option<String>, Option<String>>,
-    pub(crate) agent: AsyncNullaryFn<AgentInfoResponse>,
-}
-
 #[derive(Clone)]
 pub(crate) enum TypedBridge {
     Http(TypedHttpHandler),
@@ -2360,8 +2338,6 @@ pub(crate) enum TypedBridge {
     #[cfg(feature = "ssr-bridge")]
     Ssr(SsrBridge),
     Timer(crate::bridges::TimerBridgeCore),
-    #[cfg(feature = "package-manager-bridge")]
-    PackageManager(TypedPackageManagerBridge),
 }
 
 #[derive(Clone)]
@@ -2497,32 +2473,6 @@ impl WasmRpcService {
 
     pub(crate) fn with_typed_timer(mut self, core: crate::bridges::TimerBridgeCore) -> Self {
         self.typed_bridge = Some(TypedBridge::Timer(core));
-        self
-    }
-
-    #[cfg(feature = "package-manager-bridge")]
-    pub(crate) fn with_typed_package_manager(
-        mut self,
-        get: impl Fn(String) -> BoxFuture<'static, Result<Option<PackageInfo>, String>>
-        + Send
-        + Sync
-        + 'static,
-        list: impl Fn() -> BoxFuture<'static, Result<Vec<PackageInfo>, String>> + Send + Sync + 'static,
-        resolve: impl Fn(String, Option<String>) -> BoxFuture<'static, Result<Option<String>, String>>
-        + Send
-        + Sync
-        + 'static,
-        agent: impl Fn() -> BoxFuture<'static, Result<AgentInfoResponse, String>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.typed_bridge = Some(TypedBridge::PackageManager(TypedPackageManagerBridge {
-            get: Arc::new(get),
-            list: Arc::new(list),
-            resolve: Arc::new(resolve),
-            agent: Arc::new(agent),
-        }));
         self
     }
 
@@ -3469,16 +3419,6 @@ pub(crate) fn to_wit_watch_event(event: &FsWatchEvent) -> wit_v2::fs::WatchEvent
     }
 }
 
-fn to_wit_package_info(p: PackageInfo) -> wit_v2::package_manager::PackageInfo {
-    wit_v2::package_manager::PackageInfo {
-        name: p.name,
-        version: p.version,
-        resolution: p.resolution,
-        local: p.local,
-        realpath: p.realpath,
-    }
-}
-
 fn estimate_string_list_bytes(items: &[String]) -> usize {
     items
         .iter()
@@ -3494,16 +3434,6 @@ fn estimate_named_timer_info_bytes(info: &NamedTimerInfo) -> usize {
         .len()
         .saturating_add(kind_bytes)
         .saturating_add(32)
-}
-
-#[cfg(feature = "package-manager-bridge")]
-fn estimate_package_info_bytes(pkg: &PackageInfo) -> usize {
-    pkg.name
-        .len()
-        .saturating_add(pkg.version.as_deref().map_or(0, str::len))
-        .saturating_add(pkg.resolution.len())
-        .saturating_add(pkg.realpath.len())
-        .saturating_add(1)
 }
 
 #[cfg(feature = "ssr-bridge")]
@@ -4105,97 +4035,6 @@ impl wit_v2::ssr::Host for WasmStoreState {
             )
             .await?;
         Ok(resp.removed)
-    }
-}
-
-impl wit_v2::package_manager::Host for WasmStoreState {
-    async fn get(
-        &mut self,
-        name: String,
-    ) -> Result<Option<wit_v2::package_manager::PackageInfo>, String> {
-        let service = self.check_and_resolve(name.len(), SERVICE_PACKAGE_MANAGER)?;
-        #[cfg(feature = "package-manager-bridge")]
-        if let Some(TypedBridge::PackageManager(b)) = service.typed_bridge() {
-            let pkg = (b.get)(name).await?;
-            if let Some(ref p) = pkg {
-                self.check_payload_size(estimate_package_info_bytes(p))?;
-            }
-            return Ok(pkg.map(to_wit_package_info));
-        }
-        let resp: GetPackageResponse = self
-            .call_resolved_typed_bridge(&service, "get", &GetPackageRequest { name })
-            .await?;
-        Ok(resp.package.map(to_wit_package_info))
-    }
-
-    async fn list_packages(&mut self) -> Result<Vec<wit_v2::package_manager::PackageInfo>, String> {
-        let service = self.resolve_service(SERVICE_PACKAGE_MANAGER)?;
-        #[cfg(feature = "package-manager-bridge")]
-        if let Some(TypedBridge::PackageManager(b)) = service.typed_bridge() {
-            let pkgs = (b.list)().await?;
-            self.check_payload_size(pkgs.iter().fold(0usize, |a, p| {
-                a.saturating_add(estimate_package_info_bytes(p))
-            }))?;
-            return Ok(pkgs.into_iter().map(to_wit_package_info).collect());
-        }
-        let resp: ListPackagesResponse = self
-            .call_resolved_typed_bridge(&service, "list", &())
-            .await?;
-        Ok(resp.packages.into_iter().map(to_wit_package_info).collect())
-    }
-
-    async fn resolve(
-        &mut self,
-        specifier: String,
-        from_dir: Option<String>,
-    ) -> Result<Option<String>, String> {
-        let est = specifier
-            .len()
-            .saturating_add(from_dir.as_ref().map_or(0, String::len));
-        let service = self.check_and_resolve(est, SERVICE_PACKAGE_MANAGER)?;
-        #[cfg(feature = "package-manager-bridge")]
-        if let Some(TypedBridge::PackageManager(b)) = service.typed_bridge() {
-            let r = (b.resolve)(specifier, from_dir).await?;
-            if let Some(ref p) = r {
-                self.check_payload_size(p.len())?;
-            }
-            return Ok(r);
-        }
-        let resp: ResolvePackageResponse = self
-            .call_resolved_typed_bridge(
-                &service,
-                "resolve",
-                &ResolvePackageRequest {
-                    specifier,
-                    from_dir,
-                },
-            )
-            .await?;
-        Ok(resp.resolved_path)
-    }
-
-    async fn agent(&mut self) -> Result<wit_v2::package_manager::AgentInfo, String> {
-        let service = self.resolve_service(SERVICE_PACKAGE_MANAGER)?;
-        #[cfg(feature = "package-manager-bridge")]
-        if let Some(TypedBridge::PackageManager(b)) = service.typed_bridge() {
-            let r = (b.agent)().await?;
-            self.check_payload_size(
-                r.name
-                    .len()
-                    .saturating_add(r.version.as_ref().map_or(0, String::len)),
-            )?;
-            return Ok(wit_v2::package_manager::AgentInfo {
-                name: r.name,
-                version: r.version,
-            });
-        }
-        let resp: AgentInfoResponse = self
-            .call_resolved_typed_bridge(&service, "agent", &())
-            .await?;
-        Ok(wit_v2::package_manager::AgentInfo {
-            name: resp.name,
-            version: resp.version,
-        })
     }
 }
 

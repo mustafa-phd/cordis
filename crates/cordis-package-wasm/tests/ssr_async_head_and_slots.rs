@@ -115,7 +115,6 @@ async fn wasm_guest_head_hook_renders_in_streamed_html5_document_via_render_head
             "cmd:http_get",
             "cmd:ssr_render",
             "ssr:head",
-            "cmd:pm_query",
             "cmd:fs_workflow",
             "cmd:fs_watch",
             "cmd:fs_unwatch",

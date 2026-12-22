@@ -284,7 +284,7 @@ where
     );
 }
 
-#[cfg(any(feature = "server", feature = "package-manager"))]
+#[cfg(feature = "server")]
 fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)
 where
     F: Fn(Context, Arc<ConfigValue>) -> Fut + Send + Sync + 'static,
@@ -456,26 +456,4 @@ pub fn register_builtin_components_with_wasm_loader(
     }
     #[cfg(not(feature = "hmr"))]
     let _ = wasm_loader;
-
-    #[cfg(feature = "package-manager")]
-    {
-        let bd = base_dir;
-        reg_async(map, "@cordisjs/package-manager", move |ctx, _| {
-            let root = bd.clone().unwrap_or_else(|| PathBuf::from("."));
-            async move {
-                let pm = Arc::new(
-                    cordis_package_manager::PackageManager::new(&root, Default::default())
-                        .await
-                        .map_err(|e| ce("@cordisjs/package-manager", e))?,
-                );
-                ctx.provide_named("std:package-manager", Arc::clone(&pm))?;
-                pn(
-                    &ctx,
-                    wasm::SERVICE_PACKAGE_MANAGER,
-                    wasm::package_manager_rpc_service(pm),
-                )?;
-                Ok(EffectOutput::None)
-            }
-        });
-    }
 }

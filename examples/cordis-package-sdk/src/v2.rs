@@ -12,8 +12,7 @@ use crate::{ConfigSchema, String, Vec};
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 pub use crate::wit_v2::cordis::plugin::{
-    env, events, fs, http, kv, logger, package_manager, server, service, ssr, timer, types,
-    variables,
+    env, events, fs, http, kv, logger, server, service, ssr, timer, types, variables,
 };
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
@@ -746,71 +745,6 @@ mod native_stubs {
         }
     }
 
-    pub mod package_manager {
-        use super::{String, Vec};
-
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        pub struct PackageInfo {
-            pub name: String,
-            pub version: Option<String>,
-            pub resolution: String,
-            pub local: bool,
-            pub realpath: String,
-        }
-
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        pub struct AgentInfo {
-            pub name: String,
-            pub version: Option<String>,
-        }
-
-        pub fn get(name: &str) -> Result<Option<PackageInfo>, String> {
-            #[cfg(feature = "runtime")]
-            {
-                crate::host::v2_pm_get(name)
-            }
-            #[cfg(not(feature = "runtime"))]
-            {
-                let _ = name;
-                Err(String::from(super::NO_RUNTIME_ERR))
-            }
-        }
-
-        pub fn list_packages() -> Result<Vec<PackageInfo>, String> {
-            #[cfg(feature = "runtime")]
-            {
-                crate::host::v2_pm_list_packages()
-            }
-            #[cfg(not(feature = "runtime"))]
-            {
-                Err(String::from(super::NO_RUNTIME_ERR))
-            }
-        }
-
-        pub fn resolve(specifier: &str, from_dir: Option<&str>) -> Result<Option<String>, String> {
-            #[cfg(feature = "runtime")]
-            {
-                crate::host::v2_pm_resolve(specifier, from_dir)
-            }
-            #[cfg(not(feature = "runtime"))]
-            {
-                let _ = (specifier, from_dir);
-                Err(String::from(super::NO_RUNTIME_ERR))
-            }
-        }
-
-        pub fn agent() -> Result<AgentInfo, String> {
-            #[cfg(feature = "runtime")]
-            {
-                crate::host::v2_pm_agent()
-            }
-            #[cfg(not(feature = "runtime"))]
-            {
-                Err(String::from(super::NO_RUNTIME_ERR))
-            }
-        }
-    }
-
     pub mod kv {
         use super::{String, Vec};
 
@@ -1022,8 +956,7 @@ mod native_stubs {
 
 #[cfg(not(all(feature = "runtime", target_arch = "wasm32")))]
 pub use native_stubs::{
-    config_schema, env, events, fs, http, kv, logger, package_manager, server, service, ssr, timer,
-    types, variables,
+    config_schema, env, events, fs, http, kv, logger, server, service, ssr, timer, types, variables,
 };
 
 impl types::HttpRequestEnvelope {

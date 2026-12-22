@@ -9,7 +9,7 @@ mod v1 {
 
     use cordis_package_sdk::fs::{self, WatchEvent};
     use cordis_package_sdk::prelude::*;
-    use cordis_package_sdk::services::{http, package_manager, server, ssr};
+    use cordis_package_sdk::services::{http, server, ssr};
 
     thread_local! {
         static WATCH_EVENTS: RefCell<Vec<WatchEvent>> = const { RefCell::new(Vec::new()) };
@@ -35,13 +35,6 @@ mod v1 {
         pub op: String,
         pub path: String,
         pub target: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct PmQueryResponse {
-        pub list: Vec<package_manager::PackageInfo>,
-        pub found: Option<package_manager::PackageInfo>,
-        pub resolved: Option<String>,
     }
 
     fn apply(config: E2eConfig) -> Result<(), String> {
@@ -99,18 +92,6 @@ mod v1 {
                 name: "x-guest-path".to_string(),
                 content: path,
             }])
-        })?;
-
-        on_reply("cmd:pm_query", |pkg_name: String| {
-            let list = package_manager::list().map_err(|err| err.to_string())?;
-            let found = package_manager::get(&pkg_name).map_err(|err| err.to_string())?;
-            let resolved =
-                package_manager::resolve(&pkg_name, None).map_err(|err| err.to_string())?;
-            Ok(PmQueryResponse {
-                list,
-                found,
-                resolved,
-            })
         })?;
 
         on_reply("cmd:fs_workflow", |(): ()| {

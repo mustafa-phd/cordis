@@ -7,9 +7,9 @@ use cordis_fs::memory::MemoryFs;
 use cordis_fs::{Fs, WriteOptions, WriteSource};
 use cordis_package_wasm::{
     HttpRequestEnvelope, KvStore, SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
-    SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
-    ServerRouteRegistry, VariablesStore, WasmConfigEntry, WasmConfigField, WasmConfigValue,
-    WasmFsScope, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
+    SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, ServerRouteRegistry,
+    VariablesStore, WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmFsScope,
+    WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
     WasmPluginObserver, WasmResourceLimits, WasmRpcService, WasmTrustPolicy,
     env_rpc_service_from_map, kv_rpc_service, logger_rpc_service_with_sink, server_rpc_service,
     variables_rpc_service,
@@ -348,7 +348,6 @@ async fn v0_2_0_enforces_capability_denial_and_payload_limits_on_every_interface
         ("cmd:env_get", b"HOME", "env"),
         ("cmd:server_register", b"/denied", "server"),
         ("cmd:ssr_render_template", b"props", "ssr"),
-        ("cmd:pm_get", b"pkg", "package_manager"),
         ("cmd:kv_set", b"val", "kv"),
         ("cmd:variables_get", b"var", "variables"),
         ("cmd:service_call", b"hi", "custom_svc"),
@@ -442,15 +441,6 @@ async fn v0_2_0_enforces_capability_denial_and_payload_limits_on_every_interface
         .unwrap();
     limit_ctx
         .provide_named(
-            SERVICE_PACKAGE_MANAGER,
-            Arc::new(WasmRpcService::new_sync(
-                SERVICE_PACKAGE_MANAGER,
-                |_m, p| Ok(p),
-            )),
-        )
-        .unwrap();
-    limit_ctx
-        .provide_named(
             "custom_svc",
             Arc::new(WasmRpcService::new_sync("custom_svc", |_m, p| Ok(p))),
         )
@@ -463,7 +453,6 @@ async fn v0_2_0_enforces_capability_denial_and_payload_limits_on_every_interface
         SERVICE_ENV,
         SERVICE_SERVER,
         SERVICE_SSR,
-        SERVICE_PACKAGE_MANAGER,
         SERVICE_KV,
         SERVICE_VARIABLES,
         "custom_svc",
@@ -515,7 +504,6 @@ async fn v0_2_0_enforces_capability_denial_and_payload_limits_on_every_interface
         "cmd:env_get",
         "cmd:server_register",
         "cmd:ssr_render_template",
-        "cmd:pm_get",
         "cmd:kv_set",
         "cmd:variables_get",
         "cmd:service_call",
@@ -1080,92 +1068,4 @@ async fn v0_2_0_positive_ssr_bridge_all_six_methods() {
     );
 
     fiber.dispose().await.unwrap();
-}
-
-#[cfg(feature = "package-manager-bridge")]
-#[tokio::test]
-async fn v0_2_0_positive_package_manager_bridge_all_four_methods() {
-    use cordis_package_manager::{
-        InstallState, PackageManager, PackageManagerConfig, PackageState,
-    };
-    use cordis_package_wasm::package_manager_rpc_service;
-
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
-
-    let tmp_ws = std::env::temp_dir().join(format!("cordis-wasm-v2-pm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_ws);
-    let pkg_dir = tmp_ws.join("plugins").join("v2-demo-pkg");
-    std::fs::create_dir_all(&pkg_dir).unwrap();
-
-    let pm = Arc::new(
-        PackageManager::new(&tmp_ws, PackageManagerConfig::default())
-            .await
-            .unwrap(),
-    );
-    let mut state = InstallState::new();
-    state.insert(
-        "plugins/v2-demo-pkg".to_owned(),
-        PackageState {
-            name: "v2-demo-pkg".to_owned(),
-            version: Some("2.4.0".to_owned()),
-            resolution: "v2-demo-pkg@2.4.0".to_owned(),
-            local: true,
-            realpath: pkg_dir
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        },
-    );
-    pm.set_state(state).await;
-
-    let ctx = Context::new();
-    ctx.provide_named(
-        SERVICE_PACKAGE_MANAGER,
-        Arc::new(package_manager_rpc_service(pm)),
-    )
-    .unwrap();
-
-    let loader = WasmPluginLoader::with_defaults()
-        .expect("loader")
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let compiled = loader.compile_file(&v2_path).expect("compile v2");
-    let observer = WasmPluginObserver::new();
-    let comp = loader.into_component_with_observer(
-        compiled,
-        Inject::from([SERVICE_PACKAGE_MANAGER]),
-        Some(observer.clone()),
-    );
-    let fiber = ctx
-        .components()
-        .use_component_with(
-            comp,
-            Arc::new(WasmPluginConfig::empty()),
-            FiberOptions::default(),
-        )
-        .unwrap();
-    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-    let handle = observer.latest_handle().expect("v2 pm handle");
-
-    let pm_out = String::from_utf8(
-        handle
-            .call_event("cmd:pm_workflow", b"v2-demo-pkg".to_vec())
-            .await
-            .expect("v2 pm workflow"),
-    )
-    .unwrap();
-    assert!(
-        pm_out.starts_with("found=v2-demo-pkg@2.4.0;list=v2-demo-pkg;resolved=true;agent="),
-        "unexpected package_manager workflow output: {pm_out}"
-    );
-    let agent_name = pm_out.rsplit("agent=").next().unwrap_or("");
-    assert!(
-        !agent_name.is_empty(),
-        "expected non-empty package manager agent name: {pm_out}"
-    );
-
-    fiber.dispose().await.unwrap();
-    let _ = std::fs::remove_dir_all(&tmp_ws);
 }
