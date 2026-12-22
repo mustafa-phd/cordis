@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use crate::body::{BodyChunk as ServerBodyChunk, BoxChunkStream, NativeIncomingBody};
 use crate::{
     HttpMiddleware, HttpResponseData, HttpRoute, RouteOptions, Server, ServerError,
-    WsAcceptOptions, WsMessage, WsOptionsHandler, WsRoute,
+    WsAcceptOptions, WsMessage, WsOptionsHandler, WsRoute, WsSendError,
 };
 use cordis_core::Context;
 use cordis_http::{
@@ -337,8 +337,18 @@ pub fn register(ctx: &Context, config: ProxyConfig) -> Result<ProxyHandle, Proxy
                 let mut closed = false;
                 while let Some(item) = upstream.recv().await {
                     match item {
-                        Ok(ClientWsMessage::Text(t)) => ds_reader.send_text(t),
-                        Ok(ClientWsMessage::Binary(b)) => ds_reader.send_binary(b),
+                        Ok(ClientWsMessage::Text(t)) => {
+                            if let Err(WsSendError::Closed) = ds_reader.send_text_async(t).await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        Ok(ClientWsMessage::Binary(b)) => {
+                            if let Err(WsSendError::Closed) = ds_reader.send_binary_async(b).await {
+                                closed = true;
+                                break;
+                            }
+                        }
                         Ok(ClientWsMessage::Ping(_)) | Ok(ClientWsMessage::Pong(_)) => {}
                         Ok(ClientWsMessage::Close { code, reason }) => {
                             let safe_code = sanitize_ws_close_code(code);
