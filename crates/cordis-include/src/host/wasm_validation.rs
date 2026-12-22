@@ -6,10 +6,13 @@ use cordis_core::integrity::{Blake3Hash, Blake3Hasher};
 use cordis_core::lock::lock;
 use cordis_package_wasm::{
     WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile,
+    load_wasm_sidecar_manifest,
 };
 use cordis_spec::{ConfigValue, GROUP_NAME, GroupAction, HostError};
 
-use super::manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
+use super::manifest::{
+    resolve_decl_wasm_manifest, resolve_decl_wasm_manifest_with_sidecar, validate_decl_wasm_config,
+};
 use super::types::{
     ComponentMap, decl_name, extract_group_items, is_decl_disabled, is_wasm_specifier, unwrap_raw,
 };
@@ -138,12 +141,23 @@ fn hash_config_value(hasher: &mut Blake3Hasher, value: &ConfigValue) {
 fn validate_manifest_and_config(
     decl: &ConfigValue,
     name: &str,
+    sidecar: Option<(PathBuf, WasmPluginManifest)>,
     wasm_loader: Option<&WasmPluginLoader>,
     wasm_profile: WasmResourceProfile,
 ) -> Result<(Arc<WasmPluginManifest>, bool), HostError> {
-    let manifest = parse_decl_wasm_manifest(decl)
+    let manifest = resolve_decl_wasm_manifest_with_sidecar(decl, sidecar)
         .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
 
+    validate_resolved_manifest_and_config(decl, name, manifest, wasm_loader, wasm_profile)
+}
+
+fn validate_resolved_manifest_and_config(
+    decl: &ConfigValue,
+    name: &str,
+    manifest: WasmPluginManifest,
+    wasm_loader: Option<&WasmPluginLoader>,
+    wasm_profile: WasmResourceProfile,
+) -> Result<(Arc<WasmPluginManifest>, bool), HostError> {
     if let Some(ref schema) = manifest.config_schema {
         validate_decl_wasm_config(name, decl.get("config"), schema)
             .map_err(|err| HostError::new("INVALID_WASM_CONFIG", err.to_string()))?;
@@ -269,8 +283,19 @@ pub async fn prevalidate_wasm_actions_async_with_profile(
                         HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err)
                     }
                 })?;
+        let path_for_sidecar = path.clone();
+        let sidecar =
+            tokio::task::spawn_blocking(move || load_wasm_sidecar_manifest(&path_for_sidecar))
+                .await
+                .map_err(|err| {
+                    HostError::new(
+                        "INVALID_WASM_MANIFEST",
+                        format!("failed to join sidecar manifest loader task: {err}"),
+                    )
+                })?
+                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
         let (manifest, checked_with_loader) =
-            validate_manifest_and_config(decl, &name, wasm_loader, wasm_profile)?;
+            validate_manifest_and_config(decl, &name, sidecar, wasm_loader, wasm_profile)?;
         batch.insert(
             key,
             ValidatedWasmEntry {
@@ -403,8 +428,10 @@ fn validate_decl_tree_sync(
             }
         })?;
 
+    let manifest = resolve_decl_wasm_manifest(decl, &path)
+        .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
     let (manifest, checked_with_loader) =
-        validate_manifest_and_config(decl, &name, wasm_loader, wasm_profile)?;
+        validate_resolved_manifest_and_config(decl, &name, manifest, wasm_loader, wasm_profile)?;
     batch.insert(
         key,
         ValidatedWasmEntry {

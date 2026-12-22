@@ -27,7 +27,8 @@ pub const WASM_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:plugin:v1";
 pub const WASM_SIGNATURE_SIDECAR_EXT: &str = "sig";
 
 const SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:sig-envelope:v1\0";
-const MANIFEST_SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:manifest-sig:v1\0";
+const MANIFEST_SIGNING_PAYLOAD_DOMAIN_V1: &[u8] = b"cordis:wasm:manifest-sig:v1\0";
+const MANIFEST_SIGNING_PAYLOAD_DOMAIN_V2: &[u8] = b"cordis:wasm:manifest-sig:v2\0";
 
 /// Enforcement policy governing whether unsigned `.wasm` plugins are permitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -463,26 +464,24 @@ fn hash_opt_u64(hasher: &mut Blake3Hasher, value: Option<u64>) {
     }
 }
 
-/// Computes the canonical domain-separated BLAKE3 payload signed by ML-DSA-65 for an inline
-/// [`WasmManifestSignature`], binding `key_id`, `artifact_digest`, `manifest.name`, and all
-/// sorted capability and resource limit grants.
-pub fn manifest_signing_payload(
+fn hash_manifest_signing_fields(
+    hasher: &mut Blake3Hasher,
+    domain: &[u8],
     key_id: &Blake3Hash,
     artifact_digest: &Blake3Hash,
     manifest: &WasmPluginManifest,
-) -> Blake3Hash {
-    let mut hasher = Blake3Hasher::new();
+) {
     hasher
-        .update(MANIFEST_SIGNING_PAYLOAD_DOMAIN)
+        .update(domain)
         .update(key_id.as_bytes())
         .update(artifact_digest.as_bytes())
         .update_len_prefixed(manifest.name.as_bytes());
-    hash_sorted_set(&mut hasher, &manifest.inject);
-    hash_sorted_set(&mut hasher, &manifest.allowed_events);
-    hash_sorted_set(&mut hasher, &manifest.allowed_outbound_hosts);
-    hash_sorted_set(&mut hasher, &manifest.allowed_env);
-    hash_sorted_set(&mut hasher, &manifest.allowed_kv_stores);
-    hash_sorted_set(&mut hasher, &manifest.allowed_variables);
+    hash_sorted_set(hasher, &manifest.inject);
+    hash_sorted_set(hasher, &manifest.allowed_events);
+    hash_sorted_set(hasher, &manifest.allowed_outbound_hosts);
+    hash_sorted_set(hasher, &manifest.allowed_env);
+    hash_sorted_set(hasher, &manifest.allowed_kv_stores);
+    hash_sorted_set(hasher, &manifest.allowed_variables);
     match manifest.fs_root.as_deref() {
         Some(root) => {
             hasher.update(&[1u8]).update_len_prefixed(root.as_bytes());
@@ -525,26 +524,26 @@ pub fn manifest_signing_payload(
             epoch_deadline,
         }) => {
             hasher.update(&[1u8]);
-            hash_opt_u64(&mut hasher, max_memory_bytes.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_payload_bytes.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_stdio_line_bytes.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_stdio_buffer_bytes.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_subscriptions.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_event_hops.map(u64::from));
-            hash_opt_u64(&mut hasher, max_routes_per_plugin.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_head_hooks_per_plugin.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_active_timers.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, *min_timer_interval_ms);
-            hash_opt_u64(&mut hasher, event_queue_capacity.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_concurrent_instances.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_table_elements.map(u64::from));
-            hash_opt_u64(&mut hasher, max_instances.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_tables.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, max_memories.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, *init_fuel);
-            hash_opt_u64(&mut hasher, *initial_fuel);
-            hash_opt_u64(&mut hasher, *dispose_fuel);
-            hash_opt_u64(&mut hasher, *epoch_deadline);
+            hash_opt_u64(hasher, max_memory_bytes.map(|v| v as u64));
+            hash_opt_u64(hasher, max_payload_bytes.map(|v| v as u64));
+            hash_opt_u64(hasher, max_stdio_line_bytes.map(|v| v as u64));
+            hash_opt_u64(hasher, max_stdio_buffer_bytes.map(|v| v as u64));
+            hash_opt_u64(hasher, max_subscriptions.map(|v| v as u64));
+            hash_opt_u64(hasher, max_event_hops.map(u64::from));
+            hash_opt_u64(hasher, max_routes_per_plugin.map(|v| v as u64));
+            hash_opt_u64(hasher, max_head_hooks_per_plugin.map(|v| v as u64));
+            hash_opt_u64(hasher, max_active_timers.map(|v| v as u64));
+            hash_opt_u64(hasher, *min_timer_interval_ms);
+            hash_opt_u64(hasher, event_queue_capacity.map(|v| v as u64));
+            hash_opt_u64(hasher, max_concurrent_instances.map(|v| v as u64));
+            hash_opt_u64(hasher, max_table_elements.map(u64::from));
+            hash_opt_u64(hasher, max_instances.map(|v| v as u64));
+            hash_opt_u64(hasher, max_tables.map(|v| v as u64));
+            hash_opt_u64(hasher, max_memories.map(|v| v as u64));
+            hash_opt_u64(hasher, *init_fuel);
+            hash_opt_u64(hasher, *initial_fuel);
+            hash_opt_u64(hasher, *dispose_fuel);
+            hash_opt_u64(hasher, *epoch_deadline);
         }
         None => {
             hasher.update(&[0u8]);
@@ -564,8 +563,8 @@ pub fn manifest_signing_payload(
                 u8::from(wasi.allow_wall_clock),
                 u8::from(wasi.allow_monotonic_clock),
             ]);
-            hash_opt_u64(&mut hasher, wasi.max_stdio_line_bytes.map(|v| v as u64));
-            hash_opt_u64(&mut hasher, wasi.max_stdio_buffer_bytes.map(|v| v as u64));
+            hash_opt_u64(hasher, wasi.max_stdio_line_bytes.map(|v| v as u64));
+            hash_opt_u64(hasher, wasi.max_stdio_buffer_bytes.map(|v| v as u64));
             let mut sorted_env: Vec<(&str, &str)> = wasi
                 .env
                 .iter()
@@ -581,6 +580,58 @@ pub fn manifest_signing_payload(
             hasher.update(&(wasi.args.len() as u64).to_le_bytes());
             for arg in &wasi.args {
                 hasher.update_len_prefixed(arg.as_bytes());
+            }
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+}
+
+fn manifest_signing_payload_v1(
+    key_id: &Blake3Hash,
+    artifact_digest: &Blake3Hash,
+    manifest: &WasmPluginManifest,
+) -> Blake3Hash {
+    let mut hasher = Blake3Hasher::new();
+    hash_manifest_signing_fields(
+        &mut hasher,
+        MANIFEST_SIGNING_PAYLOAD_DOMAIN_V1,
+        key_id,
+        artifact_digest,
+        manifest,
+    );
+    hasher.finalize()
+}
+
+/// Computes the canonical v2 domain-separated BLAKE3 payload signed by ML-DSA-65 for an inline
+/// [`WasmManifestSignature`], binding `key_id`, `artifact_digest`, `manifest.name`, all
+/// sorted capability and resource limit grants, WASI policy, and canonical sorted `config_schema`.
+pub fn manifest_signing_payload(
+    key_id: &Blake3Hash,
+    artifact_digest: &Blake3Hash,
+    manifest: &WasmPluginManifest,
+) -> Blake3Hash {
+    let mut hasher = Blake3Hasher::new();
+    hash_manifest_signing_fields(
+        &mut hasher,
+        MANIFEST_SIGNING_PAYLOAD_DOMAIN_V2,
+        key_id,
+        artifact_digest,
+        manifest,
+    );
+    match manifest.config_schema.as_ref() {
+        Some(schema) => {
+            hasher.update(&[1u8, u8::from(schema.strict)]);
+            let mut sorted_fields: Vec<(&str, &crate::manifest::WasmConfigFieldSchema)> =
+                schema.fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            sorted_fields.sort_unstable_by_key(|(k, _)| *k);
+            hasher.update(&(sorted_fields.len() as u64).to_le_bytes());
+            for (key, field_schema) in sorted_fields {
+                hasher
+                    .update_len_prefixed(key.as_bytes())
+                    .update_len_prefixed(field_schema.field_type.as_str().as_bytes())
+                    .update(&[u8::from(field_schema.required)]);
             }
         }
         None => {
@@ -693,14 +744,19 @@ pub fn verify_manifest_ml_dsa_65_signature_with_digest(
     }
     let sig = MlDsa65Signature::try_from_slice(&manifest_sig.signature)
         .map_err(|err| format!("invalid ML-DSA-65 signature: {err}"))?;
-    let payload = manifest_signing_payload(&key_id, &artifact_digest, manifest);
-    if pk.verify(payload.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
-        Ok(key_id)
-    } else {
-        Err(format!(
-            "ML-DSA-65 signature verification failed for key {key_id}"
-        ))
+    let payload_v2 = manifest_signing_payload(&key_id, &artifact_digest, manifest);
+    if pk.verify(payload_v2.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
+        return Ok(key_id);
     }
+    if manifest.config_schema.is_none() {
+        let payload_v1 = manifest_signing_payload_v1(&key_id, &artifact_digest, manifest);
+        if pk.verify(payload_v1.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
+            return Ok(key_id);
+        }
+    }
+    Err(format!(
+        "ML-DSA-65 signature verification failed for key {key_id}"
+    ))
 }
 
 /// Computes the 32-byte BLAKE3 digest of `data`.

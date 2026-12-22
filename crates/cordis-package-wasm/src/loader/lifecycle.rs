@@ -158,6 +158,7 @@ impl WasmPluginLoader {
             self.fs_scope.clone(),
             self.capabilities.clone(),
             CapabilitySource::Loader,
+            None,
             observer,
         )
     }
@@ -169,6 +170,7 @@ impl WasmPluginLoader {
     ///   and `allowed_variables` are strictly taken from `manifest` (deny-by-default).
     /// - `limits` is clamped against this loader's host-level ceilings.
     /// - `fs_root` (if specified) is confined strictly inside this loader's workspace `WasmFsScope`.
+    /// - `config_schema` (if specified) is enforced before instantiating the component.
     pub fn into_component_with_manifest(
         &self,
         mut compiled: CompiledWasmPlugin,
@@ -180,6 +182,7 @@ impl WasmPluginLoader {
         let wasi_policy = self.resolve_manifest_wasi_policy_with_limits(manifest, &limits)?;
         let fs_scope = self.resolve_manifest_fs_scope(manifest)?;
         let capabilities = WasmCapabilitySet::from_manifest(manifest)?;
+        let manifest_schema = manifest.config_schema.clone().map(Arc::new);
         let inject = manifest.to_inject();
         if !manifest.name.trim().is_empty() {
             compiled.name = manifest.name.clone();
@@ -192,6 +195,7 @@ impl WasmPluginLoader {
             fs_scope,
             capabilities,
             CapabilitySource::Manifest,
+            manifest_schema,
             observer,
         ))
     }
@@ -206,6 +210,7 @@ impl WasmPluginLoader {
         fs_scope: Option<WasmFsScope>,
         capabilities: WasmCapabilitySet,
         capability_source: CapabilitySource,
+        manifest_schema: Option<Arc<WasmConfigSchema>>,
         observer: Option<WasmPluginObserver>,
     ) -> Component {
         let engine = self.engine.clone();
@@ -232,6 +237,7 @@ impl WasmPluginLoader {
             let plugin_name = Arc::clone(&plugin_name);
             let plugin_pre = Arc::clone(&plugin_pre);
             let guest_schema = Arc::clone(&guest_schema);
+            let manifest_schema = manifest_schema.clone();
             let inject_for_exec = inject_for_exec.clone();
             let observer = observer.clone();
 
@@ -269,6 +275,7 @@ impl WasmPluginLoader {
                     plugin_pre,
                     digest: plugin_digest,
                     guest_schema,
+                    manifest_schema,
                     plugin_name: Arc::clone(&plugin_name),
                     ctx: ctx.clone(),
                     inject: inject_for_exec,

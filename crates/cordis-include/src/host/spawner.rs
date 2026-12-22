@@ -14,7 +14,7 @@ use cordis_core::{
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{
     WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,
-    WasmPluginLoader, WasmPluginObserver, WasmResourceProfile,
+    WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, load_wasm_sidecar_manifest,
 };
 use cordis_spec::{ConfigValue, GROUP_NAME};
 
@@ -22,7 +22,9 @@ use super::decl::{
     SpecIsolateState, apply_decl_intercepts, merge_component_inject, parse_decl_inject,
 };
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-use super::manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
+use super::manifest::{
+    resolve_decl_wasm_manifest, resolve_decl_wasm_manifest_with_sidecar, validate_decl_wasm_config,
+};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::types::is_wasm_specifier;
 use super::types::{
@@ -449,7 +451,10 @@ fn spawn_inner_fiber(
             (entry.path, entry.manifest)
         } else {
             let resolved_path = env.wasm.resolve_wasm_path(&name)?;
-            let manifest = Arc::new(parse_decl_wasm_manifest(decl)?);
+            let manifest = Arc::new(
+                resolve_decl_wasm_manifest(decl, &resolved_path)
+                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?,
+            );
             if let Some(ref schema) = manifest.config_schema {
                 validate_decl_wasm_config(&name, decl.get("config"), schema)?;
             }
@@ -497,10 +502,6 @@ fn spawn_inner_fiber(
                 let (manifest, compile_path) = if is_initial {
                     (initial_manifest, resolved_path)
                 } else {
-                    let manifest = Arc::new(parse_decl_wasm_manifest(&current_decl)?);
-                    if let Some(ref schema) = manifest.config_schema {
-                        validate_decl_wasm_config(&specifier, current_decl.get("config"), schema)?;
-                    }
                     let compile_path = if base_dir.is_some() {
                         resolve_confined_wasm_path_async(&specifier, base_dir.as_deref())
                             .await
@@ -510,6 +511,25 @@ fn spawn_inner_fiber(
                     } else {
                         resolved_path
                     };
+                    let path_for_sidecar = compile_path.clone();
+                    let sidecar = tokio::task::spawn_blocking(move || {
+                        load_wasm_sidecar_manifest(&path_for_sidecar)
+                    })
+                    .await
+                    .map_err(|err| {
+                        CoreError::custom(format!(
+                            "INVALID_WASM_MANIFEST: failed to join sidecar manifest loader task: {err}"
+                        ))
+                    })?
+                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+                    let manifest = Arc::new(
+                        resolve_decl_wasm_manifest_with_sidecar(&current_decl, sidecar).map_err(
+                            |err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")),
+                        )?,
+                    );
+                    if let Some(ref schema) = manifest.config_schema {
+                        validate_decl_wasm_config(&specifier, current_decl.get("config"), schema)?;
+                    }
                     (manifest, compile_path)
                 };
 

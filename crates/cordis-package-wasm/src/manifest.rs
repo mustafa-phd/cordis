@@ -235,6 +235,11 @@ impl WasmConfigSchema {
                 .map_err(|err| err.with_context(context()));
         }
         if entries.len() == 1 && entries[0].key.is_empty() {
+            if matches!(entries[0].value, WasmConfigValue::Null) {
+                return self
+                    .validate_config_value(plugin_name, None)
+                    .map_err(|err| err.with_context(context()));
+            }
             return Err(WasmHostError::InvalidManifest(format!(
                 "wasm plugin `{plugin_name}`: config must be an object when `config_schema` is declared, got {}",
                 wasm_config_value_kind(&entries[0].value)
@@ -244,7 +249,20 @@ impl WasmConfigSchema {
 
         let mut by_key: HashMap<&str, &WasmConfigValue> = HashMap::with_capacity(entries.len());
         for entry in entries {
-            by_key.insert(entry.key.as_str(), &entry.value);
+            if entry.key.is_empty() {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "wasm plugin `{plugin_name}`: config must be an object when `config_schema` is declared, got {}",
+                    wasm_config_value_kind(&entry.value)
+                ))
+                .with_context(context()));
+            }
+            if by_key.insert(entry.key.as_str(), &entry.value).is_some() {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "wasm plugin `{plugin_name}`: duplicate config field `{}`",
+                    entry.key
+                ))
+                .with_context(context()));
+            }
         }
 
         for (field, spec) in &self.fields {
@@ -1112,6 +1130,74 @@ pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
 
 /// Constant-time 32-byte digest comparison.
 pub use cordis_core::integrity::constant_time_eq_32;
+
+/// Default binary `postcard` sidecar suffix for `.wasm` plugin manifests
+/// (e.g., `plugin.wasm` -> `plugin.wasm.postcard` or `plugin.manifest.postcard`).
+pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
+
+/// Discovers an adjacent binary `postcard` sidecar manifest for a `.wasm` plugin path.
+///
+/// Checks `<path>.postcard` (e.g. `foo.wasm.postcard`) first, then `<stem>.manifest.postcard`
+/// (e.g. `foo.manifest.postcard`). Never auto-loads JSON sidecars.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find_wasm_sidecar_manifest(wasm_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let is_present_non_dir = |candidate: &std::path::Path| -> bool {
+        candidate.is_file()
+            || std::fs::symlink_metadata(candidate)
+                .map(|meta| !meta.is_dir())
+                .unwrap_or(false)
+    };
+
+    let mut appended = wasm_path.as_os_str().to_os_string();
+    appended.push(".");
+    appended.push(WASM_MANIFEST_SIDECAR_EXT);
+    let direct = std::path::PathBuf::from(appended);
+    if is_present_non_dir(&direct) {
+        return Some(direct);
+    }
+
+    let stem = wasm_path.file_stem()?.to_str()?;
+    let alt = wasm_path.with_file_name(format!("{stem}.manifest.{WASM_MANIFEST_SIDECAR_EXT}"));
+    if is_present_non_dir(&alt) {
+        Some(alt)
+    } else {
+        None
+    }
+}
+
+/// Discovers, decodes, and validates an adjacent binary `postcard` sidecar
+/// [`WasmPluginManifest`] for `wasm_path`.
+///
+/// Returns `Ok(None)` when no sidecar file exists alongside `wasm_path`, and
+/// `Err(WasmHostError::InvalidManifest(_))` if a sidecar exists but cannot be read,
+/// decoded as `postcard`, or validated.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_wasm_sidecar_manifest(
+    wasm_path: &std::path::Path,
+) -> Result<Option<(std::path::PathBuf, WasmPluginManifest)>, WasmHostError> {
+    let Some(sidecar_path) = find_wasm_sidecar_manifest(wasm_path) else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(&sidecar_path).map_err(|err| {
+        WasmHostError::InvalidManifest(format!(
+            "failed to read wasm sidecar manifest {}: {err}",
+            sidecar_path.display()
+        ))
+    })?;
+    let manifest: WasmPluginManifest = decode_postcard(&bytes).map_err(|err| {
+        WasmHostError::InvalidManifest(format!(
+            "failed to decode postcard wasm sidecar manifest {}: {err}",
+            sidecar_path.display()
+        ))
+    })?;
+    manifest.validate().map_err(|err| {
+        WasmHostError::InvalidManifest(format!(
+            "invalid wasm sidecar manifest {}: {err}",
+            sidecar_path.display()
+        ))
+    })?;
+    Ok(Some((sidecar_path, manifest)))
+}
 
 /// Decodes a hexadecimal string into raw bytes (used for signature/key hex fields).
 pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, WasmHostError> {
