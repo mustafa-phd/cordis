@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use cordis_env::{
     EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, MemoryFileReader,
-    load_env_with_config, load_env_with_reader, resolve_env_files,
+    load_env_with_config, load_env_with_reader, resolve_env_files, try_resolve_env_files,
 };
 
 #[test]
@@ -396,4 +396,99 @@ fn missing_default_cascade_files_succeed_cleanly() {
     assert_eq!(loaded.env.get("APP_PORT"), Some("8080"));
     assert!(loaded.file_keys.is_empty());
     assert!(loaded.diagnostics.is_empty());
+}
+
+#[test]
+fn load_env_with_config_rejects_unsafe_env_dir_paths() {
+    let reader = MemoryFileReader::new();
+    for bad_dir in [
+        "../outside",
+        "deploy/../../outside",
+        "/etc",
+        "deploy\\sub",
+        "deploy\0bad",
+    ] {
+        let cfg = EnvConfig {
+            env_dir: Some(bad_dir.into()),
+            ..Default::default()
+        };
+        let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
+        assert!(
+            matches!(err, EnvError::Config(_)),
+            "expected EnvError::Config for env_dir={bad_dir:?}, got: {err:?}"
+        );
+        assert!(try_resolve_env_files(&cfg, &BTreeMap::new()).is_err());
+        assert!(resolve_env_files(&cfg, &BTreeMap::new()).is_empty());
+    }
+}
+
+#[test]
+fn load_env_with_config_rejects_unsafe_env_file_path() {
+    let reader = MemoryFileReader::new();
+    for bad_path in [
+        "../secret.env",
+        "config/../../secret.env",
+        "/etc/passwd",
+        "config\\secret.env",
+        ".env\0bad",
+    ] {
+        let cfg = EnvConfig {
+            env_file_path: vec![bad_path.into()],
+            ..Default::default()
+        };
+        let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
+        assert!(
+            matches!(err, EnvError::Config(_)),
+            "expected EnvError::Config for env_file_path={bad_path:?}, got: {err:?}"
+        );
+        assert!(try_resolve_env_files(&cfg, &BTreeMap::new()).is_err());
+        assert!(resolve_env_files(&cfg, &BTreeMap::new()).is_empty());
+    }
+
+    // resolve_env_files filters out unsafe entries while preserving valid ones.
+    let mixed_cfg = EnvConfig {
+        env_file_path: vec!["config/ok.env".into(), "../escape.env".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_env_files(&mixed_cfg, &BTreeMap::new()),
+        vec!["config/ok.env"]
+    );
+}
+
+#[test]
+fn load_env_with_config_rejects_unsafe_mode_in_config_and_process_env() {
+    let reader = MemoryFileReader::new();
+    for bad_mode in [
+        "../evil",
+        "prod/../../etc",
+        "prod\\evil",
+        "a..b",
+        "prod\0evil",
+    ] {
+        let cfg = EnvConfig {
+            mode: Some(bad_mode.into()),
+            ..Default::default()
+        };
+        let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
+        assert!(
+            matches!(err, EnvError::Config(_)),
+            "expected EnvError::Config for config.mode={bad_mode:?}, got: {err:?}"
+        );
+
+        let mut process_env = BTreeMap::new();
+        process_env.insert("NODE_ENV".into(), bad_mode.into());
+        let env_err =
+            load_env_with_config(&reader, &process_env, &EnvConfig::default()).unwrap_err();
+        assert!(
+            matches!(env_err, EnvError::Config(_)),
+            "expected EnvError::Config for NODE_ENV={bad_mode:?}, got: {env_err:?}"
+        );
+
+        // resolve_env_files filters out mode-specific files when mode is unsafe.
+        assert_eq!(
+            resolve_env_files(&cfg, &BTreeMap::new()),
+            vec!["./.env", "./.env.local"]
+        );
+    }
 }

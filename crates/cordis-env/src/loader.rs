@@ -359,11 +359,15 @@ fn normalize_path(path: &str) -> String {
     path.strip_prefix("./").unwrap_or(path).to_string()
 }
 
+/// Default maximum `.env` file size read by [`FsFileReader`] (1 MiB).
+pub const DEFAULT_MAX_ENV_FILE_BYTES: usize = 1024 * 1024;
+
 /// Native filesystem [`FileReader`] rooted at a base directory.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct FsFileReader {
     base_dir: std::path::PathBuf,
+    max_bytes: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -371,31 +375,121 @@ impl FsFileReader {
     pub fn new(base_dir: impl Into<std::path::PathBuf>) -> Self {
         Self {
             base_dir: base_dir.into(),
+            max_bytes: DEFAULT_MAX_ENV_FILE_BYTES,
         }
+    }
+
+    /// Overrides the maximum number of bytes read from a single `.env` file.
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn map_fs_io_error(full: &std::path::Path, err: std::io::Error) -> EnvError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => EnvError::NotFound(full.display().to_string()),
+        std::io::ErrorKind::PermissionDenied => {
+            EnvError::PermissionDenied(format!("{}: {err}", full.display()))
+        }
+        _ => EnvError::Io(format!("{}: {err}", full.display())),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FileReader for FsFileReader {
     fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-        let full = self.base_dir.join(path);
-        match std::fs::read_to_string(&full) {
-            Ok(content) => Ok(content),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                Err(EnvError::NotFound(full.display().to_string()))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(
-                EnvError::PermissionDenied(format!("{}: {err}", full.display())),
-            ),
-            Err(err) => Err(EnvError::Io(format!("{}: {err}", full.display()))),
+        use std::io::Read;
+
+        if path.as_bytes().contains(&0) {
+            return Err(EnvError::PermissionDenied(format!(
+                "{path}: path contains NUL byte"
+            )));
         }
+
+        let rel = std::path::Path::new(path);
+        if rel.is_absolute()
+            || rel.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(EnvError::PermissionDenied(format!(
+                "{path}: path escapes base directory"
+            )));
+        }
+
+        let full = self.base_dir.join(rel);
+        let canonical_base =
+            std::fs::canonicalize(&self.base_dir).map_err(|err| map_fs_io_error(&full, err))?;
+        let canonical_target =
+            std::fs::canonicalize(&full).map_err(|err| map_fs_io_error(&full, err))?;
+
+        if !canonical_target.starts_with(&canonical_base) {
+            return Err(EnvError::PermissionDenied(format!(
+                "{}: path escapes base directory",
+                full.display()
+            )));
+        }
+
+        // Check metadata before opening to avoid blocking indefinitely on FIFOs.
+        let pre_metadata =
+            std::fs::metadata(&canonical_target).map_err(|err| map_fs_io_error(&full, err))?;
+        if !pre_metadata.is_file() {
+            return Err(EnvError::Io(format!(
+                "{}: not a regular file",
+                full.display()
+            )));
+        }
+
+        let file =
+            std::fs::File::open(&canonical_target).map_err(|err| map_fs_io_error(&full, err))?;
+        let metadata = file.metadata().map_err(|err| map_fs_io_error(&full, err))?;
+        if !metadata.is_file() {
+            return Err(EnvError::Io(format!(
+                "{}: not a regular file",
+                full.display()
+            )));
+        }
+
+        let limit = self.max_bytes.saturating_add(1) as u64;
+        let mut buf = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut buf)
+            .map_err(|err| map_fs_io_error(&full, err))?;
+
+        if buf.len() > self.max_bytes {
+            return Err(EnvError::Io(format!(
+                "{}: file exceeds maximum allowed size of {} bytes",
+                full.display(),
+                self.max_bytes
+            )));
+        }
+
+        String::from_utf8(buf).map_err(|err| EnvError::Io(format!("{}: {err}", full.display())))
     }
 }
 
 /// Wrapper for sensitive string values that redacts `Debug` and `Display` output as `[REDACTED]`.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct SecretString(String);
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        let cap = bytes.capacity();
+        bytes.resize(cap, 0);
+        let _ = std::hint::black_box(bytes.as_slice());
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 impl SecretString {
     /// Wraps a secret string value.
@@ -644,48 +738,92 @@ pub fn is_sensitive_key(key: &str) -> bool {
     MARKERS.iter().any(|marker| upper.contains(marker))
 }
 
-fn format_dir_prefix(env_dir: Option<&str>) -> String {
+fn validate_relative_path(raw: &str, field: &str) -> Result<(), EnvError> {
+    let bytes = raw.as_bytes();
+    if bytes.contains(&0) {
+        return Err(EnvError::Config(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    if bytes.contains(&b'\\') {
+        return Err(EnvError::Config(format!(
+            "{field} must not contain backslashes"
+        )));
+    }
+    if raw.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return Err(EnvError::Config(format!("{field} must be a relative path")));
+    }
+    if raw.split('/').any(|segment| segment == "..") {
+        return Err(EnvError::Config(format!(
+            "{field} must not contain '..' components"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mode(mode: &str) -> Result<(), EnvError> {
+    let bytes = mode.as_bytes();
+    if bytes.iter().any(|&b| b == 0 || b == b'/' || b == b'\\')
+        || bytes.windows(2).any(|w| w == b"..")
+    {
+        return Err(EnvError::Config(format!(
+            "invalid mode {mode:?}: must not contain '/', '\\\\', '..', or NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn format_dir_prefix(env_dir: Option<&str>) -> Result<String, EnvError> {
     let Some(raw) = env_dir else {
-        return "./".to_string();
+        return Ok("./".to_string());
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
-        return "./".to_string();
+        return Ok("./".to_string());
     }
-    let without_trailing = trimmed.trim_end_matches(['/', '\\']);
+    validate_relative_path(trimmed, "env_dir")?;
+    let without_trailing = trimmed.trim_end_matches('/');
     if without_trailing.is_empty() {
-        return "/".to_string();
+        return Err(EnvError::Config(
+            "env_dir must be a relative path".to_string(),
+        ));
     }
-    format!("{without_trailing}/")
+    Ok(format!("{without_trailing}/"))
 }
 
-fn join_env_path(prefix: &str, file_path: &str) -> String {
-    if file_path.starts_with('/')
-        || file_path.starts_with("./")
-        || file_path.starts_with("../")
-        || prefix == "./"
-    {
-        file_path.to_string()
+fn join_env_path(prefix: &str, file_path: &str) -> Result<String, EnvError> {
+    validate_relative_path(prefix, "env_dir")?;
+    validate_relative_path(file_path, "env_file_path")?;
+    if file_path.starts_with("./") || prefix == "./" {
+        Ok(file_path.to_string())
     } else {
-        format!("{prefix}{file_path}")
+        Ok(format!("{prefix}{file_path}"))
     }
 }
 
-/// Resolves the ordered list of candidate `.env` file paths (low to high priority)
+/// Validates and resolves the ordered list of candidate `.env` file paths (low to high priority)
 /// according to `config` (`mode`, `env_dir`, `env_file_path`) and `process_env`.
-pub fn resolve_env_files(
+///
+/// Returns [`EnvError::Config`] when `env_dir`, any `env_file_path` entry, or the active `mode`
+/// contains unsafe path components (absolute paths, backslashes, `..`, or NUL bytes).
+pub fn try_resolve_env_files(
     config: &EnvConfig,
     process_env: &BTreeMap<String, String>,
-) -> Vec<String> {
-    let prefix = format_dir_prefix(config.env_dir.as_deref());
+) -> Result<Vec<String>, EnvError> {
+    let prefix = format_dir_prefix(config.env_dir.as_deref())?;
 
     if !config.env_file_path.is_empty() {
-        return config
-            .env_file_path
-            .iter()
-            .filter(|p| !p.trim().is_empty())
-            .map(|p| join_env_path(&prefix, p.trim()))
-            .collect();
+        let mut resolved = Vec::with_capacity(config.env_file_path.len());
+        for raw in &config.env_file_path {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            resolved.push(join_env_path(&prefix, trimmed)?);
+        }
+        return Ok(resolved);
     }
 
     let mode = config
@@ -695,13 +833,56 @@ pub fn resolve_env_files(
         .filter(|m| !m.is_empty())
         .or_else(|| process_env.get("NODE_ENV").map(String::as_str))
         .unwrap_or("development");
+    validate_mode(mode)?;
 
-    vec![
+    Ok(vec![
         format!("{prefix}.env"),
         format!("{prefix}.env.local"),
         format!("{prefix}.env.{mode}"),
         format!("{prefix}.env.{mode}.local"),
-    ]
+    ])
+}
+
+/// Resolves the ordered list of candidate `.env` file paths (low to high priority)
+/// according to `config` (`mode`, `env_dir`, `env_file_path`) and `process_env`.
+///
+/// Unsafe `env_dir`, `env_file_path`, and `mode` values are filtered out to preserve wire
+/// compatibility. Callers that need explicit validation errors should use
+/// [`try_resolve_env_files`].
+pub fn resolve_env_files(
+    config: &EnvConfig,
+    process_env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let Ok(prefix) = format_dir_prefix(config.env_dir.as_deref()) else {
+        return Vec::new();
+    };
+
+    if !config.env_file_path.is_empty() {
+        return config
+            .env_file_path
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| join_env_path(&prefix, p).ok())
+            .collect();
+    }
+
+    let mut files = vec![format!("{prefix}.env"), format!("{prefix}.env.local")];
+
+    let mode = config
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| process_env.get("NODE_ENV").map(String::as_str))
+        .unwrap_or("development");
+
+    if validate_mode(mode).is_ok() {
+        files.push(format!("{prefix}.env.{mode}"));
+        files.push(format!("{prefix}.env.{mode}.local"));
+    }
+
+    files
 }
 
 pub(crate) fn parse_bool(raw: &str) -> Option<bool> {
@@ -929,7 +1110,7 @@ pub fn load_env_with_config(
     config: &EnvConfig,
 ) -> Result<LoadedEnv, EnvError> {
     let explicit_files = !config.env_file_path.is_empty();
-    let files = resolve_env_files(config, process_env);
+    let files = try_resolve_env_files(config, process_env)?;
     if explicit_files && files.is_empty() {
         return Err(EnvError::Config(
             "env_file_path must contain at least one non-empty file path".to_string(),
