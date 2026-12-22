@@ -1,7 +1,7 @@
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -39,6 +39,45 @@ impl<A> Drop for WorkerExitGuard<A> {
     }
 }
 
+fn dispose_inner<A>(inner: &Mutex<ScheduledInner<A>>, disposed: &AtomicBool, notify: &Notify) {
+    let (subscription, dropped_args) = {
+        let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.disposed = true;
+        disposed.store(true, Ordering::Release);
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.pending_deadline = None;
+        (guard.subscription.take(), guard.pending_args.take())
+    };
+    notify.notify_one();
+    drop(subscription);
+    drop(dropped_args);
+}
+
+struct ScheduledDropGuard<A: Send + 'static> {
+    inner: Arc<Mutex<ScheduledInner<A>>>,
+    disposed: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl<A: Send + 'static> Drop for ScheduledDropGuard<A> {
+    fn drop(&mut self) {
+        dispose_inner(&self.inner, &self.disposed, &self.notify);
+    }
+}
+
+#[doc(hidden)]
+pub struct ScheduledWorkerProbe<A> {
+    inner: Weak<Mutex<ScheduledInner<A>>>,
+}
+
+impl<A> ScheduledWorkerProbe<A> {
+    pub fn is_worker_started(&self) -> bool {
+        self.inner
+            .upgrade()
+            .is_some_and(|inner| lock(&inner).worker_started)
+    }
+}
+
 /// Throttled or debounced callable handle with automatic fiber cleanup and manual `dispose()`.
 pub struct Scheduled<A: Send + 'static> {
     scope: TimerScope,
@@ -47,6 +86,7 @@ pub struct Scheduled<A: Send + 'static> {
     pub(crate) inner: Arc<Mutex<ScheduledInner<A>>>,
     disposed: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    _drop_guard: Arc<ScheduledDropGuard<A>>,
 }
 
 impl<A: Send + 'static> Clone for Scheduled<A> {
@@ -58,6 +98,7 @@ impl<A: Send + 'static> Clone for Scheduled<A> {
             inner: Arc::clone(&self.inner),
             disposed: Arc::clone(&self.disposed),
             notify: Arc::clone(&self.notify),
+            _drop_guard: Arc::clone(&self._drop_guard),
         }
     }
 }
@@ -66,6 +107,13 @@ impl<A: Send + 'static> Scheduled<A> {
     #[doc(hidden)]
     pub fn is_worker_started(&self) -> bool {
         lock(&self.inner).worker_started
+    }
+
+    #[doc(hidden)]
+    pub fn worker_probe(&self) -> ScheduledWorkerProbe<A> {
+        ScheduledWorkerProbe {
+            inner: Arc::downgrade(&self.inner),
+        }
     }
 
     pub(crate) fn new_throttle(
@@ -134,6 +182,12 @@ impl<A: Send + 'static> Scheduled<A> {
         };
         drop(drop_sub);
 
+        let drop_guard = Arc::new(ScheduledDropGuard {
+            inner: Arc::clone(&inner),
+            disposed: Arc::clone(&disposed),
+            notify: Arc::clone(&notify),
+        });
+
         Self {
             scope,
             kind,
@@ -141,6 +195,7 @@ impl<A: Send + 'static> Scheduled<A> {
             inner,
             disposed,
             notify,
+            _drop_guard: drop_guard,
         }
     }
 
@@ -233,10 +288,12 @@ impl<A: Send + 'static> Scheduled<A> {
         let notify = Arc::clone(&self.notify);
         let callback = Arc::clone(&self.callback);
 
+        let exit_guard = WorkerExitGuard {
+            inner: Arc::clone(&inner),
+        };
+
         tokio::spawn(async move {
-            let _exit_guard = WorkerExitGuard {
-                inner: Arc::clone(&inner),
-            };
+            let _exit_guard = exit_guard;
             let mut sleep = pin!(tokio::time::sleep_until(Instant::now()));
 
             loop {
@@ -303,16 +360,6 @@ impl<A: Send + 'static> Scheduled<A> {
 
     /// Cancels any pending invocation and prevents future invocations.
     pub fn dispose(&self) {
-        let (subscription, dropped_args) = {
-            let mut guard = lock(&self.inner);
-            guard.disposed = true;
-            self.disposed.store(true, Ordering::Release);
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.pending_deadline = None;
-            (guard.subscription.take(), guard.pending_args.take())
-        };
-        self.notify.notify_one();
-        drop(subscription);
-        drop(dropped_args);
+        dispose_inner(&self.inner, &self.disposed, &self.notify);
     }
 }

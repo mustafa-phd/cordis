@@ -55,7 +55,10 @@ pub use service::{TimerHandle, TimerService};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod __internal {
-    pub use crate::interval::{IntervalState, StreamDone, TickerDropGuard};
+    pub use crate::interval::{
+        IntervalProbe, IntervalState, StreamDone, TickerDropGuard, WaiterQueue, WaiterToken,
+    };
+    pub use crate::scheduled::ScheduledWorkerProbe;
     pub use crate::scope::TimerSubscription;
     pub use crate::service::{
         InFlightGuard, WALL_CLOCK_RESYNC_THRESHOLD_MS, normalize_interval_delay,
