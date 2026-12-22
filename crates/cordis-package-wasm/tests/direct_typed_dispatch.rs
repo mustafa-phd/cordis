@@ -547,7 +547,6 @@ async fn wasm_http_bridge_typed_route_dispatch_for_v2_and_v1_and_slot() {
             "cmd:http_get",
             "cmd:ssr_render",
             "ssr:head",
-            "cmd:pm_query",
             "cmd:fs_workflow",
             "cmd:fs_watch",
             "cmd:fs_unwatch",

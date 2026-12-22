@@ -362,27 +362,6 @@ interface ssr {
     unregister-slot-provider: func(slot-id: u64) -> result<bool, string>;
 }
 
-/// Typed read-only workspace package manager query service (requires `"package_manager"` in `Inject`).
-interface package-manager {
-    record package-info {
-        name: string,
-        version: option<string>,
-        resolution: string,
-        local: bool,
-        realpath: string,
-    }
-
-    record agent-info {
-        name: string,
-        version: option<string>,
-    }
-
-    get: func(name: string) -> result<option<package-info>, string>;
-    list-packages: func() -> result<list<package-info>, string>;
-    resolve: func(specifier: string, from-dir: option<string>) -> result<option<string>, string>;
-    agent: func() -> result<agent-info, string>;
-}
-
 /// Typed capability-scoped key-value storage service (requires `"kv"` in `Inject`).
 interface kv {
     record versioned-value {
@@ -502,7 +481,6 @@ world plugin {
     import env;
     import server;
     import ssr;
-    import package-manager;
     import kv;
     import variables;
     export lifecycle;

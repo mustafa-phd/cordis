@@ -26,7 +26,7 @@ runtime = [
   "dep:toml",
   "dep:url",
 ]
-full-services = ["server", "http", "timer", "ssr", "template", "hmr", "package-manager"]
+full-services = ["server", "http", "timer", "ssr", "template", "hmr"]
 server = ["dep:cordis-server", "cordis-package-wasm?/ntex"]
 http = ["dep:cordis-http", "cordis-package-wasm?/http-bridge"]
 timer = ["dep:cordis-timer"]
@@ -44,7 +44,6 @@ hmr = [
   "dep:tokio",
   "dep:url",
 ]
-package-manager = ["dep:cordis-package-manager", "cordis-package-wasm?/package-manager-bridge"]
 
 [[bin]]
 name = "cordis"
@@ -65,7 +64,6 @@ serde_json = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
-cordis-package-manager = { path = "../cordis-package-manager", optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-template = { path = "../cordis-template", optional = true }

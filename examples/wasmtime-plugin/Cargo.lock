@@ -506,7 +506,6 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
- "cordis-http",
  "cordis-package-sdk",
  "flate2",
  "futures-util",

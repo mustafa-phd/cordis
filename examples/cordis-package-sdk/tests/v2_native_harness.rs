@@ -4,8 +4,8 @@ use std::thread;
 
 use cordis_package_sdk::testing::TestHarness;
 use cordis_package_sdk::v2::{
-    CordisPluginV2, env, events, fs, http, kv, logger, package_manager, server, service, ssr,
-    timer, types, variables,
+    CordisPluginV2, env, events, fs, http, kv, logger, server, service, ssr, timer, types,
+    variables,
 };
 use cordis_package_sdk::{
     ConfigFieldType, ConfigSchema, Deserialize, Serialize, decode, encode, export_plugin_v2,
@@ -569,38 +569,7 @@ fn v2_all_remaining_capability_modules_round_trip() {
     assert!(ssr::unregister_slot_provider(slot_id).unwrap());
     assert!(harness.ssr_slot_providers().is_empty());
 
-    // 9. package_manager
-    assert!(package_manager::agent().is_err());
-    let pkg = package_manager::PackageInfo {
-        name: String::from("cordis"),
-        version: Some(String::from("0.2.0")),
-        resolution: String::from("workspace:*"),
-        local: true,
-        realpath: String::from("/workspace/packages/cordis"),
-    };
-    harness
-        .seed_package(pkg.clone())
-        .seed_package_resolution(
-            "cordis",
-            Some("/workspace"),
-            "/workspace/packages/cordis/index.js",
-        )
-        .seed_package_agent(package_manager::AgentInfo {
-            name: String::from("yarn"),
-            version: Some(String::from("4.5.0")),
-        });
-    assert_eq!(package_manager::get("cordis").unwrap(), Some(pkg.clone()));
-    assert_eq!(package_manager::get("absent").unwrap(), None);
-    assert_eq!(package_manager::list_packages().unwrap(), vec![pkg]);
-    assert_eq!(
-        package_manager::resolve("cordis", Some("/workspace")).unwrap(),
-        Some(String::from("/workspace/packages/cordis/index.js"))
-    );
-    let agent = package_manager::agent().unwrap();
-    assert_eq!(agent.name, "yarn");
-    assert_eq!(agent.version.as_deref(), Some("4.5.0"));
-
-    // 10. service (postcard binary framing via TestHarness)
+    // 9. service (postcard binary framing via TestHarness)
     assert!(!service::has_service("custom_svc"));
     harness.mock_service_typed::<CustomServiceReq, CustomServiceRes, _>(
         "custom_svc",

@@ -410,6 +410,7 @@ impl NativeRuntime {
             patches,
             watch: config.watch,
             env: Some(Arc::new(ienv)),
+            ..Default::default()
         };
         let include = Include::start_with_wasm_loader(
             ctx.clone(),

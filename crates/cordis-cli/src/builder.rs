@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use cordis_core::integrity::MlDsa65SecretKey;
 use cordis_fs::{Fs, GlobMatcher, LocalFs, WatchFilter, WatchOptions};
 use cordis_include::parse_yaml;
-use cordis_package_manager::load_workspace_manifests;
 use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
 use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};
@@ -366,21 +365,81 @@ fn check_no_cargo_config(dir: &Path, lbl: &str, pol: &impl Fn(String) -> BuildEr
     Ok(())
 }
 
-fn load_ws_sync(
-    cdir: &Path,
+fn load_workspace_manifests(
+    root: &Path,
+    parsed: &toml::Value,
+    members: &[String],
     pol: &impl Fn(String) -> BuildError,
-) -> Result<BTreeMap<String, PathBuf>> {
-    let fut = load_workspace_manifests(cdir, 1024 * 1024);
-    let ws = match tokio::runtime::Handle::try_current() {
-        Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
-        Err(_) => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| pol(e.to_string()))?
-            .block_on(fut),
+) -> Result<Vec<PathBuf>> {
+    let matcher =
+        GlobMatcher::try_new(members).map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
+    let excludes: Vec<String> = tget(parsed, "workspace", "exclude")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .map(ToString::to_string)
+        .collect();
+    let ex_m = (!excludes.is_empty())
+        .then(|| GlobMatcher::try_new(&excludes))
+        .transpose()
+        .map_err(|e| pol(format!("invalid workspace exclude glob: {e}")))?;
+    let excluded = |rel: &str| {
+        ex_m.as_ref().is_some_and(|ex| {
+            ex.is_match(rel) || rel.match_indices('/').any(|(i, _)| ex.is_match(&rel[..i]))
+        })
     };
-    ws.map_err(|e| pol(format!("failed to load workspace manifests: {e}")))?
-        .ok_or_else(|| pol("workspace manifest unreadable".into()))
+    let (mut dirs, mut has_glob) = (Vec::new(), false);
+    for raw in members {
+        if raw.contains(['*', '?', '[']) {
+            has_glob = true;
+            continue;
+        }
+        let rel = raw.trim_start_matches("./").trim_end_matches('/');
+        if !excluded(rel) {
+            let p = root.join(raw);
+            if !p.join("Cargo.toml").is_file() {
+                return Err(pol(format!("workspace member `{raw}` missing Cargo.toml")));
+            }
+            dirs.push(p);
+        }
+    }
+    if has_glob {
+        let (mut seen, mut stack) = (HashSet::new(), vec![(String::new(), root.to_path_buf())]);
+        while let Some((rel, dir)) = stack.pop() {
+            let canon = std::fs::canonicalize(&dir)
+                .map_err(|e| pol(format!("workspace dir `{}` unreadable: {e}", dir.display())))?;
+            if !canon.starts_with(root) {
+                return Err(pol(format!(
+                    "workspace member `{}` escapes plugin root",
+                    dir.display()
+                )));
+            }
+            if !seen.insert(canon) {
+                continue;
+            }
+            if !rel.is_empty() && matcher.is_match(&rel) && dir.join("Cargo.toml").is_file() {
+                dirs.push(dir.clone());
+            }
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let Some(name) = e.file_name().to_str().map(ToOwned::to_owned) else {
+                    continue;
+                };
+                if DEFAULT_IGNORED_WATCH_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                let next = if rel.is_empty() {
+                    name
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if !excluded(&next) && e.path().is_dir() {
+                    stack.push((next, e.path()));
+                }
+            }
+        }
+    }
+    Ok(dirs)
 }
 
 /// Fail-closed pre-build gate for Rust plugin sources, reusing `GlobMatcher` and
@@ -462,10 +521,8 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             if !pats.is_empty() {
-                GlobMatcher::try_new(&pats)
-                    .map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
-                for md in load_ws_sync(&cdir, &pol)?.values() {
-                    let c = inside(md, &format!("workspace member `{}`", md.display()))?;
+                for md in load_workspace_manifests(&cdir, &parsed, &pats, &pol)? {
+                    let c = inside(&md, &format!("workspace member `{}`", md.display()))?;
                     if !visited.contains(&c) {
                         queue.push_back(c);
                     }

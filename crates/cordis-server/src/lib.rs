@@ -5,8 +5,6 @@ pub mod body;
 pub mod http;
 pub mod middleware;
 pub mod protocol;
-#[cfg(feature = "proxy")]
-pub mod proxy;
 pub mod route;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
