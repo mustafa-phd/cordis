@@ -264,3 +264,114 @@ fn blocked_header_filter_handles_more_than_16_connection_tokens() {
     }
     assert_eq!(merged.get("x-keep"), Some("kept"));
 }
+
+fn raw_prefix_policy(base_href: &str, decoded_base_href: &str) -> Policy {
+    Policy {
+        target: base_href.to_owned(),
+        target_kind: TargetKind::Prefix {
+            base_href: base_href.to_owned(),
+            decoded_base_href: decoded_base_href.to_owned(),
+        },
+        isolate_origin: false,
+        allow_private_targets: false,
+        header_sources: Default::default(),
+        skip_passthrough: Default::default(),
+    }
+}
+
+#[test]
+fn prefix_policy_enforces_segment_boundaries_without_trailing_slash() {
+    let direct = raw_prefix_policy("https://api.internal/v1", "https://api.internal/v1");
+    let roundtripped = Policy::from_postcard(&direct.to_postcard().unwrap()).unwrap();
+
+    for policy in [&direct, &roundtripped] {
+        for rejected in [
+            "https://api.internal/v12/admin",
+            "https://api.internal/v1-internal",
+            "https://api.internal/v1/%2e%2e/v12/admin",
+            "https://api.internal/v1%2fadmin",
+            "https://api.internal/v1%2Fadmin",
+        ] {
+            let url = Url::parse(rejected).unwrap();
+            assert!(
+                !policy.contains(&url),
+                "expected non-boundary URL to be rejected: {rejected}"
+            );
+        }
+
+        for accepted in [
+            "https://api.internal/v1",
+            "https://api.internal/v1/",
+            "https://api.internal/v1/users/42",
+            "https://api.internal/v1?active=true",
+            "https://api.internal/v1#section",
+        ] {
+            let url = Url::parse(accepted).unwrap();
+            assert!(
+                policy.contains(&url),
+                "expected valid boundary URL to be accepted: {accepted}"
+            );
+        }
+    }
+
+    let origin_direct = raw_prefix_policy("https://api.internal", "https://api.internal");
+    let origin_roundtripped = Policy::from_postcard(&origin_direct.to_postcard().unwrap()).unwrap();
+
+    for policy in [&origin_direct, &origin_roundtripped] {
+        for rejected in [
+            "https://api.internal.evil.com/v1",
+            "https://api.internal:8080/v1",
+            "https://api.internal@evil.com/v1",
+        ] {
+            let url = Url::parse(rejected).unwrap();
+            assert!(
+                !policy.contains(&url),
+                "expected host-suffix URL to be rejected: {rejected}"
+            );
+        }
+
+        for accepted in [
+            "https://api.internal",
+            "https://api.internal/",
+            "https://api.internal/v1",
+            "https://api.internal/?ok=1",
+            "https://api.internal/#top",
+        ] {
+            let url = Url::parse(accepted).unwrap();
+            assert!(
+                policy.contains(&url),
+                "expected origin-matched URL to be accepted: {accepted}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prefix_policy_rejects_empty_prefix_and_preserves_trailing_slash_behavior() {
+    for (base_href, decoded_base_href) in [
+        ("", ""),
+        ("", "https://api.internal/v1"),
+        ("https://api.internal/v1", ""),
+    ] {
+        let direct = raw_prefix_policy(base_href, decoded_base_href);
+        let roundtripped = Policy::from_postcard(&direct.to_postcard().unwrap()).unwrap();
+        let url = Url::parse("https://api.internal/v1/users").unwrap();
+        assert!(
+            !direct.contains(&url),
+            "expected empty prefix ({base_href:?}, {decoded_base_href:?}) to be rejected"
+        );
+        assert!(
+            !roundtripped.contains(&url),
+            "expected deserialized empty prefix ({base_href:?}, {decoded_base_href:?}) to be rejected"
+        );
+    }
+
+    let trailing = Policy::new(&ProxyConfig::new("https://api.internal/v1/")).unwrap();
+    let trailing_roundtripped = Policy::from_postcard(&trailing.to_postcard().unwrap()).unwrap();
+    for policy in [&trailing, &trailing_roundtripped] {
+        assert!(policy.contains(&Url::parse("https://api.internal/v1/").unwrap()));
+        assert!(policy.contains(&Url::parse("https://api.internal/v1/items?id=1").unwrap()));
+        assert!(!policy.contains(&Url::parse("https://api.internal/v1").unwrap()));
+        assert!(!policy.contains(&Url::parse("https://api.internal/v12/admin").unwrap()));
+    }
+}

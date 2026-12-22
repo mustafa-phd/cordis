@@ -118,11 +118,11 @@ impl Policy {
                 base_href,
                 decoded_base_href,
             } => {
-                if !url.as_str().starts_with(base_href) {
+                if !matches_prefix_boundary(url.as_str(), base_href) {
                     return false;
                 }
                 match decode_separator_url(url) {
-                    Some(decoded) => decoded.starts_with(decoded_base_href),
+                    Some(decoded) => matches_prefix_boundary(&decoded, decoded_base_href),
                     None => false,
                 }
             }
@@ -206,6 +206,19 @@ pub fn replace_encoded_separators(pathname: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn matches_prefix_boundary(candidate: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let Some(rest) = candidate.strip_prefix(prefix) else {
+        return false;
+    };
+    if prefix.ends_with('/') {
+        return true;
+    }
+    rest.is_empty() || rest.starts_with(['/', '?', '#'])
 }
 
 fn is_blocked_url_host(url: &Url) -> bool {
