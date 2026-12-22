@@ -1,6 +1,28 @@
 use super::render_sync;
 use cordis_ssr::*;
 
+fn stylesheet(href: &str) -> Html {
+    h("link")
+        .attr("rel", "stylesheet")
+        .attr("href", sanitize_url_attr(href).into_owned())
+}
+fn modulepreload(href: &str) -> Html {
+    h("link")
+        .attr("rel", "modulepreload")
+        .attr("href", sanitize_url_attr(href).into_owned())
+}
+fn preload(href: &str, as_type: &'static str) -> Html {
+    h("link")
+        .attr("rel", "preload")
+        .attr("href", sanitize_url_attr(href).into_owned())
+        .attr("as", as_type)
+}
+fn script_module(src: &str) -> Html {
+    h("script")
+        .attr("type", "module")
+        .attr("src", sanitize_url_attr(src).into_owned())
+}
+
 const SAMPLE_VITE_MANIFEST: &str = r#"{
   "src/main.ts": {
     "file": "assets/main-4889e940.js",
@@ -29,57 +51,51 @@ const SAMPLE_VITE_MANIFEST: &str = r#"{
 
 #[test]
 fn manifest_json_parsing_postcard_round_trip_and_errors() {
-    let manifest = AssetManifest::from_json_str(SAMPLE_VITE_MANIFEST).expect("parse json str");
-    assert_eq!(manifest.len(), 4);
-    assert!(!manifest.is_empty());
-    assert!(manifest.contains("src/main.ts"));
-    assert!(!manifest.contains("src/missing.ts"));
+    let manifest = AssetManifest::from_json(SAMPLE_VITE_MANIFEST).expect("parse json str");
+    assert_eq!(manifest.entries.len(), 4);
+    assert!(!manifest.entries.is_empty());
+    assert!(manifest.entries.contains_key("src/main.ts"));
+    assert!(!manifest.entries.contains_key("src/missing.ts"));
 
-    let main_entry = manifest.get("src/main.ts").expect("main entry");
+    let main_entry = manifest.entries.get("src/main.ts").expect("main entry");
     assert_eq!(main_entry.file, "assets/main-4889e940.js");
-    assert_eq!(main_entry.src.as_deref(), Some("src/main.ts"));
-    assert!(main_entry.is_entry);
-    assert!(!main_entry.is_dynamic_entry);
     assert_eq!(main_entry.css, vec!["assets/main-css-111.css"]);
     assert_eq!(main_entry.imports, vec!["_shared-222.js", "_vendor-333.js"]);
-    assert_eq!(main_entry.dynamic_imports, vec!["src/lazy.ts"]);
-    assert_eq!(main_entry.assets, vec!["assets/logo-999.svg"]);
-
-    let lazy_entry = manifest.get("src/lazy.ts").expect("lazy entry");
-    assert!(lazy_entry.is_dynamic_entry);
 
     // Byte slice parsing matches string parsing identically.
     let from_bytes =
-        AssetManifest::from_json_bytes(SAMPLE_VITE_MANIFEST.as_bytes()).expect("parse json bytes");
+        AssetManifest::from_json(SAMPLE_VITE_MANIFEST.as_bytes()).expect("parse json bytes");
     assert_eq!(from_bytes, manifest);
 
     // Binary postcard round-trip preserves entries and custom base URL.
-    let with_base = manifest.with_base("https://cdn.example.com/static/");
-    let encoded = with_base.to_postcard().expect("encode postcard");
+    let mut with_base = manifest;
+    with_base.base = "https://cdn.example.com/static/".into();
+    let encoded = postcard::to_allocvec(&with_base).expect("encode postcard");
     assert!(!encoded.is_empty());
-    let decoded = AssetManifest::from_postcard(&encoded).expect("decode postcard");
+    let decoded: AssetManifest =
+        decode_postcard(&encoded, DEFAULT_MAX_MANIFEST_BYTES).expect("decode postcard");
     assert_eq!(decoded, with_base);
-    assert_eq!(decoded.base(), "https://cdn.example.com/static/");
+    assert_eq!(decoded.base, "https://cdn.example.com/static/");
 
     // Malformed JSON and postcard bytes return SsrError::Codec.
     assert!(matches!(
-        AssetManifest::from_json_str("{not-valid-json"),
+        AssetManifest::from_json("{not-valid-json"),
         Err(SsrError::Codec(_))
     ));
     assert!(matches!(
-        AssetManifest::from_json_bytes(b"[1, 2, 3]"),
+        AssetManifest::from_json(b"[1, 2, 3]"),
         Err(SsrError::Codec(_))
     ));
     assert!(matches!(
-        AssetManifest::from_postcard(&[0xff, 0xff, 0xff]),
+        decode_postcard::<AssetManifest>(&[0xff, 0xff, 0xff], DEFAULT_MAX_MANIFEST_BYTES),
         Err(SsrError::Codec(_))
     ));
 }
 
 #[test]
 fn manifest_transitive_resolution_dedupes_diamond_and_breaks_cycles() {
-    let manifest = AssetManifest::from_json_str(SAMPLE_VITE_MANIFEST).expect("parse manifest");
-    let tags = manifest.entry_tags("src/main.ts").expect("entry exists");
+    let manifest = AssetManifest::from_json(SAMPLE_VITE_MANIFEST).expect("parse manifest");
+    let tags = manifest.resolve_entries(["src/main.ts"]);
     let rendered = render_sync(fragment(tags));
     assert_eq!(
         rendered,
@@ -93,9 +109,11 @@ fn manifest_transitive_resolution_dedupes_diamond_and_breaks_cycles() {
         )
     );
 
-    // Missing entry key returns None for entry_tags and empty Vec for head_tags.
-    assert!(manifest.entry_tags("src/does-not-exist.ts").is_none());
-    assert!(manifest.head_tags("src/does-not-exist.ts").is_empty());
+    assert!(
+        manifest
+            .resolve_entries(["src/does-not-exist.ts"])
+            .is_empty()
+    );
 
     // Cyclic imports (A -> B -> A, B -> B) and missing import targets terminate cleanly.
     let cyclic_json = r#"{
@@ -110,8 +128,8 @@ fn manifest_transitive_resolution_dedupes_diamond_and_breaks_cycles() {
         "imports": ["entry.ts", "chunk_b.js"]
       }
     }"#;
-    let cyclic = AssetManifest::from_json_str(cyclic_json).expect("parse cyclic");
-    let rendered_cyclic = render_sync(fragment(cyclic.head_tags("entry.ts")));
+    let cyclic = AssetManifest::from_json(cyclic_json).expect("parse cyclic");
+    let rendered_cyclic = render_sync(fragment(cyclic.resolve_entries(["entry.ts"])));
     assert_eq!(
         rendered_cyclic,
         concat!(
@@ -140,8 +158,7 @@ fn manifest_base_url_normalization_and_url_sanitization() {
       }
     }"#;
 
-    // Default "/" base collapses duplicate leading slashes.
-    let default_m = AssetManifest::from_json_str(manifest_json).expect("parse");
+    let default_m = AssetManifest::from_json(manifest_json).expect("parse");
     assert_eq!(default_m.resolve_url("/assets/app.js"), "/assets/app.js");
     assert_eq!(default_m.resolve_url("assets/app.js"), "/assets/app.js");
     assert_eq!(
@@ -149,9 +166,10 @@ fn manifest_base_url_normalization_and_url_sanitization() {
         "https://fonts.example.com/app.css"
     );
 
-    // Subpath base without or with trailing slash normalizes identically.
-    let subpath_a = default_m.clone().with_base("/static");
-    let subpath_b = default_m.clone().with_base("/static/");
+    let mut subpath_a = default_m.clone();
+    subpath_a.base = "/static".into();
+    let mut subpath_b = default_m.clone();
+    subpath_b.base = "/static/".into();
     let expected_subpath = concat!(
         r#"<link rel="stylesheet" href="/static/assets/app.css">"#,
         r#"<link rel="stylesheet" href="https://fonts.example.com/app.css">"#,
@@ -159,28 +177,27 @@ fn manifest_base_url_normalization_and_url_sanitization() {
         r#"<script type="module" src="/static/assets/app.js"></script>"#,
     );
     assert_eq!(
-        render_sync(fragment(subpath_a.head_tags("app"))),
+        render_sync(fragment(subpath_a.resolve_entries(["app"]))),
         expected_subpath
     );
     assert_eq!(
-        render_sync(fragment(subpath_b.head_tags("app"))),
+        render_sync(fragment(subpath_b.resolve_entries(["app"]))),
         expected_subpath
     );
 
-    // CDN base URL normalization.
-    let cdn = default_m.clone().with_base("https://cdn.example.com/");
+    let mut cdn = default_m.clone();
+    cdn.base = "https://cdn.example.com/".into();
     assert_eq!(
         cdn.resolve_url("/assets/app.js"),
         "https://cdn.example.com/assets/app.js"
     );
 
-    // Empty base preserves relative vs leading-slash paths without doubling slashes.
-    let empty_base = default_m.clone().with_base("");
+    let mut empty_base = default_m.clone();
+    empty_base.base = String::new();
     assert_eq!(empty_base.resolve_url("assets/chunk.js"), "assets/chunk.js");
     assert_eq!(empty_base.resolve_url("/assets/app.js"), "/assets/app.js");
 
-    // Malicious schemes in manifest entries are neutralized to about:blank.
-    let evil_rendered = render_sync(fragment(default_m.head_tags("evil")));
+    let evil_rendered = render_sync(fragment(default_m.resolve_entries(["evil"])));
     assert!(!evil_rendered.contains("javascript:"));
     assert!(!evil_rendered.contains("data:text/css"));
     assert!(!evil_rendered.contains("vbscript:"));
@@ -193,7 +210,6 @@ fn manifest_base_url_normalization_and_url_sanitization() {
         )
     );
 
-    // Direct asset tag builders sanitize dangerous schemes and preserve safe URLs.
     assert_eq!(
         render_sync(stylesheet("javascript:alert(1)")),
         r#"<link rel="stylesheet" href="about:blank">"#
@@ -218,31 +234,34 @@ fn manifest_base_url_normalization_and_url_sanitization() {
 
 #[test]
 fn dedupe_head_nodes_and_elements_handle_modulepreload_and_preload() {
-    let nodes = dedupe_head_nodes([
-        h("title").text("First"),
-        stylesheet("/app.css"),
-        modulepreload("/chunks/shared.js"),
-        preload("/asset.bin", "script"),
-        preload("/asset.bin", "style"),
-        preload("/asset.bin", "SCRIPT"),
-        h("link").attr("rel", "preload").attr("href", "/asset.bin"),
-        h("link").attr("rel", "PRELOAD").attr("href", "/asset.bin"),
-        h("link")
-            .attr("rel", "MODULEPRELOAD")
-            .attr("href", "/chunks/shared.js"),
-        stylesheet("/app.css"),
-        h("title").text("Second"),
-    ]);
-    let rendered = render_sync(fragment(nodes));
+    let rendered = render_sync(
+        h("head").children([
+            h("title").text("First"),
+            stylesheet("/app.css"),
+            modulepreload("/chunks/shared.js"),
+            preload("/asset.bin", "script"),
+            preload("/asset.bin", "style"),
+            preload("/asset.bin", "SCRIPT"),
+            h("link").attr("rel", "preload").attr("href", "/asset.bin"),
+            h("link").attr("rel", "PRELOAD").attr("href", "/asset.bin"),
+            h("link")
+                .attr("rel", "MODULEPRELOAD")
+                .attr("href", "/chunks/shared.js"),
+            stylesheet("/app.css"),
+            h("title").text("Second"),
+        ]),
+    );
     assert_eq!(
         rendered,
         concat!(
+            r#"<head>"#,
             r#"<title>Second</title>"#,
             r#"<link rel="stylesheet" href="/app.css">"#,
             r#"<link rel="modulepreload" href="/chunks/shared.js">"#,
             r#"<link rel="preload" href="/asset.bin" as="script">"#,
             r#"<link rel="preload" href="/asset.bin" as="style">"#,
             r#"<link rel="preload" href="/asset.bin">"#,
+            r#"</head>"#,
         )
     );
 
@@ -336,7 +355,6 @@ async fn deferred_suspense_stream_dedupes_modulepreload_and_preload_links() {
     }
     let full = chunks.concat();
 
-    // Every emit-once link appears exactly once across shell + both deferred chunks.
     assert_eq!(
         full.matches(r#"<link rel="stylesheet" href="/base.css">"#)
             .count(),
@@ -357,8 +375,6 @@ async fn deferred_suspense_stream_dedupes_modulepreload_and_preload_links() {
             .count(),
         1
     );
-    // Preload tags sharing href="/hero.dat" with different `as` attributes are distinct,
-    // while case-insensitive duplicate `as="FETCH"` is deduplicated.
     assert_eq!(
         full.matches(r#"<link rel="preload" href="/hero.dat" as="fetch">"#)
             .count(),
@@ -417,8 +433,6 @@ async fn swap_runtime_tracks_emit_once_modulepreload_and_preload_links() {
         .find(|c| c.contains("window.$cordisRC="))
         .expect("swap runtime chunk must be emitted");
 
-    // Client-side head keyer must track canonical (singleton) plus stylesheet,
-    // modulepreload, and preload (emit-once, including case-insensitive `as`).
     assert!(rt.contains("r==='canonical'"));
     assert!(rt.contains("r==='stylesheet'"));
     assert!(rt.contains("r==='modulepreload'"));
@@ -426,14 +440,12 @@ async fn swap_runtime_tracks_emit_once_modulepreload_and_preload_links() {
     assert!(rt.contains("e.getAttribute('as')"));
     assert!(rt.contains("y.slice(0,2)==='e:'&&hk[y]"));
 
-    // No RegExp or unsafe DOM HTML sinks in the swap runtime.
     assert!(!rt.contains("RegExp"));
     assert!(!rt.contains("innerHTML"));
     assert!(!rt.contains("outerHTML"));
     assert!(!rt.contains("insertAdjacentHTML"));
     assert!(!rt.contains("document.write"));
 
-    // Deferred head template contains canonical override + only newly-seen emit-once links.
     let deferred = chunks.last().expect("deferred chunk");
     assert!(deferred.contains(r#"<link rel="canonical" href="https://example.com/b">"#));
     assert!(deferred.contains(r#"<link rel="modulepreload" href="/chunks/lazy.js">"#));
