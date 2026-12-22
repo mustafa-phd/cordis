@@ -1,40 +1,160 @@
-use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
+struct WaiterNode {
+    id: u64,
+    waker: Waker,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Safe O(1) index-based doubly-linked FIFO waiter slab with per-node generation IDs.
+struct WaiterSlab {
+    nodes: Vec<Option<WaiterNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl WaiterSlab {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn push_back(&mut self, id: u64, waker: Waker) -> usize {
+        let prev = self.tail;
+        let node = WaiterNode {
+            id,
+            waker,
+            prev,
+            next: None,
+        };
+        let slot = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        if let Some(old_tail) = prev {
+            if let Some(tail_node) = self.nodes[old_tail].as_mut() {
+                tail_node.next = Some(slot);
+            }
+        } else {
+            self.head = Some(slot);
+        }
+        self.tail = Some(slot);
+        slot
+    }
+
+    fn pop_front(&mut self) -> Option<Waker> {
+        let slot = self.head?;
+        let node = self.nodes[slot].take()?;
+        self.head = node.next;
+        if let Some(next_slot) = node.next {
+            if let Some(next_node) = self.nodes[next_slot].as_mut() {
+                next_node.prev = None;
+            }
+        } else {
+            self.tail = None;
+        }
+        self.free.push(slot);
+        Some(node.waker)
+    }
+
+    fn update_waker_if_matches(&mut self, slot: usize, id: u64, waker: &Waker) -> bool {
+        if let Some(Some(node)) = self.nodes.get_mut(slot)
+            && node.id == id
+        {
+            node.waker.clone_from(waker);
+            return true;
+        }
+        false
+    }
+
+    fn remove_if_matches(&mut self, slot: usize, id: u64) -> bool {
+        let matches = self
+            .nodes
+            .get(slot)
+            .and_then(|entry| entry.as_ref())
+            .is_some_and(|node| node.id == id);
+        if !matches {
+            return false;
+        }
+        let Some(node) = self.nodes[slot].take() else {
+            return false;
+        };
+        if let Some(prev_slot) = node.prev {
+            if let Some(prev_node) = self.nodes[prev_slot].as_mut() {
+                prev_node.next = node.next;
+            }
+        } else {
+            self.head = node.next;
+        }
+        if let Some(next_slot) = node.next {
+            if let Some(next_node) = self.nodes[next_slot].as_mut() {
+                next_node.prev = node.prev;
+            }
+        } else {
+            self.tail = node.prev;
+        }
+        self.free.push(slot);
+        true
+    }
+
+    fn slot_count(&self) -> usize {
+        self.nodes.len()
+    }
+}
+
 struct CopyLimiterState {
     available: usize,
     next_id: u64,
-    waiters: VecDeque<(u64, Waker)>,
+    waiters: WaiterSlab,
 }
 
-pub(super) struct CopyLimiter {
+pub struct CopyLimiter {
     state: Mutex<CopyLimiterState>,
 }
 
 impl CopyLimiter {
-    pub(super) fn new(limit: usize) -> Arc<Self> {
+    pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(CopyLimiterState {
                 available: limit,
                 next_id: 0,
-                waiters: VecDeque::new(),
+                waiters: WaiterSlab::new(),
             }),
         })
     }
 
-    pub(super) fn acquire(self: &Arc<Self>) -> CopyAcquireFuture {
+    pub fn acquire(self: &Arc<Self>) -> CopyAcquireFuture {
         CopyAcquireFuture {
             limiter: Arc::clone(self),
-            id: None,
+            waiter: None,
             acquired: false,
         }
     }
+
+    #[doc(hidden)]
+    pub fn waiter_slab_slots(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiters
+            .slot_count()
+    }
 }
 
-pub(super) struct CopyPermit {
+pub struct CopyPermit {
     limiter: Arc<CopyLimiter>,
 }
 
@@ -43,7 +163,7 @@ impl Drop for CopyPermit {
         let waker = {
             let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
             state.available += 1;
-            state.waiters.pop_front().map(|(_, w)| w)
+            state.waiters.pop_front()
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -51,9 +171,9 @@ impl Drop for CopyPermit {
     }
 }
 
-pub(super) struct CopyAcquireFuture {
+pub struct CopyAcquireFuture {
     limiter: Arc<CopyLimiter>,
-    id: Option<u64>,
+    waiter: Option<(usize, u64)>,
     acquired: bool,
 }
 
@@ -64,10 +184,8 @@ impl Future for CopyAcquireFuture {
         let this = self.get_mut();
         let mut state = this.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.available > 0 {
-            if let Some(my_id) = this.id.take()
-                && let Some(pos) = state.waiters.iter().position(|(id, _)| *id == my_id)
-            {
-                state.waiters.remove(pos);
+            if let Some((slot, id)) = this.waiter.take() {
+                state.waiters.remove_if_matches(slot, id);
             }
             state.available -= 1;
             this.acquired = true;
@@ -75,19 +193,18 @@ impl Future for CopyAcquireFuture {
                 limiter: Arc::clone(&this.limiter),
             });
         }
-        match this.id {
-            Some(my_id) => {
-                if let Some((_, waker)) = state.waiters.iter_mut().find(|(id, _)| *id == my_id) {
-                    waker.clone_from(cx.waker());
-                } else {
-                    state.waiters.push_back((my_id, cx.waker().clone()));
+        match this.waiter {
+            Some((slot, id)) => {
+                if !state.waiters.update_waker_if_matches(slot, id, cx.waker()) {
+                    let new_slot = state.waiters.push_back(id, cx.waker().clone());
+                    this.waiter = Some((new_slot, id));
                 }
             }
             None => {
                 let id = state.next_id;
-                state.next_id += 1;
-                this.id = Some(id);
-                state.waiters.push_back((id, cx.waker().clone()));
+                state.next_id = state.next_id.wrapping_add(1);
+                let slot = state.waiters.push_back(id, cx.waker().clone());
+                this.waiter = Some((slot, id));
             }
         }
         Poll::Pending
@@ -99,16 +216,15 @@ impl Drop for CopyAcquireFuture {
         if self.acquired {
             return;
         }
-        let Some(my_id) = self.id.take() else {
+        let Some((slot, id)) = self.waiter.take() else {
             return;
         };
         let waker = {
             let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = state.waiters.iter().position(|(id, _)| *id == my_id) {
-                state.waiters.remove(pos);
+            if state.waiters.remove_if_matches(slot, id) {
                 None
             } else if state.available > 0 {
-                state.waiters.pop_front().map(|(_, w)| w)
+                state.waiters.pop_front()
             } else {
                 None
             }
