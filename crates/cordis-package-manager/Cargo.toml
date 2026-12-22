@@ -14,6 +14,7 @@ serde = { workspace = true, features = ["std"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cargo-lock = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
+toml = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

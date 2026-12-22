@@ -551,6 +551,7 @@ dependencies = [
  "postcard",
  "serde",
  "tokio",
+ "toml",
 ]
 
 [[package]]

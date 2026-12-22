@@ -8,7 +8,8 @@ use tokio::sync::RwLock;
 use crate::state::{InstallGraph, InstallState, PackageIndex};
 
 use super::PackageManagerError;
-use super::cargo_lock::load_cargo_lock;
+use super::cargo_lock::{DEFAULT_MAX_LOCKFILE_BYTES, load_cargo_lock_with_manifests};
+use super::cargo_manifest::load_workspace_manifests;
 
 /// Default operation timeout for [`PackageManager`] (10 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -52,8 +53,36 @@ pub struct PackageManager {
 }
 
 impl PackageManager {
-    /// Canonicalize `root`, verify it is a directory, load `Cargo.lock` if present,
-    /// and construct a [`PackageManager`].
+    async fn load_index(
+        canonical_root: &Path,
+        timeout: Duration,
+    ) -> Result<PackageIndex, PackageManagerError> {
+        let start = tokio::time::Instant::now();
+        let member_paths = load_workspace_manifests(canonical_root, timeout)
+            .await?
+            .unwrap_or_default();
+
+        let remaining = timeout.saturating_sub(start.elapsed());
+        let graph = load_cargo_lock_with_manifests(
+            canonical_root,
+            remaining,
+            DEFAULT_MAX_LOCKFILE_BYTES,
+            &member_paths,
+        )
+        .await
+        .map_err(|err| match err {
+            PackageManagerError::Timeout(_) => PackageManagerError::Timeout(timeout),
+            other => other,
+        })?;
+
+        Ok(match graph {
+            Some(graph) => PackageIndex::from_graph(graph),
+            None => PackageIndex::default(),
+        })
+    }
+
+    /// Canonicalize `root`, verify it is a directory, load workspace `Cargo.toml` manifests and
+    /// `Cargo.lock` if present, and construct a [`PackageManager`].
     pub async fn new(
         root: impl AsRef<Path>,
         config: PackageManagerConfig,
@@ -64,10 +93,7 @@ impl PackageManager {
         if !meta.is_dir() {
             return Err(PackageManagerError::InvalidRoot(root_ref.to_path_buf()));
         }
-        let index = match load_cargo_lock(&canonical, config.timeout).await? {
-            Some(graph) => PackageIndex::from_graph(graph),
-            None => PackageIndex::default(),
-        };
+        let index = Self::load_index(&canonical, config.timeout).await?;
         Ok(Self {
             root: canonical,
             config,
@@ -75,16 +101,13 @@ impl PackageManager {
         })
     }
 
-    /// Reload `Cargo.lock` from disk within `config.timeout` and atomically swap
-    /// the cached [`PackageIndex`].
+    /// Reload workspace `Cargo.toml` manifests and `Cargo.lock` from disk within `config.timeout`
+    /// and atomically swap the cached [`PackageIndex`].
     ///
     /// If `Cargo.lock` is absent at the workspace root, the cached index is replaced
     /// with an empty [`PackageIndex`].
     pub async fn reload(&self) -> Result<Arc<PackageIndex>, PackageManagerError> {
-        let index = match load_cargo_lock(&self.root, self.config.timeout).await? {
-            Some(graph) => PackageIndex::from_graph(graph),
-            None => PackageIndex::default(),
-        };
+        let index = Self::load_index(&self.root, self.config.timeout).await?;
         let next = Arc::new(index);
         *self.index.write().await = Arc::clone(&next);
         Ok(next)

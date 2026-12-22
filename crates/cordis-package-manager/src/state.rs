@@ -5,7 +5,7 @@ mod index;
 mod types;
 
 pub use diff::{diff_state, diff_state_with_root};
-pub use index::PackageIndex;
+pub use index::{DependencyTreeNode, DuplicatePackage, PackageIndex, PackageRef, WhyChain};
 pub use types::{
     InstallGraph, InstallState, PackageChange, PackageState, RawPackageChange, RawStateDiff,
     StateDiff,
