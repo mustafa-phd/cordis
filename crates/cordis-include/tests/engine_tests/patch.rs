@@ -1,6 +1,6 @@
 use cordis_include::{
-    ChangeValue, EmbeddedKey, EntryOwner, Journal, JournalRecord, OverrideIndex, ParentTarget,
-    PatchOptions, apply_patches, merge_journal, route_journal,
+    ChangeValue, EmbeddedKey, EntryOwner, Journal, JournalRecord, ParentTarget, PatchOptions,
+    apply_patches, merge_journal, route_journal,
 };
 use cordis_spec::{ConfigValue, DiagnosticWarning, GROUP_NAME};
 
@@ -156,12 +156,11 @@ fn override_index_preserves_order_and_updates_shifted_slots() {
         ]
         .into(),
     };
-    let mut idx = OverrideIndex::from_patch(&patch);
-    assert!(idx.contains_key("k2"));
-    assert_eq!(idx.get(&patch, "k2"), Some(&ConfigValue::Int(2)));
+    assert!(patch.overrides.contains_key("k2"));
+    assert_eq!(patch.get_override("k2"), Some(&ConfigValue::Int(2)));
 
-    idx.set(&mut patch, "k2", ConfigValue::Int(20));
-    idx.set(&mut patch, "k4", ConfigValue::Int(4));
+    patch.set_override("k2", ConfigValue::Int(20));
+    patch.set_override("k4", ConfigValue::Int(4));
     assert_eq!(
         patch
             .overrides
@@ -171,11 +170,11 @@ fn override_index_preserves_order_and_updates_shifted_slots() {
         vec!["k1", "k2", "k3", "k4"]
     );
 
-    assert_eq!(idx.remove(&mut patch, "k2"), Some(ConfigValue::Int(20)));
-    assert!(!idx.contains_key("k2"));
-    assert_eq!(idx.get(&patch, "k3"), Some(&ConfigValue::Int(3)));
-    assert_eq!(idx.get(&patch, "k4"), Some(&ConfigValue::Int(4)));
-    if let Some(v) = idx.get_mut(&mut patch, "k4") {
+    assert_eq!(patch.remove_override("k2"), Some(ConfigValue::Int(20)));
+    assert!(!patch.overrides.contains_key("k2"));
+    assert_eq!(patch.get_override("k3"), Some(&ConfigValue::Int(3)));
+    assert_eq!(patch.get_override("k4"), Some(&ConfigValue::Int(4)));
+    if let Some(v) = patch.get_override_mut("k4") {
         *v = ConfigValue::Int(40);
     }
     assert_eq!(patch.get_override("k4"), Some(&ConfigValue::Int(40)));

@@ -19,6 +19,5 @@ pub(crate) use error::serialize_error_json;
 pub use error::{ErrorEnvelope, ErrorFormat, ProblemDetails};
 pub use route::{
     HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, RouteDescriptor, RouteKind,
-    RouteOptionValue, RouteOptions, RoutePatternDescriptor, ServerIntercept, WasmRequestEnvelope,
-    WasmResponseEnvelope,
+    RouteOptionValue, RouteOptions, RoutePatternDescriptor, ServerIntercept,
 };

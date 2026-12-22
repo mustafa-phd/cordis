@@ -76,8 +76,8 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
     let encoded_err = err_env.to_postcard().expect("encode error envelope");
     assert_eq!(ErrorEnvelope::from_postcard(&encoded_err).unwrap(), err_env);
 
-    // WasmRequestEnvelope & WasmResponseEnvelope round-trip
-    let wasm_req = WasmRequestEnvelope {
+    // HttpRequestEnvelope & HttpResponseEnvelope round-trip
+    let wasm_req = HttpRequestEnvelope {
         method: "POST".to_owned(),
         url: "/wasm/42?q=ok".to_owned(),
         path: "/wasm/42".to_owned(),
@@ -88,14 +88,14 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
     };
     let req_bytes = wasm_req.to_postcard().unwrap();
     assert_eq!(
-        WasmRequestEnvelope::from_postcard(&req_bytes).unwrap(),
+        HttpRequestEnvelope::from_postcard(&req_bytes).unwrap(),
         wasm_req
     );
 
-    let wasm_res = WasmResponseEnvelope::text("pong");
+    let wasm_res = HttpResponseEnvelope::text("pong");
     let res_bytes = wasm_res.to_postcard().unwrap();
     assert_eq!(
-        WasmResponseEnvelope::from_postcard(&res_bytes).unwrap(),
+        HttpResponseEnvelope::from_postcard(&res_bytes).unwrap(),
         wasm_res
     );
 
@@ -104,7 +104,7 @@ async fn postcard_round_trips_and_wasm_plugin_route() {
     let wasm_handler = wrap_wasm_handler(|req| {
         let id = req.params.get("id").cloned().unwrap_or_default();
         let body = String::from_utf8_lossy(&req.body).into_owned();
-        let mut resp = WasmResponseEnvelope::text(format!("wasm:{id}:{body}"));
+        let mut resp = HttpResponseEnvelope::text(format!("wasm:{id}:{body}"));
         resp.headers
             .push(("x-plugin-runtime".to_owned(), "wasm-postcard".to_owned()));
         Ok(resp)
