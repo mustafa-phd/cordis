@@ -246,14 +246,11 @@ fn formatting_sanitization_and_postcard_round_trip() {
     );
 
     let json_line = render_json(&msg);
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let parsed: sonic_rs::Value = sonic_rs::from_str(&json_line).expect("valid JSON");
-        assert_eq!(parsed["type"], "info");
-        assert_eq!(parsed["name"], "app");
-        assert_eq!(parsed["msg"], "ready on 8080");
-        assert_eq!(parsed["env"], "prod");
-    }
+    let parsed: serde_json::Value = serde_json::from_str(&json_line).expect("valid JSON");
+    assert_eq!(parsed["type"], "info");
+    assert_eq!(parsed["name"], "app");
+    assert_eq!(parsed["msg"], "ready on 8080");
+    assert_eq!(parsed["env"], "prod");
 
     let encoded = msg.to_postcard().expect("encode postcard");
     let decoded = Message::from_postcard(&encoded).expect("decode postcard");

@@ -8,7 +8,6 @@ use cordis_server::sse::SseEvent;
 use futures_util::stream;
 use ntex::util::Bytes;
 use ntex::web;
-use sonic_rs::JsonContainerTrait;
 use tokio::sync::broadcast::error::RecvError;
 use url::{Host, Url};
 
@@ -306,11 +305,11 @@ fn single_hdr<'a>(req: &'a web::HttpRequest, name: &str, max: usize) -> Option<&
 }
 
 fn encode_sse(env: &HmrEventEnvelope) -> Bytes {
-    let val = sonic_rs::to_value(&env.event).unwrap_or_default();
+    let val = serde_json::to_value(&env.event).unwrap_or_default();
     let ev = val
         .as_object()
         .and_then(|o| o.iter().next().map(|(_, v)| v));
-    let data = sonic_rs::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": ev }).to_string();
+    let data = serde_json::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": ev }).to_string();
     SseEvent::new()
         .id(env.seq.to_string())
         .and_then(|e| e.event(env.event.event_type()))

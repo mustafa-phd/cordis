@@ -11,10 +11,7 @@ repository.workspace = true
 postcard = { workspace = true }
 serde = { workspace = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-sonic-rs = { workspace = true }
-
-[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+[dev-dependencies]
 serde_json = { workspace = true }
 
 [lints]

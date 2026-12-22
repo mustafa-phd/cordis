@@ -580,9 +580,6 @@ pub fn render_json(msg: &Message) -> String {
         msg: body,
         bindings,
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    return sonic_rs::to_string(&rec).unwrap_or_else(|_| "{}".into());
-    #[cfg(target_arch = "wasm32")]
     serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into())
 }
 

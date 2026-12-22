@@ -30,6 +30,13 @@ pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
     }
 }
 
+pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(
+    v: &ConfigValue,
+) -> Result<T, serde_json::Error> {
+    let json = cordis_spec::dump_json(&normalize_config_keys(v));
+    serde_json::from_str(&json)
+}
+
 fn camel_to_snake(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for (i, ch) in s.chars().enumerate() {
@@ -296,9 +303,8 @@ pub fn extract_plugin_builds(
                         .or(name)
                         .unwrap_or("<plugin>")
                         .to_string();
-                    let cfg = normalize_config_keys(v)
-                        .extract::<PluginBuildConfig>()
-                        .map_err(|e| PluginPolicyError {
+                    let cfg =
+                        extract_config::<PluginBuildConfig>(v).map_err(|e| PluginPolicyError {
                             path,
                             reason: e.to_string(),
                         })?;
@@ -330,7 +336,7 @@ pub fn load_wasm_manifest_file(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     let m: cordis_package_wasm::WasmPluginManifest = if is_json {
-        sonic_rs::from_slice(&b)
+        serde_json::from_slice(&b)
             .map_err(|e| format!("invalid JSON manifest {}: {e}", path.display()))?
     } else {
         cordis_package_wasm::decode_postcard(&b)
