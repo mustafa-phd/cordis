@@ -854,21 +854,1145 @@ pub use native_stubs::{
     variables,
 };
 
+/// Maximum nesting depth permitted while traversing arena-indexed [`types::ConfigEntry`] trees.
+///
+/// Prevents stack overflow or infinite loops when decoding cyclic or excessively deep config arenas.
+pub const MAX_CONFIG_DEPTH: usize = 32;
+
+/// Subscribes to `event_name` via `cordis:plugin/events@0.2.0` with a typed `postcard` payload
+/// handler dispatched in O(1) lookup time by [`CordisPluginV2::on_event`].
+#[cfg(feature = "runtime")]
+pub fn on<T, F>(event_name: &str, handler: F) -> Result<u64, crate::GuestError>
+where
+    T: serde::de::DeserializeOwned + 'static,
+    F: FnMut(T) + Send + 'static,
+{
+    crate::runtime::on_v2(event_name, handler)
+}
+
+/// Subscribes to `event_name` via `cordis:plugin/events@0.2.0` with a typed request/response
+/// handler that returns a `postcard`-encoded `Res` back to the host caller.
+#[cfg(feature = "runtime")]
+pub fn on_reply<Req, Res, F>(event_name: &str, handler: F) -> Result<u64, crate::GuestError>
+where
+    Req: serde::de::DeserializeOwned + 'static,
+    Res: serde::Serialize + 'static,
+    F: FnMut(Req) -> Result<Res, String> + Send + 'static,
+{
+    crate::runtime::on_reply_v2(event_name, handler)
+}
+
+/// Removes a previously registered `0.2.0` event subscription in O(1) time via
+/// `cordis:plugin/events@0.2.0`.
+#[cfg(feature = "runtime")]
+pub fn unsubscribe(subscription_id: u64) -> Result<(), crate::GuestError> {
+    crate::runtime::unsubscribe_v2(subscription_id)
+}
+
+/// Emits a named event with a `postcard`-encoded payload via `cordis:plugin/events@0.2.0`.
+#[cfg(feature = "runtime")]
+pub fn emit<T: serde::Serialize + ?Sized>(
+    event_name: &str,
+    value: &T,
+) -> Result<(), crate::GuestError> {
+    crate::runtime::emit_v2(event_name, value)
+}
+
+/// Registers a cleanup callback executed in LIFO order by [`CordisPluginV2::dispose`].
+#[cfg(feature = "runtime")]
+pub fn on_dispose<F: FnOnce() + Send + 'static>(cleanup: F) {
+    crate::runtime::on_dispose(cleanup);
+}
+
+/// Decodes a slice of `0.2.0` [`types::ConfigEntry`] items directly into any
+/// `serde::de::DeserializeOwned` type using a bounds-checked, depth-bounded `#![no_std]`
+/// Serde deserializer.
+pub fn decode_config<T: serde::de::DeserializeOwned>(
+    entries: &[types::ConfigEntry],
+) -> Result<T, crate::GuestError> {
+    T::deserialize(ConfigEntriesDeserializer { entries })
+}
+
+/// Owned dynamic configuration value node stored inside [`ConfigMap`].
+#[cfg(feature = "runtime")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigNode {
+    /// Null / empty value.
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// 64-bit signed integer value.
+    Int(i64),
+    /// 64-bit floating-point value.
+    Float(f64),
+    /// UTF-8 string value.
+    String(String),
+    /// Ordered list of child values.
+    Array(Vec<ConfigNode>),
+    /// Nested O(1) key-value map.
+    Object(ConfigMap),
+}
+
+#[cfg(feature = "runtime")]
+impl ConfigNode {
+    /// Returns `true` if this node is [`ConfigNode::Null`].
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Returns the boolean value if this node is [`ConfigNode::Bool`].
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Returns the `i64` value if this node is [`ConfigNode::Int`].
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// Returns the `f64` value if this node is [`ConfigNode::Float`] or [`ConfigNode::Int`].
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float(f) => Some(*f),
+            Self::Int(i) => Some(*i as f64),
+            _ => None,
+        }
+    }
+
+    /// Returns the string slice if this node is [`ConfigNode::String`].
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the child slice if this node is [`ConfigNode::Array`].
+    pub fn as_array(&self) -> Option<&[ConfigNode]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the nested [`ConfigMap`] if this node is [`ConfigNode::Object`].
+    pub fn as_object(&self) -> Option<&ConfigMap> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+}
+
+/// O(1) dynamic configuration map backed by `hashbrown::HashMap`.
+///
+/// Can be used directly as `type Config = v2::ConfigMap;` on [`CordisPluginV2`] when a plugin
+/// needs dynamic key access without defining a fixed struct.
+#[cfg(feature = "runtime")]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ConfigMap {
+    entries: hashbrown::HashMap<String, ConfigNode>,
+}
+
+#[cfg(feature = "runtime")]
+impl ConfigMap {
+    /// Creates an empty [`ConfigMap`].
+    pub fn new() -> Self {
+        Self {
+            entries: hashbrown::HashMap::new(),
+        }
+    }
+
+    /// Returns the [`ConfigNode`] for `key` in O(1) average time.
+    pub fn get(&self, key: &str) -> Option<&ConfigNode> {
+        self.entries.get(key)
+    }
+
+    /// Returns `true` if `key` exists in this map in O(1) average time.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Returns the number of entries in this map.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if this map contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Iterates over all `(key, value)` pairs in this map.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ConfigNode)> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Iterates over all keys in this map.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    /// Looks up a boolean value by `key` in O(1) time.
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.get(key).and_then(ConfigNode::as_bool)
+    }
+
+    /// Looks up an `i64` value by `key` in O(1) time.
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        self.get(key).and_then(ConfigNode::as_i64)
+    }
+
+    /// Looks up an `f64` value by `key` in O(1) time.
+    pub fn get_f64(&self, key: &str) -> Option<f64> {
+        self.get(key).and_then(ConfigNode::as_f64)
+    }
+
+    /// Looks up a string slice by `key` in O(1) time.
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(ConfigNode::as_str)
+    }
+
+    /// Looks up an array slice by `key` in O(1) time.
+    pub fn get_array(&self, key: &str) -> Option<&[ConfigNode]> {
+        self.get(key).and_then(ConfigNode::as_array)
+    }
+
+    /// Looks up a nested [`ConfigMap`] by `key` in O(1) time.
+    pub fn get_object(&self, key: &str) -> Option<&ConfigMap> {
+        self.get(key).and_then(ConfigNode::as_object)
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl<'de> serde::Deserialize<'de> for ConfigNode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ConfigNodeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ConfigNodeVisitor {
+            type Value = ConfigNode;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a Cordis v2 configuration value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(ConfigNode::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(ConfigNode::Int(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i64::try_from(v)
+                    .map(ConfigNode::Int)
+                    .map_err(|_| E::custom("unsigned integer overflows i64"))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(ConfigNode::Float(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ConfigNode::String(String::from(v)))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ConfigNode::String(v))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ConfigNode::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ConfigNode::Null)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                <ConfigNode as serde::Deserialize>::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(ConfigNode::Array(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = hashbrown::HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((k, v)) = map.next_entry::<String, ConfigNode>()? {
+                    entries.insert(k, v);
+                }
+                Ok(ConfigNode::Object(ConfigMap { entries }))
+            }
+        }
+
+        deserializer.deserialize_any(ConfigNodeVisitor)
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl<'de> serde::Deserialize<'de> for ConfigMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ConfigMapVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ConfigMapVisitor {
+            type Value = ConfigMap;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a map of Cordis v2 configuration entries")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = hashbrown::HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((k, v)) = map.next_entry::<String, ConfigNode>()? {
+                    entries.insert(k, v);
+                }
+                Ok(ConfigMap { entries })
+            }
+        }
+
+        deserializer.deserialize_map(ConfigMapVisitor)
+    }
+}
+
+/// Raw `0.2.0` configuration wrapper exposing the underlying [`types::ConfigEntry`] list.
+///
+/// Use `type Config = v2::RawConfig;` on [`CordisPluginV2`] when a plugin needs direct access
+/// to the raw arena-indexed [`types::ConfigEntry`] values while still benefiting from
+/// bounds-checked, depth-bounded deserialization validation.
+#[derive(Debug, Clone, Default)]
+pub struct RawConfig {
+    /// Raw top-level configuration entries in received order.
+    pub entries: Vec<types::ConfigEntry>,
+}
+
+impl RawConfig {
+    /// Returns the underlying slice of [`types::ConfigEntry`] values.
+    pub fn entries(&self) -> &[types::ConfigEntry] {
+        &self.entries
+    }
+
+    /// Consumes this wrapper and returns the owned `Vec<types::ConfigEntry>`.
+    pub fn into_entries(self) -> Vec<types::ConfigEntry> {
+        self.entries
+    }
+
+    /// Looks up a top-level entry by key.
+    pub fn get(&self, key: &str) -> Option<&types::ConfigEntry> {
+        find_config_entry(&self.entries, key)
+    }
+
+    /// Returns the number of top-level entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if there are no top-level entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Decodes the raw entries into a typed `serde::de::DeserializeOwned` value.
+    pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, crate::GuestError> {
+        decode_config(&self.entries)
+    }
+}
+
+struct RawConfigTree {
+    value: types::ConfigValue,
+    nodes: Vec<types::ConfigValue>,
+}
+
+impl RawConfigTree {
+    fn append_child(&mut self, child: RawConfigTree) -> Result<u32, &'static str> {
+        let base = self.nodes.len();
+        let node_idx = u32::try_from(base).map_err(|_| "config arena exceeds u32 capacity")?;
+        let offset = u32::try_from(base + 1).map_err(|_| "config arena exceeds u32 capacity")?;
+        let shifted_root = shift_config_value_indices(child.value, offset)?;
+        self.nodes.push(shifted_root);
+        for node in child.nodes {
+            self.nodes.push(shift_config_value_indices(node, offset)?);
+        }
+        Ok(node_idx)
+    }
+}
+
+fn shift_config_value_indices(
+    value: types::ConfigValue,
+    offset: u32,
+) -> Result<types::ConfigValue, &'static str> {
+    match value {
+        types::ConfigValue::ArrayVal(mut indices) => {
+            for idx in &mut indices {
+                *idx = idx
+                    .checked_add(offset)
+                    .ok_or("config arena index overflow")?;
+            }
+            Ok(types::ConfigValue::ArrayVal(indices))
+        }
+        types::ConfigValue::ObjectVal(mut fields) => {
+            for field in &mut fields {
+                field.node = field
+                    .node
+                    .checked_add(offset)
+                    .ok_or("config arena index overflow")?;
+            }
+            Ok(types::ConfigValue::ObjectVal(fields))
+        }
+        scalar => Ok(scalar),
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawConfigTree {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RawTreeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RawTreeVisitor {
+            type Value = RawConfigTree;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a raw Cordis v2 configuration value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(RawConfigTree {
+                    value: types::ConfigValue::BoolVal(v),
+                    nodes: Vec::new(),
+                })
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(RawConfigTree {
+                    value: types::ConfigValue::IntVal(v),
+                    nodes: Vec::new(),
+                })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let i = i64::try_from(v)
+                    .map_err(|_| E::custom("unsigned integer overflows i64 in raw config"))?;
+                Ok(RawConfigTree {
+                    value: types::ConfigValue::IntVal(i),
+                    nodes: Vec::new(),
+                })
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(RawConfigTree {
+                    value: types::ConfigValue::FloatVal(v),
+                    nodes: Vec::new(),
+                })
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawConfigTree {
+                    value: types::ConfigValue::StringVal(String::from(v)),
+                    nodes: Vec::new(),
+                })
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawConfigTree {
+                    value: types::ConfigValue::StringVal(v),
+                    nodes: Vec::new(),
+                })
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawConfigTree {
+                    value: types::ConfigValue::NullVal,
+                    nodes: Vec::new(),
+                })
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawConfigTree {
+                    value: types::ConfigValue::NullVal,
+                    nodes: Vec::new(),
+                })
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                <RawConfigTree as serde::Deserialize>::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut tree = RawConfigTree {
+                    value: types::ConfigValue::NullVal,
+                    nodes: Vec::new(),
+                };
+                let mut indices = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(child) = seq.next_element::<RawConfigTree>()? {
+                    let idx = tree.append_child(child).map_err(serde::de::Error::custom)?;
+                    indices.push(idx);
+                }
+                tree.value = types::ConfigValue::ArrayVal(indices);
+                Ok(tree)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut tree = RawConfigTree {
+                    value: types::ConfigValue::NullVal,
+                    nodes: Vec::new(),
+                };
+                let mut fields = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((key, child)) = map.next_entry::<String, RawConfigTree>()? {
+                    let node = tree.append_child(child).map_err(serde::de::Error::custom)?;
+                    fields.push(types::ConfigField { key, node });
+                }
+                tree.value = types::ConfigValue::ObjectVal(fields);
+                Ok(tree)
+            }
+        }
+
+        deserializer.deserialize_any(RawTreeVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RawConfigVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RawConfigVisitor {
+            type Value = RawConfig;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a map of raw Cordis v2 configuration entries")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((key, tree)) = map.next_entry::<String, RawConfigTree>()? {
+                    entries.push(types::ConfigEntry {
+                        key,
+                        value: tree.value,
+                        nodes: tree.nodes,
+                    });
+                }
+                Ok(RawConfig { entries })
+            }
+        }
+
+        deserializer.deserialize_map(RawConfigVisitor)
+    }
+}
+
+// ── #![no_std] Serde Deserializer for &[types::ConfigEntry] ─────────────────
+
+struct ConfigEntriesDeserializer<'de> {
+    entries: &'de [types::ConfigEntry],
+}
+
+impl<'de> serde::de::Deserializer<'de> for ConfigEntriesDeserializer<'de> {
+    type Error = crate::GuestError;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_map(EntriesMapAccess {
+            entries: self.entries,
+            index: 0,
+            current: None,
+        })
+    }
+
+    fn deserialize_unit<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        if self.entries.is_empty() {
+            visitor.visit_unit()
+        } else {
+            Err(crate::GuestError::ConfigDecode(crate::format!(
+                "expected empty config for unit type, found {} entries",
+                self.entries.len()
+            )))
+        }
+    }
+
+    fn deserialize_unit_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        if self.entries.is_empty() {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf seq tuple tuple_struct map struct enum identifier
+    }
+}
+
+struct EntriesMapAccess<'de> {
+    entries: &'de [types::ConfigEntry],
+    index: usize,
+    current: Option<&'de types::ConfigEntry>,
+}
+
+impl<'de> serde::de::MapAccess<'de> for EntriesMapAccess<'de> {
+    type Error = crate::GuestError;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        let Some(entry) = self.entries.get(self.index) else {
+            return Ok(None);
+        };
+        self.index += 1;
+        self.current = Some(entry);
+        seed.deserialize(serde::de::IntoDeserializer::into_deserializer(
+            entry.key.as_str(),
+        ))
+        .map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let entry = self.current.take().ok_or_else(|| {
+            crate::GuestError::ConfigDecode(String::from("map value requested before key"))
+        })?;
+        seed.deserialize(ConfigValueDeserializer {
+            value: &entry.value,
+            nodes: &entry.nodes,
+            depth: 0,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.entries.len().saturating_sub(self.index))
+    }
+}
+
+struct ConfigValueDeserializer<'de> {
+    value: &'de types::ConfigValue,
+    nodes: &'de [types::ConfigValue],
+    depth: usize,
+}
+
+impl<'de> ConfigValueDeserializer<'de> {
+    fn check_next_depth(&self) -> Result<usize, crate::GuestError> {
+        let next = self.depth + 1;
+        if next > MAX_CONFIG_DEPTH {
+            return Err(crate::GuestError::ConfigDecode(crate::format!(
+                "config nesting depth exceeds maximum of {MAX_CONFIG_DEPTH}"
+            )));
+        }
+        Ok(next)
+    }
+
+    fn lookup_node(&self, idx: u32) -> Result<&'de types::ConfigValue, crate::GuestError> {
+        self.nodes.get(idx as usize).ok_or_else(|| {
+            crate::GuestError::ConfigDecode(crate::format!(
+                "config arena node index {idx} out of bounds (arena len {})",
+                self.nodes.len()
+            ))
+        })
+    }
+}
+
+macro_rules! deserialize_int_method {
+    ($fn_name:ident, $ty:ty, $visit:ident) => {
+        fn $fn_name<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: serde::de::Visitor<'de>,
+        {
+            match self.value {
+                types::ConfigValue::IntVal(i) => {
+                    let converted = <$ty>::try_from(*i).map_err(|_| {
+                        crate::GuestError::ConfigDecode(crate::format!(
+                            "integer {i} out of range for {}",
+                            stringify!($ty)
+                        ))
+                    })?;
+                    visitor.$visit(converted)
+                }
+                _ => self.deserialize_any(visitor),
+            }
+        }
+    };
+}
+
+impl<'de> serde::de::Deserializer<'de> for ConfigValueDeserializer<'de> {
+    type Error = crate::GuestError;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.value {
+            types::ConfigValue::NullVal => visitor.visit_unit(),
+            types::ConfigValue::BoolVal(b) => visitor.visit_bool(*b),
+            types::ConfigValue::IntVal(i) => visitor.visit_i64(*i),
+            types::ConfigValue::FloatVal(f) => visitor.visit_f64(*f),
+            types::ConfigValue::StringVal(s) => visitor.visit_borrowed_str(s.as_str()),
+            types::ConfigValue::ArrayVal(indices) => {
+                let next_depth = self.check_next_depth()?;
+                visitor.visit_seq(ArraySeqAccess {
+                    indices: indices.as_slice(),
+                    nodes: self.nodes,
+                    pos: 0,
+                    depth: next_depth,
+                })
+            }
+            types::ConfigValue::ObjectVal(fields) => {
+                let next_depth = self.check_next_depth()?;
+                visitor.visit_map(ObjectMapAccess {
+                    fields: fields.as_slice(),
+                    nodes: self.nodes,
+                    pos: 0,
+                    current_node: None,
+                    depth: next_depth,
+                })
+            }
+        }
+    }
+
+    deserialize_int_method!(deserialize_i8, i8, visit_i8);
+    deserialize_int_method!(deserialize_i16, i16, visit_i16);
+    deserialize_int_method!(deserialize_i32, i32, visit_i32);
+    deserialize_int_method!(deserialize_i64, i64, visit_i64);
+    deserialize_int_method!(deserialize_i128, i128, visit_i128);
+    deserialize_int_method!(deserialize_u8, u8, visit_u8);
+    deserialize_int_method!(deserialize_u16, u16, visit_u16);
+    deserialize_int_method!(deserialize_u32, u32, visit_u32);
+    deserialize_int_method!(deserialize_u64, u64, visit_u64);
+    deserialize_int_method!(deserialize_u128, u128, visit_u128);
+
+    fn deserialize_f32<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.value {
+            types::ConfigValue::FloatVal(f) => visitor.visit_f32(*f as f32),
+            types::ConfigValue::IntVal(i) => visitor.visit_f32(*i as f32),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_f64<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.value {
+            types::ConfigValue::FloatVal(f) => visitor.visit_f64(*f),
+            types::ConfigValue::IntVal(i) => visitor.visit_f64(*i as f64),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_char<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.value {
+            types::ConfigValue::StringVal(s) => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => visitor.visit_char(c),
+                    _ => Err(crate::GuestError::ConfigDecode(crate::format!(
+                        "expected single-character string, got {:?}",
+                        s
+                    ))),
+                }
+            }
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.value {
+            types::ConfigValue::NullVal => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_unit<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.value {
+            types::ConfigValue::NullVal => visitor.visit_unit(),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_unit_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.value {
+            types::ConfigValue::StringVal(s) => {
+                visitor.visit_enum(serde::de::IntoDeserializer::into_deserializer(s.as_str()))
+            }
+            types::ConfigValue::ObjectVal(fields) if fields.len() == 1 => {
+                let next_depth = self.check_next_depth()?;
+                let field = &fields[0];
+                let node = self.lookup_node(field.node)?;
+                visitor.visit_enum(SingleFieldEnumAccess {
+                    variant: field.key.as_str(),
+                    value: node,
+                    nodes: self.nodes,
+                    depth: next_depth,
+                })
+            }
+            _ => Err(crate::GuestError::ConfigDecode(String::from(
+                "expected string or single-entry object for enum value",
+            ))),
+        }
+    }
+
+    fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.value {
+            types::ConfigValue::StringVal(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_bytes(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool str string seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+struct ArraySeqAccess<'de> {
+    indices: &'de [u32],
+    nodes: &'de [types::ConfigValue],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'de> serde::de::SeqAccess<'de> for ArraySeqAccess<'de> {
+    type Error = crate::GuestError;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        let Some(&idx) = self.indices.get(self.pos) else {
+            return Ok(None);
+        };
+        self.pos += 1;
+        let node = self.nodes.get(idx as usize).ok_or_else(|| {
+            crate::GuestError::ConfigDecode(crate::format!(
+                "config arena node index {idx} out of bounds (arena len {})",
+                self.nodes.len()
+            ))
+        })?;
+        seed.deserialize(ConfigValueDeserializer {
+            value: node,
+            nodes: self.nodes,
+            depth: self.depth,
+        })
+        .map(Some)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.indices.len().saturating_sub(self.pos))
+    }
+}
+
+struct ObjectMapAccess<'de> {
+    fields: &'de [types::ConfigField],
+    nodes: &'de [types::ConfigValue],
+    pos: usize,
+    current_node: Option<u32>,
+    depth: usize,
+}
+
+impl<'de> serde::de::MapAccess<'de> for ObjectMapAccess<'de> {
+    type Error = crate::GuestError;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        let Some(field) = self.fields.get(self.pos) else {
+            return Ok(None);
+        };
+        self.pos += 1;
+        self.current_node = Some(field.node);
+        seed.deserialize(serde::de::IntoDeserializer::into_deserializer(
+            field.key.as_str(),
+        ))
+        .map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let idx = self.current_node.take().ok_or_else(|| {
+            crate::GuestError::ConfigDecode(String::from("object value requested before key"))
+        })?;
+        let node = self.nodes.get(idx as usize).ok_or_else(|| {
+            crate::GuestError::ConfigDecode(crate::format!(
+                "config arena node index {idx} out of bounds (arena len {})",
+                self.nodes.len()
+            ))
+        })?;
+        seed.deserialize(ConfigValueDeserializer {
+            value: node,
+            nodes: self.nodes,
+            depth: self.depth,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.fields.len().saturating_sub(self.pos))
+    }
+}
+
+struct SingleFieldEnumAccess<'de> {
+    variant: &'de str,
+    value: &'de types::ConfigValue,
+    nodes: &'de [types::ConfigValue],
+    depth: usize,
+}
+
+impl<'de> serde::de::EnumAccess<'de> for SingleFieldEnumAccess<'de> {
+    type Error = crate::GuestError;
+    type Variant = SingleFieldVariantAccess<'de>;
+
+    fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let variant = seed.deserialize(
+            serde::de::IntoDeserializer::<crate::GuestError>::into_deserializer(self.variant),
+        )?;
+        Ok((
+            variant,
+            SingleFieldVariantAccess {
+                value: self.value,
+                nodes: self.nodes,
+                depth: self.depth,
+            },
+        ))
+    }
+}
+
+struct SingleFieldVariantAccess<'de> {
+    value: &'de types::ConfigValue,
+    nodes: &'de [types::ConfigValue],
+    depth: usize,
+}
+
+impl<'de> serde::de::VariantAccess<'de> for SingleFieldVariantAccess<'de> {
+    type Error = crate::GuestError;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        match self.value {
+            types::ConfigValue::NullVal => Ok(()),
+            _ => Err(crate::GuestError::ConfigDecode(String::from(
+                "expected null for unit enum variant",
+            ))),
+        }
+    }
+
+    fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        seed.deserialize(ConfigValueDeserializer {
+            value: self.value,
+            nodes: self.nodes,
+            depth: self.depth,
+        })
+    }
+
+    fn tuple_variant<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        serde::de::Deserializer::deserialize_seq(
+            ConfigValueDeserializer {
+                value: self.value,
+                nodes: self.nodes,
+                depth: self.depth,
+            },
+            visitor,
+        )
+    }
+
+    fn struct_variant<V>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        serde::de::Deserializer::deserialize_map(
+            ConfigValueDeserializer {
+                value: self.value,
+                nodes: self.nodes,
+                depth: self.depth,
+            },
+            visitor,
+        )
+    }
+}
+
 /// Trait-based lifecycle interface for typed `cordis:plugin@0.2.0` WASM plugins exported via
 /// [`crate::export_plugin_v2!`].
 pub trait CordisPluginV2 {
+    /// Plugin configuration decoded directly from `0.2.0` [`types::ConfigEntry`] values during
+    /// `lifecycle.init`.
+    ///
+    /// Use a `#[derive(Deserialize)]` struct for typed config, [`ConfigMap`] for O(1) dynamic
+    /// key lookups, or [`RawConfig`] for raw [`types::ConfigEntry`] access.
+    type Config: serde::de::DeserializeOwned;
+
     /// Optionally declares a typed configuration schema validated by the host before `init`.
     fn schema() -> Option<ConfigSchema> {
         None
     }
 
-    /// Initializes the plugin with typed declarative configuration entries (no `postcard` decode).
-    fn init(config: Vec<types::ConfigEntry>) -> Result<Vec<u8>, String>;
+    /// Initializes the plugin with its decoded configuration.
+    fn init(config: Self::Config) -> Result<Vec<u8>, String>;
 
     /// Handles an incoming custom binary event payload.
+    ///
+    /// Defaults to dispatching O(1) handlers registered via [`on`] or [`on_reply`].
     fn on_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-        let _ = (event_name, payload);
-        Ok(Vec::new())
+        #[cfg(feature = "runtime")]
+        {
+            crate::runtime::dispatch_event(event_name, payload)
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let _ = (event_name, payload);
+            Err(String::from("cordis-guest runtime feature is disabled"))
+        }
     }
 
     /// Handles an incoming typed HTTP request routed via `cordis:plugin/server@0.2.0`.
@@ -892,8 +2016,18 @@ pub trait CordisPluginV2 {
     }
 
     /// Cleans up plugin state before the Wasmtime store is dropped.
+    ///
+    /// Defaults to unsubscribing active `0.2.0` event handlers and running all [`on_dispose`]
+    /// callbacks in LIFO order.
     fn dispose() -> Result<(), String> {
-        Ok(())
+        #[cfg(feature = "runtime")]
+        {
+            crate::runtime::run_disposers_v2()
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            Ok(())
+        }
     }
 }
 
@@ -903,6 +2037,25 @@ pub fn find_config_entry<'a>(
     key: &str,
 ) -> Option<&'a types::ConfigEntry> {
     entries.iter().find(|entry| entry.key == key)
+}
+
+#[doc(hidden)]
+pub fn __init_trait_plugin_v2<P: CordisPluginV2>(
+    config: &[types::ConfigEntry],
+) -> Result<Vec<u8>, String> {
+    let decoded: P::Config = decode_config(config).map_err(String::from)?;
+    P::init(decoded)
+}
+
+#[doc(hidden)]
+pub fn init_with_config<C, F>(config: &[types::ConfigEntry], apply: F) -> Result<Vec<u8>, String>
+where
+    C: serde::de::DeserializeOwned,
+    F: FnOnce(C) -> Result<(), String>,
+{
+    let decoded: C = decode_config(config).map_err(String::from)?;
+    apply(decoded)?;
+    Ok(Vec::new())
 }
 
 #[doc(hidden)]

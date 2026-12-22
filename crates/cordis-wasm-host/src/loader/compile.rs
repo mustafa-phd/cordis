@@ -31,18 +31,28 @@ fn has_wasm_sig_suffix(path: &Path) -> bool {
 }
 
 fn instantiate_versioned_plugin_pre(
-    linker: &Linker<WasmStoreState>,
+    linker_v1: &Linker<WasmStoreState>,
+    linker_v2: &Linker<WasmStoreState>,
     component: &WasmComponent,
 ) -> Result<VersionedPluginPre, wasmtime::Error> {
-    let instance_pre = linker.instantiate_pre(component)?;
     if component
         .get_export_index(None, "cordis:plugin/lifecycle@0.2.0")
         .is_some()
     {
+        let instance_pre = linker_v2.instantiate_pre(component).map_err(|err| {
+            wasmtime::Error::msg(format!(
+                "ABI mismatch: cordis:plugin@0.2.0 component failed to link against 0.2.0-only host imports (ensure no 0.1.0 cordis:plugin/* imports are used): {err}"
+            ))
+        })?;
         Ok(VersionedPluginPre::V0_2_0(v2::PluginPre::new(
             instance_pre,
         )?))
     } else {
+        let instance_pre = linker_v1.instantiate_pre(component).map_err(|err| {
+            wasmtime::Error::msg(format!(
+                "ABI mismatch: cordis:plugin@0.1.0 component failed to link against 0.1.0-only host imports: {err}"
+            ))
+        })?;
         Ok(VersionedPluginPre::V0_1_0(PluginPre::new(instance_pre)?))
     }
 }
@@ -165,10 +175,11 @@ impl WasmPluginLoader {
                 .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
         })?;
         let plugin_pre =
-            instantiate_versioned_plugin_pre(&self.linker, &component).map_err(|err| {
-                WasmHostError::from(err)
-                    .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-            })?;
+            instantiate_versioned_plugin_pre(&self.linker_v1, &self.linker_v2, &component)
+                .map_err(|err| {
+                    WasmHostError::from(err)
+                        .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
+                })?;
         let plugin_pre = self.lock_cache().insert(digest, Arc::new(plugin_pre));
         Ok(CompiledWasmPlugin {
             name,
@@ -302,10 +313,11 @@ impl WasmPluginLoader {
             self.compile_count.fetch_add(1, Ordering::Release);
 
             let engine = self.engine.clone();
-            let linker = Arc::clone(&self.linker);
+            let linker_v1 = Arc::clone(&self.linker_v1);
+            let linker_v2 = Arc::clone(&self.linker_v2);
             let compile_result = tokio::task::spawn_blocking(move || {
                 let component = WasmComponent::new(&engine, &bytes)?;
-                instantiate_versioned_plugin_pre(&linker, &component)
+                instantiate_versioned_plugin_pre(&linker_v1, &linker_v2, &component)
             })
             .await
             .map_err(|err| {

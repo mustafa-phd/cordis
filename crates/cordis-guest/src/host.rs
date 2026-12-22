@@ -1552,7 +1552,7 @@ mod imp {
             &self,
             config: Vec<v2::types::ConfigEntry>,
         ) -> Result<Vec<u8>, String> {
-            P::init(config)
+            v2::__init_trait_plugin_v2::<P>(&config)
         }
 
         /// Drives [`CordisPluginV2::on_event`] with a raw binary event payload.

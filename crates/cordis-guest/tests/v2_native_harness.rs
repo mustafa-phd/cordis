@@ -4,7 +4,7 @@ use std::thread;
 
 use cordis_guest::testing::TestHarness;
 use cordis_guest::v2::{
-    self, CordisPluginV2, env, events, fs, http, kv, logger, package_manager, server, service, ssr,
+    CordisPluginV2, env, events, fs, http, kv, logger, package_manager, server, service, ssr,
     timer, types, variables,
 };
 use cordis_guest::{
@@ -38,9 +38,18 @@ struct CustomServiceRes {
     output: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct FullV2Config {
+    prefix: String,
+    #[serde(default)]
+    mount_path: Option<String>,
+}
+
 struct FullV2Plugin;
 
 impl CordisPluginV2 for FullV2Plugin {
+    type Config = FullV2Config;
+
     fn schema() -> Option<ConfigSchema> {
         Some(
             ConfigSchema::new()
@@ -50,13 +59,8 @@ impl CordisPluginV2 for FullV2Plugin {
         )
     }
 
-    fn init(config: Vec<types::ConfigEntry>) -> Result<Vec<u8>, String> {
-        let prefix = v2::find_config_entry(&config, "prefix")
-            .and_then(|e| match &e.value {
-                types::ConfigValue::StringVal(s) => Some(s.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| String::from("missing required config key: prefix"))?;
+    fn init(config: FullV2Config) -> Result<Vec<u8>, String> {
+        let prefix = config.prefix;
 
         V2_PLUGIN_STATE.with(|slot| {
             let mut st = slot.borrow_mut();
@@ -65,10 +69,8 @@ impl CordisPluginV2 for FullV2Plugin {
             st.disposed = false;
         });
 
-        if let Some(types::ConfigValue::StringVal(mount_path)) =
-            v2::find_config_entry(&config, "mount_path").map(|e| &e.value)
-        {
-            server::register_route("GET", mount_path, "http:v2_item")?;
+        if let Some(mount_path) = config.mount_path {
+            server::register_route("GET", &mount_path, "http:v2_item")?;
         }
 
         let _ = fs::watch("content", "fs:content_changed")?;

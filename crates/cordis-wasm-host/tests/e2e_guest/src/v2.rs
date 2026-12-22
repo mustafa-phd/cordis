@@ -1,8 +1,6 @@
 use std::cell::RefCell;
 
-use cordis_guest::v2::types::{
-    ConfigEntry, ConfigValue, Header, HttpRequestEnvelope, HttpResponseEnvelope,
-};
+use cordis_guest::v2::types::{ConfigValue, Header, HttpRequestEnvelope, HttpResponseEnvelope};
 use cordis_guest::v2::{self, CordisPluginV2};
 use cordis_guest::{ConfigFieldType, ConfigSchema, export_plugin_v2};
 
@@ -54,6 +52,8 @@ fn format_config_value(value: &ConfigValue, nodes: &[ConfigValue]) -> String {
 }
 
 impl CordisPluginV2 for E2ePluginV2 {
+    type Config = v2::RawConfig;
+
     fn schema() -> Option<ConfigSchema> {
         Some(
             ConfigSchema::new()
@@ -63,11 +63,11 @@ impl CordisPluginV2 for E2ePluginV2 {
         )
     }
 
-    fn init(config: Vec<ConfigEntry>) -> Result<Vec<u8>, String> {
+    fn init(config: v2::RawConfig) -> Result<Vec<u8>, String> {
         let mut summary_parts = Vec::with_capacity(config.len());
         let mut mount_route: Option<String> = None;
 
-        for entry in &config {
+        for entry in config.entries() {
             let formatted = format_config_value(&entry.value, &entry.nodes);
             if entry.key == "mount_route"
                 && let ConfigValue::StringVal(path) = &entry.value

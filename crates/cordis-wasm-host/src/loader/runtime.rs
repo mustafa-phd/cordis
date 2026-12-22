@@ -55,7 +55,8 @@ fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wa
 #[derive(Clone)]
 pub struct WasmPluginLoader {
     pub(super) engine: Engine,
-    pub(super) linker: Arc<Linker<WasmStoreState>>,
+    pub(super) linker_v1: Arc<Linker<WasmStoreState>>,
+    pub(super) linker_v2: Arc<Linker<WasmStoreState>>,
     pub(super) limits: WasmResourceLimits,
     pub(super) wasi_policy: WasmWasiPolicy,
     pub(super) fs_scope: Option<WasmFsScope>,
@@ -109,10 +110,13 @@ impl WasmPluginLoader {
         }
 
         let engine = Engine::new(&config)?;
-        let mut linker = Linker::<WasmStoreState>::new(&engine);
-        add_selective_wasi_to_linker_async(&mut linker)?;
-        Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| state)?;
-        v2::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| {
+        let mut linker_v1 = Linker::<WasmStoreState>::new(&engine);
+        add_selective_wasi_to_linker_async(&mut linker_v1)?;
+        Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker_v1, |state| state)?;
+
+        let mut linker_v2 = Linker::<WasmStoreState>::new(&engine);
+        add_selective_wasi_to_linker_async(&mut linker_v2)?;
+        v2::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker_v2, |state| {
             state
         })?;
 
@@ -139,7 +143,8 @@ impl WasmPluginLoader {
         let cache_capacity = limits.max_cached_components;
         Ok(Self {
             engine,
-            linker: Arc::new(linker),
+            linker_v1: Arc::new(linker_v1),
+            linker_v2: Arc::new(linker_v2),
             limits,
             wasi_policy,
             fs_scope: None,
