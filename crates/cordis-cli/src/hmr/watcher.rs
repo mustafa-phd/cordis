@@ -8,7 +8,9 @@ use cordis_core::integrity::Blake3Hash;
 use cordis_core::lock::lock;
 use cordis_core::{Component, Context, FiberSnapshot};
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
-use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmPluginObserver};
+use cordis_package_wasm::{
+    WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmTrustPolicy,
+};
 use futures_util::future::join_all;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -203,6 +205,7 @@ impl WasmHmr {
             filter: Some(WatchFilter::Patterns(vec![
                 "**/*.wasm".into(),
                 "**/*.wasm.sig".into(),
+                "**/*.wasm.SIG".into(),
                 "**/*.css".into(),
             ])),
             ..Default::default()
@@ -321,19 +324,33 @@ impl WasmHmr {
         };
         let (loader, comps) = (&self.inner.loader, self.inner.ctx.components());
         let skip = (skip_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
-        let comp = match loader
-            .compile_file_with_manifest_if_changed_async(&key, &e.manifest, skip)
-            .await
-        {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return ReloadEvent::Skipped {
-                    path: pstr,
-                    reason: "artifact digest unchanged".into(),
-                };
-            }
-            Err(er) => return err(ReloadErrorPhase::Compile, er.to_string(), vec![]),
-        };
+        let comp =
+            if e.manifest.signature.is_none() && loader.trust_policy() == WasmTrustPolicy::Strict {
+                match loader.compile_file_async(&key).await {
+                    Ok(c) if skip.is_some_and(|d| d == c.digest()) => {
+                        return ReloadEvent::Skipped {
+                            path: pstr,
+                            reason: "artifact digest unchanged".into(),
+                        };
+                    }
+                    Ok(c) => c,
+                    Err(er) => return err(ReloadErrorPhase::Compile, er.to_string(), vec![]),
+                }
+            } else {
+                match loader
+                    .compile_file_with_manifest_if_changed_async(&key, &e.manifest, skip)
+                    .await
+                {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        return ReloadEvent::Skipped {
+                            path: pstr,
+                            reason: "artifact digest unchanged".into(),
+                        };
+                    }
+                    Err(er) => return err(ReloadErrorPhase::Compile, er.to_string(), vec![]),
+                }
+            };
         let digest = comp.digest();
         let obs = e.observer.as_ref().map(|_| WasmPluginObserver::new());
         let new_comp = match loader.into_component_with_manifest(comp, &e.manifest, obs.clone()) {

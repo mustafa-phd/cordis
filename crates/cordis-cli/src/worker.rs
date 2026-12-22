@@ -8,17 +8,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cordis_core::Context;
-use cordis_fs::{Fs, LocalFs};
-use cordis_include::{ComponentMap, Include, IncludeConfig};
-use cordis_logger::{Logger, LoggerService};
-use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits};
+use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
+use cordis_include::{ComponentMap, Include, IncludeConfig, PatchOptions};
+use cordis_logger::{
+    ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService,
+    RotationPolicy,
+};
+use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
+use cordis_spec::ConfigValue;
 use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use url::Url;
 
 use crate::builtin_registry::{
-    RegisteredWasmBridges, register_builtin_components, register_wasm_rpc_bridges,
+    RegisteredWasmBridges, register_builtin_components_with_wasm_loader, register_wasm_rpc_bridges,
 };
-use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig};
+use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig, load_wasm_manifest_file};
 use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
+use crate::integrity::load_trust_store_from_paths;
 use crate::ipc::{
     DEFAULT_MAX_FRAME_SIZE, ExitPayload, IpcError, IpcMessage, StartPayload,
     async_io::{read_frame, write_frame},
@@ -61,12 +69,36 @@ pub fn now_epoch_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-pub fn build_logger(config: &WorkerConfig) -> Arc<LoggerService> {
+pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> {
     let svc = LoggerService::new();
     if let Some(ref lvl) = config.log_level {
         svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| lvl.clone()));
     }
-    Arc::new(svc)
+    let exp_cfg = config.log_format.map_or_else(ExporterConfig::default, |f| {
+        ExporterConfig::default().with_format(f)
+    });
+    if config.log_format.is_some() {
+        if let Some(id) = svc.console_exporter_id() {
+            svc.remove_exporter(id);
+        }
+        svc.register_exporter(Arc::new(ConsoleExporter::with_config(exp_cfg.clone())));
+    }
+    let rotation = match config.log_rotate.as_deref() {
+        Some(spec) => RotationPolicy::parse(spec).map_err(StartupError::boot)?,
+        None => RotationPolicy::None,
+    };
+    if let Some(ref path) = config.log_file {
+        let mut fcfg = FileExporterConfig::new(path)
+            .with_rotation(rotation)
+            .with_exporter_config(exp_cfg);
+        if let Some(max_files) = config.log_max_files {
+            fcfg = fcfg.with_max_files(max_files);
+        }
+        let exp = FileExporter::new(fcfg)
+            .map_err(|e| StartupError::boot(format!("failed to open log file `{path}`: {e}")))?;
+        svc.register_exporter(Arc::new(exp));
+    }
+    Ok(Arc::new(svc))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,11 +166,134 @@ pub fn resolve_watched_env_paths(
         .collect()
 }
 
+fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
+    match v {
+        serde_json::Value::Null => ConfigValue::Null,
+        serde_json::Value::Bool(b) => ConfigValue::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                ConfigValue::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                ConfigValue::Int(i64::try_from(u).unwrap_or(i64::MAX))
+            } else {
+                ConfigValue::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => ConfigValue::String(s),
+        serde_json::Value::Array(xs) => {
+            ConfigValue::Array(xs.into_iter().map(json_to_config_value).collect())
+        }
+        serde_json::Value::Object(map) => ConfigValue::object(
+            map.into_iter()
+                .map(|(k, val)| (k, json_to_config_value(val)))
+                .collect::<Vec<_>>(),
+        ),
+    }
+}
+
+fn build_cli_wasm_patches(
+    config: &WorkerConfig,
+    base_dir: &Path,
+    cfg_dir: &Path,
+) -> Result<Vec<PatchOptions>, StartupError> {
+    let mut manifests = Vec::with_capacity(config.wasm_manifests.len());
+    for raw in &config.wasm_manifests {
+        let p = Path::new(raw);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_dir.join(p)
+        };
+        manifests.push(load_wasm_manifest_file(&resolved).map_err(StartupError::boot)?);
+    }
+    if config.wasm_plugins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let canon_cfg_dir = std::fs::canonicalize(cfg_dir).ok();
+    let mut patches = Vec::with_capacity(config.wasm_plugins.len());
+    for (idx, raw) in config.wasm_plugins.iter().enumerate() {
+        let specifier = {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                if let (Some(cb), Ok(cp)) = (canon_cfg_dir.as_deref(), std::fs::canonicalize(p))
+                    && let Ok(rel) = cp.strip_prefix(cb)
+                {
+                    rel.to_string_lossy().replace('\\', "/")
+                } else {
+                    raw.clone()
+                }
+            } else {
+                raw.clone()
+            }
+        };
+        let stem = Path::new(raw).file_stem().and_then(|s| s.to_str());
+        let matched = manifests
+            .get(idx)
+            .or_else(|| stem.and_then(|st| manifests.iter().find(|m| m.name == st)));
+        let plugin_id = matched
+            .filter(|m| !m.name.is_empty())
+            .map_or_else(|| format!("cli-wasm-{idx}"), |m| m.name.clone());
+        let mut fields: Vec<(String, ConfigValue)> = vec![
+            ("id".into(), ConfigValue::String(plugin_id)),
+            ("name".into(), ConfigValue::String(specifier)),
+        ];
+        let mut inject_set: Vec<String> = Vec::new();
+        if let Some(m) = matched
+            && let Ok(serde_json::Value::Object(obj)) = serde_json::to_value(m)
+        {
+            for (k, v) in obj {
+                if k == "name" || v.is_null() {
+                    continue;
+                }
+                if k == "inject" {
+                    if let serde_json::Value::Array(arr) = v {
+                        for item in arr {
+                            if let Some(s) = item.as_str()
+                                && !inject_set.iter().any(|x| x == s)
+                            {
+                                inject_set.push(s.to_owned());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if matches!(&v, serde_json::Value::Array(a) if a.is_empty()) {
+                    continue;
+                }
+                fields.push((k, json_to_config_value(v)));
+            }
+        }
+        for svc in &config.wasm_inject {
+            let t = svc.trim();
+            if !t.is_empty() && !inject_set.iter().any(|x| x == t) {
+                inject_set.push(t.to_owned());
+            }
+        }
+        if !inject_set.is_empty() {
+            fields.push((
+                "inject".into(),
+                ConfigValue::Array(inject_set.into_iter().map(ConfigValue::String).collect()),
+            ));
+        }
+        patches.push(PatchOptions {
+            insert: Some(vec![ConfigValue::object(fields)]),
+            ..Default::default()
+        });
+    }
+    Ok(patches)
+}
+
+type EnvWatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
+
 pub struct NativeRuntime {
     ctx: Context,
     include: Include,
+    loader: WasmPluginLoader,
     bridges: RegisteredWasmBridges,
+    _fs_mount: MountGuard,
     watched_env_paths: Vec<PathBuf>,
+    env_watches: Vec<EnvWatchHandle>,
+    env_watch_task: Option<JoinHandle<()>>,
 }
 impl NativeRuntime {
     pub fn ctx(&self) -> &Context {
@@ -146,6 +301,9 @@ impl NativeRuntime {
     }
     pub fn include(&self) -> &Include {
         &self.include
+    }
+    pub fn wasm_loader(&self) -> &WasmPluginLoader {
+        &self.loader
     }
     pub fn watched_env_paths(&self) -> &[PathBuf] {
         &self.watched_env_paths
@@ -174,6 +332,10 @@ impl NativeRuntime {
                 kind: StartupErrorKind::MissingConfig { path },
             });
         }
+        let cfg_dir = cfg_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&base_dir);
         let penv = explicit_env
             .cloned()
             .unwrap_or_else(|| std::env::vars().collect());
@@ -182,8 +344,19 @@ impl NativeRuntime {
             load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv)
                 .map_or_else(|_| penv.clone(), |r| r.loaded.env.as_map().clone()),
         );
-        let (ctx, fs) = (Context::new(), Fs::new());
-        fs.mount("file://", Arc::new(LocalFs::new()))
+        let base_dir_canon = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
+        let base_url = Url::from_directory_path(&base_dir_canon).map_err(|()| {
+            StartupError::boot(format!(
+                "invalid base directory: {}",
+                base_dir_canon.display()
+            ))
+        })?;
+        let (ctx, fs) = (
+            Context::new(),
+            Fs::with_base_url(base_url).map_err(StartupError::boot)?,
+        );
+        let fs_mount = fs
+            .mount("file:", Arc::new(LocalFs::new()))
             .map_err(StartupError::boot)?;
         ctx.provide(Arc::new(fs.clone()))
             .map_err(StartupError::boot)?;
@@ -198,58 +371,185 @@ impl NativeRuntime {
             config.allow_loopback_http,
         )
         .map_err(StartupError::boot)?;
+        let limits = WasmResourceLimits::from_profile(config.wasm_profile);
+        let mut loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?;
+        if !config.trust_keys.is_empty() {
+            let store = load_trust_store_from_paths(&config.trust_keys, Some(&base_dir))
+                .map_err(StartupError::boot)?;
+            loader = loader.with_trust_store(store);
+        }
+        let policy = if config.allow_unsigned_wasm {
+            WasmTrustPolicy::AllowUnsigned
+        } else {
+            WasmTrustPolicy::Strict
+        };
+        loader = loader.with_trust_policy(policy);
+
         let components = ComponentMap::new();
-        register_builtin_components(
+        register_builtin_components_with_wasm_loader(
             &components,
             fs.clone(),
             logger.clone(),
-            Some(base_dir),
+            Some(base_dir.clone()),
             Some(Arc::clone(&env_map)),
             bridges.route_registry.clone(),
             config.allow_loopback_http,
+            Some(loader.clone()),
             #[cfg(feature = "http")]
             Some(bridges.http_bridge.clone()),
         );
-        let limits = WasmResourceLimits::from_profile(config.wasm_profile);
-        let loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?;
+        let patches = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
         let ienv: HashMap<String, String> = env_map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let icfg = IncludeConfig {
-            path: cfg_str,
+            path: cfg_str.clone(),
             mode: config.mode.clone(),
             initial: None,
-            patches: Vec::new(),
-            watch: false,
+            patches,
+            watch: config.watch,
             env: Some(Arc::new(ienv)),
         };
-        let include =
-            Include::start_with_wasm_loader(ctx.clone(), fs, icfg, components, loader, None)
-                .await
-                .map_err(StartupError::boot)?;
+        let include = Include::start_with_wasm_loader(
+            ctx.clone(),
+            fs.clone(),
+            icfg,
+            components,
+            loader.clone(),
+            None,
+        )
+        .await
+        .map_err(StartupError::boot)?;
         include.settle().await.map_err(StartupError::boot)?;
         let watched_env_paths = resolve_watched_env_paths(&cfg_path, &config.env, &penv);
+        let (env_watches, env_watch_task) = if config.watch && !watched_env_paths.is_empty() {
+            spawn_env_watcher(
+                &fs,
+                &watched_env_paths,
+                cfg_str,
+                config.env.clone(),
+                penv,
+                include.clone(),
+                Arc::clone(&bridges.live_env),
+            )
+        } else {
+            (Vec::new(), None)
+        };
         Ok(Self {
             ctx,
             include,
+            loader,
             bridges,
+            _fs_mount: fs_mount,
             watched_env_paths,
+            env_watches,
+            env_watch_task,
         })
     }
 
-    pub async fn shutdown(self, _signal: Option<SignalKind>) {
+    pub async fn shutdown(mut self, _signal: Option<SignalKind>) {
+        if let Some(task) = self.env_watch_task.take() {
+            task.abort();
+        }
+        for (w, unsub) in self.env_watches.drain(..) {
+            unsub();
+            w.dispose();
+        }
         let _ = self.include.dispose().await;
         let _ = self.ctx.fiber().dispose().await;
         self.bridges.dispose();
     }
 }
 
+fn spawn_env_watcher(
+    fs: &Fs,
+    watched_env_paths: &[PathBuf],
+    cfg_str: String,
+    env_opts: EnvLoadOptions,
+    penv: BTreeMap<String, String>,
+    include: Include,
+    live_env: crate::builtin_registry::LiveEnvMap,
+) -> (Vec<EnvWatchHandle>, Option<JoinHandle<()>>) {
+    let mut by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    for p in watched_env_paths {
+        let dir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+            continue;
+        };
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            by_dir.entry(canon_dir).or_default().insert(name.to_owned());
+        }
+    }
+    if by_dir.is_empty() {
+        return (Vec::new(), None);
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+    let mut handles = Vec::with_capacity(by_dir.len());
+    for (dir, names) in by_dir {
+        let Ok(url) = Url::from_directory_path(&dir) else {
+            continue;
+        };
+        let filter = WatchFilter::Predicate(Arc::new(move |rel: &str, _| {
+            let norm = rel.replace('\\', "/");
+            let fname = norm.rsplit('/').next().unwrap_or(&norm);
+            names.contains(fname)
+        }));
+        if let Ok(w) = fs.watch(
+            url,
+            WatchOptions {
+                debounce_ms: Some(40),
+                filter: Some(filter),
+            },
+        ) {
+            let tx_c = tx.clone();
+            let unsub = w.on_change(move |_| {
+                let _ = tx_c.send(());
+            });
+            handles.push((w, unsub));
+        }
+    }
+    if handles.is_empty() {
+        return (Vec::new(), None);
+    }
+    let task = tokio::spawn(async move {
+        let mut deb = WatchDebouncer::new(Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                Some(()) = rx.recv() => deb.push((), Instant::now()),
+                _ = async {
+                    if let Some(dl) = deb.deadline() {
+                        tokio::time::sleep_until(dl.into()).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if deb.drain_ready(Instant::now()).is_some()
+                        && let Ok(res) = load_cli_env_for_config_with_process_env(&cfg_str, &env_opts, &penv)
+                    {
+                        let next_map = Arc::new(res.loaded.env.as_map().clone());
+                        *live_env.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&next_map);
+                        let ienv: HashMap<String, String> = next_map
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        let _ = include.refresh_with_env(Arc::new(ienv)).await;
+                    }
+                }
+            }
+        }
+    });
+    (handles, Some(task))
+}
+
 pub async fn run_in_process_with_env(
     config: WorkerConfig,
     explicit_env: Option<&BTreeMap<String, String>>,
 ) -> Result<i32, StartupError> {
-    let svc = build_logger(&config);
+    let svc = build_logger(&config)?;
     let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), explicit_env).await?;
     let _ = tokio::signal::ctrl_c().await;
     rt.shutdown(Some(SignalKind::SigInt)).await;
@@ -263,7 +563,13 @@ pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> 
     else {
         return Ok(1);
     };
-    let svc = build_logger(&bs.config);
+    let svc = match build_logger(&bs.config) {
+        Ok(svc) => svc,
+        Err(e) => {
+            eprintln!("cordis worker boot error: {e}");
+            return Ok(1);
+        }
+    };
     let rt = match NativeRuntime::boot(&bs.config, &svc.logger("worker")).await {
         Ok(rt) => rt,
         Err(e) => {

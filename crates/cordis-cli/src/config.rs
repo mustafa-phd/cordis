@@ -12,6 +12,8 @@ pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
 pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
 pub const DEFAULT_WIT_WORLD: &str = "plugin";
 pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "plugin-with-schema"];
+pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
+pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
 pub use cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT;
 
 /// Recursively converts `camelCase` object keys in a [`ConfigValue`] to `snake_case`.

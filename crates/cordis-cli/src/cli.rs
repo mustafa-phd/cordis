@@ -162,6 +162,8 @@ const SCAF_O: &[OptSpec] = &[
     opt!(v "template", Some('t'), "tpl", "Project template"),
     opt!(b "yes", Some('y'), "Accept defaults"),
     opt!(b "force", Some('f'), "Overwrite non-empty dir"),
+    opt!(b "ignore-existing", None, "Keep existing files in non-empty dir"),
+    opt!(b "git", None, "Initialize a git repository"),
     opt!(b "dry-run", None, "Preview without writing"),
     H,
 ];
@@ -169,8 +171,8 @@ const SCAF_O: &[OptSpec] = &[
 pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     "" [] "cordis [-C <dir>] <command> [options]" => "Cordis CLI" : [ROOT_O[0], ROOT_O[1], H];
     "help" ["h"] "cordis help [command]" => "Display command help" : [H];
-    "init" [] "cordis init [dir] [options]" => "Initialize a Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], H];
-    "new" ["create"] "cordis new [name] [options]" => "Create a new Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], H];
+    "init" [] "cordis init [dir] [options]" => "Initialize a Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
+    "new" ["create"] "cordis new [name] [options]" => "Create a new Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
     "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : [opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"), opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"), MD, EF, NE, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
     "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : [opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"), opt!(b "no-hmr", None, "Disable HMR server"), TG, WD, RL, JB, SK, MD, EF, NE, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
     "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : [TG, WD, RL, JB, SK, MD, EF, NE, H];
@@ -435,9 +437,9 @@ pub fn generate_completions(shell: Shell) -> String {
 mod runtime_actions {
     use super::*;
     use crate::config::{
-        BuildRunOptions, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_WASM_BUILD_TARGET,
-        EnvLoadOptions, WorkerConfig, validate_log_rotate_spec, validate_wasm_plugin_path,
-        validate_wit_world,
+        BuildRunOptions, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_PUBLIC_KEY_PATH,
+        DEFAULT_SECRET_KEY_PATH, DEFAULT_WASM_BUILD_TARGET, EnvLoadOptions, WorkerConfig,
+        validate_log_rotate_spec, validate_wasm_plugin_path, validate_wit_world,
     };
     use crate::integrity::{DEFAULT_WIT_VERSION, resolve_wit_contract};
     use cordis_logger::OutputFormat;
@@ -575,7 +577,7 @@ mod runtime_actions {
         };
     }
     opt_structs! {
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct ScaffoldActionOptions { pub target: Option<String>, pub template: Option<String>, pub yes: bool, pub force: bool, pub dry_run: bool }
+        #[derive(Debug, Clone, PartialEq, Eq)] pub struct ScaffoldActionOptions { pub target: Option<String>, pub template: Option<String>, pub yes: bool, pub force: bool, pub ignore_existing: bool, pub git: bool, pub dry_run: bool }
         #[derive(Debug, Clone, PartialEq)] pub struct RunOptions { pub config: WorkerConfig, pub in_process: bool, pub env: EnvLoadOptions }
         #[derive(Debug, Clone, PartialEq)] pub struct DevOptions { pub config: WorkerConfig, pub build: BuildRunOptions, pub debounce_ms: u64, pub hmr_port: u16, pub no_hmr: bool, pub env: EnvLoadOptions }
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct BuildOptions { pub path: String, pub build: BuildRunOptions, pub env: EnvLoadOptions }
@@ -591,7 +593,7 @@ mod runtime_actions {
     cblk! {
         impl ScaffoldActionOptions {
             pub fn to_create_args(&self) -> crate::scaffold::CreateArgs {
-                crate::scaffold::CreateArgs { dry_run: self.dry_run, forced: self.force, template: self.template.clone(), yes: self.yes, project: self.target.clone(), ..Default::default() }
+                crate::scaffold::CreateArgs { dry_run: self.dry_run, forced: self.force, ignore_existing: self.ignore_existing, git: self.git, template: self.template.clone(), yes: self.yes, project: self.target.clone() }
             }
         }
         #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,8 +702,12 @@ mod runtime_actions {
             match c {
                 "help" => show_command_help(p.pos.first().map_or("", String::as_str)).map(CliAction::Output).ok_or_else(|| syn(c, "unknown command")),
                 "init" | "new" => {
+                    let (force, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
+                    if force && ignore_existing {
+                        return Err(syn(c, "cannot use `--force` and `--ignore-existing` together"));
+                    }
                     let target = p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into()));
-                    let o = ScaffoldActionOptions { target, template: p.sopt("template"), yes: p.fl("yes"), force: p.fl("force"), dry_run: p.fl("dry-run") };
+                    let o = ScaffoldActionOptions { target, template: p.sopt("template"), yes: p.fl("yes"), force, ignore_existing, git: p.fl("git"), dry_run: p.fl("dry-run") };
                     Ok(if c == "init" { CliAction::Init(o) } else { CliAction::New(o) })
                 }
                 "run" => {
@@ -728,7 +734,7 @@ mod runtime_actions {
                     trust_keys.extend(p.list("trust-key"));
                     Ok(CliAction::Doctor(DoctorOptions { path, extra_plugins: p.wasm(c, base.wasm_plugins)?, trust_keys, allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"), env, json: p.fl("json") }))
                 }
-                "keygen" => Ok(CliAction::Keygen(KeygenOptions { out_secret: p.opt("out-secret").unwrap_or("./cordis-signing.sk").into(), out_public: p.opt("out-public").unwrap_or("./cordis-signing.pk").into(), force: p.fl("force") })),
+                "keygen" => Ok(CliAction::Keygen(KeygenOptions { out_secret: p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(), out_public: p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into(), force: p.fl("force") })),
                 "sign-wasm" => Ok(CliAction::SignWasm(SignWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, secret_key_path: req_key()?, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name") })),
                 "sign-ledger" => Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out") })),
                 "verify-wasm" => Ok(CliAction::VerifyWasm(VerifyWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, sig_path: p.sopt("sig"), trust_keys: p.list("trust-key"), plugin_name: p.sopt("plugin-name") })),

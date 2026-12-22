@@ -1,20 +1,16 @@
 //! Configuration validation (`check`), inspection (`config`), environment & integrity
 //! diagnostics (`doctor`), runtime summary (`info`), dependency graphs, and JSON Schema export.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use cordis_env::{EnvError, is_sensitive_key};
-use cordis_include::{dump_yaml, parse_yaml};
-use cordis_package_wasm::is_wasm_path;
-use cordis_spec::{ConfigValue, GROUP_NAME, dump_json};
+use cordis_include::parse_yaml;
+use cordis_spec::{ConfigValue, GROUP_NAME};
 use serde::Serialize;
 
-use crate::cli::{
-    CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, GraphFormat, InfoOptions,
-};
-use crate::config::{EnvLoadOptions, extract_plugin_builds, validate_wasm_plugin_path};
-use crate::env_loader::{CliEnvResult, resolve_effective_mode};
+use crate::cli::GraphFormat;
+use crate::config::{extract_plugin_builds, validate_wasm_plugin_path};
+use crate::env_loader::CliEnvResult;
 
 pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll forbidden)";
 pub const REDACTED_VALUE: &str = "[REDACTED]";
@@ -254,36 +250,186 @@ pub fn format_info(r: &InfoReport) -> String {
 }
 
 pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
-    let (title, desc) = match service {
-        None => ("cordis.yml", "Cordis application configuration schema"),
-        Some("@cordisjs/server" | "server") => (
-            "@cordisjs/server",
-            "Cordis HTTP server service configuration",
-        ),
-        Some("@cordisjs/http" | "http") => {
-            ("@cordisjs/http", "Cordis HTTP client service configuration")
-        }
-        Some("@cordisjs/env" | "env") => {
-            ("@cordisjs/env", "Cordis environment service configuration")
-        }
-        Some("@cordisjs/template" | "template") => (
-            "@cordisjs/template",
-            "Cordis template service configuration",
-        ),
+    let schema = match service {
+        None => serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "cordis.yml",
+            "description": "Cordis application configuration schema",
+            "type": "object",
+            "properties": {
+                "plugins": {
+                    "type": "array",
+                    "description": "Plugin and service declarations",
+                    "items": { "$ref": "#/$defs/PluginSpec" }
+                },
+                "wasm_plugins": {
+                    "type": "array",
+                    "description": "WASM plugin declarations",
+                    "items": { "$ref": "#/$defs/PluginSpec" }
+                },
+                "builds": {
+                    "type": "array",
+                    "description": "WASM plugin build targets",
+                    "items": { "$ref": "#/$defs/PluginBuildConfig" }
+                },
+                "plugin_builds": {
+                    "type": "array",
+                    "description": "WASM plugin build targets",
+                    "items": { "$ref": "#/$defs/PluginBuildConfig" }
+                }
+            },
+            "$defs": {
+                "PluginSpec": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "id": { "type": "string", "description": "Unique plugin instance identifier" },
+                        "name": { "type": "string", "description": "Built-in @cordisjs/* service name or .wasm plugin path" },
+                        "disabled": { "type": "boolean", "description": "Disable this plugin entry" },
+                        "config": { "type": "object", "description": "Plugin or service configuration object" },
+                        "inject": {
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } },
+                                { "type": "object" }
+                            ],
+                            "description": "Host services injected into the plugin"
+                        },
+                        "profile": { "type": "string", "enum": ["minimal", "standard", "polyglot"] },
+                        "fs_root": { "type": "string", "description": "Confined filesystem root for WASM plugin" },
+                        "limits": { "type": "object", "description": "WASM resource limit overrides" },
+                        "wasi": { "type": "object", "description": "WASI capability policy" }
+                    }
+                },
+                "PluginBuildConfig": {
+                    "type": "object",
+                    "required": ["source", "output"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "source": { "type": "string", "description": "Plugin source directory" },
+                        "toolchain": { "type": "string", "enum": ["auto", "rust", "c", "cpp", "go", "python", "js", "ts"] },
+                        "world": { "type": "string", "enum": ["plugin", "plugin-with-schema"] },
+                        "sign_key": { "type": "string", "description": "ML-DSA-65 signing secret key path" },
+                        "watch": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+                        "watch_ignore": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+                        "ignore_dirs": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+                        "watch_extensions": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+                        "build": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+                        "output": { "type": "string", "description": "Output .wasm artifact path" },
+                        "artifact": { "type": "string", "description": "Intermediate built .wasm artifact path" }
+                    }
+                }
+            }
+        }),
+        Some("@cordisjs/server" | "server") => serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "@cordisjs/server",
+            "description": "Cordis HTTP server service configuration",
+            "type": "object",
+            "properties": {
+                "host": { "type": "string", "default": "127.0.0.1", "description": "Bind host address" },
+                "port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Bind TCP port" },
+                "max_port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Upper port bound for fallback" },
+                "public_url": { "type": "string", "description": "Externally visible base URL" },
+                "body_limit": { "type": "integer", "minimum": 0, "description": "Maximum request body size in bytes" },
+                "force_close_connections": { "type": "boolean", "description": "Force-close connections on shutdown" },
+                "return_503_on_closing": { "type": "boolean", "description": "Return HTTP 503 while shutting down" },
+                "close_timeout_ms": { "type": "integer", "minimum": 0 },
+                "workers": { "type": "integer", "minimum": 1, "description": "HTTP worker thread count" },
+                "compression": { "type": "object", "description": "Response compression settings" },
+                "request_id_header": { "type": "string" },
+                "max_payload": { "type": "integer", "minimum": 0 },
+                "heartbeat_interval_ms": { "type": "integer", "minimum": 0 },
+                "heartbeat_timeout_ms": { "type": "integer", "minimum": 0 },
+                "keep_alive_ms": { "type": "integer", "minimum": 0 },
+                "client_request_timeout_ms": { "type": "integer", "minimum": 0 },
+                "request_timeout_ms": { "type": "integer", "minimum": 0 },
+                "max_connections": { "type": "integer", "minimum": 0 },
+                "max_header_bytes": { "type": "integer", "minimum": 0 },
+                "security_headers": { "type": "object", "description": "HTTP security response header policy" },
+                "health": { "type": "object", "description": "Liveness and readiness probe configuration" },
+                "error_format": { "type": "string", "enum": ["json", "text", "html"] },
+                "tls": { "type": "object", "description": "TLS certificate and key configuration" }
+            }
+        }),
+        Some("@cordisjs/http" | "http") => serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "@cordisjs/http",
+            "description": "Cordis HTTP client service configuration",
+            "type": "object",
+            "properties": {
+                "base_url": { "type": "string", "description": "Default base URL for outbound requests" },
+                "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Default request headers" },
+                "timeout": { "type": "integer", "minimum": 0, "description": "Total request timeout in milliseconds" },
+                "connect_timeout": { "type": "integer", "minimum": 0, "description": "TCP connect timeout in milliseconds" },
+                "headers_timeout": { "type": "integer", "minimum": 0 },
+                "body_timeout": { "type": "integer", "minimum": 0 },
+                "redirect": { "type": "string", "enum": ["follow", "error", "manual"] },
+                "max_redirects": { "type": "integer", "minimum": 0 },
+                "max_body_bytes": { "type": "integer", "minimum": 0 },
+                "max_sse_event_bytes": { "type": "integer", "minimum": 0 },
+                "auto_decompress": { "type": "boolean" },
+                "max_decompression_ratio": { "type": "integer", "minimum": 1 },
+                "keep_alive": { "type": "boolean" },
+                "proxy_agent": { "type": "string" },
+                "no_proxy": { "type": "array", "items": { "type": "string" } },
+                "retry": { "type": "object", "description": "Retry policy configuration" },
+                "tls": { "type": "object", "description": "Outbound TLS configuration" },
+                "block_private_ips": { "type": "boolean", "description": "SSRF protection blocking private IP ranges" },
+                "allow_loopback": { "type": "boolean", "description": "Permit requests to loopback addresses" }
+            }
+        }),
+        Some("@cordisjs/env" | "env") => serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "@cordisjs/env",
+            "description": "Cordis environment service configuration",
+            "type": "object",
+            "properties": {
+                "populate": { "type": "boolean", "default": false, "description": "Populate loaded variables into context" },
+                "mode": { "type": "string", "description": "Environment mode name (e.g. development, production)" },
+                "env_dir": { "type": "string", "description": "Directory containing .env files" },
+                "env_file_path": { "type": "array", "items": { "type": "string" }, "description": "Explicit .env file paths" },
+                "env_prefix": { "type": "array", "items": { "type": "string" }, "description": "Allowed environment variable prefixes" }
+            }
+        }),
+        Some("@cordisjs/template" | "template") => serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "@cordisjs/template",
+            "description": "Cordis template service configuration",
+            "type": "object",
+            "properties": {
+                "max_fuel": { "type": "integer", "minimum": 1, "description": "Maximum VM execution fuel per render" },
+                "max_depth": { "type": "integer", "minimum": 1, "description": "Maximum template nesting/call depth" },
+                "max_loop_iterations": { "type": "integer", "minimum": 1, "description": "Maximum loop iterations per render" },
+                "max_allocations": { "type": "integer", "minimum": 1, "description": "Maximum heap allocations per render" }
+            }
+        }),
         Some(s) => return Err(format!("unknown service `{s}` for schema export")),
     };
-    Ok(format!(
-        "{{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"title\": \"{title}\",\n  \"description\": \"{desc}\",\n  \"type\": \"object\"\n}}\n"
-    ))
+    let mut out = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
+    out.push('\n');
+    Ok(out)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
-    use crate::cli::CORDIS_VERSION;
-    use crate::env_loader::load_cli_env_for_config_with_process_env;
+    use crate::cli::{
+        CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions,
+    };
+    use crate::config::EnvLoadOptions;
+    use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_effective_mode};
     use crate::integrity::load_trust_store_from_paths;
-    use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
+    use cordis_env::EnvValueSource;
+    use cordis_include::{
+        apply_patches, dump_yaml, interpolate_env_with, overlay_layers_to_patches,
+        parse_overlay_yaml, resolve_overlay_paths, validate_mode_name,
+    };
+    use cordis_package_wasm::{
+        WasmSignatureEnvelope, is_wasm_path, validate_wasm_component_header,
+    };
+    use cordis_spec::{PathSegment, dump_json};
+    use std::collections::{BTreeMap, HashMap};
     use std::path::{Path, PathBuf};
 
     pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> {
@@ -302,15 +448,344 @@ mod native {
             base.join(p)
         }
     }
-    fn config_wasm_paths(content: &str) -> Vec<String> {
-        let doc = parse_yaml(content);
+    fn config_wasm_paths_from_value(v: &ConfigValue) -> Vec<String> {
         let mut es = Vec::new();
-        collect_plugins(&doc.value, &mut es);
+        collect_plugins(v, &mut es);
         es.into_iter()
             .map(|(_, n, _)| n)
             .filter(|n| is_wasm_path(n))
             .map(String::from)
             .collect()
+    }
+    fn config_wasm_paths(content: &str) -> Vec<String> {
+        config_wasm_paths_from_value(&parse_yaml(content).value)
+    }
+
+    struct ResolvedConfig {
+        value: ConfigValue,
+        mode: String,
+        origins: HashMap<String, String>,
+    }
+
+    fn format_yaml_errors(file: &str, errs: &[cordis_include::YamlError]) -> String {
+        errs.iter()
+            .map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn format_path_segments(segs: &[PathSegment]) -> String {
+        let mut out = String::new();
+        for seg in segs {
+            if !out.is_empty() {
+                out.push('.');
+            }
+            match seg {
+                PathSegment::Key(k) => out.push_str(k),
+                PathSegment::Index(i) => {
+                    let _ = write!(out, "{i}");
+                }
+            }
+        }
+        out
+    }
+
+    fn record_leaf_origins(
+        v: &ConfigValue,
+        prefix: &str,
+        source: &str,
+        out: &mut HashMap<String, String>,
+    ) {
+        match v {
+            ConfigValue::RawValue(i) => record_leaf_origins(i, prefix, source, out),
+            ConfigValue::Object(es) => {
+                if es.is_empty() && !prefix.is_empty() {
+                    out.insert(prefix.to_owned(), source.to_owned());
+                } else {
+                    for (k, val) in es {
+                        let next = if prefix.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{prefix}.{k}")
+                        };
+                        record_leaf_origins(val, &next, source, out);
+                    }
+                }
+            }
+            ConfigValue::Array(xs) => {
+                if xs.is_empty() && !prefix.is_empty() {
+                    out.insert(prefix.to_owned(), source.to_owned());
+                } else {
+                    for (i, val) in xs.iter().enumerate() {
+                        let next = if prefix.is_empty() {
+                            i.to_string()
+                        } else {
+                            format!("{prefix}.{i}")
+                        };
+                        record_leaf_origins(val, &next, source, out);
+                    }
+                }
+            }
+            _ => {
+                if !prefix.is_empty() {
+                    out.insert(prefix.to_owned(), source.to_owned());
+                }
+            }
+        }
+    }
+
+    fn merge_object_with_origins(
+        base: &ConfigValue,
+        overlay: &ConfigValue,
+        prefix: &str,
+        ov_src: &str,
+        origins: &mut HashMap<String, String>,
+    ) -> ConfigValue {
+        let (ConfigValue::Object(b), ConfigValue::Object(o)) = (base, overlay) else {
+            record_leaf_origins(overlay, prefix, ov_src, origins);
+            return overlay.clone();
+        };
+        let mut merged = b.clone();
+        for (k, v) in o {
+            let next_path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            let next_val = match merged.get(k) {
+                Some(ex) => merge_object_with_origins(ex, v, &next_path, ov_src, origins),
+                None => {
+                    record_leaf_origins(v, &next_path, ov_src, origins);
+                    v.clone()
+                }
+            };
+            merged.insert(k.clone(), next_val);
+        }
+        ConfigValue::Object(merged)
+    }
+
+    fn flatten_leaves(v: &ConfigValue, prefix: &str, out: &mut BTreeMap<String, ConfigValue>) {
+        match v {
+            ConfigValue::RawValue(i) => flatten_leaves(i, prefix, out),
+            ConfigValue::Object(es) => {
+                if es.is_empty() && !prefix.is_empty() {
+                    out.insert(
+                        prefix.to_owned(),
+                        ConfigValue::object(Vec::<(String, ConfigValue)>::new()),
+                    );
+                } else {
+                    for (k, val) in es {
+                        let next = if prefix.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{prefix}.{k}")
+                        };
+                        flatten_leaves(val, &next, out);
+                    }
+                }
+            }
+            ConfigValue::Array(xs) => {
+                if xs.is_empty() && !prefix.is_empty() {
+                    out.insert(prefix.to_owned(), ConfigValue::Array(Vec::new()));
+                } else {
+                    for (i, val) in xs.iter().enumerate() {
+                        let next = if prefix.is_empty() {
+                            i.to_string()
+                        } else {
+                            format!("{prefix}.{i}")
+                        };
+                        flatten_leaves(val, &next, out);
+                    }
+                }
+            }
+            other => {
+                if !prefix.is_empty() {
+                    out.insert(prefix.to_owned(), other.clone());
+                }
+            }
+        }
+    }
+
+    fn extract_env_var_refs(s: &str) -> Vec<String> {
+        let mut refs = Vec::new();
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i + 2 < b.len() {
+            if b[i] == b'$' && b[i + 1] == b'{' {
+                let start = i + 2;
+                let mut end = start;
+                while end < b.len() && !matches!(b[end], b'}' | b':' | b'-' | b'?') {
+                    end += 1;
+                }
+                if end > start {
+                    refs.push(s[start..end].to_owned());
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        refs
+    }
+
+    fn record_env_origins(
+        v: &ConfigValue,
+        prefix: &str,
+        sources: &BTreeMap<String, EnvValueSource>,
+        origins: &mut HashMap<String, String>,
+    ) {
+        match v {
+            ConfigValue::RawValue(i) => record_env_origins(i, prefix, sources, origins),
+            ConfigValue::Object(es) => {
+                for (k, val) in es {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    record_env_origins(val, &next, sources, origins);
+                }
+            }
+            ConfigValue::Array(xs) => {
+                for (i, val) in xs.iter().enumerate() {
+                    let next = if prefix.is_empty() {
+                        i.to_string()
+                    } else {
+                        format!("{prefix}.{i}")
+                    };
+                    record_env_origins(val, &next, sources, origins);
+                }
+            }
+            ConfigValue::String(s) if s.contains("${") => {
+                let env_srcs: Vec<String> = extract_env_var_refs(s)
+                    .into_iter()
+                    .filter_map(|var| {
+                        sources.get(&var).map(|src| match src {
+                            EnvValueSource::File { file, line } => format!("{file}:{line}"),
+                            EnvValueSource::ProcessEnv => "process.env".to_owned(),
+                        })
+                    })
+                    .collect();
+                if !env_srcs.is_empty() && !prefix.is_empty() {
+                    origins.insert(prefix.to_owned(), env_srcs.join(", "));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_config_sync(
+        cfg_path: &Path,
+        env_res: &CliEnvResult,
+    ) -> Result<ResolvedConfig, String> {
+        let mode = validate_mode_name(&env_res.mode)
+            .map_err(|e| e.to_string())?
+            .to_owned();
+        let cs = cfg_path.to_string_lossy().into_owned();
+        let raw = std::fs::read_to_string(cfg_path).map_err(|e| format!("read {cs}: {e}"))?;
+        let doc = parse_yaml(&raw);
+        if !doc.errors.is_empty() {
+            return Err(format_yaml_errors(&cs, &doc.errors));
+        }
+
+        let mut origins: HashMap<String, String> = HashMap::new();
+        record_leaf_origins(&doc.value, "", "base", &mut origins);
+
+        let ov_paths = resolve_overlay_paths(&cs, Some(&mode)).map_err(|e| e.to_string())?;
+        let mut merged = doc.value;
+        for ov_path in ov_paths.into_iter().flatten() {
+            let p = Path::new(&ov_path);
+            if !p.exists() {
+                continue;
+            }
+            let ov_raw =
+                std::fs::read_to_string(p).map_err(|e| format!("read overlay {ov_path}: {e}"))?;
+            match &merged {
+                ConfigValue::Array(cur_items) => {
+                    let layer = parse_overlay_yaml(&ov_path, &ov_raw)
+                        .map_err(|errs| format_yaml_errors(&ov_path, &errs))?;
+                    let mut before = BTreeMap::new();
+                    flatten_leaves(&merged, "", &mut before);
+                    let patches = overlay_layers_to_patches(cur_items, &[layer.as_slice()]);
+                    let next_items = apply_patches(cur_items, &patches).data;
+                    merged = ConfigValue::Array(next_items);
+                    let mut after = BTreeMap::new();
+                    flatten_leaves(&merged, "", &mut after);
+                    for (k, v) in after {
+                        if before.get(&k) != Some(&v) {
+                            origins.insert(k, ov_path.clone());
+                        }
+                    }
+                }
+                ConfigValue::Object(_) => {
+                    let ov_doc = parse_yaml(&ov_raw);
+                    if !ov_doc.errors.is_empty() {
+                        return Err(format_yaml_errors(&ov_path, &ov_doc.errors));
+                    }
+                    merged = merge_object_with_origins(
+                        &merged,
+                        &ov_doc.value,
+                        "",
+                        &ov_path,
+                        &mut origins,
+                    );
+                }
+                _ => {
+                    let ov_doc = parse_yaml(&ov_raw);
+                    if !ov_doc.errors.is_empty() {
+                        return Err(format_yaml_errors(&ov_path, &ov_doc.errors));
+                    }
+                    record_leaf_origins(&ov_doc.value, "", &ov_path, &mut origins);
+                    merged = ov_doc.value;
+                }
+            }
+        }
+
+        record_env_origins(&merged, "", &env_res.loaded.sources, &mut origins);
+        let interp = interpolate_env_with(&merged, env_res.loaded.env.as_map(), &[]);
+        if !interp.issues.is_empty() {
+            let msg = interp
+                .issues
+                .iter()
+                .map(|iss| {
+                    let loc = iss.location.as_ref().map_or_else(
+                        || format!("{cs}:1:1"),
+                        |l| {
+                            let fname = if l.filename.is_empty() {
+                                cs.as_str()
+                            } else {
+                                l.filename.as_str()
+                            };
+                            format!("{fname}:{}:{}", l.line, l.column)
+                        },
+                    );
+                    let kp = format_path_segments(&iss.path);
+                    if kp.is_empty() {
+                        format!("{loc}: {}", iss.message)
+                    } else {
+                        format!("{loc} ({kp}): {}", iss.message)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(msg);
+        }
+
+        Ok(ResolvedConfig {
+            value: interp.value,
+            mode,
+            origins,
+        })
+    }
+
+    fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOutput, String> {
+        match fmt {
+            ConfigFormat::Yaml => Ok(ConfigOutput::Text(dump_yaml(val))),
+            ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(val))),
+            ConfigFormat::Postcard => postcard::to_allocvec(val)
+                .map(ConfigOutput::Binary)
+                .map_err(|e| e.to_string()),
+        }
     }
 
     pub fn collect_info(o: &InfoOptions) -> InfoReport {
@@ -397,23 +872,124 @@ mod native {
         o: &ConfigOptions,
         penv: &BTreeMap<String, String>,
     ) -> Result<ConfigOutput, String> {
-        load_cli_env_for_config_with_process_env(&o.path, &o.env, penv)
+        let env_res = load_cli_env_for_config_with_process_env(&o.path, &o.env, penv)
             .map_err(|e| format!("failed to load .env files: {e}"))?;
-        let raw = std::fs::read_to_string(&o.path).map_err(|e| format!("read {}: {e}", o.path))?;
-        let red = redact_config_value(&parse_yaml(&raw).value, o.reveal);
+        let active = resolve_config_sync(Path::new(&o.path), &env_res)?;
+
+        if let Some(ref target_mode_raw) = o.diff {
+            let target_mode = validate_mode_name(target_mode_raw)
+                .map_err(|e| e.to_string())?
+                .to_owned();
+            let mut target_env_opts = o.env.clone();
+            target_env_opts.mode = Some(target_mode.clone());
+            let target_env =
+                load_cli_env_for_config_with_process_env(&o.path, &target_env_opts, penv).map_err(
+                    |e| format!("failed to load .env files for mode `{target_mode}`: {e}"),
+                )?;
+            let target = resolve_config_sync(Path::new(&o.path), &target_env)?;
+
+            let red_active = redact_config_value(&active.value, o.reveal);
+            let red_target = redact_config_value(&target.value, o.reveal);
+            let (sel_active, sel_target) = match o.key.as_deref() {
+                Some(k) => (
+                    lookup_config_key(&red_active, k)
+                        .cloned()
+                        .unwrap_or(ConfigValue::Null),
+                    lookup_config_key(&red_target, k)
+                        .cloned()
+                        .unwrap_or(ConfigValue::Null),
+                ),
+                None => (red_active, red_target),
+            };
+            let (mut flat_a, mut flat_b) = (BTreeMap::new(), BTreeMap::new());
+            let pfx = o.key.as_deref().unwrap_or("");
+            flatten_leaves(&sel_active, pfx, &mut flat_a);
+            flatten_leaves(&sel_target, pfx, &mut flat_b);
+            let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+            for (k, vb) in &flat_b {
+                match flat_a.get(k) {
+                    None => added.push((k.clone(), vb.clone())),
+                    Some(va) if va != vb => changed.push((
+                        k.clone(),
+                        ConfigValue::object(vec![
+                            ("from".to_owned(), va.clone()),
+                            ("to".to_owned(), vb.clone()),
+                        ]),
+                    )),
+                    Some(_) => {}
+                }
+            }
+            for (k, va) in &flat_a {
+                if !flat_b.contains_key(k) {
+                    removed.push((k.clone(), va.clone()));
+                }
+            }
+            let diff_val = ConfigValue::object(vec![
+                ("from_mode".to_owned(), ConfigValue::String(active.mode)),
+                ("to_mode".to_owned(), ConfigValue::String(target.mode)),
+                ("added".to_owned(), ConfigValue::object(added)),
+                ("removed".to_owned(), ConfigValue::object(removed)),
+                ("changed".to_owned(), ConfigValue::object(changed)),
+            ]);
+            return encode_config_output(&diff_val, o.format);
+        }
+
+        let red = redact_config_value(&active.value, o.reveal);
+        if o.origins {
+            let mut flat = BTreeMap::new();
+            flatten_leaves(&red, "", &mut flat);
+            let entries: Vec<(String, ConfigValue)> = if let Some(ref k) = o.key {
+                let pfx = format!("{k}.");
+                let matched: Vec<_> = flat
+                    .into_iter()
+                    .filter(|(path, _)| path == k || path.starts_with(&pfx))
+                    .map(|(path, val)| {
+                        let origin = active
+                            .origins
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_else(|| "base".to_owned());
+                        (
+                            path,
+                            ConfigValue::object(vec![
+                                ("value".to_owned(), val),
+                                ("origin".to_owned(), ConfigValue::String(origin)),
+                            ]),
+                        )
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    return Err(format!("config key `{k}` not found"));
+                }
+                matched
+            } else {
+                flat.into_iter()
+                    .map(|(path, val)| {
+                        let origin = active
+                            .origins
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_else(|| "base".to_owned());
+                        (
+                            path,
+                            ConfigValue::object(vec![
+                                ("value".to_owned(), val),
+                                ("origin".to_owned(), ConfigValue::String(origin)),
+                            ]),
+                        )
+                    })
+                    .collect()
+            };
+            return encode_config_output(&ConfigValue::object(entries), o.format);
+        }
+
         let sel = match o.key.as_deref() {
             Some(k) => lookup_config_key(&red, k)
                 .ok_or_else(|| format!("config key `{k}` not found"))?
                 .clone(),
             None => red,
         };
-        match o.format {
-            ConfigFormat::Yaml => Ok(ConfigOutput::Text(dump_yaml(&sel))),
-            ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(&sel))),
-            ConfigFormat::Postcard => postcard::to_allocvec(&sel)
-                .map(ConfigOutput::Binary)
-                .map_err(|e| e.to_string()),
-        }
+        encode_config_output(&sel, o.format)
     }
 
     pub fn run_doctor(o: &DoctorOptions) -> DoctorReport {
@@ -443,16 +1019,34 @@ mod native {
         let env_res = load_cli_env_for_config_with_process_env(&cs, env_opts, penv);
         let mut checks = vec![build_env_doctor_check(env_res.as_ref())];
         let mut wasm_paths = extra.to_vec();
-        match std::fs::read_to_string(cfg_path) {
-            Ok(raw) => {
-                checks.push(dcheck("config", Pass, format!("parsed {cs}")));
-                wasm_paths.extend(config_wasm_paths(&raw));
-            }
-            Err(e) => checks.push(dcheck(
-                "config",
-                Fail,
-                format!("config unreadable ({cs}): {e}"),
-            )),
+        match &env_res {
+            Ok(er) => match resolve_config_sync(cfg_path, er) {
+                Ok(resolved) => {
+                    checks.push(dcheck(
+                        "config",
+                        Pass,
+                        format!("resolved {cs} (mode={})", resolved.mode),
+                    ));
+                    wasm_paths.extend(config_wasm_paths_from_value(&resolved.value));
+                }
+                Err(e) => checks.push(dcheck("config", Fail, e)),
+            },
+            Err(_) => match std::fs::read_to_string(cfg_path) {
+                Ok(raw) => {
+                    let doc = parse_yaml(&raw);
+                    if !doc.errors.is_empty() {
+                        checks.push(dcheck("config", Fail, format_yaml_errors(&cs, &doc.errors)));
+                    } else {
+                        checks.push(dcheck("config", Pass, format!("parsed {cs}")));
+                        wasm_paths.extend(config_wasm_paths_from_value(&doc.value));
+                    }
+                }
+                Err(e) => checks.push(dcheck(
+                    "config",
+                    Fail,
+                    format!("config unreadable ({cs}): {e}"),
+                )),
+            },
         }
         let store = (!keys.is_empty())
             .then(|| load_trust_store_from_paths(keys, Some(base)))

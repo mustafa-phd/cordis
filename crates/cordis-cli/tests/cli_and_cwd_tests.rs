@@ -179,3 +179,146 @@ fn subprocess_global_cwd_executes_check_and_init_in_target_dir() {
         String::from_utf8_lossy(&init_out.stderr)
     );
 }
+
+#[test]
+fn keygen_defaults_and_scaffold_flags_help_completions_and_mutual_exclusion() {
+    let bin = env!("CARGO_BIN_EXE_cordis");
+
+    // 1. Help and completions automatically reflect --force, --ignore-existing, and --git.
+    for cmd in ["init", "new"] {
+        let help = show_command_help(cmd).unwrap();
+        assert!(help.contains("--force"), "help {cmd} missing --force");
+        assert!(
+            help.contains("--ignore-existing"),
+            "help {cmd} missing --ignore-existing"
+        );
+        assert!(help.contains("--git"), "help {cmd} missing --git");
+    }
+    for sh in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        let comp = generate_completions(sh);
+        assert!(
+            comp.contains("ignore-existing"),
+            "{sh} missing --ignore-existing"
+        );
+        assert!(comp.contains("git"), "{sh} missing --git");
+    }
+
+    // 2. `cordis keygen` creates ./cordis.ml-dsa-65.sk and ./cordis.ml-dsa-65.pk by default,
+    //    and explicit --out-secret / --out-public overrides still work.
+    let key_dir = TempDir::new();
+    let kg = Command::new(bin)
+        .args(["-C", key_dir.path().to_str().unwrap(), "keygen"])
+        .output()
+        .unwrap();
+    assert!(
+        kg.status.success(),
+        "keygen stderr: {}",
+        String::from_utf8_lossy(&kg.stderr)
+    );
+    assert!(key_dir.path().join("cordis.ml-dsa-65.sk").is_file());
+    assert!(key_dir.path().join("cordis.ml-dsa-65.pk").is_file());
+
+    let kg_custom = Command::new(bin)
+        .args([
+            "-C",
+            key_dir.path().to_str().unwrap(),
+            "keygen",
+            "--out-secret",
+            "custom.sk",
+            "--out-public",
+            "custom.pk",
+        ])
+        .output()
+        .unwrap();
+    assert!(kg_custom.status.success());
+    assert!(key_dir.path().join("custom.sk").is_file());
+    assert!(key_dir.path().join("custom.pk").is_file());
+
+    // 3. Scaffold Next steps match default keygen paths.
+    let scaf_dir = TempDir::new();
+    let new_out = Command::new(bin)
+        .args([
+            "-C",
+            scaf_dir.path().to_str().unwrap(),
+            "new",
+            "demo-plug",
+            "--template",
+            "wasm-plugin",
+            "--yes",
+            "--git",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "new stderr: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&new_out.stdout);
+    assert!(stdout.contains("./cordis.ml-dsa-65.sk"), "stdout: {stdout}");
+    assert!(stdout.contains("./cordis.ml-dsa-65.pk"), "stdout: {stdout}");
+    assert!(scaf_dir.path().join("demo-plug/.git").is_dir());
+
+    // 4. --ignore-existing keeps existing files; --force replaces them; both together fails.
+    let keep_dir = TempDir::new();
+    std::fs::create_dir_all(keep_dir.path().join("proj")).unwrap();
+    std::fs::write(keep_dir.path().join("proj/existing.txt"), "keep-me").unwrap();
+
+    let both = Command::new(bin)
+        .args([
+            "-C",
+            keep_dir.path().to_str().unwrap(),
+            "new",
+            "proj",
+            "--yes",
+            "--force",
+            "--ignore-existing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+    let both_err = String::from_utf8_lossy(&both.stderr);
+    assert!(both_err.contains("--force"), "stderr: {both_err}");
+    assert!(both_err.contains("--ignore-existing"), "stderr: {both_err}");
+
+    let ign = Command::new(bin)
+        .args([
+            "-C",
+            keep_dir.path().to_str().unwrap(),
+            "new",
+            "proj",
+            "--yes",
+            "--ignore-existing",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ign.status.success(),
+        "ignore-existing stderr: {}",
+        String::from_utf8_lossy(&ign.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(keep_dir.path().join("proj/existing.txt")).unwrap(),
+        "keep-me"
+    );
+    assert!(keep_dir.path().join("proj/cordis.yml").is_file());
+
+    let forced = Command::new(bin)
+        .args([
+            "-C",
+            keep_dir.path().to_str().unwrap(),
+            "new",
+            "proj",
+            "--yes",
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "force stderr: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(!keep_dir.path().join("proj/existing.txt").exists());
+    assert!(keep_dir.path().join("proj/cordis.yml").is_file());
+}

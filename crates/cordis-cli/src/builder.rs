@@ -19,12 +19,14 @@ use url::Url;
 use crate::cli::{BuildOptions, DevOptions};
 pub use crate::config::BuildRunOptions;
 use crate::config::{
-    DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain,
+    DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind,
     extract_plugin_builds, validate_wit_world,
 };
 use crate::env_loader::is_dangerous_env_key;
+#[cfg(feature = "hmr")]
+use crate::hmr::{HmrConfig, HmrHttpControl, WasmHmr, loopback_bind_addr};
 use crate::integrity::load_secret_key;
-use crate::worker::{WatchDebouncer, run_in_process_with_env};
+use crate::worker::{NativeRuntime, WatchDebouncer, build_logger};
 
 type Result<T> = std::result::Result<T, BuildError>;
 
@@ -778,13 +780,7 @@ fn prepare_builds(
     Ok((specs, key))
 }
 
-pub async fn run_build(opts: &BuildOptions, _env_map: &BTreeMap<String, String>) -> Result<i32> {
-    let (specs, key) = prepare_builds(&opts.path, &opts.build)?;
-    if specs.is_empty() {
-        println!("No plugin builds configured in {}", opts.path);
-        return Ok(0);
-    }
-    let sum = build_all_plugins_with_signing(&specs, opts.build.jobs, key).await;
+fn print_build_summary(sum: &BuildSummary) {
     for o in &sum.outcomes {
         match o {
             PluginBuildOutcome::Success(s) => println!(
@@ -798,22 +794,146 @@ pub async fn run_build(opts: &BuildOptions, _env_map: &BTreeMap<String, String>)
             PluginBuildOutcome::Failed { id, error } => eprintln!("Failed to build {id}: {error}"),
         }
     }
+}
+
+pub async fn run_build(opts: &BuildOptions, _env_map: &BTreeMap<String, String>) -> Result<i32> {
+    let (specs, key) = prepare_builds(&opts.path, &opts.build)?;
+    if specs.is_empty() {
+        println!("No plugin builds configured in {}", opts.path);
+        return Ok(0);
+    }
+    let sum = build_all_plugins_with_signing(&specs, opts.build.jobs, key).await;
+    print_build_summary(&sum);
     Ok(i32::from(!sum.all_succeeded()))
 }
 
-pub async fn run_dev(opts: DevOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
-    let (specs, key) = prepare_builds(&opts.config.path, &opts.build)?;
-    if !specs.is_empty()
-        && !build_all_plugins_with_signing(&specs, opts.build.jobs, key.clone())
+#[cfg(feature = "hmr")]
+struct HmrServerHandle {
+    addr: std::net::SocketAddr,
+    server: ntex::server::Server,
+    system: ntex::rt::System,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "hmr")]
+impl HmrServerHandle {
+    async fn start(port: u16, ctrl: HmrHttpControl) -> Result<Self> {
+        let bind_addr = loopback_bind_addr(port);
+        let listener = std::net::TcpListener::bind(bind_addr)
+            .map_err(|e| bctx(&format!("bind HMR server on {bind_addr}"), e))?;
+        let addr = listener.local_addr().map_err(bmsg)?;
+        let (tx, rx) = tokio::sync::oneshot::channel::<
+            std::result::Result<(ntex::server::Server, ntex::rt::System), String>,
+        >();
+        let thread = std::thread::Builder::new()
+            .name("cordis-dev-hmr".into())
+            .spawn(move || {
+                ntex::rt::System::new("cordis-dev-hmr", ntex::rt::DefaultRuntime).block_on(
+                    async move {
+                        let srv = ntex::web::HttpServer::new(async move |_| {
+                            let c = ctrl.clone();
+                            ntex::web::App::new().configure(move |cfg| c.configure_ntex(cfg))
+                        })
+                        .workers(1)
+                        .disable_signals()
+                        .listen(listener, ntex::SharedCfg::new("cordis-dev-hmr"));
+                        match srv {
+                            Ok(bound) => {
+                                let handle = bound.run();
+                                let _ = tx.send(Ok((handle.clone(), ntex::rt::System::current())));
+                                let _ = handle.await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e.to_string()));
+                            }
+                        }
+                    },
+                );
+            })
+            .map_err(|e| bctx("spawn HMR server thread", e))?;
+        let (server, system) = rx
             .await
-            .all_succeeded()
-    {
-        return Ok(1);
+            .map_err(|_| bmsg("HMR server thread terminated before ready"))?
+            .map_err(bmsg)?;
+        Ok(Self {
+            addr,
+            server,
+            system,
+            thread: Some(thread),
+        })
     }
+
+    async fn shutdown(mut self) {
+        self.server.stop(true).await;
+        self.system.stop();
+        if let Some(t) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = t.join();
+            })
+            .await;
+        }
+    }
+}
+
+pub async fn run_dev(opts: DevOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
+    run_dev_with_shutdown(opts, env_map, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+pub async fn run_dev_with_shutdown(
+    opts: DevOptions,
+    env_map: &BTreeMap<String, String>,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<i32> {
+    let (specs, key) = prepare_builds(&opts.config.path, &opts.build)?;
+    if !specs.is_empty() {
+        let sum = build_all_plugins_with_signing(&specs, opts.build.jobs, key.clone()).await;
+        print_build_summary(&sum);
+        if !sum.all_succeeded() {
+            return Ok(1);
+        }
+    }
+    let svc = build_logger(&opts.config).map_err(bmsg)?;
+    let rt = NativeRuntime::boot_with_env(&opts.config, &svc.logger("cordis"), Some(env_map))
+        .await
+        .map_err(bmsg)?;
+
+    #[cfg(feature = "hmr")]
+    let hmr = {
+        let hmr = WasmHmr::new(
+            rt.ctx().clone(),
+            rt.wasm_loader().clone(),
+            HmrConfig {
+                debounce: Duration::from_millis(opts.debounce_ms.max(10)),
+            },
+        );
+        for p in rt.include().wasm_plugins().all() {
+            let _ = hmr.register(
+                &p.path,
+                p.component,
+                (*p.manifest).clone(),
+                Some(p.observer),
+            );
+        }
+        hmr
+    };
+
+    #[cfg(feature = "hmr")]
+    let hmr_server = if !opts.no_hmr {
+        let ctrl = HmrHttpControl::new(hmr.clone());
+        let srv = HmrServerHandle::start(opts.hmr_port, ctrl).await?;
+        println!("HMR server listening on http://{}", srv.addr);
+        Some(srv)
+    } else {
+        None
+    };
+
     let fs = Fs::new();
-    let _ = fs.mount("file://", Arc::new(LocalFs::new()));
+    let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
     let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
-    let mut _ws = Vec::new();
+    let mut ws = Vec::new();
     for (idx, sp) in specs.iter().enumerate() {
         if let Ok(canon) = std::fs::canonicalize(&sp.source_dir)
             && let Ok(url) = Url::from_directory_path(&canon)
@@ -832,7 +952,7 @@ pub async fn run_dev(opts: DevOptions, env_map: &BTreeMap<String, String>) -> Re
                 },
             ) {
                 let tx_i = tx.clone();
-                _ws.push((
+                ws.push((
                     w.clone(),
                     w.on_change(move |_| {
                         let _ = tx_i.send(idx);
@@ -847,23 +967,71 @@ pub async fn run_dev(opts: DevOptions, env_map: &BTreeMap<String, String>) -> Re
         opts.build.jobs,
         Duration::from_millis(opts.debounce_ms.max(10)),
     );
+    #[cfg(feature = "hmr")]
+    let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
     let task = tokio::spawn(async move {
         let mut deb = WatchDebouncer::new(win);
         loop {
             tokio::select! {
                 Some(idx) = rx.recv() => deb.push(idx, Instant::now()),
-                _ = async { if let Some(dl) = deb.deadline() { tokio::time::sleep_until(dl.into()).await; } else { std::future::pending::<()>().await; } } => {
+                _ = async {
+                    if let Some(dl) = deb.deadline() {
+                        tokio::time::sleep_until(dl.into()).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
                     if let Some(ids) = deb.drain_ready(Instant::now()) {
                         let dirty: Vec<_> = ids.into_iter().filter_map(|i| sc.get(i).cloned()).collect();
-                        if !dirty.is_empty() { let _ = build_all_plugins_with_signing(&dirty, jobs, kc.clone()).await; }
+                        if !dirty.is_empty() {
+                            let sum = build_all_plugins_with_signing(&dirty, jobs, kc.clone()).await;
+                            print_build_summary(&sum);
+                            #[cfg(feature = "hmr")]
+                            {
+                                let rebuilt: Vec<String> = sum
+                                    .outcomes
+                                    .iter()
+                                    .filter_map(|o| match o {
+                                        PluginBuildOutcome::Success(s) => {
+                                            Some(s.output_path.to_string_lossy().into_owned())
+                                        }
+                                        PluginBuildOutcome::Failed { .. } => None,
+                                    })
+                                    .collect();
+                                if !rebuilt.is_empty() {
+                                    for p in include_bg.wasm_plugins().all() {
+                                        if hmr_bg.get_component(&p.path).is_none() {
+                                            let _ = hmr_bg.register(
+                                                &p.path,
+                                                p.component,
+                                                (*p.manifest).clone(),
+                                                Some(p.observer),
+                                            );
+                                        }
+                                    }
+                                    let _ = hmr_bg.reload_paths(&rebuilt).await;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     });
-    let res = run_in_process_with_env(opts.config, Some(env_map))
-        .await
-        .map_err(bmsg);
+
+    shutdown.await;
     task.abort();
-    res
+    for (w, unsub) in ws {
+        unsub();
+        w.dispose();
+    }
+    #[cfg(feature = "hmr")]
+    {
+        if let Some(srv) = hmr_server {
+            srv.shutdown().await;
+        }
+        hmr.dispose();
+    }
+    rt.shutdown(Some(SignalKind::SigInt)).await;
+    Ok(0)
 }

@@ -317,6 +317,32 @@ pub fn register_builtin_components(
     allow_loopback_http: bool,
     #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
 ) {
+    register_builtin_components_with_wasm_loader(
+        map,
+        fs,
+        logger,
+        base_dir,
+        env_map,
+        route_registry,
+        allow_loopback_http,
+        None,
+        #[cfg(feature = "http")]
+        http_bridge,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn register_builtin_components_with_wasm_loader(
+    map: &ComponentMap,
+    fs: Fs,
+    logger: Logger,
+    base_dir: Option<PathBuf>,
+    env_map: Option<Arc<BTreeMap<String, String>>>,
+    route_registry: wasm::ServerRouteRegistry,
+    allow_loopback_http: bool,
+    wasm_loader: Option<wasm::WasmPluginLoader>,
+    #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
+) {
     // `@cordisjs/env`: anchored strictly to `base_dir` (default `"."`) without double-prefixing.
     let (bd, em) = (base_dir.clone(), env_map.clone());
     reg_sync(map, "@cordisjs/env", move |ctx, decl| {
@@ -410,17 +436,26 @@ pub fn register_builtin_components(
     });
 
     #[cfg(feature = "hmr")]
-    reg_sync(map, "@cordisjs/hmr", |ctx, _| {
-        let loader = wasm::WasmPluginLoader::new(wasm::WasmResourceLimits::default())
-            .map_err(|e| ce("@cordisjs/hmr", e))?;
-        let hmr = crate::hmr::WasmHmr::new(ctx.clone(), loader, crate::hmr::HmrConfig::default());
-        let h = hmr.clone();
-        pn(&ctx, "std:hmr", hmr)?;
-        Ok(EffectOutput::sync(move || {
-            h.dispose();
-            Ok(())
-        }))
-    });
+    {
+        let hmr_loader = wasm_loader;
+        reg_sync(map, "@cordisjs/hmr", move |ctx, _| {
+            let loader = match &hmr_loader {
+                Some(l) => l.clone(),
+                None => wasm::WasmPluginLoader::new(wasm::WasmResourceLimits::default())
+                    .map_err(|e| ce("@cordisjs/hmr", e))?,
+            };
+            let hmr =
+                crate::hmr::WasmHmr::new(ctx.clone(), loader, crate::hmr::HmrConfig::default());
+            let h = hmr.clone();
+            pn(&ctx, "std:hmr", hmr)?;
+            Ok(EffectOutput::sync(move || {
+                h.dispose();
+                Ok(())
+            }))
+        });
+    }
+    #[cfg(not(feature = "hmr"))]
+    let _ = wasm_loader;
 
     #[cfg(feature = "package-manager")]
     {

@@ -90,7 +90,7 @@ impl HmrHttpControl {
             s.len() >= 7
                 && s.is_char_boundary(7)
                 && s[..7].eq_ignore_ascii_case("bearer ")
-                && self.verify(&s[7..])
+                && self.verify(s[7..].trim_start())
         })
     }
 
@@ -242,7 +242,12 @@ fn is_valid_loopback_request(req: &web::HttpRequest) -> bool {
         ("GET" | "HEAD", HMR_CLIENT_ROUTE) | ("GET", HMR_EVENTS_ROUTE)
     );
     let mut saw_ss = false;
+    let mut sfs_count = 0usize;
     for v in req.headers().get_all("sec-fetch-site") {
+        sfs_count += 1;
+        if sfs_count > 1 {
+            return false;
+        }
         let Some(t) = (v.as_bytes().len() <= 32)
             .then(|| v.to_str().ok())
             .flatten()
@@ -283,6 +288,14 @@ fn is_loopback(raw: &str, allow_path: bool) -> bool {
         return false;
     }
     let after = raw.get(url.scheme().len() + 3..).unwrap_or("");
+    if after
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .contains('@')
+    {
+        return false;
+    }
     let ok = match url.host() {
         Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(Ipv4Addr::LOCALHOST)) => after.starts_with("127.0.0.1"),
