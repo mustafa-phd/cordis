@@ -24,8 +24,8 @@ fn help_and_version_flags_document_offline_rust_and_wasm_cli() {
             "cargo run",
             "cordis dev",
             "cordis keygen",
-            "cordis build --release --sign-key",
-            "cordis run --trust-key",
+            "cordis build --release --sign-key ./cordis.ml-dsa-65.sk",
+            "cordis run --trust-key ./cordis.ml-dsa-65.pk",
             "cordis check",
             "cordis doctor",
             "cordis run",
@@ -36,6 +36,8 @@ fn help_and_version_flags_document_offline_rust_and_wasm_cli() {
                 r.stdout
             );
         }
+        assert!(!r.stdout.contains("./cordis.key"));
+        assert!(!r.stdout.contains("./cordis.pub"));
         assert!(!r.stdout.contains("--mirror"));
         assert!(!r.stdout.contains("package.json"));
     }
@@ -180,11 +182,39 @@ fn stdin_eof_exits_nonzero_with_guidance_and_leaves_no_partial_files() {
     });
     assert_eq!(r3.code, 1, "output: {}", r3.output);
     assert!(r3.stderr.contains("--forced"), "stderr: {}", r3.stderr);
+    assert!(
+        !r3.stderr.contains("--yes"),
+        "overwrite EOF stderr must not recommend --yes: {}",
+        r3.stderr
+    );
     assert_eq!(
         std::fs::read_to_string(r3.cwd.join("existing/keep.txt")).unwrap(),
         "important"
     );
     assert!(!r3.cwd.join("existing/Cargo.toml").exists());
+
+    // 4. EOF on overwrite confirmation for an existing file leaves the file untouched
+    let cwd4 = make_temp_dir("eof-overwrite-file");
+    std::fs::write(cwd4.join("existing-file"), "keep me").unwrap();
+    let r4 = run_cli_with(CliRunOptions {
+        cwd: cwd4,
+        cleanup: true,
+        args: &["existing-file", "--template", "rust-app"],
+        stdin_data: Some(""),
+        extra_env: &[],
+    });
+    assert_eq!(r4.code, 1, "output: {}", r4.output);
+    assert!(r4.stderr.contains("--forced"), "stderr: {}", r4.stderr);
+    assert!(
+        !r4.stderr.contains("--yes"),
+        "overwrite EOF stderr must not recommend --yes: {}",
+        r4.stderr
+    );
+    assert!(r4.cwd.join("existing-file").is_file());
+    assert_eq!(
+        std::fs::read_to_string(r4.cwd.join("existing-file")).unwrap(),
+        "keep me"
+    );
 }
 
 #[test]

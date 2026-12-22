@@ -1,5 +1,5 @@
 use create_cordis::args::{
-    CreateArgs, ScaffoldOptions, edit_distance, find_closest_match, try_parse_args,
+    CreateArgs, ScaffoldOptions, edit_distance, find_closest_match, format_help, try_parse_args,
 };
 use create_cordis::templates::SUPPORTED_TEMPLATE_NAMES;
 
@@ -202,4 +202,13 @@ fn edit_distance_and_closest_match_handle_transpositions_bounds_non_ascii_and_ti
     assert_eq!(find_closest_match("a", ["a", "A"]), Some("A"));
     assert_eq!(find_closest_match("ä", ["ä", "Ä"]), Some("Ä"));
     assert_eq!(find_closest_match("ä", ["ö", "ü"]), None);
+}
+
+#[test]
+fn format_help_uses_ml_dsa_65_key_paths_for_wasm_plugin() {
+    let help = format_help(None);
+    assert!(help.contains("--sign-key ./cordis.ml-dsa-65.sk"));
+    assert!(help.contains("--trust-key ./cordis.ml-dsa-65.pk"));
+    assert!(!help.contains("./cordis.key"));
+    assert!(!help.contains("./cordis.pub"));
 }

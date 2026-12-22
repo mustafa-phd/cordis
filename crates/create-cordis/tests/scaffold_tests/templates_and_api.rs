@@ -82,12 +82,17 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(yml2.contains("cordis dev"));
     assert!(yml2.contains("cordis build"));
     assert!(yml2.contains("cordis keygen"));
-    assert!(yml2.contains("cordis run --trust-key"));
+    assert!(yml2.contains("cordis build --release --sign-key ./cordis.ml-dsa-65.sk"));
+    assert!(yml2.contains("cordis run --trust-key ./cordis.ml-dsa-65.pk"));
+    assert!(!yml2.contains("./cordis.key"));
+    assert!(!yml2.contains("./cordis.pub"));
     assert!(readme2.contains("cordis dev"));
     assert!(readme2.contains("cordis build"));
     assert!(readme2.contains("cordis keygen"));
-    assert!(readme2.contains("cordis build --release --sign-key"));
-    assert!(readme2.contains("cordis run --trust-key"));
+    assert!(readme2.contains("cordis build --release --sign-key ./cordis.ml-dsa-65.sk"));
+    assert!(readme2.contains("cordis run --trust-key ./cordis.ml-dsa-65.pk"));
+    assert!(!readme2.contains("./cordis.key"));
+    assert!(!readme2.contains("./cordis.pub"));
     assert!(readme2.contains("cordis check"));
     assert!(readme2.contains("cordis doctor"));
     assert!(readme2.contains("cargo test"));
@@ -108,18 +113,25 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(r2.stdout.contains("  cd my-plugin"));
     assert!(r2.stdout.contains("  cargo test"));
     assert!(r2.stdout.contains("  cordis dev"));
-    assert!(r2.stdout.contains("  cordis build"));
+    assert!(
+        r2.stdout
+            .contains("  cordis build --release --sign-key ./cordis.ml-dsa-65.sk")
+    );
     assert!(
         !r2.stdout
             .contains("  cargo build --target wasm32-wasip2 --release")
     );
     assert!(r2.stdout.contains("  cordis check"));
     assert!(r2.stdout.contains("  cordis doctor"));
-    assert!(r2.stdout.contains("  cordis run"));
     assert!(
         r2.stdout
-            .contains("  cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm")
+            .contains("  cordis run --trust-key ./cordis.ml-dsa-65.pk")
     );
+    assert!(r2.stdout.contains(
+        "  cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm --trust-key ./cordis.ml-dsa-65.pk"
+    ));
+    assert!(!r2.stdout.contains("./cordis.key"));
+    assert!(!r2.stdout.contains("./cordis.pub"));
 }
 
 #[test]

@@ -264,7 +264,7 @@ fn confirm_overwrite_if_needed<R: BufRead>(
     println!("{prompt_msg}");
     let confirmed = confirm(
         "Remove existing files and continue?",
-        "stdin closed before overwrite confirmation; pass --forced or --yes for non-interactive mode",
+        "stdin closed before overwrite confirmation; pass --forced to overwrite non-interactively",
         reader,
     )?;
     if !confirmed {

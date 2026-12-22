@@ -2,8 +2,8 @@
 # Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
 # For signed production builds:
 #   cordis keygen
-#   cordis build --release --sign-key ./cordis.key
-#   cordis run --trust-key ./cordis.pub
+#   cordis build --release --sign-key ./cordis.ml-dsa-65.sk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
 # Validate with `cordis check`, diagnose with `cordis doctor`, and run tests with `cargo test`.
 - id: {{project_name}}
   name: ./target/wasm32-wasip2/release/{{crate_name}}.wasm

@@ -41,11 +41,11 @@ pub(super) fn print_next_steps(
             println!("  cordis doctor");
             println!("  # signed production build & strict run:");
             println!("  cordis keygen");
-            println!("  cordis build --release --sign-key ./cordis.key");
-            println!("  cordis run --trust-key ./cordis.pub");
+            println!("  cordis build --release --sign-key ./cordis.ml-dsa-65.sk");
+            println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
             println!("  # or preload the compiled component directly:");
             println!(
-                "  cordis run --wasm ./target/wasm32-wasip2/release/{crate_ident}.wasm --trust-key ./cordis.pub"
+                "  cordis run --wasm ./target/wasm32-wasip2/release/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
             );
             println!();
         }
