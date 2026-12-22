@@ -533,7 +533,8 @@ async fn prebuild_rust_security_gate_rejects_build_scripts_proc_macros_and_cargo
         &tmp.path().join("dist/clean.wasm"),
         "wasm32-wasip2",
         false,
-    );
+    )
+    .expect("rust preset command");
     assert!(!argv_unlocked.contains(&"--locked".to_string()));
 
     std::fs::write(clean_dir.join("Cargo.lock"), "version = 4\n").unwrap();
@@ -543,7 +544,8 @@ async fn prebuild_rust_security_gate_rejects_build_scripts_proc_macros_and_cargo
         &tmp.path().join("dist/clean.wasm"),
         "wasm32-wasip2",
         true,
-    );
+    )
+    .expect("rust preset command");
     assert!(argv_locked.contains(&"--locked".to_string()));
     assert!(argv_locked.contains(&"--release".to_string()));
 

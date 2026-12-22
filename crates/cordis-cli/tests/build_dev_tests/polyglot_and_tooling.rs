@@ -227,7 +227,7 @@ fn auto_detects_polyglot_toolchains_and_synthesizes_direct_argv_without_shell() 
             .command_argv
             .contains(&"-mexec-model=reactor".to_string())
     );
-    assert!(specs[5].command_argv.contains(&"plugin.c".to_string()));
+    assert!(specs[5].command_argv.contains(&"./plugin.c".to_string()));
 
     // `cpp_dir` has `CMakeLists.txt` alongside `plugin.cpp` -> must synthesize direct `wit-bindgen` + `clang++` (never `cmake`)
     assert_eq!(specs[6].toolchain, PluginToolchain::Cpp);
@@ -235,7 +235,7 @@ fn auto_detects_polyglot_toolchains_and_synthesizes_direct_argv_without_shell() 
     assert_eq!(specs[6].command_steps()[0][0], "wit-bindgen");
     assert_eq!(specs[6].command_argv[0], "clang++");
     assert!(specs[6].command_argv.contains(&"-O2".to_string()));
-    assert!(specs[6].command_argv.contains(&"plugin.cpp".to_string()));
+    assert!(specs[6].command_argv.contains(&"./plugin.cpp".to_string()));
     assert_eq!(specs[6].artifact_path, None);
 
     // Verify no shell wrapper is ever synthesized in any step
@@ -967,7 +967,11 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
     assert_eq!(specs[0].command_steps().len(), 2);
     assert_eq!(specs[0].command_steps()[0][0], "wit-bindgen");
     assert_eq!(specs[0].command_argv[0], "clang");
-    assert!(specs[0].command_argv.contains(&"src/plugin.c".to_string()));
+    assert!(
+        specs[0]
+            .command_argv
+            .contains(&"./src/plugin.c".to_string())
+    );
     assert_eq!(specs[0].artifact_path, None);
 
     // C++ with Makefile + src/plugin.cpp -> direct wit-bindgen c + clang++ (never `make`)
@@ -977,7 +981,7 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
     assert!(
         specs[1]
             .command_argv
-            .contains(&"src/plugin.cpp".to_string())
+            .contains(&"./src/plugin.cpp".to_string())
     );
     assert_eq!(specs[1].artifact_path, None);
 
@@ -1008,7 +1012,11 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
             .contains(&"-mexec-model=reactor".to_string())
     );
     assert!(specs[3].command_argv.contains(&"-Igen".to_string()));
-    assert!(specs[3].command_argv.contains(&"src/plugin.c".to_string()));
+    assert!(
+        specs[3]
+            .command_argv
+            .contains(&"./src/plugin.c".to_string())
+    );
     assert!(specs[3].command_argv.contains(&"gen/plugin.c".to_string()));
     assert!(
         specs[3]
@@ -1028,7 +1036,7 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
     assert!(
         specs[4]
             .command_argv
-            .contains(&"src/plugin.cpp".to_string())
+            .contains(&"./src/plugin.cpp".to_string())
     );
 
     // End-to-end build_single_plugin verifying fallback discovery in `build/*.wasm`
@@ -1401,11 +1409,11 @@ async fn typescript_preset_transpiles_before_jco_componentize_and_multistep_stop
         specs[0].command_argv
     );
 
-    // Host `tsc --outDir dist src/index.ts` used even when package.json declares `build:ts` (never `npm run`)
+    // Host `tsc --outDir dist ./src/index.ts` used even when package.json declares `build:ts` (never `npm run`)
     assert_eq!(specs[1].command_steps().len(), 2);
     assert_eq!(
         specs[1].command_steps()[0],
-        &["tsc", "--outDir", "dist", "src/index.ts"]
+        &["tsc", "--outDir", "dist", "./src/index.ts"]
     );
     assert_eq!(specs[1].command_argv[0], "jco");
     assert!(specs[1].command_argv.contains(&"dist/index.js".to_string()));

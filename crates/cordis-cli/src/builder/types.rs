@@ -360,7 +360,7 @@ pub fn resolve_plugin_builds(
                     &options.target,
                     options.release,
                     &world,
-                );
+                )?;
                 let final_argv = steps.pop().unwrap_or_default();
                 let is_cargo = matches!(toolchain, PluginToolchain::Rust | PluginToolchain::Auto);
                 (steps, final_argv, is_cargo, preset_art)
