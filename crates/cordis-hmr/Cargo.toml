@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["ntex"]
-ntex = ["dep:ntex"]
+ntex = ["dep:ntex", "dep:cordis-server", "dep:sonic-rs", "dep:url"]
 
 [dependencies]
 cordis-core = { path = "../cordis-core", features = ["pqc"] }
@@ -18,10 +18,13 @@ cordis-package-wasm = { path = "../cordis-package-wasm", default-features = fals
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-server = { path = "../cordis-server", default-features = false, optional = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 ntex = { workspace = true, features = ["tokio"], optional = true }
+sonic-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
+url = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
