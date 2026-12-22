@@ -757,3 +757,35 @@ fn parallel_threads_have_isolated_v2_mock_state() {
         handle.join().expect("worker thread must not panic");
     }
 }
+
+#[test]
+fn v2_kv_ttl_increment_and_compare_and_swap_round_trip() {
+    let _harness = TestHarness::new();
+
+    kv::set_with_ttl("cache", "ephemeral", b"val", 20).unwrap();
+    assert_eq!(
+        kv::get("cache", "ephemeral").unwrap(),
+        Some(b"val".to_vec())
+    );
+    assert!(kv::exists("cache", "ephemeral").unwrap());
+
+    assert_eq!(kv::increment("cache", "hits", 2, Some(5_000)).unwrap(), 2);
+    assert_eq!(kv::increment("cache", "hits", 3, None).unwrap(), 5);
+
+    let ver = kv::get_with_version("cache", "hits").unwrap().unwrap();
+    assert_eq!(ver.value, b"5");
+    assert!(ver.version >= 1);
+
+    let stale = kv::compare_and_swap("cache", "hits", Some(ver.version + 1), b"99", None).unwrap();
+    assert!(!stale.swapped);
+    assert_eq!(stale.version, ver.version);
+
+    let ok = kv::compare_and_swap("cache", "hits", Some(ver.version), b"10", None).unwrap();
+    assert!(ok.swapped);
+    assert!(ok.version > ver.version);
+    assert_eq!(kv::get("cache", "hits").unwrap(), Some(b"10".to_vec()));
+
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    assert_eq!(kv::get("cache", "ephemeral").unwrap(), None);
+    assert!(!kv::exists("cache", "ephemeral").unwrap());
+}

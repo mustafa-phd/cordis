@@ -294,7 +294,10 @@ fn kv_snapshot_decode_handles_duplicate_keys_without_double_counting_bytes() {
     let bucket = loaded.get("s").expect("store s").read().unwrap();
     assert_eq!(bucket.entries.len(), 1);
     assert_eq!(bucket.sorted_keys.len(), 1);
-    assert_eq!(bucket.entries.get("dup"), Some(&b"ab".to_vec()));
+    assert_eq!(
+        bucket.entries.get("dup").map(|e| &e.value),
+        Some(&b"ab".to_vec())
+    );
     // "dup" (3) + "ab" (2) = 5 bytes
     assert_eq!(bucket.total_bytes, 5);
 }
@@ -424,4 +427,330 @@ async fn kv_rpc_service_list_keys_prefix_enforces_allowlist_and_filters_keys() {
     )
     .unwrap();
     assert_eq!(all_legacy.keys, expected_all);
+}
+
+#[test]
+fn kv_store_ttl_expiration_and_lazy_quota_reclamation() {
+    let kv = KvStore::with_limits(KvStoreLimits {
+        max_entries_per_store: 2,
+        max_total_bytes_per_store: 32,
+        ..KvStoreLimits::default()
+    });
+
+    kv.set_with_ttl("cache", "short-1".to_owned(), b"aaaa".to_vec(), 20)
+        .unwrap();
+    kv.set_with_ttl("cache", "short-2".to_owned(), b"bbbb".to_vec(), 20)
+        .unwrap();
+    assert_eq!(kv.get("cache", "short-1"), Some(b"aaaa".to_vec()));
+    assert!(kv.exists("cache", "short-1"));
+    assert_eq!(
+        kv.list_keys("cache", None),
+        vec!["short-1".to_owned(), "short-2".to_owned()]
+    );
+
+    // Before expiry, 3rd key hits entry quota.
+    assert!(
+        kv.set("cache", "new-key".to_owned(), b"ok".to_vec())
+            .is_err()
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(40));
+
+    // Expired keys are treated as absent in O(1) on reads and listing.
+    assert_eq!(kv.get("cache", "short-1"), None);
+    assert_eq!(kv.get_with_version("cache", "short-1"), None);
+    assert!(!kv.exists("cache", "short-1"));
+    assert!(kv.list_keys("cache", None).is_empty());
+
+    // Lazy quota reclamation evicts expired keys so new writes succeed.
+    kv.set("cache", "fresh-1".to_owned(), b"12345678".to_vec())
+        .unwrap();
+    kv.set("cache", "fresh-2".to_owned(), b"87654321".to_vec())
+        .unwrap();
+    assert_eq!(kv.get("cache", "fresh-1"), Some(b"12345678".to_vec()));
+    assert_eq!(
+        kv.list_keys("cache", None),
+        vec!["fresh-1".to_owned(), "fresh-2".to_owned()]
+    );
+}
+
+#[test]
+fn kv_store_concurrent_atomic_increment_has_zero_lost_updates() {
+    let kv = KvStore::new();
+    let threads = 8usize;
+    let per_thread = 500i64;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+
+    for _ in 0..threads {
+        let kv = kv.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..per_thread {
+                kv.increment("counters", "hits".to_owned(), 1, None)
+                    .unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let expected = (threads as i64) * per_thread;
+    assert_eq!(
+        kv.get("counters", "hits"),
+        Some(expected.to_string().into_bytes())
+    );
+    // Negative delta works atomically too.
+    assert_eq!(
+        kv.increment("counters", "hits".to_owned(), -10, None)
+            .unwrap(),
+        expected - 10
+    );
+    // Non-integer value returns an error without mutating the entry.
+    kv.set("counters", "bad".to_owned(), b"not-a-number".to_vec())
+        .unwrap();
+    assert!(kv.increment("counters", "bad".to_owned(), 1, None).is_err());
+}
+
+#[test]
+fn kv_store_compare_and_swap_enforces_versions_and_handles_contention() {
+    let kv = KvStore::new();
+
+    // CAS with Some(1) on absent key fails with current version 0.
+    let miss = kv
+        .compare_and_swap("cas", "doc".to_owned(), Some(1), b"v1".to_vec(), None)
+        .unwrap();
+    assert!(!miss.swapped);
+    assert_eq!(miss.version, 0);
+
+    // CAS with None creates key atomically.
+    let created = kv
+        .compare_and_swap("cas", "doc".to_owned(), None, b"0".to_vec(), None)
+        .unwrap();
+    assert!(created.swapped);
+    assert!(created.version >= 1);
+
+    // Second CAS with None fails and reports the current version.
+    let dup = kv
+        .compare_and_swap("cas", "doc".to_owned(), None, b"dup".to_vec(), None)
+        .unwrap();
+    assert!(!dup.swapped);
+    assert_eq!(dup.version, created.version);
+
+    // Multi-threaded CAS retry loop increments a counter with zero lost updates.
+    let threads = 6usize;
+    let iters = 100usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let kv = kv.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..iters {
+                loop {
+                    let cur = kv.get_with_version("cas", "doc").unwrap();
+                    let n: usize = std::str::from_utf8(&cur.value).unwrap().parse().unwrap();
+                    let res = kv
+                        .compare_and_swap(
+                            "cas",
+                            "doc".to_owned(),
+                            Some(cur.version),
+                            (n + 1).to_string().into_bytes(),
+                            None,
+                        )
+                        .unwrap();
+                    if res.swapped {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_val = kv.get_with_version("cas", "doc").unwrap();
+    assert_eq!(final_val.value, (threads * iters).to_string().into_bytes());
+}
+
+#[tokio::test]
+async fn kv_store_snapshot_round_trip_skips_expired_and_preserves_ttl() {
+    let kv = KvStore::new();
+    kv.set("snap", "perm".to_owned(), b"forever".to_vec())
+        .unwrap();
+    kv.set_with_ttl("snap", "expired".to_owned(), b"gone".to_vec(), 15)
+        .unwrap();
+    kv.set_with_ttl("snap", "ephemeral".to_owned(), b"temp".to_vec(), 120)
+        .unwrap();
+
+    // Wait for "expired" to elapse before saving snapshot.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let fs = cordis_fs::Fs::new();
+    let _mount = fs
+        .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
+        .unwrap();
+    let snap_url = Url::parse("memory:///kv-ttl-snap.bin").unwrap();
+    kv.save_snapshot(&fs, &snap_url).await.unwrap();
+
+    let restored = KvStore::new();
+    restored.load_snapshot(&fs, &snap_url).await.unwrap();
+    assert_eq!(restored.get("snap", "perm"), Some(b"forever".to_vec()));
+    assert_eq!(restored.get("snap", "expired"), None);
+    assert_eq!(restored.get("snap", "ephemeral"), Some(b"temp".to_vec()));
+
+    // Preserved TTL on "ephemeral" expires after remaining duration.
+    std::thread::sleep(std::time::Duration::from_millis(140));
+    assert_eq!(restored.get("snap", "ephemeral"), None);
+    assert_eq!(restored.get("snap", "perm"), Some(b"forever".to_vec()));
+
+    // Loading the same snapshot after "ephemeral" has elapsed skips it during load.
+    let restored_late = KvStore::new();
+    restored_late.load_snapshot(&fs, &snap_url).await.unwrap();
+    assert_eq!(
+        restored_late.list_keys("snap", None),
+        vec!["perm".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn kv_rpc_service_enforces_allowlist_for_ttl_increment_and_cas_routes() {
+    let kv = KvStore::new();
+    let svc = kv_rpc_service(kv);
+
+    let mut stores = HashSet::new();
+    stores.insert("default".to_owned());
+    let caller = WasmRpcCallerContext::for_plugin(
+        3,
+        Arc::new(HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_name("ttl-plugin")
+    .with_allowed_kv_stores(Arc::new(stores));
+
+    // Denied store rejected on all 4 new routes.
+    for (method, payload) in [
+        (
+            "set_with_ttl",
+            encode_postcard(&KvSetWithTtlRequest {
+                store: "forbidden".to_owned(),
+                key: "k".to_owned(),
+                value: b"v".to_vec(),
+                ttl_ms: 1000,
+            })
+            .unwrap(),
+        ),
+        (
+            "increment",
+            encode_postcard(&KvIncrementRequest {
+                store: "forbidden".to_owned(),
+                key: "k".to_owned(),
+                delta: 1,
+                ttl_ms: None,
+            })
+            .unwrap(),
+        ),
+        (
+            "get_with_version",
+            encode_postcard(&KvGetWithVersionRequest {
+                store: "forbidden".to_owned(),
+                key: "k".to_owned(),
+            })
+            .unwrap(),
+        ),
+        (
+            "compare_and_swap",
+            encode_postcard(&KvCompareAndSwapRequest {
+                store: "forbidden".to_owned(),
+                key: "k".to_owned(),
+                expected_version: None,
+                value: b"v".to_vec(),
+                ttl_ms: None,
+            })
+            .unwrap(),
+        ),
+    ] {
+        let err = svc
+            .call_with_context(&caller, method, payload)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("ttl-plugin") && err.contains("allowed_kv_stores"),
+            "method {method}: {err}"
+        );
+    }
+
+    // Allowed store succeeds across all 4 new routes.
+    svc.call_with_context(
+        &caller,
+        "set_with_ttl",
+        encode_postcard(&KvSetWithTtlRequest {
+            store: "default".to_owned(),
+            key: "sess".to_owned(),
+            value: b"tok".to_vec(),
+            ttl_ms: 5_000,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let inc: KvIncrementResponse = decode_postcard(
+        &svc.call_with_context(
+            &caller,
+            "increment",
+            encode_postcard(&KvIncrementRequest {
+                store: "default".to_owned(),
+                key: "rl".to_owned(),
+                delta: 3,
+                ttl_ms: Some(5_000),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inc.value, 3);
+
+    let ver: KvGetWithVersionResponse = decode_postcard(
+        &svc.call_with_context(
+            &caller,
+            "get_with_version",
+            encode_postcard(&KvGetWithVersionRequest {
+                store: "default".to_owned(),
+                key: "sess".to_owned(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let entry = ver.entry.expect("sess entry");
+    assert_eq!(entry.value, b"tok");
+
+    let cas: KvCompareAndSwapResponse = decode_postcard(
+        &svc.call_with_context(
+            &caller,
+            "compare_and_swap",
+            encode_postcard(&KvCompareAndSwapRequest {
+                store: "default".to_owned(),
+                key: "sess".to_owned(),
+                expected_version: Some(entry.version),
+                value: b"tok-2".to_vec(),
+                ttl_ms: Some(5_000),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cas.swapped);
+    assert!(cas.version > entry.version);
 }

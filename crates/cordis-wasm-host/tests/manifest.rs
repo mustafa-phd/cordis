@@ -1172,3 +1172,295 @@ fn wasi_policy_clamps_manifest_capabilities_and_limits_to_host_ceilings() {
     assert!(resolved_default.env.is_empty());
     assert!(resolved_default.args.is_empty());
 }
+
+fn build_wasi_probing_config_schema_plugin() -> Vec<u8> {
+    let wat = r#"
+(component
+  (import "wasi:cli/environment@0.2.0" (instance $cli_env
+    (export "get-environment" (func (result (list (tuple string string)))))
+    (export "get-arguments" (func (result (list string))))
+  ))
+  (import "wasi:clocks/wall-clock@0.2.0" (instance $wall_clock
+    (type $datetime (record (field "seconds" u64) (field "nanoseconds" u32)))
+    (export "datetime" (type $datetime_t (eq $datetime)))
+    (export "now" (func (result $datetime_t)))
+  ))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono_clock
+    (export "now" (func (result u64)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 4)
+    (global $bump (mut i32) (i32.const 65536))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $cli_env "get-environment" (func $get_env))
+  (alias export $cli_env "get-arguments" (func $get_args))
+  (alias export $wall_clock "now" (func $wall_now))
+  (alias export $mono_clock "now" (func $mono_now))
+
+  (core func $core_get_env (canon lower (func $get_env) (memory $memory) (realloc $realloc)))
+  (core func $core_get_args (canon lower (func $get_args) (memory $memory) (realloc $realloc)))
+  (core func $core_wall_now (canon lower (func $wall_now) (memory $memory)))
+  (core func $core_mono_now (canon lower (func $mono_now)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 4))
+    (import "env" "get_env" (func $get_env (param i32)))
+    (import "env" "get_args" (func $get_args (param i32)))
+    (import "env" "wall_now" (func $wall_now (param i32)))
+    (import "env" "mono_now" (func $mono_now (result i64)))
+
+    (data (i32.const 512) "wasi capabilities leaked during schema probe")
+
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "schema") (result i32)
+      (local $leaked i32)
+      (call $get_env (i32.const 1024))
+      (call $get_args (i32.const 1040))
+      (call $wall_now (i32.const 1056))
+
+      (local.set $leaked
+        (i32.or
+          (i32.or
+            (i32.ne (i32.load (i32.const 1028)) (i32.const 0))
+            (i32.ne (i32.load (i32.const 1044)) (i32.const 0))
+          )
+          (i32.or
+            (i64.ne (i64.load (i32.const 1056)) (i64.const 0))
+            (i64.ne (call $mono_now) (i64.const 0))
+          )
+        )
+      )
+
+      (if (local.get $leaked)
+        (then
+          ;; Return Err("wasi capabilities leaked during schema probe")
+          (i32.store (i32.const 256) (i32.const 1))
+          (i32.store (i32.const 260) (i32.const 512))
+          (i32.store (i32.const 264) (i32.const 44))
+          (return (i32.const 256))
+        )
+      )
+
+      ;; Return Ok([]) when all WASI capabilities are empty/denied
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "get_env" (func $core_get_env))
+      (export "get_args" (func $core_get_args))
+      (export "wall_now" (func $core_wall_now))
+      (export "mono_now" (func $core_mono_now))
+    ))
+  ))
+
+  (func $init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory))
+  )
+  (func $schema (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "schema") (memory $memory))
+  )
+
+  (instance $lifecycle
+    (export "init" (func $init))
+    (export "on-event" (func $on_event))
+    (export "dispose" (func $dispose))
+  )
+  (instance $schema_inst
+    (export "schema" (func $schema))
+  )
+
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle))
+  (export "cordis:plugin/config-schema@0.1.0" (instance $schema_inst))
+)
+"#;
+    wat::parse_str(wat).expect("valid WASI-probing config-schema component WAT")
+}
+
+#[tokio::test]
+async fn inspect_guest_schema_enforces_empty_wasi_policy_even_with_permissive_loader() {
+    let permissive_limits = WasmResourceLimits {
+        wasi_allow_stdout: true,
+        wasi_allow_stderr: true,
+        wasi_allow_env: true,
+        wasi_allow_args: true,
+        wasi_allow_wall_clock: true,
+        wasi_allow_monotonic_clock: true,
+        max_wasi_env_entries: 16,
+        max_wasi_args: 16,
+        ..WasmResourceLimits::default()
+    };
+    let permissive_policy = WasmWasiPolicy::bounded_logger()
+        .with_env("HOST_SECRET", "top-secret")
+        .with_env("API_KEY", "sk-123")
+        .with_args(["--host-flag", "--debug"])
+        .with_wall_clock(true)
+        .with_monotonic_clock(true);
+
+    let loader = WasmPluginLoader::new(permissive_limits)
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_wasi_policy(permissive_policy);
+
+    let wasm = build_wasi_probing_config_schema_plugin();
+    let compiled = loader
+        .compile_bytes("schema-wasi-probe", &wasm)
+        .expect("compile");
+
+    // Must return Ok(None) because the guest saw 0 env vars, 0 args, 0 wall clock, and 0 mono clock.
+    let schema = loader
+        .inspect_guest_schema(&compiled)
+        .await
+        .expect("schema probe must not leak host WASI capabilities");
+    assert!(schema.is_none());
+}
+
+#[test]
+fn wasi_policy_clamp_to_sorts_env_keys_deterministically_and_handles_edge_cases() {
+    let ceiling_all = WasmWasiPolicy::bounded_logger();
+    let ceiling_subset = WasmWasiPolicy::bounded_logger()
+        .with_env("delta", "allow")
+        .with_env("bravo", "allow")
+        .with_env("echo", "allow")
+        .with_env("alpha", "allow");
+
+    let expected_unfiltered: Vec<String> = vec!["alpha".to_owned(), "bravo".to_owned()];
+    let expected_filtered: Vec<String> = vec!["alpha".to_owned(), "bravo".to_owned()];
+
+    for _ in 0..25 {
+        let requested = WasmWasiPolicy::bounded_logger()
+            .with_env("zulu", "v-z")
+            .with_env("charlie", "v-c")
+            .with_env("echo", "v-e")
+            .with_env("alpha", "v-a")
+            .with_env("delta", "v-d")
+            .with_env("bravo", "v-b");
+
+        // Unfiltered ceiling: retains lexicographically smallest 2 keys.
+        let clamped_all = requested.clamp_to(
+            &ceiling_all,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            2,
+            0,
+            128,
+            512,
+        );
+        let mut keys_all: Vec<String> = clamped_all.env.keys().cloned().collect();
+        keys_all.sort();
+        assert_eq!(keys_all, expected_unfiltered);
+
+        // Filtered ceiling: filters against ceiling.env first, then sorts lexicographically.
+        let clamped_sub = requested.clamp_to(
+            &ceiling_subset,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            2,
+            0,
+            128,
+            512,
+        );
+        let mut keys_sub: Vec<String> = clamped_sub.env.keys().cloned().collect();
+        keys_sub.sort();
+        assert_eq!(keys_sub, expected_filtered);
+
+        // Edge case: allow_env_ceiling = false -> empty.
+        let denied = requested.clamp_to(
+            &ceiling_all,
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            10,
+            0,
+            128,
+            512,
+        );
+        assert!(denied.env.is_empty());
+
+        // Edge case: max_env_entries = 0 -> empty.
+        let zero_cap = requested.clamp_to(
+            &ceiling_all,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            0,
+            0,
+            128,
+            512,
+        );
+        assert!(zero_cap.env.is_empty());
+
+        // Edge case: all keys filtered out by ceiling.env -> empty.
+        let disjoint_ceiling = WasmWasiPolicy::bounded_logger().with_env("ONLY_OTHER", "1");
+        let all_filtered = requested.clamp_to(
+            &disjoint_ceiling,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            10,
+            0,
+            128,
+            512,
+        );
+        assert!(all_filtered.env.is_empty());
+    }
+}

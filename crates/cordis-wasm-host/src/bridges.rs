@@ -36,11 +36,11 @@ pub use http::{
 };
 #[cfg(feature = "http-bridge")]
 pub use http::{http_client_rpc_service, http_client_rpc_service_with_policy};
-#[doc(hidden)]
-pub use kv::KvBucket;
 pub use kv::{
     DEFAULT_MAX_KV_SNAPSHOT_BYTES, DEFAULT_MAX_KV_STORES, KvStore, KvStoreLimits, kv_rpc_service,
 };
+#[doc(hidden)]
+pub use kv::{KvBucket, KvEntry};
 #[doc(hidden)]
 pub use kv_snapshot::decode_bounded_snapshot;
 pub use logger::{logger_rpc_service, logger_rpc_service_with_sink};
