@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
 pub const DEFAULT_TLS_SESSION_CACHE_CAPACITY: usize = 256;
 
+macro_rules! ssrf_fns { ($($it:item)*) => { $($it)* }; }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrfError {
     InvalidUrl,
@@ -15,105 +17,49 @@ pub enum SsrfError {
     BlockedIp { host: String, ip: IpAddr },
     DnsResolutionFailed { host: String, reason: String },
 }
-impl fmt::Display for SsrfError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidUrl => write!(f, "{SSRF_BLOCKED_PREFIX} invalid URL"),
-            Self::BlockedHostname { host } => write!(f, "{SSRF_BLOCKED_PREFIX} hostname '{host}'"),
-            Self::BlockedIp { host, ip } => {
-                write!(f, "{SSRF_BLOCKED_PREFIX} host '{host}' resolved to {ip}")
-            }
-            Self::DnsResolutionFailed { host, reason } => {
-                write!(f, "DNS resolution failed for '{host}': {reason}")
-            }
-        }
-    }
-}
-impl std::error::Error for SsrfError {}
-impl SsrfError {
-    pub fn sanitized_reason(&self) -> String {
-        match self {
-            Self::InvalidUrl => "invalid target URL".into(),
-            Self::BlockedHostname { .. } => "target hostname is not allowed".into(),
-            Self::BlockedIp { .. } => "target IP address is not allowed".into(),
-            Self::DnsResolutionFailed { reason, .. } => format!("DNS resolution failed: {reason}"),
-        }
-    }
-}
-
-macro_rules! ssrf_fns {
-    ($($it:item)*) => { $($it)* };
-}
-pub const fn is_private_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_private_ipv4(v4),
-        IpAddr::V6(v6) => is_private_ipv6(v6),
-    }
-}
-pub const fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback(),
-    }
-}
-pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    !(allow_loopback && is_loopback_ip(ip)) && is_private_ip(ip)
-}
-pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    matches!(
-        (a, b, c),
-        (0 | 10 | 127 | 224..=255, _, _)
-            | (100, 64..=127, _)
-            | (169, 254, _)
-            | (172, 16..=31, _)
-            | (192, 0, 0 | 2)
-            | (192, 168, _)
-            | (198, 18 | 19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-    )
-}
-pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_private_ipv4(v4);
-    }
-    let s = ip.segments();
-    if let [0, 0, 0, 0, 0, 0, hi, lo] = s {
-        if hi == 0 && (lo == 0 || lo == 1) {
-            return true;
-        }
-        return is_private_ipv4(Ipv4Addr::new(
-            (hi >> 8) as u8,
-            hi as u8,
-            (lo >> 8) as u8,
-            lo as u8,
-        ));
-    }
-    matches!(
-        s,
-        [0, 0, 0, 0, 0xffff, 0, _, _]
-            | [0x0064, 0xff9b, 0, 0, 0, 0, _, _]
-            | [0x0064, 0xff9b, 1, _, _, _, _, _]
-            | [0x0100, 0, 0, 0, _, _, _, _]
-            | [0x2001, 0, _, _, _, _, _, _]
-            | [0x2001, 0x0db8, _, _, _, _, _, _]
-            | [0x2002, _, _, _, _, _, _, _]
-    ) || (s[0] & 0xfe00) == 0xfc00
-        || (s[0] & 0xffc0) == 0xfe80
-        || (s[0] & 0xffc0) == 0xfec0
-        || (s[0] & 0xff00) == 0xff00
-}
 ssrf_fns! {
+    impl fmt::Display for SsrfError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::InvalidUrl => write!(f, "{SSRF_BLOCKED_PREFIX} invalid URL"),
+                Self::BlockedHostname { host } => write!(f, "{SSRF_BLOCKED_PREFIX} hostname '{host}'"),
+                Self::BlockedIp { host, ip } => write!(f, "{SSRF_BLOCKED_PREFIX} host '{host}' resolved to {ip}"),
+                Self::DnsResolutionFailed { host, reason } => write!(f, "DNS resolution failed for '{host}': {reason}"),
+            }
+        }
+    }
+    impl std::error::Error for SsrfError {}
+    impl SsrfError {
+        pub fn sanitized_reason(&self) -> String {
+            match self {
+                Self::InvalidUrl => "invalid target URL".into(),
+                Self::BlockedHostname { .. } => "target hostname is not allowed".into(),
+                Self::BlockedIp { .. } => "target IP address is not allowed".into(),
+                Self::DnsResolutionFailed { reason, .. } => format!("DNS resolution failed: {reason}"),
+            }
+        }
+    }
+    pub const fn is_private_ip(ip: IpAddr) -> bool { match ip { IpAddr::V4(v4) => is_private_ipv4(v4), IpAddr::V6(v6) => is_private_ipv6(v6) } }
+    pub const fn is_loopback_ip(ip: IpAddr) -> bool { match ip { IpAddr::V4(v4) => v4.is_loopback(), IpAddr::V6(v6) => v6.is_loopback() } }
+    pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool { !(allow_loopback && is_loopback_ip(ip)) && is_private_ip(ip) }
+    pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
+        let [a, b, c, _] = ip.octets();
+        matches!((a, b, c), (0 | 10 | 127 | 224..=255, _, _) | (100, 64..=127, _) | (169, 254, _) | (172, 16..=31, _) | (192, 0, 0 | 2) | (192, 168, _) | (198, 18 | 19, _) | (198, 51, 100) | (203, 0, 113))
+    }
+    pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
+        if let Some(v4) = ip.to_ipv4_mapped() { return is_private_ipv4(v4); }
+        let s = ip.segments();
+        if let [0, 0, 0, 0, 0, 0, hi, lo] = s { return (hi == 0 && (lo == 0 || lo == 1)) || is_private_ipv4(Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)); }
+        matches!(s, [0, 0, 0, 0, 0xffff, 0, _, _] | [0x0064, 0xff9b, 0, 0, 0, 0, _, _] | [0x0064, 0xff9b, 1, _, _, _, _, _] | [0x0100, 0, 0, 0, _, _, _, _] | [0x2001, 0, _, _, _, _, _, _] | [0x2001, 0x0db8, _, _, _, _, _, _] | [0x2002, _, _, _, _, _, _, _])
+            || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 || (s[0] & 0xff00) == 0xff00
+    }
     pub fn normalize_hostname(host: &str) -> String { host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase() }
     pub fn is_blocked_hostname(domain: &str) -> bool {
         let h = normalize_hostname(domain);
         if h.is_empty() { return true; }
         if let Ok(ip) = h.parse::<IpAddr>() { return is_private_ip(ip); }
         matches!(h.as_str(), "localhost" | "metadata.google.internal")
-            || h.strip_suffix(".localhost").is_some_and(|p| !p.is_empty())
-            || h.strip_suffix(".internal").is_some_and(|p| !p.is_empty())
-            || h.strip_suffix(".local").is_some_and(|p| !p.is_empty())
+            || [".localhost", ".internal", ".local"].iter().any(|s| h.strip_suffix(s).is_some_and(|p| !p.is_empty()))
     }
 }
 
@@ -129,16 +75,14 @@ pub enum ClientIdentity {
         private_key_der: Vec<u8>,
     },
 }
-impl fmt::Debug for ClientIdentity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pem {
-                cert_chain_pem: c, ..
-            } => write!(f, "ClientIdentity::Pem({}B, [REDACTED])", c.len()),
-            Self::PemBundle(b) => write!(f, "ClientIdentity::PemBundle({}B, [REDACTED])", b.len()),
-            Self::Der {
-                cert_chain_der: c, ..
-            } => write!(f, "ClientIdentity::Der({} certs, [REDACTED])", c.len()),
+ssrf_fns! {
+    impl fmt::Debug for ClientIdentity {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Pem { cert_chain_pem: c, .. } => write!(f, "ClientIdentity::Pem({}B, [REDACTED])", c.len()),
+                Self::PemBundle(b) => write!(f, "ClientIdentity::PemBundle({}B, [REDACTED])", b.len()),
+                Self::Der { cert_chain_der: c, .. } => write!(f, "ClientIdentity::Der({} certs, [REDACTED])", c.len()),
+            }
         }
     }
 }
@@ -179,8 +123,9 @@ macro_rules! tls_fns {
     };
 }
 impl HttpTlsConfig {
-    pub fn new() -> Self {
-        Self::default()
+    ssrf_fns! {
+        pub fn new() -> Self { Self::default() }
+        pub fn digest(&self) -> [u8; 32] { *blake3::hash(&postcard::to_allocvec(self).unwrap_or_default()).as_bytes() }
     }
     tls_fns!(
         set: [with_require_pq_kex: require_pq_kex: bool, with_webpki_roots: use_webpki_roots: bool, with_session_cache_capacity: session_cache_capacity: usize];
@@ -192,9 +137,6 @@ impl HttpTlsConfig {
             with_client_identity_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => ClientIdentity::from_der(c, k)
         ]
     );
-    pub fn digest(&self) -> [u8; 32] {
-        *blake3::hash(&postcard::to_allocvec(self).unwrap_or_default()).as_bytes()
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -250,170 +192,65 @@ mod native {
             pub fn len(&self) -> usize { self.inner.lock().map_or(0, |g| g.len()) }
             pub fn is_empty(&self) -> bool { self.len() == 0 }
             pub fn clear(&self) { if let Ok(mut g) = self.inner.lock() { g.clear(); } }
+            pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> { self.resolve_url_with_loopback(url, false).await }
+            pub async fn resolve_url_with_loopback(&self, url: &url::Url, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> { self.resolve_and_validate(url.host_str().ok_or(SsrfError::InvalidUrl)?, url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?, lb).await }
+            pub async fn resolve_host_port_with_loopback(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> { self.resolve_and_validate(host, port, lb).await }
+            pub async fn resolve_and_validate(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
+                let norm = normalize_hostname(host);
+                let check = |ips: &[IpAddr]| {
+                    if let Some(&ip) = ips.iter().find(|&&ip| is_blocked_ip(ip, lb)) { return Err(SsrfError::BlockedIp { host: norm.clone(), ip }); }
+                    Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
+                };
+                if let Ok(ip) = norm.parse::<IpAddr>() { return check(&[ip]); }
+                if !lb && is_blocked_hostname(&norm) { return Err(SsrfError::BlockedHostname { host: norm }); }
+                if let Ok(mut g) = self.inner.lock() && let Some((addrs, exp)) = g.get(&norm) && *exp > Instant::now() { return check(&addrs.clone()); }
+                let (h, dns_err) = (norm.clone(), |reason: String| SsrfError::DnsResolutionFailed { host: norm.clone(), reason });
+                let resolved = ntex::rt::spawn_blocking(move || (h.as_str(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string())).await.map_err(|e| dns_err(e.to_string()))?.map_err(&dns_err)?;
+                if resolved.is_empty() { return Err(dns_err("no addresses returned".into())); }
+                let out = check(&resolved)?;
+                if let Ok(mut g) = self.inner.lock() { g.insert(norm, (resolved, Instant::now() + self.ttl)); }
+                Ok(out)
+            }
         }
-        pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
-            self.resolve_url_with_loopback(url, false).await
+    }
+
+    ssrf_fns! {
+        pub fn pq_crypto_provider(require_pq_kex: bool) -> Arc<CryptoProvider> {
+            let mut p = rustls::crypto::aws_lc_rs::default_provider();
+            if require_pq_kex { p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]; }
+            Arc::new(p)
         }
-        pub async fn resolve_url_with_loopback(
-            &self,
-            url: &url::Url,
-            lb: bool,
-        ) -> Result<Vec<SocketAddr>, SsrfError> {
-            self.resolve_and_validate(
-                url.host_str().ok_or(SsrfError::InvalidUrl)?,
-                url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?,
-                lb,
-            )
-            .await
-        }
-        pub async fn resolve_host_port_with_loopback(
-            &self,
-            host: &str,
-            port: u16,
-            lb: bool,
-        ) -> Result<Vec<SocketAddr>, SsrfError> {
-            self.resolve_and_validate(host, port, lb).await
-        }
-        pub async fn resolve_and_validate(
-            &self,
-            host: &str,
-            port: u16,
-            lb: bool,
-        ) -> Result<Vec<SocketAddr>, SsrfError> {
-            let norm = normalize_hostname(host);
-            let check = |ips: &[IpAddr]| {
-                if let Some(&ip) = ips.iter().find(|&&ip| is_blocked_ip(ip, lb)) {
-                    return Err(SsrfError::BlockedIp {
-                        host: norm.clone(),
-                        ip,
-                    });
-                }
-                Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
+        pub fn build_rustls_client_config(tls: &HttpTlsConfig, alpn: Vec<Vec<u8>>) -> Result<Arc<RustlsClientConfig>, HttpError> {
+            let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
+            let mut roots = RootCertStore::empty();
+            if tls.use_webpki_roots { roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()); }
+            for pem in &tls.custom_ca_certs_pem { for c in parse_pem_certs(pem)? { roots.add(c).map_err(|e| ce("invalid CA cert", &e))?; } }
+            for der in &tls.custom_ca_certs_der { roots.add(CertificateDer::from(der.clone())).map_err(|e| ce("invalid CA DER", &e))?; }
+            let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex)).with_safe_default_protocol_versions().map_err(|e| ce("TLS protocol error", &e))?.with_root_certificates(roots);
+            let mut cfg = match &tls.client_identity {
+                Some(id) => { let (c, k) = parse_client_identity(id)?; b.with_client_auth_cert(c, k).map_err(|e| ce("invalid client identity", &e))? }
+                None => b.with_no_client_auth(),
             };
-            if let Ok(ip) = norm.parse::<IpAddr>() {
-                return check(&[ip]);
-            }
-            if !lb && is_blocked_hostname(&norm) {
-                return Err(SsrfError::BlockedHostname { host: norm });
-            }
-            if let Ok(mut g) = self.inner.lock()
-                && let Some((addrs, exp)) = g.get(&norm)
-                && *exp > Instant::now()
-            {
-                return check(&addrs.clone());
-            }
-            let (h, dns_err) = (norm.clone(), |reason: String| {
-                SsrfError::DnsResolutionFailed {
-                    host: norm.clone(),
-                    reason,
+            cfg.alpn_protocols = alpn;
+            cfg.resumption = rustls::client::Resumption::store(Arc::new(ClientSessionMemoryCache::new(tls.session_cache_capacity)));
+            Ok(Arc::new(cfg))
+        }
+        fn parse_client_identity(id: &ClientIdentity) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), HttpError> {
+            let pem_k = |b: &[u8]| PrivateKeyDer::from_pem_slice(b).map_err(|e| HttpError::config_error(format!("invalid client key PEM: {e}")));
+            match id {
+                ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => Ok((parse_pem_certs(c)?, pem_k(k)?)),
+                ClientIdentity::PemBundle(p) => Ok((parse_pem_certs(p)?, pem_k(p)?)),
+                ClientIdentity::Der { cert_chain_der: cs, private_key_der: k } => {
+                    let certs: Vec<_> = cs.iter().cloned().map(CertificateDer::from).collect();
+                    if certs.is_empty() { return Err(HttpError::config_error("client identity DER cert chain is empty")); }
+                    Ok((certs, PrivateKeyDer::try_from(k.clone()).map_err(|e| HttpError::config_error(format!("invalid client key DER: {e}")))?))
                 }
-            });
-            let resolved = ntex::rt::spawn_blocking(move || {
-                (h.as_str(), port)
-                    .to_socket_addrs()
-                    .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
-                    .map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| dns_err(e.to_string()))?
-            .map_err(&dns_err)?;
-            if resolved.is_empty() {
-                return Err(dns_err("no addresses returned".into()));
-            }
-            let out = check(&resolved)?;
-            if let Ok(mut g) = self.inner.lock() {
-                g.insert(norm, (resolved, Instant::now() + self.ttl));
-            }
-            Ok(out)
-        }
-    }
-
-    pub fn pq_crypto_provider(require_pq_kex: bool) -> Arc<CryptoProvider> {
-        let mut p = rustls::crypto::aws_lc_rs::default_provider();
-        if require_pq_kex {
-            p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-        }
-        Arc::new(p)
-    }
-
-    pub fn build_rustls_client_config(
-        tls: &HttpTlsConfig,
-        alpn: Vec<Vec<u8>>,
-    ) -> Result<Arc<RustlsClientConfig>, HttpError> {
-        let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
-        let mut roots = RootCertStore::empty();
-        if tls.use_webpki_roots {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
-        for pem in &tls.custom_ca_certs_pem {
-            for c in parse_pem_certs(pem)? {
-                roots.add(c).map_err(|e| ce("invalid CA cert", &e))?;
             }
         }
-        for der in &tls.custom_ca_certs_der {
-            roots
-                .add(CertificateDer::from(der.clone()))
-                .map_err(|e| ce("invalid CA DER", &e))?;
+        fn parse_pem_certs(mut pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, HttpError> {
+            let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut pem).collect::<Result<_, _>>().map_err(|e| HttpError::config_error(format!("invalid cert PEM: {e}")))?;
+            (!certs.is_empty()).then_some(certs).ok_or_else(|| HttpError::config_error("PEM contained no certificates"))
         }
-        let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| ce("TLS protocol error", &e))?
-            .with_root_certificates(roots);
-        let mut cfg = match &tls.client_identity {
-            Some(id) => {
-                let (c, k) = parse_client_identity(id)?;
-                b.with_client_auth_cert(c, k)
-                    .map_err(|e| ce("invalid client identity", &e))?
-            }
-            None => b.with_no_client_auth(),
-        };
-        cfg.alpn_protocols = alpn;
-        cfg.resumption = rustls::client::Resumption::store(Arc::new(
-            ClientSessionMemoryCache::new(tls.session_cache_capacity),
-        ));
-        Ok(Arc::new(cfg))
-    }
-
-    fn parse_client_identity(
-        id: &ClientIdentity,
-    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), HttpError> {
-        let pem_k = |b: &[u8]| {
-            PrivateKeyDer::from_pem_slice(b)
-                .map_err(|e| HttpError::config_error(format!("invalid client key PEM: {e}")))
-        };
-        match id {
-            ClientIdentity::Pem {
-                cert_chain_pem: c,
-                private_key_pem: k,
-            } => Ok((parse_pem_certs(c)?, pem_k(k)?)),
-            ClientIdentity::PemBundle(p) => Ok((parse_pem_certs(p)?, pem_k(p)?)),
-            ClientIdentity::Der {
-                cert_chain_der: cs,
-                private_key_der: k,
-            } => {
-                let certs: Vec<_> = cs.iter().cloned().map(CertificateDer::from).collect();
-                if certs.is_empty() {
-                    return Err(HttpError::config_error(
-                        "client identity DER cert chain is empty",
-                    ));
-                }
-                Ok((
-                    certs,
-                    PrivateKeyDer::try_from(k.clone()).map_err(|e| {
-                        HttpError::config_error(format!("invalid client key DER: {e}"))
-                    })?,
-                ))
-            }
-        }
-    }
-
-    fn parse_pem_certs(mut pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, HttpError> {
-        let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut pem)
-            .collect::<Result<_, _>>()
-            .map_err(|e| HttpError::config_error(format!("invalid cert PEM: {e}")))?;
-        (!certs.is_empty())
-            .then_some(certs)
-            .ok_or_else(|| HttpError::config_error("PEM contained no certificates"))
     }
 }
 
