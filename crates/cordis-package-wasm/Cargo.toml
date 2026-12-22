@@ -36,7 +36,7 @@ futures-util = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync"] }
 url = { workspace = true, features = ["serde"] }
 wasmtime = { workspace = true }
-wasmtime-wasi = "51.0.2"
+wasmtime-wasi = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
