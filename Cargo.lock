@@ -621,6 +621,8 @@ dependencies = [
  "cordis-core",
  "postcard",
  "serde",
+ "serde_json",
+ "sonic-rs",
 ]
 
 [[package]]
