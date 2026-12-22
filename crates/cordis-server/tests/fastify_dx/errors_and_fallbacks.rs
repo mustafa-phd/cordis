@@ -302,6 +302,64 @@ async fn custom_fallback_and_error_handlers_with_disposal_and_forwarding() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn not_found_handler_runs_on_all_method_prefix_fallthrough() {
+    for error_format in [ErrorFormat::Legacy, ErrorFormat::ProblemDetails] {
+        let ctx = Context::new();
+        let server = Server::start(&ctx, ServerConfig::new(0).with_error_format(error_format))
+            .await
+            .expect("start server");
+        let port = server.port();
+
+        server
+            .all(
+                &ctx,
+                "/api{/*rest}",
+                Arc::new(|_req, _res, next| Box::pin(async move { next().await })),
+                RouteOptions::new(),
+            )
+            .unwrap();
+
+        server
+            .set_not_found_handler(&ctx, |req, res| {
+                Box::pin(async move {
+                    if req.path() == "/api/handled" {
+                        res.set_status(404).text("custom all-fallthrough 404");
+                    }
+                    Ok(None)
+                })
+            })
+            .unwrap();
+
+        let handled = http_request(port, "GET", "/api/handled", &[], None).await;
+        assert_eq!(handled.status, 404);
+        assert_eq!(handled.header("allow"), None);
+        assert_eq!(handled.text(), "custom all-fallthrough 404");
+
+        let unclaimed = http_request(port, "POST", "/api/unclaimed", &[], None).await;
+        assert_eq!(unclaimed.status, 404);
+        assert_eq!(unclaimed.header("allow"), None);
+        if error_format == ErrorFormat::ProblemDetails {
+            assert_eq!(
+                unclaimed.header("content-type").as_deref(),
+                Some("application/problem+json")
+            );
+            let body = unclaimed.json();
+            assert_eq!(body["status"], 404);
+            assert_eq!(body["title"], "Not Found");
+            assert_eq!(body["instance"], "/api/unclaimed");
+        } else {
+            assert!(unclaimed.body.is_empty());
+        }
+
+        let opt = http_request(port, "OPTIONS", "/api/unclaimed", &[], None).await;
+        assert_eq!(opt.status, 204);
+        assert_eq!(opt.header("allow").as_deref(), Some("*"));
+
+        server.close().await;
+    }
+}
+
 // ============================================================================
 // 2. Scoped Route Groups, Nested Groups, Lifecycle Hooks & Fiber Disposal
 // ============================================================================

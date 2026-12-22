@@ -387,6 +387,28 @@ async fn status_codes_404_405_options_and_custom_statuses() {
         .unwrap();
 
     server
+        .all(
+            &ctx,
+            "/api{/*rest}",
+            Arc::new(|_req, _res, next| Box::pin(async move { next().await })),
+            RouteOptions::default(),
+        )
+        .unwrap();
+    server
+        .post(
+            &ctx,
+            "/api/items",
+            Arc::new(|_req, res, _next| {
+                Box::pin(async move {
+                    res.text("created item");
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .unwrap();
+
+    server
         .get(
             &ctx,
             "/resource",
@@ -483,6 +505,24 @@ async fn status_codes_404_405_options_and_custom_statuses() {
     assert_eq!(r.header("allow").as_deref(), Some("GET, HEAD"));
 
     let r = http_request(p, "OPTIONS", "/any-pass", &[], None).await;
+    assert_eq!(r.status, 204);
+    assert_eq!(r.header("allow").as_deref(), Some("*"));
+
+    for method in ["GET", "POST", "HEAD"] {
+        let r = http_request(p, method, "/any-pass", &[], None).await;
+        assert_eq!(r.status, 404, "{method} /any-pass should return 404");
+        assert_eq!(
+            r.header("allow"),
+            None,
+            "{method} /any-pass should not set Allow header"
+        );
+    }
+
+    let r = http_request(p, "GET", "/api/items", &[], None).await;
+    assert_eq!(r.status, 405);
+    assert_eq!(r.header("allow").as_deref(), Some("POST"));
+
+    let r = http_request(p, "OPTIONS", "/api/items", &[], None).await;
     assert_eq!(r.status, 204);
     assert_eq!(r.header("allow").as_deref(), Some("*"));
 

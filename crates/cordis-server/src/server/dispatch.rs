@@ -53,6 +53,7 @@ pub(super) fn register_default_dispatcher(
 
                 // Compute 404 / 405 Allow / OPTIONS 204 from the single candidate pass
                 // (or fresh snapshot only if routes were mutated mid-request).
+                let is_options = payload.req.method().eq_ignore_ascii_case("OPTIONS");
                 let mut methods = Vec::<String>::new();
                 let mut seen = BTreeSet::<String>::new();
                 let mut asterisk = false;
@@ -67,8 +68,11 @@ pub(super) fn register_default_dispatcher(
                         }
                         let m = candidate.route.method();
                         if m == "all" {
-                            asterisk = true;
-                            break;
+                            if is_options {
+                                asterisk = true;
+                                break;
+                            }
+                            continue;
                         }
                         let upper = m.to_ascii_uppercase();
                         let is_get = upper == "GET";
@@ -92,8 +96,11 @@ pub(super) fn register_default_dispatcher(
                         }
                         let m = candidate.route.method();
                         if m == "all" {
-                            asterisk = true;
-                            break;
+                            if is_options {
+                                asterisk = true;
+                                break;
+                            }
+                            continue;
                         }
                         let upper = m.to_ascii_uppercase();
                         let is_get = upper == "GET";
@@ -106,7 +113,15 @@ pub(super) fn register_default_dispatcher(
                     }
                 }
 
-                if methods.is_empty() && !asterisk {
+                if is_options && (asterisk || !methods.is_empty()) {
+                    let allow = if asterisk {
+                        "*".to_owned()
+                    } else {
+                        methods.join(", ")
+                    };
+                    payload.res.set_status(204);
+                    payload.res.set_header("allow", allow);
+                } else if methods.is_empty() {
                     if let Some(handler) = state.active_not_found_handler() {
                         match handler(payload.req.clone(), payload.res.clone()).await {
                             Ok(Some(resp_data)) => payload.res.apply(resp_data),
@@ -126,43 +141,27 @@ pub(super) fn register_default_dispatcher(
                         }
                     }
                 } else {
-                    let allow = if asterisk {
-                        "*".to_owned()
-                    } else {
-                        methods.join(", ")
-                    };
-                    if payload.req.method() == "OPTIONS" {
-                        payload.res.set_status(204);
+                    let allow = methods.join(", ");
+                    payload.res.set_header("allow", allow.clone());
+                    if let Some(handler) = state.active_method_not_allowed_handler() {
+                        match handler(payload.req.clone(), payload.res.clone(), methods).await {
+                            Ok(Some(resp_data)) => payload.res.apply(resp_data),
+                            Ok(None) => {}
+                            Err(err) => return Ok(Err(err)),
+                        }
+                    }
+                    if !payload.res.with_headers(|h| h.has("allow")) {
                         payload.res.set_header("allow", allow);
-                    } else {
-                        payload.res.set_header("allow", allow.clone());
-                        if let Some(handler) = state.active_method_not_allowed_handler() {
-                            let allowed_list = if asterisk {
-                                vec!["*".to_owned()]
-                            } else {
-                                methods
-                            };
-                            match handler(payload.req.clone(), payload.res.clone(), allowed_list)
-                                .await
-                            {
-                                Ok(Some(resp_data)) => payload.res.apply(resp_data),
-                                Ok(None) => {}
-                                Err(err) => return Ok(Err(err)),
-                            }
-                        }
-                        if !payload.res.with_headers(|h| h.has("allow")) {
-                            payload.res.set_header("allow", allow);
-                        }
-                        if !payload.res.claimed() {
-                            if state.config.error_format == ErrorFormat::ProblemDetails {
-                                let problem = ProblemDetails::new(405, default_status_message(405))
-                                    .with_instance(payload.req.path());
-                                if payload.res.problem_json(&problem).is_err() {
-                                    payload.res.set_status(405);
-                                }
-                            } else {
+                    }
+                    if !payload.res.claimed() {
+                        if state.config.error_format == ErrorFormat::ProblemDetails {
+                            let problem = ProblemDetails::new(405, default_status_message(405))
+                                .with_instance(payload.req.path());
+                            if payload.res.problem_json(&problem).is_err() {
                                 payload.res.set_status(405);
                             }
+                        } else {
+                            payload.res.set_status(405);
                         }
                     }
                 }
