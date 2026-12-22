@@ -286,7 +286,7 @@ pub fn register_wasm_rpc_bridges(
         ctx.provide_named(SERVICE_TIMER, timer_svc)?;
     }
 
-    // 4. HTTP RPC bridge: coupled to @cordisjs/http's lifecycle via LateBindingHttpBridge;
+    // 6. HTTP RPC bridge: coupled to @cordisjs/http's lifecycle via LateBindingHttpBridge;
     //    also provided on root ctx if explicitly requested via `--wasm-inject http` before
     //    declarative config loads.
     #[cfg(feature = "http")]
@@ -309,7 +309,7 @@ pub fn register_wasm_rpc_bridges(
     #[cfg(not(feature = "http"))]
     let _ = allow_loopback_http;
 
-    // 5. Server RPC bridge: coupled to @cordisjs/server's lifecycle; also provided on root ctx
+    // 7. Server RPC bridge: coupled to @cordisjs/server's lifecycle; also provided on root ctx
     //    if explicitly requested via `--wasm-inject server` before declarative config loads.
     #[cfg(feature = "server")]
     if preload_inject.iter().any(|s| s == SERVICE_SERVER) {
