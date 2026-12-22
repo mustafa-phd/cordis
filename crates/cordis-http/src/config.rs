@@ -29,7 +29,7 @@ pub_fns! {
         percent_encoding::percent_decode_str(input).decode_utf8().map(|c| c.into_owned()).map_err(|_| "invalid UTF-8")
     }
     pub fn normalize_method(method: &str) -> Result<String, HttpError> { let m = method.trim().to_ascii_uppercase(); is_valid_http_token(&m).then_some(m).ok_or_else(|| HttpError::config_error(format!("invalid HTTP method: {method:?}"))) }
-    pub fn default_port(scheme: &str) -> Option<u16> { match scheme.to_ascii_lowercase().as_str() { "http" | "ws" => Some(80), "https" | "wss" => Some(443), _ => None } }
+    pub fn default_port(scheme: &str) -> Option<u16> { match scheme.to_ascii_lowercase().as_str() { "http" => Some(80), "https" => Some(443), _ => None } }
     pub fn sanitize_url(raw: &str) -> String { Url::parse(raw).map_or_else(|_| { if let Some(s) = raw.find("://") { let rest = &raw[s + 3..]; let end = rest.find(['/', '?', '#']).unwrap_or(rest.len()); if let Some(at) = rest[..end].rfind('@') { return format!("{}{}", &raw[..s + 3], &rest[at + 1..]); } } raw.to_owned() }, |u| sanitize_parsed_url(&u)) }
     pub fn sanitize_parsed_url(url: &Url) -> String { if url.username().is_empty() && url.password().is_none() { return url.as_str().to_owned(); } let mut c = url.clone(); let _ = (c.set_username(""), c.set_password(None)); c.into() }
     pub(crate) fn redirect_changes_host_or_port(a: &Url, b: &Url) -> bool { a.host_str().map(str::to_ascii_lowercase) != b.host_str().map(str::to_ascii_lowercase) || a.port_or_known_default() != b.port_or_known_default() || !a.scheme().eq_ignore_ascii_case(b.scheme()) }
@@ -305,7 +305,7 @@ pub_fns! {
     impl std::error::Error for ConfigValidationError {}
     pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
         let err = |p: &str, m: &str| Err(ConfigValidationError { path: p.into(), message: m.into() });
-        if let Some(base) = &config.base_url && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "ws" | "wss")) { return err("base_url", "must be a valid http/https/ws/wss URL"); }
+        if let Some(base) = &config.base_url && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) { return err("base_url", "must be a valid http/https URL"); }
         for (name, op) in config.headers.entries() {
             if !is_valid_http_token(name) { return err(&format!("headers.{name}"), "invalid HTTP header name"); }
             if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op && !is_valid_http_field_value(v) { return err(&format!("headers.{name}"), "invalid HTTP header value"); }
@@ -391,8 +391,8 @@ pub mod cookie {
         fn domain_matches(host: &str, dom: &str) -> bool { host == dom || (host.parse::<IpAddr>().is_err() && host.len() > dom.len() && host.ends_with(dom) && host.as_bytes()[host.len() - dom.len() - 1] == b'.') }
         pub fn parse_set_cookie(header: &str, url: &Url, now: i64) -> Option<StoredCookie> {
             let scheme = url.scheme().to_ascii_lowercase();
-            if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") { return None; }
-            let (host, https) = (url.host_str()?.trim_end_matches('.').to_ascii_lowercase(), matches!(scheme.as_str(), "https" | "wss"));
+            if !matches!(scheme.as_str(), "http" | "https") { return None; }
+            let (host, https) = (url.host_str()?.trim_end_matches('.').to_ascii_lowercase(), scheme == "https");
             let mut parts = header.split(';');
             let (rn, rv) = parts.next()?.split_once('=')?;
             let name = rn.trim();
@@ -481,7 +481,7 @@ pub mod cookie {
             pub fn len(&self) -> usize { self.inner.lock().map_or(0, |g| g.cookies.len()) }
             pub fn is_empty(&self) -> bool { self.len() == 0 }
             pub fn clear(&self) { if let Ok(mut g) = self.inner.lock() { g.cookies.clear(); } }
-            pub fn store_response_cookies_at(&self, url: &Url, headers: &[String], now: i64) { let sec = url.scheme().eq_ignore_ascii_case("https") || url.scheme().eq_ignore_ascii_case("wss"); if let Ok(mut g) = self.inner.lock() { for h in headers { if let Some(c) = parse_set_cookie(h, url, now) { g.insert(c, now, sec); } } } }
+            pub fn store_response_cookies_at(&self, url: &Url, headers: &[String], now: i64) { let sec = url.scheme().eq_ignore_ascii_case("https"); if let Ok(mut g) = self.inner.lock() { for h in headers { if let Some(c) = parse_set_cookie(h, url, now) { g.insert(c, now, sec); } } } }
             pub fn cookie_header_for_url_at(&self, url: &Url, now: i64) -> Option<String> { self.inner.lock().ok().and_then(|mut g| g.cookie_header(url, now)) }
             pub fn snapshot(&self) -> CookieJarSnapshot { let now = now_secs(); let mut cookies: Vec<_> = self.inner.lock().map_or_default(|g| g.cookies.values().filter(|c| c.expires_at_unix_secs.is_some() && !c.is_expired(now)).cloned().collect()); cookies.sort_by_key(|c| c.creation_order); CookieJarSnapshot { version: 1, cookies } }
             pub fn to_postcard_bytes(&self) -> Result<Vec<u8>, HttpError> { super::to_postcard_bytes(&self.snapshot()) }

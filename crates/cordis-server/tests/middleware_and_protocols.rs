@@ -1,13 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis_core::Context;
 use cordis_server::tls::build_ntex_tls_server_config;
 use cordis_server::{
     HttpResponseData, InjectRequest, RouteOptions, Server, ServerConfig, ServerTlsConfig,
-    WsAcceptOptions, WsMessage,
 };
 
 #[cfg(feature = "cors")]
@@ -285,69 +283,6 @@ async fn static_files_etag_range_precompressed_spa_and_security() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn websocket_subprotocol_and_close_callback() {
-    let ctx = Context::new();
-    let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
-    let closed = Arc::new(AtomicBool::new(false));
-    let closed_c = Arc::clone(&closed);
-
-    server
-        .ws_with_options(
-            &ctx,
-            "/ws",
-            Some(Arc::new(move |_, accept| {
-                let closed_c = Arc::clone(&closed_c);
-                Box::pin(async move {
-                    let ws = accept(WsAcceptOptions {
-                        protocol: Some("chat.v1".into()),
-                        headers: vec![("x-ws-ok".into(), "1".into())],
-                    })
-                    .await?;
-                    ws.on_close(move |_, _| {
-                        closed_c.store(true, Ordering::SeqCst);
-                    });
-                    tokio::spawn(async move {
-                        while let Some(msg) = ws.recv().await {
-                            let _ = ws.send_async(msg).await;
-                        }
-                    });
-                    Ok(None)
-                })
-            })),
-            RouteOptions::new(),
-        )
-        .unwrap();
-
-    let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
-    let ws_url = format!("{}/ws", server.public_url().replace("http://", "ws://"));
-    let init = cordis_http::WebSocketInit {
-        protocols: vec!["chat.v1".into()],
-        ..cordis_http::WebSocketInit::default()
-    };
-    let ws = http.ws_with_init(&ws_url, init, None).unwrap();
-    let info = ws.ready().await.unwrap();
-    assert_eq!(info.protocol.as_deref(), Some("chat.v1"));
-    ws.send(cordis_http::WsMessage::Binary(vec![1, 2, 3]))
-        .unwrap();
-    assert_eq!(
-        ws.recv().await.unwrap().unwrap(),
-        cordis_http::WsMessage::Binary(vec![1, 2, 3])
-    );
-    ws.close(1000, "bye");
-
-    // Wait briefly via yield loop for close callback
-    for _ in 0..50 {
-        if closed.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(closed.load(Ordering::SeqCst));
-
-    ctx.fiber().dispose().await.unwrap();
-}
-
 #[test]
 fn tls_config_validation() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -364,10 +299,4 @@ fn tls_config_validation() {
 
     // Empty config fails
     assert!(build_ntex_tls_server_config(&ServerTlsConfig::default()).is_err());
-
-    // Explicit WsMessage variant sanity
-    assert_ne!(
-        WsMessage::Text("a".into()),
-        WsMessage::Binary(b"a".to_vec())
-    );
 }

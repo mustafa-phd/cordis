@@ -1,6 +1,6 @@
 [package]
 name = "cordis-server"
-description = "Native Rust HTTP and WebSocket server for Cordis built on ntex with dynamic fiber-scoped routing, postcard protocol envelopes, and built-in middleware (forwarded, static files, CORS, echo, ACL)"
+description = "Native Rust HTTP server for Cordis built on ntex with dynamic fiber-scoped routing, postcard protocol envelopes, and built-in middleware (forwarded, static files, CORS, echo, ACL)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

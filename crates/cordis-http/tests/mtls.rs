@@ -9,7 +9,7 @@ use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
     ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport,
-    RequestConfig, WsMessage, build_rustls_client_config, from_postcard_bytes, pq_crypto_provider,
+    RequestConfig, build_rustls_client_config, from_postcard_bytes, pq_crypto_provider,
     to_postcard_bytes, validate_http_config,
 };
 use rustls::pki_types::pem::PemObject;
@@ -144,95 +144,7 @@ fn build_mtls_server_config(require_pq_kex: bool) -> Arc<ServerConfig> {
     Arc::new(cfg)
 }
 
-/// Pure-Rust SHA-1 (RFC 3174) for computing `Sec-WebSocket-Accept` in tests without extra crates.
-fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn ws_accept_key(client_key: &str) -> String {
-    let mut combined = String::with_capacity(client_key.len() + 36);
-    combined.push_str(client_key.trim());
-    combined.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    base64_encode(&sha1_digest(combined.as_bytes()))
-}
-
-/// Spawns a local mTLS HTTP/1.1 + WebSocket echo server backed by `rustls` with
+/// Spawns a local mTLS HTTP/1.1 server backed by `rustls` with
 /// `WebPkiClientVerifier` (client auth required).
 async fn spawn_mtls_server(
     require_pq_kex: bool,
@@ -266,7 +178,7 @@ async fn spawn_mtls_server(
 
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
-                let header_end = loop {
+                let _header_end = loop {
                     match stream.read(&mut tmp) {
                         Ok(0) | Err(_) => return,
                         Ok(n) => {
@@ -288,64 +200,14 @@ async fn spawn_mtls_server(
                 }
                 counter.fetch_add(1, Ordering::SeqCst);
 
-                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-                let ws_key = head.lines().find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.eq_ignore_ascii_case("sec-websocket-key")
-                        .then(|| v.trim().to_owned())
-                });
-
-                if let Some(key) = ws_key {
-                    let accept = ws_accept_key(&key);
-                    let resp = format!(
-                        "HTTP/1.1 101 Switching Protocols\r\n\
-                         Upgrade: websocket\r\n\
-                         Connection: Upgrade\r\n\
-                         Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                    );
-                    if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
-                        return;
-                    }
-
-                    // Read one masked client text frame and echo it back with `mtls-wss:` prefix.
-                    let mut frame_hdr = [0u8; 2];
-                    if stream.read_exact(&mut frame_hdr).is_err() {
-                        return;
-                    }
-                    let masked = (frame_hdr[1] & 0x80) != 0;
-                    let len = (frame_hdr[1] & 0x7F) as usize;
-                    let mut mask = [0u8; 4];
-                    if masked && stream.read_exact(&mut mask).is_err() {
-                        return;
-                    }
-                    let mut payload = vec![0u8; len];
-                    if stream.read_exact(&mut payload).is_err() {
-                        return;
-                    }
-                    if masked {
-                        for (i, b) in payload.iter_mut().enumerate() {
-                            *b ^= mask[i % 4];
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&payload);
-                    let reply = format!("mtls-wss:{text}");
-                    let reply_bytes = reply.as_bytes();
-                    let mut out = Vec::with_capacity(2 + reply_bytes.len());
-                    out.push(0x81);
-                    out.push(reply_bytes.len() as u8);
-                    out.extend_from_slice(reply_bytes);
-                    let _ = stream.write_all(&out);
-                    let _ = stream.flush();
-                } else {
-                    let body = format!("mtls-ok:certs={peer_certs}");
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
-                }
+                let body = format!("mtls-ok:certs={peer_certs}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             });
         }
     });
@@ -385,7 +247,7 @@ fn make_http_with_tls(ctx: &Context, tls: HttpTlsConfig) -> Http {
 }
 
 #[tokio::test]
-async fn mtls_https_and_wss_succeed_with_pem_bundle_and_der_identities() {
+async fn mtls_https_succeeds_with_pem_bundle_and_der_identities() {
     let (port, authed_count, server_task) = spawn_mtls_server(false).await;
 
     let mut combined_pem = Vec::new();
@@ -447,26 +309,10 @@ async fn mtls_https_and_wss_succeed_with_pem_bundle_and_der_identities() {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.text().await.unwrap(), "mtls-ok:certs=1");
 
-        // 2. WSS handshake + message echo
-        let ws = http
-            .ws(&format!("wss://localhost:{port}/ws/{label}"), None)
-            .unwrap_or_else(|e| panic!("WSS open failed for {label}: {e}"));
-        ws.ready()
-            .await
-            .unwrap_or_else(|e| panic!("WSS mTLS handshake failed for {label}: {e}"));
-        ws.send(WsMessage::Text(label.to_owned())).unwrap();
-        let echoed = tokio::time::timeout(Duration::from_secs(3), ws.recv())
-            .await
-            .expect("timeout waiting for WSS echo")
-            .expect("WSS stream closed")
-            .expect("WSS recv error");
-        assert_eq!(echoed, WsMessage::Text(format!("mtls-wss:{label}")));
-        ws.close(1000, "done");
-
         ctx.fiber().dispose().await.unwrap();
     }
 
-    assert_eq!(authed_count.load(Ordering::SeqCst), 8);
+    assert_eq!(authed_count.load(Ordering::SeqCst), 4);
     server_task.abort();
 }
 
@@ -491,14 +337,6 @@ async fn mtls_server_rejects_missing_and_untrusted_client_identities() {
             .expect_err("HTTPS without client cert must be rejected by mTLS server");
         assert_ne!(err.code(), Some(HttpErrorCode::ConfigError));
 
-        let ws = http
-            .ws(&format!("wss://localhost:{port}/ws-no-id"), None)
-            .unwrap();
-        assert!(
-            ws.ready().await.is_err(),
-            "WSS without client cert must be rejected by mTLS server"
-        );
-
         ctx.fiber().dispose().await.unwrap();
     }
 
@@ -522,14 +360,6 @@ async fn mtls_server_rejects_missing_and_untrusted_client_identities() {
             .await
             .expect_err("HTTPS with untrusted client cert must be rejected");
         assert_ne!(err.code(), Some(HttpErrorCode::ConfigError));
-
-        let ws = http
-            .ws(&format!("wss://localhost:{port}/ws-untrusted"), None)
-            .unwrap();
-        assert!(
-            ws.ready().await.is_err(),
-            "WSS with untrusted client cert must be rejected"
-        );
 
         ctx.fiber().dispose().await.unwrap();
     }
@@ -573,7 +403,7 @@ async fn mtls_preserves_strict_pq_x25519mlkem768_key_exchange() {
     assert_eq!(proto, Some(ProtocolVersion::TLSv1_3));
     assert_eq!(kex_name, NamedGroup::X25519MLKEM768);
 
-    // 2. End-to-end HTTPS + WSS via NtexHttpTransport with strict PQ mTLS.
+    // 2. End-to-end HTTPS via NtexHttpTransport with strict PQ mTLS.
     let ctx = Context::new();
     let http = make_http_with_tls(&ctx, strict_mtls);
 
@@ -587,21 +417,8 @@ async fn mtls_preserves_strict_pq_x25519mlkem768_key_exchange() {
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text().await.unwrap(), "mtls-ok:certs=1");
 
-    let ws = http
-        .ws(&format!("wss://localhost:{port}/pq-ws"), None)
-        .expect("open strict PQ mTLS WSS");
-    ws.ready().await.expect("strict PQ mTLS WSS handshake");
-    ws.send(WsMessage::Text("pq-ok".to_owned())).unwrap();
-    let echoed = tokio::time::timeout(Duration::from_secs(3), ws.recv())
-        .await
-        .expect("timeout waiting for PQ WSS echo")
-        .expect("WSS closed")
-        .expect("WSS recv error");
-    assert_eq!(echoed, WsMessage::Text("mtls-wss:pq-ok".to_owned()));
-    ws.close(1000, "done");
-
     ctx.fiber().dispose().await.unwrap();
-    assert!(authed_count.load(Ordering::SeqCst) >= 2);
+    assert!(authed_count.load(Ordering::SeqCst) >= 1);
     server_task.abort();
 }
 
