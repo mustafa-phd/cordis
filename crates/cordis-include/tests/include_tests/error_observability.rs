@@ -513,17 +513,17 @@ async fn patch_routed_reconcile_failure_rolls_back_patches_and_journal_and_retri
         .unwrap();
     assert!(include.has_pending_write());
 
-    // Point `PLUGIN_NAME` at a non-existent `.wasm` specifier so interpolation succeeds
+    // Point `PLUGIN_NAME` at an unregistered component so interpolation succeeds
     // and `reapply_patches_and_reconcile` fails synchronously in `host.apply_group_actions`
-    // after patches have been mutated.
+    // with `MODULE_NOT_FOUND` after patches have been mutated.
     include.set_env(Arc::new(HashMap::from([(
         "PLUGIN_NAME".to_owned(),
-        "./missing_plugin.wasm".to_owned(),
+        "missing_component".to_owned(),
     )])));
     let err = include
         .flush()
         .await
-        .expect_err("flush must fail when host reconciliation rejects invalid .wasm specifier");
+        .expect_err("flush must fail when host reconciliation rejects unregistered component");
     assert_eq!(err.kind(), IncludeErrorKind::LoadReconcile);
 
     // PendingJournalGuard must restore patches + journal, and Include::flush must keep
@@ -1117,5 +1117,253 @@ async fn cancelled_flush_future_restores_drained_journal_batch() {
     );
 
     include.verify_ledger().unwrap();
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn update_to_forbidden_native_library_or_unregistered_component_fails_synchronously_without_mutating_group()
+ {
+    let yaml = "\
+- id: a
+  name: demo
+  config:
+    value: 1
+- id: g
+  name: \"@cordisjs/group\"
+  config:
+    - id: nested
+      name: demo
+      config:
+        value: 2
+";
+    let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml)]);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let components = ComponentMap::new();
+    components.register("demo", recorder_component("demo", Arc::clone(&seen)));
+    components.register(
+        "registered.wasm",
+        Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+            .with_name("registered.wasm"),
+    );
+
+    let valid_env = Arc::new(HashMap::from([
+        ("TARGET".to_owned(), "demo".to_owned()),
+        ("NESTED_TARGET".to_owned(), "demo".to_owned()),
+    ]));
+    let include = Include::start(
+        Context::new(),
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            ..IncludeConfig::default()
+        }
+        .with_env(Arc::clone(&valid_env)),
+        components,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+    assert_eq!(*lock(&seen), vec![1, 2]);
+
+    // Queue updates referencing env variables while they still resolve to `demo`.
+    include
+        .update(
+            "a",
+            vec![
+                (
+                    "name".to_owned(),
+                    ChangeValue::Set(ConfigValue::String("${TARGET}".to_owned())),
+                ),
+                (
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "value".to_owned(),
+                        ConfigValue::Int(10),
+                    )])),
+                ),
+            ],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .unwrap();
+    include.flush().await.unwrap();
+    include.settle().await.unwrap();
+    assert_eq!(*lock(&seen), vec![1, 2, 10]);
+    // Queue another edit so `flush()` runs reconciliation with the updated env.
+    include
+        .update(
+            "a",
+            vec![(
+                "config".to_owned(),
+                ChangeValue::Set(ConfigValue::object(vec![(
+                    "value".to_owned(),
+                    ConfigValue::Int(20),
+                )])),
+            )],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .unwrap();
+    let tree_before = include.effective_tree();
+
+    // 1. Updating an existing declaration to a forbidden `.so` library must fail synchronously
+    //    in `flush()` with `NATIVE_MODULE_REJECTED` without mutating live group config.
+    include.set_env(Arc::new(HashMap::from([
+        ("TARGET".to_owned(), "./evil.so".to_owned()),
+        ("NESTED_TARGET".to_owned(), "demo".to_owned()),
+    ])));
+    let err = include
+        .flush()
+        .await
+        .expect_err("flush must reject update to forbidden native dynamic library");
+    assert_eq!(err.kind(), IncludeErrorKind::LoadReconcile);
+    assert!(
+        err.to_string().contains("NATIVE_MODULE_REJECTED"),
+        "expected NATIVE_MODULE_REJECTED, got: {err}"
+    );
+    assert_eq!(include.effective_tree(), tree_before);
+
+    // 2. Updating an existing declaration to an unregistered component must fail synchronously
+    //    in `flush()` with `MODULE_NOT_FOUND` without mutating live group config.
+    include.set_env(Arc::new(HashMap::from([
+        ("TARGET".to_owned(), "missing_component".to_owned()),
+        ("NESTED_TARGET".to_owned(), "demo".to_owned()),
+    ])));
+    let err = include
+        .flush()
+        .await
+        .expect_err("flush must reject update to unregistered component");
+    assert_eq!(err.kind(), IncludeErrorKind::LoadReconcile);
+    assert!(
+        err.to_string().contains("MODULE_NOT_FOUND"),
+        "expected MODULE_NOT_FOUND, got: {err}"
+    );
+    assert_eq!(include.effective_tree(), tree_before);
+
+    // Restore valid env and commit the queued edit cleanly.
+    include.set_env(Arc::clone(&valid_env));
+    include.flush().await.unwrap();
+    include.settle().await.unwrap();
+    assert_eq!(*lock(&seen), vec![1, 2, 10, 20]);
+
+    // 3. Even when disabled, a forbidden `.so` library inside a nested group must still be rejected.
+    include
+        .update(
+            "nested",
+            vec![
+                (
+                    "name".to_owned(),
+                    ChangeValue::Set(ConfigValue::String("${NESTED_TARGET}".to_owned())),
+                ),
+                (
+                    "disabled".to_owned(),
+                    ChangeValue::Set(ConfigValue::Bool(true)),
+                ),
+            ],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .unwrap();
+    include.flush().await.unwrap();
+    include.settle().await.unwrap();
+
+    include
+        .update(
+            "nested",
+            vec![(
+                "config".to_owned(),
+                ChangeValue::Set(ConfigValue::object(vec![(
+                    "value".to_owned(),
+                    ConfigValue::Int(30),
+                )])),
+            )],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .unwrap();
+    let tree_before_nested = include.effective_tree();
+    include.set_env(Arc::new(HashMap::from([
+        ("TARGET".to_owned(), "demo".to_owned()),
+        ("NESTED_TARGET".to_owned(), "./nested_evil.so".to_owned()),
+    ])));
+    let err = include
+        .flush()
+        .await
+        .expect_err("flush must reject disabled nested native dynamic library");
+    assert_eq!(err.kind(), IncludeErrorKind::LoadReconcile);
+    assert!(
+        err.to_string().contains("NATIVE_MODULE_REJECTED"),
+        "expected NATIVE_MODULE_REJECTED, got: {err}"
+    );
+    assert_eq!(include.effective_tree(), tree_before_nested);
+
+    // 4. Disabled unregistered components and registered `.wasm`-named components remain allowed.
+    include.set_env(Arc::new(HashMap::from([
+        ("TARGET".to_owned(), "registered.wasm".to_owned()),
+        ("NESTED_TARGET".to_owned(), "missing_component".to_owned()),
+    ])));
+    include.flush().await.unwrap();
+    include.settle().await.unwrap();
+
+    include.verify_ledger().unwrap();
+    include.dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn unconfined_missing_wasm_update_defers_compile_failure_asynchronously() {
+    let yaml = "- id: a\n  name: demo\n  config:\n    value: 1\n";
+    let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml)]);
+
+    let components = ComponentMap::new();
+    components.register(
+        "demo",
+        Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+            .with_name("demo"),
+    );
+
+    let include = Include::start(
+        Context::new(),
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            ..IncludeConfig::default()
+        },
+        components,
+    )
+    .await
+    .unwrap();
+    include.settle().await.unwrap();
+
+    include
+        .update(
+            "a",
+            vec![(
+                "name".to_owned(),
+                ChangeValue::Set(ConfigValue::String("./missing_plugin.wasm".to_owned())),
+            )],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .unwrap();
+
+    // Under `wasm-host` with an unconfined `memory:///` config path, updating to a missing
+    // `.wasm` specifier must not block `flush()`; compilation failure is reported asynchronously
+    // when settling the background fiber.
+    include
+        .flush()
+        .await
+        .expect("flush must succeed synchronously for unconfined .wasm update under wasm-host");
+
+    let settle_err = include
+        .settle()
+        .await
+        .expect_err("settle must surface asynchronous WASM_COMPILE_FAILED error");
+    assert!(
+        settle_err.to_string().contains("WASM_COMPILE_FAILED"),
+        "expected WASM_COMPILE_FAILED, got: {settle_err}"
+    );
+
     include.dispose().await.unwrap();
 }

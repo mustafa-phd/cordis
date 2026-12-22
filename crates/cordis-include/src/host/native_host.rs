@@ -13,10 +13,9 @@ use cordis_spec::{
 };
 
 use super::types::{
-    ActiveIsolateMap, ComponentMap, WasmExprEvaluator, is_native_dynamic_library, is_wasm_specifier,
+    ActiveIsolateMap, ComponentMap, WasmExprEvaluator, decl_name, is_decl_disabled,
+    is_native_dynamic_library, is_wasm_specifier, unwrap_raw,
 };
-#[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
-use super::types::{decl_name, is_decl_disabled, unwrap_raw};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::wasm_path::resolve_confined_wasm_path;
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
@@ -233,6 +232,20 @@ impl NativeSpecHost {
         Ok(())
     }
 
+    /// Validates all non-WASM declaration targets across `actions` (including nested
+    /// `@cordisjs/group` declarations) synchronously before mutating [`Group`].
+    fn validate_group_action_targets(&self, actions: &[GroupAction]) -> Result<(), HostError> {
+        for action in actions {
+            match action {
+                GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => {
+                    validate_decl_target(config, &self.components, false)?;
+                }
+                GroupAction::Remove { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
     fn reject_disabled_wasm_group_actions(&self, actions: &[GroupAction]) -> Result<(), HostError> {
         for action in actions {
@@ -245,6 +258,42 @@ impl NativeSpecHost {
         }
         Ok(())
     }
+}
+
+fn validate_decl_target(
+    decl: &ConfigValue,
+    components: &ComponentMap,
+    ancestor_disabled: bool,
+) -> Result<(), HostError> {
+    let decl = unwrap_raw(decl);
+    let name = decl_name(decl);
+    if is_native_dynamic_library(&name) {
+        return Err(HostError::new(
+            "NATIVE_MODULE_REJECTED",
+            format!(
+                "native dynamic library `{name}` is forbidden; only WASM or statically registered components are allowed"
+            ),
+        ));
+    }
+    let disabled = ancestor_disabled || is_decl_disabled(decl);
+    if name == GROUP_NAME {
+        if let Some(ConfigValue::Array(items)) = decl.get("config").map(unwrap_raw) {
+            for item in items {
+                validate_decl_target(item, components, disabled)?;
+            }
+        }
+        return Ok(());
+    }
+    if disabled {
+        return Ok(());
+    }
+    if components.contains(&name) || is_wasm_specifier(&name) {
+        return Ok(());
+    }
+    Err(HostError::new(
+        "MODULE_NOT_FOUND",
+        format!("component `{name}` is not registered and is not a .wasm module specifier"),
+    ))
 }
 
 #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
@@ -374,6 +423,7 @@ impl SpecHostBoundary for NativeSpecHost {
     }
 
     fn apply_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError> {
+        self.validate_group_action_targets(actions)?;
         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         self.validate_wasm_group_actions(actions)?;
         #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
