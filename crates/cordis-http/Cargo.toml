@@ -23,11 +23,9 @@ memchr = { workspace = true }
 percent-encoding = "2"
 postcard = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 serde_urlencoded = "0.7"
 url = { workspace = true, features = ["serde"] }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 brotli = { workspace = true }
@@ -35,12 +33,8 @@ flate2 = { workspace = true }
 httparse = "1"
 ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
-sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 webpki-roots = { workspace = true }
-
-[target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
-getrandom = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }

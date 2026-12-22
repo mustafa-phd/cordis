@@ -75,7 +75,7 @@ async fn does_not_inherit_injected_view_across_isolation_boundaries() {
                 Box::pin(async move {
                     let record = |c: &Context| match c.service::<Foo>() {
                         Ok(svc) => svc.value.clone(),
-                        Err(err) => err.message,
+                        Err(err) => err.message.clone(),
                     };
 
                     let r1 = Arc::clone(&results);

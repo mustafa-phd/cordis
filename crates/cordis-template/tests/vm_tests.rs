@@ -468,3 +468,181 @@ fn host_calls_and_errors_propagate_cleanly_through_render() {
         } if msg == "host boom"
     ));
 }
+
+#[test]
+fn large_local_list_and_map_indexed_reads_succeed_under_default_limits() {
+    let n = 1_000usize;
+
+    // 1. N=1000 full loop over local list under default VmLimits (65,536 allocations).
+    // Cloning the container per read would charge ~10,000,000 allocations; borrowing charges ~10,000.
+    let list_tpl = TemplateCompiler::new()
+        .compile_with_props(
+            r#"---
+                let first = "";
+                let mid = "";
+                let last = "";
+                let count = 0;
+                for i in indices {
+                    const item = items[i];
+                    if i == 0 { first = item; }
+                    if i == 500 { mid = item; }
+                    if i == 999 { last = item; }
+                    count = count + 1;
+                }
+            ---
+<p>{count}|{first}|{mid}|{last}</p>"#,
+            PropSchema::new().with_prop("items").with_prop("indices"),
+        )
+        .expect("compile large list template");
+
+    let items: Vec<TemplateValue> = (0..n)
+        .map(|i| TemplateValue::String(format!("item-{i:04}")))
+        .collect();
+    let indices: Vec<TemplateValue> = (0..n).map(|i| TemplateValue::Int(i as i64)).collect();
+    let list_props = HashMap::from([
+        ("items".to_owned(), TemplateValue::List(items)),
+        ("indices".to_owned(), TemplateValue::List(indices)),
+    ]);
+    let list_html = render_to_string(&list_tpl, &list_props, &RenderContext::new())
+        .expect("N=1000 local list indexed reads must succeed under default VmLimits");
+    assert_eq!(list_html, "<p>1000|item-0000|item-0500|item-0999</p>");
+
+    // 2. N=1000 full loop over local map under default VmLimits (65,536 allocations).
+    // Neither `for k in data` nor `data[k]` clones the map container.
+    let map_tpl = TemplateCompiler::new()
+        .compile_with_props(
+            r#"---
+                let first = "";
+                let mid = "";
+                let last = "";
+                let count = 0;
+                for k in data {
+                    const v = data[k];
+                    if k == "k0000" { first = v; }
+                    if k == "k0500" { mid = v; }
+                    if k == "k0999" { last = v; }
+                    count = count + 1;
+                }
+            ---
+<p>{count}|{first}|{mid}|{last}</p>"#,
+            PropSchema::new().with_prop("data"),
+        )
+        .expect("compile large map template");
+
+    let mut map = HashMap::with_capacity(n);
+    for i in 0..n {
+        map.insert(
+            format!("k{i:04}"),
+            TemplateValue::String(format!("val-{i:04}")),
+        );
+    }
+    let map_props = HashMap::from([("data".to_owned(), TemplateValue::Map(map))]);
+    let map_html = render_to_string(&map_tpl, &map_props, &RenderContext::new())
+        .expect("N=1000 local map indexed reads must succeed under default VmLimits");
+    assert_eq!(map_html, "<p>1000|val-0000|val-0500|val-0999</p>");
+
+    // 3. Oversized local list & map (each > 80,000 weight > default 65,536 limit):
+    // direct indexed reads and chained access succeed without cloning the container.
+    let payload = "x".repeat(80);
+    let nested_tpl = TemplateCompiler::new()
+        .compile_with_props(
+            "---\nconst a = records[0].tags[0];\nconst b = records[777].tags[1];\nconst c = bigmap[\"k0999\"];\n---\n<span>{a}|{b}|{c}</span>",
+            PropSchema::new().with_prop("records").with_prop("bigmap"),
+        )
+        .expect("compile chained access template");
+    let records: Vec<TemplateValue> = (0..n)
+        .map(|i| {
+            TemplateValue::Map(HashMap::from([
+                ("pad".to_owned(), TemplateValue::String(payload.clone())),
+                (
+                    "tags".to_owned(),
+                    TemplateValue::List(vec![
+                        TemplateValue::String(format!("t0-{i}")),
+                        TemplateValue::String(format!("t1-{i}")),
+                    ]),
+                ),
+            ]))
+        })
+        .collect();
+    let bigmap: HashMap<String, TemplateValue> = (0..n)
+        .map(|i| {
+            (
+                format!("k{i:04}"),
+                TemplateValue::String(format!("v{i:04}-{payload}")),
+            )
+        })
+        .collect();
+    let nested_props = HashMap::from([
+        ("records".to_owned(), TemplateValue::List(records)),
+        ("bigmap".to_owned(), TemplateValue::Map(bigmap)),
+    ]);
+    let nested_html = render_to_string(&nested_tpl, &nested_props, &RenderContext::new())
+        .expect("chained indexed + field read must succeed under default VmLimits");
+    assert_eq!(
+        nested_html,
+        format!("<span>t0-0|t1-777|v0999-{payload}</span>")
+    );
+}
+
+#[test]
+fn indexed_reads_preserve_bounds_type_errors_and_extracted_value_budget() {
+    let env = HashMap::from([
+        (
+            "items".to_owned(),
+            TemplateValue::List(vec![
+                TemplateValue::String("a".repeat(64)),
+                TemplateValue::from("ok"),
+            ]),
+        ),
+        (
+            "map".to_owned(),
+            TemplateValue::Map(HashMap::from([("k".to_owned(), TemplateValue::from("v"))])),
+        ),
+        ("s".to_owned(), TemplateValue::from("hello")),
+        ("empty".to_owned(), TemplateValue::Null),
+        ("num".to_owned(), TemplateValue::Int(7)),
+    ]);
+    let hosts = HostRegistry::new();
+    let limits = VmLimits::default();
+    let eval = |e: &str| eval_expression(e, &env, &hosts, &limits);
+
+    // Out-of-bounds, negative index, missing key, and null indexing return Null
+    assert_eq!(eval("items[1]").unwrap(), TemplateValue::from("ok"));
+    assert_eq!(eval("items[99]").unwrap(), TemplateValue::Null);
+    assert_eq!(eval("items[-1]").unwrap(), TemplateValue::Null);
+    assert_eq!(eval("map[\"k\"]").unwrap(), TemplateValue::from("v"));
+    assert_eq!(eval("map[\"missing\"]").unwrap(), TemplateValue::Null);
+    assert_eq!(eval("empty[0]").unwrap(), TemplateValue::Null);
+    assert_eq!(eval("empty[\"k\"]").unwrap(), TemplateValue::Null);
+
+    // Type mismatch errors
+    for bad in ["items[\"0\"]", "map[0]", "s[0]", "num[0]"] {
+        assert!(
+            matches!(
+                eval(bad),
+                Err(TemplateError::Vm {
+                    kind: VmErrorKind::TypeMismatch(_),
+                    ..
+                })
+            ),
+            "expected TypeMismatch for `{bad}`"
+        );
+    }
+
+    // Extracted value still enforces VmLimits::max_allocations
+    let tight = VmLimits {
+        max_allocations: 16,
+        ..VmLimits::default()
+    };
+    assert_eq!(
+        eval_expression("items[1]", &env, &hosts, &tight).unwrap(),
+        TemplateValue::from("ok")
+    );
+    assert!(matches!(
+        eval_expression("items[0]", &env, &hosts, &tight),
+        Err(TemplateError::Vm {
+            kind: VmErrorKind::AllocationLimitExceeded { limit: 16 },
+            ..
+        })
+    ));
+}

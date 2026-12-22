@@ -288,54 +288,46 @@ impl TemplateCache {
         }
     }
 
-    pub fn compile_and_insert_with_props(
-        &mut self,
-        path: impl AsRef<Path>,
-        source: &str,
-        props: PropSchema,
-    ) -> Result<CacheUpdateOutcome, TemplateError> {
-        let (path_ref, id) = (path.as_ref(), self.intern_path(path.as_ref()));
-        let hash = compute_template_hash(source, &props);
-        if self.hash_for_id(id) == Some(hash)
-            && let Some(t) = self.artifacts.get(&hash)
-        {
-            let template = Arc::clone(t);
-            if let Some(e) = self.entries.get_mut(&id) {
-                e.props = props;
-                e.source = Some(source.to_owned());
+    crate::m! {
+        fn try_commit_compiled(&mut self, path: &Path, source: &str, props: &PropSchema, hash: Blake3Hash, pre: Option<&Arc<CompiledTemplate>>) -> Option<CacheUpdateOutcome> {
+            let id = self.intern_path(path);
+            if self.hash_for_id(id) == Some(hash) && let Some(t) = self.artifacts.get(&hash) {
+                let template = Arc::clone(t);
+                if let Some(e) = self.entries.get_mut(&id) { e.props = props.clone(); e.source = Some(source.to_owned()); }
+                self.skip_count += 1;
+                return Some(CacheUpdateOutcome::Unchanged { id, hash, template });
             }
-            self.skip_count += 1;
-            return Ok(CacheUpdateOutcome::Unchanged { id, hash, template });
+            let (template, dedup) = match self.artifacts.get(&hash) { Some(t) => (Arc::clone(t), true), None => (Arc::clone(pre?), false) };
+            if !dedup { self.insert_artifact(hash, Arc::clone(&template)); self.compile_count += 1; }
+            self.bind(id, path, hash, Some(props.clone()), Some(Some(source.to_owned())), &template);
+            if let Some(link) = &self.link { link.refresh(&[(id, Arc::clone(&template))]); }
+            self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
+            Some(if dedup { CacheUpdateOutcome::Deduplicated { id, hash, template } } else { CacheUpdateOutcome::Compiled { id, hash, template } })
         }
-        let (template, dedup) = self.compile_or_reuse(source, props.clone(), hash)?;
-        if !dedup {
-            self.insert_artifact(hash, Arc::clone(&template));
-            self.compile_count += 1;
+        pub fn compile_and_insert_with_props(&mut self, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
+            let hash = compute_template_hash(source, &props);
+            let pre = (!self.artifacts.contains_key(&hash)).then(|| self.compiler.compile_with_props(source, props.clone()).map(Arc::new)).transpose()?;
+            Ok(self.try_commit_compiled(path.as_ref(), source, &props, hash, pre.as_ref()).expect("artifact present"))
         }
-        self.bind(
-            id,
-            path_ref,
-            hash,
-            Some(props),
-            Some(Some(source.to_owned())),
-            &template,
-        );
-        if let Some(link) = &self.link {
-            link.refresh(&[(id, Arc::clone(&template))]);
+        fn commit_reload(&mut self, path: &Path, new_source: &str, existing_id: Option<TemplateId>, template: Arc<CompiledTemplate>, dedup: bool, staged: Vec<(TemplateId, PathBuf, Arc<CompiledTemplate>)>) -> (CacheUpdateOutcome, Vec<TemplateId>) {
+            let (hash, id) = (template.hash, existing_id.unwrap_or_else(|| self.intern_path(path)));
+            let affected = existing_id.map_or_else(|| vec![id], |cid| self.reverse_dependents(cid));
+            if !dedup { self.insert_artifact(hash, Arc::clone(&template)); self.compile_count += 1; }
+            self.bind(id, path, hash, None, Some(Some(new_source.to_owned())), &template);
+            let mut updates = Vec::with_capacity(1 + staged.len());
+            updates.push((id, Arc::clone(&template)));
+            for (dep_id, dp, dep_tpl) in staged {
+                let dh = dep_tpl.hash;
+                self.insert_artifact(dh, Arc::clone(&dep_tpl));
+                self.bind(dep_id, &dp, dh, None, None, &dep_tpl);
+                self.compile_count += 1;
+                updates.push((dep_id, dep_tpl));
+            }
+            if let Some(link) = &self.link { link.refresh(&updates); }
+            self.ledger.append("template.reload", hash);
+            let outcome = if dedup { CacheUpdateOutcome::Deduplicated { id, hash, template } } else { CacheUpdateOutcome::Compiled { id, hash, template } };
+            (outcome, affected)
         }
-        self.ledger.append(
-            if dedup {
-                "template.deduplicate"
-            } else {
-                "template.compile"
-            },
-            hash,
-        );
-        Ok(if dedup {
-            CacheUpdateOutcome::Deduplicated { id, hash, template }
-        } else {
-            CacheUpdateOutcome::Compiled { id, hash, template }
-        })
     }
 
     /// Atomically reloads `path` and recompiles transitive reverse dependents before mutating
@@ -367,9 +359,13 @@ impl TemplateCache {
             ));
         }
         let (template, dedup) = self.compile_or_reuse(new_source, props, hash)?;
-        let affected_before = existing_id.map(|id| self.reverse_dependents(id));
         let mut staged = Vec::new();
-        for &dep_id in affected_before.iter().flatten().skip(1) {
+        for &dep_id in existing_id
+            .map(|id| self.reverse_dependents(id))
+            .iter()
+            .flatten()
+            .skip(1)
+        {
             if let Some(e) = self.entries.get(&dep_id)
                 && let Some(src) = &e.source
             {
@@ -380,47 +376,14 @@ impl TemplateCache {
                 ));
             }
         }
-        let id = existing_id.unwrap_or_else(|| self.intern_path(path_ref));
-        let affected = affected_before.unwrap_or_else(|| vec![id]);
-        if !dedup {
-            self.insert_artifact(hash, Arc::clone(&template));
-            self.compile_count += 1;
-        }
-        self.bind(
-            id,
-            path_ref,
-            hash,
-            None,
-            Some(Some(new_source.to_owned())),
-            &template,
-        );
-        let mut updates = Vec::with_capacity(1 + staged.len());
-        updates.push((id, Arc::clone(&template)));
-        for (dep_id, dp, dep_tpl) in staged {
-            let dh = dep_tpl.hash;
-            self.insert_artifact(dh, Arc::clone(&dep_tpl));
-            self.bind(dep_id, &dp, dh, None, None, &dep_tpl);
-            self.compile_count += 1;
-            updates.push((dep_id, dep_tpl));
-        }
-        if let Some(link) = &self.link {
-            link.refresh(&updates);
-        }
-        self.ledger.append("template.reload", hash);
-        let outcome = if dedup {
-            CacheUpdateOutcome::Deduplicated { id, hash, template }
-        } else {
-            CacheUpdateOutcome::Compiled { id, hash, template }
-        };
-        Ok((outcome, affected))
+        Ok(self.commit_reload(path_ref, new_source, existing_id, template, dedup, staged))
     }
 
-    pub fn load_signed_bundle(
+    fn commit_verified_bundle(
         &mut self,
         b: &SignedTemplateBundle,
-    ) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
-        let c =
-            b.verify_with_trust_store_and_max_bytes(&self.trust_store, self.max_bundle_bytes)?;
+        c: CompiledTemplate,
+    ) -> (TemplateId, Arc<CompiledTemplate>) {
         let (hash, props, path) = (c.hash, c.prop_schema.clone(), Path::new(&b.path));
         let id = self.intern_path(path);
         let tpl = match self.artifacts.get(&hash) {
@@ -437,7 +400,16 @@ impl TemplateCache {
         }
         self.ledger
             .append(format!("template.bundle_verified:{}", b.key_id), b.digest);
-        Ok((id, tpl))
+        (id, tpl)
+    }
+
+    pub fn load_signed_bundle(
+        &mut self,
+        b: &SignedTemplateBundle,
+    ) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
+        let c =
+            b.verify_with_trust_store_and_max_bytes(&self.trust_store, self.max_bundle_bytes)?;
+        Ok(self.commit_verified_bundle(b, c))
     }
 }
 
@@ -568,23 +540,49 @@ impl TemplateService {
         }
     }
     fwd_cache! {
-        write register_template(path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> => compile_and_insert;
         write set_trust_store(ts: TemplateTrustStore) -> () => set_trust_store;
         write add_trusted_key(pk: MlDsa65PublicKey) -> Result<Blake3Hash, TemplateError> => add_trusted_key;
         write revoke_key(id: Blake3Hash) -> bool => revoke_key;
         write set_max_bundle_bytes(n: usize) -> () => set_max_bundle_bytes;
         read  max_bundle_bytes() -> usize => max_bundle_bytes;
-        write load_signed_bundle(b: &SignedTemplateBundle) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> => load_signed_bundle;
-        write load_signed_bundle_postcard(b: &[u8]) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> => load_signed_bundle_postcard;
         read  get_by_path(p: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> => get_by_path;
         read  get_by_hash(h: &Blake3Hash) -> Option<Arc<CompiledTemplate>> => get_by_hash;
         read  verify_ledger() -> Result<(), IntegrityError> => verify_ledger;
     }
     crate::m! {
+        fn compile_and_insert_unlocked(&self, path: &Path, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
+            let hash = compute_template_hash(source, &props);
+            let mut pre: Option<Arc<CompiledTemplate>> = None;
+            loop {
+                if pre.is_none() {
+                    let compiler = { let g = self.cache.read().unwrap_or_else(|e| e.into_inner()); (!g.artifacts.contains_key(&hash)).then(|| g.compiler.clone()) };
+                    if let Some(c) = compiler { pre = Some(Arc::new(c.compile_with_props(source, props.clone())?)); }
+                }
+                let mut g = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(out) = g.try_commit_compiled(path, source, &props, hash, pre.as_ref()) { return Ok(out); }
+            }
+        }
+        pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> { self.compile_and_insert_unlocked(path.as_ref(), source, PropSchema::new()) }
+        pub fn load_signed_bundle(&self, b: &SignedTemplateBundle) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
+            let (pk, max_b) = { let g = self.cache.read().unwrap_or_else(|e| e.into_inner()); (g.trust_store.get(&b.key_id).cloned(), g.max_bundle_bytes) };
+            b.check_hdr(max_b)?;
+            let pk = pk.ok_or(TemplateError::Integrity(IntegrityError::VerificationFailed))?;
+            let compiled = b.verify_with_max_bytes(&pk, max_b)?;
+            let mut g = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            b.check_hdr(g.max_bundle_bytes)?;
+            if !g.trust_store.contains(&b.key_id) { return Err(TemplateError::Integrity(IntegrityError::VerificationFailed)); }
+            Ok(g.commit_verified_bundle(b, compiled))
+        }
+        pub fn load_signed_bundle_postcard(&self, bytes: &[u8]) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
+            let bundle = SignedTemplateBundle::from_postcard_with_limits(bytes, self.max_bundle_bytes(), DEFAULT_MAX_POSTCARD_DEPTH)?;
+            self.load_signed_bundle(&bundle)
+        }
+    }
+    crate::m! {
         pub fn new() -> Self { Self::with_config(TemplateConfig::default()) }
         pub fn cache(&self) -> Arc<RwLock<TemplateCache>> { Arc::clone(&self.cache) }
         pub fn with_trust_store(self, ts: TemplateTrustStore) -> Self { self.set_trust_store(ts); self }
-        pub fn register_component(&self, name: impl Into<String>, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> { let out = self.cache.write().unwrap_or_else(|e| e.into_inner()).compile_and_insert_with_props(path, source, props)?; self.link.register(out.id(), name.into(), Arc::clone(out.template())); Ok(out) }
+        pub fn register_component(&self, name: impl Into<String>, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> { let out = self.compile_and_insert_unlocked(path.as_ref(), source, props)?; self.link.register(out.id(), name.into(), Arc::clone(out.template())); Ok(out) }
         pub fn render_context(&self) -> RenderContext { RenderContext::new().with_components(self.link.snapshot()).with_hosts(Arc::clone(&self.hosts.read().unwrap_or_else(|e| e.into_inner()))).with_limits(self.limits).with_options(self.render_options.clone()) }
         fn require(&self, path: &Path) -> Result<Arc<CompiledTemplate>, TemplateError> { self.get_by_path(path).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", path.display()))) }
         pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> { let tpl = self.require(path.as_ref())?; Ok(TemplateResponse { digest: tpl.hash, html: render_to_string(&tpl, props, &self.render_context())? }) }
@@ -758,8 +756,49 @@ mod watcher_impl {
         }
     }
     crate::m! {
+        fn reload_source_unlocked(cache: &RwLock<TemplateCache>, path: &Path, new_source: &str) -> Result<Vec<TemplateId>, super::TemplateError> {
+            loop {
+                let (existing_id, props, hash, unchanged, need_compile, compiler, dep_snaps) = {
+                    let g = cache.read().unwrap_or_else(|e| e.into_inner());
+                    let existing_id = g.path_to_id.get(path).copied();
+                    let props = existing_id.and_then(|id| g.entries.get(&id)).map(|e| e.props.clone()).unwrap_or_default();
+                    let hash = super::compute_template_hash(new_source, &props);
+                    let unchanged = existing_id.is_some_and(|id| g.hash_for_id(id) == Some(hash) && g.artifacts.contains_key(&hash));
+                    let mut dep_snaps: Vec<_> = if unchanged { Vec::new() } else {
+                        existing_id.into_iter().flat_map(|id| g.reverse_dependents(id).into_iter().skip(1))
+                            .filter_map(|did| { let e = g.entries.get(&did)?; Some((did, e.path.clone(), e.props.clone(), e.source.clone()?)) })
+                            .collect()
+                    };
+                    dep_snaps.sort_unstable_by_key(|(did, ..)| did.0);
+                    (existing_id, props, hash, unchanged, !unchanged && !g.artifacts.contains_key(&hash), g.compiler.clone(), dep_snaps)
+                };
+                let root_tpl = need_compile.then(|| compiler.compile_with_props(new_source, props.clone()).map(Arc::new)).transpose()?;
+                let mut staged = Vec::with_capacity(dep_snaps.len());
+                for (did, dp, dprops, dsrc) in &dep_snaps {
+                    staged.push((*did, dp.clone(), Arc::new(compiler.compile_with_props(dsrc, dprops.clone())?)));
+                }
+                let mut g = cache.write().unwrap_or_else(|e| e.into_inner());
+                let cur_id = g.path_to_id.get(path).copied();
+                let cur_props = cur_id.and_then(|id| g.entries.get(&id)).map(|e| &e.props);
+                if cur_id != existing_id || cur_props.map_or(!props.is_empty(), |p| p != &props) { continue; }
+                if unchanged {
+                    if let Some(id) = cur_id && g.hash_for_id(id) == Some(hash) && g.artifacts.contains_key(&hash) {
+                        if let Some(e) = g.entries.get_mut(&id) { e.source = Some(new_source.to_owned()); }
+                        g.skip_count += 1;
+                        return Ok(Vec::new());
+                    }
+                    continue;
+                }
+                let mut cur_deps: Vec<_> = cur_id.into_iter().flat_map(|id| g.reverse_dependents(id).into_iter().skip(1))
+                    .filter(|did| g.entries.get(did).and_then(|e| e.source.as_ref()).is_some()).collect();
+                cur_deps.sort_unstable_by_key(|did| did.0);
+                if cur_deps.len() != dep_snaps.len() || dep_snaps.iter().zip(&cur_deps).any(|((did, dp, dprops, dsrc), &cd)| *did != cd || g.entries.get(&cd).is_none_or(|e| e.path != *dp || e.props != *dprops || e.source.as_deref() != Some(dsrc.as_str()))) { continue; }
+                let (template, dedup) = match g.artifacts.get(&hash) { Some(t) => (Arc::clone(t), true), None => match root_tpl { Some(t) => (t, false), None => continue } };
+                return Ok(g.commit_reload(path, new_source, cur_id, template, dedup, staged).1);
+            }
+        }
         fn extract_path(ev: &WatchEvent) -> Option<PathBuf> { if !matches!(ev.kind, WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Remove | WatchEventKind::Any) { return None; } let path = ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path())); is_template_path(&path).then_some(path) }
-        fn apply_event(ev: &WatchEvent, path: PathBuf, src: Option<&str>, cache: &Arc<RwLock<TemplateCache>>) -> TemplateWatchInvalidation { let (invalidated, error) = { let mut g = cache.write().unwrap_or_else(|e| e.into_inner()); match ev.kind { WatchEventKind::Remove => (g.remove_path(&path), None), WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => match src { Some(s) => match g.reload_source(&path, s) { Ok((_, a)) => (a, None), Err(e) => (Vec::new(), Some(e.to_string())) }, None => (g.invalidate_path(&path), None) }, WatchEventKind::CreateDir | WatchEventKind::RemoveDir => (Vec::new(), None) } }; TemplateWatchInvalidation { path, kind: ev.kind, invalidated, error } }
+        fn apply_event(ev: &WatchEvent, path: PathBuf, src: Option<&str>, cache: &Arc<RwLock<TemplateCache>>) -> TemplateWatchInvalidation { let (invalidated, error) = match ev.kind { WatchEventKind::Remove => (cache.write().unwrap_or_else(|e| e.into_inner()).remove_path(&path), None), WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => match src { Some(s) => match reload_source_unlocked(cache, &path, s) { Ok(a) => (a, None), Err(e) => (Vec::new(), Some(e.to_string())) }, None => (cache.write().unwrap_or_else(|e| e.into_inner()).invalidate_path(&path), None) }, WatchEventKind::CreateDir | WatchEventKind::RemoveDir => (Vec::new(), None) }; TemplateWatchInvalidation { path, kind: ev.kind, invalidated, error } }
         pub fn is_template_path(path: &Path) -> bool { path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cordis") || e.eq_ignore_ascii_case("astro")) }
     }
 }

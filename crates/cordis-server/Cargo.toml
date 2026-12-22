@@ -30,21 +30,15 @@ futures-util = { workspace = true }
 memchr = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
-url = { workspace = true, features = ["serde"] }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
 serde_json = { workspace = true }
+url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 brotli = { workspace = true }
 flate2 = { workspace = true }
 ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
-sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
-
-[target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
-getrandom = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-fs = { path = "../cordis-fs" }

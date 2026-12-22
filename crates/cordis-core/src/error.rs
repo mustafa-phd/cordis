@@ -86,21 +86,33 @@ pub enum AccessErrorKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccessError {
+pub struct AccessErrorInner {
     pub kind: AccessErrorKind,
     pub service: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccessError(Box<AccessErrorInner>);
+
+impl std::ops::Deref for AccessError {
+    type Target = AccessErrorInner;
+    methods! { fn deref(&self) -> &Self::Target => &self.0; }
 }
 
 macro_rules! access_err_ctor {
     ($($f:ident $(($a:ident : $t:ty))? => $k:ident, $fmt:literal);+ $(;)?) => {
         $(pub fn $f(service: impl Into<String> $(, $a: $t)?) -> Self {
             let s = service.into();
-            Self { kind: AccessErrorKind::$k, message: format!($fmt, s $(, $a)?), service: s }
+            Self(Box::new(AccessErrorInner { kind: AccessErrorKind::$k, message: format!($fmt, s $(, $a)?), service: s }))
         })+
     };
 }
 impl AccessError {
+    methods! {
+        pub fn into_inner(self) -> AccessErrorInner => *self.0;
+    }
     access_err_ctor! {
         not_injected => NotInjected, "cannot get property \"{}\" without inject";
         inactive_context => InactiveContext, "cannot get required service \"{}\" in inactive context";

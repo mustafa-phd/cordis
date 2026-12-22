@@ -198,7 +198,7 @@ async fn fluent_chaining_verbs_headers_auth_query_and_json_roundtrip() {
         (
             200,
             vec![("Content-Type".into(), "application/json".into())],
-            sonic_rs::to_vec(&reply).unwrap(),
+            serde_json::to_vec(&reply).unwrap(),
         )
     })
     .await;
@@ -214,7 +214,7 @@ async fn fluent_chaining_verbs_headers_auth_query_and_json_roundtrip() {
     )
     .unwrap();
 
-    // POST with bearer_auth, headers, append_header, omit_header, param, params, query, and sonic-rs JSON
+    // POST with bearer_auth, headers, append_header, omit_header, param, params, query, and serde_json JSON
     let payload = ItemPayload {
         name: "widget".into(),
         count: 7,
@@ -249,7 +249,7 @@ async fn fluent_chaining_verbs_headers_auth_query_and_json_roundtrip() {
     assert!(!echoed.omitted_present);
     assert_eq!(echoed.multi, vec!["a".to_string(), "b".to_string()]);
     assert_eq!(echoed.content_type.as_deref(), Some("application/json"));
-    let parsed_body: ItemPayload = sonic_rs::from_str(&echoed.body).unwrap();
+    let parsed_body: ItemPayload = serde_json::from_str(&echoed.body).unwrap();
     assert_eq!(parsed_body, payload);
 
     // basic_auth with password & without password, plus headers(HeaderPatch)
