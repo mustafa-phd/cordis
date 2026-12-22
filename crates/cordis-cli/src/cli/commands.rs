@@ -11,6 +11,7 @@ use super::options::{
     register_graph_option, register_jobs_option, register_json_option, register_log_level_option,
     register_log_options, register_scaffold_options, register_trust_key_option,
     register_wasm_option, register_wasm_runtime_options, shell_param_type, template_param_type,
+    wasm_profile_param_type,
 };
 use super::types::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
@@ -40,6 +41,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
     cli.define("log-rotate", log_rotate_param_type());
     cli.define("shell", shell_param_type());
     cli.define("template", template_param_type());
+    cli.define("wasm-profile", wasm_profile_param_type());
 
     let pending_action: Arc<Mutex<Option<CliAction>>> = Arc::new(Mutex::new(None));
 

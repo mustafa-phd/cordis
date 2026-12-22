@@ -4,7 +4,8 @@ use cordis_core::CoreError;
 use cordis_spec::ConfigValue;
 use cordis_wasm_host::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
-    WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, WasmWasiStdioMode, decode_hex_bytes,
+    WasmManifestSignature, WasmPluginManifest, WasmResourceProfile, WasmWasiPolicy,
+    WasmWasiStdioMode, decode_hex_bytes,
 };
 
 use super::decl::parse_decl_inject;
@@ -97,6 +98,26 @@ pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest
             _ => {
                 return Err(CoreError::custom(format!(
                     "wasm plugin `{specifier}`: `fs_root` must be a string path"
+                )));
+            }
+        }
+    }
+
+    if let Some(profile_raw) = decl.get("profile") {
+        let profile_val = unwrap_raw(profile_raw);
+        match profile_val {
+            ConfigValue::Null => {}
+            ConfigValue::String(profile_str) => {
+                let profile = WasmResourceProfile::parse(profile_str).ok_or_else(|| {
+                    CoreError::custom(format!(
+                        "wasm plugin `{specifier}`: unknown resource profile `{profile_str}` (expected `minimal`, `standard`, or `polyglot`)"
+                    ))
+                })?;
+                manifest.profile = Some(profile);
+            }
+            _ => {
+                return Err(CoreError::custom(format!(
+                    "wasm plugin `{specifier}`: `profile` must be a string (`minimal`, `standard`, or `polyglot`)"
                 )));
             }
         }
@@ -433,6 +454,9 @@ fn parse_decl_manifest_limits(
                         "wasm plugin `{specifier}`: `limits.max_memories` out of range"
                     ))
                 })?);
+            }
+            "init_fuel" => {
+                limits.init_fuel = Some(n);
             }
             "initial_fuel" => {
                 limits.initial_fuel = Some(n);

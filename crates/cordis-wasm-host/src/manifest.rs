@@ -1,4 +1,5 @@
 use crate::error::WasmHostError;
+use crate::limits::WasmResourceProfile;
 use cordis_core::Inject;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -472,6 +473,8 @@ pub struct WasmManifestLimits {
     #[serde(default)]
     pub max_memories: Option<usize>,
     #[serde(default)]
+    pub init_fuel: Option<u64>,
+    #[serde(default)]
     pub initial_fuel: Option<u64>,
     #[serde(default)]
     pub dispose_fuel: Option<u64>,
@@ -543,6 +546,11 @@ impl WasmManifestLimits {
         if self.max_memories == Some(0) {
             return Err(WasmHostError::InvalidManifest(
                 "limits.max_memories must be greater than 0".to_owned(),
+            ));
+        }
+        if self.init_fuel == Some(0) {
+            return Err(WasmHostError::InvalidManifest(
+                "limits.init_fuel must be greater than 0".to_owned(),
             ));
         }
         if self.initial_fuel == Some(0) {
@@ -633,6 +641,10 @@ pub struct WasmPluginManifest {
     /// Optional relative filesystem root confined inside the loader's workspace `WasmFsScope`.
     #[serde(default)]
     pub fs_root: Option<String>,
+    /// Optional resource profile preset baseline (`minimal`, `standard`, `polyglot`),
+    /// applied before explicit `limits` overrides and clamped downward against host ceilings.
+    #[serde(default)]
+    pub profile: Option<WasmResourceProfile>,
     /// Optional per-plugin resource limit overrides (clamped against loader ceilings).
     #[serde(default)]
     pub limits: Option<WasmManifestLimits>,
@@ -731,6 +743,12 @@ impl WasmPluginManifest {
     /// Sets an optional per-plugin `fs_root` confined inside the loader workspace `WasmFsScope`.
     pub fn with_fs_root(mut self, fs_root: impl Into<String>) -> Self {
         self.fs_root = Some(fs_root.into());
+        self
+    }
+
+    /// Sets an optional resource profile preset baseline (clamped downward against host ceilings).
+    pub fn with_profile(mut self, profile: WasmResourceProfile) -> Self {
+        self.profile = Some(profile);
         self
     }
 

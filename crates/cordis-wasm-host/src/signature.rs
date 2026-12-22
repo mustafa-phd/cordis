@@ -496,6 +496,16 @@ pub fn manifest_signing_payload(
             hasher.update(&[0u8]);
         }
     }
+    match manifest.profile {
+        Some(profile) => {
+            hasher
+                .update(&[1u8])
+                .update_len_prefixed(profile.as_str().as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
     match manifest.limits.as_ref() {
         Some(WasmManifestLimits {
             max_memory_bytes,
@@ -514,6 +524,7 @@ pub fn manifest_signing_payload(
             max_instances,
             max_tables,
             max_memories,
+            init_fuel,
             initial_fuel,
             dispose_fuel,
             epoch_deadline,
@@ -535,6 +546,7 @@ pub fn manifest_signing_payload(
             hash_opt_u64(&mut hasher, max_instances.map(|v| v as u64));
             hash_opt_u64(&mut hasher, max_tables.map(|v| v as u64));
             hash_opt_u64(&mut hasher, max_memories.map(|v| v as u64));
+            hash_opt_u64(&mut hasher, *init_fuel);
             hash_opt_u64(&mut hasher, *initial_fuel);
             hash_opt_u64(&mut hasher, *dispose_fuel);
             hash_opt_u64(&mut hasher, *epoch_deadline);

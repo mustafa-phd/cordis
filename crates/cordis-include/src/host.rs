@@ -20,12 +20,12 @@ pub use spawner::build_spec_spawner;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use spawner::build_spec_spawner_with_isolates;
 #[cfg(not(target_arch = "wasm32"))]
-pub use spawner::build_spec_spawner_with_wasm;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use spawner::build_spec_spawner_with_wasm_and_isolates;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use spawner::lower_config_value_to_entries;
+#[cfg(not(target_arch = "wasm32"))]
+pub use spawner::{build_spec_spawner_with_wasm, build_spec_spawner_with_wasm_profile};
 #[doc(hidden)]
 pub use types::GlobalRealmMap;
 pub(crate) use types::resolve_inner_fiber;
@@ -40,5 +40,6 @@ pub(crate) use wasm_validation::new_shared_validated_wasm_batch;
 #[doc(hidden)]
 pub use wasm_validation::{
     ValidatedWasmBatch, ValidatedWasmEntry, decl_validation_key, prevalidate_wasm_actions_async,
-    validate_wasm_actions_sync,
+    prevalidate_wasm_actions_async_with_profile, validate_wasm_actions_sync,
+    validate_wasm_actions_sync_with_profile,
 };

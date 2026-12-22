@@ -35,8 +35,8 @@ pub use host::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
-    ActiveWasmPlugin, WasmPluginTable, build_spec_spawner_with_wasm, parse_decl_wasm_manifest,
-    validate_decl_wasm_config,
+    ActiveWasmPlugin, WasmPluginTable, build_spec_spawner_with_wasm,
+    build_spec_spawner_with_wasm_profile, parse_decl_wasm_manifest, validate_decl_wasm_config,
 };
 pub use interpolate::{
     EnvLookup, InterpolateEnvResponse, InterpolationIssue, MAX_INTERPOLATION_DEPTH,

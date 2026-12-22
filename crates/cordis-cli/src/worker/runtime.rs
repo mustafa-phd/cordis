@@ -220,7 +220,7 @@ impl NativeRuntime {
         } else {
             WasmTrustPolicy::Strict
         };
-        let loader = WasmPluginLoader::with_defaults()
+        let loader = WasmPluginLoader::with_profile(config.wasm_profile)
             .map_err(|err| {
                 io_err(
                     std::io::ErrorKind::Other,

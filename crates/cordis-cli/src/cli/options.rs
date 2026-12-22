@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use cordis_logger::{LogLevelFilter, OutputFormat};
+use cordis_wasm_host::WasmResourceProfile;
 
 use super::types::{GraphFormat, ScaffoldActionOptions};
 use crate::config::{
@@ -86,6 +87,20 @@ pub(super) fn log_rotate_param_type() -> ParamType {
         Arc::new(|raw| match validate_log_rotate_spec(raw) {
             Ok(canonical) => Ok(Value::String(canonical)),
             Err(err) => Err(CliSyntaxError::new(err)),
+        }),
+        false,
+        false,
+    )
+}
+
+pub(super) fn wasm_profile_param_type() -> ParamType {
+    ParamType::new(
+        Some("minimal|standard|polyglot".to_string()),
+        Arc::new(|raw| match WasmResourceProfile::parse(raw) {
+            Some(profile) => Ok(Value::String(profile.as_str().to_string())),
+            None => Err(CliSyntaxError::new(format!(
+                "invalid wasm resource profile \"{raw}\" (expected one of: minimal, standard, polyglot)"
+            ))),
         }),
         false,
         false,
@@ -218,6 +233,12 @@ pub(super) fn register_wasm_option(cmd: &CommandHandle) {
 }
 
 pub(super) fn register_wasm_runtime_options(cmd: &CommandHandle) {
+    cmd.option(
+        "--wasm-profile [profile:wasm-profile]",
+        "Set host WASM resource profile ceiling (minimal, standard, polyglot; default: minimal)",
+        OptionConfig::default(),
+    )
+    .expect("--wasm-profile option should register");
     cmd.option(
         "--wasm-manifest [...path:string]",
         "Attach a binary postcard (or explicit .json) manifest to a --wasm plugin (repeatable)",
@@ -508,6 +529,24 @@ pub(super) fn extract_worker_config(
 
     let env = extract_env_options(argv)?;
     worker_config.mode = env.mode.clone().or_else(|| base_config.mode.clone());
+
+    if let Some(profile_opt) = argv.options.get("wasmProfile") {
+        match profile_opt {
+            Value::String(raw) => {
+                worker_config.wasm_profile = WasmResourceProfile::parse(raw).ok_or_else(|| {
+                    format!(
+                        "invalid wasm resource profile \"{raw}\" (expected one of: minimal, standard, polyglot)"
+                    )
+                })?;
+            }
+            _ => {
+                return Err(
+                    "--wasm-profile requires a profile (expected one of: minimal, standard, polyglot)"
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     if let Some(wasm_opt) = argv.options.get("wasm") {
         extract_wasm_paths(wasm_opt, &mut worker_config.wasm_plugins)?;

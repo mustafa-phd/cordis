@@ -59,7 +59,7 @@ impl WasmPluginLoader {
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
         store
-            .set_fuel(self.limits.initial_fuel.unwrap_or(u64::MAX))
+            .set_fuel(self.limits.effective_init_fuel().unwrap_or(u64::MAX))
             .map_err(|err| {
                 contextualize_wasmtime_error(
                     compiled.name(),

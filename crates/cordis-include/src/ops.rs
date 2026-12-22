@@ -46,7 +46,16 @@ impl Include {
     ) -> Result<Self, IncludeError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Self::start_internal(ctx, fs, config, components, expr_evaluator, None).await
+            Self::start_internal(
+                ctx,
+                fs,
+                config,
+                components,
+                expr_evaluator,
+                None,
+                cordis_wasm_host::WasmResourceProfile::Minimal,
+            )
+            .await
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -72,6 +81,31 @@ impl Include {
             components,
             expr_evaluator,
             Some(wasm_loader),
+            cordis_wasm_host::WasmResourceProfile::Minimal,
+        )
+        .await
+    }
+
+    /// Start a new [`Include`] instance configured with a host
+    /// [`cordis_wasm_host::WasmResourceProfile`] shared across manifest validation and lazy
+    /// [`cordis_wasm_host::WasmPluginLoader`] startup.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn start_with_wasm_profile(
+        ctx: Context,
+        fs: Fs,
+        config: IncludeConfig,
+        components: ComponentMap,
+        wasm_profile: cordis_wasm_host::WasmResourceProfile,
+        expr_evaluator: Option<WasmExprEvaluator>,
+    ) -> Result<Self, IncludeError> {
+        Self::start_internal(
+            ctx,
+            fs,
+            config,
+            components,
+            expr_evaluator,
+            None,
+            wasm_profile,
         )
         .await
     }
@@ -83,6 +117,7 @@ impl Include {
         components: ComponentMap,
         expr_evaluator: Option<WasmExprEvaluator>,
         #[cfg(not(target_arch = "wasm32"))] wasm_loader: Option<cordis_wasm_host::WasmPluginLoader>,
+        #[cfg(not(target_arch = "wasm32"))] wasm_profile: cordis_wasm_host::WasmResourceProfile,
     ) -> Result<Self, IncludeError> {
         let url = fs.resolve(PathInput::from(config.path.as_str()))?;
         let format = ConfigFormat::from_url(&url)?;
@@ -119,6 +154,7 @@ impl Include {
         let spawner = host::build_spec_spawner_with_wasm_and_isolates(
             components.clone(),
             wasm_loader.clone(),
+            wasm_profile,
             wasm_plugins.clone(),
             base_dir.clone(),
             Arc::clone(&validated_wasm_batch),
@@ -138,6 +174,7 @@ impl Include {
         #[cfg(not(target_arch = "wasm32"))]
         {
             host = host
+                .with_wasm_profile(wasm_profile)
                 .with_wasm_plugins(wasm_plugins)
                 .with_shared_validated_wasm(validated_wasm_batch);
             if let Some(loader) = wasm_loader {

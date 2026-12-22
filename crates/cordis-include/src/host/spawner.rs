@@ -15,7 +15,7 @@ use cordis_spec::{ConfigValue, GROUP_NAME};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_wasm_host::{
     WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,
-    WasmPluginLoader, WasmPluginObserver,
+    WasmPluginLoader, WasmPluginObserver, WasmResourceProfile,
 };
 
 use super::decl::{
@@ -43,6 +43,7 @@ use super::wasm_validation::{
 #[derive(Clone)]
 struct WasmSpawnerState {
     loader: Arc<Mutex<Option<WasmPluginLoader>>>,
+    wasm_profile: WasmResourceProfile,
     plugins: WasmPluginTable,
     base_dir: Option<PathBuf>,
     validated_batch: SharedValidatedWasmBatch,
@@ -55,7 +56,7 @@ impl WasmSpawnerState {
         if let Some(loader) = guard.as_ref() {
             return Ok(loader.clone());
         }
-        let mut loader = WasmPluginLoader::with_defaults()
+        let mut loader = WasmPluginLoader::with_profile(self.wasm_profile)
             .map_err(|err| CoreError::custom(format!("WASM_LOADER_INIT_FAILED: {err}")))?;
         if let Some(ref base_dir) = self.base_dir {
             loader = loader.with_module_root(base_dir.clone());
@@ -99,6 +100,7 @@ pub(crate) fn build_spec_spawner_with_isolates(
         build_spec_spawner_with_wasm_and_isolates(
             components,
             None,
+            WasmResourceProfile::Minimal,
             WasmPluginTable::new(),
             None,
             new_shared_validated_wasm_batch(),
@@ -134,9 +136,30 @@ pub fn build_spec_spawner_with_wasm(
     wasm_plugins: WasmPluginTable,
     base_dir: Option<PathBuf>,
 ) -> SpecSpawner {
+    build_spec_spawner_with_wasm_profile(
+        components,
+        wasm_loader,
+        WasmResourceProfile::Minimal,
+        wasm_plugins,
+        base_dir,
+    )
+}
+
+/// Build a [`SpecSpawner`] wired with an optional [`WasmPluginLoader`], host
+/// [`WasmResourceProfile`] used when lazily initializing a loader, active
+/// [`WasmPluginTable`], and optional `base_dir` for resolving declarative `.wasm` plugins.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_spec_spawner_with_wasm_profile(
+    components: ComponentMap,
+    wasm_loader: Option<WasmPluginLoader>,
+    wasm_profile: WasmResourceProfile,
+    wasm_plugins: WasmPluginTable,
+    base_dir: Option<PathBuf>,
+) -> SpecSpawner {
     build_spec_spawner_with_wasm_and_isolates(
         components,
         wasm_loader,
+        wasm_profile,
         wasm_plugins,
         base_dir,
         new_shared_validated_wasm_batch(),
@@ -151,6 +174,7 @@ pub fn build_spec_spawner_with_wasm(
 pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
     components: ComponentMap,
     wasm_loader: Option<WasmPluginLoader>,
+    wasm_profile: WasmResourceProfile,
     wasm_plugins: WasmPluginTable,
     base_dir: Option<PathBuf>,
     validated_batch: SharedValidatedWasmBatch,
@@ -166,6 +190,7 @@ pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
     };
     let wasm = WasmSpawnerState {
         loader: Arc::new(Mutex::new(wasm_loader)),
+        wasm_profile,
         plugins: wasm_plugins,
         base_dir,
         validated_batch,

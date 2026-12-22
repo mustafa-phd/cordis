@@ -1,68 +1,166 @@
+use std::fmt;
+use std::str::FromStr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
+use crate::error::WasmHostError;
+
+/// Named host and manifest resource profile presets for WebAssembly Component Model plugins.
+///
+/// Lookup, parsing, and cap mapping are strictly O(1) via enum matching with zero regex.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WasmResourceProfile {
+    /// Tight defaults suited for Rust components (16 MiB memory, 512 KiB stack, 10M init/call fuel).
+    #[default]
+    Minimal,
+    /// Medium ceilings suited for TinyGo and C/C++ components (64 MiB memory, 1 MiB stack, 100M init / 10M call fuel).
+    Standard,
+    /// Large ceilings suited for CPython and SpiderMonkey components (256 MiB memory, 2 MiB stack, 500M init / 25M call fuel).
+    Polyglot,
+}
+
+impl WasmResourceProfile {
+    /// Parses a resource profile name (`minimal`, `standard`, `polyglot`) in O(1) time
+    /// without allocations or regular expressions.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("minimal") {
+            Some(Self::Minimal)
+        } else if trimmed.eq_ignore_ascii_case("standard") {
+            Some(Self::Standard)
+        } else if trimmed.eq_ignore_ascii_case("polyglot") {
+            Some(Self::Polyglot)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the canonical lowercase profile name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Standard => "standard",
+            Self::Polyglot => "polyglot",
+        }
+    }
+}
+
+impl fmt::Display for WasmResourceProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WasmResourceProfile {
+    type Err = WasmHostError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            WasmHostError::InvalidManifest(format!(
+                "unknown wasm resource profile {:?} (expected one of: minimal, standard, polyglot)",
+                s.trim()
+            ))
+        })
+    }
+}
+
 /// Default bounded capacity for per-plugin asynchronous event delivery queues.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
 /// Default maximum WASM execution stack size in bytes (512 KiB).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_WASM_STACK_BYTES: usize = 512 * 1024;
 /// Default maximum `.wasm` module file size in bytes accepted by the loader (32 MiB).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum detached `.wasm.sig` signature sidecar size in bytes (64 KiB).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 /// Default maximum hostcall payload size in bytes (1 MiB).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Default maximum WASI stdout/stderr capture buffer size in bytes per stream per store (16 KiB).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_STDIO_BYTES: usize = 16 * 1024;
 /// Default maximum WASI stdout/stderr single-line byte length before UTF-8-safe truncation (4 KiB).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024;
 /// Default maximum WASI stdout/stderr total buffer size in bytes per stream per store (16 KiB).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_STDIO_BUFFER_BYTES: usize = DEFAULT_MAX_STDIO_BYTES;
 /// Default maximum number of explicit WASI environment entries permitted per plugin store.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_WASI_ENV_ENTRIES: usize = 64;
 /// Default maximum number of explicit WASI CLI arguments permitted per plugin store.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_WASI_ARGS: usize = 64;
 /// Default maximum active event subscriptions per plugin store.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
 /// Default maximum event propagation hop depth before rejecting re-emits.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_EVENT_HOPS: u8 = 8;
 /// Default maximum HTTP routes a single WASM plugin may register concurrently.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_ROUTES_PER_PLUGIN: usize = 64;
 /// Default global maximum HTTP routes across all plugins in a [`crate::ServerRouteRegistry`].
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024;
 /// Default maximum SSR `<head>` hooks a single WASM plugin may register concurrently.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN: usize = 64;
 /// Default global maximum SSR `<head>` hooks across all plugins in an [`crate::SsrBridge`].
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_GLOBAL_HEAD_HOOKS: usize = 1024;
 /// Default maximum active timers a single WASM plugin may hold concurrently.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_ACTIVE_TIMERS: usize = 64;
 /// Default global maximum active timers across all plugins in a `timer` RPC bridge.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS: usize = 1024;
 /// Default minimum repeating timer interval in milliseconds (prevents 0ms interval DoS).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
 /// Default maximum compiled `PluginPre` entries retained in the content-addressed LRU cache.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
 /// Default maximum concurrent live instances per mounted plugin handle.
 ///
 /// Defaults to `1` so stateful plugins keep single-instance isolation semantics unless they
 /// opt into stateless concurrent execution.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_CONCURRENT_INSTANCES: usize = 1;
 /// Default total component instance slots reserved by the Wasmtime pooling allocator.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128;
 /// Default total linear memory slots reserved by the Wasmtime pooling allocator.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_POOL_TOTAL_MEMORIES: u32 = 256;
 /// Default total table slots reserved by the Wasmtime pooling allocator.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
 /// Default wall-clock interval between automatic Wasmtime engine epoch ticks (50 ms).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(50);
 /// Default epoch deadline in ticks before interrupting a runaway plugin (100 ticks = 5 s at 50 ms/tick).
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_EPOCH_DEADLINE: u64 = 100;
 /// Default fuel consumption interval between cooperative async yields when fuel-based yielding is active.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000;
 
 /// Per-store resource budget enforced on every sandboxed WASM plugin instance.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmResourceLimits {
     /// Maximum linear memory bytes per store (default: 16 MiB).
@@ -137,7 +235,10 @@ pub struct WasmResourceLimits {
     pub max_tables: usize,
     /// Maximum linear memories per store (default: 2).
     pub max_memories: usize,
-    /// Initial fuel budget per store execution (default: `Some(10_000_000)`).
+    /// Dedicated fuel budget for instantiation and `lifecycle.init()` (default: `Some(10_000_000)`).
+    /// When `None`, instantiation and `lifecycle.init()` fall back to [`Self::initial_fuel`].
+    pub init_fuel: Option<u64>,
+    /// Per-call fuel budget refilled before each event/HTTP/watch invocation (default: `Some(10_000_000)`).
     pub initial_fuel: Option<u64>,
     /// Fuel budget allocated specifically for `lifecycle.dispose()` cleanup (default: `Some(1_000_000)`).
     pub dispose_fuel: Option<u64>,
@@ -154,11 +255,61 @@ pub struct WasmResourceLimits {
     pub fuel_async_yield_interval: Option<u64>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for WasmResourceLimits {
     fn default() -> Self {
+        Self::from_profile(WasmResourceProfile::Minimal)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WasmResourceLimits {
+    /// Returns the exact O(1) resource ceilings for the given [`WasmResourceProfile`].
+    pub fn from_profile(profile: WasmResourceProfile) -> Self {
+        let (
+            max_memory_bytes,
+            max_wasm_stack_bytes,
+            max_table_elements,
+            max_instances,
+            max_tables,
+            max_memories,
+            init_fuel,
+            initial_fuel,
+        ) = match profile {
+            WasmResourceProfile::Minimal => (
+                16 * 1024 * 1024,
+                DEFAULT_MAX_WASM_STACK_BYTES,
+                10_000,
+                10,
+                10,
+                2,
+                Some(10_000_000),
+                Some(10_000_000),
+            ),
+            WasmResourceProfile::Standard => (
+                64 * 1024 * 1024,
+                1024 * 1024,
+                50_000,
+                32,
+                32,
+                4,
+                Some(100_000_000),
+                Some(10_000_000),
+            ),
+            WasmResourceProfile::Polyglot => (
+                256 * 1024 * 1024,
+                2 * 1024 * 1024,
+                200_000,
+                64,
+                64,
+                8,
+                Some(500_000_000),
+                Some(25_000_000),
+            ),
+        };
         Self {
-            max_memory_bytes: 16 * 1024 * 1024,
-            max_wasm_stack_bytes: DEFAULT_MAX_WASM_STACK_BYTES,
+            max_memory_bytes,
+            max_wasm_stack_bytes,
             max_wasm_module_bytes: DEFAULT_MAX_WASM_MODULE_BYTES,
             max_signature_bytes: DEFAULT_MAX_SIGNATURE_BYTES,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
@@ -186,20 +337,28 @@ impl Default for WasmResourceLimits {
             pool_total_component_instances: DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
             pool_total_memories: DEFAULT_POOL_TOTAL_MEMORIES,
             pool_total_tables: DEFAULT_POOL_TOTAL_TABLES,
-            max_table_elements: 10_000,
-            max_instances: 10,
-            max_tables: 10,
-            max_memories: 2,
-            initial_fuel: Some(10_000_000),
+            max_table_elements,
+            max_instances,
+            max_tables,
+            max_memories,
+            init_fuel,
+            initial_fuel,
             dispose_fuel: Some(1_000_000),
             epoch_deadline: Some(DEFAULT_EPOCH_DEADLINE),
             epoch_tick_interval: Some(DEFAULT_EPOCH_TICK_INTERVAL),
             fuel_async_yield_interval: None,
         }
     }
-}
 
-impl WasmResourceLimits {
+    /// Returns the effective fuel budget for instantiation and `lifecycle.init()`,
+    /// falling back to [`Self::initial_fuel`] when [`Self::init_fuel`] is `None`.
+    pub const fn effective_init_fuel(&self) -> Option<u64> {
+        match self.init_fuel {
+            Some(fuel) => Some(fuel),
+            None => self.initial_fuel,
+        }
+    }
+
     /// Builds a [`wasmtime::StoreLimits`] instance enforcing memory, table, and instance caps.
     pub fn build_store_limits(&self) -> StoreLimits {
         StoreLimitsBuilder::new()
@@ -277,6 +436,7 @@ impl WasmResourceLimits {
             max_instances: self.max_instances.min(ceiling.max_instances),
             max_tables: self.max_tables.min(ceiling.max_tables),
             max_memories: self.max_memories.min(ceiling.max_memories),
+            init_fuel: clamp_optional_budget(self.init_fuel, ceiling.init_fuel),
             initial_fuel: clamp_optional_budget(self.initial_fuel, ceiling.initial_fuel),
             dispose_fuel: clamp_optional_budget(self.dispose_fuel, ceiling.dispose_fuel),
             epoch_deadline: clamp_optional_budget(self.epoch_deadline, ceiling.epoch_deadline),
@@ -293,71 +453,92 @@ impl WasmResourceLimits {
     pub fn apply_manifest_limits(
         &self,
         overrides: &crate::manifest::WasmManifestLimits,
-    ) -> Result<Self, crate::error::WasmHostError> {
-        overrides.validate()?;
-        let mut merged = self.clone();
-        if let Some(v) = overrides.max_memory_bytes {
-            merged.max_memory_bytes = v;
-        }
-        if let Some(v) = overrides.max_payload_bytes {
-            merged.max_payload_bytes = v;
-        }
-        if let Some(v) = overrides.max_stdio_line_bytes {
-            merged.max_stdio_line_bytes = v;
-        }
-        if let Some(v) = overrides.max_stdio_buffer_bytes {
-            merged.max_stdio_buffer_bytes = v;
-            merged.max_stdio_bytes = merged.max_stdio_bytes.min(v);
-        }
-        if let Some(v) = overrides.max_subscriptions {
-            merged.max_subscriptions = v;
-        }
-        if let Some(v) = overrides.max_event_hops {
-            merged.max_event_hops = v;
-        }
-        if let Some(v) = overrides.max_routes_per_plugin {
-            merged.max_routes_per_plugin = v;
-        }
-        if let Some(v) = overrides.max_head_hooks_per_plugin {
-            merged.max_head_hooks_per_plugin = v;
-        }
-        if let Some(v) = overrides.max_active_timers {
-            merged.max_active_timers = v;
-        }
-        if let Some(v) = overrides.min_timer_interval_ms {
-            merged.min_timer_interval_ms = v;
-        }
-        if let Some(v) = overrides.event_queue_capacity {
-            merged.event_queue_capacity = v;
-        }
-        if let Some(v) = overrides.max_concurrent_instances {
-            merged.max_concurrent_instances = v;
-        }
-        if let Some(v) = overrides.max_table_elements {
-            merged.max_table_elements = v;
-        }
-        if let Some(v) = overrides.max_instances {
-            merged.max_instances = v;
-        }
-        if let Some(v) = overrides.max_tables {
-            merged.max_tables = v;
-        }
-        if let Some(v) = overrides.max_memories {
-            merged.max_memories = v;
-        }
-        if let Some(v) = overrides.initial_fuel {
-            merged.initial_fuel = Some(v);
-        }
-        if let Some(v) = overrides.dispose_fuel {
-            merged.dispose_fuel = Some(v);
-        }
-        if let Some(v) = overrides.epoch_deadline {
-            merged.epoch_deadline = Some(v);
+    ) -> Result<Self, WasmHostError> {
+        self.apply_manifest_profile_and_limits(None, Some(overrides))
+    }
+
+    /// Selects an optional [`WasmResourceProfile`] baseline, validates and overlays any
+    /// explicit [`crate::WasmManifestLimits`] overrides, and clamps every limit downward
+    /// against `self` as the active host ceiling so no manifest can raise any limit above
+    /// the host maximums.
+    pub fn apply_manifest_profile_and_limits(
+        &self,
+        profile: Option<WasmResourceProfile>,
+        overrides: Option<&crate::manifest::WasmManifestLimits>,
+    ) -> Result<Self, WasmHostError> {
+        let mut merged = match profile {
+            Some(preset) => Self::from_profile(preset),
+            None => self.clone(),
+        };
+        if let Some(overrides) = overrides {
+            overrides.validate()?;
+            if let Some(v) = overrides.max_memory_bytes {
+                merged.max_memory_bytes = v;
+            }
+            if let Some(v) = overrides.max_payload_bytes {
+                merged.max_payload_bytes = v;
+            }
+            if let Some(v) = overrides.max_stdio_line_bytes {
+                merged.max_stdio_line_bytes = v;
+            }
+            if let Some(v) = overrides.max_stdio_buffer_bytes {
+                merged.max_stdio_buffer_bytes = v;
+                merged.max_stdio_bytes = merged.max_stdio_bytes.min(v);
+            }
+            if let Some(v) = overrides.max_subscriptions {
+                merged.max_subscriptions = v;
+            }
+            if let Some(v) = overrides.max_event_hops {
+                merged.max_event_hops = v;
+            }
+            if let Some(v) = overrides.max_routes_per_plugin {
+                merged.max_routes_per_plugin = v;
+            }
+            if let Some(v) = overrides.max_head_hooks_per_plugin {
+                merged.max_head_hooks_per_plugin = v;
+            }
+            if let Some(v) = overrides.max_active_timers {
+                merged.max_active_timers = v;
+            }
+            if let Some(v) = overrides.min_timer_interval_ms {
+                merged.min_timer_interval_ms = v;
+            }
+            if let Some(v) = overrides.event_queue_capacity {
+                merged.event_queue_capacity = v;
+            }
+            if let Some(v) = overrides.max_concurrent_instances {
+                merged.max_concurrent_instances = v;
+            }
+            if let Some(v) = overrides.max_table_elements {
+                merged.max_table_elements = v;
+            }
+            if let Some(v) = overrides.max_instances {
+                merged.max_instances = v;
+            }
+            if let Some(v) = overrides.max_tables {
+                merged.max_tables = v;
+            }
+            if let Some(v) = overrides.max_memories {
+                merged.max_memories = v;
+            }
+            if let Some(v) = overrides.init_fuel {
+                merged.init_fuel = Some(v);
+            }
+            if let Some(v) = overrides.initial_fuel {
+                merged.initial_fuel = Some(v);
+            }
+            if let Some(v) = overrides.dispose_fuel {
+                merged.dispose_fuel = Some(v);
+            }
+            if let Some(v) = overrides.epoch_deadline {
+                merged.epoch_deadline = Some(v);
+            }
         }
         Ok(merged.clamp_to(self))
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn clamp_optional_budget(requested: Option<u64>, ceiling: Option<u64>) -> Option<u64> {
     match (requested, ceiling) {
         (Some(req), Some(max)) => Some(req.min(max)),
@@ -369,6 +550,7 @@ fn clamp_optional_budget(requested: Option<u64>, ceiling: Option<u64>) -> Option
 
 /// Tracks the lifetime of a Wasmtime `Store` so callers and tests can observe
 /// deterministic teardown and store drops during fiber disposal or hot reload.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub struct StoreDropTracker {
     active: AtomicUsize,
@@ -376,6 +558,7 @@ pub struct StoreDropTracker {
     last_dropped: AtomicBool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl StoreDropTracker {
     /// Creates a new [`StoreDropTracker`].
     pub fn new() -> Arc<Self> {
@@ -406,10 +589,12 @@ impl StoreDropTracker {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct StoreDropGuard {
     tracker: Arc<StoreDropTracker>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for StoreDropGuard {
     fn drop(&mut self) {
         self.tracker.active.fetch_sub(1, Ordering::SeqCst);

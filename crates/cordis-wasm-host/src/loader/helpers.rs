@@ -422,6 +422,9 @@ pub(super) fn classify_wasmtime_error(
         return match trap {
             Trap::OutOfFuel => WasmTrapKind::OutOfFuel {
                 budget: match stage {
+                    WasmLifecycleStage::Instantiate | WasmLifecycleStage::Init => {
+                        limits.effective_init_fuel()
+                    }
                     WasmLifecycleStage::Dispose => limits.dispose_fuel,
                     _ => limits.initial_fuel,
                 },
