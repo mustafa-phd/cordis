@@ -1107,7 +1107,8 @@ impl Context {
 
     /// Returns the isolation boundary version for `name` on this context, if explicitly isolated.
     #[inline]
-    pub(crate) fn isolate_version(&self, name: &str) -> Option<u64> {
+    #[doc(hidden)]
+    pub fn isolate_version(&self, name: &str) -> Option<u64> {
         if self.inner.isolate_named.is_empty() {
             return None;
         }
@@ -1130,7 +1131,8 @@ impl Context {
 
     /// Returns the effective [`RealmId`] for typed service `S` in this context, if any.
     #[inline]
-    pub(crate) fn realm_of_typed<S: Service>(&self) -> Option<RealmId> {
+    #[doc(hidden)]
+    pub fn realm_of_typed<S: Service>(&self) -> Option<RealmId> {
         if !self.inner.isolate_typed.is_empty()
             && let Some(&(_, realm)) = self.inner.isolate_typed.get(&TypeId::of::<S>())
         {
@@ -1270,10 +1272,8 @@ impl Context {
 
     /// Collects all typed interception metadata values for `name` ordered from
     /// outermost ancestor to innermost context.
-    pub(crate) fn collect_intercepts<M: Clone + Send + Sync + 'static>(
-        &self,
-        name: &str,
-    ) -> Vec<M> {
+    #[doc(hidden)]
+    pub fn collect_intercepts<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Vec<M> {
         let Some(stack) = self.inner.intercept.get(name) else {
             return Vec::new();
         };
@@ -2092,181 +2092,58 @@ impl Context {
             .events
             .emit_sync_filtered::<E>(Some(source), None, payload)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct AlphaSvc;
-    impl Service for AlphaSvc {
-        const NAME: &'static str = "alpha";
-        type Metadata = ();
+    #[doc(hidden)]
+    pub fn isolate_named_ptr_eq(&self, other: &Context) -> bool {
+        Arc::ptr_eq(&self.inner.isolate_named, &other.inner.isolate_named)
     }
 
-    struct BetaSvc;
-    impl Service for BetaSvc {
-        const NAME: &'static str = "beta";
-        type Metadata = ();
+    #[doc(hidden)]
+    pub fn isolate_typed_ptr_eq(&self, other: &Context) -> bool {
+        Arc::ptr_eq(&self.inner.isolate_typed, &other.inner.isolate_typed)
     }
 
-    #[test]
-    fn empty_batches_preserve_arc_ptr_identity() {
-        let root = Context::new();
-        let base = root
-            .isolate::<AlphaSvc>(Some(RealmId::new()))
-            .intercept_named("svc", 1u32);
-
-        let empty_iso = base.isolate_named_batch(std::iter::empty::<(&str, Option<RealmId>)>());
-        assert!(base.ptr_eq(&empty_iso));
-        assert!(Arc::ptr_eq(
-            &base.inner.isolate_named,
-            &empty_iso.inner.isolate_named
-        ));
-        assert!(Arc::ptr_eq(
-            &base.inner.isolate_typed,
-            &empty_iso.inner.isolate_typed
-        ));
-
-        let empty_int =
-            base.intercept_named_batch(std::iter::empty::<(&str, Arc<dyn Any + Send + Sync>)>());
-        assert!(base.ptr_eq(&empty_int));
-        assert!(Arc::ptr_eq(
-            &base.inner.isolate_named,
-            &empty_int.inner.isolate_named
-        ));
-        assert!(Arc::ptr_eq(
-            &base.inner.intercept,
-            &empty_int.inner.intercept
-        ));
+    #[doc(hidden)]
+    pub fn intercept_map_ptr_eq(&self, other: &Context) -> bool {
+        Arc::ptr_eq(&self.inner.intercept, &other.inner.intercept)
     }
 
-    #[test]
-    fn isolate_named_batch_matches_sequential_and_syncs_typed_map() {
-        let root = Context::new();
-        let initial_alpha = RealmId::new();
-        let initial_beta = RealmId::new();
-        let base = root
-            .isolate::<AlphaSvc>(Some(initial_alpha))
-            .isolate::<BetaSvc>(Some(initial_beta));
-
-        // Non-matching batch reuses isolate_typed Arc without cloning.
-        let r_gamma = RealmId::new();
-        let unrelated = base.isolate_named_batch([("gamma", Some(r_gamma))]);
-        assert!(Arc::ptr_eq(
-            &base.inner.isolate_typed,
-            &unrelated.inner.isolate_typed
-        ));
-        assert_eq!(unrelated.realm_of("gamma"), Some(r_gamma));
-        assert_eq!(unrelated.realm_of_typed::<AlphaSvc>(), Some(initial_alpha));
-        assert_eq!(unrelated.realm_of_typed::<BetaSvc>(), Some(initial_beta));
-        assert_eq!(
-            unrelated.isolate_version("alpha"),
-            base.isolate_version("alpha")
-        );
-        assert!(unrelated.isolate_version("gamma").is_some());
-
-        // Matching batch updates isolate_typed in a single pass and matches sequential semantics.
-        let r_alpha_1 = RealmId::new();
-        let r_alpha_2 = RealmId::new();
-        let r_delta = RealmId::new();
-        let entries = [
-            ("alpha", Some(r_alpha_1)),
-            ("delta", Some(r_delta)),
-            ("alpha", Some(r_alpha_2)),
-        ];
-
-        let mut seq = base.clone();
-        for (name, realm) in entries {
-            seq = seq.isolate_named(name, realm);
+    #[doc(hidden)]
+    pub fn intercept_stack_ptr_eq(&self, name: &str, other: &Context) -> bool {
+        match (
+            self.inner.intercept.get(name),
+            other.inner.intercept.get(name),
+        ) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
         }
-        let batch = base.isolate_named_batch(entries);
-
-        assert!(!Arc::ptr_eq(
-            &base.inner.isolate_typed,
-            &batch.inner.isolate_typed
-        ));
-        for svc in ["alpha", "beta", "delta", "missing"] {
-            assert_eq!(batch.realm_of(svc), seq.realm_of(svc));
-        }
-        assert_eq!(batch.realm_of_typed::<AlphaSvc>(), Some(r_alpha_2));
-        assert_eq!(
-            batch.realm_of_typed::<AlphaSvc>(),
-            seq.realm_of_typed::<AlphaSvc>()
-        );
-        assert_eq!(batch.realm_of_typed::<BetaSvc>(), Some(initial_beta));
-        assert_eq!(
-            batch.realm_of_typed::<BetaSvc>(),
-            seq.realm_of_typed::<BetaSvc>()
-        );
-        assert_ne!(
-            batch.isolate_version("alpha"),
-            base.isolate_version("alpha")
-        );
-        assert_eq!(batch.isolate_version("beta"), base.isolate_version("beta"));
-        assert!(batch.isolate_version("delta").is_some());
-        // None allocates fresh unique realms.
-        let fresh = base.isolate_named_batch([("fresh_a", None), ("fresh_b", None)]);
-        let ra = fresh.realm_of("fresh_a").unwrap();
-        let rb = fresh.realm_of("fresh_b").unwrap();
-        assert_ne!(ra, rb);
     }
 
-    #[test]
-    fn intercept_named_batch_preserves_order_and_reuses_untouched_stacks() {
-        let root = Context::new();
-        let base = root
-            .intercept_named("svc_a", "a0".to_owned())
-            .intercept_named("untouched", "u0".to_owned());
+    #[doc(hidden)]
+    pub fn runtime_name_epoch(&self) -> u64 {
+        self.inner.root.runtime_name_epoch.load(Ordering::Acquire)
+    }
 
-        let batch_items: Vec<(&str, Arc<dyn Any + Send + Sync>)> = vec![
-            ("svc_a", Arc::new("a1".to_owned())),
-            ("svc_b", Arc::new("b1".to_owned())),
-            ("svc_a", Arc::new("a2".to_owned())),
-            ("svc_b", Arc::new(42u32)),
-            ("svc_b", Arc::new("b2".to_owned())),
-        ];
+    #[doc(hidden)]
+    pub fn realm_of_or_init_for_test(&self, name: &str) -> RealmId {
+        self.realm_of_or_init(name)
+    }
 
-        let seq = base
-            .intercept_named("svc_a", "a1".to_owned())
-            .intercept_named("svc_b", "b1".to_owned())
-            .intercept_named("svc_a", "a2".to_owned())
-            .intercept_named("svc_b", 42u32)
-            .intercept_named("svc_b", "b2".to_owned());
+    #[doc(hidden)]
+    pub fn service_epoch_realms(&self, name: &str) -> Option<Vec<RealmId>> {
+        let epochs = read(&self.inner.root.service_epochs);
+        epochs
+            .get(name)
+            .map(|realms| realms.keys().copied().collect())
+    }
 
-        let batch = base.intercept_named_batch(batch_items);
+    #[doc(hidden)]
+    pub fn touch_service_epoch_counter(&self, name: &str, realm: RealmId) {
+        let _ = self.inner.root.service_epoch_counter(name, realm);
+    }
 
-        assert_eq!(
-            batch.collect_intercepts::<String>("svc_a"),
-            seq.collect_intercepts::<String>("svc_a")
-        );
-        assert_eq!(
-            batch.collect_intercepts::<String>("svc_a"),
-            vec!["a0".to_owned(), "a1".to_owned(), "a2".to_owned()]
-        );
-        assert_eq!(
-            batch.collect_intercepts::<String>("svc_b"),
-            seq.collect_intercepts::<String>("svc_b")
-        );
-        assert_eq!(
-            batch.collect_intercepts::<String>("svc_b"),
-            vec!["b1".to_owned(), "b2".to_owned()]
-        );
-        assert_eq!(batch.collect_intercepts::<u32>("svc_b"), vec![42u32]);
-        assert_eq!(
-            batch.collect_intercepts::<String>("untouched"),
-            vec!["u0".to_owned()]
-        );
-        // Untouched service stack Arc is reused without cloning.
-        assert!(Arc::ptr_eq(
-            base.inner.intercept.get("untouched").unwrap(),
-            batch.inner.intercept.get("untouched").unwrap(),
-        ));
-        // Parent context is untouched.
-        assert_eq!(
-            base.collect_intercepts::<String>("svc_a"),
-            vec!["a0".to_owned()]
-        );
-        assert!(base.collect_intercepts::<String>("svc_b").is_empty());
+    #[doc(hidden)]
+    pub fn bump_service_epoch_for_test(&self, name: &str, realm: RealmId) {
+        self.inner.root.bump_service_epoch(name, realm);
     }
 }
