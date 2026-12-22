@@ -1,19 +1,26 @@
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`) for Cordis.
 
-mod control;
-mod core;
-mod search;
+macro_rules! items {
+    ($($i:item)*) => { $($i)* };
+}
 
+#[cfg(any(feature = "local", feature = "memory"))]
+macro_rules! box_ops {
+    ($(fn $name:ident(&$this:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty { $($body:tt)* })*) => {
+        $(fn $name(&$this $(, $arg: $ty)*) -> BoxFuture<'_, FsResult<$ret>> { Box::pin(async move { $($body)* }) })*
+    };
+}
+
+mod core;
 pub mod fs;
 #[cfg(feature = "local")]
 pub mod local;
 #[cfg(feature = "memory")]
 pub mod memory;
 
-pub use control::{intercept, watcher};
-pub use core::{entry, error, path, provider, ref_, version, write};
-pub use search::{filter, glob};
-
+pub use core::{
+    entry, error, filter, glob, intercept, path, provider, ref_, version, watcher, write,
+};
 pub use entry::{
     DirEntry, EntryType, MkdirOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions,
     ResolveAndStatResult, StatOptions, Stats, TransferOptions, VersionedText, WriteOptions,
