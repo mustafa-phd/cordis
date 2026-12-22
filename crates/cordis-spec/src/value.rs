@@ -1,10 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Deref;
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-
-use crate::extract::{ConfigExtractError, De, peel};
 
 const OBJECT_INDEX_THRESHOLD: usize = 8;
 pub const GROUP_NAME: &str = "@cordisjs/group";
@@ -79,15 +76,6 @@ impl ConfigObject {
             self.rebuild_index();
         }
         Some(removed)
-    }
-    pub fn extract<T: DeserializeOwned>(&self) -> Result<T, ConfigExtractError> {
-        T::deserialize(De::Obj(self))
-    }
-    pub fn extract_key<T: DeserializeOwned>(&self, key: &str) -> Result<T, ConfigExtractError> {
-        self.get(key)
-            .ok_or_else(|| ConfigExtractError::missing_key(key))?
-            .extract()
-            .map_err(|e| e.with_key(key))
     }
 }
 
@@ -207,19 +195,6 @@ impl ConfigValue {
             Self::RawValue(i) => i.as_array_mut(),
             _ => None,
         }
-    }
-    pub fn extract<T: DeserializeOwned>(&self) -> Result<T, ConfigExtractError> {
-        T::deserialize(De::Val(self))
-    }
-    pub fn extract_key<T: DeserializeOwned>(&self, key: &str) -> Result<T, ConfigExtractError> {
-        let cur = peel(self);
-        let kind = cur.kind();
-        let err = || {
-            ConfigExtractError::new(format!(
-                "cannot extract key `{key}` from non-object ({kind})"
-            ))
-        };
-        cur.as_object_ref().ok_or_else(err)?.extract_key(key)
     }
 }
 
