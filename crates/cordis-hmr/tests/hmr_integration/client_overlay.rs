@@ -202,9 +202,20 @@ async fn cookie_authenticated_sse_streams_published_events_and_rejects_invalid_c
     );
     let mut sse_body = sse_resp.take_body();
 
+    let epoch = hmr.server_epoch().to_owned();
+    assert!(!epoch.is_empty());
+
     // 1. Initial `connected` frame.
     let connected = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(
+        connected.contains(&format!("id: {epoch}:0\n")),
+        "got: {connected}"
+    );
     assert!(connected.contains("event: connected\n"), "got: {connected}");
+    assert!(
+        connected.contains(&format!("\"server_epoch\":\"{epoch}\"")),
+        "got: {connected}"
+    );
 
     // 2. Publish `failed` via WasmHmr::publish_event and verify SSE frame.
     let failed_env = hmr.publish_event(ReloadEvent::Failed {
@@ -220,7 +231,10 @@ async fn cookie_authenticated_sse_streams_published_events_and_rejects_invalid_c
     assert_eq!(failed_env.seq, 1);
 
     let failed_frame = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
-    assert!(failed_frame.contains("id: 1\n"), "got: {failed_frame}");
+    assert!(
+        failed_frame.contains(&format!("id: {epoch}:1\n")),
+        "got: {failed_frame}"
+    );
     assert!(
         failed_frame.contains("event: failed\n"),
         "got: {failed_frame}"
@@ -244,7 +258,10 @@ async fn cookie_authenticated_sse_streams_published_events_and_rejects_invalid_c
 
     let reloaded_frame =
         String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
-    assert!(reloaded_frame.contains("id: 2\n"), "got: {reloaded_frame}");
+    assert!(
+        reloaded_frame.contains(&format!("id: {epoch}:2\n")),
+        "got: {reloaded_frame}"
+    );
     assert!(
         reloaded_frame.contains("event: reloaded\n"),
         "got: {reloaded_frame}"
@@ -257,7 +274,10 @@ async fn cookie_authenticated_sse_streams_published_events_and_rejects_invalid_c
     assert_eq!(full_env.seq, 3);
 
     let full_frame = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
-    assert!(full_frame.contains("id: 3\n"), "got: {full_frame}");
+    assert!(
+        full_frame.contains(&format!("id: {epoch}:3\n")),
+        "got: {full_frame}"
+    );
     assert!(
         full_frame.contains("event: full-reload\n"),
         "got: {full_frame}"
@@ -388,6 +408,14 @@ async fn publish_event_records_sequenced_replay_buffer_and_notifies_subscribers(
             fiber_ids: vec![7, 8],
         },
     });
+    let status_after_fail = hmr.status();
+    assert_eq!(
+        status_after_fail
+            .last_error
+            .as_ref()
+            .map(|err| err.plugin_name.as_str()),
+        Some("alpha")
+    );
     let e2 = hmr.publish_event(ReloadEvent::Reloaded {
         path: "/tmp/a.wasm".to_owned(),
         plugin_name: "alpha".to_owned(),
@@ -411,13 +439,7 @@ async fn publish_event_records_sequenced_replay_buffer_and_notifies_subscribers(
     assert_eq!(status.failed_count, 1);
     assert_eq!(status.reloaded_count, 1);
     assert_eq!(status.latest_seq, 3);
-    assert_eq!(
-        status
-            .last_error
-            .as_ref()
-            .map(|err| err.plugin_name.as_str()),
-        Some("alpha")
-    );
+    assert_eq!(status.last_error, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -700,7 +722,10 @@ async fn publish_custom_event_validates_replays_and_delivers_over_sse_and_postca
         decode_postcard_frame(&next_stream_chunk(&mut bin_body).await).unwrap();
     assert!(matches!(
         bin_conn.event,
-        ReloadEvent::Connected { latest_seq: 0 }
+        ReloadEvent::Connected {
+            latest_seq: 0,
+            ref server_epoch,
+        } if server_epoch == hmr.server_epoch()
     ));
 
     // 3. Publish a valid custom event and verify both streams receive it.
@@ -717,7 +742,10 @@ async fn publish_custom_event_validates_replays_and_delivers_over_sse_and_postca
     );
 
     let sse_custom = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
-    assert!(sse_custom.contains("id: 1\n"), "got: {sse_custom}");
+    assert!(
+        sse_custom.contains(&format!("id: {}:1\n", hmr.server_epoch())),
+        "got: {sse_custom}"
+    );
     assert!(sse_custom.contains("event: custom\n"), "got: {sse_custom}");
     assert!(
         sse_custom.contains("\"event\":\"plugin:island.refresh\""),
@@ -760,4 +788,321 @@ async fn publish_custom_event_validates_replays_and_delivers_over_sse_and_postca
     );
     let replayed = String::from_utf8(next_stream_chunk(&mut replay_body).await.to_vec()).unwrap();
     assert_eq!(replayed, sse_custom);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_client_js_refreshes_session_cookie_with_cors_and_enforces_loopback_guard() {
+    let hmr = new_test_hmr();
+    let control = HmrHttpControl::new(hmr);
+
+    // 1. Same-origin HEAD /hmr/client.js with Origin returns 204, empty body, no-store, cookie, and CORS.
+    let head_req = TestRequest::with_uri(HMR_CLIENT_ROUTE)
+        .method(ntex::http::Method::HEAD)
+        .header("host", "127.0.0.1:41234")
+        .header("origin", "http://127.0.0.1:3000")
+        .header("sec-fetch-site", "same-site")
+        .to_http_request();
+    let resp = control.handle_ntex_request(&head_req, Bytes::new()).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://127.0.0.1:3000")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-credentials")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        resp.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+    let set_cookie = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .expect("HEAD /hmr/client.js must set cordis_hmr_session cookie")
+        .to_owned();
+    assert!(set_cookie.starts_with(&format!(
+        "{HMR_SESSION_COOKIE_NAME}={}",
+        control.auth_token()
+    )));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains(&format!("Path={HMR_EVENTS_ROUTE}")));
+    assert!(matches!(resp.body(), ResponseBody::Body(Body::Empty)));
+
+    // 2. Without Origin header, CORS headers are omitted.
+    let no_origin_head = TestRequest::with_uri(HMR_CLIENT_ROUTE)
+        .method(ntex::http::Method::HEAD)
+        .header("host", "localhost:41234")
+        .header("sec-fetch-site", "same-origin")
+        .to_http_request();
+    let no_origin_resp = control
+        .handle_ntex_request(&no_origin_head, Bytes::new())
+        .await;
+    assert_eq!(no_origin_resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        no_origin_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    assert!(no_origin_resp.headers().get("set-cookie").is_some());
+
+    // 3. Non-loopback Host -> 403 forbidden_host.
+    let evil_host = TestRequest::with_uri(HMR_CLIENT_ROUTE)
+        .method(ntex::http::Method::HEAD)
+        .header("host", "evil.example:41234")
+        .to_http_request();
+    let evil_host_resp = control.handle_ntex_request(&evil_host, Bytes::new()).await;
+    assert_eq!(evil_host_resp.status(), StatusCode::FORBIDDEN);
+    let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(evil_host_resp)).unwrap();
+    assert_eq!(env.code, "forbidden_host");
+
+    // 4. Cross-site Sec-Fetch-Site or non-loopback Origin -> 403 forbidden_origin.
+    for (hdr, val) in [
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-site", "same-site"),
+        ("origin", "https://evil.example"),
+        ("referer", "https://evil.example/page"),
+    ] {
+        let bad = TestRequest::with_uri(HMR_CLIENT_ROUTE)
+            .method(ntex::http::Method::HEAD)
+            .header("host", "127.0.0.1:41234")
+            .header(hdr, val)
+            .to_http_request();
+        let bad_resp = control.handle_ntex_request(&bad, Bytes::new()).await;
+        assert_eq!(
+            bad_resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for HEAD /hmr/client.js with {hdr}={val}"
+        );
+        let env: HmrErrorEnvelope = decode_postcard(&extract_body_bytes(bad_resp)).unwrap();
+        assert_eq!(env.code, "forbidden_origin");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_cookie_recovers_after_restart_and_triggers_full_reload_on_epoch_or_cursor_mismatch()
+ {
+    // Server instance 1.
+    let hmr1 = new_test_hmr();
+    let ctrl1 = HmrHttpControl::new(hmr1.clone());
+    let epoch1 = hmr1.server_epoch().to_owned();
+
+    // Browser fetches /hmr/client.js from server 1 and stores its session cookie.
+    let client_req1 = TestRequest::get()
+        .uri(HMR_CLIENT_ROUTE)
+        .header("host", "127.0.0.1:41234")
+        .to_http_request();
+    let resp1 = ctrl1.handle_ntex_request(&client_req1, Bytes::new()).await;
+    let old_cookie = resp1
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    // Server restarts: new WasmHmr + new HmrHttpControl (fresh epoch & fresh ephemeral token).
+    let hmr2 = new_test_hmr();
+    let ctrl2 = HmrHttpControl::new(hmr2.clone());
+    let epoch2 = hmr2.server_epoch().to_owned();
+    assert_ne!(epoch1, epoch2);
+    assert_ne!(ctrl1.auth_token(), ctrl2.auth_token());
+
+    // 1. Stale cookie from server 1 is rejected with 401 on server 2.
+    let stale_sse = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:41234")
+        .header("accept", SSE_CONTENT_TYPE)
+        .header("cookie", old_cookie.as_str())
+        .to_http_request();
+    assert_eq!(
+        ctrl2
+            .handle_ntex_request(&stale_sse, Bytes::new())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Client refreshes cookie via HEAD /hmr/client.js on server 2.
+    let refresh_req = TestRequest::with_uri(HMR_CLIENT_ROUTE)
+        .method(ntex::http::Method::HEAD)
+        .header("host", "127.0.0.1:41234")
+        .header("origin", "http://127.0.0.1:3000")
+        .header("sec-fetch-site", "same-site")
+        .to_http_request();
+    let refresh_resp = ctrl2.handle_ntex_request(&refresh_req, Bytes::new()).await;
+    assert_eq!(refresh_resp.status(), StatusCode::NO_CONTENT);
+    let new_cookie = refresh_resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    // 3. Reconnecting with refreshed cookie and old epoch Last-Event-ID triggers FullReload.
+    let reconnect_old_epoch = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:41234")
+        .header("origin", "http://127.0.0.1:3000")
+        .header("sec-fetch-site", "same-site")
+        .header("accept", SSE_CONTENT_TYPE)
+        .header("cookie", new_cookie.as_str())
+        .header("last-event-id", format!("{epoch1}:0"))
+        .to_http_request();
+    let mut body = ctrl2
+        .handle_ntex_request(&reconnect_old_epoch, Bytes::new())
+        .await
+        .take_body();
+    let connected = String::from_utf8(next_stream_chunk(&mut body).await.to_vec()).unwrap();
+    assert!(
+        connected.contains(&format!("\"server_epoch\":\"{epoch2}\"")),
+        "got: {connected}"
+    );
+    let full_reload = String::from_utf8(next_stream_chunk(&mut body).await.to_vec()).unwrap();
+    assert!(
+        full_reload.contains("event: full-reload\n"),
+        "expected full-reload on mismatched server_epoch, got: {full_reload}"
+    );
+
+    // 4. Reconnecting with cursor > latest_seq (even with matching epoch or no epoch) triggers FullReload.
+    for last_id in [format!("{epoch2}:5"), "5".to_owned()] {
+        let ahead_req = TestRequest::get()
+            .uri(HMR_EVENTS_ROUTE)
+            .header("host", "127.0.0.1:41234")
+            .header("accept", SSE_CONTENT_TYPE)
+            .header("cookie", new_cookie.as_str())
+            .header("last-event-id", last_id.as_str())
+            .to_http_request();
+        let mut ahead_body = ctrl2
+            .handle_ntex_request(&ahead_req, Bytes::new())
+            .await
+            .take_body();
+        let _conn = next_stream_chunk(&mut ahead_body).await;
+        let fr = String::from_utf8(next_stream_chunk(&mut ahead_body).await.to_vec()).unwrap();
+        assert!(
+            fr.contains("event: full-reload\n"),
+            "expected full-reload for cursor > latest_seq ({last_id}), got: {fr}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_plugin_error_map_and_fresh_tab_active_error_delivery() {
+    let hmr = new_test_hmr();
+    let control = HmrHttpControl::new(hmr.clone());
+    let bearer = format!("Bearer {}", control.auth_token());
+
+    let path_a = "/workspace/plugins/alpha.wasm";
+    let path_b = "/workspace/plugins/beta.wasm";
+
+    // Both alpha and beta fail.
+    hmr.publish_event(ReloadEvent::Failed {
+        path: path_a.to_owned(),
+        error: ReloadError {
+            phase: ReloadErrorPhase::Compile,
+            plugin_name: "alpha".to_owned(),
+            path: path_a.to_owned(),
+            message: "alpha syntax error".to_owned(),
+            fiber_ids: Vec::new(),
+        },
+    });
+    hmr.publish_event(ReloadEvent::Failed {
+        path: path_b.to_owned(),
+        error: ReloadError {
+            phase: ReloadErrorPhase::SettleRollback,
+            plugin_name: "beta".to_owned(),
+            path: path_b.to_owned(),
+            message: "beta trapped in init".to_owned(),
+            fiber_ids: vec![12],
+        },
+    });
+
+    // Fresh SSE connection (no Last-Event-ID) receives Connected followed by both active Failed events.
+    let fresh_sse_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:8080")
+        .header("authorization", bearer.as_str())
+        .header("accept", SSE_CONTENT_TYPE)
+        .to_http_request();
+    let mut sse_body = control
+        .handle_ntex_request(&fresh_sse_req, Bytes::new())
+        .await
+        .take_body();
+    let conn_frame = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(
+        conn_frame.contains("event: connected\n"),
+        "got: {conn_frame}"
+    );
+    let err1_frame = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(err1_frame.contains("event: failed\n"), "got: {err1_frame}");
+    assert!(
+        err1_frame.contains("\"plugin_name\":\"alpha\""),
+        "got: {err1_frame}"
+    );
+    let err2_frame = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(err2_frame.contains("event: failed\n"), "got: {err2_frame}");
+    assert!(
+        err2_frame.contains("\"plugin_name\":\"beta\""),
+        "got: {err2_frame}"
+    );
+
+    // Reloading alpha clears only alpha; beta remains active in status() and fresh connections.
+    hmr.publish_event(ReloadEvent::Reloaded {
+        path: path_a.to_owned(),
+        plugin_name: "alpha".to_owned(),
+        replaced_fibers: 1,
+    });
+    let status_mid = hmr.status();
+    assert_eq!(
+        status_mid
+            .last_error
+            .as_ref()
+            .map(|e| e.plugin_name.as_str()),
+        Some("beta")
+    );
+
+    // Fresh postcard connection now sees Connected + only beta's active error.
+    let fresh_bin_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:8080")
+        .header("authorization", bearer.as_str())
+        .header("accept", POSTCARD_CONTENT_TYPE)
+        .to_http_request();
+    let mut bin_body = control
+        .handle_ntex_request(&fresh_bin_req, Bytes::new())
+        .await
+        .take_body();
+    let (conn_env, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut bin_body).await).unwrap();
+    assert!(matches!(conn_env.event, ReloadEvent::Connected { .. }));
+    let (beta_env, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut bin_body).await).unwrap();
+    assert!(matches!(
+        beta_env.event,
+        ReloadEvent::Failed { ref path, ref error } if path == path_b && error.plugin_name == "beta"
+    ));
+
+    // Unregistering beta clears beta's active error as well.
+    let _ = hmr.unregister(path_b);
+    assert_eq!(hmr.status().last_error, None);
 }

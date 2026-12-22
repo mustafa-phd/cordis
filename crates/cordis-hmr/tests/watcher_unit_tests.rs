@@ -726,3 +726,39 @@ async fn prepare_reload_handles_canonical_hit_symlink_alias_unregistered_and_rer
     fiber.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn server_epoch_is_unique_per_instance_and_cursor_ahead_triggers_full_reload() {
+    let ctx1 = Context::new();
+    let loader1 = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr1 = WasmHmr::with_defaults(ctx1, loader1);
+
+    let ctx2 = Context::new();
+    let loader2 = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr2 = WasmHmr::with_defaults(ctx2, loader2);
+
+    assert_eq!(hmr1.server_epoch().len(), 16);
+    assert_eq!(hmr2.server_epoch().len(), 16);
+    assert!(
+        hmr1.server_epoch()
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_ne!(hmr1.server_epoch(), hmr2.server_epoch());
+
+    // cursor == latest_seq (0 == 0) is caught up.
+    let (missed_eq, full_eq, latest_eq, _rx) = hmr1.subscribe_with_replay(Some(0));
+    assert!(missed_eq.is_empty());
+    assert!(!full_eq);
+    assert_eq!(latest_eq, 0);
+
+    // cursor > latest_seq (5 > 0) must signal needs_full_reload = true.
+    let (missed_ahead, full_ahead, latest_ahead, _rx2) = hmr1.subscribe_with_replay(Some(5));
+    assert!(missed_ahead.is_empty());
+    assert!(full_ahead);
+    assert_eq!(latest_ahead, 0);
+}
