@@ -353,6 +353,7 @@ impl TestOverrides {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn remove(&self, key: RealmId) -> Option<Arc<ServiceImpl>> {
         let removed = write(&self.by_realm).remove(&key)?;
         {
@@ -367,6 +368,7 @@ impl TestOverrides {
         Some(removed)
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn clear(&self) {
         write(&self.by_realm).clear();
         write(&self.by_typed).clear();
@@ -411,6 +413,7 @@ impl ServiceRegistryInner {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new_for_testing() -> Self {
         Self {
             store: RwLock::new(FastHashMap::default()),
@@ -1201,6 +1204,7 @@ impl ServiceRegistry {
     }
 
     /// Registers or replaces a test-scoped typed [`Service`] override in O(1) time.
+    #[cfg(any(test, feature = "testing"))]
     #[track_caller]
     pub(crate) fn set_test_override_typed<S: Service>(&self, service: Arc<S>) {
         let svc_for_check = Arc::clone(&service);
@@ -1211,6 +1215,7 @@ impl ServiceRegistry {
     }
 
     /// Registers or replaces a test-scoped named service override in O(1) time.
+    #[cfg(any(test, feature = "testing"))]
     #[track_caller]
     pub(crate) fn set_test_override_named<T: Any + Send + Sync + 'static>(
         &self,
@@ -1222,6 +1227,7 @@ impl ServiceRegistry {
         self.set_test_override_internal(name, value, None, key);
     }
 
+    #[cfg(any(test, feature = "testing"))]
     #[track_caller]
     fn set_test_override_internal<T: Any + Send + Sync + 'static>(
         &self,
@@ -1263,6 +1269,7 @@ impl ServiceRegistry {
     }
 
     /// Removes a test-scoped typed service override, returning whether one was present.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn clear_test_override_typed<S: Service>(&self) -> bool {
         let Some(key) = self.ctx.realm_of_typed::<S>() else {
             return false;
@@ -1271,6 +1278,7 @@ impl ServiceRegistry {
     }
 
     /// Removes a test-scoped named service override, returning whether one was present.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn clear_test_override_named(&self, name: &str) -> bool {
         let Some(key) = self.ctx.realm_of(name) else {
             return false;
@@ -1278,6 +1286,7 @@ impl ServiceRegistry {
         self.clear_test_override_by_key(name, key)
     }
 
+    #[cfg(any(test, feature = "testing"))]
     fn clear_test_override_by_key(&self, name: &str, key: RealmId) -> bool {
         let Some(overrides) = &self.inner.test_overrides else {
             return false;
@@ -1293,6 +1302,7 @@ impl ServiceRegistry {
     }
 
     /// Clears all test-scoped service overrides without triggering fiber restarts.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn clear_all_test_overrides(&self) {
         if let Some(overrides) = &self.inner.test_overrides {
             overrides.clear();

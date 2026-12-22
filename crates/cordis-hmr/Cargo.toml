@@ -12,7 +12,7 @@ default = ["ntex"]
 ntex = ["dep:ntex"]
 
 [dependencies]
-cordis-core = { path = "../cordis-core" }
+cordis-core = { path = "../cordis-core", features = ["pqc"] }
 cordis-fs = { path = "../cordis-fs" }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 serde = { workspace = true }

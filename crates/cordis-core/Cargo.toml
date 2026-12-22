@@ -7,19 +7,33 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+integrity = ["dep:blake3"]
+pqc = ["integrity", "dep:fips204"]
+testing = []
+raw-events = []
+
 [dependencies]
-blake3 = { workspace = true }
-fips204 = { workspace = true }
+blake3 = { workspace = true, optional = true }
+fips204 = { workspace = true, optional = true }
 futures-util = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-fips204 = { workspace = true, features = ["default-rng"] }
+fips204 = { workspace = true, features = ["default-rng"], optional = true }
 tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+cordis-core = { path = ".", features = ["testing", "raw-events", "pqc"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[[test]]
+name = "testing_harness"
+required-features = ["testing"]
 
 [lints]
 workspace = true
