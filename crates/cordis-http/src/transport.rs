@@ -240,6 +240,7 @@ mod native {
         async fn validate_ssrf_target(dns: &SsrfDnsCache, url: &Url, pinned: Option<&[SocketAddr]>, block_private: bool, allow_loopback: bool) -> Result<Option<Vec<SocketAddr>>, HttpError> {
             let ssrf_err = |m: &str| HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} {m}"));
             if !block_private { return Ok(pinned.map(<[SocketAddr]>::to_vec)); }
+            if !matches!(url.scheme(), "http" | "https") { return Err(ssrf_err("disallowed target scheme")); }
             if let Some(addrs) = pinned {
                 if addrs.is_empty() { return Err(ssrf_err("empty pinned address list")); }
                 if addrs.iter().any(|sa| is_blocked_ip(sa.ip(), allow_loopback)) { return Err(ssrf_err("target resolves to a blocked IP address")); }

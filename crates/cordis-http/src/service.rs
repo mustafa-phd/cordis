@@ -25,6 +25,7 @@ use crate::config::{
     redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url,
     sanitize_url, validate_http_config,
 };
+use crate::ssrf::SSRF_BLOCKED_PREFIX;
 use crate::transport::HttpTransport;
 use crate::types::{
     AbortController, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode,
@@ -153,6 +154,9 @@ impl Http {
                         let mut hop_headers = cur_headers.clone();
                         if let Some(st) = cookies && !hop_headers.contains("cookie") && let Some(h) = st.cookie_header_for_url(&cur_url) { hop_headers.set("cookie", h); }
                         (init.headers, init.signal) = (hop_headers, hop_sig);
+                        if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
+                            return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
+                        }
                         if let Some(r) = handle_data_url(&cur_url, &init)? { return Ok(r.with_max_body_bytes(max_body)); }
                         if cur_url.scheme() == "file" {
                             let fs = http.shared.fs.clone().or_else(|| http.ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone())).ok_or_else(|| HttpError::config_error("file: URL requires std:fs service"))?;
