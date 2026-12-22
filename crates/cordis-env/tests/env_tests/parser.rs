@@ -616,3 +616,93 @@ fn expand_env_preserves_trailing_suffix_after_deep_inline_fallback_and_refs() {
         Some("-suffix")
     );
 }
+
+#[test]
+fn expand_env_inline_fallback_drains_tainted_bucket() {
+    // Inline fallback `:-` referencing cycle entry A must drain tainted_buckets[depth + 1]
+    // before sibling B is expanded so B does not read stale (A, 2) or poison ctx.memo.
+    let direct = expand_env(
+        &pairs(&[
+            ("ROOT", "${X:-${A}}|${B}"),
+            ("B", "b:${A}"),
+            ("A", "a:${B}"),
+        ]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(direct.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
+    assert_eq!(direct.get("B").map(String::as_str), Some("b:a:"));
+    assert_eq!(direct.get("A").map(String::as_str), Some("a:b:a:"));
+
+    // Nested inline fallbacks with the same cycle.
+    let nested = expand_env(
+        &pairs(&[
+            ("ROOT", "${X:-${Y:-${A}}}|${Z:-${B}}"),
+            ("B", "b:${A}"),
+            ("A", "a:${B}"),
+        ]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(nested.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
+    assert_eq!(nested.get("B").map(String::as_str), Some("b:a:"));
+    assert_eq!(nested.get("A").map(String::as_str), Some("a:b:a:"));
+
+    // Alternate operators (`:+`, `+`, `-`) with the same cycle.
+    let colon_plus = expand_env(
+        &pairs(&[
+            ("SET", "1"),
+            ("ROOT", "${SET:+${A}}|${B}"),
+            ("B", "b:${A}"),
+            ("A", "a:${B}"),
+        ]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        colon_plus.get("ROOT").map(String::as_str),
+        Some("a:b:|b:a:")
+    );
+    assert_eq!(colon_plus.get("B").map(String::as_str), Some("b:a:"));
+    assert_eq!(colon_plus.get("A").map(String::as_str), Some("a:b:a:"));
+
+    let plus = expand_env(
+        &pairs(&[
+            ("EMPTY", ""),
+            ("ROOT", "${EMPTY+${A}}|${B}"),
+            ("B", "b:${A}"),
+            ("A", "a:${B}"),
+        ]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(plus.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
+    assert_eq!(plus.get("B").map(String::as_str), Some("b:a:"));
+    assert_eq!(plus.get("A").map(String::as_str), Some("a:b:a:"));
+
+    let dash = expand_env(
+        &pairs(&[
+            ("ROOT", "${UNSET-${A}}|${B}"),
+            ("B", "b:${A}"),
+            ("A", "a:${B}"),
+        ]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(dash.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
+    assert_eq!(dash.get("B").map(String::as_str), Some("b:a:"));
+    assert_eq!(dash.get("A").map(String::as_str), Some("a:b:a:"));
+
+    // Byte-capped fallback exit must still drain tainted entries before returning.
+    let big = "x".repeat(MAX_EXPANDED_VALUE_BYTES);
+    let byte_capped = expand_env(
+        &pairs(&[
+            ("BIG", &big),
+            ("ROOT", "${M:+ok}|${C}"),
+            ("M", "${X:-${A}${BIG}}"),
+            ("C", "${B}"),
+            ("B", "b:${A}"),
+            ("A", "a:${B}"),
+        ]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(byte_capped.get("ROOT").map(String::as_str), Some("ok|b:a:"));
+    assert_eq!(byte_capped.get("C").map(String::as_str), Some("b:a:"));
+    assert_eq!(byte_capped.get("B").map(String::as_str), Some("b:a:"));
+    assert_eq!(byte_capped.get("A").map(String::as_str), Some("a:b:a:"));
+}
