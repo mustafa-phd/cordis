@@ -39,14 +39,11 @@ fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"
 flate2 = "1.1"
 futures-util = "0.3.34"
 getrandom = "0.4"
-httpdate = "1"
 libc = "0.2"
 memchr = "2"
 ntex = "4.13.2"
-percent-encoding = "2"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
-rustls-pemfile = "2"
 saphyr-parser = "0.0.6"
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 serde_json = "1"

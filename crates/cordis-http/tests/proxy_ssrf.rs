@@ -662,14 +662,13 @@ async fn proxied_websocket_fails_closed_and_honors_pinned_addrs() {
 
 #[tokio::test]
 async fn proxied_https_preserves_sni_and_host_while_tunneling_to_pinned_ip() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     let mut cert_reader = Cursor::new(TEST_SNI_CERT_PEM.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut cert_reader)
         .map(|r| r.unwrap())
         .collect();
     let mut key_reader = Cursor::new(TEST_SNI_KEY_PEM.as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .unwrap()
-        .expect("valid test private key");
+    let key = PrivateKeyDer::from_pem_reader(&mut key_reader).expect("valid test private key");
     let server_cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),

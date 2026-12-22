@@ -9,7 +9,7 @@ async fn static_46_default_caching_headers() {
     let etag = res.headers.get("etag").unwrap().to_owned();
     assert!(etag.starts_with('"') && etag.ends_with('"') && !etag.starts_with("W/\""));
     let lm = res.headers.get("last-modified").unwrap();
-    assert!(httpdate::parse_http_date(lm).is_ok());
+    assert!(cordis_server::http_util::parse_http_date(lm).is_some());
     assert_eq!(res.headers.get("cache-control"), Some("public, max-age=0"));
     assert_eq!(res.headers.get("accept-ranges"), Some("bytes"));
     let body = res.text().await.unwrap();

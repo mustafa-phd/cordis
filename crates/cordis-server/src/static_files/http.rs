@@ -2,31 +2,16 @@
 //! Location building, strong/weak ETags, RFC 9110 conditional freshness and `If-Range` validation,
 //! single byte-range parsing, and SPA route eligibility.
 
-use std::time::{Duration, UNIX_EPOCH};
-
 use cordis_fs::{FsError, FsErrorCode, Stats};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
 
 use crate::{Headers, Request};
 
 use super::mime::content_type;
 
-/// Characters preserved unencoded by JavaScript `encodeURIComponent`.
-const ENCODE_URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'!')
-    .remove(b'~')
-    .remove(b'*')
-    .remove(b'\'')
-    .remove(b'(')
-    .remove(b')');
-
 /// Percent-encodes `input` matching JavaScript `encodeURIComponent`.
 pub fn encode_uri_component(input: &str) -> String {
-    utf8_percent_encode(input, ENCODE_URI_COMPONENT_SET).to_string()
+    crate::http_util::encode_uri_component(input)
 }
 
 /// Encodes each segment of a decoded path, keeping `.` and `..` as dot segments.
@@ -152,8 +137,7 @@ pub fn format_http_date(mtime_ms: i64) -> Option<String> {
         return None;
     }
     let secs = (mtime_ms as u64) / 1000;
-    let time = UNIX_EPOCH.checked_add(Duration::from_secs(secs))?;
-    Some(httpdate::fmt_http_date(time))
+    crate::http_util::format_http_date(secs)
 }
 
 /// Evaluates `If-None-Match` and `If-Modified-Since` per RFC 9110 Sections 13.1.2-13.1.3.
@@ -173,13 +157,9 @@ pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>
     if let (Some(if_modified_since), Some(mtime_ms)) =
         (req_headers.get_cow("if-modified-since"), mtime_ms)
         && mtime_ms >= 0
-        && let Ok(since_time) = httpdate::parse_http_date(if_modified_since.trim())
+        && let Some(since_secs) = crate::http_util::parse_http_date(if_modified_since.trim())
     {
-        let since_secs = since_time
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        return (mtime_ms / 1000) <= since_secs;
+        return (mtime_ms / 1000) <= since_secs.max(0);
     }
 
     false
@@ -190,8 +170,8 @@ pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>
 /// Returns `true` if the request has no `If-Range` header or if the validator matches:
 /// - Entity-tags require strong comparison: weak tags (`W/"..."`) are rejected and strong tags
 ///   must match the representation's strong `ETag` byte-for-byte.
-/// - HTTP-dates are parsed via `httpdate::parse_http_date` and require exact one-second equality
-///   with `mtime_ms`.
+/// - HTTP-dates are parsed via [`crate::http_util::parse_http_date`] and require exact one-second
+///   equality with `mtime_ms`.
 /// - Malformed or unparseable values return `false` so the caller ignores `Range` and serves
 ///   `200 OK`.
 pub fn if_range_matches(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
@@ -223,13 +203,13 @@ pub fn if_range_matches(req_headers: &Headers, etag: Option<&str>, mtime_ms: Opt
     if mtime_ms < 0 {
         return false;
     }
-    let Ok(if_range_time) = httpdate::parse_http_date(trimmed) else {
+    let Some(if_range_secs) = crate::http_util::parse_http_date(trimmed) else {
         return false;
     };
-    let Ok(if_range_dur) = if_range_time.duration_since(UNIX_EPOCH) else {
+    let Ok(if_range_secs) = u64::try_from(if_range_secs) else {
         return false;
     };
-    if_range_dur.as_secs() == (mtime_ms as u64) / 1000
+    if_range_secs == (mtime_ms as u64) / 1000
 }
 
 /// Hand-written scanner for `(?:W/)?"[^"]*"` tokens in an `If-None-Match` header.

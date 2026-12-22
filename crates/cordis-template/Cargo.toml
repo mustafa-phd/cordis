@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = []
-server = ["dep:cordis-server"]
+server = ["dep:cordis-server", "cordis-server?/ssr"]
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }

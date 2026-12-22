@@ -150,20 +150,20 @@ fn trim_ows(s: &str) -> &str {
     s.trim_matches(|c: char| c == ' ' || c == '\t')
 }
 
-/// Parses an HTTP `Expires` attribute value using `httpdate`, also handling hyphenated
-/// 4-digit-year dates common in cookies (e.g. `Wed, 21-Oct-2035 07:28:00 GMT`).
+/// Parses an HTTP `Expires` attribute value using our zero-regex RFC 9110 HTTP-date parser,
+/// also handling hyphenated 4-digit-year dates common in cookies
+/// (e.g. `Wed, 21-Oct-2035 07:28:00 GMT`).
 fn parse_cookie_expires(raw: &str) -> Option<i64> {
     let trimmed = trim_ows(raw);
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(st) = httpdate::parse_http_date(trimmed) {
-        return system_time_to_unix_secs(st);
+    if let Some(secs) = crate::http_util::parse_http_date(trimmed) {
+        return Some(secs);
     }
     // Normalize `DD-Mon-YYYY` to `DD Mon YYYY` without regex.
     let normalized = normalize_hyphenated_cookie_date(trimmed)?;
-    let st = httpdate::parse_http_date(&normalized).ok()?;
-    system_time_to_unix_secs(st)
+    crate::http_util::parse_http_date(&normalized)
 }
 
 fn normalize_hyphenated_cookie_date(s: &str) -> Option<String> {
@@ -179,13 +179,6 @@ fn normalize_hyphenated_cookie_date(s: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}, {day} {mon} {year} {rest}", &s[..comma]))
-}
-
-fn system_time_to_unix_secs(st: std::time::SystemTime) -> Option<i64> {
-    match st.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_secs()).ok(),
-        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
-    }
 }
 
 /// Zero-regex byte-level RFC 6265bis `Set-Cookie` header parser (assumes a secure origin

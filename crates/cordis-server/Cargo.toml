@@ -10,12 +10,13 @@ repository.workspace = true
 [features]
 default = ["forwarded", "static-files", "proxy", "cors", "echo", "acl", "rate-limit"]
 forwarded = []
-static-files = ["dep:cordis-fs", "dep:httpdate", "dep:percent-encoding", "dep:url"]
+static-files = ["dep:cordis-fs", "dep:url"]
 proxy = ["dep:cordis-http", "dep:url"]
 cors = []
 echo = []
 acl = []
 rate-limit = ["forwarded"]
+ssr = ["dep:cordis-ssr"]
 
 [dependencies]
 blake3 = { workspace = true }
@@ -24,11 +25,9 @@ cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-guest = { workspace = true }
 cordis-http = { path = "../cordis-http", optional = true }
-cordis-ssr = { path = "../cordis-ssr" }
+cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }
-httpdate = { workspace = true, optional = true }
-memchr = "2"
-percent-encoding = { workspace = true, optional = true }
+memchr = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 url = { workspace = true, features = ["serde"], optional = true }

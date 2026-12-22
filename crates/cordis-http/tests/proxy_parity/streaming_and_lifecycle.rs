@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cordis_core::Context;
+use cordis_http::http_util::decode_percent_lossy;
 use cordis_http::{
     AbortController, Http, HttpConfig, RequestBody, RequestConfig, SocksDnsMode,
     SocksProxyDescriptor, SocksVersion, negotiate_socks4, open_socks_stream,
 };
 use futures_util::stream::StreamExt;
-use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Barrier, oneshot};
@@ -118,11 +118,7 @@ async fn socks4_and_socks4a_reject_embedded_nul_bytes_before_writing() {
         let username = if parsed.username().is_empty() {
             None
         } else {
-            Some(
-                percent_decode_str(parsed.username())
-                    .decode_utf8_lossy()
-                    .into_owned(),
-            )
+            Some(decode_percent_lossy(parsed.username()).into_owned())
         };
         SocksProxyDescriptor {
             version: SocksVersion::V4,

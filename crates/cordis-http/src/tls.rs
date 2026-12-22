@@ -84,6 +84,7 @@ mod native {
     use rustls::crypto::CryptoProvider;
     use rustls::crypto::aws_lc_rs::{self, kx_group};
     use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
     use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion, version};
 
     use super::HttpTlsConfig;
@@ -120,7 +121,7 @@ mod native {
         for pem in &cfg.custom_ca_certs_pem {
             let mut reader = Cursor::new(pem.as_slice());
             let mut parsed_any = false;
-            for item in rustls_pemfile::certs(&mut reader) {
+            for item in CertificateDer::pem_reader_iter(&mut reader) {
                 let cert = item.map_err(|e| {
                     HttpError::config_error(format!("invalid custom CA PEM certificate: {e}"))
                 })?;

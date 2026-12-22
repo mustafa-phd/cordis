@@ -24,6 +24,7 @@ pub mod decompress;
 pub mod error;
 pub mod event_stream;
 pub mod events;
+pub mod http_util;
 pub mod multipart;
 pub mod protocol;
 pub mod proxy_pool;

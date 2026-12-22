@@ -17,9 +17,7 @@ cordis-spec = { path = "../cordis-spec" }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 futures-util = { workspace = true }
-httpdate = { workspace = true }
 memchr = { workspace = true }
-percent-encoding = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 url = { workspace = true, features = ["serde"] }
@@ -32,7 +30,6 @@ brotli = { workspace = true }
 flate2 = { workspace = true }
 ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 webpki-roots = { workspace = true }
