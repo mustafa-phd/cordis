@@ -1,12 +1,18 @@
 use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
-    CancelTimerRequest, CancelTimerResponse, SERVICE_TIMER, ScheduleTimerRequest,
-    ScheduleTimerResponse, WasmEventEnvelope, decode_postcard, encode_postcard,
+    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse,
+    ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest,
+    PauseNamedTimerResponse, ResumeNamedTimerResponse, SERVICE_TIMER, ScheduleCronRequest,
+    ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEventEnvelope,
+    decode_postcard, encode_postcard,
 };
 use crate::host::{WasmEvent, WasmRpcCallerContext, WasmRpcService};
 use crate::limits::DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS;
 use cordis_core::{Context, EffectOutput};
-use cordis_timer::{CancellationScope, TimerHandle, TimerService};
+use cordis_timer::{
+    CancellationScope, CronSchedule, NamedTimerInfo as HostNamedTimerInfo,
+    NamedTimerKind as HostNamedTimerKind, TimerHandle, TimerService,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +20,8 @@ use std::time::Duration;
 
 struct OwnedTimer {
     owner_id: Option<u64>,
+    name: Option<String>,
+    scoped_registry_name: Option<String>,
     handle: Option<TimerHandle>,
 }
 
@@ -21,6 +29,7 @@ struct OwnedTimer {
 struct TimerRegistryInner {
     by_id: HashMap<u64, OwnedTimer>,
     by_owner: HashMap<u64, HashSet<u64>>,
+    named_by_owner: HashMap<Option<u64>, HashMap<String, u64>>,
     hooked_owners: HashSet<u64>,
 }
 
@@ -28,6 +37,77 @@ struct TimerRegistryState {
     next_id: AtomicU64,
     max_global_timers: usize,
     inner: Mutex<TimerRegistryInner>,
+}
+
+fn map_named_timer_kind(kind: HostNamedTimerKind) -> NamedTimerKind {
+    match kind {
+        HostNamedTimerKind::Timeout { delay_ms } => NamedTimerKind::Timeout { delay_ms },
+        HostNamedTimerKind::Interval { delay_ms } => NamedTimerKind::Interval { delay_ms },
+        HostNamedTimerKind::Cron {
+            expression,
+            utc_offset_secs,
+        } => NamedTimerKind::Cron {
+            expression,
+            utc_offset_secs,
+        },
+    }
+}
+
+fn map_named_timer_info(
+    plugin_name: String,
+    timer_id: u64,
+    host_info: HostNamedTimerInfo,
+) -> NamedTimerInfo {
+    NamedTimerInfo {
+        name: plugin_name,
+        timer_id,
+        kind: map_named_timer_kind(host_info.kind),
+        next_run_utc_ms: host_info.next_run_utc_ms,
+        paused: host_info.paused,
+        last_run_utc_ms: host_info.last_run_utc_ms,
+        run_count: host_info.run_count,
+        skipped_count: host_info.skipped_count,
+        running: host_info.running,
+    }
+}
+
+impl TimerRegistryInner {
+    fn detach_owner_id(&mut self, owner_id: u64, timer_id: u64) {
+        let empty = if let Some(set) = self.by_owner.get_mut(&owner_id) {
+            set.remove(&timer_id);
+            set.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.by_owner.remove(&owner_id);
+        }
+    }
+
+    fn detach_named_entry(&mut self, owner_id: Option<u64>, name: &str, timer_id: u64) {
+        let empty = if let Some(map) = self.named_by_owner.get_mut(&owner_id) {
+            if map.get(name).copied() == Some(timer_id) {
+                map.remove(name);
+            }
+            map.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.named_by_owner.remove(&owner_id);
+        }
+    }
+
+    fn remove_entry_by_id(&mut self, timer_id: u64) -> Option<OwnedTimer> {
+        let entry = self.by_id.remove(&timer_id)?;
+        if let Some(oid) = entry.owner_id {
+            self.detach_owner_id(oid, timer_id);
+        }
+        if let Some(ref name) = entry.name {
+            self.detach_named_entry(entry.owner_id, name, timer_id);
+        }
+        Some(entry)
+    }
 }
 
 impl TimerRegistryState {
@@ -99,6 +179,8 @@ impl TimerRegistryState {
             timer_id,
             OwnedTimer {
                 owner_id,
+                name: None,
+                scoped_registry_name: None,
                 handle: None,
             },
         );
@@ -106,6 +188,70 @@ impl TimerRegistryState {
             guard.by_owner.entry(oid).or_default().insert(timer_id);
         }
         Ok(timer_id)
+    }
+
+    fn reserve_named(
+        &self,
+        caller: &WasmRpcCallerContext,
+        name: String,
+        policy: ConflictPolicy,
+    ) -> Result<(u64, String, Option<TimerHandle>), String> {
+        let owner_id = caller.owner_id();
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let existing_id = guard
+            .named_by_owner
+            .get(&owner_id)
+            .and_then(|map| map.get(&name))
+            .copied();
+
+        let replaced_handle = if let Some(old_id) = existing_id {
+            match policy {
+                ConflictPolicy::Reject => {
+                    return Err(format!("named timer '{name}' already exists"));
+                }
+                ConflictPolicy::Replace => guard
+                    .remove_entry_by_id(old_id)
+                    .and_then(|entry| entry.handle),
+            }
+        } else {
+            if guard.by_id.len() >= self.max_global_timers {
+                return Err(format!(
+                    "timer limit exceeded: global max {} active timers reached",
+                    self.max_global_timers
+                ));
+            }
+            if let Some(oid) = owner_id {
+                let owned = guard.by_owner.get(&oid).map_or(0, HashSet::len);
+                if owned >= caller.max_active_timers() {
+                    return Err(format!(
+                        "timer limit exceeded: max {} active timers allowed per plugin",
+                        caller.max_active_timers()
+                    ));
+                }
+            }
+            None
+        };
+
+        let timer_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let scoped_registry_name = format!("w:{timer_id}");
+        guard.by_id.insert(
+            timer_id,
+            OwnedTimer {
+                owner_id,
+                name: Some(name.clone()),
+                scoped_registry_name: Some(scoped_registry_name.clone()),
+                handle: None,
+            },
+        );
+        if let Some(oid) = owner_id {
+            guard.by_owner.entry(oid).or_default().insert(timer_id);
+        }
+        guard
+            .named_by_owner
+            .entry(owner_id)
+            .or_default()
+            .insert(name, timer_id);
+        Ok((timer_id, scoped_registry_name, replaced_handle))
     }
 
     fn attach_handle(&self, timer_id: u64, handle: TimerHandle) {
@@ -125,18 +271,49 @@ impl TimerRegistryState {
 
     fn remove_fired(&self, timer_id: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = guard.by_id.remove(&timer_id)
-            && let Some(oid) = entry.owner_id
+        guard.remove_entry_by_id(timer_id);
+    }
+
+    fn lookup_named(&self, caller: &WasmRpcCallerContext, name: &str) -> Option<(u64, String)> {
+        let owner_id = caller.owner_id();
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let timer_id = *guard.named_by_owner.get(&owner_id)?.get(name)?;
+        let scoped = guard
+            .by_id
+            .get(&timer_id)?
+            .scoped_registry_name
+            .as_ref()?
+            .clone();
+        Some((timer_id, scoped))
+    }
+
+    fn list_named_entries(&self, caller: &WasmRpcCallerContext) -> Vec<(String, u64, String)> {
+        let owner_id = caller.owner_id();
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(map) = guard.named_by_owner.get(&owner_id) else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter_map(|(name, &timer_id)| {
+                let scoped = guard
+                    .by_id
+                    .get(&timer_id)?
+                    .scoped_registry_name
+                    .as_ref()?
+                    .clone();
+                Some((name.clone(), timer_id, scoped))
+            })
+            .collect()
+    }
+
+    fn prune_if_attached(&self, timer_id: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .by_id
+            .get(&timer_id)
+            .is_some_and(|entry| entry.handle.is_some())
         {
-            let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
-                set.remove(&timer_id);
-                set.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                guard.by_owner.remove(&oid);
-            }
+            guard.remove_entry_by_id(timer_id);
         }
     }
 
@@ -155,19 +332,9 @@ impl TimerRegistryState {
                     "permission denied: timer {timer_id} is owned by another plugin"
                 ));
             }
-            let entry = guard.by_id.remove(&timer_id).expect("timer present");
-            if let Some(oid) = entry.owner_id {
-                let empty = if let Some(set) = guard.by_owner.get_mut(&oid) {
-                    set.remove(&timer_id);
-                    set.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    guard.by_owner.remove(&oid);
-                }
-            }
-            entry.handle
+            guard
+                .remove_entry_by_id(timer_id)
+                .and_then(|entry| entry.handle)
         };
         if let Some(handle) = handle {
             handle.dispose();
@@ -175,10 +342,34 @@ impl TimerRegistryState {
         Ok(true)
     }
 
+    fn cancel_named_for_caller(&self, caller: &WasmRpcCallerContext, name: &str) -> bool {
+        let owner_id = caller.owner_id();
+        let removed = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(timer_id) = guard
+                .named_by_owner
+                .get(&owner_id)
+                .and_then(|map| map.get(name))
+                .copied()
+            else {
+                return false;
+            };
+            guard.remove_entry_by_id(timer_id)
+        };
+        let Some(entry) = removed else {
+            return false;
+        };
+        if let Some(handle) = entry.handle {
+            handle.dispose();
+        }
+        true
+    }
+
     fn cancel_owner(&self, owner_id: u64) {
         let handles: Vec<TimerHandle> = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.hooked_owners.remove(&owner_id);
+            guard.named_by_owner.remove(&Some(owner_id));
             let Some(ids) = guard.by_owner.remove(&owner_id) else {
                 return;
             };
@@ -195,6 +386,7 @@ impl TimerRegistryState {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.by_id.clear();
         guard.by_owner.clear();
+        guard.named_by_owner.clear();
         guard.hooked_owners.clear();
     }
 }
@@ -203,18 +395,25 @@ impl TimerRegistryState {
 ///
 /// Timers scheduled through this bridge are bound to `scope` and to each calling plugin's
 /// `cordis-core` fiber: when either `scope.dispose()` or the owning plugin fiber is disposed,
-/// pending timeouts and intervals are cancelled automatically.
+/// pending timeouts, intervals, cron jobs, and named timers are cancelled automatically.
 ///
 /// Enforces:
 /// - Caller deny-by-default `allowed_events` capability check on `event_name`
 /// - Event hop-depth limit (`active_event_hops + 1 <= max_event_hops`) propagated on emitted events
 /// - Per-plugin and global active timer quotas
 /// - Minimum repeating timer interval (`min_timer_interval_ms`) to prevent 0ms interval DoS
-/// - Caller ownership verification on `cancel`
+/// - Caller ownership verification on `cancel` and strict per-plugin isolation for named timers
 ///
 /// Supported methods:
 /// - `"schedule"`: [`ScheduleTimerRequest`] -> [`ScheduleTimerResponse`]
 /// - `"cancel"`: [`CancelTimerRequest`] -> [`CancelTimerResponse`]
+/// - `"schedule_cron"`: [`ScheduleCronRequest`] -> [`ScheduleTimerResponse`]
+/// - `"schedule_named"`: [`ScheduleNamedTimerRequest`] -> [`ScheduleTimerResponse`]
+/// - `"pause_named"`: [`NamedTimerRequest`] -> [`PauseNamedTimerResponse`]
+/// - `"resume_named"`: [`NamedTimerRequest`] -> [`ResumeNamedTimerResponse`]
+/// - `"cancel_named"`: [`NamedTimerRequest`] -> [`CancelTimerResponse`]
+/// - `"get_named"`: [`NamedTimerRequest`] -> [`GetNamedTimerResponse`]
+/// - `"list_named"`: `()` -> [`ListNamedTimersResponse`]
 pub fn timer_rpc_service(scope: CancellationScope, ctx: Context) -> WasmRpcService {
     timer_rpc_service_with_global_limit(scope, ctx, DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS)
 }
@@ -232,7 +431,7 @@ pub fn timer_rpc_service_with_global_limit(
     });
 
     let timer = Arc::new(TimerService::new(scope));
-    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(2);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(9);
 
     {
         let timer = Arc::clone(&timer);
@@ -299,6 +498,276 @@ pub fn timer_rpc_service_with_global_limit(
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
                 let cancelled = state.cancel_for_caller(caller, req.timer_id)?;
                 encode_postcard(&CancelTimerResponse { cancelled }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let timer = Arc::clone(&timer);
+        let state = Arc::clone(&state);
+        let ctx = ctx.clone();
+        routes.insert(
+            "schedule_cron",
+            Arc::new(move |caller, payload| {
+                let req: ScheduleCronRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                if timer.scope().is_disposed() {
+                    return Err("timer scope has been disposed".to_owned());
+                }
+                caller.check_event_capability(&req.event_name)?;
+                let next_hops = caller.next_event_hops(&req.event_name)?;
+                let schedule =
+                    CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs)
+                        .map_err(|err| format!("invalid cron expression: {err}"))?;
+                state.ensure_owner_teardown(caller)?;
+                let timer_id = state.reserve(caller)?;
+
+                let envelope = WasmEventEnvelope {
+                    event_name: req.event_name,
+                    payload: req.payload,
+                    hops: next_hops,
+                };
+                let ctx = ctx.clone();
+                let handle = timer.cron_cb(&schedule, move || {
+                    let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                });
+                state.attach_handle(timer_id, handle);
+                encode_postcard(&ScheduleTimerResponse { timer_id }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let timer = Arc::clone(&timer);
+        let state = Arc::clone(&state);
+        let ctx = ctx.clone();
+        routes.insert(
+            "schedule_named",
+            Arc::new(move |caller, payload| {
+                let req: ScheduleNamedTimerRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                if req.name.is_empty() {
+                    return Err("timer name must not be empty".to_owned());
+                }
+                if timer.scope().is_disposed() {
+                    return Err("timer scope has been disposed".to_owned());
+                }
+                caller.check_event_capability(&req.event_name)?;
+                let next_hops = caller.next_event_hops(&req.event_name)?;
+
+                enum ParsedSchedule {
+                    Timeout(Duration),
+                    Interval(Duration),
+                    Cron(CronSchedule),
+                }
+
+                let parsed = match req.kind {
+                    NamedTimerKind::Timeout { delay_ms } => {
+                        ParsedSchedule::Timeout(Duration::from_millis(delay_ms))
+                    }
+                    NamedTimerKind::Interval { delay_ms } => {
+                        if delay_ms < caller.min_timer_interval_ms() {
+                            return Err(format!(
+                                "timer interval {}ms is below minimum allowed {}ms",
+                                delay_ms,
+                                caller.min_timer_interval_ms()
+                            ));
+                        }
+                        ParsedSchedule::Interval(Duration::from_millis(delay_ms))
+                    }
+                    NamedTimerKind::Cron {
+                        expression,
+                        utc_offset_secs,
+                    } => {
+                        let schedule =
+                            CronSchedule::parse_with_offset(&expression, utc_offset_secs)
+                                .map_err(|err| format!("invalid cron expression: {err}"))?;
+                        ParsedSchedule::Cron(schedule)
+                    }
+                };
+
+                state.ensure_owner_teardown(caller)?;
+                let (timer_id, scoped_name, replaced_handle) =
+                    state.reserve_named(caller, req.name, req.policy)?;
+                if let Some(old_handle) = replaced_handle {
+                    old_handle.dispose();
+                }
+
+                let result = match parsed {
+                    ParsedSchedule::Timeout(delay) => {
+                        let state_cleanup = Arc::clone(&state);
+                        let event_name = req.event_name;
+                        let event_payload = req.payload;
+                        let ctx = ctx.clone();
+                        timer.named_timeout_cb(
+                            scoped_name,
+                            delay,
+                            cordis_timer::ConflictPolicy::Replace,
+                            move || {
+                                state_cleanup.remove_fired(timer_id);
+                                let envelope = WasmEventEnvelope {
+                                    event_name,
+                                    payload: event_payload,
+                                    hops: next_hops,
+                                };
+                                let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                            },
+                        )
+                    }
+                    ParsedSchedule::Interval(delay) => {
+                        let envelope = WasmEventEnvelope {
+                            event_name: req.event_name,
+                            payload: req.payload,
+                            hops: next_hops,
+                        };
+                        let ctx = ctx.clone();
+                        timer.named_interval_cb(
+                            scoped_name,
+                            delay,
+                            cordis_timer::ConflictPolicy::Replace,
+                            move || {
+                                let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                            },
+                        )
+                    }
+                    ParsedSchedule::Cron(schedule) => {
+                        let envelope = WasmEventEnvelope {
+                            event_name: req.event_name,
+                            payload: req.payload,
+                            hops: next_hops,
+                        };
+                        let ctx = ctx.clone();
+                        timer.named_cron_cb(
+                            scoped_name,
+                            schedule,
+                            cordis_timer::ConflictPolicy::Replace,
+                            move || {
+                                let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                            },
+                        )
+                    }
+                };
+
+                match result {
+                    Ok(handle) => {
+                        state.attach_handle(timer_id, handle);
+                        encode_postcard(&ScheduleTimerResponse { timer_id })
+                            .map_err(|err| err.to_string())
+                    }
+                    Err(err) => {
+                        state.remove_fired(timer_id);
+                        Err(err.to_string())
+                    }
+                }
+            }),
+        );
+    }
+
+    {
+        let timer = Arc::clone(&timer);
+        let state = Arc::clone(&state);
+        routes.insert(
+            "pause_named",
+            Arc::new(move |caller, payload| {
+                let req: NamedTimerRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let paused = match state.lookup_named(caller, &req.name) {
+                    Some((timer_id, scoped_name)) => {
+                        if timer.pause_named_timer(&scoped_name) {
+                            true
+                        } else {
+                            state.prune_if_attached(timer_id);
+                            false
+                        }
+                    }
+                    None => false,
+                };
+                encode_postcard(&PauseNamedTimerResponse { paused }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let timer = Arc::clone(&timer);
+        let state = Arc::clone(&state);
+        routes.insert(
+            "resume_named",
+            Arc::new(move |caller, payload| {
+                let req: NamedTimerRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let resumed = match state.lookup_named(caller, &req.name) {
+                    Some((timer_id, scoped_name)) => {
+                        if timer.resume_named_timer(&scoped_name) {
+                            true
+                        } else {
+                            state.prune_if_attached(timer_id);
+                            false
+                        }
+                    }
+                    None => false,
+                };
+                encode_postcard(&ResumeNamedTimerResponse { resumed })
+                    .map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let state = Arc::clone(&state);
+        routes.insert(
+            "cancel_named",
+            Arc::new(move |caller, payload| {
+                let req: NamedTimerRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let cancelled = state.cancel_named_for_caller(caller, &req.name);
+                encode_postcard(&CancelTimerResponse { cancelled }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let timer = Arc::clone(&timer);
+        let state = Arc::clone(&state);
+        routes.insert(
+            "get_named",
+            Arc::new(move |caller, payload| {
+                let req: NamedTimerRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let info = match state.lookup_named(caller, &req.name) {
+                    Some((timer_id, scoped_name)) => match timer.get_named_timer(&scoped_name) {
+                        Some(host_info) => {
+                            Some(map_named_timer_info(req.name, timer_id, host_info))
+                        }
+                        None => {
+                            state.prune_if_attached(timer_id);
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                encode_postcard(&GetNamedTimerResponse { info }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let timer = Arc::clone(&timer);
+        let state = Arc::clone(&state);
+        routes.insert(
+            "list_named",
+            Arc::new(move |caller, payload| {
+                decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+                let entries = state.list_named_entries(caller);
+                let mut timers = Vec::with_capacity(entries.len());
+                for (name, timer_id, scoped_name) in entries {
+                    if let Some(host_info) = timer.get_named_timer(&scoped_name) {
+                        timers.push(map_named_timer_info(name, timer_id, host_info));
+                    } else {
+                        state.prune_if_attached(timer_id);
+                    }
+                }
+                timers.sort_by(|a, b| a.name.cmp(&b.name));
+                encode_postcard(&ListNamedTimersResponse { timers }).map_err(|err| err.to_string())
             }),
         );
     }

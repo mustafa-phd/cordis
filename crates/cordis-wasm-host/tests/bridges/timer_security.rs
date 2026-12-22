@@ -515,3 +515,717 @@ async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown(
     fiber_b.dispose().await.unwrap();
     scope.dispose();
 }
+
+#[tokio::test]
+async fn timer_bridge_schedules_utc_and_offset_cron_and_enforces_security() {
+    use cordis_wasm_host::abi::{
+        ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest,
+    };
+
+    let ctx = Context::new();
+    let scope = CancellationScope::new();
+    let timer_svc = Arc::new(timer_rpc_service(scope.clone(), ctx.clone()));
+    ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc))
+        .unwrap();
+
+    let fired = Arc::new(Mutex::new(Vec::<WasmEventEnvelope>::new()));
+    let fired_clone = Arc::clone(&fired);
+    let _sub = ctx
+        .events()
+        .on::<WasmEvent, _>(
+            move |env| {
+                fired_clone.lock().unwrap().push(env.clone());
+                Ok::<(), CoreError>(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    // 1. Security checks: hop limit exceeded on schedule_cron and schedule_named.
+    let limits = WasmResourceLimits {
+        max_event_hops: 2,
+        ..WasmResourceLimits::default()
+    };
+    let allowed = Arc::new(HashSet::from(["cron:tick".to_owned()]));
+    let at_hop_limit = WasmRpcCallerContext::for_plugin(901, Arc::clone(&allowed), &limits)
+        .with_active_event_hops(2);
+
+    let cron_hop_err = timer_svc
+        .call_with_context(
+            &at_hop_limit,
+            "schedule_cron",
+            encode_postcard(&ScheduleCronRequest {
+                expression: "* * * * * *".to_owned(),
+                utc_offset_secs: 0,
+                event_name: "cron:tick".to_owned(),
+                payload: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        cron_hop_err.contains("event hop limit exceeded"),
+        "expected hop limit error on schedule_cron, got: {cron_hop_err}"
+    );
+
+    let named_hop_err = timer_svc
+        .call_with_context(
+            &at_hop_limit,
+            "schedule_named",
+            encode_postcard(&ScheduleNamedTimerRequest {
+                name: "job".to_owned(),
+                kind: NamedTimerKind::Cron {
+                    expression: "* * * * * *".to_owned(),
+                    utc_offset_secs: 0,
+                },
+                policy: ConflictPolicy::Reject,
+                event_name: "cron:tick".to_owned(),
+                payload: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        named_hop_err.contains("event hop limit exceeded"),
+        "expected hop limit error on schedule_named, got: {named_hop_err}"
+    );
+
+    // 2. Real WASM plugin: capability denial, invalid cron/offset rejection, and live UTC + offset cron firing.
+    let wasm = common::build_service_dispatch_plugin_wasm(SERVICE_TIMER);
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_events(["cron:utc", "cron:offset"]);
+    let compiled = loader.compile_bytes("cron-plugin", &wasm).unwrap();
+    let observer = WasmPluginObserver::new();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            loader.into_component_with_observer(
+                compiled,
+                Inject::from([SERVICE_TIMER]),
+                Some(observer.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().unwrap();
+
+    // Disallowed event name is denied on schedule_cron.
+    let denied = handle
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_cron",
+            &ScheduleCronRequest {
+                expression: "* * * * * *".to_owned(),
+                utc_offset_secs: 0,
+                event_name: "cron:forbidden".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        denied.to_string().contains("capability denied"),
+        "expected capability denial on schedule_cron, got: {denied}"
+    );
+
+    // Invalid cron expression is rejected.
+    let invalid_expr = handle
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_cron",
+            &ScheduleCronRequest {
+                expression: "not a cron".to_owned(),
+                utc_offset_secs: 0,
+                event_name: "cron:utc".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        invalid_expr.to_string().contains("invalid cron expression"),
+        "expected invalid cron error, got: {invalid_expr}"
+    );
+
+    // Out-of-range UTC offset is rejected.
+    let invalid_offset = handle
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_cron",
+            &ScheduleCronRequest {
+                expression: "* * * * * *".to_owned(),
+                utc_offset_secs: 99_999,
+                event_name: "cron:offset".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        invalid_offset
+            .to_string()
+            .contains("invalid cron expression"),
+        "expected invalid UTC offset error, got: {invalid_offset}"
+    );
+
+    // Schedule both a UTC 6-field cron and a fixed-offset (+08:00) 6-field cron.
+    let utc_resp: ScheduleTimerResponse = handle
+        .call_event_typed(
+            "schedule_cron",
+            &ScheduleCronRequest {
+                expression: "* * * * * *".to_owned(),
+                utc_offset_secs: 0,
+                event_name: "cron:utc".to_owned(),
+                payload: encode_postcard(&1u32).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let offset_resp: ScheduleTimerResponse = handle
+        .call_event_typed(
+            "schedule_cron",
+            &ScheduleCronRequest {
+                expression: "* * * * * *".to_owned(),
+                utc_offset_secs: 28_800,
+                event_name: "cron:offset".to_owned(),
+                payload: encode_postcard(&2u32).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(offset_resp.timer_id > utc_resp.timer_id);
+
+    // Wait up to 2.2s for both cron jobs to emit at least once.
+    let mut saw_utc = false;
+    let mut saw_offset = false;
+    for _ in 0..44 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let events = fired.lock().unwrap();
+        saw_utc = events
+            .iter()
+            .any(|e| e.event_name == "cron:utc" && e.hops == 1);
+        saw_offset = events
+            .iter()
+            .any(|e| e.event_name == "cron:offset" && e.hops == 1);
+        if saw_utc && saw_offset {
+            break;
+        }
+    }
+    assert!(saw_utc, "expected UTC cron job to emit WasmEvent");
+    assert!(
+        saw_offset,
+        "expected fixed-offset cron job to emit WasmEvent"
+    );
+
+    // Disposing the plugin fiber must cancel both cron timers so no further ticks fire.
+    fiber.dispose().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let count_after_dispose = fired.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    assert_eq!(
+        fired.lock().unwrap().len(),
+        count_after_dispose,
+        "disposed plugin cron timers must not fire after fiber teardown"
+    );
+
+    scope.dispose();
+}
+
+#[tokio::test]
+async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
+    use cordis_wasm_host::abi::{
+        ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerKind,
+        NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse,
+        ScheduleNamedTimerRequest,
+    };
+
+    let ctx = Context::new();
+    let scope = CancellationScope::new();
+    let timer_svc = Arc::new(timer_rpc_service_with_global_limit(
+        scope.clone(),
+        ctx.clone(),
+        4,
+    ));
+    ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc))
+        .unwrap();
+
+    let fired = Arc::new(Mutex::new(Vec::<WasmEventEnvelope>::new()));
+    let fired_clone = Arc::clone(&fired);
+    let _sub = ctx
+        .events()
+        .on::<WasmEvent, _>(
+            move |env| {
+                fired_clone.lock().unwrap().push(env.clone());
+                Ok::<(), CoreError>(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    let wasm = common::build_service_dispatch_plugin_wasm(SERVICE_TIMER);
+    let loader = WasmPluginLoader::new(WasmResourceLimits {
+        max_active_timers: 2,
+        min_timer_interval_ms: 15,
+        ..WasmResourceLimits::default()
+    })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_events(["named:sync", "named:sync_v2", "named:cron", "named:b"]);
+
+    let compiled_a = loader.compile_bytes("named-plugin-a", &wasm).unwrap();
+    let compiled_b = loader.compile_bytes("named-plugin-b", &wasm).unwrap();
+    let obs_a = WasmPluginObserver::new();
+    let obs_b = WasmPluginObserver::new();
+    let fiber_a = ctx
+        .components()
+        .use_component_with(
+            loader.into_component_with_observer(
+                compiled_a,
+                Inject::from([SERVICE_TIMER]),
+                Some(obs_a.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    let fiber_b = ctx
+        .components()
+        .use_component_with(
+            loader.into_component_with_observer(
+                compiled_b,
+                Inject::from([SERVICE_TIMER]),
+                Some(obs_b.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+    let handle_a = obs_a.latest_handle().unwrap();
+    let handle_b = obs_b.latest_handle().unwrap();
+
+    // Empty name is rejected.
+    let empty_err = handle_a
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: String::new(),
+                kind: NamedTimerKind::Timeout { delay_ms: 50 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:sync".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        empty_err.to_string().contains("must not be empty"),
+        "expected empty name rejection, got: {empty_err}"
+    );
+
+    // Named interval below min_timer_interval_ms (15ms) is rejected.
+    let min_err = handle_a
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "fast".to_owned(),
+                kind: NamedTimerKind::Interval { delay_ms: 5 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:sync".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        min_err.to_string().contains("below minimum allowed"),
+        "expected min interval rejection on named interval, got: {min_err}"
+    );
+
+    // Plugin A schedules 2 named timers (quota 2/2): a 20ms interval "sync" and a cron "nightly".
+    let sync_t1: ScheduleTimerResponse = handle_a
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "sync".to_owned(),
+                kind: NamedTimerKind::Interval { delay_ms: 20 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:sync".to_owned(),
+                payload: encode_postcard(&"v1").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let cron_t: ScheduleTimerResponse = handle_a
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "nightly".to_owned(),
+                kind: NamedTimerKind::Cron {
+                    expression: "0 0 3 * * *".to_owned(),
+                    utc_offset_secs: 28_800,
+                },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:cron".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wait for "sync" to fire at least once, then inspect via get_named and list_named.
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    let info_resp: GetNamedTimerResponse = handle_a
+        .call_event_typed(
+            "get_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let info = info_resp.info.expect("sync timer should exist");
+    assert_eq!(info.name, "sync");
+    assert_eq!(info.timer_id, sync_t1.timer_id);
+    assert_eq!(info.kind, NamedTimerKind::Interval { delay_ms: 20 });
+    assert!(!info.paused);
+    assert!(info.next_run_utc_ms.is_some());
+    assert!(info.run_count >= 1);
+
+    let list_a: ListNamedTimersResponse =
+        handle_a.call_event_typed("list_named", &()).await.unwrap();
+    let names_a: Vec<&str> = list_a.timers.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names_a, vec!["nightly", "sync"]);
+    assert_eq!(list_a.timers[0].timer_id, cron_t.timer_id);
+    assert_eq!(
+        list_a.timers[0].kind,
+        NamedTimerKind::Cron {
+            expression: "0 0 3 * * *".to_owned(),
+            utc_offset_secs: 28_800,
+        }
+    );
+
+    // Pause "sync" and verify ticks stop firing.
+    let paused: PauseNamedTimerResponse = handle_a
+        .call_event_typed(
+            "pause_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(paused.paused);
+    let paused_info: GetNamedTimerResponse = handle_a
+        .call_event_typed(
+            "get_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(paused_info.info.unwrap().paused);
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let count_while_paused = fired
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_name == "named:sync")
+        .count();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        fired
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_name == "named:sync")
+            .count(),
+        count_while_paused,
+        "paused named timer must not fire"
+    );
+
+    // Resume "sync" and verify ticks resume firing.
+    let resumed: ResumeNamedTimerResponse = handle_a
+        .call_event_typed(
+            "resume_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resumed.resumed);
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(
+        fired
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_name == "named:sync")
+            .count()
+            > count_while_paused,
+        "resumed named timer must fire again"
+    );
+
+    // Cross-plugin isolation: Plugin B cannot inspect, pause, resume, or cancel Plugin A's "sync".
+    let b_get: GetNamedTimerResponse = handle_b
+        .call_event_typed(
+            "get_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(b_get.info.is_none());
+
+    let b_pause: PauseNamedTimerResponse = handle_b
+        .call_event_typed(
+            "pause_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!b_pause.paused);
+
+    let b_resume: ResumeNamedTimerResponse = handle_b
+        .call_event_typed(
+            "resume_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!b_resume.resumed);
+
+    let b_cancel: CancelTimerResponse = handle_b
+        .call_event_typed(
+            "cancel_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!b_cancel.cancelled);
+
+    let b_list_empty: ListNamedTimersResponse =
+        handle_b.call_event_typed("list_named", &()).await.unwrap();
+    assert!(b_list_empty.timers.is_empty());
+
+    // Plugin B can register its own "sync" timer without colliding with Plugin A.
+    let b_sync: ScheduleTimerResponse = handle_b
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "sync".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 60_000 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:b".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(b_sync.timer_id > cron_t.timer_id);
+
+    // ConflictPolicy::Reject rejects duplicate name for Plugin A.
+    let dup_err = handle_a
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "sync".to_owned(),
+                kind: NamedTimerKind::Interval { delay_ms: 25 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:sync_v2".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        dup_err.to_string().contains("already exists"),
+        "expected duplicate name rejection, got: {dup_err}"
+    );
+
+    // ConflictPolicy::Replace replaces Plugin A's "sync" even while at 2/2 quota, disposing the old handle.
+    let sync_t2: ScheduleTimerResponse = handle_a
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "sync".to_owned(),
+                kind: NamedTimerKind::Interval { delay_ms: 20 },
+                policy: ConflictPolicy::Replace,
+                event_name: "named:sync_v2".to_owned(),
+                payload: encode_postcard(&"v2").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sync_t2.timer_id > sync_t1.timer_id);
+
+    // Verify old "named:sync" stops firing and new "named:sync_v2" fires, while quota remains 2/2.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let v1_after_replace = fired
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_name == "named:sync")
+        .count();
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert_eq!(
+        fired
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_name == "named:sync")
+            .count(),
+        v1_after_replace,
+        "replaced timer handle must be disposed and never fire again"
+    );
+    assert!(
+        fired
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_name == "named:sync_v2"),
+        "replacement timer must fire"
+    );
+
+    // Per-plugin quota (2/2) still blocks adding a 3rd distinct named timer.
+    let quota_err = handle_a
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "third".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 500 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:sync_v2".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        quota_err.to_string().contains("timer limit exceeded"),
+        "expected per-plugin quota rejection, got: {quota_err}"
+    );
+
+    // Cancelling "nightly" via cancel_named frees a quota slot.
+    let cancel_nightly: CancelTimerResponse = handle_a
+        .call_event_typed(
+            "cancel_named",
+            &NamedTimerRequest {
+                name: "nightly".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cancel_nightly.cancelled);
+
+    // Now Plugin A can schedule a new named timer in the freed slot.
+    let third: ScheduleTimerResponse = handle_a
+        .call_event_typed(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "third".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 80 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:cron".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(third.timer_id > sync_t2.timer_id);
+
+    // Disposing fiber_a cancels both remaining named timers ("sync" and "third") and frees global quota.
+    fiber_a.dispose().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let v2_after_dispose = fired
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_name == "named:sync_v2")
+        .count();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        fired
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_name == "named:sync_v2")
+            .count(),
+        v2_after_dispose,
+        "disposed plugin named interval must not fire"
+    );
+    assert!(
+        !fired
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_name == "named:cron"),
+        "disposed plugin named timeout must not fire"
+    );
+
+    // Plugin B's own "sync" timer is still intact after Plugin A's disposal.
+    let b_get_after: GetNamedTimerResponse = handle_b
+        .call_event_typed(
+            "get_named",
+            &NamedTimerRequest {
+                name: "sync".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_get_after.info.unwrap().timer_id, b_sync.timer_id);
+
+    // Cancelling a named timer by timer_id via "cancel" also removes it from named registry.
+    let cancel_by_id: CancelTimerResponse = handle_b
+        .call_event_typed(
+            "cancel",
+            &CancelTimerRequest {
+                timer_id: b_sync.timer_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cancel_by_id.cancelled);
+    let b_list_final: ListNamedTimersResponse =
+        handle_b.call_event_typed("list_named", &()).await.unwrap();
+    assert!(b_list_final.timers.is_empty());
+
+    // Disposing the CancellationScope rejects subsequent schedule_cron / schedule_named calls.
+    scope.dispose();
+    let disposed_err = handle_b
+        .call_event_typed::<_, ScheduleTimerResponse>(
+            "schedule_named",
+            &ScheduleNamedTimerRequest {
+                name: "after-dispose".to_owned(),
+                kind: NamedTimerKind::Timeout { delay_ms: 50 },
+                policy: ConflictPolicy::Reject,
+                event_name: "named:b".to_owned(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        disposed_err
+            .to_string()
+            .contains("timer scope has been disposed"),
+        "expected disposed scope error, got: {disposed_err}"
+    );
+
+    fiber_b.dispose().await.unwrap();
+}
