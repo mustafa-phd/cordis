@@ -308,3 +308,147 @@ fn manifest_profile_and_init_fuel_clamp_downward_and_affect_signing_payload() {
         manifest_signing_payload(&wasm_digest, &key_id, &mutated_init_fuel)
     );
 }
+
+#[test]
+fn clamp_to_uses_effective_init_fuel_for_host_fallback_and_tighter_manifest() {
+    // 1. Host with init_fuel: None and initial_fuel: Some(5_000_000) must clamp both
+    //    profile: polyglot and an explicit limits.init_fuel override down to Some(5_000_000).
+    let host_fallback_limits = WasmResourceLimits {
+        init_fuel: None,
+        initial_fuel: Some(5_000_000),
+        ..WasmResourceLimits::default()
+    };
+    let host_loader = WasmPluginLoader::new(host_fallback_limits.clone()).unwrap();
+
+    let polyglot_manifest =
+        WasmPluginManifest::new("polyglot-bypass").with_profile(WasmResourceProfile::Polyglot);
+    let clamped_polyglot = host_loader
+        .resolve_manifest_limits(&polyglot_manifest)
+        .unwrap();
+    assert_eq!(clamped_polyglot.init_fuel, Some(5_000_000));
+    assert_eq!(clamped_polyglot.effective_init_fuel(), Some(5_000_000));
+    assert_eq!(clamped_polyglot.initial_fuel, Some(5_000_000));
+
+    let mut explicit_override_manifest = WasmPluginManifest::new("explicit-init-fuel-bypass");
+    explicit_override_manifest.limits = Some(WasmManifestLimits {
+        init_fuel: Some(50_000_000),
+        ..WasmManifestLimits::default()
+    });
+    let clamped_override = host_loader
+        .resolve_manifest_limits(&explicit_override_manifest)
+        .unwrap();
+    assert_eq!(clamped_override.init_fuel, Some(5_000_000));
+    assert_eq!(clamped_override.effective_init_fuel(), Some(5_000_000));
+    assert_eq!(clamped_override.initial_fuel, Some(5_000_000));
+
+    // When manifest leaves both init_fuel and initial_fuel as None, clamping against the host
+    // fallback ceiling yields Some(5_000_000).
+    let unbounded_manifest = WasmResourceLimits {
+        init_fuel: None,
+        initial_fuel: None,
+        ..WasmResourceLimits::default()
+    };
+    let clamped_unbounded = unbounded_manifest.clamp_to(&host_fallback_limits);
+    assert_eq!(clamped_unbounded.init_fuel, Some(5_000_000));
+    assert_eq!(clamped_unbounded.effective_init_fuel(), Some(5_000_000));
+
+    // 2. Manifest with init_fuel: None and tighter initial_fuel: Some(5_000_000) must stay at
+    //    Some(5_000_000) under a host with init_fuel: Some(10_000_000), rather than inflating.
+    let tighter_manifest_limits = WasmResourceLimits {
+        init_fuel: None,
+        initial_fuel: Some(5_000_000),
+        ..WasmResourceLimits::default()
+    };
+    let host_explicit_limits = WasmResourceLimits {
+        init_fuel: Some(10_000_000),
+        ..WasmResourceLimits::default()
+    };
+    let clamped_tighter = tighter_manifest_limits.clamp_to(&host_explicit_limits);
+    assert_eq!(clamped_tighter.init_fuel, Some(5_000_000));
+    assert_eq!(clamped_tighter.effective_init_fuel(), Some(5_000_000));
+    assert_eq!(clamped_tighter.initial_fuel, Some(5_000_000));
+
+    // 3. When both host and manifest leave init_fuel and initial_fuel as None, init_fuel stays None.
+    let unbounded_host = WasmResourceLimits {
+        init_fuel: None,
+        initial_fuel: None,
+        ..WasmResourceLimits::default()
+    };
+    let clamped_both_none = unbounded_manifest.clamp_to(&unbounded_host);
+    assert_eq!(clamped_both_none.init_fuel, None);
+    assert_eq!(clamped_both_none.effective_init_fuel(), None);
+}
+
+#[tokio::test]
+async fn heavy_init_component_traps_on_clamped_host_fallback_init_fuel() {
+    let wasm = build_heavy_init_and_looping_event_wasm(20_000);
+    let host_limits = WasmResourceLimits {
+        init_fuel: None,
+        initial_fuel: Some(5_000),
+        epoch_deadline: None,
+        epoch_tick_interval: None,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(host_limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    // Case A: Manifest requests Polyglot profile (500M init_fuel) on a host capped via initial_fuel fallback.
+    let polyglot_manifest = WasmPluginManifest::new("heavy-init-polyglot-attempt")
+        .with_profile(WasmResourceProfile::Polyglot);
+    let compiled_polyglot = loader
+        .compile_bytes("heavy-init-polyglot-attempt", &wasm)
+        .unwrap();
+    let comp_polyglot = loader
+        .into_component_with_manifest(compiled_polyglot, &polyglot_manifest, None)
+        .unwrap();
+    let ctx_polyglot = Context::new();
+    let fiber_polyglot = ctx_polyglot
+        .components()
+        .use_component_with(
+            comp_polyglot,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    match fiber_polyglot.settle().await {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.contains("out of fuel") && reason.contains("5000"),
+                "expected Polyglot manifest init to trap with OutOfFuel(5000), got: {reason}"
+            );
+        }
+        other => panic!("expected Failed snapshot for Polyglot manifest, got: {other:?}"),
+    }
+
+    // Case B: Manifest requests explicit limits.init_fuel exceeding the host's initial_fuel fallback.
+    let mut override_manifest = WasmPluginManifest::new("heavy-init-override-attempt");
+    override_manifest.limits = Some(WasmManifestLimits {
+        init_fuel: Some(500_000),
+        ..WasmManifestLimits::default()
+    });
+    let compiled_override = loader
+        .compile_bytes("heavy-init-override-attempt", &wasm)
+        .unwrap();
+    let comp_override = loader
+        .into_component_with_manifest(compiled_override, &override_manifest, None)
+        .unwrap();
+    let ctx_override = Context::new();
+    let fiber_override = ctx_override
+        .components()
+        .use_component_with(
+            comp_override,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    match fiber_override.settle().await {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.contains("out of fuel") && reason.contains("5000"),
+                "expected explicit init_fuel override to trap with OutOfFuel(5000), got: {reason}"
+            );
+        }
+        other => panic!("expected Failed snapshot for init_fuel override, got: {other:?}"),
+    }
+}

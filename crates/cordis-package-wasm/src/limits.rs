@@ -436,7 +436,10 @@ impl WasmResourceLimits {
             max_instances: self.max_instances.min(ceiling.max_instances),
             max_tables: self.max_tables.min(ceiling.max_tables),
             max_memories: self.max_memories.min(ceiling.max_memories),
-            init_fuel: clamp_optional_budget(self.init_fuel, ceiling.init_fuel),
+            init_fuel: clamp_optional_budget(
+                self.effective_init_fuel(),
+                ceiling.effective_init_fuel(),
+            ),
             initial_fuel: clamp_optional_budget(self.initial_fuel, ceiling.initial_fuel),
             dispose_fuel: clamp_optional_budget(self.dispose_fuel, ceiling.dispose_fuel),
             epoch_deadline: clamp_optional_budget(self.epoch_deadline, ceiling.epoch_deadline),
