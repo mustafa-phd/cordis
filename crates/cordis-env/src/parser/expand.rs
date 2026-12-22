@@ -144,6 +144,14 @@ impl ExpandContext<'_> {
             bucket.clear();
         }
     }
+
+    fn drain_tainted_bucket(&mut self, depth: usize) {
+        if depth < MAX_EXPANSION_DEPTH {
+            for stale_key in self.tainted_buckets[depth].drain(..) {
+                self.tainted_memo.remove(&stale_key);
+            }
+        }
+    }
 }
 
 /// Expands variable references in `parsed` entries against `process_env` and
@@ -393,14 +401,17 @@ fn resolve_braced_expr(
                 cursor: brace.cursor,
                 base_offset: brace.base_offset + fallback_start,
             };
-            expand_value_into(
+            let fallback_depth = depth + 1;
+            let capped = expand_value_into(
                 fallback_raw,
                 out,
                 ctx,
                 taint,
                 Some(fallback_brace),
-                depth + 1,
-            )
+                fallback_depth,
+            );
+            ctx.drain_tainted_bucket(fallback_depth);
+            capped
         } else {
             false
         }
@@ -460,9 +471,7 @@ fn expand_if_needed<'a>(
     let mut child_taint = Taint::default();
     expand_value_into(raw, &mut out, ctx, &mut child_taint, None, frame_depth);
 
-    for stale_key in ctx.tainted_buckets[frame_depth].drain(..) {
-        ctx.tainted_memo.remove(&stale_key);
-    }
+    ctx.drain_tainted_bucket(frame_depth);
 
     if child_taint.is_tainted() {
         let self_bit = 1u64 << frame_depth;
