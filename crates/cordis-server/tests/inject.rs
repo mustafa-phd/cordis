@@ -656,3 +656,295 @@ async fn inject_matched_request_propagates_to_error_event_panic_fallback_timeout
 
     ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn inject_extractor_errors_expose_structured_json_query_and_route_param_details() {
+    use cordis_server::error::MAX_ERROR_REASON_BYTES;
+    use cordis_server::{RouteSchema, SchemaType};
+    use sonic_rs::JsonValueTrait;
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct ItemBody {
+        id: u64,
+        name: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct SearchQuery {
+        page: u32,
+        active: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    #[allow(dead_code)]
+    enum OutputFormat {
+        Json,
+        Text,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct ExportParams {
+        id: u64,
+        format: OutputFormat,
+    }
+
+    // Custom FromStr whose error type deliberately does NOT implement Display or Debug.
+    struct NonDisplayErr;
+    struct CustomToken;
+    impl std::str::FromStr for CustomToken {
+        type Err = NonDisplayErr;
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            if s.starts_with("tok_") {
+                Ok(Self)
+            } else {
+                Err(NonDisplayErr)
+            }
+        }
+    }
+
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+
+    server
+        .post(
+            &ctx,
+            "/json-value",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let _ = req.json_value().await?;
+                    Ok(Some(HttpResponseData::text(200, "ok")))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    server
+        .post(
+            &ctx,
+            "/json-typed",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let item: ItemBody = req.json().await?;
+                    Ok(Some(HttpResponseData::text(200, item.name)))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let compiled_schema = Arc::new(
+        RouteSchema::new()
+            .with_body(SchemaType::object().with_additional_properties(true))
+            .compile(),
+    );
+    let schema_for_route = Arc::clone(&compiled_schema);
+    server
+        .post(
+            &ctx,
+            "/json-schema",
+            Arc::new(move |req, _res, _next| {
+                let schema = Arc::clone(&schema_for_route);
+                Box::pin(async move {
+                    let item: ItemBody = req.json_validated_schema(&schema).await?;
+                    Ok(Some(HttpResponseData::text(200, item.name)))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/search",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let q: SearchQuery = req.query_as()?;
+                    Ok(Some(HttpResponseData::text(200, format!("{}", q.page))))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/export/:id/:format{/:token}",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let _id = req.param_as::<u64>("id")?;
+                    let _tok = req.params().parse_opt::<CustomToken>("token")?;
+                    let _parsed: ExportParams = req.params_as()?;
+                    Ok(Some(HttpResponseData::text(200, "ok")))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/missing-param",
+            Arc::new(|req, _res, _next| {
+                Box::pin(async move {
+                    let _id = req.param_as::<u64>("id")?;
+                    Ok(Some(HttpResponseData::text(200, "ok")))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // 1. JSON syntax error (json_value & json) -> kind = "syntax", preserves line/column.
+    for path in ["/json-value", "/json-typed"] {
+        let resp = server
+            .inject(
+                InjectRequest::post(path)
+                    .header("content-type", "application/json")
+                    .body(b"{\"id\": }".to_vec()),
+            )
+            .await;
+        assert_eq!(resp.status(), 400);
+        let json: sonic_rs::Value = sonic_rs::from_slice(resp.body()).expect("valid error json");
+        assert_eq!(json["status"], 400);
+        assert_eq!(json["message"], "Invalid JSON body");
+        assert_eq!(json["code"], "INVALID_JSON");
+        assert_eq!(json["details"]["kind"], "syntax");
+        let reason = json["details"]["reason"].as_str().expect("reason string");
+        assert!(
+            reason.contains("line 1") && reason.contains("column"),
+            "expected line/column in syntax reason for {path}, got: {reason}"
+        );
+    }
+
+    // 2. JSON type mismatch & missing field (json & json_validated_schema) -> kind = "data".
+    for path in ["/json-typed", "/json-schema"] {
+        let resp = server
+            .inject(
+                InjectRequest::post(path)
+                    .header("content-type", "application/json")
+                    .body(br#"{"id":"not-a-number","name":"cordis"}"#.to_vec()),
+            )
+            .await;
+        assert_eq!(resp.status(), 400);
+        let json: sonic_rs::Value = sonic_rs::from_slice(resp.body()).expect("valid error json");
+        assert_eq!(json["status"], 400);
+        assert_eq!(json["message"], "Invalid JSON body");
+        assert_eq!(json["code"], "INVALID_JSON");
+        assert_eq!(json["details"]["kind"], "data");
+        let reason = json["details"]["reason"].as_str().expect("reason string");
+        assert!(
+            reason.contains("u64") || reason.contains("invalid type"),
+            "expected type mismatch reason for {path}, got: {reason}"
+        );
+    }
+
+    // 3. Long malformed JSON string value -> capped reason length.
+    let huge_str = "z".repeat(1024);
+    let huge_json = format!(r#"{{"id":"{huge_str}","name":"cordis"}}"#);
+    let capped_json_resp = server
+        .inject(
+            InjectRequest::post("/json-typed")
+                .header("content-type", "application/json")
+                .body(huge_json.into_bytes()),
+        )
+        .await;
+    assert_eq!(capped_json_resp.status(), 400);
+    let capped_json: sonic_rs::Value =
+        sonic_rs::from_slice(capped_json_resp.body()).expect("valid error json");
+    assert_eq!(capped_json["details"]["kind"], "data");
+    let capped_reason = capped_json["details"]["reason"]
+        .as_str()
+        .expect("reason string");
+    assert!(capped_reason.len() <= MAX_ERROR_REASON_BYTES);
+    assert!(
+        capped_reason.ends_with("..."),
+        "expected truncated ellipsis, got: {capped_reason}"
+    );
+
+    // 4. Malformed query string -> 400 INVALID_QUERY with kind = "data" and reason.
+    let bad_query = server
+        .inject(InjectRequest::get("/search?page=abc&active=true"))
+        .await;
+    assert_eq!(bad_query.status(), 400);
+    let bad_query_json: sonic_rs::Value =
+        sonic_rs::from_slice(bad_query.body()).expect("valid error json");
+    assert_eq!(bad_query_json["status"], 400);
+    assert_eq!(bad_query_json["message"], "Invalid query parameters");
+    assert_eq!(bad_query_json["code"], "INVALID_QUERY");
+    assert_eq!(bad_query_json["details"]["kind"], "data");
+    let query_reason = bad_query_json["details"]["reason"]
+        .as_str()
+        .expect("reason string");
+    assert!(
+        !query_reason.is_empty(),
+        "expected non-empty query reason, got empty string"
+    );
+
+    // 5. RouteParams::parse invalid value -> kind = "parse", param = "id".
+    let bad_param = server
+        .inject(InjectRequest::get("/export/notnum/json"))
+        .await;
+    assert_eq!(bad_param.status(), 400);
+    let bad_param_json: sonic_rs::Value =
+        sonic_rs::from_slice(bad_param.body()).expect("valid error json");
+    assert_eq!(bad_param_json["code"], "INVALID_PARAMS");
+    assert_eq!(bad_param_json["details"]["kind"], "parse");
+    assert_eq!(bad_param_json["details"]["param"], "id");
+    assert!(
+        bad_param_json["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("u64")
+    );
+
+    // 6. RouteParams::parse_opt with non-Display FromStr::Err -> kind = "parse", param = "token".
+    let bad_custom = server
+        .inject(InjectRequest::get("/export/42/json/badtoken"))
+        .await;
+    assert_eq!(bad_custom.status(), 400);
+    let bad_custom_json: sonic_rs::Value =
+        sonic_rs::from_slice(bad_custom.body()).expect("valid error json");
+    assert_eq!(bad_custom_json["code"], "INVALID_PARAMS");
+    assert_eq!(bad_custom_json["details"]["kind"], "parse");
+    assert_eq!(bad_custom_json["details"]["param"], "token");
+    assert!(
+        !bad_custom_json["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. RouteParams::deserialize invalid enum -> kind = "data", param = "format", reason mentions variant.
+    let bad_enum = server.inject(InjectRequest::get("/export/42/xml")).await;
+    assert_eq!(bad_enum.status(), 400);
+    let bad_enum_json: sonic_rs::Value =
+        sonic_rs::from_slice(bad_enum.body()).expect("valid error json");
+    assert_eq!(bad_enum_json["code"], "INVALID_PARAMS");
+    assert_eq!(bad_enum_json["details"]["kind"], "data");
+    assert_eq!(bad_enum_json["details"]["param"], "format");
+    assert!(
+        bad_enum_json["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("xml")
+    );
+
+    // 8. RouteParams::parse missing parameter -> kind = "missing", param = "id".
+    let missing = server.inject(InjectRequest::get("/missing-param")).await;
+    assert_eq!(missing.status(), 400);
+    let missing_json: sonic_rs::Value =
+        sonic_rs::from_slice(missing.body()).expect("valid error json");
+    assert_eq!(missing_json["code"], "INVALID_PARAMS");
+    assert_eq!(missing_json["details"]["kind"], "missing");
+    assert_eq!(missing_json["details"]["param"], "id");
+
+    ctx.fiber().dispose().await.unwrap();
+}

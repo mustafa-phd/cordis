@@ -404,8 +404,12 @@ impl Request {
     /// Deserializes the URL query string directly into `T` in a single linear pass
     /// without intermediate JSON DOM allocation, returning `400 INVALID_QUERY` on failure.
     pub fn query_as<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
-        super::form::from_form_str(self.raw_query())
-            .map_err(|_| ServerError::Http(HttpError::invalid_query()))
+        super::form::from_form_str(self.raw_query()).map_err(|err| {
+            ServerError::Http(HttpError::invalid_query_with_details(
+                "data",
+                err.to_string(),
+            ))
+        })
     }
 
     /// Parsed query parameters (lazily parsed on first access).
@@ -907,13 +911,17 @@ impl Request {
     /// [`BodyLimit`] and returning `400 INVALID_JSON` on malformed, empty, or non-UTF-8 JSON.
     pub async fn json_value(&self) -> Result<crate::http_util::JsonValue, ServerError> {
         let bytes = self.take_bytes_shared().await?;
-        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
+        crate::http_util::from_json_slice_detailed(&bytes).map_err(|err| {
+            HttpError::invalid_json_with_details(err.kind.as_str(), &err.reason).into()
+        })
     }
 
     /// Reads and deserializes the request body as JSON into `T`, returning `400 INVALID_JSON` on failure.
     pub async fn json<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
         let bytes = self.take_bytes_shared().await?;
-        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
+        crate::http_util::from_json_slice_detailed(&bytes).map_err(|err| {
+            HttpError::invalid_json_with_details(err.kind.as_str(), &err.reason).into()
+        })
     }
 
     /// Parses the request body as JSON (`400 INVALID_JSON` on syntax error) and validates it
@@ -935,7 +943,9 @@ impl Request {
     ) -> Result<T, ServerError> {
         let bytes = self.take_bytes_shared().await?;
         schema.validate_body_bytes(&bytes)?;
-        crate::http_util::from_json_slice(&bytes).map_err(|_| HttpError::invalid_json().into())
+        crate::http_util::from_json_slice_detailed(&bytes).map_err(|err| {
+            HttpError::invalid_json_with_details(err.kind.as_str(), &err.reason).into()
+        })
     }
 
     /// Validates that the `Content-Type` header is `application/x-www-form-urlencoded`
@@ -965,8 +975,10 @@ impl Request {
     /// `400 INVALID_FORM` on malformed UTF-8 or deserialization errors.
     pub async fn form<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
         let bytes = self.read_form_bytes().await?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| HttpError::invalid_form())?;
-        super::form::from_form_str(text).map_err(|_| HttpError::invalid_form().into())
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|err| HttpError::invalid_form_with_details("utf8", err.to_string()))?;
+        super::form::from_form_str(text)
+            .map_err(|err| HttpError::invalid_form_with_details("data", err.to_string()).into())
     }
 
     /// Reads and parses an `application/x-www-form-urlencoded` request body into ordered
@@ -976,7 +988,8 @@ impl Request {
     /// enforces [`BodyLimit`] (`413 PAYLOAD_TOO_LARGE`), and returns `400 INVALID_FORM` on invalid UTF-8.
     pub async fn form_pairs(&self) -> Result<Vec<(String, String)>, ServerError> {
         let bytes = self.read_form_bytes().await?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| HttpError::invalid_form())?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|err| HttpError::invalid_form_with_details("utf8", err.to_string()))?;
         Ok(super::form::parse_form_pairs(text))
     }
 
@@ -987,7 +1000,8 @@ impl Request {
     /// enforces [`BodyLimit`] (`413 PAYLOAD_TOO_LARGE`), and returns `400 INVALID_FORM` on invalid UTF-8.
     pub async fn form_map(&self) -> Result<HashMap<String, String>, ServerError> {
         let bytes = self.read_form_bytes().await?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| HttpError::invalid_form())?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|err| HttpError::invalid_form_with_details("utf8", err.to_string()))?;
         Ok(super::form::parse_form_map(text))
     }
 

@@ -1,10 +1,72 @@
 //! Typed HTTP and server errors matching `packages/server/core/src/error.ts`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use cordis_core::{CoreError, ValidationError};
 
 use crate::protocol::{ErrorEnvelope, RouteOptionValue};
+
+/// Maximum UTF-8 byte length for sanitized parser error reasons attached to [`HttpError::details`].
+pub const MAX_ERROR_REASON_BYTES: usize = 256;
+
+/// Sanitizes and caps a parser error reason so control characters are normalized and large
+/// malformed payloads are never echoed back to clients verbatim.
+pub(crate) fn sanitize_error_reason(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len().min(MAX_ERROR_REASON_BYTES));
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in reason.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        let needed = ch.len_utf8() + usize::from(pending_space);
+        if out.len() + needed > MAX_ERROR_REASON_BYTES {
+            truncated = true;
+            break;
+        }
+
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+
+    if truncated {
+        let max_prefix = MAX_ERROR_REASON_BYTES.saturating_sub(3);
+        while out.len() > max_prefix {
+            out.pop();
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push_str("...");
+    }
+
+    out
+}
+
+fn parser_details(kind: impl Into<String>, reason: &str, param: Option<&str>) -> RouteOptionValue {
+    let mut map = BTreeMap::new();
+    map.insert("kind".to_owned(), RouteOptionValue::String(kind.into()));
+    map.insert(
+        "reason".to_owned(),
+        RouteOptionValue::String(sanitize_error_reason(reason)),
+    );
+    if let Some(name) = param {
+        map.insert(
+            "param".to_owned(),
+            RouteOptionValue::String(name.to_owned()),
+        );
+    }
+    RouteOptionValue::Map(map)
+}
 
 /// Returns the default HTTP reason phrase for `status`, matching `@cordisjs/server`.
 pub fn default_status_message(status: u16) -> &'static str {
@@ -76,9 +138,19 @@ impl HttpError {
         Self::new(400, Some("Invalid JSON body")).with_code("INVALID_JSON")
     }
 
+    /// Creates a `400 Invalid JSON body` error with code `INVALID_JSON` and structured parser details.
+    pub fn invalid_json_with_details(kind: impl Into<String>, reason: impl AsRef<str>) -> Self {
+        Self::invalid_json().with_details(parser_details(kind, reason.as_ref(), None))
+    }
+
     /// Creates a `400 Invalid form body` error with code `INVALID_FORM`.
     pub fn invalid_form() -> Self {
         Self::new(400, Some("Invalid form body")).with_code("INVALID_FORM")
+    }
+
+    /// Creates a `400 Invalid form body` error with code `INVALID_FORM` and structured parser details.
+    pub fn invalid_form_with_details(kind: impl Into<String>, reason: impl AsRef<str>) -> Self {
+        Self::invalid_form().with_details(parser_details(kind, reason.as_ref(), None))
     }
 
     /// Creates a `400 Invalid query parameters` error with code `INVALID_QUERY`.
@@ -86,9 +158,23 @@ impl HttpError {
         Self::new(400, Some("Invalid query parameters")).with_code("INVALID_QUERY")
     }
 
+    /// Creates a `400 Invalid query parameters` error with code `INVALID_QUERY` and structured parser details.
+    pub fn invalid_query_with_details(kind: impl Into<String>, reason: impl AsRef<str>) -> Self {
+        Self::invalid_query().with_details(parser_details(kind, reason.as_ref(), None))
+    }
+
     /// Creates a `400 Invalid route parameters` error with code `INVALID_PARAMS`.
     pub fn invalid_params() -> Self {
         Self::new(400, Some("Invalid route parameters")).with_code("INVALID_PARAMS")
+    }
+
+    /// Creates a `400 Invalid route parameters` error with code `INVALID_PARAMS` and structured parser details.
+    pub fn invalid_params_with_details(
+        kind: impl Into<String>,
+        reason: impl AsRef<str>,
+        param: Option<&str>,
+    ) -> Self {
+        Self::invalid_params().with_details(parser_details(kind, reason.as_ref(), param))
     }
 
     /// Creates a `415 Unsupported Media Type` error with code `UNSUPPORTED_MEDIA_TYPE`.

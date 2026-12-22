@@ -37,11 +37,23 @@ impl RouteParams {
     /// Parses a required named route parameter using [`FromStr`],
     /// returning `400 INVALID_PARAMS` if the parameter is missing or fails to parse.
     pub fn parse<T: FromStr>(&self, name: &str) -> Result<T, ServerError> {
-        let raw = self
-            .get(name)
-            .ok_or_else(|| ServerError::Http(HttpError::invalid_params()))?;
-        raw.parse::<T>()
-            .map_err(|_| ServerError::Http(HttpError::invalid_params()))
+        let raw = self.get(name).ok_or_else(|| {
+            ServerError::Http(HttpError::invalid_params_with_details(
+                "missing",
+                format!("missing required route parameter `{name}`"),
+                Some(name),
+            ))
+        })?;
+        raw.parse::<T>().map_err(|_| {
+            ServerError::Http(HttpError::invalid_params_with_details(
+                "parse",
+                format!(
+                    "failed to parse route parameter `{name}` as `{}`",
+                    std::any::type_name::<T>()
+                ),
+                Some(name),
+            ))
+        })
     }
 
     /// Parses an optional named route parameter using [`FromStr`].
@@ -52,9 +64,16 @@ impl RouteParams {
         let Some(raw) = self.get(name) else {
             return Ok(None);
         };
-        raw.parse::<T>()
-            .map(Some)
-            .map_err(|_| ServerError::Http(HttpError::invalid_params()))
+        raw.parse::<T>().map(Some).map_err(|_| {
+            ServerError::Http(HttpError::invalid_params_with_details(
+                "parse",
+                format!(
+                    "failed to parse route parameter `{name}` as `{}`",
+                    std::any::type_name::<T>()
+                ),
+                Some(name),
+            ))
+        })
     }
 
     /// Deserializes all matched route parameters directly into `T` without intermediate
@@ -63,23 +82,43 @@ impl RouteParams {
     /// Route captures are already decoded with `decodeURIComponent` during matching, so values
     /// are read verbatim without re-decoding `%XX` escapes or converting `+` to spaces.
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, ServerError> {
-        T::deserialize(ParamsDeserializer { named: &self.named })
-            .map_err(|_| ServerError::Http(HttpError::invalid_params()))
+        T::deserialize(ParamsDeserializer { named: &self.named }).map_err(|err| {
+            ServerError::Http(HttpError::invalid_params_with_details(
+                "data",
+                &err.message,
+                err.param.as_deref(),
+            ))
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParamsDeError(String);
+struct ParamsDeError {
+    message: String,
+    param: Option<String>,
+}
 
 impl ParamsDeError {
     fn new(msg: impl Into<String>) -> Self {
-        Self(msg.into())
+        Self {
+            message: msg.into(),
+            param: None,
+        }
+    }
+
+    fn with_param(mut self, param: Option<&str>) -> Self {
+        if self.param.is_none()
+            && let Some(name) = param
+        {
+            self.param = Some(name.to_owned());
+        }
+        self
     }
 }
 
 impl fmt::Display for ParamsDeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -87,7 +126,7 @@ impl std::error::Error for ParamsDeError {}
 
 impl de::Error for ParamsDeError {
     fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self(msg.to_string())
+        Self::new(msg.to_string())
     }
 }
 
@@ -117,6 +156,7 @@ impl<'de> Deserializer<'de> for ParamsDeserializer<'de> {
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         visitor.visit_map(ParamsMapAccess {
             iter: self.named.iter(),
+            next_key: None,
             next_value: None,
         })
     }
@@ -226,6 +266,7 @@ impl<'de> Deserializer<'de> for ParamsDeserializer<'de> {
 
 struct ParamsMapAccess<'de> {
     iter: btree_map::Iter<'de, String, String>,
+    next_key: Option<&'de str>,
     next_value: Option<&'de str>,
 }
 
@@ -239,6 +280,7 @@ impl<'de> MapAccess<'de> for ParamsMapAccess<'de> {
         let Some((key, value)) = self.iter.next() else {
             return Ok(None);
         };
+        self.next_key = Some(key.as_str());
         self.next_value = Some(value.as_str());
         seed.deserialize(ParamValueDeserializer {
             value: key.as_str(),
@@ -250,11 +292,13 @@ impl<'de> MapAccess<'de> for ParamsMapAccess<'de> {
         &mut self,
         seed: V,
     ) -> Result<V::Value, Self::Error> {
+        let key = self.next_key.take();
         let value = self
             .next_value
             .take()
             .ok_or_else(|| ParamsDeError::new("missing route parameter value for key"))?;
         seed.deserialize(ParamValueDeserializer { value })
+            .map_err(|err| err.with_param(key))
     }
 
     fn size_hint(&self) -> Option<usize> {

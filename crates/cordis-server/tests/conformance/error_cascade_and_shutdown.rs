@@ -124,13 +124,16 @@ async fn http_error_json_parse_errors_logging_and_server_error_cascade() {
     )
     .await;
     assert_eq!(r.status, 400);
-    assert_eq!(
-        r.json(),
-        sonic_rs::json!({
-            "status": 400,
-            "message": "Invalid JSON body",
-            "code": "INVALID_JSON",
-        })
+    let r_json = r.json();
+    assert_eq!(r_json["status"], 400);
+    assert_eq!(r_json["message"], "Invalid JSON body");
+    assert_eq!(r_json["code"], "INVALID_JSON");
+    assert_eq!(r_json["details"]["kind"], "syntax");
+    let r_reason = r_json["details"]["reason"].as_str().expect("reason string");
+    assert!(!r_reason.is_empty());
+    assert!(
+        r_reason.contains("line 1") && r_reason.contains("column 2"),
+        "expected line/column in reason, got: {r_reason}"
     );
     let r_empty = http_request(
         p,
