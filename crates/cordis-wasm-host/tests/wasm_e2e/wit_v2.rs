@@ -201,7 +201,7 @@ async fn dual_world_0_1_0_and_0_2_0_coexist_on_single_loader_with_typed_config_f
     assert_eq!(log_res, b"logged");
     assert_eq!(
         logs.lock().unwrap().as_slice(),
-        &["e2e_v2:hello-typed-logger"]
+        &["e2e-v2:hello-typed-logger"]
     );
 
     // 4. Verify typed `env.get` + `env.list-keys` with allowlist enforcement.

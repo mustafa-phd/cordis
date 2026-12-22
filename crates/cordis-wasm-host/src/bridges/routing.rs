@@ -6,9 +6,6 @@ use std::sync::Arc;
 pub(super) type MethodFn =
     Arc<dyn Fn(Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>;
 
-pub(super) type SyncMethodFn =
-    Arc<dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static>;
-
 #[cfg(any(feature = "http-bridge", feature = "ssr-bridge"))]
 pub(super) type ContextMethodFn = Arc<
     dyn Fn(Arc<WasmRpcCallerContext>, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>>
@@ -39,19 +36,6 @@ pub(super) fn build_routed_service(
         match routes.get(method) {
             Some(func) => WasmRpcOutput::Future(func(payload)),
             None => WasmRpcOutput::Ready(Err(unknown_method_error(service_name, method))),
-        }
-    })
-}
-
-pub(super) fn build_sync_routed_service(
-    service_name: &'static str,
-    routes: HashMap<&'static str, SyncMethodFn>,
-) -> WasmRpcService {
-    let routes = Arc::new(routes);
-    WasmRpcService::new_sync(service_name, move |method, payload| {
-        match routes.get(method) {
-            Some(func) => func(payload),
-            None => Err(unknown_method_error(service_name, method)),
         }
     })
 }

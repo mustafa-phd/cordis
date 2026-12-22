@@ -1,11 +1,44 @@
-use super::routing::{
-    SyncContextMethodFn, SyncMethodFn, build_sync_context_routed_service, build_sync_routed_service,
-};
+use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{LogRpcLevel, LogRpcRequest, SERVICE_LOGGER, decode_postcard, encode_postcard};
-use crate::host::WasmRpcService;
+use crate::host::{WasmRpcCallerContext, WasmRpcService};
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+fn attribute_log_entry(caller: &WasmRpcCallerContext, mut entry: LogRpcRequest) -> LogRpcRequest {
+    if !caller.is_host()
+        && let Some(plugin_name) = caller.plugin_name()
+    {
+        let guest_target = std::mem::replace(&mut entry.target, plugin_name.to_owned());
+        entry
+            .fields
+            .retain(|(k, _)| k != "plugin" && k != "guest_target");
+        if !guest_target.is_empty() {
+            entry.fields.push(("guest_target".to_owned(), guest_target));
+        }
+        entry
+            .fields
+            .push(("plugin".to_owned(), plugin_name.to_owned()));
+    }
+    entry
+}
+
+fn build_logger_rpc_service<F>(handler: F) -> WasmRpcService
+where
+    F: Fn(LogRpcRequest) + Send + Sync + 'static,
+{
+    let handler = Arc::new(handler);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(1);
+    routes.insert(
+        "log",
+        Arc::new(move |caller, payload| {
+            let entry: LogRpcRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
+            handler(attribute_log_entry(caller, entry));
+            encode_postcard(&()).map_err(|err| err.to_string())
+        }),
+    );
+    build_sync_context_routed_service(SERVICE_LOGGER, routes)
+}
 
 /// Creates a pre-wired `logger` [`WasmRpcService`] bridge forwarding structured log entries
 /// into [`cordis_logger::LoggerService`].
@@ -17,55 +50,36 @@ use std::sync::Arc;
 /// Supported methods:
 /// - `"log"`: [`LogRpcRequest`] -> `()`
 pub fn logger_rpc_service(logger: Arc<LoggerService>) -> WasmRpcService {
-    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(1);
-    routes.insert(
-        "log",
-        Arc::new(move |caller, payload| {
-            let entry: LogRpcRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
-            let (kind, level) = match entry.level {
-                LogRpcLevel::Error => (LoggerType::Error, LoggerLevel::Error.as_u8()),
-                LogRpcLevel::Warn => (LoggerType::Warn, LoggerLevel::Warn.as_u8()),
-                LogRpcLevel::Info => (LoggerType::Info, LoggerLevel::Info.as_u8()),
-                LogRpcLevel::Debug => (LoggerType::Debug, LoggerLevel::Debug.as_u8()),
-            };
-            let mut bindings: BTreeMap<String, LogValue> = entry
-                .fields
-                .into_iter()
-                .map(|(k, v)| (k, LogValue::String(v)))
-                .collect();
-            let target = if !caller.is_host()
-                && let Some(plugin_name) = caller.plugin_name()
-            {
-                if !entry.target.is_empty() {
-                    bindings.insert(
-                        "guest_target".to_owned(),
-                        LogValue::String(entry.target.clone()),
-                    );
-                }
-                bindings.insert(
-                    "plugin".to_owned(),
-                    LogValue::String(plugin_name.to_owned()),
-                );
-                plugin_name
-            } else {
-                &entry.target
-            };
-            logger.log_with_bindings(
-                kind,
-                level,
-                vec![LogValue::String(entry.message)],
-                target,
-                None,
-                None,
-                &bindings,
-            );
-            encode_postcard(&()).map_err(|err| err.to_string())
-        }),
-    );
-    build_sync_context_routed_service(SERVICE_LOGGER, routes)
+    build_logger_rpc_service(move |entry| {
+        let (kind, level) = match entry.level {
+            LogRpcLevel::Error => (LoggerType::Error, LoggerLevel::Error.as_u8()),
+            LogRpcLevel::Warn => (LoggerType::Warn, LoggerLevel::Warn.as_u8()),
+            LogRpcLevel::Info => (LoggerType::Info, LoggerLevel::Info.as_u8()),
+            LogRpcLevel::Debug => (LoggerType::Debug, LoggerLevel::Debug.as_u8()),
+        };
+        let bindings: BTreeMap<String, LogValue> = entry
+            .fields
+            .into_iter()
+            .map(|(k, v)| (k, LogValue::String(v)))
+            .collect();
+        logger.log_with_bindings(
+            kind,
+            level,
+            vec![LogValue::String(entry.message)],
+            &entry.target,
+            None,
+            None,
+            &bindings,
+        );
+    })
 }
 
 /// Creates a pre-wired `logger` [`WasmRpcService`] bridge backed by a custom sink callback.
+///
+/// For sandboxed plugin callers, replaces `entry.target` with the host-verified plugin name,
+/// records any non-empty guest-supplied target under `"guest_target"` in `entry.fields`, and
+/// stamps `"plugin"` in `entry.fields`. Direct host callers preserve `entry.target` and
+/// `entry.fields` unchanged.
 ///
 /// Supported methods:
 /// - `"log"`: [`LogRpcRequest`] -> `()`
@@ -73,15 +87,5 @@ pub fn logger_rpc_service_with_sink<F>(sink: F) -> WasmRpcService
 where
     F: Fn(LogRpcRequest) + Send + Sync + 'static,
 {
-    let sink = Arc::new(sink);
-    let mut routes: HashMap<&'static str, SyncMethodFn> = HashMap::with_capacity(1);
-    routes.insert(
-        "log",
-        Arc::new(move |payload| {
-            let entry: LogRpcRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
-            sink(entry);
-            encode_postcard(&()).map_err(|err| err.to_string())
-        }),
-    );
-    build_sync_routed_service(SERVICE_LOGGER, routes)
+    build_logger_rpc_service(sink)
 }
