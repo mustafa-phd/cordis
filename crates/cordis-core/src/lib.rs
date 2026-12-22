@@ -7,10 +7,12 @@
 //! chains, a typed [`ServiceRegistry`], the 7-state [`Fiber`] lifecycle machine,
 //! [`ComponentRegistry`], and [`EventEmitter`].
 
+pub mod abort;
 pub mod codec;
 pub mod component;
 pub mod context;
 pub mod diagnostics;
+pub mod disposable;
 pub mod error;
 pub mod events;
 pub mod fiber;
@@ -20,6 +22,7 @@ pub mod reflect;
 pub mod scheduler;
 pub mod scoped;
 pub mod service;
+pub mod shutdown;
 pub mod testing;
 
 pub use codec::{
