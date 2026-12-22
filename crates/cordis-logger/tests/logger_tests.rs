@@ -384,3 +384,230 @@ fn file_exporter_formats_size_and_daily_rotation() {
     assert_eq!(decoded, next_day);
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+#[test]
+fn filtered_dispatch_with_many_rules_and_concurrent_refresh() {
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+        svc.remove_exporter(cid);
+    }
+    let rec = Arc::new(RecordingExporter::new(ExporterConfig::new()));
+    svc.register_exporter(rec.clone());
+
+    let mut rules = vec!["error".to_owned()];
+    for i in 0..49 {
+        rules.push(format!("mod{i}=error"));
+    }
+    rules.push("mod49=info".to_owned());
+    let rule_str = rules.join(",");
+    svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| rule_str.clone()));
+
+    let before_sn = svc.sequence_number();
+    let filtered_log = svc.logger("mod49:sub");
+    for _ in 0..100 {
+        filtered_log.debug(vec!["suppressed".into()]);
+    }
+    assert_eq!(svc.sequence_number(), before_sn);
+    assert!(svc.buffer_snapshot().is_empty());
+    assert!(rec.records.lock().unwrap().is_empty());
+
+    // Verify buffer_size(0) skips buffering while still exporting accepted messages.
+    svc.set_buffer_size(0);
+    filtered_log.info(vec!["accepted-no-buf".into()]);
+    assert_eq!(svc.sequence_number(), before_sn + 1);
+    assert!(svc.buffer_snapshot().is_empty());
+    assert_eq!(rec.records.lock().unwrap().len(), 1);
+
+    // Concurrent filtered + active dispatches alongside snapshot rebuilds.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        svc.set_buffer_size(64);
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let svc = svc.clone();
+            handles.push(std::thread::spawn(move || {
+                let log = svc.logger(format!("mod49:t{t}"));
+                for i in 0..50 {
+                    log.debug(vec![format!("dbg-{i}").into()]);
+                    log.info(vec![format!("inf-{i}").into()]);
+                }
+            }));
+        }
+        for _ in 0..10 {
+            svc.refresh_env_log_filter_from(|k| {
+                (k == "CORDIS_LOG_LEVEL").then(|| rule_str.clone())
+            });
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // 1 initial + 4 * 50 info messages = 201 total emitted; buffer capped at 64.
+        assert_eq!(rec.records.lock().unwrap().len(), 201);
+        assert_eq!(svc.buffer_snapshot().len(), 64);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_msg = |sn: u64, kind: LoggerType, text: &str| Message {
+        sn,
+        ts: 1_700_000_000_000 + sn,
+        name: Arc::from("app"),
+        kind,
+        level: match kind {
+            LoggerType::Error => LoggerLevel::Error.as_u8(),
+            LoggerType::Warn => LoggerLevel::Warn.as_u8(),
+            LoggerType::Info => LoggerLevel::Info.as_u8(),
+            LoggerType::Debug => LoggerLevel::Debug.as_u8(),
+        },
+        args: vec![text.into()],
+        fiber: None,
+        bindings: BTreeMap::new(),
+    };
+
+    let sink = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let exporter = ConsoleExporter::with_writer(
+        ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()),
+        SharedBuf(Arc::clone(&sink)),
+    );
+
+    // Debug and Info stay buffered.
+    exporter
+        .export(&make_msg(1, LoggerType::Debug, "d1"))
+        .unwrap();
+    exporter
+        .export(&make_msg(2, LoggerType::Info, "i1"))
+        .unwrap();
+    assert!(
+        sink.lock().unwrap().is_empty(),
+        "Debug/Info should remain buffered"
+    );
+
+    // Warn flushes immediately (including prior buffered records).
+    exporter
+        .export(&make_msg(3, LoggerType::Warn, "w1"))
+        .unwrap();
+    let after_warn = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+    assert!(after_warn.contains("d1"));
+    assert!(after_warn.contains("i1"));
+    assert!(after_warn.contains("w1"));
+    let len_after_warn = after_warn.len();
+
+    // Subsequent Info stays buffered until Error flushes immediately.
+    exporter
+        .export(&make_msg(4, LoggerType::Info, "i2"))
+        .unwrap();
+    assert_eq!(sink.lock().unwrap().len(), len_after_warn);
+    exporter
+        .export(&make_msg(5, LoggerType::Error, "e1"))
+        .unwrap();
+    let after_err = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+    assert!(after_err.contains("i2"));
+    assert!(after_err.contains("e1"));
+    let len_after_err = after_err.len();
+
+    // Explicit flush() drains buffered Info.
+    exporter
+        .export(&make_msg(6, LoggerType::Info, "i3"))
+        .unwrap();
+    assert_eq!(sink.lock().unwrap().len(), len_after_err);
+    exporter.flush();
+    let after_flush = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+    assert!(after_flush.contains("i3"));
+    let len_after_flush = after_flush.len();
+
+    // Exceeding 8 KiB triggers automatic BufWriter flush even for Info.
+    let big_payload = "x".repeat(1024);
+    for sn in 7..16 {
+        exporter
+            .export(&make_msg(sn, LoggerType::Info, &big_payload))
+            .unwrap();
+    }
+    assert!(
+        sink.lock().unwrap().len() > len_after_flush,
+        "exceeding 8 KiB should flush buffered Info writes"
+    );
+    exporter.flush();
+    let len_before_drop = sink.lock().unwrap().len();
+
+    // Drop drains any remaining buffered Info.
+    exporter
+        .export(&make_msg(100, LoggerType::Info, "final-on-drop"))
+        .unwrap();
+    assert_eq!(sink.lock().unwrap().len(), len_before_drop);
+    drop(exporter);
+    let after_drop = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+    assert!(after_drop.contains("final-on-drop"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_file_exporter_rotation_respects_max_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-logger-concurrent-rot-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let log_path = dir.join("concurrent.log");
+    let cfg = FileExporterConfig::new(&log_path)
+        .with_rotation(RotationPolicy::Size(160))
+        .with_max_files(3)
+        .with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json));
+    let exporter = Arc::new(FileExporter::new(cfg).expect("create file exporter"));
+
+    let mut handles = Vec::new();
+    for t in 0..4u64 {
+        let exp = Arc::clone(&exporter);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..25u64 {
+                let msg = Message {
+                    sn: t * 100 + i + 1,
+                    ts: 1_700_000_000_000 + i,
+                    name: Arc::from("worker"),
+                    kind: LoggerType::Info,
+                    level: LoggerLevel::Info.as_u8(),
+                    args: vec![format!("thread-{t}-msg-{i}-payload").into()],
+                    fiber: None,
+                    bindings: BTreeMap::new(),
+                };
+                exp.export(&msg).expect("concurrent export");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    exporter.flush();
+
+    let rotated: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("concurrent.log."))
+        .collect();
+    assert!(
+        (1..=3).contains(&rotated.len()),
+        "expected 1..=3 rotated files, got {rotated:?}"
+    );
+    let active = std::fs::read_to_string(&log_path).expect("read active log");
+    for line in active.lines() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(line).expect("each active log line must be valid JSON");
+        assert_eq!(parsed["name"], "worker");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
