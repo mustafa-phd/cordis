@@ -119,9 +119,17 @@ impl std::error::Error for IntegrityError {}
 pub const BLAKE3_HASH_LEN: usize = 32;
 
 /// A 32-byte BLAKE3 cryptographic digest.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[allow(clippy::derived_hash_with_manual_eq)]
+#[derive(Clone, Copy, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct Blake3Hash([u8; BLAKE3_HASH_LEN]);
+
+impl PartialEq for Blake3Hash {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        blake3::Hash::from(self.0) == blake3::Hash::from(other.0)
+    }
+}
 
 impl Blake3Hash {
     /// The all-zero genesis / sentinel digest.
@@ -307,6 +315,12 @@ pub fn blake3_keyed_hash(key: &[u8; BLAKE3_HASH_LEN], data: &[u8]) -> Blake3Hash
 #[inline]
 pub fn blake3_derive_key(context: &str, key_material: &[u8]) -> Blake3Hash {
     Blake3Hash(blake3::derive_key(context, key_material))
+}
+
+/// Constant-time 32-byte digest comparison backed by `blake3::Hash` equality (`constant_time_eq`).
+#[inline]
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    blake3::Hash::from(*a) == blake3::Hash::from(*b)
 }
 
 struct Blake3Flavor {

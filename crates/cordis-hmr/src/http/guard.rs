@@ -4,8 +4,7 @@ use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cordis_core::integrity::blake3_hash;
-use cordis_wasm_host::manifest::constant_time_eq_32;
+use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use ntex::web;
 
 use crate::protocol::POSTCARD_CONTENT_TYPE;
@@ -108,7 +107,7 @@ pub(super) fn verify_token_constant_time(
         return false;
     }
     let provided_digest = blake3_hash(provided.as_bytes());
-    constant_time_eq_32(expected_digest, provided_digest.as_bytes())
+    Blake3Hash::from_bytes(*expected_digest) == provided_digest
 }
 
 /// Validates `Authorization: Bearer <token>` in constant time.

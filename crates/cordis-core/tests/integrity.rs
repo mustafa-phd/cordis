@@ -395,3 +395,88 @@ fn ledger_checkpoint_os_rng_sign_and_verify() {
     let cp = ledger.sign_checkpoint(kp.secret_key()).unwrap();
     assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
 }
+
+#[test]
+fn blake3_hash_equality_and_constant_time_eq_32_edge_cases() {
+    let base = blake3_hash(b"cordis-constant-time-eq");
+    let identical = Blake3Hash::from_bytes(*base.as_bytes());
+    assert_eq!(base, identical);
+    assert!(constant_time_eq_32(base.as_bytes(), identical.as_bytes()));
+    assert!(cordis_core::constant_time_eq_32(
+        base.as_bytes(),
+        identical.as_bytes()
+    ));
+
+    // Single-bit flip in the first byte.
+    let mut first_bit_flipped = *base.as_bytes();
+    first_bit_flipped[0] ^= 0x01;
+    let first_hash = Blake3Hash::from_bytes(first_bit_flipped);
+    assert_ne!(base, first_hash);
+    assert!(!constant_time_eq_32(base.as_bytes(), &first_bit_flipped));
+
+    // Single-bit flip in the last byte.
+    let mut last_bit_flipped = *base.as_bytes();
+    last_bit_flipped[BLAKE3_HASH_LEN - 1] ^= 0x80;
+    let last_hash = Blake3Hash::from_bytes(last_bit_flipped);
+    assert_ne!(base, last_hash);
+    assert!(!constant_time_eq_32(base.as_bytes(), &last_bit_flipped));
+
+    // All-zero vs all-0xff edge cases.
+    let zeros = [0x00u8; 32];
+    let ones = [0xffu8; 32];
+    assert!(constant_time_eq_32(&zeros, &zeros));
+    assert!(constant_time_eq_32(&ones, &ones));
+    assert!(!constant_time_eq_32(&zeros, &ones));
+    assert!(!constant_time_eq_32(&ones, &zeros));
+    assert_eq!(Blake3Hash::ZERO, Blake3Hash::from_bytes(zeros));
+    assert_ne!(Blake3Hash::ZERO, Blake3Hash::from_bytes(ones));
+}
+
+#[test]
+fn blake3_hash_ord_consistency_with_eq_and_hash_map() {
+    use std::cmp::Ordering;
+    use std::collections::HashMap;
+
+    let mut samples = vec![
+        Blake3Hash::ZERO,
+        Blake3Hash::from_bytes([0xffu8; 32]),
+        blake3_hash(b"alpha"),
+        blake3_hash(b"beta"),
+        blake3_hash(b"gamma"),
+    ];
+    let mut flip_first = *samples[2].as_bytes();
+    flip_first[0] ^= 0x01;
+    samples.push(Blake3Hash::from_bytes(flip_first));
+
+    let mut flip_last = *samples[2].as_bytes();
+    flip_last[31] ^= 0x01;
+    samples.push(Blake3Hash::from_bytes(flip_last));
+
+    for a in &samples {
+        for b in &samples {
+            assert_eq!(a == b, a.cmp(b) == Ordering::Equal);
+            assert_eq!(a.partial_cmp(b), Some(a.cmp(b)));
+            assert_eq!(a.cmp(b), b.cmp(a).reverse());
+        }
+    }
+
+    // HashMap key lookup remains consistent with manual PartialEq + derived Hash.
+    let mut map = HashMap::new();
+    for (idx, h) in samples.iter().enumerate() {
+        map.insert(*h, idx);
+    }
+    for (idx, h) in samples.iter().enumerate() {
+        assert_eq!(map.get(&Blake3Hash::from_bytes(*h.as_bytes())), Some(&idx));
+    }
+}
+
+#[test]
+fn blake3_hash_postcard_round_trip_unchanged() {
+    let original = blake3_hash(b"cordis-postcard-wire-format");
+    let encoded = postcard::to_allocvec(&original).unwrap();
+    // `#[repr(transparent)]` over `[u8; 32]` encodes as 32 raw bytes in postcard.
+    assert_eq!(encoded.len(), BLAKE3_HASH_LEN);
+    assert_eq!(encoded.as_slice(), original.as_bytes());
+    let decoded: Blake3Hash = postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded, original);
+}
