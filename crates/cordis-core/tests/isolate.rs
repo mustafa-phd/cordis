@@ -1,7 +1,4 @@
-use cordis_core::{
-    AccessErrorKind, Component, Context, EffectOutput, EventKey, EventOptions, RealmId, Service,
-    SyncMode,
-};
+use cordis_core::{AccessErrorKind, Component, Context, EffectOutput, RealmId, Service};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,14 +8,6 @@ struct Foo {
 impl Service for Foo {
     const NAME: &'static str = "foo";
     type Metadata = ();
-}
-
-struct PingEvent;
-impl EventKey for PingEvent {
-    const NAME: &'static str = "ping";
-    type Mode = SyncMode;
-    type Payload = ();
-    type Output = ();
 }
 
 #[tokio::test]
@@ -205,52 +194,6 @@ async fn isolated_context_and_shared_realm_labels() {
     assert!(ctx1.get_service::<Foo>().is_none());
     assert!(ctx2.get_service::<Foo>().is_none());
     assert_eq!(disposes.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn isolated_event_filtering() {
-    let root = Context::new();
-    let ctx = root.isolate::<Foo>(None);
-
-    let outer = Arc::new(AtomicUsize::new(0));
-    let inner = Arc::new(AtomicUsize::new(0));
-
-    let outer_cb = Arc::clone(&outer);
-    root.on::<PingEvent, _>(
-        move |_| {
-            outer_cb.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        },
-        EventOptions::default(),
-    )
-    .unwrap();
-
-    let inner_cb = Arc::clone(&inner);
-    ctx.on::<PingEvent, _>(
-        move |_| {
-            inner_cb.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        },
-        EventOptions::default(),
-    )
-    .unwrap();
-
-    let fiber = ctx
-        .use_component(Component::new(|c| {
-            let svc = Arc::new(Foo {
-                value: "isolated".to_owned(),
-            });
-            c.provide(Arc::clone(&svc))?;
-            let svc_ctx = c.clone();
-            let filtered = c.with_filter(move |target| svc.filter(&svc_ctx, target));
-            c.emit_with::<PingEvent>(&filtered, &())?;
-            Ok(EffectOutput::None)
-        }))
-        .unwrap();
-    fiber.await_active().await.unwrap();
-
-    assert_eq!(outer.load(Ordering::SeqCst), 0);
-    assert_eq!(inner.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

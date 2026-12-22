@@ -82,12 +82,13 @@ async fn disposing_child_with_inject_services_drops_config_and_runtime() {
 
     let cfg_any: Arc<dyn Any + Send + Sync> = cfg;
     let fiber = root
-        .use_component_with(comp, cfg_any, FiberOptions::default())
+        .use_component_with(comp.clone(), cfg_any, FiberOptions::default())
         .unwrap();
     fiber.await_active().await.unwrap();
 
-    let runtime = fiber
-        .runtime()
+    let runtime = root
+        .components()
+        .get(&comp)
         .expect("active child fiber should have a ComponentRuntime");
     let weak_runtime = Arc::downgrade(&runtime);
     drop(runtime);
@@ -230,26 +231,15 @@ async fn inspecting_ctx_and_config_after_dispose_does_not_panic_or_reintroduce_c
 #[tokio::test]
 async fn teardown_hooks_see_active_context_and_root_restart_reuses_root_fiber() {
     let root = Context::new();
-    let saw_runtime_in_dispose_hook = Arc::new(AtomicBool::new(false));
-    let saw_runtime_in_effect_disposer = Arc::new(AtomicBool::new(false));
+    let saw_ctx_in_effect_disposer = Arc::new(AtomicBool::new(false));
 
-    let hook_flag = Arc::clone(&saw_runtime_in_dispose_hook);
-    let options = FiberOptions {
-        dispose: Some(Arc::new(move |fiber| {
-            if fiber.runtime().is_some() && fiber.ctx().fiber().id() == fiber.id() {
-                hook_flag.store(true, Ordering::SeqCst);
-            }
-        })),
-        ..FiberOptions::default()
-    };
-
-    let effect_flag = Arc::clone(&saw_runtime_in_effect_disposer);
+    let effect_flag = Arc::clone(&saw_ctx_in_effect_disposer);
     let comp = Component::new(move |ctx| {
         let fiber = ctx.fiber().clone();
         let flag = Arc::clone(&effect_flag);
         Ok(EffectOutput::async_disposer(move || {
             Box::pin(async move {
-                if fiber.runtime().is_some() && fiber.ctx().fiber().id() == fiber.id() {
+                if fiber.ctx().fiber().id() == fiber.id() {
                     flag.store(true, Ordering::SeqCst);
                 }
                 Ok(())
@@ -259,13 +249,12 @@ async fn teardown_hooks_see_active_context_and_root_restart_reuses_root_fiber() 
     .with_name("teardown-visibility");
 
     let fiber = root
-        .use_component_with(comp, Arc::new(()), options)
+        .use_component_with(comp, Arc::new(()), FiberOptions::default())
         .unwrap();
     fiber.await_active().await.unwrap();
     fiber.dispose().await.unwrap();
 
-    assert!(saw_runtime_in_dispose_hook.load(Ordering::SeqCst));
-    assert!(saw_runtime_in_effect_disposer.load(Ordering::SeqCst));
+    assert!(saw_ctx_in_effect_disposer.load(Ordering::SeqCst));
 
     // Root fiber restart via dispose() must reuse the root fiber and remain active.
     let gen_before = root.fiber().generation();

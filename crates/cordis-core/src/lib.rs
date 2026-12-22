@@ -44,28 +44,21 @@ pub use codec::{
     decode_postcard_lenient, encode_hex_lower, encode_postcard, hex_nibble,
 };
 pub use component::{
-    Component, ComponentExecutor, ComponentRegistry, ComponentRuntime, ConfigValidator, ErrorEvent,
-    FiberErrorReport, FiberLifecycleEvent, Inject, ReplaceEvent, StatusChange, StatusEvent,
+    Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent,
 };
-pub use context::{
-    Context, ContextFilter, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId,
-};
-pub use diagnostics::{
-    DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot, PendingDiagnostic,
-    format_pending_details, format_utc,
-};
+pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
+pub use diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
 pub use error::{
     AccessError, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError,
-    FiberErrorCode, UpdateSupersededError, ValidationError, ValidationIssue,
+    FiberErrorCode, ValidationError, ValidationIssue,
 };
 pub use events::{
-    AsyncCascadeMode, AsyncMode, CascadeMode, CascadeOptions, EventEmitter, EventKey, EventMode,
-    EventOptions, SupportsSyncListener, SyncMode,
+    AsyncCascadeMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, SyncMode,
 };
 pub use fiber::{
     AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture,
-    Disposable, DisposerFn, EffectOutput, Fiber, FiberConfigHook, FiberOptions, FiberSnapshot,
-    FiberState, FiberUpdateEvent, ScheduledFuture, SleepFn, Spawner,
+    Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState,
+    FiberUpdateEvent, ScheduledFuture,
 };
 #[cfg(feature = "integrity")]
 pub use integrity::{

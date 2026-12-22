@@ -151,12 +151,9 @@ impl_debug_fmt!(Blake3Hasher, |self, f| f
 impl Blake3Hasher {
     methods! {
         pub fn new() -> Self => Self { inner: blake3::Hasher::new() };
-        pub fn new_keyed(k: &[u8; BLAKE3_HASH_LEN]) -> Self => Self { inner: blake3::Hasher::new_keyed(k) };
-        pub fn new_derive_key(c: &str) -> Self => Self { inner: blake3::Hasher::new_derive_key(c) };
         pub fn update(&mut self, i: &[u8]) -> &mut Self => { self.inner.update(i); self };
         pub fn update_len_prefixed(&mut self, i: &[u8]) -> &mut Self => { self.inner.update(&(i.len() as u64).to_le_bytes()).update(i); self };
         pub fn finalize(&self) -> Blake3Hash => Blake3Hash(*self.inner.finalize().as_bytes());
-        pub fn finalize_xof_into(&self, out: &mut [u8]) => self.inner.finalize_xof().fill(out);
     }
 }
 
@@ -278,8 +275,7 @@ macro_rules! impl_pqc_key_serdes {
     ($ty:ty, $inner:ty, $len:ident, $label:literal) => {
         impl $ty {
             methods! {
-                pub fn try_from_bytes(b: [u8; $len]) -> Result<Self, IntegrityError> => <$inner>::try_from_bytes(b).map(|k| Self { inner: Box::new(k) }).map_err(|e| IntegrityError::InvalidKey(e.to_string()));
-                pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> => Self::try_from_bytes(to_arr(s, $label)?);
+                pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> => <$inner>::try_from_bytes(to_arr(s, $label)?).map(|k| Self { inner: Box::new(k) }).map_err(|e| IntegrityError::InvalidKey(e.to_string()));
                 pub fn to_bytes(&self) -> [u8; $len] => (*self.inner).clone().into_bytes();
             }
         }
@@ -362,8 +358,7 @@ impl MlDsa65SecretKey {
     methods! {
         pub fn public_key(&self) -> MlDsa65PublicKey => MlDsa65PublicKey { inner: Box::new(self.inner.get_public_key()) };
         #[cfg(not(target_arch = "wasm32"))] pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> => { check_pqc_ctx(ctx)?; self.inner.try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string())) };
-        pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> => self.sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx);
-        pub fn sign_with_seed(&self, seed: &[u8; ML_DSA_65_SEED_LEN], msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> => { check_pqc_ctx(ctx)?; self.inner.try_sign_with_seed(seed, msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string())) };
+        pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> => { check_pqc_ctx(ctx)?; self.inner.try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string())) };
     }
 }
 #[cfg(feature = "pqc")]
@@ -399,7 +394,7 @@ pub struct LedgerEntry {
 }
 impl LedgerEntry {
     methods! {
-        pub fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash => { let mut h = Blake3Hasher::new(); h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kind.as_bytes()); h.finalize() };
+        fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash => { let mut h = Blake3Hasher::new(); h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kind.as_bytes()); h.finalize() };
         #[must_use] pub fn verify_hash(&self) -> bool => Self::compute_entry_hash(self.seq, &self.prev_hash, &self.payload_hash, &self.kind) == self.entry_hash;
     }
 }
@@ -411,11 +406,8 @@ pub struct IntegrityLedger {
 impl IntegrityLedger {
     methods! {
         pub fn new() -> Self => Self::default();
-        pub fn from_entries_unverified(entries: Vec<LedgerEntry>) -> Self => Self { entries };
-        pub fn append_bytes(&mut self, kind: impl Into<String>, payload: &[u8]) -> &LedgerEntry => self.append(kind, blake3_hash(payload));
         pub fn append_postcard[T: Serialize](&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> => Ok(self.append(kind, blake3_hash_postcard(payload)?));
         pub fn head(&self) -> Blake3Hash => self.entries.last().map_or(Blake3Hash::ZERO, |e| e.entry_hash);
-        pub fn head_entry(&self) -> Option<&LedgerEntry> => self.entries.last();
         pub fn get(&self, seq: u64) -> Option<&LedgerEntry> => usize::try_from(seq).ok().and_then(|i| self.entries.get(i));
         pub fn entries(&self) -> &[LedgerEntry] => &self.entries;
         pub fn len(&self) -> usize => self.entries.len();
@@ -432,11 +424,11 @@ impl IntegrityLedger {
 }
 
 #[cfg(feature = "pqc")]
-pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
+const LEDGER_CHECKPOINT_VERSION: u16 = 1;
 #[cfg(feature = "pqc")]
-pub const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
+const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
 #[cfg(feature = "pqc")]
-pub const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
+const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
 #[cfg(feature = "pqc")]
 const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
 

@@ -1,7 +1,7 @@
 use super::common::*;
 use cordis_core::{
-    AsyncCascadeMode, AsyncMode, CascadeMode, Component, Context, CoreError, EffectOutput,
-    EventKey, EventOptions, SyncMode,
+    AsyncCascadeMode, CascadeMode, Component, Context, CoreError, EffectOutput, EventKey,
+    EventOptions, SyncMode,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -187,61 +187,6 @@ async fn bail_cascade_async_and_fiber_auto_cleanup() {
     child.dispose().await.unwrap();
     root.emit::<NumEvent>(&2).unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    // emit_async runs listeners concurrently
-    let async_hits = Arc::new(AtomicUsize::new(0));
-    let ah = Arc::clone(&async_hits);
-    root.events()
-        .on_async::<AsyncNumEvent, _>(
-            move |_| {
-                let ah = Arc::clone(&ah);
-                Box::pin(async move {
-                    ah.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    root.events()
-        .emit_async::<AsyncNumEvent>(Arc::new(7))
-        .await
-        .unwrap();
-    assert_eq!(async_hits.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn mixed_sync_and_async_listeners_run_on_async_event() {
-    let root = Context::new();
-    let emit_hits = Arc::new(AtomicUsize::new(0));
-    let eh1 = Arc::clone(&emit_hits);
-    root.on::<AsyncNumEvent, _>(
-        move |_| {
-            eh1.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        },
-        EventOptions::default(),
-    )
-    .unwrap();
-    let eh2 = Arc::clone(&emit_hits);
-    root.events()
-        .on_async::<AsyncNumEvent, _>(
-            move |_| {
-                let eh = Arc::clone(&eh2);
-                Box::pin(async move {
-                    eh.fetch_add(10, Ordering::SeqCst);
-                    Ok(())
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    root.events()
-        .emit_async::<AsyncNumEvent>(Arc::new(1))
-        .await
-        .unwrap();
-    assert_eq!(emit_hits.load(Ordering::SeqCst), 11);
 }
 
 #[tokio::test]
@@ -254,45 +199,12 @@ async fn name_collision_with_incompatible_modes_returns_error() {
         type Output = ();
     }
 
-    struct AsyncShared;
-    impl EventKey for AsyncShared {
-        const NAME: &'static str = "collision/shared";
-        type Mode = AsyncMode;
-        type Payload = ();
-        type Output = ();
-    }
-
-    struct SyncBailShared;
-    impl EventKey for SyncBailShared {
-        const NAME: &'static str = "collision/bail";
-        type Mode = SyncMode;
-        type Payload = ();
-        type Output = Option<i32>;
-    }
-
-    struct AsyncBailShared;
-    impl EventKey for AsyncBailShared {
-        const NAME: &'static str = "collision/bail";
-        type Mode = AsyncMode;
-        type Payload = ();
-        type Output = Option<i32>;
-    }
-
     struct CascadeShared;
     impl EventKey for CascadeShared {
         const NAME: &'static str = "collision/shared";
         type Mode = CascadeMode;
         type Payload = ();
         type Output = ();
-    }
-
-    #[allow(dead_code)]
-    struct CascadeBailShared;
-    impl EventKey for CascadeBailShared {
-        const NAME: &'static str = "collision/bail";
-        type Mode = CascadeMode;
-        type Payload = ();
-        type Output = Option<i32>;
     }
 
     struct AsyncCascadeShared;
@@ -303,40 +215,7 @@ async fn name_collision_with_incompatible_modes_returns_error() {
         type Output = ();
     }
 
-    // 1. Sync emit encountering an async listener registered under the same NAME.
-    let ctx = Context::new();
-    ctx.events()
-        .on_async::<AsyncShared, _>(|_| Box::pin(async { Ok(()) }), EventOptions::default())
-        .unwrap();
-    let agg = ctx.emit::<SyncShared>(&()).unwrap_err();
-    assert_eq!(agg.errors.len(), 1);
-    assert!(agg.errors[0].contains("incompatible async listener"));
-
-    // 2. Async emit encountering a cascade listener registered under the same NAME.
-    let ctx = Context::new();
-    ctx.events()
-        .on_cascade::<CascadeShared, _>(|_, next| next(), EventOptions::default())
-        .unwrap();
-    let agg = ctx
-        .events()
-        .emit_async::<AsyncShared>(Arc::new(()))
-        .await
-        .unwrap_err();
-    assert_eq!(agg.errors.len(), 1);
-    assert!(agg.errors[0].contains("incompatible cascade listener"));
-
-    // 3. Sync bail encountering an async listener registered under the same NAME.
-    let ctx = Context::new();
-    ctx.events()
-        .on_async::<AsyncBailShared, _>(
-            |_| Box::pin(async { Ok(Some(1)) }),
-            EventOptions::default(),
-        )
-        .unwrap();
-    let err = ctx.events().bail::<SyncBailShared, _>(&()).unwrap_err();
-    assert!(err.to_string().contains("incompatible async listener"));
-
-    // 5. Sync cascade encountering a sync listener registered under the same NAME.
+    // 1. Sync cascade encountering a sync listener registered under the same NAME.
     let ctx = Context::new();
     ctx.on::<SyncShared, _>(|_| Ok(()), EventOptions::default())
         .unwrap();
@@ -346,7 +225,7 @@ async fn name_collision_with_incompatible_modes_returns_error() {
         .unwrap_err();
     assert!(err.to_string().contains("incompatible sync listener"));
 
-    // 6. Async cascade encountering a sync cascade listener registered under the same NAME.
+    // 2. Async cascade encountering a sync cascade listener registered under the same NAME.
     let ctx = Context::new();
     ctx.events()
         .on_cascade::<CascadeShared, _>(|_, next| next(), EventOptions::default())

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cordis_core::{
-    AsyncMode, Blake3Hasher, Component, Context, CoreError, EffectOutput, EventKey, EventOptions,
-    FiberOptions, Service, SyncMode,
+    Component, Context, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Service,
+    SyncMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,16 +34,6 @@ impl EventKey for RichBailEvent {
     type Payload = u32;
     type Output = Option<String>;
     type Mode = SyncMode;
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct MixedAsyncEvent;
-
-impl EventKey for MixedAsyncEvent {
-    const NAME: &'static str = "hotpath/mixed-async";
-    type Payload = u32;
-    type Output = ();
-    type Mode = AsyncMode;
 }
 
 #[tokio::test]
@@ -178,112 +168,6 @@ async fn typed_bail_returns_non_zst_output_with_order_and_once() {
 }
 
 #[tokio::test]
-async fn sync_only_and_mixed_emit_async_preserve_order_and_isolate_panics() {
-    // 1. Sync-only emit_async (runs completely inline without join_all).
-    let root_sync = Context::new();
-    let sync_log = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
-
-    let l1 = Arc::clone(&sync_log);
-    root_sync
-        .on::<MixedAsyncEvent, _>(
-            move |v| {
-                l1.lock().unwrap().push(*v + 1);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    root_sync
-        .on::<MixedAsyncEvent, _>(|_| panic!("sync boom"), EventOptions::default())
-        .unwrap();
-    let l2 = Arc::clone(&sync_log);
-    root_sync
-        .on::<MixedAsyncEvent, _>(
-            move |v| {
-                l2.lock().unwrap().push(*v + 2);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let agg = root_sync
-        .events()
-        .emit_async::<MixedAsyncEvent>(Arc::new(10))
-        .await
-        .unwrap_err();
-    assert_eq!(*sync_log.lock().unwrap(), vec![11, 12]);
-    assert_eq!(agg.errors.len(), 1);
-    assert!(agg.errors[0].contains("sync boom"));
-
-    // 2. Mixed sync + async listeners preserve registration order.
-    let root_mixed = Context::new();
-    let mixed_log = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
-
-    let m1 = Arc::clone(&mixed_log);
-    root_mixed
-        .on::<MixedAsyncEvent, _>(
-            move |_| {
-                m1.lock().unwrap().push(1);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let m2 = Arc::clone(&mixed_log);
-    root_mixed
-        .events()
-        .on_async::<MixedAsyncEvent, _>(
-            move |_| {
-                let m = Arc::clone(&m2);
-                Box::pin(async move {
-                    m.lock().unwrap().push(2);
-                    tokio::task::yield_now().await;
-                    Ok(())
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let m3 = Arc::clone(&mixed_log);
-    root_mixed
-        .on::<MixedAsyncEvent, _>(
-            move |_| {
-                m3.lock().unwrap().push(3);
-                Err(CoreError::custom("sync-err"))
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let m4 = Arc::clone(&mixed_log);
-    root_mixed
-        .events()
-        .on_async::<MixedAsyncEvent, _>(
-            move |_| {
-                let m = Arc::clone(&m4);
-                Box::pin(async move {
-                    m.lock().unwrap().push(4);
-                    Ok(())
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let agg = root_mixed
-        .events()
-        .emit_async::<MixedAsyncEvent>(Arc::new(0))
-        .await
-        .unwrap_err();
-    assert_eq!(*mixed_log.lock().unwrap(), vec![1, 2, 3, 4]);
-    assert_eq!(agg.errors.len(), 1);
-    assert!(agg.errors[0].contains("sync-err"));
-}
-
-#[tokio::test]
 async fn shared_root_deadline_coordinator_preempts_later_deadline() {
     let root = Context::new();
     let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
@@ -311,7 +195,6 @@ async fn shared_root_deadline_coordinator_preempts_later_deadline() {
             FiberOptions {
                 apply_timeout: Some(Duration::from_millis(500)),
                 dispose_timeout: Some(Duration::from_millis(50)),
-                ..Default::default()
             },
         )
         .unwrap();
@@ -327,7 +210,6 @@ async fn shared_root_deadline_coordinator_preempts_later_deadline() {
             FiberOptions {
                 apply_timeout: Some(Duration::from_millis(30)),
                 dispose_timeout: Some(Duration::from_millis(50)),
-                ..Default::default()
             },
         )
         .unwrap();
@@ -344,27 +226,6 @@ async fn shared_root_deadline_coordinator_preempts_later_deadline() {
     );
 
     slow_fiber.dispose().await.unwrap();
-}
-
-#[test]
-fn blake3_hasher_finalize_xof_into_matches_standard_prefix_and_is_deterministic() {
-    let mut h1 = Blake3Hasher::new();
-    h1.update(b"cordis-journal-xof-test");
-    let digest = h1.finalize();
-
-    let mut xof_a = [0u8; 2048];
-    let mut xof_b = [0u8; 2048];
-    h1.finalize_xof_into(&mut xof_a);
-    h1.finalize_xof_into(&mut xof_b);
-
-    assert_eq!(xof_a, xof_b);
-    assert_eq!(&xof_a[..32], digest.as_bytes());
-
-    let mut h2 = Blake3Hasher::new();
-    h2.update(b"cordis-journal-xof-test-2");
-    let mut xof_c = [0u8; 2048];
-    h2.finalize_xof_into(&mut xof_c);
-    assert_ne!(xof_a, xof_c);
 }
 
 #[test]
@@ -604,9 +465,9 @@ async fn lock_free_fiber_state_rejects_operations_after_disposal() {
     fiber.await_active().await.unwrap();
     let child_ctx = fiber.ctx();
 
-    assert!(fiber.is_running());
+    assert_eq!(fiber.state(), FiberState::Active);
     fiber.dispose().await.unwrap();
-    assert!(!fiber.is_running());
+    assert_eq!(fiber.state(), FiberState::Disposed);
 
     // Registering an effect, listener, or service on the disposed child context must fail.
     assert!(child_ctx.effect(|| Ok(EffectOutput::None), None).is_err());

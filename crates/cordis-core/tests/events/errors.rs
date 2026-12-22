@@ -1,7 +1,7 @@
 use super::common::*;
 use cordis_core::{
-    AggregateError, AsyncCascadeMode, AsyncMode, CascadeMode, Context, CoreError, EventKey,
-    EventOptions, SyncMode,
+    AggregateError, AsyncCascadeMode, CascadeMode, Context, CoreError, EventKey, EventOptions,
+    SyncMode,
 };
 use std::sync::Arc;
 
@@ -65,28 +65,6 @@ async fn aggregate_error_display_lists_all_listener_causes_and_preserves_serde()
     assert!(sync_msg.contains(NumEvent::NAME), "got: {sync_msg}");
     assert!(sync_msg.contains("sync cause 1"), "got: {sync_msg}");
     assert!(sync_msg.contains("sync cause 2"), "got: {sync_msg}");
-
-    ctx.events()
-        .on_async::<AsyncNumEvent, _>(
-            |_| Box::pin(async { Err(CoreError::custom("async cause 1")) }),
-            EventOptions::default(),
-        )
-        .unwrap();
-    ctx.events()
-        .on_async::<AsyncNumEvent, _>(
-            |_| Box::pin(async { Err(CoreError::custom("async cause 2")) }),
-            EventOptions::default(),
-        )
-        .unwrap();
-    let async_msg = ctx
-        .events()
-        .emit_async::<AsyncNumEvent>(Arc::new(1))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(async_msg.contains(AsyncNumEvent::NAME), "got: {async_msg}");
-    assert!(async_msg.contains("async cause 1"), "got: {async_msg}");
-    assert!(async_msg.contains("async cause 2"), "got: {async_msg}");
 }
 
 #[tokio::test]
@@ -106,21 +84,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
         type Output = ();
     }
 
-    struct AsyncIntPayload;
-    impl EventKey for AsyncIntPayload {
-        const NAME: &'static str = "mismatch/async-payload";
-        type Mode = AsyncMode;
-        type Payload = i32;
-        type Output = ();
-    }
-    struct AsyncStrPayload;
-    impl EventKey for AsyncStrPayload {
-        const NAME: &'static str = "mismatch/async-payload";
-        type Mode = AsyncMode;
-        type Payload = String;
-        type Output = ();
-    }
-
     struct SyncBailIntOut;
     impl EventKey for SyncBailIntOut {
         const NAME: &'static str = "mismatch/bail-sync";
@@ -132,23 +95,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
     impl EventKey for SyncBailStrOut {
         const NAME: &'static str = "mismatch/bail-sync";
         type Mode = SyncMode;
-        type Payload = ();
-        type Output = Option<String>;
-    }
-
-    #[allow(dead_code)]
-    struct AsyncBailIntOut;
-    impl EventKey for AsyncBailIntOut {
-        const NAME: &'static str = "mismatch/bail-async";
-        type Mode = AsyncMode;
-        type Payload = ();
-        type Output = Option<i32>;
-    }
-    #[allow(dead_code)]
-    struct AsyncBailStrOut;
-    impl EventKey for AsyncBailStrOut {
-        const NAME: &'static str = "mismatch/bail-async";
-        type Mode = AsyncMode;
         type Payload = ();
         type Output = Option<String>;
     }
@@ -233,24 +179,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
     assert_diag(
         &msg,
         SyncIntPayload::NAME,
-        "payload",
-        std::any::type_name::<i32>(),
-    );
-
-    // 2. Async `on_async` payload mismatch.
-    let ctx = Context::new();
-    ctx.events()
-        .on_async::<AsyncIntPayload, _>(|_| Box::pin(async { Ok(()) }), EventOptions::default())
-        .unwrap();
-    let msg = ctx
-        .events()
-        .emit_async::<AsyncStrPayload>(Arc::new("bad".into()))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert_diag(
-        &msg,
-        AsyncIntPayload::NAME,
         "payload",
         std::any::type_name::<i32>(),
     );

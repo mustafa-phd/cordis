@@ -3,12 +3,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::{
-    AsyncCascadeMode, AsyncMode, CascadeMode, Component, Context, CoreError, EffectOutput,
-    EventKey, EventOptions, Inject, Service, SyncMode,
+    AsyncCascadeMode, CascadeMode, Component, Context, EffectOutput, EventKey, EventOptions,
+    Inject, Service, SyncMode,
 };
 #[cfg(feature = "raw-events")]
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
 
 // ---------------------------------------------------------------------------
 // Event keys for HookBucket arena, TypeId routing, shared-name, and raw-events
@@ -35,14 +34,6 @@ impl EventKey for SharedNameAlias {
     const NAME: &'static str = "o1/shared-topic";
     type Mode = SyncMode;
     type Payload = String;
-    type Output = ();
-}
-
-struct TypedSerialEvent;
-impl EventKey for TypedSerialEvent {
-    const NAME: &'static str = "o1/serial";
-    type Mode = AsyncMode;
-    type Payload = u32;
     type Output = ();
 }
 
@@ -75,16 +66,6 @@ struct RawInteropEvent;
 impl EventKey for RawInteropEvent {
     const NAME: &'static str = "o1/raw-interop";
     type Mode = SyncMode;
-    type Payload = RawInteropPayload;
-    type Output = ();
-}
-
-#[cfg(feature = "raw-events")]
-struct RawInteropAsyncEvent;
-#[cfg(feature = "raw-events")]
-impl EventKey for RawInteropAsyncEvent {
-    const NAME: &'static str = "o1/raw-interop-async";
-    type Mode = AsyncMode;
     type Payload = RawInteropPayload;
     type Output = ();
 }
@@ -275,46 +256,9 @@ async fn type_id_and_name_bucket_parity_with_shared_event_names() {
 }
 
 #[tokio::test]
-async fn type_id_routing_covers_serial_bail_async_waterfall_and_cascade_modes() {
+async fn type_id_routing_covers_cascade_modes() {
     let root = Context::new();
     let emitter = root.events();
-
-    // Serial async
-    let serial_log = Arc::new(Mutex::new(Vec::<u32>::new()));
-    let sl1 = Arc::clone(&serial_log);
-    let d_s1 = emitter
-        .on_async::<TypedSerialEvent, _>(
-            move |v| {
-                let sl = Arc::clone(&sl1);
-                Box::pin(async move {
-                    sl.lock().unwrap().push(*v + 1);
-                    Ok(())
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    let sl2 = Arc::clone(&serial_log);
-    let d_s2 = emitter
-        .on::<TypedSerialEvent, _>(
-            move |v| {
-                sl2.lock().unwrap().push(*v);
-                Ok(())
-            },
-            EventOptions {
-                prepend: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    emitter
-        .emit_serial::<TypedSerialEvent>(Arc::new(10))
-        .await
-        .unwrap();
-    assert_eq!(*serial_log.lock().unwrap(), vec![10, 11]);
-    d_s1.dispose().await.unwrap();
-    d_s2.dispose().await.unwrap();
-    assert!(!emitter.has_hooks(TypedSerialEvent::NAME));
 
     // Cascade sync + async
     let d_c1 = emitter
@@ -413,7 +357,6 @@ async fn raw_events_interop_stays_synchronized_with_type_id_routing() {
     let root = Context::new();
     let emitter = root.events();
     emitter.register_codec::<RawInteropEvent>();
-    emitter.register_codec::<RawInteropAsyncEvent>();
 
     // Register raw listener FIRST (before any typed listener binds RawInteropEvent's TypeId).
     let raw_seen = Arc::new(Mutex::new(Vec::<RawInteropPayload>::new()));
@@ -473,154 +416,6 @@ async fn raw_events_interop_stays_synchronized_with_type_id_routing() {
     // Dispose raw listener; bucket must be gone.
     d_raw.dispose().await.unwrap();
     assert!(!emitter.has_hooks(RawInteropEvent::NAME));
-}
-
-// ---------------------------------------------------------------------------
-// 4. O(1) PendingUpdateList: rejected updates & concurrent update ordering
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn pending_updates_rejection_preserves_order_and_falls_back_to_latest_valid() {
-    let root = Context::new();
-    let applied = Arc::new(Mutex::new(Vec::<u32>::new()));
-    let gate_10 = Arc::new(Notify::new());
-    let gate_20 = Arc::new(Notify::new());
-    let gate_30 = Arc::new(Notify::new());
-
-    let g10 = Arc::clone(&gate_10);
-    let g20 = Arc::clone(&gate_20);
-    let g30 = Arc::clone(&gate_30);
-    let applied_cb = Arc::clone(&applied);
-
-    let comp = Component::with_config::<u32, _>(move |_ctx, cfg| {
-        applied_cb.lock().unwrap().push(*cfg);
-        Ok(EffectOutput::None)
-    })
-    .with_name("PendingUpdateOrder")
-    .with_validator(Arc::new(move |raw| {
-        let val = *raw.downcast_ref::<u32>().unwrap();
-        let g10 = Arc::clone(&g10);
-        let g20 = Arc::clone(&g20);
-        let g30 = Arc::clone(&g30);
-        Box::pin(async move {
-            match val {
-                1 => Ok(raw),
-                10 => {
-                    g10.notified().await;
-                    Ok(raw)
-                }
-                20 => {
-                    g20.notified().await;
-                    Err(CoreError::custom("reject-20"))
-                }
-                30 => {
-                    g30.notified().await;
-                    Err(CoreError::custom("reject-30"))
-                }
-                _ => Ok(raw),
-            }
-        })
-    }));
-
-    let fiber = root
-        .use_component_with(comp, Arc::new(1u32), Default::default())
-        .unwrap();
-    fiber.await_active().await.unwrap();
-    assert_eq!(*applied.lock().unwrap(), vec![1]);
-
-    // Queue three concurrent updates: 10 (will fulfill), 20 (middle reject), 30 (tail reject).
-    let f10 = fiber.update(Arc::new(10u32));
-    let f20 = fiber.update(Arc::new(20u32));
-    let f30 = fiber.update(Arc::new(30u32));
-
-    // Allow tasks to start waiting on their gates.
-    tokio::task::yield_now().await;
-
-    // 1. Fulfill 10 first (not yet tail, so must NOT commit yet).
-    gate_10.notify_one();
-    tokio::task::yield_now().await;
-
-    // 2. Reject middle update 20 (O(1) unlink from middle of PendingUpdateList).
-    gate_20.notify_one();
-    let r20 = f20.await;
-    assert!(r20.unwrap_err().to_string().contains("reject-20"));
-
-    // 3. Reject tail update 30 -> 10 becomes the new tail and is already fulfilled, so 10 commits!
-    gate_30.notify_one();
-    let r30 = f30.await;
-    assert!(r30.unwrap_err().to_string().contains("reject-30"));
-
-    f10.await.unwrap();
-    fiber.await_active().await.unwrap();
-    assert_eq!(*applied.lock().unwrap(), vec![1, 10]);
-}
-
-#[tokio::test]
-async fn pending_updates_middle_rejection_with_later_valid_supersedes_earlier() {
-    let root = Context::new();
-    let applied = Arc::new(Mutex::new(Vec::<u32>::new()));
-    let gate_10 = Arc::new(Notify::new());
-    let gate_20 = Arc::new(Notify::new());
-    let gate_30 = Arc::new(Notify::new());
-
-    let g10 = Arc::clone(&gate_10);
-    let g20 = Arc::clone(&gate_20);
-    let g30 = Arc::clone(&gate_30);
-    let applied_cb = Arc::clone(&applied);
-
-    let comp = Component::with_config::<u32, _>(move |_ctx, cfg| {
-        applied_cb.lock().unwrap().push(*cfg);
-        Ok(EffectOutput::None)
-    })
-    .with_name("PendingUpdateSupersede")
-    .with_validator(Arc::new(move |raw| {
-        let val = *raw.downcast_ref::<u32>().unwrap();
-        let g10 = Arc::clone(&g10);
-        let g20 = Arc::clone(&g20);
-        let g30 = Arc::clone(&g30);
-        Box::pin(async move {
-            match val {
-                1 => Ok(raw),
-                10 => {
-                    g10.notified().await;
-                    Ok(raw)
-                }
-                20 => {
-                    g20.notified().await;
-                    Err(CoreError::custom("reject-middle"))
-                }
-                30 => {
-                    g30.notified().await;
-                    Ok(raw)
-                }
-                _ => Ok(raw),
-            }
-        })
-    }));
-
-    let fiber = root
-        .use_component_with(comp, Arc::new(1u32), Default::default())
-        .unwrap();
-    fiber.await_active().await.unwrap();
-
-    let f10 = fiber.update(Arc::new(10u32));
-    let f20 = fiber.update(Arc::new(20u32));
-    let f30 = fiber.update(Arc::new(30u32));
-    tokio::task::yield_now().await;
-
-    // Reject middle (20), then fulfill tail (30): 30 wins and supersedes 10.
-    gate_20.notify_one();
-    assert!(f20.await.unwrap_err().to_string().contains("reject-middle"));
-
-    gate_30.notify_one();
-    f30.await.unwrap();
-    assert!(matches!(
-        f10.await.unwrap_err().kind(),
-        cordis_core::CoreErrorKind::UpdateSuperseded(_)
-    ));
-
-    fiber.await_active().await.unwrap();
-    assert_eq!(*applied.lock().unwrap(), vec![1, 30]);
 }
 
 // ---------------------------------------------------------------------------

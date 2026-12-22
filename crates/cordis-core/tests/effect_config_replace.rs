@@ -1,8 +1,8 @@
 use cordis_core::{
-    AccessErrorKind, Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberErrorCode,
-    FiberOptions, FiberSnapshot, RealmId, UpdateSupersededError, ValidationError, ValidationIssue,
+    AccessErrorKind, Component, Context, CoreError, EffectOutput, FiberErrorCode, FiberOptions,
+    FiberSnapshot, RealmId,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
@@ -96,11 +96,8 @@ async fn fiber_tasks_and_abort_signal_semantics() {
     assert!(!signal.is_aborted());
     let t_abort = Arc::clone(&timeline);
     let fiber_for_abort = fiber.clone();
-    let running_in_abort = Arc::new(AtomicBool::new(true));
-    let ria = Arc::clone(&running_in_abort);
     signal.on_abort(move || {
         t_abort.lock().unwrap().push("aborted");
-        ria.store(fiber_for_abort.is_running(), Ordering::SeqCst);
         assert_eq!(
             fiber_for_abort.task(async {}).err().unwrap().code,
             FiberErrorCode::NotRunning
@@ -126,7 +123,6 @@ async fn fiber_tasks_and_abort_signal_semantics() {
         _ = root.tick() => {}
     }
     assert!(signal.is_aborted());
-    assert!(!running_in_abort.load(Ordering::SeqCst));
     assert_eq!(*timeline.lock().unwrap(), vec!["aborted"]);
 
     gate.notify_one();
@@ -140,13 +136,11 @@ async fn fiber_tasks_and_abort_signal_semantics() {
 }
 
 #[tokio::test]
-async fn config_validation_in_place_update_and_update_superseded_error() {
+async fn config_in_place_update_and_restart() {
     let root = Context::new();
-    let gate = Arc::new(Notify::new());
     let applied = Arc::new(Mutex::new(Vec::new()));
     let runs = Arc::new(AtomicUsize::new(0));
 
-    let g_val = Arc::clone(&gate);
     let comp = Component::with_config::<i32, _>({
         let applied = Arc::clone(&applied);
         let runs = Arc::clone(&runs);
@@ -169,25 +163,7 @@ async fn config_validation_in_place_update_and_update_superseded_error() {
             })?;
             Ok(EffectOutput::None)
         }
-    })
-    .with_validator(Arc::new(move |raw| {
-        let g = Arc::clone(&g_val);
-        Box::pin(async move {
-            let val = *raw
-                .downcast_ref::<i32>()
-                .ok_or_else(|| ValidationError::new(vec![ValidationIssue::new("expected i32")]))?;
-            if val < 0 {
-                return Err(CoreError::from(ValidationError::new(vec![
-                    ValidationIssue::with_path("must be non-negative", vec!["value".to_owned()]),
-                ])));
-            }
-            if val == 10 {
-                // Slow validation that will be superseded by a newer update!
-                g.notified().await;
-            }
-            Ok(Arc::new(val) as Arc<dyn std::any::Any + Send + Sync>)
-        })
-    }));
+    });
 
     let fiber = root
         .use_component_with(comp, Arc::new(1i32), FiberOptions::default())
@@ -196,19 +172,9 @@ async fn config_validation_in_place_update_and_update_superseded_error() {
     assert_eq!(*applied.lock().unwrap(), vec![1]);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-    // Invalid update rejects with ValidationError
-    let err = fiber.update(Arc::new(-5i32)).await.unwrap_err();
-    assert!(matches!(err.kind(), CoreErrorKind::Validation(_)));
-
-    // Concurrent updates: slow update(10) is superseded by fast update(20)!
-    let slow = fiber.update(Arc::new(10i32));
-    let fast = fiber.update(Arc::new(20i32));
-    fast.await.unwrap();
-    fiber.await_active().await.unwrap();
-    gate.notify_one();
-    let slow_err = slow.await.unwrap_err();
-    assert_eq!(slow_err, CoreError::from(UpdateSupersededError::new()));
     // Applied in place without restarting!
+    fiber.update(Arc::new(20i32)).await.unwrap();
+    fiber.await_active().await.unwrap();
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(*applied.lock().unwrap(), vec![1, 20]);
 
@@ -302,8 +268,8 @@ fn postcard_binary_serde_round_trip_for_core_metadata_types() {
     let decoded: RealmId = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, realm);
 
-    let superseded = CoreError::from(UpdateSupersededError::new());
-    let bytes = postcard::to_allocvec(&superseded).unwrap();
+    let err = CoreError::aborted();
+    let bytes = postcard::to_allocvec(&err).unwrap();
     let decoded: CoreError = postcard::from_bytes(&bytes).unwrap();
-    assert_eq!(decoded, superseded);
+    assert_eq!(decoded, err);
 }

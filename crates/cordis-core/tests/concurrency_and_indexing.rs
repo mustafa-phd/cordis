@@ -572,8 +572,6 @@ async fn deep_fiber_tree_context_tables_and_multithreaded_reads() {
 
 #[tokio::test]
 async fn context_spawn_drives_background_tasks_while_fiber_dispose_stays_lazy() {
-    use cordis_core::Spawner;
-    use futures_util::future::BoxFuture;
     use std::sync::atomic::AtomicBool;
 
     // 1. Cooperative mode: `Context::spawn` runs when `ctx.tick()` / `ctx.flush()` is polled.
@@ -609,21 +607,6 @@ async fn context_spawn_drives_background_tasks_while_fiber_dispose_stays_lazy() 
     );
     dispose_fut.await.unwrap();
     assert!(disposed.load(Ordering::SeqCst));
-
-    // 3. External Spawner mode: `Context::spawn` hands off immediately.
-    struct TokioSpawner(tokio::runtime::Handle);
-    impl Spawner for TokioSpawner {
-        fn spawn(&self, fut: BoxFuture<'static, ()>) {
-            self.0.spawn(fut);
-        }
-    }
-
-    let ext_root = Context::with_spawner(Arc::new(TokioSpawner(tokio::runtime::Handle::current())));
-    let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
-    ext_root.spawn(Box::pin(async move {
-        let _ = tx.send(99);
-    }));
-    assert_eq!(rx.await.unwrap(), 99);
 }
 
 #[tokio::test]

@@ -132,27 +132,8 @@ pub struct ServiceImpl {
 }
 
 impl ServiceImpl {
-    fn new(
-        name: String,
-        type_id: TypeId,
-        value: Arc<dyn Any + Send + Sync>,
-        ctx: Context,
-        isolate: RealmId,
-        check: Option<CheckFn>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
-            name,
-            type_id,
-            ctx,
-            isolate,
-            check,
-            value: RwLock::new(value),
-            dependents: Mutex::new(HashMap::new()),
-            release_waiters: Mutex::new(Vec::new()),
-        })
-    }
     methods! {
+        fn new(name: String, type_id: TypeId, value: Arc<dyn Any + Send + Sync>, ctx: Context, isolate: RealmId, check: Option<CheckFn>) -> Arc<Self> => Arc::new(Self { id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed), name, type_id, ctx, isolate, check, value: RwLock::new(value), dependents: Mutex::new(HashMap::new()), release_waiters: Mutex::new(Vec::new()) });
         pub(crate) fn value(&self) -> Arc<dyn Any + Send + Sync> => Arc::clone(&read(&self.value));
         pub(crate) fn set_value(&self, val: Arc<dyn Any + Send + Sync>) => *write(&self.value) = val;
         pub(crate) fn owner_fiber_id(&self) -> u64 => self.ctx.fiber().id();
@@ -160,18 +141,7 @@ impl ServiceImpl {
         pub(crate) fn has_dependents(&self) -> bool => !lock(&self.dependents).is_empty();
         pub(crate) fn dependents_snapshot(&self) -> Vec<Fiber> => lock(&self.dependents).values().cloned().collect();
         pub(crate) fn wait_until_released(self: &Arc<Self>) -> WaitReleased => WaitReleased { impl_: Arc::clone(self) };
-    }
-    pub(crate) fn remove_dependent(&self, fiber_id: u64) -> bool {
-        let (removed, empty) = {
-            let mut deps = lock(&self.dependents);
-            (deps.remove(&fiber_id).is_some(), deps.is_empty())
-        };
-        if removed && empty {
-            for w in std::mem::take(&mut *lock(&self.release_waiters)) {
-                w.wake();
-            }
-        }
-        removed
+        pub(crate) fn remove_dependent(&self, fiber_id: u64) -> bool => { let (removed, empty) = { let mut deps = lock(&self.dependents); (deps.remove(&fiber_id).is_some(), deps.is_empty()) }; if removed && empty { for w in std::mem::take(&mut *lock(&self.release_waiters)) { w.wake(); } } removed };
     }
 }
 
@@ -202,33 +172,25 @@ pub struct Located {
     pub optional: bool,
 }
 
-fn check_admission_on(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)> {
-    let fiber = ctx.fiber();
-    if fiber.is_root() {
-        return Some((None, false));
-    }
-    let realm = ctx.realm_of(name);
-    if fiber.has_provision_in_realm(name, realm) {
-        return Some((Some(fiber.clone()), false));
-    }
-    if ctx.isolate_version(name) == fiber.ctx().isolate_version(name) {
-        let inject = fiber.inject();
-        for key in std::iter::once(name).chain(name.split_once('.').map(|(p, _)| p)) {
-            if inject.is_required(key) {
-                return Some((Some(fiber.clone()), false));
-            }
-            if inject.is_optional(key) {
-                return Some((Some(fiber.clone()), true));
+methods! {
+    fn check_admission_on(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)> => {
+        let fiber = ctx.fiber();
+        if fiber.is_root() { return Some((None, false)); }
+        if fiber.has_provision_in_realm(name, ctx.realm_of(name)) { return Some((Some(fiber.clone()), false)); }
+        if ctx.isolate_version(name) == fiber.ctx().isolate_version(name) {
+            let inject = fiber.inject();
+            for key in std::iter::once(name).chain(name.split_once('.').map(|(p, _)| p)) {
+                if inject.is_required(key) { return Some((Some(fiber.clone()), false)); }
+                if inject.is_optional(key) { return Some((Some(fiber.clone()), true)); }
             }
         }
-    }
-    None
+        None
+    };
 }
 
 pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
     let (use_site, def_site) = (ctx.use_site(), ctx.def_site());
-    let caller = def_site.clone();
-    let iso_ver = def_site.isolate_version(name);
+    let (caller, iso_ver) = (def_site.clone(), def_site.isolate_version(name));
     let mk = |fiber, ds, optional| Located {
         fiber,
         def_site: ds,
@@ -274,54 +236,13 @@ pub(crate) struct ServiceRegistryInner {
 impl ServiceRegistryInner {
     methods! {
         pub(crate) fn new() -> Self => Self { by_realm: RwLock::new(HashMap::new()), by_typed: RwLock::new(HashMap::new()), contenders: Mutex::new(HashMap::new()) };
-        pub(crate) fn registered_snapshot(&self) -> Vec<(String, RealmId)> => read(&self.by_realm).keys().cloned().collect();
         pub(crate) fn lookup_in_realm(&self, name: &str, realm: RealmId) -> Option<Arc<ServiceImpl>> => read(&self.by_realm).get(&(name.to_owned(), realm)).cloned();
         fn lookup_typed[S: Service](&self, realm: RealmId) -> Option<Arc<ServiceImpl>> => read(&self.by_typed).get(&(TypeId::of::<S>(), realm)).cloned().or_else(|| self.lookup_in_realm(S::NAME, realm));
         pub(crate) fn resolve_impl(&self, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> => self.lookup_in_realm(name, ctx.realm_of(name)?).filter(|i| i.check.as_ref().is_none_or(|c| c(ctx)));
         pub(crate) fn resolve_typed_impl[S: Service](&self, ctx: &Context) -> Option<Arc<ServiceImpl>> => self.lookup_typed::<S>(ctx.realm_of(S::NAME)?).filter(|i| i.check.as_ref().is_none_or(|c| c(ctx)));
         pub(crate) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) => { ctx.root().components().on_service_changed(name, realm); let _ = ctx.events().emit::<ServiceEvent>(&ServiceChangePayload { name: name.to_owned(), realm }); };
-    }
-    pub(crate) fn unregister_impl(&self, imp: &Arc<ServiceImpl>) -> bool {
-        let key = (imp.name.clone(), imp.isolate);
-        let removed = {
-            let mut by_realm = write(&self.by_realm);
-            if by_realm.get(&key).is_some_and(|e| e.id == imp.id) {
-                by_realm.remove(&key);
-                let mut by_typed = write(&self.by_typed);
-                if by_typed
-                    .get(&(imp.type_id, imp.isolate))
-                    .is_some_and(|e| e.id == imp.id)
-                {
-                    by_typed.remove(&(imp.type_id, imp.isolate));
-                }
-                true
-            } else {
-                false
-            }
-        };
-        imp.ctx
-            .fiber()
-            .remove_provision(imp.id, &imp.name, imp.isolate);
-        if removed {
-            self.notify_service_change(&imp.ctx, &imp.name, imp.isolate);
-            for dep in imp.dependents_snapshot() {
-                dep.trigger_reevaluate();
-            }
-        }
-        removed
-    }
-    pub(crate) fn wake_contenders_if_vacant(&self, name: &str, realm: RealmId) {
-        if read(&self.by_realm).contains_key(&(name.to_owned(), realm)) {
-            return;
-        }
-        let Some(list) = lock(&self.contenders).remove(&(name.to_owned(), realm)) else {
-            return;
-        };
-        for f in list {
-            if f.state() == crate::fiber::FiberState::Failed {
-                let _ = f.restart();
-            }
-        }
+        pub(crate) fn unregister_impl(&self, imp: &Arc<ServiceImpl>) -> bool => { let key = (imp.name.clone(), imp.isolate); let removed = { let mut by_realm = write(&self.by_realm); if by_realm.get(&key).is_some_and(|e| e.id == imp.id) { by_realm.remove(&key); let mut by_typed = write(&self.by_typed); if by_typed.get(&(imp.type_id, imp.isolate)).is_some_and(|e| e.id == imp.id) { by_typed.remove(&(imp.type_id, imp.isolate)); } true } else { false } }; imp.ctx.fiber().remove_provision(imp.id, &imp.name, imp.isolate); if removed { self.notify_service_change(&imp.ctx, &imp.name, imp.isolate); for dep in imp.dependents_snapshot() { dep.trigger_reevaluate(); } } removed };
+        pub(crate) fn wake_contenders_if_vacant(&self, name: &str, realm: RealmId) => { if read(&self.by_realm).contains_key(&(name.to_owned(), realm)) { return; } let Some(list) = lock(&self.contenders).remove(&(name.to_owned(), realm)) else { return }; for f in list { if f.state() == crate::fiber::FiberState::Failed { let _ = f.restart(); } } };
     }
 }
 
@@ -342,32 +263,12 @@ impl ServiceRegistry {
         pub fn get[S: Service](&self) -> Option<Scoped<S>> => Self::wrap_scoped(S::NAME, self.inner.resolve_typed_impl::<S>(&self.ctx.def_site())?, self.ctx.use_site(), self.ctx.def_site()).ok();
         pub fn get_named[T: Any + Send + Sync + 'static](&self, name: &str) -> Option<Scoped<T>> => Self::wrap_scoped(name, self.inner.resolve_impl(&self.ctx.def_site(), name)?, self.ctx.use_site(), self.ctx.def_site()).ok();
         pub fn set[S: Service](&self, value: Arc<S>) -> Result<(), AccessError> => self.set_named(S::NAME, value);
+        pub fn set_named[T: Any + Send + Sync + 'static](&self, name: &str, value: Arc<T>) -> Result<(), AccessError> => { let owner = self.ctx.use_site(); let realm = owner.realm_of(name).ok_or_else(|| AccessError::cannot_set_without_provide(name))?; let imp = self.inner.lookup_in_realm(name, realm).ok_or_else(|| AccessError::cannot_set_without_provide(name))?; if imp.owner_fiber_id() != owner.fiber().id() { return Err(AccessError::cannot_set_in_multiple_fibers(name)); } imp.set_value(value); self.inner.notify_service_change(&owner, name, realm); Ok(()) };
         pub fn provide[S: Service](&self, service: Arc<S>) -> Result<Disposable, CoreError> => { let s = Arc::clone(&service); self.provide_inner(S::NAME.to_owned(), TypeId::of::<S>(), service, Some(Arc::new(move |c| s.check(c)))) };
         pub fn provide_named[T: Any + Send + Sync + 'static](&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> => self.provide_inner(name.into(), TypeId::of::<T>(), value, None);
         pub fn notify(&self, names: &[&str]) => for &n in names { if let Some(r) = self.ctx.realm_of(n) { self.inner.notify_service_change(&self.ctx, n, r); } };
         fn wrap_scoped[T: Any + Send + Sync + 'static](name: &str, imp: Arc<ServiceImpl>, use_site: Context, caller: Context) -> Result<Scoped<T>, AccessError> => Ok(Scoped::new(imp.value().downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?, imp.ctx.clone(), use_site, caller));
         fn finish_service[T: Any + Send + Sync + 'static](&self, name: &str, imp: Option<Arc<ServiceImpl>>, l: Located) -> Result<Scoped<T>, AccessError> => { if let Some(f) = &l.fiber && !l.optional && !f.is_running() && f.state() != crate::fiber::FiberState::Unloading { return Err(AccessError::inactive_context(name)); } let resolved = imp.or_else(|| l.fiber.as_ref().and_then(|f| f.bound_dependency(name, l.def_site.realm_of(name)))); Self::wrap_scoped(name, resolved.ok_or_else(|| AccessError::not_provided(name))?, l.use_site, l.caller) };
-    }
-
-    pub fn set_named<T: Any + Send + Sync + 'static>(
-        &self,
-        name: &str,
-        value: Arc<T>,
-    ) -> Result<(), AccessError> {
-        let owner = self.ctx.use_site();
-        let realm = owner
-            .realm_of(name)
-            .ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
-        let imp = self
-            .inner
-            .lookup_in_realm(name, realm)
-            .ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
-        if imp.owner_fiber_id() != owner.fiber().id() {
-            return Err(AccessError::cannot_set_in_multiple_fibers(name));
-        }
-        imp.set_value(value);
-        self.inner.notify_service_change(&owner, name, realm);
-        Ok(())
     }
 
     fn provide_inner(
