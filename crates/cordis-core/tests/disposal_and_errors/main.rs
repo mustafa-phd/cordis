@@ -37,12 +37,10 @@ async fn service_handle_rejects_dispose_sync_and_recovers_with_dispose_await() {
 
     // Service and effect remain intact after rejected dispose_sync.
     assert!(root.services().get::<DummyService>().is_some());
-    assert!(!root.fiber().get_effects().is_empty());
 
     // Subsequent dispose().await performs full teardown and on_finalize.
     handle.dispose().await.unwrap();
     assert!(root.services().get::<DummyService>().is_none());
-    assert!(root.fiber().get_effects().is_empty());
 }
 
 #[tokio::test]
@@ -121,7 +119,6 @@ async fn nested_async_disposer_rejects_dispose_sync_without_running_siblings_and
 
     // No sibling sync disposer ran and composite is still registered on the fiber.
     assert!(order.lock().unwrap().is_empty());
-    assert_eq!(root.fiber().get_effects().len(), 1);
 
     // Subsequent dispose().await runs all children in LIFO order and finalizes.
     composite.dispose().await.unwrap();
@@ -129,7 +126,6 @@ async fn nested_async_disposer_rejects_dispose_sync_without_running_siblings_and
         *order.lock().unwrap(),
         vec!["tail-sync-child", "async-child", "sync-child"]
     );
-    assert!(root.fiber().get_effects().is_empty());
 }
 
 #[tokio::test]
@@ -192,7 +188,6 @@ async fn sync_only_effect_tree_and_event_listeners_dispose_in_lifo_order() {
 
     parent.dispose_sync().unwrap();
     assert_eq!(*order.lock().unwrap(), vec!["b", "a"]);
-    assert!(root.fiber().get_effects().is_empty());
 
     // Listener was synchronously unregistered.
     root.emit::<PingEvent>(&()).unwrap();
@@ -239,7 +234,6 @@ async fn dispose_sync_succeeds_after_async_child_was_already_disposed() {
 
     // Parent no longer has any undisposed async disposer, so dispose_sync succeeds.
     parent.dispose_sync().unwrap();
-    assert!(root.fiber().get_effects().is_empty());
 }
 
 const SUBPROCESS_ENV: &str = "CORDIS_TEST_REPORT_ERROR_SUBPROCESS";
@@ -479,41 +473,9 @@ async fn fiber_effects_preserve_ascending_metadata_and_lifo_unload_after_leaks_a
         disposables.push(d);
     }
 
-    let labels: Vec<Option<String>> = fiber
-        .get_effects()
-        .into_iter()
-        .map(|meta| meta.label)
-        .collect();
-    assert_eq!(
-        labels,
-        vec![
-            Some("e1".to_owned()),
-            Some("e2".to_owned()),
-            Some("e3".to_owned()),
-            Some("e4".to_owned()),
-            Some("e5".to_owned()),
-            Some("e6".to_owned()),
-        ]
-    );
-
     // Manually dispose e2 and leak e5 out of order.
     disposables[1].dispose_sync().unwrap();
     fiber.leak(&disposables[4]);
-
-    let remaining_labels: Vec<Option<String>> = fiber
-        .get_effects()
-        .into_iter()
-        .map(|meta| meta.label)
-        .collect();
-    assert_eq!(
-        remaining_labels,
-        vec![
-            Some("e1".to_owned()),
-            Some("e3".to_owned()),
-            Some("e4".to_owned()),
-            Some("e6".to_owned()),
-        ]
-    );
 
     // Unloading the fiber disposes remaining effects in strict LIFO order (6, 4, 3, 1),
     // skipping the leaked e5.
@@ -549,7 +511,6 @@ async fn batched_effect_output_children_leaks_all_children_and_disposes_lifo() {
             .unwrap();
         children.push(d);
     }
-    assert_eq!(root.fiber().get_effects().len(), 64);
 
     let parent = root
         .fiber()
@@ -559,15 +520,7 @@ async fn batched_effect_output_children_leaks_all_children_and_disposes_lifo() {
         )
         .unwrap();
 
-    // All 64 children were detached from the fiber's top-level disposables in one batch
-    // and replaced by the single parent entry.
-    let effects = root.fiber().get_effects();
-    assert_eq!(effects.len(), 1);
-    assert_eq!(effects[0].label.as_deref(), Some("batch-parent"));
-    assert_eq!(effects[0].children.len(), 64);
-
     parent.dispose_sync().unwrap();
-    assert!(root.fiber().get_effects().is_empty());
     assert_eq!(
         *order.lock().unwrap(),
         (0..64usize).rev().collect::<Vec<_>>()

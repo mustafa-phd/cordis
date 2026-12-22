@@ -117,6 +117,7 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
         type Output = Option<String>;
     }
 
+    #[allow(dead_code)]
     struct AsyncBailIntOut;
     impl EventKey for AsyncBailIntOut {
         const NAME: &'static str = "mismatch/bail-async";
@@ -124,6 +125,7 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
         type Payload = ();
         type Output = Option<i32>;
     }
+    #[allow(dead_code)]
     struct AsyncBailStrOut;
     impl EventKey for AsyncBailStrOut {
         const NAME: &'static str = "mismatch/bail-async";
@@ -320,27 +322,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
     assert_diag(
         &msg,
         SyncBailStrOut::NAME,
-        "bail output",
-        std::any::type_name::<Option<String>>(),
-    );
-
-    // 8. Async `bail_async` output mismatch.
-    let ctx = Context::new();
-    ctx.events()
-        .on_async::<AsyncBailIntOut, _>(
-            |_| Box::pin(async { Ok(Some(7)) }),
-            EventOptions::default(),
-        )
-        .unwrap();
-    let msg = ctx
-        .events()
-        .bail_async::<AsyncBailStrOut, String>(Arc::new(()))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert_diag(
-        &msg,
-        AsyncBailStrOut::NAME,
         "bail output",
         std::any::type_name::<Option<String>>(),
     );

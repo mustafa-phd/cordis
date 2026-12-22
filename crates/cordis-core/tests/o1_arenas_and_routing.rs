@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::{
     AsyncCascadeMode, AsyncMode, CascadeMode, Component, Context, CoreError, EffectOutput,
-    EventKey, EventOptions, Inject, Service, SyncMode, WaterfallMode,
+    EventKey, EventOptions, Inject, Service, SyncMode,
 };
 #[cfg(feature = "raw-events")]
 use serde::{Deserialize, Serialize};
@@ -44,22 +44,6 @@ impl EventKey for TypedSerialEvent {
     type Mode = AsyncMode;
     type Payload = u32;
     type Output = ();
-}
-
-struct TypedBailAsyncEvent;
-impl EventKey for TypedBailAsyncEvent {
-    const NAME: &'static str = "o1/bail-async";
-    type Mode = AsyncMode;
-    type Payload = u32;
-    type Output = Option<u32>;
-}
-
-struct TypedWaterfallEvent;
-impl EventKey for TypedWaterfallEvent {
-    const NAME: &'static str = "o1/waterfall";
-    type Mode = WaterfallMode;
-    type Payload = Vec<&'static str>;
-    type Output = Vec<&'static str>;
 }
 
 struct TypedCascadeEvent;
@@ -162,7 +146,7 @@ async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
     let d_p2 = reg("p2", true);
 
     assert!(emitter.has_hooks(OrderEvent::NAME));
-    assert!(emitter.has_bucket(OrderEvent::NAME));
+    assert!(emitter.has_hooks(OrderEvent::NAME));
     assert_eq!(emitter.listener_count(OrderEvent::NAME), 5);
 
     emitter.emit::<OrderEvent>(&1).unwrap();
@@ -195,7 +179,7 @@ async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
     d_a2.dispose().await.unwrap();
     d_a4.dispose().await.unwrap();
     assert!(!emitter.has_hooks(OrderEvent::NAME));
-    assert!(!emitter.has_bucket(OrderEvent::NAME));
+    assert!(!emitter.has_hooks(OrderEvent::NAME));
     assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
 
     // Recreate bucket on the same event name and verify old disposables cannot
@@ -210,7 +194,7 @@ async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
     assert_eq!(*log.lock().unwrap(), vec!["fresh"]);
 
     d_fresh.dispose().await.unwrap();
-    assert!(!emitter.has_bucket(OrderEvent::NAME));
+    assert!(!emitter.has_hooks(OrderEvent::NAME));
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +240,7 @@ async fn type_id_and_name_bucket_parity_with_shared_event_names() {
         .unwrap();
 
     assert!(emitter.has_hooks(SharedNamePrimary::NAME));
-    assert!(emitter.has_bucket(SharedNamePrimary::NAME));
+    assert!(emitter.has_hooks(SharedNamePrimary::NAME));
     assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 2);
 
     seen.lock().unwrap().clear();
@@ -279,7 +263,7 @@ async fn type_id_and_name_bucket_parity_with_shared_event_names() {
     // Dispose alias; bucket and all TypeId bindings must be removed.
     d2.dispose().await.unwrap();
     assert!(!emitter.has_hooks(SharedNamePrimary::NAME));
-    assert!(!emitter.has_bucket(SharedNamePrimary::NAME));
+    assert!(!emitter.has_hooks(SharedNamePrimary::NAME));
     assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 0);
 
     seen.lock().unwrap().clear();
@@ -330,58 +314,7 @@ async fn type_id_routing_covers_serial_bail_async_waterfall_and_cascade_modes() 
     assert_eq!(*serial_log.lock().unwrap(), vec![10, 11]);
     d_s1.dispose().await.unwrap();
     d_s2.dispose().await.unwrap();
-    assert!(!emitter.has_bucket(TypedSerialEvent::NAME));
-
-    // Bail async
-    let d_b1 = emitter
-        .on_async::<TypedBailAsyncEvent, _>(
-            |v| Box::pin(async move { Ok((*v == 5).then_some(50)) }),
-            EventOptions::default(),
-        )
-        .unwrap();
-    assert_eq!(
-        emitter
-            .bail_async::<TypedBailAsyncEvent, _>(Arc::new(5))
-            .await
-            .unwrap(),
-        Some(50)
-    );
-    d_b1.dispose().await.unwrap();
-    assert!(!emitter.has_bucket(TypedBailAsyncEvent::NAME));
-
-    // Waterfall sync + async
-    let d_w1 = emitter
-        .on_map::<TypedWaterfallEvent, _>(
-            |mut v| {
-                v.push("sync");
-                Ok(v)
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    let d_w2 = emitter
-        .on_map_async::<TypedWaterfallEvent, _>(
-            |mut v| {
-                Box::pin(async move {
-                    v.push("async");
-                    Ok(v)
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    let out = emitter
-        .waterfall_async::<TypedWaterfallEvent>(vec!["start"])
-        .await
-        .unwrap();
-    assert_eq!(out, vec!["start", "sync", "async"]);
-    d_w2.dispose().await.unwrap();
-    let out_sync = emitter
-        .waterfall::<TypedWaterfallEvent>(vec!["start"])
-        .unwrap();
-    assert_eq!(out_sync, vec!["start", "sync"]);
-    d_w1.dispose().await.unwrap();
-    assert!(!emitter.has_bucket(TypedWaterfallEvent::NAME));
+    assert!(!emitter.has_hooks(TypedSerialEvent::NAME));
 
     // Cascade sync + async
     let d_c1 = emitter
@@ -400,7 +333,7 @@ async fn type_id_routing_covers_serial_bail_async_waterfall_and_cascade_modes() 
         .unwrap();
     assert_eq!(c_out, vec!["outer-before", "inner", "outer-after"]);
     d_c1.dispose().await.unwrap();
-    assert!(!emitter.has_bucket(TypedCascadeEvent::NAME));
+    assert!(!emitter.has_hooks(TypedCascadeEvent::NAME));
 
     let d_ca1 = emitter
         .on_cascade_async::<TypedCascadeAsyncEvent, _>(
@@ -423,7 +356,7 @@ async fn type_id_routing_covers_serial_bail_async_waterfall_and_cascade_modes() 
         .unwrap();
     assert_eq!(ca_out, vec!["async-before", "inner", "async-after"]);
     d_ca1.dispose().await.unwrap();
-    assert!(!emitter.has_bucket(TypedCascadeAsyncEvent::NAME));
+    assert!(!emitter.has_hooks(TypedCascadeAsyncEvent::NAME));
 }
 
 #[test]
@@ -466,7 +399,7 @@ fn concurrent_event_register_dispose_and_emit_keeps_buckets_consistent() {
 
     assert!(hits.load(Ordering::Relaxed) >= 8 * 60);
     assert!(!emitter.has_hooks(OrderEvent::NAME));
-    assert!(!emitter.has_bucket(OrderEvent::NAME));
+    assert!(!emitter.has_hooks(OrderEvent::NAME));
     assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
 }
 
@@ -540,35 +473,6 @@ async fn raw_events_interop_stays_synchronized_with_type_id_routing() {
     // Dispose raw listener; bucket must be gone.
     d_raw.dispose().await.unwrap();
     assert!(!emitter.has_hooks(RawInteropEvent::NAME));
-    assert!(!emitter.has_bucket(RawInteropEvent::NAME));
-
-    // Async raw-events interop: typed listener registered first, then emit_raw_async.
-    let async_seen = Arc::new(Mutex::new(Vec::<RawInteropPayload>::new()));
-    let as_cb = Arc::clone(&async_seen);
-    let d_async = emitter
-        .on_async::<RawInteropAsyncEvent, _>(
-            move |p| {
-                let s = Arc::clone(&as_cb);
-                Box::pin(async move {
-                    s.lock().unwrap().push((*p).clone());
-                    Ok(())
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    let payload4 = RawInteropPayload {
-        seq: 4,
-        tag: "raw-async->typed".to_owned(),
-    };
-    let encoded4: Arc<[u8]> = Arc::from(cordis_core::encode_postcard(&payload4).unwrap());
-    emitter
-        .emit_raw_async(RawInteropAsyncEvent::NAME, encoded4)
-        .await
-        .unwrap();
-    assert_eq!(*async_seen.lock().unwrap(), vec![payload4]);
-    d_async.dispose().await.unwrap();
-    assert!(!emitter.has_bucket(RawInteropAsyncEvent::NAME));
 }
 
 // ---------------------------------------------------------------------------

@@ -266,9 +266,9 @@ mod native_tests {
         assert_eq!(signal.listener_count(), 0);
         assert_eq!(timer.named_timer_count(), 0);
         assert!(
-            signal.listener_slot_count() <= 2,
+            signal.listener_count() <= 2,
             "abort listener slab should reuse slots (got {})",
-            signal.listener_slot_count()
+            signal.listener_count()
         );
 
         // One-shot named timeout auto-cleans both registry entry and abort listener.

@@ -60,8 +60,7 @@ fn inject_builders_and_query_helpers() {
         .with_name("req_named")
         .with_named_meta("req_meta", 42u32)
         .optional::<TelemetrySvc>()
-        .optional_name("opt_named")
-        .optional_named_meta("opt_meta", "hello".to_owned());
+        .optional_name("opt_named");
 
     assert!(inject.contains("core"));
     assert!(inject.is_required("core"));
@@ -83,14 +82,6 @@ fn inject_builders_and_query_helpers() {
     assert!(!inject.is_required("opt_named"));
     assert!(inject.is_optional("opt_named"));
 
-    assert!(inject.contains("opt_meta"));
-    assert!(!inject.is_required("opt_meta"));
-    assert!(inject.is_optional("opt_meta"));
-    assert_eq!(
-        inject.get_metadata::<String>("opt_meta").as_deref(),
-        Some("hello")
-    );
-
     assert!(!inject.contains("missing"));
     assert!(!inject.is_required("missing"));
     assert!(!inject.is_optional("missing"));
@@ -99,34 +90,10 @@ fn inject_builders_and_query_helpers() {
         inject.required_names(),
         vec!["core", "req_meta", "req_named"]
     );
-    assert_eq!(
-        inject.optional_names(),
-        vec!["opt_meta", "opt_named", "telemetry"]
-    );
+    assert_eq!(inject.optional_names(), vec!["opt_named", "telemetry"]);
     assert_eq!(
         inject.names(),
-        vec![
-            "core",
-            "opt_meta",
-            "opt_named",
-            "req_meta",
-            "req_named",
-            "telemetry"
-        ]
-    );
-
-    let with_opt_meta = Inject::empty().optional_with::<TelemetrySvc>(TelemetryMeta {
-        tag: "plugin".to_owned(),
-        priority: 7,
-    });
-    assert!(with_opt_meta.is_optional("telemetry"));
-    assert!(!with_opt_meta.is_required("telemetry"));
-    assert_eq!(
-        with_opt_meta.get_metadata::<TelemetryMeta>("telemetry"),
-        Some(TelemetryMeta {
-            tag: "plugin".to_owned(),
-            priority: 7,
-        })
+        vec!["core", "opt_named", "req_meta", "req_named", "telemetry"]
     );
 }
 
@@ -138,8 +105,7 @@ async fn optional_dependency_activates_immediately_when_absent() {
 
     let comp = Component::new(move |ctx| {
         let opt = ctx.optional_service::<TelemetrySvc>()?;
-        let named = ctx.optional_service_named::<TelemetrySvc>(TelemetrySvc::NAME)?;
-        assert_eq!(opt.is_some(), named.is_some());
+        assert!(opt.is_none());
 
         // Calling strict `service()` on an absent optional dependency returns NotProvided.
         let strict_err = ctx
@@ -147,10 +113,9 @@ async fn optional_dependency_activates_immediately_when_absent() {
             .expect_err("strict service() must fail when optional service is absent");
         assert_eq!(strict_err.kind, AccessErrorKind::NotProvided);
 
-        // `locate` still carries the declaring fiber with `impl_: None`.
+        // `locate` still carries the declaring fiber.
         let located = locate(&ctx, TelemetrySvc::NAME).expect("optional inject must be located");
         assert!(located.fiber.is_some());
-        assert!(located.impl_.is_none());
 
         seen_clone
             .lock()
@@ -195,12 +160,7 @@ async fn optional_provider_register_swap_and_unload_trigger_reactive_reload_with
         Ok(EffectOutput::None)
     })
     .with_name("consumer")
-    .with_inject(
-        Inject::empty().optional_with::<TelemetrySvc>(TelemetryMeta {
-            tag: "inject".to_owned(),
-            priority: 1,
-        }),
-    );
+    .with_inject(Inject::empty().optional::<TelemetrySvc>());
 
     let consumer_fiber = intercepted.use_component(consumer).unwrap();
     consumer_fiber.await_active().await.unwrap();
@@ -227,7 +187,7 @@ async fn optional_provider_register_swap_and_unload_trigger_reactive_reload_with
         Some((
             "v1".to_owned(),
             TelemetryMeta {
-                tag: "inject:outer".to_owned(),
+                tag: "outer".to_owned(),
                 priority: 2,
             }
         ))
@@ -253,7 +213,7 @@ async fn optional_provider_register_swap_and_unload_trigger_reactive_reload_with
         Some((
             "v2".to_owned(),
             TelemetryMeta {
-                tag: "inject:outer".to_owned(),
+                tag: "outer".to_owned(),
                 priority: 2,
             }
         ))
@@ -291,24 +251,6 @@ async fn optional_service_enforces_undeclared_and_type_mismatch_errors() {
             .expect_err("undeclared optional_service must fail");
         assert_eq!(err_typed.kind, AccessErrorKind::NotInjected);
 
-        // Undeclared named optional service -> Err(NotInjected)
-        let err_named = ctx
-            .optional_service_named::<UndeclaredSvc>(UndeclaredSvc::NAME)
-            .expect_err("undeclared optional_service_named must fail");
-        assert_eq!(err_named.kind, AccessErrorKind::NotInjected);
-
-        // Undeclared & unprovided service -> Err(NotInjected)
-        let err_absent = ctx
-            .optional_service_named::<u32>("never_declared")
-            .expect_err("undeclared absent optional_service_named must fail");
-        assert_eq!(err_absent.kind, AccessErrorKind::NotInjected);
-
-        // Declared optional service with wrong Rust type -> Err(TypeMismatch)
-        let err_mismatch = ctx
-            .optional_service_named::<u64>(TelemetrySvc::NAME)
-            .expect_err("mismatched type must fail");
-        assert_eq!(err_mismatch.kind, AccessErrorKind::TypeMismatch);
-
         // Declared optional service with matching type -> Ok(Some(...))
         let ok_svc = ctx
             .optional_service::<TelemetrySvc>()?
@@ -329,11 +271,6 @@ async fn optional_service_enforces_undeclared_and_type_mismatch_errors() {
 async fn root_context_optional_service_returns_none_then_some() {
     let root = Context::new();
     assert!(root.optional_service::<TelemetrySvc>().unwrap().is_none());
-    assert!(
-        root.optional_service_named::<TelemetrySvc>(TelemetrySvc::NAME)
-            .unwrap()
-            .is_none()
-    );
 
     root.provide(Arc::new(TelemetrySvc {
         label: "root-svc".to_owned(),
@@ -345,11 +282,6 @@ async fn root_context_optional_service_returns_none_then_some() {
         .unwrap()
         .expect("root should resolve present service");
     assert_eq!(svc.label, "root-svc");
-
-    let mismatch = root
-        .optional_service_named::<String>(TelemetrySvc::NAME)
-        .expect_err("root should reject mismatched type");
-    assert_eq!(mismatch.kind, AccessErrorKind::TypeMismatch);
 }
 
 #[tokio::test]

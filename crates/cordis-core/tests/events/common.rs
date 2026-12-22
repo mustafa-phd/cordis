@@ -16,6 +16,7 @@ impl EventKey for AsyncNumEvent {
     type Output = ();
 }
 
+#[allow(dead_code)]
 pub(crate) struct BailEvent;
 impl EventKey for BailEvent {
     const NAME: &'static str = "test/bail";

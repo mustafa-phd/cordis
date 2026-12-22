@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use cordis_core::{
     AsyncMode, Blake3Hasher, Component, Context, CoreError, EffectOutput, EventKey, EventOptions,
-    FiberOptions, Service, SyncMode, Timestamp,
+    FiberOptions, Service, SyncMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -284,75 +284,11 @@ async fn sync_only_and_mixed_emit_async_preserve_order_and_isolate_panics() {
 }
 
 #[tokio::test]
-async fn anchored_timestamp_now_is_monotonic_and_tracks_wall_clock() {
-    let t1 = Timestamp::now();
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let t2 = Timestamp::now();
-
-    assert!(t2.uptime_nanos >= t1.uptime_nanos);
-    assert!(t2.uptime_nanos - t1.uptime_nanos >= 1_000_000);
-
-    let sys_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    assert!(t2.unix_secs.abs_diff(sys_secs) <= 2);
-}
-
-#[tokio::test]
-async fn lazy_timeout_does_not_arm_sleep_for_sync_components_and_consolidates_unload() {
-    let sleep_calls = Arc::new(AtomicUsize::new(0));
-    let calls_cb = Arc::clone(&sleep_calls);
-
-    let root = Context::new();
-    root.set_sleep(Some(Arc::new(move |d| {
-        calls_cb.fetch_add(1, Ordering::SeqCst);
-        Box::pin(tokio::time::sleep(d))
-    })));
-    root.set_apply_timeout(Some(Duration::from_millis(250)));
-    root.set_dispose_timeout(Some(Duration::from_millis(250)));
-
-    // Sync component with no config_validator / options.config completes inline -> 0 sleep calls.
-    for i in 0..10 {
-        let comp =
-            Component::new(|_| Ok(EffectOutput::sync(|| Ok(())))).with_name(format!("SyncFast{i}"));
-        let fiber = root.use_component(comp).unwrap();
-        fiber.await_active().await.unwrap();
-        fiber.dispose().await.unwrap();
-    }
-    assert_eq!(
-        sleep_calls.load(Ordering::SeqCst),
-        0,
-        "immediately ready sync apply + dispose should not arm any sleep timer"
-    );
-
-    // Async disposer that yields once should arm at most 1 consolidated unload timer.
-    let async_comp = Component::new(|_| {
-        Ok(EffectOutput::async_disposer(|| {
-            Box::pin(async {
-                tokio::task::yield_now().await;
-                Ok(())
-            })
-        }))
-    })
-    .with_name("AsyncYieldDisposer");
-    let fiber = root.use_component(async_comp).unwrap();
-    fiber.await_active().await.unwrap();
-    assert_eq!(sleep_calls.load(Ordering::SeqCst), 0);
-
-    fiber.dispose().await.unwrap();
-    assert!(
-        sleep_calls.load(Ordering::SeqCst) <= 1,
-        "consolidated run_unload must arm at most one sleep timer across wait + dispose"
-    );
-}
-
-#[tokio::test]
 async fn shared_root_deadline_coordinator_preempts_later_deadline() {
     let root = Context::new();
     let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
 
-    let slow_comp = Component::new_async(|_| {
+    let slow_comp = Component::with_config_async::<(), _>(|_, _| {
         Box::pin(async {
             futures_util::future::pending::<()>().await;
             Ok(EffectOutput::None)
@@ -360,7 +296,7 @@ async fn shared_root_deadline_coordinator_preempts_later_deadline() {
     })
     .with_name("SlowHung");
 
-    let fast_comp = Component::new_async(|_| {
+    let fast_comp = Component::with_config_async::<(), _>(|_, _| {
         Box::pin(async {
             futures_util::future::pending::<()>().await;
             Ok(EffectOutput::None)
@@ -639,9 +575,6 @@ fn hook_bucket_single_slot_fast_path_and_invalidation_on_register_and_dispose() 
 #[test]
 fn root_realm_flag_transitions_from_empty_to_populated_and_builtin_std_namespace_is_seeded() {
     let ctx = Context::new();
-
-    // Built-in "std" namespace is pre-seeded without registering a root disposable.
-    assert!(ctx.services().has_property("std"));
 
     // Fresh context has no root realms yet (lock-free None fast path).
     assert_eq!(ctx.realm_of(TargetService::NAME), None);

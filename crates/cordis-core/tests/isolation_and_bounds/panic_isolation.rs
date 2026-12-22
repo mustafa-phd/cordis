@@ -91,7 +91,7 @@ async fn panicking_async_plugin_rolls_back_partial_effects_and_transitions_to_fa
 
     let fiber = root
         .use_component(
-            Component::new_async(move |ctx| {
+            Component::with_config_async::<(), _>(move |ctx, _| {
                 let rb_inner = Arc::clone(&rb);
                 Box::pin(async move {
                     ctx.effect(
