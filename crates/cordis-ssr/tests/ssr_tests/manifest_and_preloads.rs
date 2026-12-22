@@ -371,3 +371,75 @@ async fn deferred_suspense_stream_dedupes_modulepreload_and_preload_links() {
         1
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn swap_runtime_tracks_emit_once_modulepreload_and_preload_links() {
+    use futures_util::StreamExt;
+
+    let page = document(
+        "en",
+        h("head")
+            .child(
+                h("link")
+                    .attr("rel", "canonical")
+                    .attr("href", "https://example.com/a"),
+            )
+            .child(stylesheet("/app.css"))
+            .child(modulepreload("/chunks/core.js"))
+            .child(preload("/fonts/inter.woff2", "font")),
+        h("body").child(suspense("loading", async {
+            fragment([
+                Html::Head(vec![
+                    h("link")
+                        .attr("rel", "canonical")
+                        .attr("href", "https://example.com/b"),
+                    stylesheet("/app.css"),
+                    modulepreload("/chunks/core.js"),
+                    modulepreload("/chunks/lazy.js"),
+                    preload("/fonts/inter.woff2", "FONT"),
+                    preload("/fonts/inter.woff2", "fetch"),
+                    h("link").attr("rel", "preload").attr("href", "/raw.bin"),
+                ]),
+                h("div").text("ready"),
+            ])
+        })),
+    );
+
+    let mut chunks = Vec::new();
+    let mut stream = render_stream(page);
+    while let Some(item) = stream.next().await {
+        chunks.push(item.expect("chunk"));
+    }
+
+    let rt = chunks
+        .iter()
+        .find(|c| c.contains("window.$cordisRC="))
+        .expect("swap runtime chunk must be emitted");
+
+    // Client-side head keyer must track canonical (singleton) plus stylesheet,
+    // modulepreload, and preload (emit-once, including case-insensitive `as`).
+    assert!(rt.contains("r==='canonical'"));
+    assert!(rt.contains("r==='stylesheet'"));
+    assert!(rt.contains("r==='modulepreload'"));
+    assert!(rt.contains("r==='preload'"));
+    assert!(rt.contains("e.getAttribute('as')"));
+    assert!(rt.contains("y.slice(0,2)==='e:'&&hk[y]"));
+
+    // No RegExp or unsafe DOM HTML sinks in the swap runtime.
+    assert!(!rt.contains("RegExp"));
+    assert!(!rt.contains("innerHTML"));
+    assert!(!rt.contains("outerHTML"));
+    assert!(!rt.contains("insertAdjacentHTML"));
+    assert!(!rt.contains("document.write"));
+
+    // Deferred head template contains canonical override + only newly-seen emit-once links.
+    let deferred = chunks.last().expect("deferred chunk");
+    assert!(deferred.contains(r#"<link rel="canonical" href="https://example.com/b">"#));
+    assert!(deferred.contains(r#"<link rel="modulepreload" href="/chunks/lazy.js">"#));
+    assert!(deferred.contains(r#"<link rel="preload" href="/fonts/inter.woff2" as="fetch">"#));
+    assert!(deferred.contains(r#"<link rel="preload" href="/raw.bin">"#));
+    assert!(!deferred.contains("/app.css"));
+    assert!(!deferred.contains("/chunks/core.js"));
+    assert!(!deferred.contains(r#"as="FONT""#));
+}

@@ -235,3 +235,119 @@ fn write_escaped_helpers_match_cow_escapers_across_all_contexts() {
         assert_eq!(buf, format!("prefix:{}", escape_script_json(s)));
     }
 }
+
+#[test]
+fn simd_escape_text_and_attr_edge_cases_and_lane_boundaries() {
+    // Empty and long clean strings across 16/32/64-byte SIMD lanes stay Cow::Borrowed.
+    for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 256, 1024] {
+        let clean = "a".repeat(len);
+        let t = escape_text(&clean);
+        assert!(
+            matches!(t, Cow::Borrowed(_)),
+            "text allocated for len={len}"
+        );
+        assert_eq!(t.as_ref(), clean);
+
+        let a = escape_attr(&clean);
+        assert!(
+            matches!(a, Cow::Borrowed(_)),
+            "attr allocated for len={len}"
+        );
+        assert_eq!(a.as_ref(), clean);
+    }
+
+    // Quotes in text must NOT trigger allocation (only &, <, > are escaped in text).
+    let quotes_only = format!("{}\"'{}", "x".repeat(40), "y".repeat(40));
+    assert!(matches!(escape_text(&quotes_only), Cow::Borrowed(_)));
+    assert_eq!(
+        escape_attr(&quotes_only).as_ref(),
+        format!("{}&quot;&#39;{}", "x".repeat(40), "y".repeat(40))
+    );
+
+    // Special bytes at every SIMD lane boundary offset.
+    let total = 96;
+    for pos in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, total - 1] {
+        for &(ch, expected) in &[('&', "&amp;"), ('<', "&lt;"), ('>', "&gt;")] {
+            let mut input = "z".repeat(total);
+            input.replace_range(pos..pos + 1, &ch.to_string());
+            let want = format!(
+                "{}{}{}",
+                "z".repeat(pos),
+                expected,
+                "z".repeat(total - pos - 1)
+            );
+            assert_eq!(escape_text(&input).as_ref(), want);
+            let mut buf = String::new();
+            write_escaped_text(&input, &mut buf);
+            assert_eq!(buf, want);
+        }
+        for &(ch, expected) in &[
+            ('&', "&amp;"),
+            ('<', "&lt;"),
+            ('>', "&gt;"),
+            ('"', "&quot;"),
+            ('\'', "&#39;"),
+        ] {
+            let mut input = "z".repeat(total);
+            input.replace_range(pos..pos + 1, &ch.to_string());
+            let want = format!(
+                "{}{}{}",
+                "z".repeat(pos),
+                expected,
+                "z".repeat(total - pos - 1)
+            );
+            assert_eq!(escape_attr(&input).as_ref(), want);
+            let mut buf = String::new();
+            write_escaped_attr(&input, &mut buf);
+            assert_eq!(buf, want);
+        }
+    }
+
+    // Adjacent specials and ordering between quotes (", ') and angle/amp (&, <, >) across lanes.
+    assert_eq!(escape_text("&&<<>>").as_ref(), "&amp;&amp;&lt;&lt;&gt;&gt;");
+    assert_eq!(
+        escape_attr("\"'&<>'\"&").as_ref(),
+        "&quot;&#39;&amp;&lt;&gt;&#39;&quot;&amp;"
+    );
+    let quote_before_lt = format!("{}\"{}<{}", "a".repeat(35), "b".repeat(35), "c".repeat(35));
+    assert_eq!(
+        escape_attr(&quote_before_lt).as_ref(),
+        format!(
+            "{}&quot;{}&lt;{}",
+            "a".repeat(35),
+            "b".repeat(35),
+            "c".repeat(35)
+        )
+    );
+    let lt_before_quote = format!("{}<{}'{}", "a".repeat(35), "b".repeat(35), "c".repeat(35));
+    assert_eq!(
+        escape_attr(&lt_before_quote).as_ref(),
+        format!(
+            "{}&lt;{}&#39;{}",
+            "a".repeat(35),
+            "b".repeat(35),
+            "c".repeat(35)
+        )
+    );
+
+    // Multi-byte UTF-8 interleaved with specials across >64B buffers.
+    let utf8 = format!("{}日本語<&>🚀\"'é{}", "α".repeat(30), "Ω".repeat(30));
+    let want_text = format!(
+        "{}日本語&lt;&amp;&gt;🚀\"'é{}",
+        "α".repeat(30),
+        "Ω".repeat(30)
+    );
+    let want_attr = format!(
+        "{}日本語&lt;&amp;&gt;🚀&quot;&#39;é{}",
+        "α".repeat(30),
+        "Ω".repeat(30)
+    );
+    assert_eq!(escape_text(&utf8).as_ref(), want_text);
+    assert_eq!(escape_attr(&utf8).as_ref(), want_attr);
+    let mut out = String::new();
+    write_escaped_text(&utf8, &mut out);
+    assert_eq!(out, want_text);
+    out.clear();
+    write_escaped_attr(&utf8, &mut out);
+    assert_eq!(out, want_attr);
+}
