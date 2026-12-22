@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use crate::{HostError, SourceLocation};
 use cordis_core::lock::lock;
 use cordis_core::{Component, Fiber, RealmId};
-use cordis_spec::{ConfigValue, HostError, PathSegment, SourceLocation};
+use cordis_spec::{ConfigValue, PathSegment};
 
 pub type ActiveIsolateMap = Arc<Mutex<BTreeMap<String, RealmId>>>;
 

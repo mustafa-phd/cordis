@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::DiagnosticWarning;
 use crate::journal::{ChangeValue, Journal, JournalRecord, ParentTarget, TreeIndex, apply_changes};
-use cordis_spec::value::{ConfigValue, DiagnosticWarning, GROUP_NAME};
+use cordis_spec::value::{ConfigValue, GROUP_NAME};
 
 /// Order-preserving, O(1) tombstoned map for [`PatchOptions::overrides`].
 #[derive(Debug, Clone, Default)]

@@ -404,7 +404,7 @@ pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String
     if let Some(raw_name) = service {
         let name = raw_name.trim();
         return match builtin_plugin_schema(name) {
-            Some(schema) => Ok(schema.to_json_schema_string()),
+            Some(schema) => Ok(super::json_schema::to_json_schema_string(schema)),
             None => {
                 let valid = builtin_service_names().join(", ");
                 Err(format!(
@@ -414,7 +414,8 @@ pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String
         };
     }
 
-    let mut item_entries = strip_schema_keyword(root_entry_schema().to_json_schema());
+    let mut item_entries =
+        strip_schema_keyword(super::json_schema::to_json_schema(root_entry_schema()));
 
     let service_names = builtin_service_names();
     let mut all_of = Vec::with_capacity(service_names.len() + 1);
@@ -461,7 +462,9 @@ pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String
         let Some(plugin_schema) = builtin_plugin_schema(service_name) else {
             continue;
         };
-        let subschema = ConfigValue::object(strip_schema_keyword(plugin_schema.to_json_schema()));
+        let subschema = ConfigValue::object(strip_schema_keyword(
+            super::json_schema::to_json_schema(plugin_schema),
+        ));
         let null_schema = ConfigValue::object(vec![(
             "type".to_owned(),
             ConfigValue::String("null".to_owned()),

@@ -6,7 +6,8 @@ use cordis_core::integrity::{
 };
 use serde::{Deserialize, Serialize};
 
-use cordis_spec::value::{ConfigValue, DiagnosticWarning, PathSegment, deep_equal};
+use crate::DiagnosticWarning;
+use cordis_spec::value::{ConfigValue, PathSegment, deep_equal};
 
 const LTHASH_LANES: usize = 1024;
 const LTHASH_BYTES: usize = LTHASH_LANES * 2;
@@ -857,7 +858,7 @@ pub fn flatten_ref_into<'a>(
     result: &mut HashMap<&'a str, FlatEntryRef<'a>>,
 ) {
     for (position, options) in data.iter().enumerate() {
-        let (id, children) = options.spec_id_and_group_members();
+        let (id, children) = (options.spec_id(), options.group_members());
         if let Some(entry_id) = id {
             if result.capacity() == 0 {
                 result.reserve(data.len() - position);

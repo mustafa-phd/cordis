@@ -11,10 +11,11 @@ use cordis_include::{
     ChangeValue, ComponentMap, ConfigEngine, Include, IncludeConfig, IncludeError,
     LoadReconcileError, OverrideMap, ParentTarget, PatchOptions,
 };
-use cordis_spec::{
-    ConfigValue, DiagnosticWarning, GroupAction, HostError, IsolatePlan, ModuleHandle, PathSegment,
-    SourceLocation, SpecHostBoundary,
+use cordis_include::{
+    DiagnosticWarning, GroupAction, HostError, IsolatePlan, ModuleHandle, SourceLocation,
+    SpecHostBoundary,
 };
+use cordis_spec::{ConfigValue, PathSegment};
 
 #[derive(Default)]
 struct RecordingHost {

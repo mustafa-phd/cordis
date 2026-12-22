@@ -1,9 +1,9 @@
 use std::fmt;
 
+use crate::HostError;
 use cordis_core::integrity::IntegrityError;
 use cordis_core::{AggregateError, CoreError};
 use cordis_fs::FsError;
-use cordis_spec::HostError;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::LoadReconcileError;

@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::{DiagnosticWarning, SpecHostBoundary as _};
 use cordis_core::integrity::{Blake3Hash, IntegrityLedger};
 use cordis_core::lock::lock;
 use cordis_core::{
     AggregateError, Context, FiberSnapshot, FiberState, PendingDiagnostic, format_pending_details,
 };
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions};
-use cordis_spec::{ConfigValue, DiagnosticWarning, SpecHostBoundary as _};
+use cordis_spec::ConfigValue;
 use url::Url;
 
 use crate::engine::ConfigEngine;
@@ -736,7 +737,7 @@ impl Include {
         &self,
         specifier: &str,
         base_url: Option<&str>,
-    ) -> Result<cordis_spec::ModuleHandle, IncludeError> {
+    ) -> Result<crate::ModuleHandle, IncludeError> {
         Ok(lock(&self.state.inner)
             .host
             .import_module(specifier, base_url)?)

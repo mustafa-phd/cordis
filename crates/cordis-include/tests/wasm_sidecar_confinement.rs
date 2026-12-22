@@ -6,11 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_core::{Context, FiberState};
 use cordis_fs::{Fs, FsProvider, LocalFs};
+use cordis_include::GroupAction;
 use cordis_include::host::validate_wasm_actions_sync;
 use cordis_include::{ComponentMap, Include, IncludeConfig};
 use cordis_package_wasm::manifest::DEFAULT_MAX_SIDECAR_MANIFEST_BYTES;
 use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmTrustPolicy, encode_postcard};
-use cordis_spec::{ConfigValue, GroupAction};
+use cordis_spec::ConfigValue;
 use url::Url;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -104,7 +105,7 @@ fn create_wasm_action(specifier: &str) -> GroupAction {
     ];
     GroupAction::Create {
         id: "p1".to_owned(),
-        config: ConfigValue::Object(entries.into_iter().collect()),
+        config: ConfigValue::object(entries.to_vec()),
     }
 }
 

@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions};
-use cordis_spec::{ConfigValue, GroupAction};
+use cordis_include::GroupAction;
+use cordis_spec::ConfigValue;
 
 use super::make_decl;
 use cordis_include::group::{CommitHook, Group, SpecSpawner, decl_id};

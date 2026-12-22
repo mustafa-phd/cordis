@@ -6,12 +6,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
+use crate::{GroupAction, diff_group};
 use cordis_core::lock::lock;
 use cordis_core::{
     AggregateError, Component, Context, CoreError, EffectOutput, Fiber, FiberError, FiberErrorCode,
     FiberSnapshot,
 };
-use cordis_spec::{ConfigValue, GroupAction, diff_group};
+use cordis_spec::ConfigValue;
 use futures_util::future::{Either, join_all, select};
 use serde::{Deserialize, Serialize};
 

@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use cordis_spec::group::{GroupAction, diff_group};
-use cordis_spec::host::{HostError, SpecHostBoundary};
-use cordis_spec::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
-use cordis_spec::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
+use crate::plan::group::{GroupAction, diff_group};
+use crate::plan::host::{HostError, SpecHostBoundary};
+use crate::plan::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
+use crate::{DiagnosticWarning, SourceLocation};
+use cordis_spec::value::{ConfigValue, PathSegment};
 use serde::{Deserialize, Serialize};
 
 use crate::interpolate::{InterpolationIssue, interpolate_env_items};

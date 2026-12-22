@@ -4,10 +4,11 @@ use cordis_include::{
     ChangeValue, Conflict, Journal, JournalRecord, ParentTarget, apply_journal, flatten,
     merge_journal, reconcile,
 };
-use cordis_spec::{
-    ConfigValue, DiagnosticWarning, GroupAction, IsolatePlan, IsolateSnapshot, IsolateTarget,
-    ProviderSnapshot, decode_wire, diff_group, encode_wire, plan_isolate,
+use cordis_include::{
+    DiagnosticWarning, GroupAction, IsolatePlan, IsolateSnapshot, IsolateTarget, ProviderSnapshot,
+    diff_group, plan_isolate,
 };
+use cordis_spec::{ConfigValue, decode_wire, encode_wire};
 
 use crate::common::{component, group, raw};
 

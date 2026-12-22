@@ -3,11 +3,12 @@ use std::sync::Arc;
 use cordis_include::engine::{ApplySnapshotResult, ConfigEngine};
 use cordis_include::journal::{ChangeValue, Conflict, JournalRecord, ParentTarget, merge_journal};
 use cordis_include::patch::PatchOptions;
+use cordis_include::plan::group::GroupAction;
+use cordis_include::plan::host::{HostError, ModuleHandle, SpecHostBoundary};
+use cordis_include::plan::isolate::IsolatePlan;
 use cordis_include::yaml::parse_yaml_with_offsets;
-use cordis_spec::group::GroupAction;
-use cordis_spec::host::{HostError, ModuleHandle, SpecHostBoundary};
-use cordis_spec::isolate::IsolatePlan;
-use cordis_spec::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
+use cordis_include::{DiagnosticWarning, SourceLocation};
+use cordis_spec::value::{ConfigValue, PathSegment};
 use serde::{Deserialize, Serialize};
 
 struct RecordingHost {
