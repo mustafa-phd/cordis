@@ -196,14 +196,11 @@ pub fn parse_form_data(content_type: &str, body: &[u8]) -> Result<FormData, Serv
             Some(off) => off,
             None => break,
         };
-        let mut content_end = content_start + next_delim_rel;
-        if content_end >= 2 && &body[content_end - 2..content_end] == b"\r\n" {
-            content_end -= 2;
-        } else if content_end >= 1 && body[content_end - 1] == b'\n' {
-            content_end -= 1;
-        }
-
-        let part_bytes = &body[content_start..content_end];
+        let raw_part = &body[content_start..content_start + next_delim_rel];
+        let part_bytes = raw_part
+            .strip_suffix(b"\r\n")
+            .or_else(|| raw_part.strip_suffix(b"\n"))
+            .unwrap_or(raw_part);
         let mut name = None;
         let mut filename = None;
         let mut part_ct = "application/octet-stream".to_owned();

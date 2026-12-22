@@ -603,3 +603,26 @@ async fn server_route_preserves_default_body_limit_and_allows_route_override_for
     assert_eq!(res_large.status(), 200);
     assert_eq!(res_large.text(), format!("blob={file_size};"));
 }
+
+#[tokio::test]
+async fn request_form_data_handles_malformed_empty_multipart_part_without_panicking() {
+    use cordis_server::multipart::FormEntry;
+
+    let mut headers = Headers::new();
+    headers.set("content-type", "multipart/form-data; boundary=b");
+    let payload = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n--b--\r\n".to_vec();
+    let req = Request::new(
+        "POST",
+        "/upload",
+        headers,
+        Some(payload),
+        BodyLimit::default(),
+    );
+
+    let form = req
+        .form_data()
+        .await
+        .expect("Request::form_data should succeed on malformed empty part");
+    assert_eq!(form.entries().len(), 1);
+    assert_eq!(form.get("a"), Some(&FormEntry::Text(String::new())));
+}

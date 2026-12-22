@@ -251,3 +251,46 @@ fn encode_form_data_retries_on_text_and_file_payload_boundary_collisions() {
         })
     );
 }
+
+#[test]
+fn parse_form_data_handles_malformed_empty_parts_without_panicking() {
+    let ct = "multipart/form-data; boundary=b";
+
+    // Malformed empty part with CRLF headers immediately followed by closing boundary.
+    let crlf_empty = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n--b--\r\n";
+    let parsed_crlf = parse_form_data(ct, crlf_empty).expect("malformed empty CRLF part");
+    assert_eq!(parsed_crlf.entries().len(), 1);
+    assert_eq!(parsed_crlf.get("a"), Some(&FormEntry::Text(String::new())));
+
+    // Malformed empty part with LF-only header separator before immediate boundary.
+    let lf_empty = b"--b\nContent-Disposition: form-data; name=\"a\"\n\n--b--\n";
+    let parsed_lf = parse_form_data(ct, lf_empty).expect("malformed empty LF part");
+    assert_eq!(parsed_lf.entries().len(), 1);
+    assert_eq!(parsed_lf.get("a"), Some(&FormEntry::Text(String::new())));
+
+    // Empty header block immediately followed by closing boundary.
+    let empty_headers = b"--b\r\n\r\n--b--\r\n";
+    let parsed_empty_headers = parse_form_data(ct, empty_headers).expect("empty header block part");
+    assert!(parsed_empty_headers.entries().is_empty());
+
+    // Part containing a lone LF body byte before the boundary.
+    let lone_lf = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\n--b--\r\n";
+    let parsed_lone_lf = parse_form_data(ct, lone_lf).expect("lone LF body byte part");
+    assert_eq!(parsed_lone_lf.entries().len(), 1);
+    assert_eq!(
+        parsed_lone_lf.get("a"),
+        Some(&FormEntry::Text(String::new()))
+    );
+
+    // Part ending with an intentional CRLF followed by the delimiter CRLF:
+    // only one trailing line break must be stripped.
+    let trailing_crlf =
+        b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n\r\n--b--\r\n";
+    let parsed_trailing_crlf =
+        parse_form_data(ct, trailing_crlf).expect("part with intentional trailing CRLF");
+    assert_eq!(parsed_trailing_crlf.entries().len(), 1);
+    assert_eq!(
+        parsed_trailing_crlf.get("a"),
+        Some(&FormEntry::Text("hello\r\n".to_owned()))
+    );
+}
