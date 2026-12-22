@@ -1,14 +1,8 @@
 //! Zero-regex O(n) byte-level CSS selector scoper for compile-time component style isolation.
-//!
-//! Derives a deterministic 8-hex-character `data-cordis-cid-<hex>` attribute from a template's
-//! [`Blake3Hash`] and rewrites scoped stylesheet selectors to append
-//! `:where([data-cordis-cid-<hex>])` before pseudo-elements while preserving comments, strings,
-//! declaration bodies, `@keyframes`, `@font-face`, and `:global(...)` selectors.
 
 use cordis_core::integrity::Blake3Hash;
 
-/// Derives the deterministic `data-cordis-cid-<8hex>` scope attribute from the first 4 bytes
-/// of a template's [`Blake3Hash`].
+/// Derives `data-cordis-cid-<8hex>` from the first 4 bytes of a template's [`Blake3Hash`].
 #[inline]
 pub fn derive_scope_attr(hash: &Blake3Hash) -> String {
     let b = hash.as_ref();
@@ -29,30 +23,19 @@ pub fn scope_css(css: &str, scope_attr: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockKind {
-    /// Conditional group at-rule (`@media`, `@supports`, `@layer`, `@container`) whose body
-    /// contains nested CSS rules to scope.
     ConditionalGroup,
-    /// Declaration block or unscoped at-rule (`@keyframes`, `@font-face`, etc.) copied verbatim.
     Verbatim,
 }
 
-/// Stateful single-pass O(n) CSS scoper that supports streaming across mixed static/expression
-/// `<style>` chunks while preserving brace and at-rule nesting state.
+/// Stateful single-pass O(n) CSS scoper supporting streaming across mixed static/expression chunks.
 pub(crate) struct CssScoper<'a> {
     scope_attr: &'a str,
-    /// Stack of open `{ ... }` blocks.
     blocks: Vec<BlockKind>,
-    /// Accumulated prelude (selector list or at-rule header) before `{` or `;`.
     prelude: String,
-    /// Active string quote byte (`b'"'` or `b'\''`), if inside a quoted string across chunks.
     in_quote: Option<u8>,
-    /// Whether the previous byte inside a quoted string was an unescaped `\`.
     escape_next: bool,
-    /// Whether currently inside a `/* ... */` comment across chunks.
     in_comment: bool,
-    /// Parenthesis depth inside a rule prelude (e.g. `@media (...)` or `:global(...)`).
     prelude_paren_depth: usize,
-    /// Bracket depth inside a rule prelude (e.g. `[data-x="..."]`).
     prelude_bracket_depth: usize,
 }
 
@@ -75,15 +58,12 @@ impl<'a> CssScoper<'a> {
         self.blocks.last() == Some(&BlockKind::Verbatim)
     }
 
-    /// Processes a static CSS chunk and appends rewritten CSS into `out`.
     pub(crate) fn push_static(&mut self, css: &str, out: &mut String) {
         let bytes = css.as_bytes();
         let mut i = 0usize;
 
         while i < bytes.len() {
             let verbatim = self.in_verbatim_block();
-
-            // Continue an open `/* ... */` comment.
             if self.in_comment {
                 let start = i;
                 while i < bytes.len() {
@@ -94,16 +74,14 @@ impl<'a> CssScoper<'a> {
                     }
                     i += 1;
                 }
-                let slice = &css[start..i];
-                if verbatim {
-                    out.push_str(slice);
+                (if verbatim {
+                    &mut *out
                 } else {
-                    self.prelude.push_str(slice);
-                }
+                    &mut self.prelude
+                })
+                .push_str(&css[start..i]);
                 continue;
             }
-
-            // Continue an open quoted string.
             if let Some(q) = self.in_quote {
                 let start = i;
                 while i < bytes.len() {
@@ -111,76 +89,69 @@ impl<'a> CssScoper<'a> {
                     if self.escape_next {
                         self.escape_next = false;
                         i += css[i..].chars().next().map_or(1, char::len_utf8);
-                        continue;
-                    }
-                    if b == b'\\' {
+                    } else if b == b'\\' {
                         self.escape_next = true;
                         i += 1;
-                        continue;
-                    }
-                    i += 1;
-                    if b == q {
-                        self.in_quote = None;
-                        break;
+                    } else {
+                        i += 1;
+                        if b == q {
+                            self.in_quote = None;
+                            break;
+                        }
                     }
                 }
-                let slice = &css[start..i];
-                if verbatim {
-                    out.push_str(slice);
+                (if verbatim {
+                    &mut *out
                 } else {
-                    self.prelude.push_str(slice);
-                }
+                    &mut self.prelude
+                })
+                .push_str(&css[start..i]);
                 continue;
             }
-
-            // Consume a backslash-escaped character outside comments and quotes.
             if self.escape_next {
                 self.escape_next = false;
-                let ch_len = css[i..].chars().next().map_or(1, char::len_utf8);
-                let slice = &css[i..i + ch_len];
-                if verbatim {
-                    out.push_str(slice);
+                let n = css[i..].chars().next().map_or(1, char::len_utf8);
+                (if verbatim {
+                    &mut *out
                 } else {
-                    self.prelude.push_str(slice);
-                }
-                i += ch_len;
+                    &mut self.prelude
+                })
+                .push_str(&css[i..i + n]);
+                i += n;
                 continue;
             }
 
             let b = bytes[i];
-
-            // Backslash escape outside quotes (e.g. `.md\:w-1\/2`, `.a\"b`, `\{`).
             if b == b'\\' {
                 self.escape_next = true;
-                if verbatim {
-                    out.push('\\');
+                (if verbatim {
+                    &mut *out
                 } else {
-                    self.prelude.push('\\');
-                }
+                    &mut self.prelude
+                })
+                .push('\\');
                 i += 1;
                 continue;
             }
-
-            // Start of CSS comment `/*`.
             if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
                 self.in_comment = true;
-                if verbatim {
-                    out.push_str("/*");
+                (if verbatim {
+                    &mut *out
                 } else {
-                    self.prelude.push_str("/*");
-                }
+                    &mut self.prelude
+                })
+                .push_str("/*");
                 i += 2;
                 continue;
             }
-
-            // Start of quoted string.
             if b == b'"' || b == b'\'' {
                 self.in_quote = Some(b);
-                if verbatim {
-                    out.push(b as char);
+                (if verbatim {
+                    &mut *out
                 } else {
-                    self.prelude.push(b as char);
-                }
+                    &mut self.prelude
+                })
+                .push(b as char);
                 i += 1;
                 continue;
             }
@@ -215,7 +186,6 @@ impl<'a> CssScoper<'a> {
                 continue;
             }
 
-            // Rule-level scanning (top-level or inside a conditional group at-rule).
             match b {
                 b'(' => {
                     self.prelude_paren_depth += 1;
@@ -238,7 +208,6 @@ impl<'a> CssScoper<'a> {
                     i += 1;
                 }
                 b';' if self.prelude_paren_depth == 0 && self.prelude_bracket_depth == 0 => {
-                    // Statement at-rule (e.g. `@import ...;`, `@charset ...;`, `@layer a, b;`).
                     out.push_str(&self.prelude);
                     out.push(';');
                     self.prelude.clear();
@@ -266,7 +235,6 @@ impl<'a> CssScoper<'a> {
                     i += 1;
                 }
                 b'}' if self.prelude_paren_depth == 0 && self.prelude_bracket_depth == 0 => {
-                    // Closing brace of an enclosing conditional group at-rule.
                     if !self.prelude.is_empty() {
                         out.push_str(&self.prelude);
                         self.prelude.clear();
@@ -295,7 +263,6 @@ impl<'a> CssScoper<'a> {
         }
     }
 
-    /// Flushes any remaining buffered prelude bytes (e.g. trailing whitespace or comments).
     pub(crate) fn finish(&mut self, out: &mut String) {
         if !self.prelude.is_empty() {
             out.push_str(&self.prelude);
@@ -304,7 +271,7 @@ impl<'a> CssScoper<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum AtRuleKind {
     NotAtRule,
     ConditionalGroup,
@@ -317,24 +284,31 @@ fn classify_at_rule(prelude: &str) -> AtRuleKind {
     if bytes.get(i) != Some(&b'@') {
         return AtRuleKind::NotAtRule;
     }
-    let name_start = i + 1;
-    let mut name_end = name_start;
-    while name_end < bytes.len()
-        && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
-    {
-        name_end += 1;
+    let start = i + 1;
+    let mut end = start;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+        end += 1;
     }
-    let name = &prelude[name_start..name_end];
-    if name.eq_ignore_ascii_case("media")
-        || name.eq_ignore_ascii_case("supports")
-        || name.eq_ignore_ascii_case("layer")
-        || name.eq_ignore_ascii_case("container")
+    let name = &prelude[start..end];
+    if ["media", "supports", "layer", "container"]
+        .iter()
+        .any(|kw| name.eq_ignore_ascii_case(kw))
     {
         AtRuleKind::ConditionalGroup
     } else {
-        // `@keyframes`, `@-webkit-keyframes`, `@font-face`, `@page`, `@property`, etc.
         AtRuleKind::UnscopedBlock
     }
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i < bytes.len() {
+        if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            return i + 2;
+        }
+        i += 1;
+    }
+    i
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
@@ -342,14 +316,7 @@ fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
         if bytes[i].is_ascii_whitespace() {
             i += 1;
         } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
+            i = skip_block_comment(bytes, i);
         } else {
             break;
         }
@@ -367,60 +334,49 @@ fn next_escape_end(s: &str, backslash_idx: usize) -> usize {
     }
 }
 
+/// Advances past quoted string contents, `/* ... */` comments, backslash escapes, or quote opens.
+/// Returns `Some(next_i)` if consumed, `None` for normal selector bytes.
 #[inline]
-fn next_escape_end_bytes(bytes: &[u8], backslash_idx: usize) -> usize {
-    let after = backslash_idx + 1;
-    if after < bytes.len() {
-        after + 1
-    } else {
-        bytes.len()
+fn skip_css_trivia(s: &str, i: usize, in_quote: &mut Option<u8>) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let b = bytes[i];
+    if let Some(q) = *in_quote {
+        if b == b'\\' {
+            return Some(next_escape_end(s, i));
+        }
+        if b == q {
+            *in_quote = None;
+        }
+        return Some(i + 1);
     }
+    if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        return Some(skip_block_comment(bytes, i));
+    }
+    if b == b'\\' {
+        return Some(next_escape_end(s, i));
+    }
+    if b == b'"' || b == b'\'' {
+        *in_quote = Some(b);
+        return Some(i + 1);
+    }
+    None
 }
 
-/// Rewrites a comma-separated CSS selector list in place into `out`.
 fn rewrite_selector_list(selector_list: &str, scope_attr: &str, out: &mut String) {
     let bytes = selector_list.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut in_quote: Option<u8> = None;
-
+    let (mut start, mut i, mut paren, mut bracket) = (0, 0, 0usize, 0usize);
+    let mut in_quote = None;
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' {
-                i = next_escape_end(selector_list, i);
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
+        if let Some(next) = skip_css_trivia(selector_list, i, &mut in_quote) {
+            i = next;
             continue;
         }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\\' {
-            i = next_escape_end(selector_list, i);
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => in_quote = Some(b),
-            b'(' => paren_depth += 1,
-            b')' => paren_depth = paren_depth.saturating_sub(1),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b',' if paren_depth == 0 && bracket_depth == 0 => {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 => {
                 rewrite_single_selector(&selector_list[start..i], scope_attr, out);
                 out.push(',');
                 start = i + 1;
@@ -429,68 +385,57 @@ fn rewrite_selector_list(selector_list: &str, scope_attr: &str, out: &mut String
         }
         i += 1;
     }
-
     rewrite_single_selector(&selector_list[start..], scope_attr, out);
 }
 
-#[derive(Debug)]
 struct SelectorToken<'a> {
     text: &'a str,
     is_combinator: bool,
     is_global: bool,
 }
 
-/// Rewrites a single selector (without top-level commas), unwrapping `:global(...)` verbatim
-/// and appending `:where([<scope_attr>])` to the rightmost local compound selector before any
-/// pseudo-element.
 fn rewrite_single_selector(raw: &str, scope_attr: &str, out: &mut String) {
     let bytes = raw.as_bytes();
-    // Preserve leading whitespace/comments verbatim.
     let lead_end = skip_ws_and_comments(bytes, 0);
     if lead_end >= bytes.len() {
         out.push_str(raw);
         return;
     }
-
-    // Preserve trailing whitespace verbatim.
     let mut trail_start = bytes.len();
     while trail_start > lead_end && bytes[trail_start - 1].is_ascii_whitespace() {
         trail_start -= 1;
     }
-
     out.push_str(&raw[..lead_end]);
-    let core = &raw[lead_end..trail_start];
-
-    // Tokenize `core` into alternating compound selectors and combinators (whitespace, `>`, `+`, `~`).
-    let tokens = split_selector_compounds(core);
-
-    // Find the last non-combinator, non-global compound selector to receive `:where([scope_attr])`.
+    let tokens = split_selector_compounds(&raw[lead_end..trail_start]);
     let target_idx = tokens
         .iter()
-        .rposition(|tok| !tok.is_combinator && !tok.is_global);
-
+        .rposition(|t| !t.is_combinator && !t.is_global);
     for (idx, tok) in tokens.iter().enumerate() {
         if tok.is_combinator {
             out.push_str(tok.text);
-        } else if tok.is_global {
-            unwrap_global_compound(tok.text, out);
         } else if Some(idx) == target_idx {
-            append_scope_to_compound(tok.text, scope_attr, out);
+            let split_pos = find_pseudo_element_offset(tok.text);
+            unwrap_global_compound(&tok.text[..split_pos], out);
+            out.push_str(":where([");
+            out.push_str(scope_attr);
+            out.push_str("])");
+            out.push_str(&tok.text[split_pos..]);
         } else {
-            // Unwrap any embedded `:global(...)` if present, otherwise emit verbatim.
             unwrap_global_compound(tok.text, out);
         }
     }
-
     out.push_str(&raw[trail_start..]);
 }
 
-/// Splits a trimmed single selector into compound segments and combinator segments.
+#[inline]
+fn is_combinator_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'>' | b'+' | b'~')
+}
+
 fn split_selector_compounds(core: &str) -> Vec<SelectorToken<'_>> {
     let bytes = core.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
-
     while i < bytes.len() {
         if is_combinator_byte(bytes[i]) {
             let start = i;
@@ -504,152 +449,58 @@ fn split_selector_compounds(core: &str) -> Vec<SelectorToken<'_>> {
             });
             continue;
         }
-
         let start = i;
-        let mut paren_depth = 0usize;
-        let mut bracket_depth = 0usize;
-        let mut in_quote: Option<u8> = None;
-
+        let (mut paren, mut bracket) = (0usize, 0usize);
+        let mut in_quote = None;
         while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = in_quote {
-                if b == b'\\' {
-                    i = next_escape_end(core, i);
-                    continue;
-                }
-                if b == q {
-                    in_quote = None;
-                }
-                i += 1;
+            if let Some(next) = skip_css_trivia(core, i, &mut in_quote) {
+                i = next;
                 continue;
             }
-            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
+            match bytes[i] {
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                c if paren == 0 && bracket == 0 && is_combinator_byte(c) => break,
+                _ => {}
             }
-            if b == b'\\' {
-                i = next_escape_end(core, i);
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => {
-                    in_quote = Some(b);
-                    i += 1;
-                }
-                b'(' => {
-                    paren_depth += 1;
-                    i += 1;
-                }
-                b')' => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                    i += 1;
-                }
-                b'[' => {
-                    bracket_depth += 1;
-                    i += 1;
-                }
-                b']' => {
-                    bracket_depth = bracket_depth.saturating_sub(1);
-                    i += 1;
-                }
-                c if paren_depth == 0 && bracket_depth == 0 && is_combinator_byte(c) => {
-                    break;
-                }
-                _ => i += 1,
-            }
+            i += 1;
         }
-
         let seg = &core[start..i];
-        if skip_ws_and_comments(seg.as_bytes(), 0) == seg.len() {
-            tokens.push(SelectorToken {
-                text: seg,
-                is_combinator: true,
-                is_global: false,
-            });
-        } else {
-            let is_global = is_pure_global_compound(seg);
-            tokens.push(SelectorToken {
-                text: seg,
-                is_combinator: false,
-                is_global,
-            });
-        }
+        let is_combinator = skip_ws_and_comments(seg.as_bytes(), 0) == seg.len();
+        let is_global = !is_combinator && is_pure_global_compound(seg);
+        tokens.push(SelectorToken {
+            text: seg,
+            is_combinator,
+            is_global,
+        });
     }
-
     tokens
 }
 
-#[inline]
-fn is_combinator_byte(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'>' | b'+' | b'~')
-}
-
-/// Returns `true` if `seg` is exactly `:global(...)` (case-insensitive) with balanced parens
-/// spanning the entire segment.
 fn is_pure_global_compound(seg: &str) -> bool {
     let bytes = seg.as_bytes();
-    if bytes.len() < 9 || !bytes[..8].eq_ignore_ascii_case(b":global(") {
-        return false;
-    }
-    find_matching_paren(bytes, 7) == Some(bytes.len() - 1)
+    bytes.len() >= 9
+        && bytes[..8].eq_ignore_ascii_case(b":global(")
+        && find_matching_paren(seg, 7) == Some(bytes.len() - 1)
 }
 
-/// Emits `seg` with any `:global(...)` occurrences unwrapped verbatim, while ignoring
-/// `:global(...)` inside quoted strings, CSS comments, or backslash escapes.
 fn unwrap_global_compound(seg: &str, out: &mut String) {
     let bytes = seg.as_bytes();
-    let mut i = 0usize;
-    let mut last = 0usize;
-    let mut in_quote: Option<u8> = None;
-
+    let (mut i, mut last) = (0usize, 0usize);
+    let mut in_quote = None;
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' {
-                i = next_escape_end(seg, i);
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
+        if let Some(next) = skip_css_trivia(seg, i, &mut in_quote) {
+            i = next;
             continue;
         }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\\' {
-            i = next_escape_end(seg, i);
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == b':'
+        if bytes[i] == b':'
             && i + 8 <= bytes.len()
             && bytes[i..i + 8].eq_ignore_ascii_case(b":global(")
-            && let Some(close) = find_matching_paren(bytes, i + 7)
+            && let Some(close) = find_matching_paren(seg, i + 7)
         {
-            if last < i {
-                out.push_str(&seg[last..i]);
-            }
+            out.push_str(&seg[last..i]);
             out.push_str(&seg[i + 8..close]);
             i = close + 1;
             last = i;
@@ -657,133 +508,60 @@ fn unwrap_global_compound(seg: &str, out: &mut String) {
         }
         i += 1;
     }
-    if last < seg.len() {
-        out.push_str(&seg[last..]);
-    }
+    out.push_str(&seg[last..]);
 }
 
-/// Appends `:where([<scope_attr>])` to `compound` immediately before any pseudo-element
-/// (`::before`, `::after`, etc., or legacy single-colon `:before`, `:after`, `:first-line`,
-/// `:first-letter`).
-fn append_scope_to_compound(compound: &str, scope_attr: &str, out: &mut String) {
-    let split_pos = find_pseudo_element_offset(compound);
-    unwrap_global_compound(&compound[..split_pos], out);
-    out.push_str(":where([");
-    out.push_str(scope_attr);
-    out.push_str("])");
-    out.push_str(&compound[split_pos..]);
-}
-
-/// Finds the byte offset of the first top-level pseudo-element in `compound`, or `compound.len()`.
 fn find_pseudo_element_offset(compound: &str) -> usize {
     let bytes = compound.as_bytes();
-    let mut i = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut in_quote: Option<u8> = None;
-
+    let (mut i, mut paren, mut bracket) = (0usize, 0usize, 0usize);
+    let mut in_quote = None;
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' {
-                i = next_escape_end(compound, i);
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
+        if let Some(next) = skip_css_trivia(compound, i, &mut in_quote) {
+            i = next;
             continue;
         }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\\' {
-            i = next_escape_end(compound, i);
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => in_quote = Some(b),
-            b'(' => paren_depth += 1,
-            b')' => paren_depth = paren_depth.saturating_sub(1),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b':' if paren_depth == 0 && bracket_depth == 0 => {
-                // Double-colon pseudo-element (`::before`, `::after`, `::placeholder`, etc.).
-                if bytes.get(i + 1) == Some(&b':') {
-                    return i;
-                }
-                // Legacy single-colon CSS2 pseudo-elements.
-                let rest = &compound[i + 1..];
-                if starts_with_legacy_pseudo_element(rest) {
-                    return i;
-                }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b':' if paren == 0
+                && bracket == 0
+                && (bytes.get(i + 1) == Some(&b':')
+                    || starts_with_legacy_pseudo_element(&compound[i + 1..])) =>
+            {
+                return i;
             }
             _ => {}
         }
         i += 1;
     }
-
     compound.len()
 }
 
 fn starts_with_legacy_pseudo_element(rest: &str) -> bool {
-    for kw in ["before", "after", "first-line", "first-letter"] {
-        if rest.len() >= kw.len() && rest.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
-        {
-            let next = rest.as_bytes().get(kw.len());
-            if next.is_none() || !next.unwrap().is_ascii_alphanumeric() && next != Some(&b'-') {
-                return true;
-            }
-        }
-    }
-    false
+    ["before", "after", "first-line", "first-letter"]
+        .iter()
+        .any(|kw| {
+            rest.len() >= kw.len()
+                && rest.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+                && rest
+                    .as_bytes()
+                    .get(kw.len())
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-')
+        })
 }
 
-/// Finds the matching `)` for an opening `(` at `open_idx`, skipping quotes and comments.
-fn find_matching_paren(bytes: &[u8], open_idx: usize) -> Option<usize> {
-    let mut i = open_idx + 1;
-    let mut depth = 1usize;
-    let mut in_quote: Option<u8> = None;
-
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let (mut i, mut depth) = (open_idx + 1, 1usize);
+    let mut in_quote = None;
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
+        if let Some(next) = skip_css_trivia(s, i, &mut in_quote) {
+            i = next;
             continue;
         }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\\' {
-            i = next_escape_end_bytes(bytes, i);
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => in_quote = Some(b),
+        match bytes[i] {
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
