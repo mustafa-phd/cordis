@@ -5,9 +5,8 @@ use std::fmt;
 use cordis_spec::value::ConfigValue;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::extract_top_level_array;
-use crate::patch::{OverrideMap, PatchOptions};
-use crate::yaml::{YamlError, parse_yaml_with_offsets};
+use crate::patch::PatchOptions;
+use crate::yaml::{YamlError, parse_top_level_array};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidModeError {
@@ -29,7 +28,6 @@ impl fmt::Display for InvalidModeError {
         write!(f, "invalid config mode {:?}: {}", self.mode, self.reason)
     }
 }
-
 impl std::error::Error for InvalidModeError {}
 
 pub fn validate_mode_name(mode: &str) -> Result<&str, InvalidModeError> {
@@ -42,7 +40,7 @@ pub fn validate_mode_name(mode: &str) -> Result<&str, InvalidModeError> {
     if mode.contains(['/', '\\']) {
         return Err(InvalidModeError::new(
             mode,
-            "mode name cannot contain path separators ('/' or '\\')",
+            "mode name cannot contain path separators",
         ));
     }
     let trimmed = mode.trim();
@@ -85,8 +83,7 @@ pub fn parse_overlay_yaml(
     filename: &str,
     content: &str,
 ) -> Result<Vec<ConfigValue>, Vec<YamlError>> {
-    let (mut doc, offsets) = parse_yaml_with_offsets(content);
-    extract_top_level_array(filename, content, &mut doc, &offsets)
+    parse_top_level_array(filename, content)
 }
 
 fn index_entries<'a>(list: &'a [ConfigValue], index: &mut HashMap<&'a str, Cow<'a, ConfigValue>>) {
@@ -100,15 +97,15 @@ fn index_entries<'a>(list: &'a [ConfigValue], index: &mut HashMap<&'a str, Cow<'
     }
 }
 
-fn merge_config_objects(base: &ConfigValue, overlay: &ConfigValue) -> ConfigValue {
-    let (ConfigValue::Object(base_obj), ConfigValue::Object(overlay_obj)) = (base, overlay) else {
+fn merge_objects(base: &ConfigValue, overlay: &ConfigValue) -> ConfigValue {
+    let (ConfigValue::Object(b), ConfigValue::Object(o)) = (base, overlay) else {
         return overlay.clone();
     };
-    let mut merged = base_obj.clone();
-    for (k, v) in overlay_obj.iter() {
+    let mut merged = b.clone();
+    for (k, v) in o {
         let next = match merged.get(k) {
             Some(ex) if matches!((ex, v), (ConfigValue::Object(_), ConfigValue::Object(_))) => {
-                merge_config_objects(ex, v)
+                merge_objects(ex, v)
             }
             _ => v.clone(),
         };
@@ -123,55 +120,45 @@ pub fn overlay_layers_to_patches(
 ) -> Vec<PatchOptions> {
     let mut known: HashMap<&str, Cow<'_, ConfigValue>> = HashMap::with_capacity(base_data.len());
     index_entries(base_data, &mut known);
-
-    let mut patches = Vec::with_capacity(layers.iter().map(|l| l.len()).sum());
+    let mut patches = Vec::new();
     for &layer in layers {
         for entry in layer {
             let Some(id) = entry.spec_id().filter(|id| known.contains_key(id)) else {
                 patches.push(PatchOptions {
-                    id: None,
                     insert: Some(vec![entry.clone()]),
-                    name: None,
-                    overrides: OverrideMap::new(),
+                    ..Default::default()
                 });
                 if let Some(id) = entry.spec_id() {
                     known.insert(id, Cow::Borrowed(entry));
-                    if let Some(children) = entry.group_members() {
-                        index_entries(children, &mut known);
+                    if let Some(c) = entry.group_members() {
+                        index_entries(c, &mut known);
                     }
                 }
                 continue;
             };
-
             let Some(fields) = entry.as_object() else {
                 continue;
             };
-            let existing = known.get_mut(id).expect("checked above");
+            let existing = known.get_mut(id).expect("checked");
             let mut patch = PatchOptions {
                 id: Some(id.to_owned()),
-                insert: None,
-                name: None,
-                overrides: OverrideMap::with_capacity(fields.len()),
+                ..Default::default()
             };
-
             for (key, value) in fields {
                 if key == "id" {
                     continue;
                 }
-                if key == "name"
-                    && let (Some(ex_name), Some(ov_name)) = (existing.spec_name(), value.as_str())
-                    && ex_name == ov_name
-                {
-                    patch.name = Some(ov_name.to_owned());
+                if key == "name" && existing.spec_name() == value.as_str() {
+                    patch.name = value.as_str().map(str::to_owned);
                     continue;
                 }
                 let eff = if key == "config"
-                    && let Some(ex_cfg) = existing.get("config")
+                    && let Some(ex) = existing.get("config")
                     && matches!(
-                        (ex_cfg, value),
+                        (ex, value),
                         (ConfigValue::Object(_), ConfigValue::Object(_))
                     ) {
-                    merge_config_objects(ex_cfg, value)
+                    merge_objects(ex, value)
                 } else {
                     value.clone()
                 };

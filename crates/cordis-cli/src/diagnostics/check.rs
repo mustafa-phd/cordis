@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use cordis_include::{
-    InterpolationIssue, ParsedDocument, interpolate_env, parse_yaml, unresolved_aliases,
-};
+use cordis_include::{InterpolationIssue, ParsedDocument, interpolate_env, parse_yaml};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_include::{
     apply_patches, overlay_layers_to_patches, resolve_overlay_paths, validate_mode_name,
@@ -130,30 +128,12 @@ fn collect_yaml_doc_diagnostics(
         None => msg.to_string(),
     };
 
-    // Explicitly collect unresolved aliases and deduplicate against `doc.errors` in O(1).
-    let mut alias_error_keys: HashSet<(usize, usize, String)> = HashSet::new();
-    if let Some(ref root) = doc.root {
-        for err in unresolved_aliases(root) {
-            let key = (err.range.start, err.range.end, err.message.clone());
-            if alias_error_keys.insert(key) {
-                let (line, col) = doc.lines.line_pos(err.range.start);
-                diagnostics.push(CheckDiagnostic {
-                    kind: CheckDiagnosticKind::UnresolvedAlias,
-                    message: format_msg(&err.message),
-                    line: Some(line),
-                    column: Some(col),
-                });
-            }
-        }
-    }
-
     let mut seen_yaml_errors: HashSet<(usize, usize, String)> = HashSet::new();
     for err in &doc.errors {
-        let key = (err.range.start, err.range.end, err.message.clone());
-        if alias_error_keys.contains(&key) || !seen_yaml_errors.insert(key) {
+        let key = (err.line, err.column, err.message.clone());
+        if !seen_yaml_errors.insert(key) {
             continue;
         }
-        let (line, col) = doc.lines.line_pos(err.range.start);
         let kind = if err.message.to_ascii_lowercase().contains("alias") {
             CheckDiagnosticKind::UnresolvedAlias
         } else {
@@ -162,8 +142,8 @@ fn collect_yaml_doc_diagnostics(
         diagnostics.push(CheckDiagnostic {
             kind,
             message: format_msg(&err.message),
-            line: Some(line),
-            column: Some(col),
+            line: Some(err.line),
+            column: Some(err.column),
         });
     }
 }
@@ -191,11 +171,7 @@ pub fn check_yaml_content(
         };
     }
 
-    let root_pos = doc
-        .root
-        .as_ref()
-        .map(|n| doc.lines.line_pos(n.range().start));
-    validate_parsed_config_value(config_path, &doc.value, root_pos, env, extra_plugins)
+    validate_parsed_config_value(config_path, &doc.value, doc.root_pos, env, extra_plugins)
 }
 
 pub(super) fn validate_parsed_config_value(
@@ -434,11 +410,7 @@ fn parse_layer_for_check(
     match doc.value {
         ConfigValue::Array(items) => Some(items),
         _ => {
-            let (line, col) = doc
-                .root
-                .as_ref()
-                .map(|n| doc.lines.line_pos(n.range().start))
-                .unwrap_or((1, 1));
+            let (line, col) = doc.root_pos.unwrap_or((1, 1));
             diagnostics.push(CheckDiagnostic {
                 kind: CheckDiagnosticKind::Schema,
                 message: format_msg("config file must be a top-level array"),
@@ -518,10 +490,7 @@ pub fn resolve_config_file_with_mode(
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-        let root_pos = doc
-            .root
-            .as_ref()
-            .map(|n| doc.lines.line_pos(n.range().start));
+        let root_pos = doc.root_pos;
         let layers = vec![ConfigLayerSource {
             path: display_path.clone(),
             value: doc.value.clone(),

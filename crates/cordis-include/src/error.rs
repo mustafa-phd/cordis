@@ -3,10 +3,73 @@ use std::fmt;
 use cordis_core::integrity::IntegrityError;
 use cordis_core::{AggregateError, CoreError};
 use cordis_fs::FsError;
-use cordis_spec::HostError;
+use cordis_spec::{HostError, PathSegment};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::LoadReconcileError;
+use crate::interpolate::InterpolationIssue;
+use crate::yaml::YamlError;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoadReconcileError {
+    Yaml(Vec<YamlError>),
+    EnvInterpolation(Vec<InterpolationIssue>),
+    Host(HostError),
+}
+
+fn fmt_path(path: &[PathSegment]) -> String {
+    path.iter().fold(String::from("$"), |mut out, s| {
+        match s {
+            PathSegment::Key(k) => out.push_str(&format!(".{k}")),
+            PathSegment::Index(i) => out.push_str(&format!("[{i}]")),
+        }
+        out
+    })
+}
+
+fn fmt_list(f: &mut fmt::Formatter<'_>, label: &str, items: &[String]) -> fmt::Result {
+    match items {
+        [] => write!(f, "{label} error"),
+        [one] => f.write_str(one),
+        many => {
+            write!(f, "Found {} {label} errors:", many.len())?;
+            for item in many {
+                write!(f, "\n  - {item}")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+impl fmt::Display for LoadReconcileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Yaml(errs) => {
+                let items: Vec<String> = errs.iter().map(ToString::to_string).collect();
+                fmt_list(f, "YAML", &items)
+            }
+            Self::EnvInterpolation(issues) => {
+                let items: Vec<String> = issues
+                    .iter()
+                    .map(|i| format!("{}: {}", fmt_path(&i.path), i.message))
+                    .collect();
+                fmt_list(f, "env interpolation", &items)
+            }
+            Self::Host(e) => write!(f, "host error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadReconcileError {}
+impl From<Vec<YamlError>> for LoadReconcileError {
+    fn from(e: Vec<YamlError>) -> Self {
+        Self::Yaml(e)
+    }
+}
+impl From<HostError> for LoadReconcileError {
+    fn from(e: HostError) -> Self {
+        Self::Host(e)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IncludeErrorKind {
@@ -64,7 +127,7 @@ impl fmt::Display for IncludeError {
             Self::Core(e) => write!(f, "core error: {e}"),
             Self::Aggregate(e) => write!(f, "{e}"),
             Self::NotFound(p) => write!(f, "config file not found: {p}"),
-            Self::StaleWrite => write!(f, "config file changed before atomic rename"),
+            Self::StaleWrite => f.write_str("config file changed before atomic rename"),
             Self::InvalidConfig(m) => write!(f, "invalid config: {m}"),
             Self::Integrity(e) => write!(f, "integrity error: {e}"),
         }
@@ -75,17 +138,7 @@ impl std::error::Error for IncludeError {}
 
 macro_rules! impl_from_err {
     ($($ty:ty => $var:ident),* $(,)?) => {
-        $(impl From<$ty> for IncludeError {
-            fn from(err: $ty) -> Self { Self::$var(err) }
-        })*
+        $(impl From<$ty> for IncludeError { fn from(err: $ty) -> Self { Self::$var(err) } })*
     };
 }
-
-impl_from_err!(
-    FsError => Fs,
-    LoadReconcileError => LoadReconcile,
-    HostError => Host,
-    CoreError => Core,
-    AggregateError => Aggregate,
-    IntegrityError => Integrity,
-);
+impl_from_err!(FsError => Fs, LoadReconcileError => LoadReconcile, HostError => Host, CoreError => Core, AggregateError => Aggregate, IntegrityError => Integrity);
