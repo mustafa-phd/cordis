@@ -82,14 +82,8 @@ pub struct SignedTemplateBundle {
 }
 impl SignedTemplateBundle {
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn sign(
-        path: impl Into<String>,
-        tpl: &CompiledTemplate,
-        kp: &MlDsa65Keypair,
-    ) -> Result<Self, TemplateError> {
-        Self::sign_with(path.into(), tpl, kp, |k, d| {
-            k.secret_key().sign(d.as_bytes(), TEMPLATE_BUNDLE_CONTEXT)
-        })
+    crate::m! {
+        pub fn sign(path: impl Into<String>, tpl: &CompiledTemplate, kp: &MlDsa65Keypair) -> Result<Self, TemplateError> { Self::sign_with(path.into(), tpl, kp, |k, d| k.secret_key().sign(d.as_bytes(), TEMPLATE_BUNDLE_CONTEXT)) }
     }
     crate::m! {
         pub fn compute_digest(ver: u16, key_id: &Blake3Hash, path: &str, payload: &[u8]) -> Blake3Hash { let mut h = Blake3Hasher::new(); h.update(TEMPLATE_BUNDLE_CONTEXT).update(&[0]).update(&ver.to_le_bytes()).update(key_id.as_bytes()).update_len_prefixed(path.as_bytes()).update_len_prefixed(payload); h.finalize() }
@@ -99,30 +93,14 @@ impl SignedTemplateBundle {
         pub fn verify_with_trust_store(&self, s: &TemplateTrustStore) -> Result<CompiledTemplate, TemplateError> { self.verify_with_trust_store_and_max_bytes(s, DEFAULT_MAX_POSTCARD_BYTES) }
         pub fn verify_with_trust_store_and_max_bytes(&self, s: &TemplateTrustStore, max_b: usize) -> Result<CompiledTemplate, TemplateError> { self.check_hdr(max_b)?; self.verify_with_max_bytes(s.get(&self.key_id).ok_or(TemplateError::Integrity(IntegrityError::VerificationFailed))?, max_b) }
         fn check_hdr(&self, max_b: usize) -> Result<(), TemplateError> { if self.payload.len() > max_b { return Err(TemplateError::Codec(format!("signed bundle payload {} exceeds {max_b} bytes", self.payload.len()))); } else if self.version != TEMPLATE_BUNDLE_VERSION { return Err(TemplateError::Codec(format!("unsupported bundle version {} (expected {TEMPLATE_BUNDLE_VERSION})", self.version))); } Ok(()) }
-    }
-    pub fn verify_with_max_bytes(
-        &self,
-        pk: &MlDsa65PublicKey,
-        max_b: usize,
-    ) -> Result<CompiledTemplate, TemplateError> {
-        self.check_hdr(max_b)?;
-        let actual = Self::compute_digest(self.version, &self.key_id, &self.path, &self.payload);
-        if actual != self.digest {
-            return Err(TemplateError::Integrity(IntegrityError::DigestMismatch {
-                label: self.path.clone(),
-                expected: self.digest,
-                actual,
-            }));
+        pub fn verify_with_max_bytes(&self, pk: &MlDsa65PublicKey, max_b: usize) -> Result<CompiledTemplate, TemplateError> {
+            self.check_hdr(max_b)?;
+            let actual = Self::compute_digest(self.version, &self.key_id, &self.path, &self.payload);
+            if actual != self.digest { return Err(TemplateError::Integrity(IntegrityError::DigestMismatch { label: self.path.clone(), expected: self.digest, actual })); }
+            if self.key_id != pk.key_id() { return Err(TemplateError::Integrity(IntegrityError::VerificationFailed)); }
+            pk.verify_strict(actual.as_bytes(), &self.signature, TEMPLATE_BUNDLE_CONTEXT)?;
+            CompiledTemplate::from_postcard_with_limits(&self.payload, max_b, DEFAULT_MAX_POSTCARD_DEPTH)
         }
-        if self.key_id != pk.key_id() {
-            return Err(TemplateError::Integrity(IntegrityError::VerificationFailed));
-        }
-        pk.verify_strict(actual.as_bytes(), &self.signature, TEMPLATE_BUNDLE_CONTEXT)?;
-        CompiledTemplate::from_postcard_with_limits(
-            &self.payload,
-            max_b,
-            DEFAULT_MAX_POSTCARD_DEPTH,
-        )
     }
 }
 
@@ -157,31 +135,24 @@ impl TemplateTrustStore {
     }
 }
 impl Serialize for TemplateTrustStore {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut pairs: Vec<_> = self.keys.iter().map(|(&id, pk)| (id, pk)).collect();
-        pairs.sort_unstable_by_key(|(id, _)| *id);
-        let mut revoked: Vec<_> = self.revoked.iter().copied().collect();
-        revoked.sort_unstable();
-        TrustStoreWire {
-            keys: pairs.into_iter().map(|(_, pk)| pk.clone()).collect(),
-            revoked,
+    crate::m! {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let mut pairs: Vec<_> = self.keys.iter().map(|(&id, pk)| (id, pk)).collect();
+            pairs.sort_unstable_by_key(|(id, _)| *id);
+            let mut revoked: Vec<_> = self.revoked.iter().copied().collect();
+            revoked.sort_unstable();
+            TrustStoreWire { keys: pairs.into_iter().map(|(_, pk)| pk.clone()).collect(), revoked }.serialize(s)
         }
-        .serialize(s)
     }
 }
 impl<'de> Deserialize<'de> for TemplateTrustStore {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let wire = TrustStoreWire::deserialize(d)?;
-        let revoked: HashSet<_> = wire.revoked.into_iter().collect();
-        let keys = wire
-            .keys
-            .into_iter()
-            .filter_map(|pk| {
-                let id = pk.key_id();
-                (!revoked.contains(&id)).then_some((id, pk))
-            })
-            .collect();
-        Ok(Self { keys, revoked })
+    crate::m! {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let wire = TrustStoreWire::deserialize(d)?;
+            let revoked: HashSet<_> = wire.revoked.into_iter().collect();
+            let keys = wire.keys.into_iter().filter_map(|pk| { let id = pk.key_id(); (!revoked.contains(&id)).then_some((id, pk)) }).collect();
+            Ok(Self { keys, revoked })
+        }
     }
 }
 
@@ -213,9 +184,7 @@ pub struct TemplateCache {
     skip_count: u64,
 }
 impl Default for TemplateCache {
-    fn default() -> Self {
-        Self::new()
-    }
+    crate::m! { fn default() -> Self { Self::new() } }
 }
 
 impl TemplateCache {
@@ -271,24 +240,6 @@ impl TemplateCache {
         pub fn set_dependencies(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) { if let Some(old) = self.forward_deps.remove(&parent) { for d in old { if let Some(r) = self.reverse_deps.get_mut(&d) { r.remove(&parent); if r.is_empty() { self.reverse_deps.remove(&d); } } } } for &d in &deps { self.reverse_deps.entry(d).or_default().insert(parent); } if !deps.is_empty() { self.forward_deps.insert(parent, deps); } }
         pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> { let evicted = self.reverse_dependents(root); for &id in &evicted { let prev = self.entries.get_mut(&id).and_then(|e| e.hash.take()).inspect(|&h| self.release_ref(id, h)).unwrap_or(Blake3Hash::ZERO); self.ledger.append("template.invalidate", prev); } if let Some(link) = &self.link { link.evict(&evicted, false); } evicted }
         pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> { let Some(id) = self.path_to_id.remove(path.as_ref()) else { return Vec::new(); }; let evicted = self.invalidate(id); self.entries.remove(&id); self.set_dependencies(id, HashSet::new()); if let Some(link) = &self.link { link.evict(&[id], true); } evicted }
-    }
-
-    fn compile_or_reuse(
-        &self,
-        source: &str,
-        props: PropSchema,
-        hash: Blake3Hash,
-    ) -> Result<(Arc<CompiledTemplate>, bool), TemplateError> {
-        match self.artifacts.get(&hash) {
-            Some(t) => Ok((Arc::clone(t), true)),
-            None => Ok((
-                Arc::new(self.compiler.compile_with_props(source, props)?),
-                false,
-            )),
-        }
-    }
-
-    crate::m! {
         fn try_commit_compiled(&mut self, path: &Path, source: &str, props: &PropSchema, hash: Blake3Hash, pre: Option<&Arc<CompiledTemplate>>) -> Option<CacheUpdateOutcome> {
             let id = self.intern_path(path);
             if self.hash_for_id(id) == Some(hash) && let Some(t) = self.artifacts.get(&hash) {
@@ -325,121 +276,57 @@ impl TemplateCache {
             }
             if let Some(link) = &self.link { link.refresh(&updates); }
             self.ledger.append("template.reload", hash);
-            let outcome = if dedup { CacheUpdateOutcome::Deduplicated { id, hash, template } } else { CacheUpdateOutcome::Compiled { id, hash, template } };
-            (outcome, affected)
+            (if dedup { CacheUpdateOutcome::Deduplicated { id, hash, template } } else { CacheUpdateOutcome::Compiled { id, hash, template } }, affected)
         }
-    }
-
-    /// Atomically reloads `path` and recompiles transitive reverse dependents before mutating
-    /// cache or linked `ComponentLibrary`; compilation errors preserve last-known-good state.
-    pub fn reload_source(
-        &mut self,
-        path: impl AsRef<Path>,
-        new_source: &str,
-    ) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
-        let path_ref = path.as_ref();
-        let existing_id = self.path_to_id.get(path_ref).copied();
-        let props = existing_id
-            .and_then(|id| self.entries.get(&id))
-            .map(|e| e.props.clone())
-            .unwrap_or_default();
-        let hash = compute_template_hash(new_source, &props);
-        if let Some(id) = existing_id
-            && self.hash_for_id(id) == Some(hash)
-            && let Some(t) = self.artifacts.get(&hash)
-        {
-            let template = Arc::clone(t);
-            if let Some(e) = self.entries.get_mut(&id) {
-                e.source = Some(new_source.to_owned());
+        pub fn reload_source(&mut self, path: impl AsRef<Path>, new_source: &str) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
+            let path_ref = path.as_ref();
+            let existing_id = self.path_to_id.get(path_ref).copied();
+            let props = existing_id.and_then(|id| self.entries.get(&id)).map(|e| e.props.clone()).unwrap_or_default();
+            let hash = compute_template_hash(new_source, &props);
+            if let Some(id) = existing_id && self.hash_for_id(id) == Some(hash) && let Some(t) = self.artifacts.get(&hash) {
+                let template = Arc::clone(t);
+                if let Some(e) = self.entries.get_mut(&id) { e.source = Some(new_source.to_owned()); }
+                self.skip_count += 1;
+                return Ok((CacheUpdateOutcome::Unchanged { id, hash, template }, Vec::new()));
             }
-            self.skip_count += 1;
-            return Ok((
-                CacheUpdateOutcome::Unchanged { id, hash, template },
-                Vec::new(),
-            ));
-        }
-        let (template, dedup) = self.compile_or_reuse(new_source, props, hash)?;
-        let mut staged = Vec::new();
-        for &dep_id in existing_id
-            .map(|id| self.reverse_dependents(id))
-            .iter()
-            .flatten()
-            .skip(1)
-        {
-            if let Some(e) = self.entries.get(&dep_id)
-                && let Some(src) = &e.source
-            {
-                staged.push((
-                    dep_id,
-                    e.path.clone(),
-                    Arc::new(self.compiler.compile_with_props(src, e.props.clone())?),
-                ));
+            let (template, dedup) = match self.artifacts.get(&hash) { Some(t) => (Arc::clone(t), true), None => (Arc::new(self.compiler.compile_with_props(new_source, props)?), false) };
+            let mut staged = Vec::new();
+            for &dep_id in existing_id.map(|id| self.reverse_dependents(id)).iter().flatten().skip(1) {
+                if let Some(e) = self.entries.get(&dep_id) && let Some(src) = &e.source {
+                    staged.push((dep_id, e.path.clone(), Arc::new(self.compiler.compile_with_props(src, e.props.clone())?)));
+                }
             }
+            Ok(self.commit_reload(path_ref, new_source, existing_id, template, dedup, staged))
         }
-        Ok(self.commit_reload(path_ref, new_source, existing_id, template, dedup, staged))
-    }
-
-    fn commit_verified_bundle(
-        &mut self,
-        b: &SignedTemplateBundle,
-        c: CompiledTemplate,
-    ) -> (TemplateId, Arc<CompiledTemplate>) {
-        let (hash, props, path) = (c.hash, c.prop_schema.clone(), Path::new(&b.path));
-        let id = self.intern_path(path);
-        let tpl = match self.artifacts.get(&hash) {
-            Some(t) => Arc::clone(t),
-            None => {
-                let a = Arc::new(c);
-                self.insert_artifact(hash, Arc::clone(&a));
-                a
-            }
-        };
-        self.bind(id, path, hash, Some(props), Some(None), &tpl);
-        if let Some(link) = &self.link {
-            link.refresh(&[(id, Arc::clone(&tpl))]);
+        fn commit_verified_bundle(&mut self, b: &SignedTemplateBundle, c: CompiledTemplate) -> (TemplateId, Arc<CompiledTemplate>) {
+            let (hash, props, path) = (c.hash, c.prop_schema.clone(), Path::new(&b.path));
+            let id = self.intern_path(path);
+            let tpl = match self.artifacts.get(&hash) { Some(t) => Arc::clone(t), None => { let a = Arc::new(c); self.insert_artifact(hash, Arc::clone(&a)); a } };
+            self.bind(id, path, hash, Some(props), Some(None), &tpl);
+            if let Some(link) = &self.link { link.refresh(&[(id, Arc::clone(&tpl))]); }
+            self.ledger.append(format!("template.bundle_verified:{}", b.key_id), b.digest);
+            (id, tpl)
         }
-        self.ledger
-            .append(format!("template.bundle_verified:{}", b.key_id), b.digest);
-        (id, tpl)
-    }
-
-    pub fn load_signed_bundle(
-        &mut self,
-        b: &SignedTemplateBundle,
-    ) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
-        let c =
-            b.verify_with_trust_store_and_max_bytes(&self.trust_store, self.max_bundle_bytes)?;
-        Ok(self.commit_verified_bundle(b, c))
+        pub fn load_signed_bundle(&mut self, b: &SignedTemplateBundle) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
+            let c = b.verify_with_trust_store_and_max_bytes(&self.trust_store, self.max_bundle_bytes)?;
+            Ok(self.commit_verified_bundle(b, c))
+        }
     }
 }
 
-fn resolve_rel(parent: &Path, spec: &str) -> Option<PathBuf> {
-    if !["./", "../", ".\\", "..\\"]
-        .iter()
-        .any(|p| spec.starts_with(p))
-    {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for c in parent
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(spec.replace('\\', "/"))
-        .components()
-    {
-        match c {
-            PathComp::CurDir => {}
-            PathComp::ParentDir => {
-                if matches!(out.components().next_back(), Some(PathComp::Normal(_))) {
-                    out.pop();
-                } else if !out.is_absolute() {
-                    out.push("..");
-                }
+crate::m! {
+    fn resolve_rel(parent: &Path, spec: &str) -> Option<PathBuf> {
+        if !["./", "../", ".\\", "..\\"].iter().any(|p| spec.starts_with(p)) { return None; }
+        let mut out = PathBuf::new();
+        for c in parent.parent().unwrap_or_else(|| Path::new("")).join(spec.replace('\\', "/")).components() {
+            match c {
+                PathComp::CurDir => {}
+                PathComp::ParentDir => if matches!(out.components().next_back(), Some(PathComp::Normal(_))) { out.pop(); } else if !out.is_absolute() { out.push(".."); },
+                other => out.push(other.as_os_str()),
             }
-            other => out.push(other.as_os_str()),
         }
+        (!out.as_os_str().is_empty()).then_some(out)
     }
-    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 #[derive(Clone)]
@@ -451,15 +338,7 @@ pub struct TemplateConfig {
     pub render_options: RenderOptions,
 }
 impl Default for TemplateConfig {
-    fn default() -> Self {
-        Self {
-            limits: VmLimits::default(),
-            public_key: None,
-            trust_store: TemplateTrustStore::new(),
-            max_bundle_bytes: DEFAULT_MAX_POSTCARD_BYTES,
-            render_options: RenderOptions::default(),
-        }
-    }
+    crate::m! { fn default() -> Self { Self { limits: VmLimits::default(), public_key: None, trust_store: TemplateTrustStore::new(), max_bundle_bytes: DEFAULT_MAX_POSTCARD_BYTES, render_options: RenderOptions::default() } } }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,9 +386,7 @@ pub struct TemplateService {
     render_options: RenderOptions,
 }
 impl Default for TemplateService {
-    fn default() -> Self {
-        Self::new()
-    }
+    crate::m! { fn default() -> Self { Self::new() } }
 }
 
 macro_rules! fwd_cache {
@@ -519,26 +396,6 @@ macro_rules! fwd_cache {
 }
 
 impl TemplateService {
-    pub fn with_config(cfg: TemplateConfig) -> Self {
-        let link = Arc::new(ComponentRegistryLink::new());
-        let mut cache = TemplateCache::new()
-            .with_compiler(TemplateCompiler::new().with_limits(cfg.limits))
-            .with_component_link(Arc::clone(&link))
-            .with_max_bundle_bytes(cfg.max_bundle_bytes);
-        if !cfg.trust_store.is_empty() || cfg.trust_store.revoked_len() > 0 {
-            cache = cache.with_trust_store(cfg.trust_store);
-        }
-        if let Some(pk) = cfg.public_key {
-            cache = cache.with_public_key(pk);
-        }
-        Self {
-            cache: Arc::new(RwLock::new(cache)),
-            link,
-            hosts: RwLock::new(Arc::new(HostRegistry::new())),
-            limits: cfg.limits,
-            render_options: cfg.render_options,
-        }
-    }
     fwd_cache! {
         write set_trust_store(ts: TemplateTrustStore) -> () => set_trust_store;
         write add_trusted_key(pk: MlDsa65PublicKey) -> Result<Blake3Hash, TemplateError> => add_trusted_key;
@@ -550,6 +407,13 @@ impl TemplateService {
         read  verify_ledger() -> Result<(), IntegrityError> => verify_ledger;
     }
     crate::m! {
+        pub fn with_config(cfg: TemplateConfig) -> Self {
+            let link = Arc::new(ComponentRegistryLink::new());
+            let mut cache = TemplateCache::new().with_compiler(TemplateCompiler::new().with_limits(cfg.limits)).with_component_link(Arc::clone(&link)).with_max_bundle_bytes(cfg.max_bundle_bytes);
+            if !cfg.trust_store.is_empty() || cfg.trust_store.revoked_len() > 0 { cache = cache.with_trust_store(cfg.trust_store); }
+            if let Some(pk) = cfg.public_key { cache = cache.with_public_key(pk); }
+            Self { cache: Arc::new(RwLock::new(cache)), link, hosts: RwLock::new(Arc::new(HostRegistry::new())), limits: cfg.limits, render_options: cfg.render_options }
+        }
         fn compile_and_insert_unlocked(&self, path: &Path, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
             let hash = compute_template_hash(source, &props);
             let mut pre: Option<Arc<CompiledTemplate>> = None;
@@ -577,8 +441,6 @@ impl TemplateService {
             let bundle = SignedTemplateBundle::from_postcard_with_limits(bytes, self.max_bundle_bytes(), DEFAULT_MAX_POSTCARD_DEPTH)?;
             self.load_signed_bundle(&bundle)
         }
-    }
-    crate::m! {
         pub fn new() -> Self { Self::with_config(TemplateConfig::default()) }
         pub fn cache(&self) -> Arc<RwLock<TemplateCache>> { Arc::clone(&self.cache) }
         pub fn with_trust_store(self, ts: TemplateTrustStore) -> Self { self.set_trust_store(ts); self }
@@ -588,22 +450,8 @@ impl TemplateService {
         pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> { let tpl = self.require(path.as_ref())?; Ok(TemplateResponse { digest: tpl.hash, html: render_to_string(&tpl, props, &self.render_context())? }) }
         pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> { let tpl = self.require(path.as_ref())?; render_stream(&tpl, props, &self.render_context()) }
         pub fn render_ssr_html(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<Html, TemplateError> { let tpl = self.require(path.as_ref())?; render_to_ssr_html(&tpl, props, &self.render_context()) }
-    }
-    pub fn register_host_fn<F>(&self, name: impl Into<String>, f: F)
-    where
-        F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static,
-    {
-        Arc::make_mut(&mut *self.hosts.write().unwrap_or_else(|e| e.into_inner()))
-            .register(name, f);
-    }
-    pub async fn render_async(
-        &self,
-        path: impl AsRef<Path>,
-        props: &HashMap<String, TemplateValue>,
-        ctx: &RenderContext,
-    ) -> Result<String, TemplateError> {
-        let tpl = self.require(path.as_ref())?;
-        render_to_string_async(&tpl, props, ctx).await
+        pub fn register_host_fn<F>(&self, name: impl Into<String>, f: F) where F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static { Arc::make_mut(&mut *self.hosts.write().unwrap_or_else(|e| e.into_inner())).register(name, f); }
+        pub async fn render_async(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> { let tpl = self.require(path.as_ref())?; render_to_string_async(&tpl, props, ctx).await }
     }
 }
 
@@ -614,12 +462,11 @@ impl Service for TemplateService {
 impl CallableService for TemplateService {
     type Input = TemplateRequest;
     type Output = Result<TemplateResponse, TemplateError>;
-    fn invoke(&self, scope: &Scoped<Self>, input: Self::Input) -> Self::Output {
-        let path = match scope.resolve_intercept().namespace {
-            Some(ref ns) if !ns.is_empty() => format!("{ns}/{}", input.path),
-            _ => input.path,
-        };
-        self.render(path, &input.props)
+    crate::m! {
+        fn invoke(&self, scope: &Scoped<Self>, input: Self::Input) -> Self::Output {
+            let path = match scope.resolve_intercept().namespace { Some(ref ns) if !ns.is_empty() => format!("{ns}/{}", input.path), _ => input.path };
+            self.render(path, &input.props)
+        }
     }
 }
 
@@ -659,101 +506,34 @@ mod watcher_impl {
             pub fn watch_service(fs: &Fs, root: impl Into<PathInput>, svc: &TemplateService, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> { Self::watch(fs, root, svc.cache(), debounce_ms, on_inv) }
             pub fn watcher(&self) -> &Arc<Watcher> { &self.watcher }
             pub fn dispose(&self) { if let Some(u) = self.unsub.lock().unwrap_or_else(|e| e.into_inner()).take() { u(); } self.watcher.dispose(); }
-        }
-        /// Processes one [`WatchEvent`]. Transient read / UTF-8 errors emit an error event
-        /// without evicting the last-known-good cache.
-        pub async fn handle_watch_event(
-            ev: WatchEvent,
-            fs: Option<Fs>,
-            cache: Arc<RwLock<TemplateCache>>,
-            on_inv: Option<InvalidationListener>,
-        ) -> Option<TemplateWatchInvalidation> {
-            let path = extract_path(&ev)?;
-            let inv = match (&ev.kind, &fs) {
-                (
-                    WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any,
-                    Some(f),
-                ) => {
-                    let read = async {
-                        let bytes = f
-                            .file(ev.url.clone())
-                            .map_err(|e| e.to_string())?
-                            .bytes(None)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))
-                    };
-                    match read.await {
-                        Ok(src) => apply_event(&ev, path, Some(&src), &cache),
-                        Err(e) => TemplateWatchInvalidation {
-                            path,
-                            kind: ev.kind,
-                            invalidated: Vec::new(),
-                            error: Some(e),
-                        },
+            pub async fn handle_watch_event(ev: WatchEvent, fs: Option<Fs>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Option<TemplateWatchInvalidation> {
+                let path = extract_path(&ev)?;
+                let inv = match (&ev.kind, &fs) {
+                    (WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any, Some(f)) => {
+                        let read = async { let bytes = f.file(ev.url.clone()).map_err(|e| e.to_string())?.bytes(None).await.map_err(|e| e.to_string())?; String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}")) };
+                        match read.await { Ok(src) => apply_event(&ev, path, Some(&src), &cache), Err(e) => TemplateWatchInvalidation { path, kind: ev.kind, invalidated: Vec::new(), error: Some(e) } }
                     }
-                }
-                _ => apply_event(&ev, path, None, &cache),
-            };
-            if let Some(ref l) = on_inv {
-                l(inv.clone());
-            }
-            Some(inv)
-        }
-        fn attach_inner(
-            watcher: Arc<Watcher>,
-            fs: Option<Fs>,
-            cache: Arc<RwLock<TemplateCache>>,
-            on_inv: Option<InvalidationListener>,
-        ) -> Self {
-            let unsub = if let Some(fs) = fs {
-                let (tx, mut rx) = unbounded_channel();
-                let runner = async move {
-                    while let Some(ev) = rx.recv().await {
-                        Self::handle_watch_event(
-                            ev,
-                            Some(fs.clone()),
-                            Arc::clone(&cache),
-                            on_inv.clone(),
-                        )
-                        .await;
-                    }
+                    _ => apply_event(&ev, path, None, &cache),
                 };
-                if let Ok(h) = tokio::runtime::Handle::try_current() {
-                    h.spawn(runner);
-                } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    let _ = std::thread::Builder::new()
-                        .name("cordis-template-watcher".into())
-                        .spawn(move || rt.block_on(runner));
-                }
-                watcher.on_event(move |ev: WatchEvent| {
-                    if extract_path(&ev).is_some() {
-                        let _ = tx.send(ev);
-                    }
-                })
-            } else {
-                watcher.on_event(move |ev: WatchEvent| {
-                    if let Some(path) = extract_path(&ev) {
-                        let inv = apply_event(&ev, path, None, &cache);
-                        if let Some(ref l) = on_inv {
-                            l(inv);
-                        }
-                    }
-                })
-            };
-            Self {
-                watcher,
-                unsub: Mutex::new(Some(unsub)),
+                if let Some(ref l) = on_inv { l(inv.clone()); }
+                Some(inv)
+            }
+            fn attach_inner(watcher: Arc<Watcher>, fs: Option<Fs>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
+                let unsub = if let Some(fs) = fs {
+                    let (tx, mut rx) = unbounded_channel();
+                    let runner = async move { while let Some(ev) = rx.recv().await { Self::handle_watch_event(ev, Some(fs.clone()), Arc::clone(&cache), on_inv.clone()).await; } };
+                    if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(runner); }
+                    else if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() { let _ = std::thread::Builder::new().name("cordis-template-watcher".into()).spawn(move || rt.block_on(runner)); }
+                    watcher.on_event(move |ev: WatchEvent| { if extract_path(&ev).is_some() { let _ = tx.send(ev); } })
+                } else {
+                    watcher.on_event(move |ev: WatchEvent| { if let Some(path) = extract_path(&ev) { let inv = apply_event(&ev, path, None, &cache); if let Some(ref l) = on_inv { l(inv); } } })
+                };
+                Self { watcher, unsub: Mutex::new(Some(unsub)) }
             }
         }
     }
     impl Drop for TemplateWatcher {
-        fn drop(&mut self) {
-            self.dispose();
-        }
+        crate::m! { fn drop(&mut self) { self.dispose(); } }
     }
     crate::m! {
         fn reload_source_unlocked(cache: &RwLock<TemplateCache>, path: &Path, new_source: &str) -> Result<Vec<TemplateId>, super::TemplateError> {
@@ -766,17 +546,14 @@ mod watcher_impl {
                     let unchanged = existing_id.is_some_and(|id| g.hash_for_id(id) == Some(hash) && g.artifacts.contains_key(&hash));
                     let mut dep_snaps: Vec<_> = if unchanged { Vec::new() } else {
                         existing_id.into_iter().flat_map(|id| g.reverse_dependents(id).into_iter().skip(1))
-                            .filter_map(|did| { let e = g.entries.get(&did)?; Some((did, e.path.clone(), e.props.clone(), e.source.clone()?)) })
-                            .collect()
+                            .filter_map(|did| { let e = g.entries.get(&did)?; Some((did, e.path.clone(), e.props.clone(), e.source.clone()?)) }).collect()
                     };
                     dep_snaps.sort_unstable_by_key(|(did, ..)| did.0);
                     (existing_id, props, hash, unchanged, !unchanged && !g.artifacts.contains_key(&hash), g.compiler.clone(), dep_snaps)
                 };
                 let root_tpl = need_compile.then(|| compiler.compile_with_props(new_source, props.clone()).map(Arc::new)).transpose()?;
                 let mut staged = Vec::with_capacity(dep_snaps.len());
-                for (did, dp, dprops, dsrc) in &dep_snaps {
-                    staged.push((*did, dp.clone(), Arc::new(compiler.compile_with_props(dsrc, dprops.clone())?)));
-                }
+                for (did, dp, dprops, dsrc) in &dep_snaps { staged.push((*did, dp.clone(), Arc::new(compiler.compile_with_props(dsrc, dprops.clone())?))); }
                 let mut g = cache.write().unwrap_or_else(|e| e.into_inner());
                 let cur_id = g.path_to_id.get(path).copied();
                 let cur_props = cur_id.and_then(|id| g.entries.get(&id)).map(|e| &e.props);
@@ -784,8 +561,7 @@ mod watcher_impl {
                 if unchanged {
                     if let Some(id) = cur_id && g.hash_for_id(id) == Some(hash) && g.artifacts.contains_key(&hash) {
                         if let Some(e) = g.entries.get_mut(&id) { e.source = Some(new_source.to_owned()); }
-                        g.skip_count += 1;
-                        return Ok(Vec::new());
+                        g.skip_count += 1; return Ok(Vec::new());
                     }
                     continue;
                 }

@@ -43,9 +43,7 @@ pub struct RenderContext {
     pub async_slots: HashMap<String, AsyncSlotProducer>,
 }
 impl Default for RenderContext {
-    fn default() -> Self {
-        Self::new()
-    }
+    crate::m! { fn default() -> Self { Self::new() } }
 }
 impl RenderContext {
     crate::m! {
@@ -54,15 +52,7 @@ impl RenderContext {
         pub fn with_hosts(mut self, h: Arc<HostRegistry>) -> Self { self.hosts = h; self }
         pub fn with_limits(mut self, l: VmLimits) -> Self { self.limits = l; self }
         pub fn with_options(mut self, o: RenderOptions) -> Self { self.options = o; self }
-    }
-    pub fn with_async_slot<F, Fut>(mut self, name: impl Into<String>, producer: F) -> Self
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<String, TemplateError>> + Send + 'static,
-    {
-        self.async_slots
-            .insert(name.into(), Arc::new(move || Box::pin(producer())));
-        self
+        pub fn with_async_slot<F, Fut>(mut self, name: impl Into<String>, producer: F) -> Self where F: Fn() -> Fut + Send + Sync + 'static, Fut: std::future::Future<Output = Result<String, TemplateError>> + Send + 'static { self.async_slots.insert(name.into(), Arc::new(move || Box::pin(producer()))); self }
     }
 }
 
@@ -108,239 +98,101 @@ impl Eval<'_> {
         fn expr(&mut self, sc: &CompiledScript, env: &mut Scopes) -> Result<TemplateValue, TemplateError> { eval_script_expr(sc, env, &self.ctx.hosts, self.budget) }
         fn props_map(&mut self, props: &[PropBinding], env: &mut Scopes) -> Result<HashMap<String, TemplateValue>, TemplateError> { let mut m = HashMap::with_capacity(props.len()); for p in props { let v = match &p.value { PropArg::Static(v) => v.clone(), PropArg::Expr(e) => self.expr(e, env)? }; m.insert(p.name.clone(), v); } Ok(m) }
         fn eval_tpl(&mut self, tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, slots: &mut HashMap<String, Vec<Seg>>, out: &mut Out) -> Result<(), TemplateError> { self.chk(self.depth)?; let mut root = HashMap::with_capacity(1 + tpl.prop_schema.len()); root.insert("props".to_owned(), (TemplateValue::Map(props.clone()), true)); tpl.prop_schema.bind_into(props, &mut root); let mut env = vec![root]; if let Some(fm) = &tpl.frontmatter { run_frontmatter(fm, &mut env, &self.ctx.hosts, self.budget)?; } self.ops(&tpl.ops, &mut env, slots, out) }
-    }
-
-    fn ops(
-        &mut self,
-        ops: &[IrOp],
-        env: &mut Scopes,
-        slots: &mut HashMap<String, Vec<Seg>>,
-        out: &mut Out,
-    ) -> Result<(), TemplateError> {
-        for op in ops {
-            match op {
-                IrOp::StaticHtml(h) => out.push(h),
-                IrOp::TextExpr(e) => {
-                    let v = self.expr(e, env)?;
-                    write_val(&v, out, |s, k| k.esc(s, write_escaped_text));
-                }
-                IrOp::AttrExpr {
-                    name,
-                    expr,
-                    standalone,
-                    sanitizer,
-                } => {
-                    let v = self.expr(expr, env)?;
-                    if !*standalone {
-                        write_val(&v, out, |s, k| write_attr(s, *sanitizer, k));
-                        continue;
-                    }
-                    match &v {
-                        TemplateValue::Null | TemplateValue::Bool(false) => {}
-                        TemplateValue::Bool(true) => {
-                            out.push(" ");
-                            out.push(name);
-                        }
-                        o => {
-                            out.push(" ");
-                            out.push(name);
-                            out.push("=\"");
-                            write_val(o, out, |s, k| write_attr(s, *sanitizer, k));
-                            out.push("\"");
+        fn ops(&mut self, ops: &[IrOp], env: &mut Scopes, slots: &mut HashMap<String, Vec<Seg>>, out: &mut Out) -> Result<(), TemplateError> {
+            for op in ops {
+                match op {
+                    IrOp::StaticHtml(h) => out.push(h),
+                    IrOp::TextExpr(e) => { let v = self.expr(e, env)?; write_val(&v, out, |s, k| k.esc(s, write_escaped_text)); }
+                    IrOp::AttrExpr { name, expr, standalone, sanitizer } => {
+                        let v = self.expr(expr, env)?;
+                        if !*standalone { write_val(&v, out, |s, k| write_attr(s, *sanitizer, k)); continue; }
+                        match &v {
+                            TemplateValue::Null | TemplateValue::Bool(false) => {}
+                            TemplateValue::Bool(true) => { out.push(" "); out.push(name); }
+                            o => { out.push(" "); out.push(name); out.push("=\""); write_val(o, out, |s, k| write_attr(s, *sanitizer, k)); out.push("\""); }
                         }
                     }
-                }
-                IrOp::StyleExpr(e) => {
-                    let v = self.expr(e, env)?;
-                    write_val(&v, out, |s, k| k.esc(s, write_escaped_style));
-                }
-                IrOp::StyleBlock { dedup_id, ops }
-                    if dedup_id.is_none_or(|id| self.styles.insert(id)) =>
-                {
-                    let mut lt = false;
-                    for sop in ops {
-                        match sop {
-                            IrOp::StaticHtml(h) if !h.is_empty() => {
-                                if lt && h.starts_with('/') {
-                                    out.push("\\");
-                                }
-                                out.push(h);
-                                lt = h.ends_with('<');
-                            }
-                            IrOp::StyleExpr(e) => {
-                                let s = self.expr(e, env)?.to_display_string();
-                                if !s.is_empty() {
-                                    if lt && s.starts_with('/') {
-                                        out.push("\\");
-                                    }
-                                    out.esc(&s, write_escaped_style);
-                                    lt = s.ends_with('<');
-                                }
-                            }
-                            o => {
-                                self.ops(std::slice::from_ref(o), env, slots, out)?;
-                                lt = false;
+                    IrOp::StyleExpr(e) => { let v = self.expr(e, env)?; write_val(&v, out, |s, k| k.esc(s, write_escaped_style)); }
+                    IrOp::StyleBlock { dedup_id, ops } if dedup_id.is_none_or(|id| self.styles.insert(id)) => {
+                        let mut lt = false;
+                        for sop in ops {
+                            match sop {
+                                IrOp::StaticHtml(h) if !h.is_empty() => { if lt && h.starts_with('/') { out.push("\\"); } out.push(h); lt = h.ends_with('<'); }
+                                IrOp::StyleExpr(e) => { let s = self.expr(e, env)?.to_display_string(); if !s.is_empty() { if lt && s.starts_with('/') { out.push("\\"); } out.esc(&s, write_escaped_style); lt = s.ends_with('<'); } }
+                                o => { self.ops(std::slice::from_ref(o), env, slots, out)?; lt = false; }
                             }
                         }
                     }
-                }
-                IrOp::StyleBlock { .. } => {}
-                IrOp::ScriptJsonExpr(e) => match self.expr(e, env)? {
-                    TemplateValue::Null => out.push("null"),
-                    TemplateValue::Bool(b) => out.push(if b { "true" } else { "false" }),
-                    TemplateValue::Int(n) => {
-                        let _ = write!(out.buf(), "{n}");
+                    IrOp::StyleBlock { .. } => {}
+                    IrOp::ScriptJsonExpr(e) => match self.expr(e, env)? {
+                        TemplateValue::Null => out.push("null"),
+                        TemplateValue::Bool(b) => out.push(if b { "true" } else { "false" }),
+                        TemplateValue::Int(n) => { let _ = write!(out.buf(), "{n}"); }
+                        TemplateValue::Float(f) if f.is_finite() => { let _ = write!(out.buf(), "{f}"); }
+                        TemplateValue::Float(_) => out.push("null"),
+                        o => out.esc(&o.to_json_string(), write_escaped_script_json),
+                    },
+                    IrOp::RawExpr { expr, in_template } => { let v = self.expr(expr, env)?; write_val(&v, out, |s, k| if *in_template { k.esc(s, write_escaped_template); } else { k.push(s); }); }
+                    IrOp::Conditional { branches, else_ops } => {
+                        let mut hit = false;
+                        for b in branches { if eval_script_truthy(&b.condition, env, &self.ctx.hosts, self.budget)? { self.ops(&b.ops, env, slots, out)?; hit = true; break; } }
+                        if !hit { self.ops(else_ops, env, slots, out)?; }
                     }
-                    TemplateValue::Float(f) if f.is_finite() => {
-                        let _ = write!(out.buf(), "{f}");
-                    }
-                    TemplateValue::Float(_) => out.push("null"),
-                    o => out.esc(&o.to_json_string(), write_escaped_script_json),
-                },
-                IrOp::RawExpr { expr, in_template } => {
-                    let v = self.expr(expr, env)?;
-                    write_val(&v, out, |s, k| {
-                        if *in_template {
-                            k.esc(s, write_escaped_template);
-                        } else {
-                            k.push(s);
-                        }
-                    });
-                }
-                IrOp::Conditional { branches, else_ops } => {
-                    let mut hit = false;
-                    for b in branches {
-                        if eval_script_truthy(&b.condition, env, &self.ctx.hosts, self.budget)? {
-                            self.ops(&b.ops, env, slots, out)?;
-                            hit = true;
-                            break;
+                    IrOp::Loop { iterable, item, index, span, body, else_ops } => {
+                        let items = eval_script_iterable(iterable, env, &self.ctx.hosts, self.budget, *span)?;
+                        if items.is_empty() { self.ops(else_ops, env, slots, out)?; continue; }
+                        for (i, val) in items.into_iter().enumerate() {
+                            self.budget.charge_loop_iteration(*span)?;
+                            let mut frame = HashMap::with_capacity(2);
+                            frame.insert(item.clone(), (val, true));
+                            if let Some(idx_name) = index { frame.insert(idx_name.clone(), (TemplateValue::Int(i as i64), true)); }
+                            env.push(frame); let r = self.ops(body, env, slots, out); env.pop(); r?;
                         }
                     }
-                    if !hit {
-                        self.ops(else_ops, env, slots, out)?;
-                    }
-                }
-                IrOp::Loop {
-                    iterable,
-                    item,
-                    index,
-                    span,
-                    body,
-                    else_ops,
-                } => {
-                    let items =
-                        eval_script_iterable(iterable, env, &self.ctx.hosts, self.budget, *span)?;
-                    if items.is_empty() {
-                        self.ops(else_ops, env, slots, out)?;
-                        continue;
-                    }
-                    for (i, val) in items.into_iter().enumerate() {
-                        self.budget.charge_loop_iteration(*span)?;
-                        let mut frame = HashMap::with_capacity(2);
-                        frame.insert(item.clone(), (val, true));
-                        if let Some(idx_name) = index {
-                            frame.insert(idx_name.clone(), (TemplateValue::Int(i as i64), true));
+                    IrOp::SlotOutlet { name, fallback } => {
+                        let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
+                        if let Some(segs) = slots.get_mut(key) {
+                            if segs.len() == 1 && let Seg::Ready(s) = &segs[0] { out.push(s); }
+                            else { for s in std::mem::take(segs) { match s { Seg::Ready(t) => out.push(&t), Seg::Pending(fb, f) => out.pending(fb, f)? } } }
+                        } else if let Some(prod) = self.ctx.async_slots.get(key) {
+                            let fb = if !fallback.is_empty() && out.allow_async && self.depth < self.ctx.max_component_depth {
+                                let (mut fb_out, mut st) = (Out::new(false, 0), self.styles.clone());
+                                Eval { styles: &mut st, budget: self.budget, ctx: self.ctx, depth: self.depth + 1 }.ops(fallback, env, slots, &mut fb_out)?;
+                                let s = fb_out.into_string(); (!s.is_empty()).then_some(s)
+                            } else { None };
+                            out.pending(fb, prod())?;
+                        } else if !fallback.is_empty() {
+                            self.chk(self.depth + 1)?; self.depth += 1;
+                            let r = self.ops(fallback, env, slots, out); self.depth -= 1; r?;
                         }
-                        env.push(frame);
-                        let r = self.ops(body, env, slots, out);
-                        env.pop();
-                        r?;
                     }
-                }
-                IrOp::SlotOutlet { name, fallback } => {
-                    let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
-                    if let Some(segs) = slots.get_mut(key) {
-                        if segs.len() == 1
-                            && let Seg::Ready(s) = &segs[0]
-                        {
-                            out.push(s);
-                        } else {
-                            for s in std::mem::take(segs) {
-                                match s {
-                                    Seg::Ready(t) => out.push(&t),
-                                    Seg::Pending(fb, f) => out.pending(fb, f)?,
-                                }
-                            }
+                    IrOp::ComponentCall { name, props, slots: cs, client } => {
+                        let cp = self.props_map(props, env)?;
+                        if let Some(dir) = client {
+                            let enc = encode_island_props(&cp).map_err(|e| TemplateError::Codec(e.to_string()))?;
+                            write_island_open_with_encoded_props(name, &enc, Some(dir), out.buf());
+                            if matches!(dir, ClientDirective::Only(_)) { out.push("</cordis-island>"); continue; }
                         }
-                    } else if let Some(prod) = self.ctx.async_slots.get(key) {
-                        let fb = if !fallback.is_empty()
-                            && out.allow_async
-                            && self.depth < self.ctx.max_component_depth
-                        {
-                            let (mut fb_out, mut st) = (Out::new(false, 0), self.styles.clone());
-                            Eval {
-                                styles: &mut st,
-                                budget: self.budget,
-                                ctx: self.ctx,
-                                depth: self.depth + 1,
-                            }
-                            .ops(fallback, env, slots, &mut fb_out)?;
-                            let s = fb_out.into_string();
-                            (!s.is_empty()).then_some(s)
-                        } else {
-                            None
-                        };
-                        out.pending(fb, prod())?;
-                    } else if !fallback.is_empty() {
+                        let child = self.ctx.components.get(name).ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
                         self.chk(self.depth + 1)?;
+                        let mut child_slots = HashMap::with_capacity(cs.len());
                         self.depth += 1;
-                        let r = self.ops(fallback, env, slots, out);
-                        self.depth -= 1;
-                        r?;
-                    }
-                }
-                IrOp::ComponentCall {
-                    name,
-                    props,
-                    slots: cs,
-                    client,
-                } => {
-                    let cp = self.props_map(props, env)?;
-                    if let Some(dir) = client {
-                        let enc = encode_island_props(&cp)
-                            .map_err(|e| TemplateError::Codec(e.to_string()))?;
-                        write_island_open_with_encoded_props(name, &enc, Some(dir), out.buf());
-                        if matches!(dir, ClientDirective::Only(_)) {
-                            out.push("</cordis-island>");
-                            continue;
-                        }
-                    }
-                    let child = self.ctx.components.get(name).ok_or_else(|| {
-                        TemplateError::Render(format!("component `<{name}>` is not registered"))
-                    })?;
-                    self.chk(self.depth + 1)?;
-                    let mut child_slots = HashMap::with_capacity(cs.len());
-                    self.depth += 1;
-                    let res = (|| {
-                        for (sn, sops) in cs {
-                            let mut so = Out::new(!self.ctx.async_slots.is_empty(), 0);
-                            self.ops(sops, env, slots, &mut so)?;
-                            if !so.segs.is_empty() {
-                                child_slots.insert(sn.clone(), so.segs);
+                        let res = (|| {
+                            for (sn, sops) in cs {
+                                let mut so = Out::new(!self.ctx.async_slots.is_empty(), 0);
+                                self.ops(sops, env, slots, &mut so)?;
+                                if !so.segs.is_empty() { child_slots.insert(sn.clone(), so.segs); }
                             }
-                        }
-                        self.eval_tpl(child, &cp, &mut child_slots, out)
-                    })();
-                    self.depth -= 1;
-                    res?;
-                    if client.is_some() {
-                        out.push("</cordis-island>");
+                            self.eval_tpl(child, &cp, &mut child_slots, out)
+                        })();
+                        self.depth -= 1; res?;
+                        if client.is_some() { out.push("</cordis-island>"); }
                     }
                 }
             }
+            Ok(())
         }
-        Ok(())
     }
-}
-
-crate::m! {
-    fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, allow_async: bool) -> Result<Out, TemplateError> {
-        let (mut out, mut styles, mut budget) = (Out::new(allow_async, tpl.estimated_size), HashSet::new(), VmBudget::new(ctx.limits));
-        Eval { styles: &mut styles, budget: &mut budget, ctx, depth: 0 }.eval_tpl(tpl, props, &mut HashMap::new(), &mut out)?;
-        Ok(out)
-    }
-    pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> { Ok(eval_root(tpl, props, ctx, false)?.into_string()) }
-    fn map_err(e: TemplateError) -> SsrError { match e { TemplateError::Render(m) => SsrError::Deferred(m), o => SsrError::Deferred(o.to_string()) } }
 }
 
 pub struct TemplateStream {
@@ -355,59 +207,79 @@ impl Stream for TemplateStream {
     }
 }
 
-crate::m! {
-    pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
-        let html = if ctx.async_slots.is_empty() { let s = render_to_string(tpl, props, ctx)?; if s.is_empty() { Html::Empty } else { raw(s) } } else { render_to_ssr_html(tpl, props, ctx)? };
-        let mut opts = ctx.options.clone();
-        opts.streaming_mode = StreamingMode::InOrder;
-        #[cfg(not(target_arch = "wasm32"))]
-        if tokio::runtime::Handle::try_current().is_err() { opts.boundary_timeout = None; opts.render_timeout = None; }
-        Ok(TemplateStream { inner: render_stream_with_options(html, opts) })
-    }
-}
-
-pub async fn render_to_string_async(
-    tpl: &CompiledTemplate,
-    props: &HashMap<String, TemplateValue>,
-    ctx: &RenderContext,
-) -> Result<String, TemplateError> {
-    if ctx.async_slots.is_empty() {
-        return render_to_string(tpl, props, ctx);
-    }
-    let (mut st, mut out) = (
-        render_stream(tpl, props, ctx)?,
-        String::with_capacity(tpl.estimated_size),
-    );
-    while let Some(c) = st.next().await {
-        out.push_str(&c?);
-    }
-    Ok(out)
-}
-
 enum SlotState {
     Pending(BoxFuture<'static, Result<String, TemplateError>>),
     Done(Option<Result<Html, SsrError>>),
 }
+struct SharedSlots {
+    ordered: bool,
+    released: usize,
+    items: Vec<(SlotState, Option<std::task::Waker>)>,
+}
+impl SharedSlots {
+    crate::m! {
+        fn advance(&mut self) {
+            while self.items.get(self.released).is_some_and(|(s, _)| matches!(s, SlotState::Done(None))) { self.released += 1; }
+            if let Some((_, w)) = self.items.get_mut(self.released) && let Some(w) = w.take() { w.wake(); }
+        }
+    }
+}
 struct SharedSlot {
-    slots: Arc<Mutex<Vec<SlotState>>>,
+    slots: Arc<Mutex<SharedSlots>>,
     idx: usize,
+}
+impl Drop for SharedSlot {
+    crate::m! {
+        fn drop(&mut self) {
+            let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if g.ordered && !matches!(g.items[self.idx].0, SlotState::Done(None)) { g.items[self.idx].0 = SlotState::Done(None); g.advance(); }
+        }
+    }
 }
 impl std::future::Future for SharedSlot {
     type Output = Result<Html, SsrError>;
     crate::m! {
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            for st in g.iter_mut() { if let SlotState::Pending(f) = st && let Poll::Ready(r) = f.as_mut().poll(cx) { *st = SlotState::Done(Some(r.map(raw).map_err(map_err))); } }
-            if let SlotState::Done(s) = &mut g[self.idx] { Poll::Ready(s.take().unwrap_or(Ok(Html::Empty))) } else { Poll::Pending }
+            for (st, _) in g.items.iter_mut() { if let SlotState::Pending(f) = st && let Poll::Ready(r) = f.as_mut().poll(cx) { *st = SlotState::Done(Some(r.map(raw).map_err(map_err))); } }
+            if (!g.ordered || self.idx <= g.released) && let SlotState::Done(s) = &mut g.items[self.idx].0 {
+                let res = s.take().unwrap_or(Ok(Html::Empty));
+                if g.ordered { g.advance(); }
+                return Poll::Ready(res);
+            }
+            g.items[self.idx].1 = Some(cx.waker().clone());
+            Poll::Pending
         }
     }
 }
 
 crate::m! {
-    pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> {
+    fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, allow_async: bool) -> Result<Out, TemplateError> {
+        let (mut out, mut styles, mut budget) = (Out::new(allow_async, tpl.estimated_size), HashSet::new(), VmBudget::new(ctx.limits));
+        Eval { styles: &mut styles, budget: &mut budget, ctx, depth: 0 }.eval_tpl(tpl, props, &mut HashMap::new(), &mut out)?;
+        Ok(out)
+    }
+    pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> { Ok(eval_root(tpl, props, ctx, false)?.into_string()) }
+    fn map_err(e: TemplateError) -> SsrError { match e { TemplateError::Render(m) => SsrError::Deferred(m), o => SsrError::Deferred(o.to_string()) } }
+    pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
+        let html = if ctx.async_slots.is_empty() { let s = render_to_string(tpl, props, ctx)?; if s.is_empty() { Html::Empty } else { raw(s) } } else { build_ssr_html(tpl, props, ctx, true)? };
+        let mut opts = ctx.options.clone();
+        opts.streaming_mode = StreamingMode::InOrder;
+        #[cfg(not(target_arch = "wasm32"))]
+        if tokio::runtime::Handle::try_current().is_err() { opts.boundary_timeout = None; opts.render_timeout = None; }
+        Ok(TemplateStream { inner: render_stream_with_options(html, opts) })
+    }
+    pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
+        if ctx.async_slots.is_empty() { return render_to_string(tpl, props, ctx); }
+        let (mut st, mut out) = (render_stream(tpl, props, ctx)?, String::with_capacity(tpl.estimated_size));
+        while let Some(c) = st.next().await { out.push_str(&c?); }
+        Ok(out)
+    }
+    pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> { build_ssr_html(tpl, props, ctx, false) }
+    fn build_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, ordered: bool) -> Result<Html, TemplateError> {
         let out = eval_root(tpl, props, ctx, true)?;
         let n_pend = out.segs.iter().filter(|s| matches!(s, Seg::Pending(..))).count();
-        let shared = (n_pend > 1).then(|| Arc::new(Mutex::new(Vec::with_capacity(n_pend))));
+        let shared = (n_pend > 1).then(|| Arc::new(Mutex::new(SharedSlots { ordered, released: 0, items: Vec::with_capacity(n_pend) })));
         let mut nodes = Vec::with_capacity(out.segs.len());
         for seg in out.segs {
             match seg {
@@ -415,7 +287,7 @@ crate::m! {
                 Seg::Ready(_) => {}
                 Seg::Pending(fb, fut) => {
                     let mapped: BoxFuture<'static, Result<Html, SsrError>> = match &shared {
-                        Some(slots) => { let mut g = slots.lock().unwrap_or_else(|e| e.into_inner()); let idx = g.len(); g.push(SlotState::Pending(fut)); drop(g); Box::pin(SharedSlot { slots: Arc::clone(slots), idx }) }
+                        Some(slots) => { let mut g = slots.lock().unwrap_or_else(|e| e.into_inner()); let idx = g.items.len(); g.items.push((SlotState::Pending(fut), None)); drop(g); Box::pin(SharedSlot { slots: Arc::clone(slots), idx }) }
                         None => Box::pin(async move { fut.await.map(raw).map_err(map_err) }),
                     };
                     nodes.push(try_suspense(fb.filter(|f| !f.is_empty()).map_or(Html::Empty, raw), mapped));
@@ -424,20 +296,10 @@ crate::m! {
         }
         Ok(match nodes.len() { 0 => Html::Empty, 1 => nodes.pop().unwrap_or(Html::Empty), _ => fragment(nodes) })
     }
-}
-
-pub async fn render_via_ssr_document_stream_async(
-    t: &CompiledTemplate,
-    p: &HashMap<String, TemplateValue>,
-    c: &RenderContext,
-    lang: &'static str,
-    page: &PageInfo,
-    head: &RenderHead,
-) -> Result<HtmlStream, TemplateError> {
-    let doc = head
-        .document_async(lang, page, h("body").child(render_to_ssr_html(t, p, c)?))
-        .await;
-    Ok(render_stream_with_options(doc, c.options.clone()))
+    pub async fn render_via_ssr_document_stream_async(t: &CompiledTemplate, p: &HashMap<String, TemplateValue>, c: &RenderContext, lang: &'static str, page: &PageInfo, head: &RenderHead) -> Result<HtmlStream, TemplateError> {
+        let doc = head.document_async(lang, page, h("body").child(render_to_ssr_html(t, p, c)?)).await;
+        Ok(render_stream_with_options(doc, c.options.clone()))
+    }
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

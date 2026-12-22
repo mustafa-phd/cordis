@@ -3,10 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod ir;
-pub mod parser;
 pub mod render;
 pub mod runtime;
 pub mod vm;
+pub use ir::parser;
 
 pub use codec::{
     DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded,
@@ -130,14 +130,7 @@ pub mod error {
             pub fn parse(m: impl Into<String>, span: SourceSpan) -> Self { Self::Parse { message: m.into(), span } }
             pub fn compile(m: impl Into<String>, span: SourceSpan) -> Self { Self::Compile { message: m.into(), span } }
             pub fn vm(kind: VmErrorKind, span: SourceSpan) -> Self { Self::Vm { kind, span } }
-        }
-        pub const fn span(&self) -> Option<SourceSpan> {
-            match self {
-                Self::Parse { span, .. } | Self::Compile { span, .. } | Self::Vm { span, .. } => {
-                    Some(*span)
-                }
-                _ => None,
-            }
+            pub const fn span(&self) -> Option<SourceSpan> { match self { Self::Parse { span, .. } | Self::Compile { span, .. } | Self::Vm { span, .. } => Some(*span), _ => None } }
         }
     }
     impl fmt::Display for TemplateError {
@@ -175,55 +168,30 @@ pub mod codec {
     pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
     pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
 
-    pub fn from_postcard_bounded<T: DeserializeOwned>(b: &[u8]) -> Result<T, TemplateError> {
-        from_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)
-    }
-    pub fn from_postcard_with_limits<T: DeserializeOwned>(
-        b: &[u8],
-        max_b: usize,
-        max_d: usize,
-    ) -> Result<T, TemplateError> {
-        if b.len() > max_b {
-            return Err(TemplateError::Codec(format!(
-                "postcard payload {} exceeds {max_b} bytes",
-                b.len()
-            )));
+    crate::m! {
+        pub fn from_postcard_bounded<T: DeserializeOwned>(b: &[u8]) -> Result<T, TemplateError> { from_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) }
+        pub fn from_postcard_with_limits<T: DeserializeOwned>(b: &[u8], max_b: usize, max_d: usize) -> Result<T, TemplateError> {
+            if b.len() > max_b { return Err(TemplateError::Codec(format!("postcard payload {} exceeds {max_b} bytes", b.len()))); }
+            let (mut inner, st) = (postcard::Deserializer::from_bytes(b), State(Cell::new(0), max_d, Cell::new(false)));
+            let val = T::deserialize(Wrap(&mut inner, &st)).map_err(|e| if st.2.get() { TemplateError::Codec(format!("postcard nesting depth exceeded ({max_d})")) } else { e.into() })?;
+            let rem = inner.finalize()?;
+            if !rem.is_empty() { return Err(TemplateError::Codec(format!("unexpected {} trailing byte(s) in postcard", rem.len()))); }
+            Ok(val)
         }
-        let mut inner = postcard::Deserializer::from_bytes(b);
-        let st = State(Cell::new(0), max_d, Cell::new(false));
-        let val = T::deserialize(Wrap(&mut inner, &st)).map_err(|e| {
-            if st.2.get() {
-                TemplateError::Codec(format!("postcard nesting depth exceeded ({max_d})"))
-            } else {
-                e.into()
-            }
-        })?;
-        let rem = inner.finalize()?;
-        if !rem.is_empty() {
-            return Err(TemplateError::Codec(format!(
-                "unexpected {} trailing byte(s) in postcard",
-                rem.len()
-            )));
-        }
-        Ok(val)
     }
 
     struct State(Cell<usize>, usize, Cell<bool>);
     struct Guard<'a>(&'a State);
     impl Drop for Guard<'_> {
-        fn drop(&mut self) {
-            self.0.0.set(self.0.0.get().saturating_sub(1));
-        }
+        crate::m! { fn drop(&mut self) { self.0.0.set(self.0.0.get().saturating_sub(1)); } }
     }
     impl State {
-        fn enter<E: de::Error>(&self) -> Result<Guard<'_>, E> {
-            let cur = self.0.get();
-            if cur >= self.1 {
-                self.2.set(true);
-                return Err(de::Error::custom("postcard nesting depth exceeded"));
+        crate::m! {
+            fn enter<E: de::Error>(&self) -> Result<Guard<'_>, E> {
+                let cur = self.0.get();
+                if cur >= self.1 { self.2.set(true); return Err(de::Error::custom("postcard nesting depth exceeded")); }
+                self.0.set(cur + 1); Ok(Guard(self))
             }
-            self.0.set(cur + 1);
-            Ok(Guard(self))
         }
     }
     struct Wrap<'a, T>(T, &'a State);
@@ -309,8 +277,6 @@ pub mod value {
             pub fn to_json_string(&self) -> String { let mut s = String::new(); self.write_json(&mut s); s }
             pub fn alloc_weight_capped(&self, cap: usize) -> usize { self.alloc_weight_bounded(cap).unwrap_or_else(|o| o) }
             pub fn alloc_weight(&self) -> usize { self.alloc_weight_capped(usize::MAX) }
-        }
-        crate::m! {
             pub const fn type_name(&self) -> &'static str { match self { Self::Null => "null", Self::Bool(_) => "bool", Self::Int(_) => "int", Self::Float(_) => "float", Self::String(_) => "string", Self::List(_) => "list", Self::Map(_) => "map" } }
             pub fn write_json(&self, out: &mut String) {
                 enum F<'a> { Val(&'a TemplateValue), Raw(&'static str), Key(&'a str) }
@@ -338,9 +304,7 @@ pub mod value {
         fn write_json_str(s: &str, out: &mut String) { out.push('"'); for c in s.chars() { match c { '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), '\x08' => out.push_str("\\b"), '\x0c' => out.push_str("\\f"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); } c => out.push(c) } } out.push('"'); }
     }
     impl fmt::Display for TemplateValue {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(&self.to_display_string())
-        }
+        crate::m! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.to_display_string()) } }
     }
     macro_rules! impl_from_tv {
         ($($ty:ty => |$v:ident| $body:expr),* $(,)?) => { $(impl From<$ty> for TemplateValue { fn from($v: $ty) -> Self { $body } })* };
