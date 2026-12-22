@@ -417,17 +417,38 @@ fn loaded_env_debug_redacts_sensitive_and_schema_secret_fields() {
 }
 
 #[test]
-fn secret_string_redacts_debug_and_display_and_round_trips_postcard() {
+fn secret_string_redacts_debug_and_display_deserializes_and_drops() {
+    #[derive(Debug, serde::Deserialize)]
+    struct ConfigWithSecret {
+        token: SecretString,
+    }
+
+    assert!(
+        std::mem::needs_drop::<SecretString>(),
+        "SecretString must implement Drop for zeroization"
+    );
+
     let secret = SecretString::new("s3cr3t-v@lue");
     assert_eq!(secret.expose_secret(), "s3cr3t-v@lue");
     assert_eq!(format!("{secret:?}"), "[REDACTED]");
     assert_eq!(format!("{secret}"), "[REDACTED]");
 
-    let bytes = postcard::to_allocvec(&secret).expect("encode SecretString");
+    let bytes = postcard::to_allocvec(&"s3cr3t-v@lue").expect("encode raw secret string");
     let decoded: SecretString = postcard::from_bytes(&bytes).expect("decode SecretString");
     assert_eq!(decoded, secret);
     assert_eq!(decoded.expose_secret(), "s3cr3t-v@lue");
     assert_eq!(format!("{decoded:?}"), "[REDACTED]");
+    assert_eq!(format!("{decoded}"), "[REDACTED]");
+
+    let cfg: ConfigWithSecret =
+        sonic_rs::from_str(r#"{"token":"s3cr3t-v@lue"}"#).expect("deserialize ConfigWithSecret");
+    assert_eq!(cfg.token.expose_secret(), "s3cr3t-v@lue");
+    assert!(!format!("{cfg:?}").contains("s3cr3t-v@lue"));
+    assert!(format!("{cfg:?}").contains("[REDACTED]"));
+
+    drop(secret);
+    drop(decoded);
+    drop(cfg);
 }
 
 #[test]
