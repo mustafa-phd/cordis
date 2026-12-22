@@ -80,7 +80,11 @@ pub enum Html {
     Raw(Cow<'static, str>),
     Fragment(Vec<Html>),
     Head(Vec<Html>),
-    Suspense(Box<Html>, BoxFuture<'static, Result<Html, SsrError>>),
+    Suspense(
+        Box<Html>,
+        Option<Box<Html>>,
+        BoxFuture<'static, Result<Html, SsrError>>,
+    ),
     Island(
         Cow<'static, str>,
         Vec<u8>,
@@ -108,8 +112,16 @@ pub fn try_suspense<E: Into<SsrError>>(
     fb: impl Into<Html>,
     c: impl Future<Output = Result<Html, E>> + Send + 'static,
 ) -> Html {
+    try_suspense_with_fallback(fb, None, c)
+}
+pub fn try_suspense_with_fallback<E: Into<SsrError>>(
+    loading: impl Into<Html>,
+    error_fallback: Option<Html>,
+    c: impl Future<Output = Result<Html, E>> + Send + 'static,
+) -> Html {
     Html::Suspense(
-        Box::new(fb.into()),
+        Box::new(loading.into()),
+        error_fallback.map(Box::new),
         Box::pin(async move { c.await.map_err(Into::into) }),
     )
 }
@@ -280,18 +292,55 @@ impl RenderHead {
         }
         c.0
     }
-    pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
+    pub async fn collect_async_with_options(
+        &self,
+        info: &PageInfo,
+        opts: &RenderOptions,
+    ) -> Result<Vec<Html>, SsrError> {
+        let mut futs = Vec::new();
+        for (i, e) in self.0.iter().enumerate() {
+            if let HeadHook::Async(h) = e {
+                futs.push(stream::await_head_hook(h.render_head_async(info), opts, i));
+            }
+        }
+        if futs.is_empty() {
+            return Ok(self.collect(info));
+        }
+        let mut resolved = futures_util::future::join_all(futs).await.into_iter();
         let mut c = HeadCollector::default();
         for e in &self.0 {
             match e {
                 HeadHook::Sync(f) => c.extend(f(info)),
-                HeadHook::Async(h) => c.extend(h.render_head_async(info).await),
+                HeadHook::Async(_) => match resolved.next() {
+                    Some(Ok(nodes)) => c.extend(nodes),
+                    Some(Err(e)) if opts.error_mode == ErrorMode::Strict => return Err(e),
+                    Some(Err(_)) | None => {}
+                },
             }
         }
-        c.0
+        Ok(c.0)
+    }
+    pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
+        self.collect_async_with_options(info, &RenderOptions::default())
+            .await
+            .unwrap_or_default()
     }
     pub fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
         Self::wrap(lang, info, self.collect(info), body)
+    }
+    pub async fn document_async_with_options(
+        &self,
+        lang: &'static str,
+        info: &PageInfo,
+        body: Html,
+        opts: &RenderOptions,
+    ) -> Result<Html, SsrError> {
+        Ok(Self::wrap(
+            lang,
+            info,
+            self.collect_async_with_options(info, opts).await?,
+            body,
+        ))
     }
     pub async fn document_async(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
         Self::wrap(lang, info, self.collect_async(info).await, body)
