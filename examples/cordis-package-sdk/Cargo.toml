@@ -15,7 +15,7 @@ default = ["runtime"]
 runtime = ["dep:hashbrown", "dep:wit-bindgen"]
 
 [dependencies]
-hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"], optional = true }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"], optional = true }
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 
