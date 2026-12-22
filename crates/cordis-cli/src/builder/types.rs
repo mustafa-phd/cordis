@@ -422,10 +422,7 @@ pub fn load_plugin_builds_from_file(
         let messages: Vec<String> = doc
             .errors
             .iter()
-            .map(|e| {
-                let (line, col) = doc.lines.line_pos(e.range.start);
-                format!("line {line}, col {col}: {}", e.message)
-            })
+            .map(|e| format!("line {}, col {}: {}", e.line, e.column, e.message))
             .collect();
         return Err(BuildError::Config(format!(
             "YAML syntax error in {}: {}",
