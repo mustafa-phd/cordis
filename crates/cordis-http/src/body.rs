@@ -42,18 +42,10 @@ pub type BoxChunkStream = Pin<Box<dyn Stream<Item = Result<BodyChunk, HttpError>
 type BoxChunkStream = BoxByteStream;
 
 fn json_to_vec<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    return sonic_rs::to_vec(v).map_err(|e| HttpError::decode_error(format!("JSON encode: {e}")));
-    #[cfg(target_arch = "wasm32")]
-    return serde_json::to_vec(v).map_err(|e| HttpError::decode_error(format!("JSON encode: {e}")));
+    serde_json::to_vec(v).map_err(|e| HttpError::decode_error(format!("JSON encode: {e}")))
 }
 pub(crate) fn decode_json_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    return sonic_rs::from_slice(b)
-        .map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")));
-    #[cfg(target_arch = "wasm32")]
-    return serde_json::from_slice(b)
-        .map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")));
+    serde_json::from_slice(b).map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")))
 }
 
 #[derive(Clone, Default)]
@@ -496,9 +488,6 @@ impl HttpResponse {
     }
     pub async fn json_bytes(&self) -> Result<Bytes, HttpError> {
         let b = self.bytes().await?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let _: sonic_rs::Value = decode_json_bytes(&b)?;
-        #[cfg(target_arch = "wasm32")]
         let _: serde_json::Value = decode_json_bytes(&b)?;
         Ok(b)
     }

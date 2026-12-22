@@ -5,12 +5,7 @@ use std::collections::BTreeSet;
 
 use crate::body::Headers;
 
-#[cfg(target_arch = "wasm32")]
-use serde_json as json_impl;
-#[cfg(not(target_arch = "wasm32"))]
-use sonic_rs as json_impl;
-
-pub type JsonValue = json_impl::Value;
+pub type JsonValue = serde_json::Value;
 
 pub const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -127,10 +122,10 @@ pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>
 }
 
 pub fn to_json_vec<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, String> {
-    json_impl::to_vec(v).map_err(|e| e.to_string())
+    serde_json::to_vec(v).map_err(|e| e.to_string())
 }
 pub fn from_json_slice<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, String> {
-    json_impl::from_slice(b).map_err(|e| e.to_string())
+    serde_json::from_slice(b).map_err(|e| e.to_string())
 }
 
 pub mod accept {

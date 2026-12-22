@@ -15,7 +15,7 @@ use crate::harness::spawn_http_server;
 #[tokio::test]
 async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     let (base, server) = spawn_http_server(|method, path, headers, body| async move {
-        let payload = sonic_rs::json!({
+        let payload = serde_json::json!({
             "method": method,
             "path": path,
             "contentType": headers.get("content-type"),
@@ -52,7 +52,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
                 "Content-Type".into(),
                 "application/json; charset=utf-8".into(),
             )],
-            sonic_rs::to_vec(&payload).unwrap(),
+            serde_json::to_vec(&payload).unwrap(),
         )
     })
     .await;
@@ -78,7 +78,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(text, "hello world");
 
     // GET auto JSON with charset
-    let json: sonic_rs::Value = http
+    let json: serde_json::Value = http
         .get("/echo")
         .header("X-Test", "abc")
         .send_decoded()
@@ -91,7 +91,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(json["customHeader"], "abc");
 
     // GET +json suffix
-    let vnd: sonic_rs::Value = http
+    let vnd: serde_json::Value = http
         .get("/vnd-json")
         .send_decoded()
         .await
@@ -101,9 +101,9 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(vnd["ok"], true);
 
     // POST JSON
-    let posted: sonic_rs::Value = http
+    let posted: serde_json::Value = http
         .post("/items")
-        .json(&sonic_rs::json!({"a": 1}))
+        .json(&serde_json::json!({"a": 1}))
         .send_decoded()
         .await
         .unwrap()
@@ -114,7 +114,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(posted["body"], r#"{"a":1}"#);
 
     // POST form-urlencoded
-    let form: sonic_rs::Value = http
+    let form: serde_json::Value = http
         .post("/form")
         .body(RequestBody::Bytes {
             data: Bytes::from_static(b"foo=bar+baz&n=42"),
@@ -129,7 +129,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(form["body"], "foo=bar+baz&n=42");
 
     // PUT / PATCH / DELETE
-    let put: sonic_rs::Value = http
+    let put: serde_json::Value = http
         .put("/r")
         .body(RequestBody::text("up"))
         .send_decoded()
@@ -140,7 +140,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(put["method"], "PUT");
     assert_eq!(put["body"], "up");
 
-    let patch: sonic_rs::Value = http
+    let patch: serde_json::Value = http
         .patch("/r")
         .body(RequestBody::bytes(b"bin".as_slice()))
         .send_decoded()
@@ -151,7 +151,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(patch["method"], "PATCH");
     assert_eq!(patch["body"], "bin");
 
-    let del: sonic_rs::Value = http
+    let del: serde_json::Value = http
         .delete("/r")
         .send_decoded()
         .await

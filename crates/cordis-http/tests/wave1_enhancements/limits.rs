@@ -115,7 +115,7 @@ async fn consumer_body_limit_rejects_oversized_content_length_and_chunked_withou
         .request("/cl", RequestConfig::default())
         .await
         .unwrap()
-        .json::<sonic_rs::Value>()
+        .json::<serde_json::Value>()
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
