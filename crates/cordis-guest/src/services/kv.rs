@@ -93,6 +93,88 @@ pub struct KvListKeysResponse {
     pub keys: Vec<String>,
 }
 
+/// Request to write a binary value with a TTL in milliseconds (`kv::set_with_ttl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvSetWithTtlRequest {
+    /// Logical store name.
+    pub store: String,
+    /// Key to write.
+    pub key: String,
+    /// Raw value bytes to store.
+    pub value: Vec<u8>,
+    /// Time-to-live in milliseconds from the host UTC clock.
+    pub ttl_ms: u64,
+}
+
+/// Request to atomically increment an integer key (`kv::increment`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvIncrementRequest {
+    /// Logical store name.
+    pub store: String,
+    /// Counter key to increment.
+    pub key: String,
+    /// Signed delta to add atomically.
+    pub delta: i64,
+    /// Optional TTL in milliseconds applied to the counter key.
+    pub ttl_ms: Option<u64>,
+}
+
+/// Response returned by `kv::increment`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvIncrementResponse {
+    /// Updated counter value after applying `delta`.
+    pub value: i64,
+}
+
+/// Request to read a binary value along with its monotonic version (`kv::get_with_version`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvGetWithVersionRequest {
+    /// Logical store name.
+    pub store: String,
+    /// Key to read.
+    pub key: String,
+}
+
+/// Binary value paired with its monotonic version counter for optimistic concurrency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvVersionedValue {
+    /// Raw value bytes.
+    pub value: Vec<u8>,
+    /// Monotonic version assigned by the host store.
+    pub version: u64,
+}
+
+/// Response returned by `kv::get_with_version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvGetWithVersionResponse {
+    /// Value and version if the key exists and has not expired.
+    pub entry: Option<KvVersionedValue>,
+}
+
+/// Request to perform an atomic compare-and-swap write (`kv::compare_and_swap`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvCompareAndSwapRequest {
+    /// Logical store name.
+    pub store: String,
+    /// Key to conditionally update.
+    pub key: String,
+    /// Expected current version (`None` requires the key to be absent or expired).
+    pub expected_version: Option<u64>,
+    /// New raw value bytes to write when the version matches.
+    pub value: Vec<u8>,
+    /// Optional TTL in milliseconds applied when the swap succeeds.
+    pub ttl_ms: Option<u64>,
+}
+
+/// Response returned by `kv::compare_and_swap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvCompareAndSwapResponse {
+    /// `true` if the stored version matched and the write succeeded.
+    pub swapped: bool,
+    /// New version on success, or the current stored version (`0` if absent) on conflict.
+    pub version: u64,
+}
+
 #[cfg(feature = "runtime")]
 #[doc(hidden)]
 #[derive(Serialize)]
@@ -139,6 +221,45 @@ pub struct KvListKeysRequestRef<'a> {
 pub struct KvListKeysPrefixRequestRef<'a> {
     pub store: &'a str,
     pub prefix: &'a str,
+}
+
+#[cfg(feature = "runtime")]
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct KvSetWithTtlRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+    pub value: &'a [u8],
+    pub ttl_ms: u64,
+}
+
+#[cfg(feature = "runtime")]
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct KvIncrementRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+    pub delta: i64,
+    pub ttl_ms: Option<u64>,
+}
+
+#[cfg(feature = "runtime")]
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct KvGetWithVersionRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+}
+
+#[cfg(feature = "runtime")]
+#[doc(hidden)]
+#[derive(Serialize)]
+pub struct KvCompareAndSwapRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+    pub expected_version: Option<u64>,
+    pub value: &'a [u8],
+    pub ttl_ms: Option<u64>,
 }
 
 /// Reads raw bytes for `key` from `store`.
@@ -218,4 +339,75 @@ pub fn list_keys_with_prefix(store: &str, prefix: &str) -> Result<Vec<String>, G
         &KvListKeysPrefixRequestRef { store, prefix },
     )?;
     Ok(resp.keys)
+}
+
+/// Writes raw `value` bytes for `key` into `store` with an expiration TTL in milliseconds.
+#[cfg(feature = "runtime")]
+pub fn set_with_ttl(store: &str, key: &str, value: Vec<u8>, ttl_ms: u64) -> Result<(), GuestError> {
+    call_service(
+        SERVICE_KV,
+        "set_with_ttl",
+        &KvSetWithTtlRequestRef {
+            store,
+            key,
+            value: &value,
+            ttl_ms,
+        },
+    )
+}
+
+/// Atomically adds `delta` to an integer key in `store` (initializing from `0` if absent or
+/// expired), optionally setting `ttl_ms`, and returns the updated counter value.
+#[cfg(feature = "runtime")]
+pub fn increment(
+    store: &str,
+    key: &str,
+    delta: i64,
+    ttl_ms: Option<u64>,
+) -> Result<i64, GuestError> {
+    let resp: KvIncrementResponse = call_service(
+        SERVICE_KV,
+        "increment",
+        &KvIncrementRequestRef {
+            store,
+            key,
+            delta,
+            ttl_ms,
+        },
+    )?;
+    Ok(resp.value)
+}
+
+/// Reads raw bytes and the monotonic version for `key` from `store`.
+#[cfg(feature = "runtime")]
+pub fn get_with_version(store: &str, key: &str) -> Result<Option<KvVersionedValue>, GuestError> {
+    let resp: KvGetWithVersionResponse = call_service(
+        SERVICE_KV,
+        "get_with_version",
+        &KvGetWithVersionRequestRef { store, key },
+    )?;
+    Ok(resp.entry)
+}
+
+/// Atomically writes `value` to `(store, key)` only when the current version matches
+/// `expected_version` (`None` requires the key to be absent or expired).
+#[cfg(feature = "runtime")]
+pub fn compare_and_swap(
+    store: &str,
+    key: &str,
+    expected_version: Option<u64>,
+    value: Vec<u8>,
+    ttl_ms: Option<u64>,
+) -> Result<KvCompareAndSwapResponse, GuestError> {
+    call_service(
+        SERVICE_KV,
+        "compare_and_swap",
+        &KvCompareAndSwapRequestRef {
+            store,
+            key,
+            expected_version,
+            value: &value,
+            ttl_ms,
+        },
+    )
 }

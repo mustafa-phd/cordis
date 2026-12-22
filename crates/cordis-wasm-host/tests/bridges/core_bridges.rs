@@ -581,3 +581,216 @@ fn guest_sdk_and_host_envelopes_have_exact_postcard_wire_parity() {
     assert_eq!(guest_entries.len(), 1);
     assert_eq!(guest_entries[0].name, "hello.txt");
 }
+
+#[tokio::test]
+async fn logger_bridge_stamps_host_plugin_identity_and_preserves_direct_host_calls() {
+    use cordis_logger::LogValue;
+    use cordis_wasm_host::{WasmResourceLimits, WasmRpcCallerContext};
+
+    let logger_service = Arc::new(LoggerService::new());
+    let logger_svc = Arc::new(logger_rpc_service(Arc::clone(&logger_service)));
+
+    // 1. Plugin caller attempting to forge both `target` and `"plugin"` field.
+    let plugin_caller = WasmRpcCallerContext::for_plugin(
+        7,
+        Arc::new(std::collections::HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_name("real-plugin");
+
+    let forged_payload = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Warn,
+        target: "forged-target".to_owned(),
+        message: "spoof attempt".to_owned(),
+        fields: vec![
+            ("plugin".to_owned(), "forged-plugin".to_owned()),
+            ("request_id".to_owned(), "req-42".to_owned()),
+        ],
+    })
+    .unwrap();
+    logger_svc
+        .call_with_context(&plugin_caller, "log", forged_payload)
+        .await
+        .unwrap();
+
+    // 2. Plugin caller with empty target omits `"guest_target"` but still stamps `"plugin"`.
+    let empty_target_payload = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Info,
+        target: String::new(),
+        message: "no guest target".to_owned(),
+        fields: vec![],
+    })
+    .unwrap();
+    logger_svc
+        .call_with_context(&plugin_caller, "log", empty_target_payload)
+        .await
+        .unwrap();
+
+    // 3. Direct host caller preserves target and fields verbatim.
+    let host_payload = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Error,
+        target: "host-audit".to_owned(),
+        message: "host log".to_owned(),
+        fields: vec![("plugin".to_owned(), "custom".to_owned())],
+    })
+    .unwrap();
+    logger_svc
+        .call_with_context(&WasmRpcCallerContext::host(), "log", host_payload)
+        .await
+        .unwrap();
+
+    let records = logger_service.buffer_snapshot();
+    assert_eq!(records.len(), 3);
+
+    assert_eq!(records[0].name.as_ref(), "real-plugin");
+    assert_eq!(
+        records[0].bindings.get("plugin"),
+        Some(&LogValue::String("real-plugin".to_owned()))
+    );
+    assert_eq!(
+        records[0].bindings.get("guest_target"),
+        Some(&LogValue::String("forged-target".to_owned()))
+    );
+    assert_eq!(
+        records[0].bindings.get("request_id"),
+        Some(&LogValue::String("req-42".to_owned()))
+    );
+
+    assert_eq!(records[1].name.as_ref(), "real-plugin");
+    assert_eq!(
+        records[1].bindings.get("plugin"),
+        Some(&LogValue::String("real-plugin".to_owned()))
+    );
+    assert!(!records[1].bindings.contains_key("guest_target"));
+
+    assert_eq!(records[2].name.as_ref(), "host-audit");
+    assert_eq!(
+        records[2].bindings.get("plugin"),
+        Some(&LogValue::String("custom".to_owned()))
+    );
+    assert!(!records[2].bindings.contains_key("guest_target"));
+}
+
+#[tokio::test]
+async fn wasm_plugin_observer_records_invocation_fuel_and_latency_on_normal_and_trapped_calls() {
+    use cordis_wasm_host::WasmResourceLimits;
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::new(WasmResourceLimits {
+        initial_fuel: Some(50_000),
+        ..WasmResourceLimits::default()
+    })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    // 1. Normal invocation records count, positive fuel consumed, and latency.
+    let echo_wasm = common::build_static_plugin_wasm(b"", b"ok");
+    let compiled_echo = loader.compile_bytes("metrics-echo", &echo_wasm).unwrap();
+    let observer = WasmPluginObserver::new();
+    let comp =
+        loader.into_component_with_observer(compiled_echo, Inject::empty(), Some(observer.clone()));
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().unwrap();
+
+    assert_eq!(observer.invocation_count(), 0);
+    assert_eq!(observer.total_fuel_consumed(), 0);
+    assert_eq!(observer.last_fuel_consumed(), 0);
+
+    let _ = handle.call_event("ping", b"one".to_vec()).await.unwrap();
+    assert_eq!(observer.invocation_count(), 1);
+    let first_fuel = observer.last_fuel_consumed();
+    assert!(first_fuel > 0, "expected positive fuel consumption");
+    assert_eq!(observer.total_fuel_consumed(), first_fuel);
+
+    let _ = handle.call_event("ping", b"two".to_vec()).await.unwrap();
+    assert_eq!(observer.invocation_count(), 2);
+    assert!(observer.total_fuel_consumed() >= first_fuel * 2);
+    assert!(observer.max_latency_us() <= observer.total_latency_us());
+    fiber.dispose().await.unwrap();
+
+    // 2. Out-of-fuel trap during on-event records full initial_fuel consumption on observer.
+    let loop_wat = r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (loop $spin
+        (br $spin)
+      )
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    let loop_wasm = wat::parse_str(loop_wat).expect("valid on-event spin WAT");
+    let compiled_loop = loader.compile_bytes("metrics-loop", &loop_wasm).unwrap();
+    let trap_observer = WasmPluginObserver::new();
+    let trap_comp = loader.into_component_with_observer(
+        compiled_loop,
+        Inject::empty(),
+        Some(trap_observer.clone()),
+    );
+    let trap_fiber = ctx
+        .components()
+        .use_component_with(
+            trap_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(trap_fiber.settle().await, FiberSnapshot::Active);
+    let trap_handle = trap_observer.latest_handle().unwrap();
+
+    let trap_err = trap_handle
+        .call_event("spin", Vec::new())
+        .await
+        .expect_err("infinite loop must trap out of fuel");
+    assert!(trap_err.to_string().contains("fuel"), "{trap_err}");
+    assert_eq!(trap_observer.invocation_count(), 1);
+    assert_eq!(trap_observer.last_fuel_consumed(), 50_000);
+    assert_eq!(trap_observer.total_fuel_consumed(), 50_000);
+    trap_fiber.dispose().await.unwrap();
+}

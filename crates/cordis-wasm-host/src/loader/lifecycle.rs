@@ -45,7 +45,7 @@ impl WasmPluginLoader {
             schema_ctx,
             Inject::default(),
             &self.limits,
-            &self.wasi_policy,
+            &WasmWasiPolicy::default(),
             None,
             Arc::new(HashSet::new()),
             None,

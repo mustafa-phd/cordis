@@ -671,6 +671,18 @@ mod native_stubs {
     pub mod kv {
         use super::{String, Vec};
 
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct VersionedValue {
+            pub value: Vec<u8>,
+            pub version: u64,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct CasResult {
+            pub swapped: bool,
+            pub version: u64,
+        }
+
         pub fn get(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
             #[cfg(feature = "runtime")]
             {
@@ -691,6 +703,23 @@ mod native_stubs {
             #[cfg(not(feature = "runtime"))]
             {
                 let _ = (store, key, value);
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn set_with_ttl(
+            store: &str,
+            key: &str,
+            value: &[u8],
+            ttl_ms: u64,
+        ) -> Result<(), String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_kv_set_with_ttl(store, key, value, ttl_ms)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = (store, key, value, ttl_ms);
                 Err(String::from(super::NO_RUNTIME_ERR))
             }
         }
@@ -739,6 +768,53 @@ mod native_stubs {
             #[cfg(not(feature = "runtime"))]
             {
                 let _ = (store, prefix);
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn increment(
+            store: &str,
+            key: &str,
+            delta: i64,
+            ttl_ms: Option<u64>,
+        ) -> Result<i64, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_kv_increment(store, key, delta, ttl_ms)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = (store, key, delta, ttl_ms);
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn get_with_version(store: &str, key: &str) -> Result<Option<VersionedValue>, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_kv_get_with_version(store, key)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = (store, key);
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn compare_and_swap(
+            store: &str,
+            key: &str,
+            expected_version: Option<u64>,
+            value: &[u8],
+            ttl_ms: Option<u64>,
+        ) -> Result<CasResult, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_kv_compare_and_swap(store, key, expected_version, value, ttl_ms)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = (store, key, expected_version, value, ttl_ms);
                 Err(String::from(super::NO_RUNTIME_ERR))
             }
         }

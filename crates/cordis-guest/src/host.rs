@@ -99,6 +99,25 @@ mod imp {
         dyn Fn(&v2::ssr::RenderTemplateRequest) -> Result<v2::ssr::RenderTemplateResponse, String>,
     >;
 
+    struct MockKvEntry {
+        value: Vec<u8>,
+        expires_at_ms: Option<u64>,
+        version: u64,
+    }
+
+    impl MockKvEntry {
+        fn is_expired(&self, now_ms: u64) -> bool {
+            self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+        }
+    }
+
+    fn mock_now_utc_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+
     struct MockHostState {
         services: HashMap<String, MockServiceFn>,
         service_methods: HashMap<(String, String), MockMethodFn>,
@@ -113,7 +132,8 @@ mod imp {
         dirs: HashMap<String, Vec<DirEntry>>,
         seeded_dirs: HashSet<String>,
         // v2 capability state (all O(1) hashbrown lookups)
-        kv_stores: HashMap<String, HashMap<String, Vec<u8>>>,
+        kv_stores: HashMap<String, HashMap<String, MockKvEntry>>,
+        next_kv_version: u64,
         variables: HashMap<String, String>,
         env_allowed: HashSet<String>,
         env_vars: HashMap<String, String>,
@@ -154,6 +174,7 @@ mod imp {
                 dirs: HashMap::new(),
                 seeded_dirs: HashSet::new(),
                 kv_stores: HashMap::new(),
+                next_kv_version: 0,
                 variables: HashMap::new(),
                 env_allowed: HashSet::new(),
                 env_vars: HashMap::new(),
@@ -819,53 +840,103 @@ mod imp {
     }
 
     pub(crate) fn v2_kv_get(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let now_ms = mock_now_utc_ms();
         MOCK_HOST.with(|cell| {
             Ok(cell
                 .borrow()
                 .kv_stores
                 .get(store)
-                .and_then(|map| map.get(key).cloned()))
+                .and_then(|map| map.get(key))
+                .filter(|entry| !entry.is_expired(now_ms))
+                .map(|entry| entry.value.clone()))
         })
     }
 
     pub(crate) fn v2_kv_set(store: &str, key: &str, value: &[u8]) -> Result<(), String> {
         MOCK_HOST.with(|cell| {
-            cell.borrow_mut()
+            let mut state = cell.borrow_mut();
+            state.next_kv_version = state.next_kv_version.saturating_add(1).max(1);
+            let version = state.next_kv_version;
+            state
                 .kv_stores
                 .entry(store.to_string())
                 .or_default()
-                .insert(key.to_string(), value.to_vec());
+                .insert(
+                    key.to_string(),
+                    MockKvEntry {
+                        value: value.to_vec(),
+                        expires_at_ms: None,
+                        version,
+                    },
+                );
+        });
+        Ok(())
+    }
+
+    pub(crate) fn v2_kv_set_with_ttl(
+        store: &str,
+        key: &str,
+        value: &[u8],
+        ttl_ms: u64,
+    ) -> Result<(), String> {
+        let expires_at_ms = Some(mock_now_utc_ms().saturating_add(ttl_ms));
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.next_kv_version = state.next_kv_version.saturating_add(1).max(1);
+            let version = state.next_kv_version;
+            state
+                .kv_stores
+                .entry(store.to_string())
+                .or_default()
+                .insert(
+                    key.to_string(),
+                    MockKvEntry {
+                        value: value.to_vec(),
+                        expires_at_ms,
+                        version,
+                    },
+                );
         });
         Ok(())
     }
 
     pub(crate) fn v2_kv_delete(store: &str, key: &str) -> Result<bool, String> {
+        let now_ms = mock_now_utc_ms();
         MOCK_HOST.with(|cell| {
             Ok(cell
                 .borrow_mut()
                 .kv_stores
                 .get_mut(store)
-                .is_some_and(|map| map.remove(key).is_some()))
+                .and_then(|map| map.remove(key))
+                .is_some_and(|entry| !entry.is_expired(now_ms)))
         })
     }
 
     pub(crate) fn v2_kv_exists(store: &str, key: &str) -> Result<bool, String> {
+        let now_ms = mock_now_utc_ms();
         MOCK_HOST.with(|cell| {
             Ok(cell
                 .borrow()
                 .kv_stores
                 .get(store)
-                .is_some_and(|map| map.contains_key(key)))
+                .and_then(|map| map.get(key))
+                .is_some_and(|entry| !entry.is_expired(now_ms)))
         })
     }
 
     pub(crate) fn v2_kv_list_keys(store: &str) -> Result<Vec<String>, String> {
+        let now_ms = mock_now_utc_ms();
         MOCK_HOST.with(|cell| {
             let mut keys: Vec<String> = cell
                 .borrow()
                 .kv_stores
                 .get(store)
-                .map(|map| map.keys().cloned().collect())
+                .map(|map| {
+                    map.iter()
+                        .filter(|(_, entry)| !entry.is_expired(now_ms))
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                })
                 .unwrap_or_default();
             keys.sort();
             Ok(keys)
@@ -873,20 +944,134 @@ mod imp {
     }
 
     pub(crate) fn v2_kv_list_keys_prefix(store: &str, prefix: &str) -> Result<Vec<String>, String> {
+        let now_ms = mock_now_utc_ms();
         MOCK_HOST.with(|cell| {
             let mut keys: Vec<String> = cell
                 .borrow()
                 .kv_stores
                 .get(store)
                 .map(|map| {
-                    map.keys()
-                        .filter(|k| k.starts_with(prefix))
-                        .cloned()
+                    map.iter()
+                        .filter(|(k, entry)| k.starts_with(prefix) && !entry.is_expired(now_ms))
+                        .map(|(k, _)| k.clone())
                         .collect()
                 })
                 .unwrap_or_default();
             keys.sort();
             Ok(keys)
+        })
+    }
+
+    pub(crate) fn v2_kv_increment(
+        store: &str,
+        key: &str,
+        delta: i64,
+        ttl_ms: Option<u64>,
+    ) -> Result<i64, String> {
+        let now_ms = mock_now_utc_ms();
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let (current, existing_exp) = match state
+                .kv_stores
+                .get(store)
+                .and_then(|map| map.get(key))
+                .filter(|entry| !entry.is_expired(now_ms))
+            {
+                Some(entry) => {
+                    let parsed = core::str::from_utf8(&entry.value)
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .ok_or_else(|| {
+                            format!("kv key \"{key}\" in store \"{store}\" is not a valid integer")
+                        })?;
+                    (parsed, entry.expires_at_ms)
+                }
+                None => (0i64, None),
+            };
+            let next_val = current.checked_add(delta).ok_or_else(|| {
+                format!("kv increment overflow for key \"{key}\" in store \"{store}\"")
+            })?;
+            let expires_at_ms = match ttl_ms {
+                Some(t) => Some(now_ms.saturating_add(t)),
+                None => existing_exp,
+            };
+            state.next_kv_version = state.next_kv_version.saturating_add(1).max(1);
+            let version = state.next_kv_version;
+            state
+                .kv_stores
+                .entry(store.to_string())
+                .or_default()
+                .insert(
+                    key.to_string(),
+                    MockKvEntry {
+                        value: next_val.to_string().into_bytes(),
+                        expires_at_ms,
+                        version,
+                    },
+                );
+            Ok(next_val)
+        })
+    }
+
+    pub(crate) fn v2_kv_get_with_version(
+        store: &str,
+        key: &str,
+    ) -> Result<Option<v2::kv::VersionedValue>, String> {
+        let now_ms = mock_now_utc_ms();
+        MOCK_HOST.with(|cell| {
+            Ok(cell
+                .borrow()
+                .kv_stores
+                .get(store)
+                .and_then(|map| map.get(key))
+                .filter(|entry| !entry.is_expired(now_ms))
+                .map(|entry| v2::kv::VersionedValue {
+                    value: entry.value.clone(),
+                    version: entry.version,
+                }))
+        })
+    }
+
+    pub(crate) fn v2_kv_compare_and_swap(
+        store: &str,
+        key: &str,
+        expected_version: Option<u64>,
+        value: &[u8],
+        ttl_ms: Option<u64>,
+    ) -> Result<v2::kv::CasResult, String> {
+        let now_ms = mock_now_utc_ms();
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let current_version = state
+                .kv_stores
+                .get(store)
+                .and_then(|map| map.get(key))
+                .filter(|entry| !entry.is_expired(now_ms))
+                .map(|entry| entry.version);
+            if current_version != expected_version {
+                return Ok(v2::kv::CasResult {
+                    swapped: false,
+                    version: current_version.unwrap_or(0),
+                });
+            }
+            state.next_kv_version = state.next_kv_version.saturating_add(1).max(1);
+            let version = state.next_kv_version;
+            state
+                .kv_stores
+                .entry(store.to_string())
+                .or_default()
+                .insert(
+                    key.to_string(),
+                    MockKvEntry {
+                        value: value.to_vec(),
+                        expires_at_ms: ttl_ms.map(|t| now_ms.saturating_add(t)),
+                        version,
+                    },
+                );
+            Ok(v2::kv::CasResult {
+                swapped: true,
+                version,
+            })
         })
     }
 
@@ -1427,13 +1612,14 @@ pub(crate) use imp::{
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use imp::{
-    v2_env_get, v2_env_list_keys, v2_fs_read_dir, v2_fs_stat, v2_http_request, v2_kv_delete,
-    v2_kv_exists, v2_kv_get, v2_kv_list_keys, v2_kv_list_keys_prefix, v2_kv_set, v2_logger_log,
-    v2_pm_agent, v2_pm_get, v2_pm_list_packages, v2_pm_resolve, v2_server_register_route,
-    v2_server_unregister_route, v2_ssr_register_head_hook, v2_ssr_register_slot_provider,
-    v2_ssr_render_fragment, v2_ssr_render_template, v2_ssr_unregister_head_hook,
-    v2_ssr_unregister_slot_provider, v2_timer_cancel, v2_timer_schedule, v2_variables_get,
-    v2_variables_list_keys,
+    v2_env_get, v2_env_list_keys, v2_fs_read_dir, v2_fs_stat, v2_http_request,
+    v2_kv_compare_and_swap, v2_kv_delete, v2_kv_exists, v2_kv_get, v2_kv_get_with_version,
+    v2_kv_increment, v2_kv_list_keys, v2_kv_list_keys_prefix, v2_kv_set, v2_kv_set_with_ttl,
+    v2_logger_log, v2_pm_agent, v2_pm_get, v2_pm_list_packages, v2_pm_resolve,
+    v2_server_register_route, v2_server_unregister_route, v2_ssr_register_head_hook,
+    v2_ssr_register_slot_provider, v2_ssr_render_fragment, v2_ssr_render_template,
+    v2_ssr_unregister_head_hook, v2_ssr_unregister_slot_provider, v2_timer_cancel,
+    v2_timer_schedule, v2_variables_get, v2_variables_list_keys,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

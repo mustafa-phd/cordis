@@ -387,17 +387,17 @@ impl WasmWasiPolicy {
         let env = if !allow_env_ceiling || max_env_entries == 0 {
             HashMap::new()
         } else {
-            let mut clamped = HashMap::with_capacity(self.env.len().min(max_env_entries));
-            for (k, v) in &self.env {
-                if clamped.len() >= max_env_entries {
-                    break;
-                }
-                if !ceiling.env.is_empty() && !ceiling.env.contains_key(k) {
-                    continue;
-                }
-                clamped.insert(k.clone(), v.clone());
-            }
-            clamped
+            let mut eligible: Vec<(&String, &String)> = self
+                .env
+                .iter()
+                .filter(|(k, _)| ceiling.env.is_empty() || ceiling.env.contains_key(*k))
+                .collect();
+            eligible.sort_unstable_by_key(|(a, _)| *a);
+            eligible
+                .into_iter()
+                .take(max_env_entries)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         };
 
         let args = if !allow_args_ceiling || max_args == 0 {

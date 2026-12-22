@@ -3,20 +3,22 @@ use super::v2::cordis::plugin as wit_v2;
 use crate::abi::{
     AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
     EnvListResponse, FsWatchEvent, FsWatchEventKind, GetPackageRequest, GetPackageResponse,
-    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, KvDeleteRequest,
-    KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse,
-    KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest,
-    ListPackagesResponse, LogRpcLevel, LogRpcRequest, RegisterHeadHookRequest,
-    RegisterHeadHookResponse, RegisterRouteRequest, RegisterRouteResponse,
-    RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest,
-    RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, ResolvePackageRequest,
-    ResolvePackageResponse, SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
-    SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
-    ScheduleTimerRequest, ScheduleTimerResponse, SlotProviderSource, SsrFragmentBody,
-    SsrHeadElement, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterRouteRequest,
-    UnregisterRouteResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
-    VariableGetRequest, VariableGetResponse, VariableListKeysResponse, WasmConfigEntry,
-    WasmConfigField, WasmConfigValue, decode_postcard, encode_postcard,
+    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
+    KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteRequest, KvDeleteResponse,
+    KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvGetWithVersionRequest,
+    KvGetWithVersionResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest,
+    KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, ListPackagesResponse,
+    LogRpcLevel, LogRpcRequest, RegisterHeadHookRequest, RegisterHeadHookResponse,
+    RegisterRouteRequest, RegisterRouteResponse, RegisterSlotProviderRequest,
+    RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
+    RenderTemplateRequest, RenderTemplateResponse, ResolvePackageRequest, ResolvePackageResponse,
+    SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER,
+    SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, ScheduleTimerRequest, ScheduleTimerResponse,
+    SlotProviderSource, SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest,
+    UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse,
+    UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, VariableGetRequest,
+    VariableGetResponse, VariableListKeysResponse, WasmConfigEntry, WasmConfigField,
+    WasmConfigValue, decode_postcard, encode_postcard,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -579,6 +581,30 @@ impl wit_v2::kv::Host for WasmStoreState {
         Ok(())
     }
 
+    async fn set_with_ttl(
+        &mut self,
+        store: String,
+        key: String,
+        value: Vec<u8>,
+        ttl_ms: u64,
+    ) -> Result<(), String> {
+        let estimated = store
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(value.len())
+            .saturating_add(8);
+        let rpc_req = KvSetWithTtlRequest {
+            store,
+            key,
+            value,
+            ttl_ms,
+        };
+        let (): () = self
+            .call_typed_bridge(SERVICE_KV, "set_with_ttl", estimated, &rpc_req)
+            .await?;
+        Ok(())
+    }
+
     async fn delete(&mut self, store: String, key: String) -> Result<bool, String> {
         let estimated = store.len().saturating_add(key.len());
         let rpc_req = KvDeleteRequest { store, key };
@@ -617,6 +643,71 @@ impl wit_v2::kv::Host for WasmStoreState {
             .call_typed_bridge(SERVICE_KV, "list_keys_prefix", estimated, &rpc_req)
             .await?;
         Ok(resp.keys)
+    }
+
+    async fn increment(
+        &mut self,
+        store: String,
+        key: String,
+        delta: i64,
+        ttl_ms: Option<u64>,
+    ) -> Result<i64, String> {
+        let estimated = store.len().saturating_add(key.len()).saturating_add(16);
+        let rpc_req = KvIncrementRequest {
+            store,
+            key,
+            delta,
+            ttl_ms,
+        };
+        let resp: KvIncrementResponse = self
+            .call_typed_bridge(SERVICE_KV, "increment", estimated, &rpc_req)
+            .await?;
+        Ok(resp.value)
+    }
+
+    async fn get_with_version(
+        &mut self,
+        store: String,
+        key: String,
+    ) -> Result<Option<wit_v2::kv::VersionedValue>, String> {
+        let estimated = store.len().saturating_add(key.len());
+        let rpc_req = KvGetWithVersionRequest { store, key };
+        let resp: KvGetWithVersionResponse = self
+            .call_typed_bridge(SERVICE_KV, "get_with_version", estimated, &rpc_req)
+            .await?;
+        Ok(resp.entry.map(|e| wit_v2::kv::VersionedValue {
+            value: e.value,
+            version: e.version,
+        }))
+    }
+
+    async fn compare_and_swap(
+        &mut self,
+        store: String,
+        key: String,
+        expected_version: Option<u64>,
+        value: Vec<u8>,
+        ttl_ms: Option<u64>,
+    ) -> Result<wit_v2::kv::CasResult, String> {
+        let estimated = store
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(value.len())
+            .saturating_add(16);
+        let rpc_req = KvCompareAndSwapRequest {
+            store,
+            key,
+            expected_version,
+            value,
+            ttl_ms,
+        };
+        let resp: KvCompareAndSwapResponse = self
+            .call_typed_bridge(SERVICE_KV, "compare_and_swap", estimated, &rpc_req)
+            .await?;
+        Ok(wit_v2::kv::CasResult {
+            swapped: resp.swapped,
+            version: resp.version,
+        })
     }
 }
 

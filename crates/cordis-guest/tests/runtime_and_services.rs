@@ -402,3 +402,127 @@ fn borrowed_ssr_requests_match_owned_postcard_bytes() {
         .unwrap(),
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kv_ttl_increment_and_cas_request_ref_wire_parity_and_client_helpers() {
+    use cordis_guest::services::SERVICE_KV;
+    use cordis_guest::services::kv::{
+        self, KvCompareAndSwapRequest, KvCompareAndSwapRequestRef, KvCompareAndSwapResponse,
+        KvGetWithVersionRequest, KvGetWithVersionRequestRef, KvGetWithVersionResponse,
+        KvIncrementRequest, KvIncrementRequestRef, KvIncrementResponse, KvSetWithTtlRequest,
+        KvSetWithTtlRequestRef, KvVersionedValue,
+    };
+    use cordis_guest::testing::TestHarness;
+
+    assert_eq!(
+        encode(&KvSetWithTtlRequest {
+            store: "default".to_string(),
+            key: "k".to_string(),
+            value: b"v".to_vec(),
+            ttl_ms: 500,
+        })
+        .unwrap(),
+        encode(&KvSetWithTtlRequestRef {
+            store: "default",
+            key: "k",
+            value: b"v",
+            ttl_ms: 500,
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        encode(&KvIncrementRequest {
+            store: "default".to_string(),
+            key: "cnt".to_string(),
+            delta: -2,
+            ttl_ms: Some(1000),
+        })
+        .unwrap(),
+        encode(&KvIncrementRequestRef {
+            store: "default",
+            key: "cnt",
+            delta: -2,
+            ttl_ms: Some(1000),
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        encode(&KvGetWithVersionRequest {
+            store: "default".to_string(),
+            key: "k".to_string(),
+        })
+        .unwrap(),
+        encode(&KvGetWithVersionRequestRef {
+            store: "default",
+            key: "k",
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        encode(&KvCompareAndSwapRequest {
+            store: "default".to_string(),
+            key: "k".to_string(),
+            expected_version: Some(7),
+            value: b"next".to_vec(),
+            ttl_ms: None,
+        })
+        .unwrap(),
+        encode(&KvCompareAndSwapRequestRef {
+            store: "default",
+            key: "k",
+            expected_version: Some(7),
+            value: b"next",
+            ttl_ms: None,
+        })
+        .unwrap(),
+    );
+
+    let harness = TestHarness::new();
+    harness.mock_service_typed::<KvSetWithTtlRequest, (), _>(SERVICE_KV, "set_with_ttl", |req| {
+        assert_eq!(req.store, "cache");
+        assert_eq!(req.key, "tok");
+        assert_eq!(req.value, b"abc");
+        assert_eq!(req.ttl_ms, 250);
+        Ok(())
+    });
+    harness.mock_service_typed::<KvIncrementRequest, KvIncrementResponse, _>(
+        SERVICE_KV,
+        "increment",
+        |req| {
+            Ok(KvIncrementResponse {
+                value: req.delta + 10,
+            })
+        },
+    );
+    harness.mock_service_typed::<KvGetWithVersionRequest, KvGetWithVersionResponse, _>(
+        SERVICE_KV,
+        "get_with_version",
+        |_req| {
+            Ok(KvGetWithVersionResponse {
+                entry: Some(KvVersionedValue {
+                    value: b"abc".to_vec(),
+                    version: 3,
+                }),
+            })
+        },
+    );
+    harness.mock_service_typed::<KvCompareAndSwapRequest, KvCompareAndSwapResponse, _>(
+        SERVICE_KV,
+        "compare_and_swap",
+        |req| {
+            Ok(KvCompareAndSwapResponse {
+                swapped: req.expected_version == Some(3),
+                version: 4,
+            })
+        },
+    );
+
+    kv::set_with_ttl("cache", "tok", b"abc".to_vec(), 250).unwrap();
+    assert_eq!(kv::increment("cache", "hits", 5, Some(60_000)).unwrap(), 15);
+    let entry = kv::get_with_version("cache", "tok").unwrap().unwrap();
+    assert_eq!(entry.version, 3);
+    let cas = kv::compare_and_swap("cache", "tok", Some(3), b"def".to_vec(), None).unwrap();
+    assert!(cas.swapped);
+    assert_eq!(cas.version, 4);
+}

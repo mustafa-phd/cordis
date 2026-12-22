@@ -1,8 +1,10 @@
-use super::kv_snapshot::decode_bounded_snapshot;
+use super::kv_snapshot::{KV_SNAPSHOT_V2_MAGIC, KvSnapshotEntry, decode_bounded_snapshot};
 use super::routing::{SyncContextMethodFn, build_sync_context_routed_service};
 use crate::abi::{
-    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest,
-    KvGetResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest,
+    KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteRequest, KvDeleteResponse,
+    KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvGetWithVersionRequest,
+    KvGetWithVersionResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest,
+    KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
     SERVICE_KV, decode_postcard, encode_postcard,
 };
 use crate::host::WasmRpcService;
@@ -11,12 +13,21 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 /// Default maximum number of distinct named KV stores allowed in a [`KvStore`].
 pub const DEFAULT_MAX_KV_STORES: usize = 256;
 /// Default maximum byte length accepted when streaming a `postcard` KV snapshot (64 MiB).
 pub const DEFAULT_MAX_KV_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+#[inline]
+pub(super) fn now_utc_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 /// Resource quotas enforced across and per named KV store by [`KvStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,19 +59,142 @@ impl Default for KvStoreLimits {
     }
 }
 
+/// Stored value bytes paired with optional UTC expiration timestamp and monotonic version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct KvEntry {
+    pub value: Vec<u8>,
+    pub expires_at_ms: Option<u64>,
+    pub version: u64,
+}
+
+impl KvEntry {
+    #[inline]
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+    }
+}
+
 #[derive(Default)]
 #[doc(hidden)]
 pub struct KvBucket {
     #[doc(hidden)]
-    pub entries: HashMap<String, Vec<u8>>,
+    pub entries: HashMap<String, KvEntry>,
     #[doc(hidden)]
     pub sorted_keys: BTreeSet<String>,
     #[doc(hidden)]
     pub total_bytes: usize,
+    pub(super) next_version: u64,
     pub(super) removed: bool,
 }
 
-/// Thread-safe, O(1) bounded in-memory key-value store with named store isolation and
+impl KvBucket {
+    #[inline]
+    pub(super) fn alloc_version(&mut self) -> u64 {
+        self.next_version = self.next_version.saturating_add(1).max(1);
+        self.next_version
+    }
+
+    pub(super) fn evict_expired(&mut self, now_ms: u64) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|k, entry| {
+            if entry.is_expired(now_ms) {
+                self.sorted_keys.remove(k);
+                removed_bytes = removed_bytes
+                    .saturating_add(k.len())
+                    .saturating_add(entry.value.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn upsert_with_quota(
+        &mut self,
+        store: &str,
+        key: String,
+        value: Vec<u8>,
+        expires_at_ms: Option<u64>,
+        now_ms: u64,
+        limits: &KvStoreLimits,
+    ) -> Result<u64, String> {
+        let new_entry_bytes = key.len().saturating_add(value.len());
+        let needs_eviction = match self.entries.get(&key) {
+            Some(existing) => {
+                let old_bytes = key.len().saturating_add(existing.value.len());
+                self.total_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_entry_bytes)
+                    > limits.max_total_bytes_per_store
+            }
+            None => {
+                self.entries.len() >= limits.max_entries_per_store
+                    || self.total_bytes.saturating_add(new_entry_bytes)
+                        > limits.max_total_bytes_per_store
+            }
+        };
+        if needs_eviction {
+            self.evict_expired(now_ms);
+        }
+
+        let current_len = self.entries.len();
+        let next_version = self.next_version.saturating_add(1).max(1);
+        match self.entries.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                let old_entry_bytes = occupied
+                    .key()
+                    .len()
+                    .saturating_add(occupied.get().value.len());
+                let projected_bytes = self
+                    .total_bytes
+                    .saturating_sub(old_entry_bytes)
+                    .saturating_add(new_entry_bytes);
+                if projected_bytes > limits.max_total_bytes_per_store {
+                    return Err(format!(
+                        "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
+                        limits.max_total_bytes_per_store
+                    ));
+                }
+                self.total_bytes = projected_bytes;
+                self.next_version = next_version;
+                *occupied.get_mut() = KvEntry {
+                    value,
+                    expires_at_ms,
+                    version: next_version,
+                };
+            }
+            Entry::Vacant(vacant) => {
+                if current_len >= limits.max_entries_per_store {
+                    return Err(format!(
+                        "kv store \"{store}\" entry quota exceeded: max {} entries allowed",
+                        limits.max_entries_per_store
+                    ));
+                }
+                let projected_bytes = self.total_bytes.saturating_add(new_entry_bytes);
+                if projected_bytes > limits.max_total_bytes_per_store {
+                    return Err(format!(
+                        "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
+                        limits.max_total_bytes_per_store
+                    ));
+                }
+                self.total_bytes = projected_bytes;
+                self.next_version = next_version;
+                self.sorted_keys.insert(vacant.key().clone());
+                vacant.insert(KvEntry {
+                    value,
+                    expires_at_ms,
+                    version: next_version,
+                });
+            }
+        }
+        Ok(next_version)
+    }
+}
+
+/// Thread-safe, O(1) bounded in-memory key-value store with named store isolation,
+/// lazy per-key TTL expiration, atomic increment / compare-and-swap, and
 /// optional binary `postcard` snapshot persistence via `cordis-fs`.
 #[derive(Clone)]
 pub struct KvStore {
@@ -93,6 +227,34 @@ impl KvStore {
         &self.limits
     }
 
+    fn validate_store_and_key(&self, store: &str, key: &str) -> Result<(), String> {
+        if store.trim().is_empty() {
+            return Err("kv store name must be non-empty".to_owned());
+        }
+        if key.is_empty() {
+            return Err("kv key must be non-empty".to_owned());
+        }
+        if key.len() > self.limits.max_key_bytes {
+            return Err(format!(
+                "kv key length ({} bytes) exceeds max_key_bytes ({})",
+                key.len(),
+                self.limits.max_key_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_value(&self, value: &[u8]) -> Result<(), String> {
+        if value.len() > self.limits.max_value_bytes {
+            return Err(format!(
+                "kv value length ({} bytes) exceeds max_value_bytes ({})",
+                value.len(),
+                self.limits.max_value_bytes
+            ));
+        }
+        Ok(())
+    }
+
     fn get_bucket(&self, store: &str) -> Option<Arc<RwLock<KvBucket>>> {
         self.buckets
             .read()
@@ -120,11 +282,32 @@ impl KvStore {
         Ok(bucket)
     }
 
-    /// Gets a value by `(store, key)` in O(1) time.
+    /// Gets a value by `(store, key)` in O(1) time, treating expired keys as absent.
     pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
         let bucket = self.get_bucket(store)?;
+        let now_ms = now_utc_ms();
         let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
-        guard.entries.get(key).cloned()
+        guard
+            .entries
+            .get(key)
+            .filter(|entry| !entry.is_expired(now_ms))
+            .map(|entry| entry.value.clone())
+    }
+
+    /// Gets a value and its monotonic version by `(store, key)` in O(1) time,
+    /// treating expired keys as absent.
+    pub fn get_with_version(&self, store: &str, key: &str) -> Option<KvVersionedValue> {
+        let bucket = self.get_bucket(store)?;
+        let now_ms = now_utc_ms();
+        let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entries
+            .get(key)
+            .filter(|entry| !entry.is_expired(now_ms))
+            .map(|entry| KvVersionedValue {
+                value: entry.value.clone(),
+                version: entry.version,
+            })
     }
 
     #[doc(hidden)]
@@ -135,30 +318,17 @@ impl KvStore {
             .contains_key(store)
     }
 
-    /// Inserts or updates `(store, key) -> value` in O(1) time while enforcing quotas.
-    pub fn set(&self, store: &str, key: String, value: Vec<u8>) -> Result<(), String> {
-        if store.trim().is_empty() {
-            return Err("kv store name must be non-empty".to_owned());
-        }
-        if key.is_empty() {
-            return Err("kv key must be non-empty".to_owned());
-        }
-        if key.len() > self.limits.max_key_bytes {
-            return Err(format!(
-                "kv key length ({} bytes) exceeds max_key_bytes ({})",
-                key.len(),
-                self.limits.max_key_bytes
-            ));
-        }
-        if value.len() > self.limits.max_value_bytes {
-            return Err(format!(
-                "kv value length ({} bytes) exceeds max_value_bytes ({})",
-                value.len(),
-                self.limits.max_value_bytes
-            ));
-        }
+    fn set_internal(
+        &self,
+        store: &str,
+        key: String,
+        value: Vec<u8>,
+        expires_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.validate_store_and_key(store, &key)?;
+        self.validate_value(&value)?;
 
-        let new_entry_bytes = key.len().saturating_add(value.len());
         loop {
             let bucket_arc = self.get_or_create_bucket(store)?;
             let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
@@ -166,60 +336,135 @@ impl KvStore {
                 drop(bucket);
                 continue;
             }
-            let bucket = &mut *bucket;
-            let current_len = bucket.entries.len();
-            match bucket.entries.entry(key) {
-                Entry::Occupied(mut occupied) => {
-                    let old_entry_bytes = occupied.key().len().saturating_add(occupied.get().len());
-                    let projected_bytes = bucket
-                        .total_bytes
-                        .saturating_sub(old_entry_bytes)
-                        .saturating_add(new_entry_bytes);
-                    if projected_bytes > self.limits.max_total_bytes_per_store {
-                        return Err(format!(
-                            "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
-                            self.limits.max_total_bytes_per_store
-                        ));
-                    }
-                    bucket.total_bytes = projected_bytes;
-                    *occupied.get_mut() = value;
-                }
-                Entry::Vacant(vacant) => {
-                    if current_len >= self.limits.max_entries_per_store {
-                        return Err(format!(
-                            "kv store \"{store}\" entry quota exceeded: max {} entries allowed",
-                            self.limits.max_entries_per_store
-                        ));
-                    }
-                    let projected_bytes = bucket.total_bytes.saturating_add(new_entry_bytes);
-                    if projected_bytes > self.limits.max_total_bytes_per_store {
-                        return Err(format!(
-                            "kv store \"{store}\" byte quota exceeded: max {} bytes allowed",
-                            self.limits.max_total_bytes_per_store
-                        ));
-                    }
-                    bucket.total_bytes = projected_bytes;
-                    bucket.sorted_keys.insert(vacant.key().clone());
-                    vacant.insert(value);
-                }
-            }
+            bucket.upsert_with_quota(store, key, value, expires_at_ms, now_ms, &self.limits)?;
             return Ok(());
         }
     }
 
-    /// Deletes `(store, key)` in O(1) time and returns `true` if it existed.
+    /// Inserts or updates `(store, key) -> value` in O(1) time while enforcing quotas.
+    pub fn set(&self, store: &str, key: String, value: Vec<u8>) -> Result<(), String> {
+        self.set_internal(store, key, value, None, now_utc_ms())
+    }
+
+    /// Inserts or updates `(store, key) -> value` with a TTL in milliseconds from now,
+    /// lazily evicting expired entries if needed to satisfy quotas.
+    pub fn set_with_ttl(
+        &self,
+        store: &str,
+        key: String,
+        value: Vec<u8>,
+        ttl_ms: u64,
+    ) -> Result<(), String> {
+        let now_ms = now_utc_ms();
+        let expires_at_ms = Some(now_ms.saturating_add(ttl_ms));
+        self.set_internal(store, key, value, expires_at_ms, now_ms)
+    }
+
+    /// Atomically adds `delta` to an integer key in `store` (initializing from `0` if absent
+    /// or expired), optionally setting/updating its TTL in milliseconds, and returns the new value.
+    pub fn increment(
+        &self,
+        store: &str,
+        key: String,
+        delta: i64,
+        ttl_ms: Option<u64>,
+    ) -> Result<i64, String> {
+        self.validate_store_and_key(store, &key)?;
+        let now_ms = now_utc_ms();
+
+        loop {
+            let bucket_arc = self.get_or_create_bucket(store)?;
+            let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            if bucket.removed {
+                drop(bucket);
+                continue;
+            }
+            let (current, existing_exp) = match bucket
+                .entries
+                .get(&key)
+                .filter(|entry| !entry.is_expired(now_ms))
+            {
+                Some(entry) => {
+                    let parsed = std::str::from_utf8(&entry.value)
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .ok_or_else(|| {
+                            format!("kv key \"{key}\" in store \"{store}\" is not a valid integer")
+                        })?;
+                    (parsed, entry.expires_at_ms)
+                }
+                None => (0i64, None),
+            };
+            let next_val = current.checked_add(delta).ok_or_else(|| {
+                format!("kv increment overflow for key \"{key}\" in store \"{store}\"")
+            })?;
+            let encoded = next_val.to_string().into_bytes();
+            self.validate_value(&encoded)?;
+            let expires_at_ms = match ttl_ms {
+                Some(t) => Some(now_ms.saturating_add(t)),
+                None => existing_exp,
+            };
+            bucket.upsert_with_quota(store, key, encoded, expires_at_ms, now_ms, &self.limits)?;
+            return Ok(next_val);
+        }
+    }
+
+    /// Atomically writes `value` to `(store, key)` only if the current unexpired version matches
+    /// `expected_version` (`None` requires the key to be absent or expired).
+    pub fn compare_and_swap(
+        &self,
+        store: &str,
+        key: String,
+        expected_version: Option<u64>,
+        value: Vec<u8>,
+        ttl_ms: Option<u64>,
+    ) -> Result<KvCompareAndSwapResponse, String> {
+        self.validate_store_and_key(store, &key)?;
+        self.validate_value(&value)?;
+        let now_ms = now_utc_ms();
+
+        loop {
+            let bucket_arc = self.get_or_create_bucket(store)?;
+            let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            if bucket.removed {
+                drop(bucket);
+                continue;
+            }
+            let current_version = bucket
+                .entries
+                .get(&key)
+                .filter(|entry| !entry.is_expired(now_ms))
+                .map(|entry| entry.version);
+            if current_version != expected_version {
+                return Ok(KvCompareAndSwapResponse {
+                    swapped: false,
+                    version: current_version.unwrap_or(0),
+                });
+            }
+            let expires_at_ms = ttl_ms.map(|t| now_ms.saturating_add(t));
+            let new_version =
+                bucket.upsert_with_quota(store, key, value, expires_at_ms, now_ms, &self.limits)?;
+            return Ok(KvCompareAndSwapResponse {
+                swapped: true,
+                version: new_version,
+            });
+        }
+    }
+
+    /// Deletes `(store, key)` in O(1) time and returns `true` if it existed and was unexpired.
     pub fn delete(&self, store: &str, key: &str) -> bool {
         let Some(bucket_arc) = self.get_bucket(store) else {
             return false;
         };
+        let now_ms = now_utc_ms();
         let (removed, became_empty) = {
             let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
             let bucket = &mut *bucket;
-            if let Some(old_val) = bucket.entries.remove(key) {
+            if let Some(old_entry) = bucket.entries.remove(key) {
                 bucket.sorted_keys.remove(key);
-                let entry_bytes = key.len().saturating_add(old_val.len());
+                let entry_bytes = key.len().saturating_add(old_entry.value.len());
                 bucket.total_bytes = bucket.total_bytes.saturating_sub(entry_bytes);
-                (true, bucket.entries.is_empty())
+                (!old_entry.is_expired(now_ms), bucket.entries.is_empty())
             } else {
                 (false, false)
             }
@@ -247,37 +492,58 @@ impl KvStore {
         removed
     }
 
-    /// Returns `true` if `(store, key)` exists in O(1) time.
+    /// Returns `true` if `(store, key)` exists and is unexpired in O(1) time.
     pub fn exists(&self, store: &str, key: &str) -> bool {
         let Some(bucket) = self.get_bucket(store) else {
             return false;
         };
+        let now_ms = now_utc_ms();
         bucket
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .entries
-            .contains_key(key)
+            .get(key)
+            .is_some_and(|entry| !entry.is_expired(now_ms))
     }
 
-    /// Lists keys in `store` (optionally filtered by `prefix`) in deterministic sorted order.
+    /// Lists unexpired keys in `store` (optionally filtered by `prefix`) in deterministic sorted order.
     pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
         let Some(bucket) = self.get_bucket(store) else {
             return Vec::new();
         };
+        let now_ms = now_utc_ms();
         let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
         match prefix {
             Some(pfx) if !pfx.is_empty() => guard
                 .sorted_keys
                 .range::<str, _>((Bound::Included(pfx), Bound::Unbounded))
                 .take_while(|k| k.starts_with(pfx))
+                .filter(|k| {
+                    guard
+                        .entries
+                        .get(k.as_str())
+                        .is_some_and(|entry| !entry.is_expired(now_ms))
+                })
                 .cloned()
                 .collect(),
-            _ => guard.sorted_keys.iter().cloned().collect(),
+            _ => guard
+                .sorted_keys
+                .iter()
+                .filter(|k| {
+                    guard
+                        .entries
+                        .get(k.as_str())
+                        .is_some_and(|entry| !entry.is_expired(now_ms))
+                })
+                .cloned()
+                .collect(),
         }
     }
 
-    /// Persists all KV buckets as a binary `postcard` snapshot to `url` via `cordis-fs`.
+    /// Persists all unexpired KV buckets as a binary `postcard` snapshot to `url` via `cordis-fs`,
+    /// preserving remaining TTL timestamps for unexpired entries.
     pub async fn save_snapshot(&self, fs: &cordis_fs::Fs, url: &Url) -> Result<(), String> {
+        let now_ms = now_utc_ms();
         let store_buckets: Vec<(String, Arc<RwLock<KvBucket>>)> = {
             let guard = self.buckets.read().unwrap_or_else(|p| p.into_inner());
             guard
@@ -287,23 +553,35 @@ impl KvStore {
         };
         let mut raw_stores = Vec::with_capacity(store_buckets.len());
         for (store_name, bucket) in store_buckets {
-            let entries: Vec<(String, Vec<u8>)> = {
+            let entries: Vec<(String, KvSnapshotEntry)> = {
                 let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
                 guard
                     .entries
                     .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .filter(|(_, entry)| !entry.is_expired(now_ms))
+                    .map(|(k, entry)| {
+                        (
+                            k.clone(),
+                            KvSnapshotEntry {
+                                value: entry.value.clone(),
+                                expires_at_ms: entry.expires_at_ms,
+                            },
+                        )
+                    })
                     .collect()
             };
             if !entries.is_empty() {
                 raw_stores.push((store_name, entries));
             }
         }
-        let snapshot: BTreeMap<String, BTreeMap<String, Vec<u8>>> = raw_stores
+        let snapshot: BTreeMap<String, BTreeMap<String, KvSnapshotEntry>> = raw_stores
             .into_iter()
             .map(|(store_name, entries)| (store_name, entries.into_iter().collect()))
             .collect();
-        let bytes = encode_postcard(&snapshot).map_err(|err| err.to_string())?;
+        let encoded = encode_postcard(&snapshot).map_err(|err| err.to_string())?;
+        let mut bytes = Vec::with_capacity(KV_SNAPSHOT_V2_MAGIC.len() + encoded.len());
+        bytes.extend_from_slice(KV_SNAPSHOT_V2_MAGIC);
+        bytes.extend_from_slice(&encoded);
         let file = fs
             .file(url.clone())
             .map_err(|err| format!("failed to open kv snapshot at {url}: {err}"))?;
@@ -317,7 +595,7 @@ impl KvStore {
     }
 
     /// Loads KV buckets from a binary `postcard` snapshot at `url` via `cordis-fs`,
-    /// validating every entry against this store's [`KvStoreLimits`].
+    /// validating every entry against this store's [`KvStoreLimits`] and skipping expired keys.
     pub async fn load_snapshot(&self, fs: &cordis_fs::Fs, url: &Url) -> Result<(), String> {
         let file = fs
             .file(url.clone())
@@ -365,12 +643,16 @@ impl KvStore {
 /// Supported methods:
 /// - `"get"`: [`KvGetRequest`] -> [`KvGetResponse`]
 /// - `"set"`: [`KvSetRequest`] -> `()`
+/// - `"set_with_ttl"`: [`KvSetWithTtlRequest`] -> `()`
 /// - `"delete"`: [`KvDeleteRequest`] -> [`KvDeleteResponse`]
 /// - `"exists"`: [`KvExistsRequest`] -> [`KvExistsResponse`]
 /// - `"list_keys"`: [`KvListKeysRequest`] -> [`KvListKeysResponse`]
 /// - `"list_keys_prefix"`: [`KvListKeysPrefixRequest`] -> [`KvListKeysResponse`]
+/// - `"increment"`: [`KvIncrementRequest`] -> [`KvIncrementResponse`]
+/// - `"get_with_version"`: [`KvGetWithVersionRequest`] -> [`KvGetWithVersionResponse`]
+/// - `"compare_and_swap"`: [`KvCompareAndSwapRequest`] -> [`KvCompareAndSwapResponse`]
 pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
-    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(6);
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(10);
 
     {
         let store = store.clone();
@@ -393,6 +675,20 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
                 let req: KvSetRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
                 caller.check_kv_store(&req.store)?;
                 store.set(&req.store, req.key, req.value)?;
+                encode_postcard(&()).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let store = store.clone();
+        routes.insert(
+            "set_with_ttl",
+            Arc::new(move |caller, payload| {
+                let req: KvSetWithTtlRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                store.set_with_ttl(&req.store, req.key, req.value, req.ttl_ms)?;
                 encode_postcard(&()).map_err(|err| err.to_string())
             }),
         );
@@ -440,14 +736,62 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
         );
     }
 
+    {
+        let store = store.clone();
+        routes.insert(
+            "list_keys_prefix",
+            Arc::new(move |caller, payload| {
+                let req: KvListKeysPrefixRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let keys = store.list_keys(&req.store, Some(req.prefix.as_str()));
+                encode_postcard(&KvListKeysResponse { keys }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let store = store.clone();
+        routes.insert(
+            "increment",
+            Arc::new(move |caller, payload| {
+                let req: KvIncrementRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let value = store.increment(&req.store, req.key, req.delta, req.ttl_ms)?;
+                encode_postcard(&KvIncrementResponse { value }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let store = store.clone();
+        routes.insert(
+            "get_with_version",
+            Arc::new(move |caller, payload| {
+                let req: KvGetWithVersionRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let entry = store.get_with_version(&req.store, &req.key);
+                encode_postcard(&KvGetWithVersionResponse { entry }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
     routes.insert(
-        "list_keys_prefix",
+        "compare_and_swap",
         Arc::new(move |caller, payload| {
-            let req: KvListKeysPrefixRequest =
+            let req: KvCompareAndSwapRequest =
                 decode_postcard(&payload).map_err(|err| err.to_string())?;
             caller.check_kv_store(&req.store)?;
-            let keys = store.list_keys(&req.store, Some(req.prefix.as_str()));
-            encode_postcard(&KvListKeysResponse { keys }).map_err(|err| err.to_string())
+            let resp = store.compare_and_swap(
+                &req.store,
+                req.key,
+                req.expected_version,
+                req.value,
+                req.ttl_ms,
+            )?;
+            encode_postcard(&resp).map_err(|err| err.to_string())
         }),
     );
 

@@ -150,6 +150,20 @@ impl WasmPluginHandle {
         }
     }
 
+    fn record_call_metrics(
+        &self,
+        live: &LivePluginInstance,
+        initial_fuel: u64,
+        started: std::time::Instant,
+    ) {
+        if let Some(observer) = &self.pool.factory.observer {
+            let remaining = live.store.get_fuel().unwrap_or(initial_fuel);
+            let fuel_consumed = initial_fuel.saturating_sub(remaining);
+            let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            observer.record_invocation(fuel_consumed, latency_us);
+        }
+    }
+
     pub(super) async fn call_event_with_hops(
         &self,
         event_name: &str,
@@ -157,6 +171,8 @@ impl WasmPluginHandle {
         hops: u8,
     ) -> Result<Vec<u8>, WasmHostError> {
         let (_permit, mut live) = self.checkout_instance(event_name, hops).await?;
+        let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
+        let started = std::time::Instant::now();
 
         // Execute guest `on-event` without holding any mutex so pooled instances run in parallel.
         let result = match &live.bindings {
@@ -173,6 +189,8 @@ impl WasmPluginHandle {
                     .await
             }
         };
+
+        self.record_call_metrics(&live, initial_fuel, started);
 
         match result {
             Ok(guest_result) => {
@@ -214,6 +232,8 @@ impl WasmPluginHandle {
         }
 
         let (_permit, mut live) = self.checkout_instance(event_name, 0).await?;
+        let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
+        let started = std::time::Instant::now();
         let wit_request = to_wit_http_request(request);
 
         let result = match &live.bindings {
@@ -225,6 +245,8 @@ impl WasmPluginHandle {
             }
             VersionedPlugin::V0_1_0(_) => unreachable!("handled above"),
         };
+
+        self.record_call_metrics(&live, initial_fuel, started);
 
         match result {
             Ok(guest_result) => {
@@ -266,6 +288,8 @@ impl WasmPluginHandle {
         }
 
         let (_permit, mut live) = self.checkout_instance(event_name, 1).await?;
+        let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
+        let started = std::time::Instant::now();
         let wit_event = to_wit_watch_event(event);
 
         let result = match &live.bindings {
@@ -277,6 +301,8 @@ impl WasmPluginHandle {
             }
             VersionedPlugin::V0_1_0(_) => unreachable!("handled above"),
         };
+
+        self.record_call_metrics(&live, initial_fuel, started);
 
         match result {
             Ok(guest_result) => {
@@ -388,6 +414,11 @@ pub struct WasmPluginObserver {
     latest_handle: Arc<Mutex<Option<WasmPluginHandle>>>,
     dropped_events: Arc<AtomicU64>,
     error_count: Arc<AtomicU64>,
+    invocation_count: Arc<AtomicU64>,
+    total_fuel_consumed: Arc<AtomicU64>,
+    last_fuel_consumed: Arc<AtomicU64>,
+    total_latency_us: Arc<AtomicU64>,
+    max_latency_us: Arc<AtomicU64>,
     on_event_dropped: Arc<Mutex<Option<WasmEventDropHook>>>,
     on_error: Arc<Mutex<Option<WasmPluginErrorHook>>>,
 }
@@ -419,6 +450,31 @@ impl WasmPluginObserver {
     /// Returns the total number of async event delivery errors observed for this plugin.
     pub fn error_count(&self) -> u64 {
         self.error_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the total number of guest invocations observed for this plugin.
+    pub fn invocation_count(&self) -> u64 {
+        self.invocation_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative Wasmtime fuel consumed across all observed guest invocations.
+    pub fn total_fuel_consumed(&self) -> u64 {
+        self.total_fuel_consumed.load(Ordering::Acquire)
+    }
+
+    /// Returns the Wasmtime fuel consumed by the most recent guest invocation.
+    pub fn last_fuel_consumed(&self) -> u64 {
+        self.last_fuel_consumed.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative wall-clock latency in microseconds across all observed guest invocations.
+    pub fn total_latency_us(&self) -> u64 {
+        self.total_latency_us.load(Ordering::Acquire)
+    }
+
+    /// Returns the maximum wall-clock latency in microseconds observed for any guest invocation.
+    pub fn max_latency_us(&self) -> u64 {
+        self.max_latency_us.load(Ordering::Acquire)
     }
 
     /// Attaches a callback invoked whenever an event frame is dropped for this plugin.
@@ -478,6 +534,17 @@ impl WasmPluginObserver {
         if let Some(hook) = hook {
             hook(topic);
         }
+    }
+
+    pub(super) fn record_invocation(&self, fuel_consumed: u64, latency_us: u64) {
+        self.invocation_count.fetch_add(1, Ordering::Release);
+        self.total_fuel_consumed
+            .fetch_add(fuel_consumed, Ordering::Release);
+        self.last_fuel_consumed
+            .store(fuel_consumed, Ordering::Release);
+        self.total_latency_us
+            .fetch_add(latency_us, Ordering::Release);
+        self.max_latency_us.fetch_max(latency_us, Ordering::AcqRel);
     }
 
     pub(crate) fn record_error(&self, err: &WasmHostError) {

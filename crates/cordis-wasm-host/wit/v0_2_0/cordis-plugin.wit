@@ -314,12 +314,26 @@ interface package-manager {
 
 /// Typed capability-scoped key-value storage service (requires `"kv"` in `Inject`).
 interface kv {
+    record versioned-value {
+        value: list<u8>,
+        version: u64,
+    }
+
+    record cas-result {
+        swapped: bool,
+        version: u64,
+    }
+
     get: func(store: string, key: string) -> result<option<list<u8>>, string>;
     set: func(store: string, key: string, value: list<u8>) -> result<_, string>;
+    set-with-ttl: func(store: string, key: string, value: list<u8>, ttl-ms: u64) -> result<_, string>;
     delete: func(store: string, key: string) -> result<bool, string>;
     exists: func(store: string, key: string) -> result<bool, string>;
     list-keys: func(store: string) -> result<list<string>, string>;
     list-keys-prefix: func(store: string, prefix: string) -> result<list<string>, string>;
+    increment: func(store: string, key: string, delta: s64, ttl-ms: option<u64>) -> result<s64, string>;
+    get-with-version: func(store: string, key: string) -> result<option<versioned-value>, string>;
+    compare-and-swap: func(store: string, key: string, expected-version: option<u64>, value: list<u8>, ttl-ms: option<u64>) -> result<cas-result, string>;
 }
 
 /// Typed per-plugin runtime variables service (requires `"variables"` in `Inject`).
