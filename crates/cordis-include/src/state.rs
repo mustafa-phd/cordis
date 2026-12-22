@@ -18,7 +18,6 @@ use crate::overlay::resolve_overlay_paths;
 use crate::patch::PatchOptions;
 use crate::tree::{ActiveTree, IncrementalOutcome};
 
-/// Supported on-disk configuration file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigFormat {
     Yaml,
@@ -38,78 +37,51 @@ impl ConfigFormat {
     }
 }
 
-/// Configuration options for [`Include`].
 #[derive(Debug, Clone, Default)]
 pub struct IncludeConfig {
-    /// Path or URL of the configuration file, resolved against `Fs`.
     pub path: String,
-    /// Optional mode name for Vite-style config overlays
-    /// (`<stem>.local.<ext>`, `<stem>.<mode>.<ext>`, `<stem>.<mode>.local.<ext>`).
     pub mode: Option<String>,
-    /// Optional initial declarations written to disk if the file does not yet exist.
     pub initial: Option<Vec<ConfigValue>>,
-    /// Overlay patches applied on top of file declarations without modifying disk.
     pub patches: Vec<PatchOptions>,
-    /// Whether to watch the file for external changes via [`cordis_fs::Watcher`].
     pub watch: bool,
-    /// Optional explicit environment variable snapshot used for `${VAR}` interpolation.
-    /// When `None`, `Include` snapshots the current process environment (`std::env::vars()`).
     pub env: Option<Arc<HashMap<String, String>>>,
 }
 
 impl IncludeConfig {
-    /// Sets an explicit O(1) environment snapshot for `${VAR}` interpolation.
     #[must_use]
     pub fn with_env(mut self, env: Arc<HashMap<String, String>>) -> Self {
         self.env = Some(env);
         self
     }
 
-    /// Sets an explicit environment snapshot by converting a `BTreeMap<String, String>`
-    /// into an `Arc<HashMap<String, String>>` for O(1) lookup.
     #[must_use]
     pub fn with_env_btree(mut self, env: &BTreeMap<String, String>) -> Self {
-        let map: HashMap<String, String> =
-            env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        self.env = Some(Arc::new(map));
+        self.env = Some(Arc::new(
+            env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ));
         self
     }
 }
 
-/// Structured diagnostic record for a declarative spec currently in [`cordis_core::FiberState::Pending`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSpecDiagnostic {
-    /// Declaration id from the config entry.
     pub id: String,
-    /// Declared component/module name from the config entry.
     pub name: String,
-    /// Component display name from the pending fiber.
     pub component: String,
-    /// Required service tokens currently unavailable.
     pub missing: Vec<String>,
-    /// Closest registered service names for missing tokens (Levenshtein <= 2).
     pub suggestions: BTreeMap<String, Vec<String>>,
-    /// Detected circular dependency chain, if any.
     pub cycle: Option<Vec<String>>,
-    /// Human-readable formatted details (`missing ...; dependency cycle: ...`).
     pub details: String,
 }
 
-/// Structured, `postcard`-serializable snapshot of the most recent [`Include`] error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncludeErrorSnapshot {
-    /// URL of the configuration file associated with this [`Include`] instance.
     pub url: String,
-    /// Category of the underlying [`IncludeError`].
     pub kind: IncludeErrorKind,
-    /// Human-readable error message.
     pub message: String,
-    /// Monotonic 1-based error counter value when this error was recorded.
     pub count: u64,
 }
 
-/// Synchronous event emitted on [`Context`] whenever an [`Include`] flush or background
-/// watch settlement fails.
 pub struct IncludeErrorEvent;
 
 impl EventKey for IncludeErrorEvent {
@@ -125,15 +97,13 @@ pub(crate) fn resolve_overlay_urls(
 ) -> Result<[Option<Url>; 3], IncludeError> {
     let paths = resolve_overlay_paths(base_url.path(), mode)
         .map_err(|err| IncludeError::InvalidConfig(err.to_string()))?;
-    let mut urls: [Option<Url>; 3] = [None, None, None];
-    for (idx, maybe_path) in paths.into_iter().enumerate() {
-        if let Some(path) = maybe_path {
-            let mut overlay_url = base_url.clone();
-            overlay_url.set_path(&path);
-            urls[idx] = Some(overlay_url);
-        }
-    }
-    Ok(urls)
+    Ok(paths.map(|maybe| {
+        maybe.map(|path| {
+            let mut u = base_url.clone();
+            u.set_path(&path);
+            u
+        })
+    }))
 }
 
 pub(crate) fn compute_composite_digest(
@@ -145,11 +115,11 @@ pub(crate) fn compute_composite_digest(
     }
     let mut buf = [0u8; 32 + 3 * 33];
     buf[..32].copy_from_slice(base_digest.as_bytes());
-    for (idx, maybe_digest) in overlay_digests.iter().enumerate() {
-        let offset = 32 + idx * 33;
-        if let Some(digest) = maybe_digest {
-            buf[offset] = 1;
-            buf[offset + 1..offset + 33].copy_from_slice(digest.as_bytes());
+    for (idx, digest) in overlay_digests.iter().enumerate() {
+        if let Some(d) = digest {
+            let off = 32 + idx * 33;
+            buf[off] = 1;
+            buf[off + 1..off + 33].copy_from_slice(d.as_bytes());
         }
     }
     blake3_hash(&buf)
@@ -159,21 +129,11 @@ pub(crate) fn config_watched_names(
     base_url: &Url,
     overlay_urls: &[Option<Url>; 3],
 ) -> HashSet<String> {
-    let mut names = HashSet::with_capacity(4);
-    if let Some(name) = base_url.path().rsplit('/').next().filter(|s| !s.is_empty()) {
-        names.insert(name.to_owned());
-    }
-    for overlay_url in overlay_urls.iter().flatten() {
-        if let Some(name) = overlay_url
-            .path()
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    names
+    std::iter::once(base_url)
+        .chain(overlay_urls.iter().flatten())
+        .filter_map(|u| u.path().rsplit('/').next().filter(|s| !s.is_empty()))
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) struct IncludeInner {
@@ -229,18 +189,21 @@ impl IncludeState {
             if changes.is_empty() {
                 return;
             }
-            let record = JournalRecord::Upsert {
-                created: false,
-                parent: ParentTarget::Unchanged,
-                position: None,
-                changes: changes.clone(),
-            };
-            merge_journal(inner.engine.journal_mut(), id, record);
-            let outcome =
+            merge_journal(
+                inner.engine.journal_mut(),
+                id,
+                JournalRecord::Upsert {
+                    created: false,
+                    parent: ParentTarget::Unchanged,
+                    position: None,
+                    changes: changes.clone(),
+                },
+            );
+            if let IncrementalOutcome::Applied { warnings, .. } =
                 inner
                     .active_tree
-                    .apply_upsert(id, &changes, &ParentTarget::Unchanged, None);
-            if let IncrementalOutcome::Applied { warnings, .. } = outcome {
+                    .apply_upsert(id, &changes, &ParentTarget::Unchanged, None)
+            {
                 inner.warnings.extend(warnings);
             }
             true
@@ -253,7 +216,7 @@ impl IncludeState {
 
 impl Drop for IncludeState {
     fn drop(&mut self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = lock(&self.inner);
         inner.disposed = true;
         if let Some(unsub) = inner.watch_unsub.take() {
             unsub();
@@ -268,23 +231,18 @@ impl Drop for IncludeState {
     }
 }
 
-/// Native Rust `Include` orchestrator backed by `crate::ConfigEngine`,
-/// `cordis-fs::Fs`, `crate::group::Group`, and `cordis-core::Context`.
 #[derive(Clone)]
 pub struct Include {
     pub(crate) state: Arc<IncludeState>,
 }
 
 impl Include {
-    /// Replaces the environment snapshot used for `${VAR}` interpolation and marks
-    /// cached configuration digests stale so the next refresh re-interpolates.
     pub fn set_env(&self, env: Arc<HashMap<String, String>>) {
         let mut inner = lock(&self.state.inner);
         inner.engine.set_env(env);
         inner.env_dirty = true;
     }
 
-    /// Returns a cloned `Arc` of the active environment snapshot used for `${VAR}` interpolation.
     #[must_use]
     pub fn env_snapshot(&self) -> Arc<HashMap<String, String>> {
         lock(&self.state.inner).engine.env_snapshot()

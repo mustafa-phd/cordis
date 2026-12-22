@@ -6,11 +6,6 @@ use crate::journal::{ChangeValue, Journal, JournalRecord, ParentTarget, TreeInde
 use cordis_spec::value::{ConfigValue, DiagnosticWarning, GROUP_NAME};
 
 /// Order-preserving, O(1) tombstoned map for [`PatchOptions::overrides`].
-///
-/// Live and deleted entries are stored in a flat `Vec<Option<(String, ConfigValue)>>`
-/// indexed by a `HashMap<String, usize>` key-to-slot table and tracked with a live entry
-/// counter. Removals tombstone their slot in O(1) and trigger a single O(N) in-place
-/// compaction pass whenever tombstones exceed half of allocated slots.
 #[derive(Debug, Clone, Default)]
 pub struct OverrideMap {
     entries: Vec<Option<(String, ConfigValue)>>,
@@ -27,20 +22,17 @@ pub struct OverrideMapIter<'a> {
 
 impl<'a> Iterator for OverrideMapIter<'a> {
     type Item = &'a (String, ConfigValue);
-
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let entry = self.inner.by_ref().flatten().next()?;
+        let e = self.inner.by_ref().flatten().next()?;
         self.remaining -= 1;
-        Some(entry)
+        Some(e)
     }
-
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
 }
-
 impl ExactSizeIterator for OverrideMapIter<'_> {}
 impl std::iter::FusedIterator for OverrideMapIter<'_> {}
 
@@ -53,30 +45,25 @@ pub struct OverrideMapIntoIter {
 
 impl Iterator for OverrideMapIntoIter {
     type Item = (String, ConfigValue);
-
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let entry = self.inner.by_ref().flatten().next()?;
+        let e = self.inner.by_ref().flatten().next()?;
         self.remaining -= 1;
-        Some(entry)
+        Some(e)
     }
-
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
 }
-
 impl ExactSizeIterator for OverrideMapIntoIter {}
 impl std::iter::FusedIterator for OverrideMapIntoIter {}
 
 impl OverrideMap {
-    /// Creates an empty [`OverrideMap`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates an empty [`OverrideMap`] with pre-allocated slot capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Vec::with_capacity(capacity),
@@ -85,7 +72,6 @@ impl OverrideMap {
         }
     }
 
-    /// Returns the number of live entries.
     #[inline]
     pub fn len(&self) -> usize {
         self.live_len
@@ -97,40 +83,32 @@ impl OverrideMap {
         self.entries.len()
     }
 
-    /// Returns `true` if there are no live entries.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.live_len == 0
     }
 
-    /// Returns `true` if `key` is present among live entries.
     #[inline]
     pub fn contains_key(&self, key: &str) -> bool {
         self.slots.contains_key(key)
     }
 
-    /// Looks up a live override value by key in O(1) average time.
     #[inline]
     pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-        let &pos = self.slots.get(key)?;
         self.entries
-            .get(pos)
-            .and_then(|slot| slot.as_ref())
+            .get(*self.slots.get(key)?)?
+            .as_ref()
             .map(|(_, v)| v)
     }
 
-    /// Looks up a mutable reference to a live override value by key in O(1) average time.
     #[inline]
     pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
-        let &pos = self.slots.get(key)?;
         self.entries
-            .get_mut(pos)
-            .and_then(|slot| slot.as_mut())
+            .get_mut(*self.slots.get(key)?)?
+            .as_mut()
             .map(|(_, v)| v)
     }
 
-    /// Inserts or updates `key` with `value` in O(1) average time while preserving
-    /// insertion order for existing keys.
     #[inline]
     pub fn set(&mut self, key: impl Into<String>, value: ConfigValue) {
         let key = key.into();
@@ -146,8 +124,6 @@ impl OverrideMap {
         }
     }
 
-    /// Removes `key` in O(1) amortized time by tombstoning its slot and compacting
-    /// live entries in a single O(N) pass whenever tombstones exceed half of allocated slots.
     pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
         let pos = self.slots.remove(key)?;
         let removed = self.entries[pos].take().map(|(_, v)| v)?;
@@ -158,8 +134,6 @@ impl OverrideMap {
         Some(removed)
     }
 
-    /// Compacts all tombstoned slots out of the backing vector in one O(N) in-place pass,
-    /// preserving insertion order and updating slot indices.
     pub fn compact(&mut self) {
         if self.live_len == self.entries.len() {
             return;
@@ -178,7 +152,6 @@ impl OverrideMap {
         debug_assert_eq!(write, self.live_len);
     }
 
-    /// Iterates over live `(String, ConfigValue)` entries in insertion order.
     #[inline]
     pub fn iter(&self) -> OverrideMapIter<'_> {
         OverrideMapIter {
@@ -190,21 +163,16 @@ impl OverrideMap {
 
 impl From<Vec<(String, ConfigValue)>> for OverrideMap {
     fn from(entries: Vec<(String, ConfigValue)>) -> Self {
-        let mut map = Self::with_capacity(entries.len());
-        for (key, value) in entries {
-            map.set(key, value);
-        }
-        map
+        entries.into_iter().collect()
     }
 }
 
 impl FromIterator<(String, ConfigValue)> for OverrideMap {
     fn from_iter<T: IntoIterator<Item = (String, ConfigValue)>>(iter: T) -> Self {
         let iter = iter.into_iter();
-        let (lower, _) = iter.size_hint();
-        let mut map = Self::with_capacity(lower);
-        for (key, value) in iter {
-            map.set(key, value);
+        let mut map = Self::with_capacity(iter.size_hint().0);
+        for (k, v) in iter {
+            map.set(k, v);
         }
         map
     }
@@ -213,7 +181,6 @@ impl FromIterator<(String, ConfigValue)> for OverrideMap {
 impl IntoIterator for OverrideMap {
     type Item = (String, ConfigValue);
     type IntoIter = OverrideMapIntoIter;
-
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         OverrideMapIntoIter {
@@ -226,7 +193,6 @@ impl IntoIterator for OverrideMap {
 impl<'a> IntoIterator for &'a OverrideMap {
     type Item = &'a (String, ConfigValue);
     type IntoIter = OverrideMapIter<'a>;
-
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -240,10 +206,7 @@ impl PartialEq for OverrideMap {
 }
 
 impl Serialize for OverrideMap {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut seq = serializer.serialize_seq(Some(self.live_len))?;
         for entry in self.iter() {
@@ -254,22 +217,19 @@ impl Serialize for OverrideMap {
 }
 
 impl<'de> Deserialize<'de> for OverrideMap {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let entries = Vec::<(String, ConfigValue)>::deserialize(deserializer)?;
-        Ok(Self::from(entries))
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::from(Vec::<(String, ConfigValue)>::deserialize(
+            deserializer,
+        )?))
     }
 }
 
-/// A declarative patch entry matching `PatchOptions` in `packages/include/src/patch.ts`.
+/// A declarative patch entry.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PatchOptions {
     pub id: Option<String>,
     pub insert: Option<Vec<ConfigValue>>,
     pub name: Option<String>,
-    /// All other keys overriding keys of the target entry.
     pub overrides: OverrideMap,
 }
 
@@ -278,17 +238,14 @@ impl PatchOptions {
     pub fn get_override(&self, key: &str) -> Option<&ConfigValue> {
         self.overrides.get(key)
     }
-
     #[inline]
     pub fn get_override_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
         self.overrides.get_mut(key)
     }
-
     #[inline]
     pub fn set_override(&mut self, key: impl Into<String>, value: ConfigValue) {
         self.overrides.set(key, value);
     }
-
     #[inline]
     pub fn remove_override(&mut self, key: &str) -> Option<ConfigValue> {
         self.overrides.remove(key)
@@ -318,33 +275,26 @@ pub struct PatchIndex {
 }
 
 impl PatchIndex {
-    /// Owner of the entry as a whole.
     #[inline]
     pub fn entry(&self, id: Option<&str>) -> EntryOwner {
-        let Some(id) = id else {
-            return EntryOwner::File;
-        };
-        self.owners.get(id).copied().unwrap_or(EntryOwner::File)
+        id.and_then(|id| self.owners.get(id).copied())
+            .unwrap_or(EntryOwner::File)
     }
 
-    /// Owner of one key of an entry.
     #[inline]
     pub fn key(&self, id: &str, key: &str) -> EntryOwner {
-        if let Some(&index) = self.keys.get(id).and_then(|m| m.get(key)) {
-            EntryOwner::Patch { index }
-        } else {
-            self.entry(Some(id))
-        }
+        self.keys.get(id).and_then(|m| m.get(key)).map_or_else(
+            || self.entry(Some(id)),
+            |&index| EntryOwner::Patch { index },
+        )
     }
 
-    /// Whether the entry (when `key` is `None`) or specific key is owned by the file.
     #[inline]
     pub fn file_owned(&self, id: &str, key: Option<&str>) -> bool {
-        let owner = match key {
-            None => self.entry(Some(id)),
-            Some(k) => self.key(id, k),
-        };
-        matches!(owner, EntryOwner::File)
+        matches!(
+            key.map_or_else(|| self.entry(Some(id)), |k| self.key(id, k)),
+            EntryOwner::File
+        )
     }
 }
 
@@ -371,10 +321,10 @@ pub fn embedded_list(
     index: usize,
     key: EmbeddedKey,
 ) -> Option<&[ConfigValue]> {
-    let patch = patches.get(index)?;
+    let p = patches.get(index)?;
     match key {
-        EmbeddedKey::Insert => patch.insert.as_deref(),
-        EmbeddedKey::Config => match patch.get_override("config") {
+        EmbeddedKey::Insert => p.insert.as_deref(),
+        EmbeddedKey::Config => match p.get_override("config") {
             Some(ConfigValue::RawValue(inner)) => inner.as_array(),
             _ => None,
         },
@@ -387,29 +337,76 @@ pub fn embedded_list_mut(
     index: usize,
     key: EmbeddedKey,
 ) -> Option<&mut Vec<ConfigValue>> {
-    let patch = patches.get_mut(index)?;
+    let p = patches.get_mut(index)?;
     match key {
-        EmbeddedKey::Insert => patch.insert.as_mut(),
-        EmbeddedKey::Config => match patch.get_override_mut("config") {
+        EmbeddedKey::Insert => p.insert.as_mut(),
+        EmbeddedKey::Config => match p.get_override_mut("config") {
             Some(ConfigValue::RawValue(inner)) => inner.as_array_mut(),
             _ => None,
         },
     }
 }
 
-fn mount_list_owners_only(
-    list: &[ConfigValue],
-    owner: EntryOwner,
-    owners: &mut HashMap<String, EntryOwner>,
-    keys: &mut HashMap<String, HashMap<String, usize>>,
-) {
-    for options in list {
-        if let Some(id) = options.spec_id() {
-            owners.insert(id.to_string(), owner);
-            keys.remove(id);
+fn walk_subtree(options: &ConfigValue, f: &mut impl FnMut(&str)) {
+    if let Some(id) = options.spec_id() {
+        f(id);
+    }
+    if let Some(children) = options.group_members() {
+        for c in children {
+            walk_subtree(c, f);
         }
-        if let Some(children) = options.group_members() {
-            mount_list_owners_only(children, owner, owners, keys);
+    }
+}
+
+fn walk_list(list: &[ConfigValue], f: &mut impl FnMut(&str)) {
+    for item in list {
+        walk_subtree(item, f);
+    }
+}
+
+fn any_subtree(options: &ConfigValue, f: &impl Fn(&str) -> bool) -> bool {
+    if options.spec_id().is_some_and(f) {
+        return true;
+    }
+    options
+        .group_members()
+        .is_some_and(|cs| cs.iter().any(|c| any_subtree(c, f)))
+}
+
+fn any_list(list: &[ConfigValue], f: &impl Fn(&str) -> bool) -> bool {
+    list.iter().any(|item| any_subtree(item, f))
+}
+
+fn config_value_touches(val: &ConfigValue, ids: &HashSet<String>) -> bool {
+    match val {
+        ConfigValue::RawValue(inner) => config_value_touches(inner, ids),
+        ConfigValue::Array(items) => any_list(items, &|id| ids.contains(id)),
+        _ => any_subtree(val, &|id| ids.contains(id)),
+    }
+}
+
+fn insert_list_ids(list: &[ConfigValue], ids: &mut HashSet<String>) {
+    walk_list(list, &mut |id| {
+        ids.insert(id.to_string());
+    });
+}
+
+fn insert_subtree_ids(options: &ConfigValue, ids: &mut HashSet<String>) {
+    walk_subtree(options, &mut |id| {
+        ids.insert(id.to_string());
+    });
+}
+
+fn insert_patch_embedded_ids(
+    patches: &[PatchOptions],
+    indices: &[usize],
+    ids: &mut HashSet<String>,
+) {
+    for &p_idx in indices {
+        for key in [EmbeddedKey::Insert, EmbeddedKey::Config] {
+            if let Some(list) = embedded_list(patches, p_idx, key) {
+                insert_list_ids(list, ids);
+            }
         }
     }
 }
@@ -424,19 +421,21 @@ fn mount_list(
     tree_index: &mut TreeIndex,
 ) {
     for (offset, options) in list.iter().enumerate() {
-        let pos = start_pos + offset;
         let id = options.spec_id();
         if let Some(id_str) = id {
             owners.insert(id_str.to_string(), owner);
             keys.remove(id_str);
-            tree_index.set_node(id_str, parent, pos);
+            tree_index.set_node(id_str, parent, start_pos + offset);
         }
         if let Some(children) = options.group_members() {
             if id.is_some() {
                 mount_list(children, id, 0, owner, owners, keys, tree_index);
             } else {
                 tree_index.mark_unindexed_group();
-                mount_list_owners_only(children, owner, owners, keys);
+                walk_list(children, &mut |cid| {
+                    owners.insert(cid.to_string(), owner);
+                    keys.remove(cid);
+                });
             }
         }
     }
@@ -462,6 +461,25 @@ fn unmount_list(
     }
 }
 
+fn check_name_mismatch(
+    target: &ConfigValue,
+    id: &str,
+    expected: Option<&String>,
+    warnings: &mut Vec<DiagnosticWarning>,
+) -> bool {
+    if let Some(expected_name) = expected {
+        let actual = target.spec_name().unwrap_or("");
+        if actual != expected_name.as_str() {
+            warnings.push(DiagnosticWarning::new(
+                "patch: name mismatch for %C (expected %C, got %C), skipping",
+                vec![id.to_string(), expected_name.clone(), actual.to_string()],
+            ));
+            return true;
+        }
+    }
+    false
+}
+
 fn apply_patches_with_index(
     data: &[ConfigValue],
     patches: &[PatchOptions],
@@ -484,6 +502,10 @@ fn apply_patches_with_index(
 
     for (index, patch) in patches.iter().enumerate() {
         if let Some(ref insert_items) = patch.insert {
+            let owner = EntryOwner::Embedded {
+                index,
+                key: EmbeddedKey::Insert,
+            };
             if let Some(ref id) = patch.id {
                 let Some(target) = tree_index.get_entry_mut(&mut data, id) else {
                     warnings.push(DiagnosticWarning::new(
@@ -492,15 +514,8 @@ fn apply_patches_with_index(
                     ));
                     continue;
                 };
-                if let Some(ref expected_name) = patch.name {
-                    let actual_name = target.spec_name().unwrap_or("");
-                    if actual_name != expected_name.as_str() {
-                        warnings.push(DiagnosticWarning::new(
-                            "patch: name mismatch for %C (expected %C, got %C), skipping",
-                            vec![id.clone(), expected_name.clone(), actual_name.to_string()],
-                        ));
-                        continue;
-                    }
+                if check_name_mismatch(target, id, patch.name.as_ref(), &mut warnings) {
+                    continue;
                 }
                 let Some(list) = target.group_members_mut() else {
                     warnings.push(DiagnosticWarning::new(
@@ -509,30 +524,24 @@ fn apply_patches_with_index(
                     ));
                     continue;
                 };
-                let start_pos = list.len();
+                let start = list.len();
                 mount_list(
                     insert_items,
-                    Some(id.as_str()),
-                    start_pos,
-                    EntryOwner::Embedded {
-                        index,
-                        key: EmbeddedKey::Insert,
-                    },
+                    Some(id),
+                    start,
+                    owner,
                     &mut owners,
                     &mut keys,
                     &mut tree_index,
                 );
                 list.extend_from_slice(insert_items);
             } else {
-                let start_pos = data.len();
+                let start = data.len();
                 mount_list(
                     insert_items,
                     None,
-                    start_pos,
-                    EntryOwner::Embedded {
-                        index,
-                        key: EmbeddedKey::Insert,
-                    },
+                    start,
+                    owner,
                     &mut owners,
                     &mut keys,
                     &mut tree_index,
@@ -549,7 +558,6 @@ fn apply_patches_with_index(
             ));
             continue;
         };
-
         let Some(target) = tree_index.get_entry_mut(&mut data, id) else {
             warnings.push(DiagnosticWarning::new(
                 "patch: entry %C not found",
@@ -557,39 +565,23 @@ fn apply_patches_with_index(
             ));
             continue;
         };
-
-        if let Some(ref expected_name) = patch.name {
-            let actual_name = target.spec_name().unwrap_or("");
-            if actual_name != expected_name.as_str() {
-                warnings.push(DiagnosticWarning::new(
-                    "patch: name mismatch for %C (expected %C, got %C), skipping",
-                    vec![id.clone(), expected_name.clone(), actual_name.to_string()],
-                ));
-                continue;
-            }
+        if check_name_mismatch(target, id, patch.name.as_ref(), &mut warnings) {
+            continue;
         }
 
         let overrides_config = patch.overrides.contains_key("config");
         if overrides_config && let Some(replaced) = target.group_members() {
-            unmount_list(
-                replaced,
-                Some(id.as_str()),
-                &mut owners,
-                &mut keys,
-                &mut tree_index,
-            );
+            unmount_list(replaced, Some(id), &mut owners, &mut keys, &mut tree_index);
         }
-
         let overridden = keys.entry(id.clone()).or_default();
         for (key, value) in &patch.overrides {
             target.set_field(key.clone(), value.clone());
             overridden.insert(key.clone(), index);
         }
-
         if overrides_config && let Some(supplied) = target.group_members() {
             mount_list(
                 supplied,
-                Some(id.as_str()),
+                Some(id),
                 0,
                 EntryOwner::Embedded {
                     index,
@@ -612,13 +604,11 @@ fn apply_patches_with_index(
     )
 }
 
-/// Overlay `patches` onto a fresh clone of `data`, building the `PatchIndex`
-/// in the same pass. Matches `applyPatches` in `packages/include/src/patch.ts`.
+/// Overlay `patches` onto a fresh clone of `data`, building the `PatchIndex` in the same pass.
 pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchResult {
     apply_patches_with_index(data, patches).0
 }
 
-/// Destination container for placing or transferring an entry in `route_journal`.
 enum Destination {
     FileRoot,
     FileGroup(String),
@@ -633,18 +623,18 @@ enum Destination {
 impl Destination {
     #[inline]
     fn is_embedded(&self) -> bool {
-        !matches!(self, Destination::FileRoot | Destination::FileGroup(_))
+        !matches!(self, Self::FileRoot | Self::FileGroup(_))
     }
 
     #[inline]
     fn entry_owner(&self) -> EntryOwner {
         match self {
-            Destination::FileRoot | Destination::FileGroup(_) => EntryOwner::File,
-            Destination::PatchConfig(index) => EntryOwner::Embedded {
+            Self::FileRoot | Self::FileGroup(_) => EntryOwner::File,
+            Self::PatchConfig(index) => EntryOwner::Embedded {
                 index: *index,
                 key: EmbeddedKey::Config,
             },
-            Destination::EmbeddedGroup { index, key, .. } => EntryOwner::Embedded {
+            Self::EmbeddedGroup { index, key, .. } => EntryOwner::Embedded {
                 index: *index,
                 key: *key,
             },
@@ -662,13 +652,10 @@ pub fn is_structural_patch(patches: &[PatchOptions], p_idx: usize) -> bool {
 
 enum DirtyState {
     Clean,
-    /// Structural mutations occurred on a known set of IDs and parent containers.
-    /// Rebuilding is deferred until a subsequent journal entry touches one of them.
     Scoped {
         affected_ids: HashSet<String>,
         affected_parents: HashSet<Option<String>>,
     },
-    /// Unscoped structural change; rebuild before the next journal entry.
     Full,
 }
 
@@ -700,19 +687,12 @@ impl RouteState {
                 patch_referenced_ids.insert(id.clone());
                 patches_by_target.entry(id.clone()).or_default().push(p_idx);
             }
-            if let Some(ref list) = patch.insert {
-                let idx = TreeIndex::build(list);
-                for id in idx.ids() {
-                    patch_referenced_ids.insert(id.clone());
+            for key in [EmbeddedKey::Insert, EmbeddedKey::Config] {
+                if let Some(list) = embedded_list(patches, p_idx, key) {
+                    let idx = TreeIndex::build(list);
+                    patch_referenced_ids.extend(idx.ids().cloned());
+                    embedded_indexes.insert((p_idx, key), idx);
                 }
-                embedded_indexes.insert((p_idx, EmbeddedKey::Insert), idx);
-            }
-            if let Some(list) = embedded_list(patches, p_idx, EmbeddedKey::Config) {
-                let idx = TreeIndex::build(list);
-                for id in idx.ids() {
-                    patch_referenced_ids.insert(id.clone());
-                }
-                embedded_indexes.insert((p_idx, EmbeddedKey::Config), idx);
             }
         }
 
@@ -729,63 +709,37 @@ impl RouteState {
         }
     }
 
-    #[inline]
-    fn mark_full_dirty(&mut self) {
-        self.dirty = DirtyState::Full;
-    }
-
-    fn collect_ancestors(&self, id: &str, out: &mut HashSet<String>) {
-        let mut current = id;
-        let max_depth = self.tree_index.ids().count();
-        let mut steps = 0usize;
-        while let Some(Some(parent_id)) = self.tree_index.parent_of(current) {
-            steps += 1;
-            if steps > max_depth {
-                break;
-            }
-            out.insert(parent_id.to_string());
-            current = parent_id;
-        }
-    }
-
     fn mark_scoped_dirty(
         &mut self,
-        ids: HashSet<String>,
+        mut expanded: HashSet<String>,
         parents: impl IntoIterator<Item = Option<String>>,
         patches: &[PatchOptions],
     ) {
         if matches!(self.dirty, DirtyState::Full) {
             return;
         }
-        let mut expanded = ids;
         let mut queue: Vec<String> = expanded.iter().cloned().collect();
         while let Some(cur) = queue.pop() {
             if let Some(indices) = self.patches_by_target.get(&cur) {
-                for &p_idx in indices {
-                    if let Some(list) = patches[p_idx].insert.as_deref() {
-                        let mut emb_ids = HashSet::new();
-                        insert_list_ids(list, &mut emb_ids);
-                        for eid in emb_ids {
-                            if expanded.insert(eid.clone()) {
-                                queue.push(eid);
-                            }
-                        }
-                    }
-                    if let Some(list) = embedded_list(patches, p_idx, EmbeddedKey::Config) {
-                        let mut emb_ids = HashSet::new();
-                        insert_list_ids(list, &mut emb_ids);
-                        for eid in emb_ids {
-                            if expanded.insert(eid.clone()) {
-                                queue.push(eid);
-                            }
-                        }
+                let mut emb_ids = HashSet::new();
+                insert_patch_embedded_ids(patches, indices, &mut emb_ids);
+                for eid in emb_ids {
+                    if expanded.insert(eid.clone()) {
+                        queue.push(eid);
                     }
                 }
             }
         }
-        let seed: Vec<String> = expanded.iter().cloned().collect();
-        for id in &seed {
-            self.collect_ancestors(id, &mut expanded);
+        let max_depth = self.tree_index.ids().count();
+        for id in expanded.iter().cloned().collect::<Vec<_>>() {
+            let mut cur = id.as_str();
+            for _ in 0..max_depth {
+                let Some(Some(parent_id)) = self.tree_index.parent_of(cur) else {
+                    break;
+                };
+                expanded.insert(parent_id.to_string());
+                cur = parent_id;
+            }
         }
         match &mut self.dirty {
             DirtyState::Clean => {
@@ -816,9 +770,36 @@ impl RouteState {
         }
     }
 
-    fn compact_all(&mut self, data: &mut Vec<ConfigValue>, patches: &mut [PatchOptions]) {
-        self.compact_outputs(data, patches);
-        self.tree_index.compact(&mut self.tree);
+    fn compact_destination(
+        &mut self,
+        dest: &Destination,
+        data: &mut Vec<ConfigValue>,
+        patches: &mut [PatchOptions],
+    ) {
+        match dest {
+            Destination::FileRoot => self.data_index.compact_parent(data, None),
+            Destination::FileGroup(g) => self.data_index.compact_parent(data, Some(g)),
+            Destination::PatchConfig(p_idx) => {
+                if let Some(list) = embedded_list_mut(patches, *p_idx, EmbeddedKey::Config)
+                    && let Some(idx) = self
+                        .embedded_indexes
+                        .get_mut(&(*p_idx, EmbeddedKey::Config))
+                {
+                    idx.compact_parent(list, None);
+                }
+            }
+            Destination::EmbeddedGroup {
+                index,
+                key,
+                group_id,
+            } => {
+                if let Some(list) = embedded_list_mut(patches, *index, *key)
+                    && let Some(idx) = self.embedded_indexes.get_mut(&(*index, *key))
+                {
+                    idx.compact_parent(list, Some(group_id));
+                }
+            }
+        }
     }
 
     fn needs_rebuild_for(&self, id: &str, record: &JournalRecord) -> bool {
@@ -832,50 +813,38 @@ impl RouteState {
                 if affected_ids.contains(id) {
                     return true;
                 }
-                if let JournalRecord::Upsert {
+                let JournalRecord::Upsert {
                     parent,
                     position,
                     changes,
                     ..
                 } = record
-                {
-                    match parent {
-                        ParentTarget::Group(g) => {
-                            if affected_ids.contains(g.as_str())
-                                || affected_parents.contains(&Some(g.clone()))
-                            {
-                                return true;
-                            }
-                        }
-                        ParentTarget::Root => {
-                            if affected_parents.contains(&None) {
-                                return true;
-                            }
-                        }
-                        ParentTarget::Unchanged => {
-                            if position.is_some()
-                                && let Some(cur_parent) = self.tree_index.parent_of(id)
-                                && affected_parents.contains(&cur_parent.map(str::to_string))
-                            {
-                                return true;
-                            }
-                        }
+                else {
+                    return false;
+                };
+                let parent_hit = match parent {
+                    ParentTarget::Group(g) => {
+                        affected_ids.contains(g.as_str())
+                            || affected_parents.contains(&Some(g.clone()))
                     }
-                    for (k, v) in changes {
-                        if k == "config"
-                            && let ChangeValue::Set(val) = v
-                            && config_value_touches(val, affected_ids)
-                        {
-                            return true;
-                        }
+                    ParentTarget::Root => affected_parents.contains(&None),
+                    ParentTarget::Unchanged => {
+                        position.is_some()
+                            && self
+                                .tree_index
+                                .parent_of(id)
+                                .is_some_and(|p| affected_parents.contains(&p.map(str::to_string)))
                     }
-                }
-                false
+                };
+                parent_hit
+                    || changes.iter().any(|(k, v)| {
+                        k == "config"
+                            && matches!(v, ChangeValue::Set(val) if config_value_touches(val, affected_ids))
+                    })
             }
         }
     }
 
-    #[inline]
     fn ensure_fresh_for_entry(
         &mut self,
         id: &str,
@@ -889,7 +858,6 @@ impl RouteState {
         }
     }
 
-    #[inline]
     fn ensure_fresh_all(&mut self, data: &mut Vec<ConfigValue>, patches: &mut [PatchOptions]) {
         if !matches!(self.dirty, DirtyState::Clean) {
             self.compact_outputs(data, patches);
@@ -904,24 +872,6 @@ impl RouteState {
                 .iter()
                 .any(|&p_idx| is_structural_patch(patches, p_idx))
         })
-    }
-
-    fn subtree_has_structural_patch(
-        &self,
-        options: &ConfigValue,
-        patches: &[PatchOptions],
-    ) -> bool {
-        if let Some(id) = options.spec_id()
-            && self.has_structural_patch_for(id, patches)
-        {
-            return true;
-        }
-        if let Some(children) = options.group_members() {
-            return children
-                .iter()
-                .any(|child| self.subtree_has_structural_patch(child, patches));
-        }
-        false
     }
 
     fn apply_non_structural_patches_to(
@@ -939,20 +889,19 @@ impl RouteState {
             let Some(patch) = patches.get(p_idx) else {
                 continue;
             };
-            if patch.insert.is_some() {
+            if patch.insert.is_some()
+                || patch
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| tree_entry.spec_name().unwrap_or("") != n)
+            {
                 continue;
-            }
-            if let Some(ref expected_name) = patch.name {
-                let actual_name = tree_entry.spec_name().unwrap_or("");
-                if actual_name != expected_name.as_str() {
-                    continue;
-                }
             }
             let map =
                 overridden.get_or_insert_with(|| HashMap::with_capacity(patch.overrides.len()));
-            for (key, value) in &patch.overrides {
-                tree_entry.set_field(key.clone(), value.clone());
-                map.insert(key.clone(), p_idx);
+            for (k, v) in &patch.overrides {
+                tree_entry.set_field(k.clone(), v.clone());
+                map.insert(k.clone(), p_idx);
             }
         }
         if let Some(map) = overridden {
@@ -966,36 +915,38 @@ impl RouteState {
         exclude_embedded: Option<(usize, EmbeddedKey)>,
         check_data: bool,
     ) -> bool {
-        if let Some(id) = options.spec_id() {
-            if check_data && self.data_index.contains(id) {
-                return true;
-            }
-            for (&emb_key, idx) in &self.embedded_indexes {
-                if Some(emb_key) != exclude_embedded && idx.contains(id) {
-                    return true;
-                }
-            }
-        }
-        if let Some(children) = options.group_members() {
-            return children.iter().any(|child| {
-                self.subtree_collides_other_containers(child, exclude_embedded, check_data)
-            });
-        }
-        false
+        any_subtree(options, &|id| {
+            (check_data && self.data_index.contains(id))
+                || self
+                    .embedded_indexes
+                    .iter()
+                    .any(|(&k, idx)| Some(k) != exclude_embedded && idx.contains(id))
+        })
     }
 
-    fn subtree_collides_tree(&self, options: &ConfigValue) -> bool {
-        if let Some(id) = options.spec_id()
-            && self.tree_index.contains(id)
-        {
-            return true;
+    fn detach_from_owner(
+        &mut self,
+        owner: EntryOwner,
+        id: &str,
+        data: &mut Vec<ConfigValue>,
+        patches: &mut [PatchOptions],
+        deferred: bool,
+    ) -> Option<ConfigValue> {
+        let do_detach = |idx: &mut TreeIndex, list: &mut Vec<ConfigValue>| {
+            if deferred {
+                idx.detach_deferred(list, id)
+            } else {
+                idx.detach(list, id)
+            }
+            .map(|(e, _, _)| e)
+        };
+        match owner {
+            EntryOwner::Embedded { index, key } => {
+                let list = embedded_list_mut(patches, index, key)?;
+                do_detach(self.embedded_indexes.get_mut(&(index, key))?, list)
+            }
+            _ => do_detach(&mut self.data_index, data),
         }
-        if let Some(children) = options.group_members() {
-            return children
-                .iter()
-                .any(|child| self.subtree_collides_tree(child));
-        }
-        false
     }
 }
 
@@ -1005,15 +956,10 @@ fn mount_subtree_owners(
     owners: &mut HashMap<String, EntryOwner>,
     keys: &mut HashMap<String, HashMap<String, usize>>,
 ) {
-    if let Some(id) = options.spec_id() {
+    walk_subtree(options, &mut |id| {
         owners.insert(id.to_string(), owner);
         keys.remove(id);
-    }
-    if let Some(children) = options.group_members() {
-        for child in children {
-            mount_subtree_owners(child, owner, owners, keys);
-        }
-    }
+    });
 }
 
 fn unmount_subtree_owners(
@@ -1021,75 +967,18 @@ fn unmount_subtree_owners(
     owners: &mut HashMap<String, EntryOwner>,
     keys: &mut HashMap<String, HashMap<String, usize>>,
 ) {
-    if let Some(id) = options.spec_id() {
+    walk_subtree(options, &mut |id| {
         owners.remove(id);
         keys.remove(id);
-    }
-    if let Some(children) = options.group_members() {
-        for child in children {
-            unmount_subtree_owners(child, owners, keys);
-        }
-    }
-}
-
-fn insert_subtree_ids(options: &ConfigValue, ids: &mut HashSet<String>) {
-    if let Some(id) = options.spec_id() {
-        ids.insert(id.to_string());
-    }
-    if let Some(children) = options.group_members() {
-        for child in children {
-            insert_subtree_ids(child, ids);
-        }
-    }
-}
-
-fn insert_list_ids(list: &[ConfigValue], ids: &mut HashSet<String>) {
-    for item in list {
-        insert_subtree_ids(item, ids);
-    }
+    });
 }
 
 fn remove_subtree_ids(options: &ConfigValue, ids: &mut HashSet<String>, keep: &HashSet<String>) {
-    if let Some(id) = options.spec_id()
-        && !keep.contains(id)
-    {
-        ids.remove(id);
-    }
-    if let Some(children) = options.group_members() {
-        for child in children {
-            remove_subtree_ids(child, ids, keep);
+    walk_subtree(options, &mut |id| {
+        if !keep.contains(id) {
+            ids.remove(id);
         }
-    }
-}
-
-fn subtree_touches(options: &ConfigValue, ids: &HashSet<String>) -> bool {
-    if let Some(id) = options.spec_id()
-        && ids.contains(id)
-    {
-        return true;
-    }
-    if let Some(children) = options.group_members() {
-        return list_touches(children, ids);
-    }
-    false
-}
-
-fn descendants_touch(options: &ConfigValue, ids: &HashSet<String>) -> bool {
-    options
-        .group_members()
-        .is_some_and(|children| list_touches(children, ids))
-}
-
-fn list_touches(list: &[ConfigValue], ids: &HashSet<String>) -> bool {
-    list.iter().any(|item| subtree_touches(item, ids))
-}
-
-fn config_value_touches(val: &ConfigValue, ids: &HashSet<String>) -> bool {
-    match val {
-        ConfigValue::RawValue(inner) => config_value_touches(inner, ids),
-        ConfigValue::Array(items) => list_touches(items, ids),
-        _ => subtree_touches(val, ids),
-    }
+    });
 }
 
 fn resolve_destination(
@@ -1106,45 +995,27 @@ fn resolve_destination(
         .get_entry(&state.tree, parent_id)
         .and_then(|e| e.group_members())?;
     match state.index.key(parent_id, "config") {
-        EntryOwner::Patch { index: patch_idx } => {
-            if embedded_list(patches, patch_idx, EmbeddedKey::Config).is_some() {
-                Some(Destination::PatchConfig(patch_idx))
-            } else {
-                None
-            }
-        }
-        EntryOwner::Embedded {
-            index: patch_idx,
-            key,
-        } => {
-            let list = embedded_list(patches, patch_idx, key)?;
-            let emb_idx = state.embedded_indexes.get(&(patch_idx, key))?;
-            if emb_idx
+        EntryOwner::Patch { index } => embedded_list(patches, index, EmbeddedKey::Config)
+            .is_some()
+            .then_some(Destination::PatchConfig(index)),
+        EntryOwner::Embedded { index, key } => {
+            let list = embedded_list(patches, index, key)?;
+            state
+                .embedded_indexes
+                .get(&(index, key))?
                 .get_entry(list, parent_id)
                 .and_then(|e| e.group_members())
-                .is_some()
-            {
-                Some(Destination::EmbeddedGroup {
-                    index: patch_idx,
+                .map(|_| Destination::EmbeddedGroup {
+                    index,
                     key,
                     group_id: parent_id.to_string(),
                 })
-            } else {
-                None
-            }
         }
-        EntryOwner::File => {
-            if state
-                .data_index
-                .get_entry(data, parent_id)
-                .and_then(|e| e.group_members())
-                .is_some()
-            {
-                Some(Destination::FileGroup(parent_id.to_string()))
-            } else {
-                None
-            }
-        }
+        EntryOwner::File => state
+            .data_index
+            .get_entry(data, parent_id)
+            .and_then(|e| e.group_members())
+            .map(|_| Destination::FileGroup(parent_id.to_string())),
     }
 }
 
@@ -1158,17 +1029,17 @@ fn insert_at_destination(
 ) -> Option<usize> {
     match dest {
         Destination::FileRoot => state.data_index.place(data, options, None, position).ok(),
-        Destination::FileGroup(group_id) => state
+        Destination::FileGroup(g) => state
             .data_index
-            .place(data, options, Some(group_id.as_str()), position)
+            .place(data, options, Some(g), position)
             .ok(),
-        Destination::PatchConfig(patch_idx) => {
-            let list = embedded_list_mut(patches, *patch_idx, EmbeddedKey::Config)?;
-            if let Some(emb_idx) = state
+        Destination::PatchConfig(p_idx) => {
+            let list = embedded_list_mut(patches, *p_idx, EmbeddedKey::Config)?;
+            if let Some(idx) = state
                 .embedded_indexes
-                .get_mut(&(*patch_idx, EmbeddedKey::Config))
+                .get_mut(&(*p_idx, EmbeddedKey::Config))
             {
-                emb_idx.place(list, options, None, position).ok()
+                idx.place(list, options, None, position).ok()
             } else {
                 let pos = position.map_or(list.len(), |p| p.min(list.len()));
                 list.insert(pos, options);
@@ -1176,21 +1047,60 @@ fn insert_at_destination(
             }
         }
         Destination::EmbeddedGroup {
-            index: patch_idx,
+            index,
             key,
             group_id,
         } => {
-            let list = embedded_list_mut(patches, *patch_idx, *key)?;
-            let emb_idx = state.embedded_indexes.get_mut(&(*patch_idx, *key))?;
-            emb_idx
-                .place(list, options, Some(group_id.as_str()), position)
+            let list = embedded_list_mut(patches, *index, *key)?;
+            state
+                .embedded_indexes
+                .get_mut(&(*index, *key))?
+                .place(list, options, Some(group_id), position)
                 .ok()
         }
     }
 }
 
-/// Route a journal to its owners: file-owned changes are applied to `data`,
-/// patch-owned ones to `patches`. Matches `routeJournal` in `packages/include/src/patch.ts`.
+#[allow(clippy::too_many_arguments)]
+fn apply_container_mutation(
+    idx: &mut TreeIndex,
+    list: &mut Vec<ConfigValue>,
+    id: &str,
+    changes: &[(String, ChangeValue)],
+    may_change_members: bool,
+    record_ids_unconditionally: bool,
+    patch_referenced_ids: &HashSet<String>,
+    changed_member_ids: &mut HashSet<String>,
+) -> (bool, bool, bool) {
+    if may_change_members && idx.has_tombstones_in(Some(id)) {
+        idx.compact_parent(list, Some(id));
+    }
+    let Some(entry) = idx.get_entry_mut(list, id) else {
+        return (false, false, false);
+    };
+    let (mut old_touches, mut new_touches, mut had_members) = (false, false, false);
+    if may_change_members && let Some(old_m) = entry.group_members() {
+        old_touches = any_list(old_m, &|cid| patch_referenced_ids.contains(cid));
+        if old_touches || record_ids_unconditionally {
+            insert_list_ids(old_m, changed_member_ids);
+        }
+        idx.unindex_list(old_m, Some(id));
+        had_members = true;
+    }
+    apply_changes(entry, changes, |_| true);
+    let mut has_members = false;
+    if may_change_members && let Some(new_m) = entry.group_members() {
+        new_touches = any_list(new_m, &|cid| patch_referenced_ids.contains(cid));
+        if new_touches || record_ids_unconditionally {
+            insert_list_ids(new_m, changed_member_ids);
+        }
+        idx.index_list(new_m, Some(id));
+        has_members = true;
+    }
+    (had_members || has_members, old_touches, new_touches)
+}
+
+/// Route a journal to its owners: file-owned changes to `data`, patch-owned ones to `patches`.
 pub fn route_journal(
     journal: &Journal,
     data: &[ConfigValue],
@@ -1204,97 +1114,60 @@ pub fn route_journal(
 
     for (id, record) in journal.entries() {
         state.ensure_fresh_for_entry(id, record, &mut data, &mut patches);
-
         let owner = state.index.entry(Some(id));
         let embedded = matches!(owner, EntryOwner::Embedded { .. });
         let base_parent = match owner {
-            EntryOwner::Embedded { index: p_idx, .. } => {
-                patches.get(p_idx).and_then(|p| p.id.clone())
-            }
+            EntryOwner::Embedded { index, .. } => patches.get(index).and_then(|p| p.id.clone()),
             _ => None,
         };
 
         match record {
             JournalRecord::Remove => {
-                match owner {
-                    EntryOwner::Embedded { index: p_idx, key } => {
-                        let parent_for_dirty =
-                            state.tree_index.parent_of(id).flatten().map(str::to_string);
-                        let detached = embedded_list_mut(&mut patches, p_idx, key)
-                            .and_then(|list| {
-                                state
-                                    .embedded_indexes
-                                    .get_mut(&(p_idx, key))
-                                    .and_then(|emb_idx| emb_idx.detach_deferred(list, id))
-                            })
-                            .map(|(entry, _, _)| entry);
-                        patched = true;
-                        if let Some(removed) = detached {
-                            if !state.subtree_has_structural_patch(&removed, &patches)
-                                && !state.subtree_collides_other_containers(
-                                    &removed,
-                                    Some((p_idx, key)),
-                                    true,
-                                )
-                            {
-                                state.tree_index.detach_deferred(&mut state.tree, id);
-                                unmount_subtree_owners(
-                                    &removed,
-                                    &mut state.index.owners,
-                                    &mut state.index.keys,
-                                );
-                                remove_subtree_ids(
-                                    &removed,
-                                    &mut state.patch_referenced_ids,
-                                    &state.patch_target_ids,
-                                );
-                            } else {
-                                let mut affected = HashSet::new();
-                                affected.insert(id.clone());
-                                insert_subtree_ids(&removed, &mut affected);
-                                if let Some(tree_entry) =
-                                    state.tree_index.get_entry(&state.tree, id)
-                                {
-                                    insert_subtree_ids(tree_entry, &mut affected);
-                                }
-                                state.mark_scoped_dirty(affected, [parent_for_dirty], &patches);
-                            }
-                        } else {
-                            state.mark_full_dirty();
+                let parent_for_dirty = state.tree_index.parent_of(id).flatten().map(str::to_string);
+                if embedded {
+                    patched = true;
+                }
+                let detached = state.detach_from_owner(owner, id, &mut data, &mut patches, true);
+                let (exclude_emb, check_data) = match owner {
+                    EntryOwner::Embedded { index, key } => (Some((index, key)), true),
+                    _ => (None, false),
+                };
+                if let Some(removed) = detached {
+                    let has_struct = any_subtree(&removed, &|cid| {
+                        state.has_structural_patch_for(cid, &patches)
+                    });
+                    if !has_struct
+                        && !state.subtree_collides_other_containers(
+                            &removed,
+                            exclude_emb,
+                            check_data,
+                        )
+                    {
+                        state.tree_index.detach_deferred(&mut state.tree, id);
+                        unmount_subtree_owners(
+                            &removed,
+                            &mut state.index.owners,
+                            &mut state.index.keys,
+                        );
+                        if embedded {
+                            remove_subtree_ids(
+                                &removed,
+                                &mut state.patch_referenced_ids,
+                                &state.patch_target_ids,
+                            );
                         }
-                    }
-                    _ => {
-                        let parent_for_dirty =
-                            state.tree_index.parent_of(id).flatten().map(str::to_string);
-                        let removed = state
-                            .data_index
-                            .detach_deferred(&mut data, id)
-                            .map(|(e, _, _)| e);
-                        if let Some(ref removed) = removed {
-                            if !state.subtree_has_structural_patch(removed, &patches)
-                                && !state.subtree_collides_other_containers(removed, None, false)
-                            {
-                                state.tree_index.detach_deferred(&mut state.tree, id);
-                                unmount_subtree_owners(
-                                    removed,
-                                    &mut state.index.owners,
-                                    &mut state.index.keys,
-                                );
-                            } else {
-                                let mut affected = HashSet::new();
-                                affected.insert(id.clone());
-                                insert_subtree_ids(removed, &mut affected);
-                                if let Some(tree_entry) =
-                                    state.tree_index.get_entry(&state.tree, id)
-                                {
-                                    insert_subtree_ids(tree_entry, &mut affected);
-                                }
-                                state.mark_scoped_dirty(affected, [parent_for_dirty], &patches);
-                            }
-                        } else {
-                            state.tree_index.detach_deferred(&mut state.tree, id);
+                    } else {
+                        let mut affected = HashSet::from([id.clone()]);
+                        insert_subtree_ids(&removed, &mut affected);
+                        if let Some(te) = state.tree_index.get_entry(&state.tree, id) {
+                            insert_subtree_ids(te, &mut affected);
                         }
+                        state.mark_scoped_dirty(affected, [parent_for_dirty], &patches);
                     }
+                } else if embedded {
+                    state.dirty = DirtyState::Full;
+                } else {
+                    state.tree_index.detach_deferred(&mut state.tree, id);
                 }
                 continue;
             }
@@ -1304,15 +1177,15 @@ pub fn route_journal(
                 changes,
                 ..
             } => {
-                let exists_in_container = match owner {
-                    EntryOwner::Embedded { index: p_idx, key } => state
+                let exists = match owner {
+                    EntryOwner::Embedded { index, key } => state
                         .embedded_indexes
-                        .get(&(p_idx, key))
+                        .get(&(index, key))
                         .is_some_and(|idx| idx.contains(id)),
                     _ => state.data_index.contains(id),
                 };
 
-                if !exists_in_container {
+                if !exists {
                     let mut options = ConfigValue::object(vec![(
                         "id".to_string(),
                         ConfigValue::String(id.clone()),
@@ -1322,420 +1195,267 @@ pub fn route_journal(
                         ParentTarget::Unchanged | ParentTarget::Root => None,
                         ParentTarget::Group(g) => Some(g.as_str()),
                     };
-                    if let Some(dest) = resolve_destination(target_parent, &state, &data, &patches)
-                    {
-                        let has_structural = state.has_structural_patch_for(id, &patches)
-                            || descendants_touch(&options, &state.patch_target_ids);
-                        let collides = state.subtree_collides_tree(&options);
-                        let needs_rebuild = has_structural || collides;
-                        if needs_rebuild {
-                            let mut affected = HashSet::new();
-                            if !collides {
-                                affected.insert(id.clone());
-                                insert_subtree_ids(&options, &mut affected);
-                                if let Some(tp) = target_parent {
-                                    affected.insert(tp.to_string());
-                                }
-                                if let Some(indices) = state.patches_by_target.get(id.as_str()) {
-                                    for &p_idx in indices {
-                                        if let Some(list) = patches[p_idx].insert.as_deref() {
-                                            insert_list_ids(list, &mut affected);
-                                        }
-                                        if let Some(list) =
-                                            embedded_list(&patches, p_idx, EmbeddedKey::Config)
-                                        {
-                                            insert_list_ids(list, &mut affected);
-                                        }
-                                    }
-                                }
-                            }
-                            if insert_at_destination(
-                                &dest,
-                                options,
-                                *position,
-                                &mut data,
-                                &mut patches,
-                                &mut state,
-                            )
-                            .is_some()
-                                && dest.is_embedded()
-                            {
-                                patched = true;
-                            }
-                            if collides {
-                                state.mark_full_dirty();
-                            } else {
-                                state.mark_scoped_dirty(
-                                    affected,
-                                    [target_parent.map(str::to_string)],
-                                    &patches,
-                                );
-                            }
-                        } else {
-                            // Compact target_parent in destination and tree_index if tombstones
-                            // exist so `inserted_pos` matches logical sibling indices.
-                            match &dest {
-                                Destination::FileRoot => {
-                                    state.data_index.compact_parent(&mut data, None);
-                                }
-                                Destination::FileGroup(group_id) => {
-                                    state
-                                        .data_index
-                                        .compact_parent(&mut data, Some(group_id.as_str()));
-                                }
-                                Destination::PatchConfig(patch_idx) => {
-                                    if let Some(list) = embedded_list_mut(
-                                        &mut patches,
-                                        *patch_idx,
-                                        EmbeddedKey::Config,
-                                    ) && let Some(emb_idx) = state
-                                        .embedded_indexes
-                                        .get_mut(&(*patch_idx, EmbeddedKey::Config))
-                                    {
-                                        emb_idx.compact_parent(list, None);
-                                    }
-                                }
-                                Destination::EmbeddedGroup {
-                                    index: patch_idx,
-                                    key,
-                                    group_id,
-                                } => {
-                                    if let Some(list) =
-                                        embedded_list_mut(&mut patches, *patch_idx, *key)
-                                        && let Some(emb_idx) =
-                                            state.embedded_indexes.get_mut(&(*patch_idx, *key))
-                                    {
-                                        emb_idx.compact_parent(list, Some(group_id.as_str()));
-                                    }
-                                }
-                            }
-                            state
-                                .tree_index
-                                .compact_parent(&mut state.tree, target_parent);
-
-                            let mut tree_copy = options.clone();
-                            if let Some(inserted_pos) = insert_at_destination(
-                                &dest,
-                                options,
-                                *position,
-                                &mut data,
-                                &mut patches,
-                                &mut state,
-                            ) {
-                                if dest.is_embedded() {
-                                    patched = true;
-                                    insert_subtree_ids(&tree_copy, &mut state.patch_referenced_ids);
-                                }
-                                mount_subtree_owners(
-                                    &tree_copy,
-                                    dest.entry_owner(),
-                                    &mut state.index.owners,
-                                    &mut state.index.keys,
-                                );
-                                if state.patches_by_target.contains_key(id.as_str()) {
-                                    state.apply_non_structural_patches_to(
-                                        id,
-                                        &mut tree_copy,
-                                        &patches,
-                                    );
-                                }
-                                let _ = state.tree_index.place(
-                                    &mut state.tree,
-                                    tree_copy,
-                                    target_parent,
-                                    Some(inserted_pos),
-                                );
-                            }
-                        }
-                    } else {
+                    let Some(dest) = resolve_destination(target_parent, &state, &data, &patches)
+                    else {
                         warnings.push(DiagnosticWarning::new(
                             "cannot place entry %C: group %C not found",
                             vec![id.clone(), target_parent.unwrap_or("null").to_string()],
                         ));
+                        continue;
+                    };
+                    let has_structural = state.has_structural_patch_for(id, &patches)
+                        || options.group_members().is_some_and(|cs| {
+                            any_list(cs, &|cid| state.patch_target_ids.contains(cid))
+                        });
+                    let collides = any_subtree(&options, &|cid| state.tree_index.contains(cid));
+                    if has_structural || collides {
+                        let mut affected = HashSet::new();
+                        if !collides {
+                            affected.insert(id.clone());
+                            insert_subtree_ids(&options, &mut affected);
+                            if let Some(tp) = target_parent {
+                                affected.insert(tp.to_string());
+                            }
+                            if let Some(indices) = state.patches_by_target.get(id.as_str()) {
+                                insert_patch_embedded_ids(&patches, indices, &mut affected);
+                            }
+                        }
+                        if insert_at_destination(
+                            &dest,
+                            options,
+                            *position,
+                            &mut data,
+                            &mut patches,
+                            &mut state,
+                        )
+                        .is_some()
+                            && dest.is_embedded()
+                        {
+                            patched = true;
+                        }
+                        if collides {
+                            state.dirty = DirtyState::Full;
+                        } else {
+                            state.mark_scoped_dirty(
+                                affected,
+                                [target_parent.map(str::to_string)],
+                                &patches,
+                            );
+                        }
+                    } else {
+                        state.compact_destination(&dest, &mut data, &mut patches);
+                        state
+                            .tree_index
+                            .compact_parent(&mut state.tree, target_parent);
+                        let mut tree_copy = options.clone();
+                        if let Some(inserted_pos) = insert_at_destination(
+                            &dest,
+                            options,
+                            *position,
+                            &mut data,
+                            &mut patches,
+                            &mut state,
+                        ) {
+                            if dest.is_embedded() {
+                                patched = true;
+                                insert_subtree_ids(&tree_copy, &mut state.patch_referenced_ids);
+                            }
+                            mount_subtree_owners(
+                                &tree_copy,
+                                dest.entry_owner(),
+                                &mut state.index.owners,
+                                &mut state.index.keys,
+                            );
+                            if state.patches_by_target.contains_key(id.as_str()) {
+                                state.apply_non_structural_patches_to(id, &mut tree_copy, &patches);
+                            }
+                            let _ = state.tree_index.place(
+                                &mut state.tree,
+                                tree_copy,
+                                target_parent,
+                                Some(inserted_pos),
+                            );
+                        }
                     }
                     continue;
                 }
 
-                // Partition changes between the entry's own container and patch overrides.
+                // Partition changes between entry's own container and patch overrides.
                 let mut patch_changes: HashMap<usize, Vec<(String, ChangeValue)>> = HashMap::new();
-                let mut container_changes: Vec<(String, ChangeValue)> = Vec::new();
-                for (key, value) in changes {
-                    match state.index.key(id, key) {
-                        EntryOwner::Patch { index: p_idx } => {
-                            patch_changes
-                                .entry(p_idx)
-                                .or_default()
-                                .push((key.clone(), value.clone()));
-                        }
-                        _ => {
-                            container_changes.push((key.clone(), value.clone()));
-                        }
+                let mut container_changes = Vec::new();
+                for (k, v) in changes {
+                    match state.index.key(id, k) {
+                        EntryOwner::Patch { index } => patch_changes
+                            .entry(index)
+                            .or_default()
+                            .push((k.clone(), v.clone())),
+                        _ => container_changes.push((k.clone(), v.clone())),
                     }
                 }
 
                 let may_change_members = container_changes
                     .iter()
                     .any(|(k, _)| k == "config" || k == "name");
-                let mut members_changed = false;
-                let mut old_members_touch_patch = false;
-                let mut new_members_touch_patch = false;
-                let mut changed_member_ids: HashSet<String> = HashSet::new();
-
-                // Apply container changes to the entry in its owning container.
-                let current_parent = match owner {
-                    EntryOwner::Embedded { index: p_idx, key } => {
-                        let parent_id = state
+                let mut changed_member_ids = HashSet::new();
+                let (current_parent, (members_changed, old_touches, new_touches)) = match owner {
+                    EntryOwner::Embedded { index, key } => {
+                        let pid = state
                             .embedded_indexes
-                            .get(&(p_idx, key))
+                            .get(&(index, key))
                             .and_then(|idx| idx.parent_of(id))
                             .flatten()
                             .map(str::to_string);
-                        if let Some(list) = embedded_list_mut(&mut patches, p_idx, key)
-                            && let Some(emb_idx) = state.embedded_indexes.get_mut(&(p_idx, key))
+                        let res = if let Some(list) = embedded_list_mut(&mut patches, index, key)
+                            && let Some(emb_idx) = state.embedded_indexes.get_mut(&(index, key))
                         {
-                            if may_change_members && emb_idx.has_tombstones_in(Some(id)) {
-                                emb_idx.compact_parent(list, Some(id));
-                            }
-                            if let Some(entry) = emb_idx.get_entry_mut(list, id) {
-                                let had_members = if may_change_members {
-                                    if let Some(old_m) = entry.group_members() {
-                                        old_members_touch_patch =
-                                            list_touches(old_m, &state.patch_referenced_ids);
-                                        if old_members_touch_patch || embedded {
-                                            insert_list_ids(old_m, &mut changed_member_ids);
-                                        }
-                                        emb_idx.unindex_list(old_m, Some(id));
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                };
-                                apply_changes(entry, &container_changes, |_| true);
-                                if may_change_members {
-                                    let has_members = if let Some(new_m) = entry.group_members() {
-                                        new_members_touch_patch =
-                                            list_touches(new_m, &state.patch_referenced_ids);
-                                        if new_members_touch_patch || embedded {
-                                            insert_list_ids(new_m, &mut changed_member_ids);
-                                        }
-                                        emb_idx.index_list(new_m, Some(id));
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    members_changed = had_members || has_members;
-                                }
-                            }
-                        }
-                        parent_id
+                            apply_container_mutation(
+                                emb_idx,
+                                list,
+                                id,
+                                &container_changes,
+                                may_change_members,
+                                true,
+                                &state.patch_referenced_ids,
+                                &mut changed_member_ids,
+                            )
+                        } else {
+                            (false, false, false)
+                        };
+                        (pid, res)
                     }
                     _ => {
-                        let parent_id =
-                            state.data_index.parent_of(id).flatten().map(str::to_string);
-                        if may_change_members && state.data_index.has_tombstones_in(Some(id)) {
-                            state.data_index.compact_parent(&mut data, Some(id));
-                        }
-                        if let Some(entry) = state.data_index.get_entry_mut(&mut data, id) {
-                            let had_members = if may_change_members {
-                                if let Some(old_m) = entry.group_members() {
-                                    old_members_touch_patch =
-                                        list_touches(old_m, &state.patch_referenced_ids);
-                                    if old_members_touch_patch
-                                        || state.patch_referenced_ids.contains(id.as_str())
-                                    {
-                                        insert_list_ids(old_m, &mut changed_member_ids);
-                                    }
-                                    state.data_index.unindex_list(old_m, Some(id));
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                            apply_changes(entry, &container_changes, |_| true);
-                            if may_change_members {
-                                let has_members = if let Some(new_m) = entry.group_members() {
-                                    new_members_touch_patch =
-                                        list_touches(new_m, &state.patch_referenced_ids);
-                                    if new_members_touch_patch
-                                        || state.patch_referenced_ids.contains(id.as_str())
-                                    {
-                                        insert_list_ids(new_m, &mut changed_member_ids);
-                                    }
-                                    state.data_index.index_list(new_m, Some(id));
-                                    true
-                                } else {
-                                    false
-                                };
-                                members_changed = had_members || has_members;
-                            }
-                        }
-                        parent_id
+                        let pid = state.data_index.parent_of(id).flatten().map(str::to_string);
+                        let record_all = state.patch_referenced_ids.contains(id.as_str());
+                        let res = apply_container_mutation(
+                            &mut state.data_index,
+                            &mut data,
+                            id,
+                            &container_changes,
+                            may_change_members,
+                            record_all,
+                            &state.patch_referenced_ids,
+                            &mut changed_member_ids,
+                        );
+                        (pid, res)
                     }
                 };
                 if embedded {
                     patched = true;
                 }
 
-                // Apply patch-owned key changes to their respective patches.
+                // Apply patch-owned key changes.
                 let mut patch_config_changed = false;
-                let mut patch_config_affected_ids: HashSet<String> = HashSet::new();
+                let mut patch_config_affected = HashSet::new();
                 for (p_idx, p_changes) in patch_changes {
-                    if let Some(target_patch) = patches.get_mut(p_idx) {
-                        let had_raw_config = matches!(
-                            target_patch.get_override("config"),
-                            Some(ConfigValue::RawValue(inner)) if inner.as_array().is_some()
-                        );
-                        let mut touched_config = false;
-                        for (k, v) in p_changes {
-                            if k == "config" {
-                                touched_config = true;
+                    let Some(tp) = patches.get_mut(p_idx) else {
+                        continue;
+                    };
+                    let has_raw_arr = |p: &PatchOptions| matches!(p.get_override("config"), Some(ConfigValue::RawValue(inner)) if inner.as_array().is_some());
+                    let had_raw = has_raw_arr(tp);
+                    let mut touched_cfg = false;
+                    for (k, v) in p_changes {
+                        touched_cfg |= k == "config";
+                        match v {
+                            ChangeValue::Delete => {
+                                tp.remove_override(&k);
                             }
-                            match v {
-                                ChangeValue::Delete => {
-                                    target_patch.remove_override(&k);
-                                }
-                                ChangeValue::Set(val) => {
-                                    target_patch.set_override(k, val);
-                                }
-                            }
+                            ChangeValue::Set(val) => tp.set_override(k, val),
                         }
-                        let has_raw_config = matches!(
-                            target_patch.get_override("config"),
-                            Some(ConfigValue::RawValue(inner)) if inner.as_array().is_some()
-                        );
-                        if touched_config && (had_raw_config || has_raw_config) {
-                            patch_config_changed = true;
-                            patch_config_affected_ids.insert(id.clone());
-                            // Remove the now-stale embedded index so compact_outputs will never
-                            // apply old tombstones to the replaced config array.
-                            if let Some(old_emb) =
-                                state.embedded_indexes.remove(&(p_idx, EmbeddedKey::Config))
-                            {
-                                for old_id in old_emb.ids() {
-                                    patch_config_affected_ids.insert(old_id.clone());
-                                }
-                            }
-                            if let Some(ConfigValue::RawValue(inner)) =
-                                target_patch.get_override("config")
-                                && let Some(new_items) = inner.as_array()
-                            {
-                                insert_list_ids(new_items, &mut patch_config_affected_ids);
-                            }
-                        }
-                        patched = true;
                     }
+                    if touched_cfg && (had_raw || has_raw_arr(tp)) {
+                        patch_config_changed = true;
+                        patch_config_affected.insert(id.clone());
+                        if let Some(old_emb) =
+                            state.embedded_indexes.remove(&(p_idx, EmbeddedKey::Config))
+                        {
+                            patch_config_affected.extend(old_emb.ids().cloned());
+                        }
+                        if let Some(ConfigValue::RawValue(inner)) = tp.get_override("config")
+                            && let Some(new_items) = inner.as_array()
+                        {
+                            insert_list_ids(new_items, &mut patch_config_affected);
+                        }
+                    }
+                    patched = true;
                 }
 
                 // Incremental update or deferred scoped reconciliation.
                 let name_changed = changes.iter().any(|(k, _)| k == "name");
                 if patch_config_changed {
-                    if let Some(tree_entry) = state.tree_index.get_entry(&state.tree, id) {
-                        insert_subtree_ids(tree_entry, &mut patch_config_affected_ids);
+                    if let Some(e) = state.tree_index.get_entry(&state.tree, id) {
+                        insert_subtree_ids(e, &mut patch_config_affected);
                     }
-                    if let Some(data_entry) = state.data_index.get_entry(&data, id) {
-                        insert_subtree_ids(data_entry, &mut patch_config_affected_ids);
+                    if let Some(e) = state.data_index.get_entry(&data, id) {
+                        insert_subtree_ids(e, &mut patch_config_affected);
                     }
-                    state.mark_scoped_dirty(
-                        patch_config_affected_ids,
-                        [Some(id.clone())],
-                        &patches,
-                    );
+                    state.mark_scoped_dirty(patch_config_affected, [Some(id.clone())], &patches);
                 } else if members_changed {
-                    let touches_patch = embedded
+                    if embedded
                         || state.patch_referenced_ids.contains(id.as_str())
-                        || old_members_touch_patch
-                        || new_members_touch_patch;
-                    if touches_patch {
+                        || old_touches
+                        || new_touches
+                    {
                         changed_member_ids.insert(id.clone());
-                        if let Some(tree_entry) = state.tree_index.get_entry(&state.tree, id) {
-                            insert_subtree_ids(tree_entry, &mut changed_member_ids);
+                        if let Some(e) = state.tree_index.get_entry(&state.tree, id) {
+                            insert_subtree_ids(e, &mut changed_member_ids);
                         }
                         state.mark_scoped_dirty(changed_member_ids, [Some(id.clone())], &patches);
                     } else {
-                        if state.tree_index.has_tombstones_in(Some(id)) {
-                            state.tree_index.compact_parent(&mut state.tree, Some(id));
-                        }
-                        if let Some(tree_entry) =
-                            state.tree_index.get_entry_mut(&mut state.tree, id)
-                        {
-                            if let Some(old_tree_members) = tree_entry.group_members() {
-                                state.tree_index.unindex_list(old_tree_members, Some(id));
+                        state.tree_index.compact_parent(&mut state.tree, Some(id));
+                        if let Some(te) = state.tree_index.get_entry_mut(&mut state.tree, id) {
+                            if let Some(old) = te.group_members() {
+                                state.tree_index.unindex_list(old, Some(id));
                             }
-                            apply_changes(tree_entry, changes, |_| true);
-                            if let Some(new_tree_members) = tree_entry.group_members() {
-                                state.tree_index.index_list(new_tree_members, Some(id));
+                            apply_changes(te, changes, |_| true);
+                            if let Some(new) = te.group_members() {
+                                state.tree_index.index_list(new, Some(id));
                             }
                         }
                     }
                 } else if name_changed && state.patch_referenced_ids.contains(id.as_str()) {
                     if state.has_structural_patch_for(id, &patches) {
-                        let mut affected = HashSet::new();
-                        affected.insert(id.clone());
-                        if let Some(tree_entry) = state.tree_index.get_entry(&state.tree, id) {
-                            insert_subtree_ids(tree_entry, &mut affected);
+                        let mut affected = HashSet::from([id.clone()]);
+                        if let Some(e) = state.tree_index.get_entry(&state.tree, id) {
+                            insert_subtree_ids(e, &mut affected);
                         }
                         if let Some(indices) = state.patches_by_target.get(id.as_str()) {
-                            for &p_idx in indices {
-                                if let Some(list) = patches[p_idx].insert.as_deref() {
-                                    insert_list_ids(list, &mut affected);
-                                }
-                                if let Some(list) =
-                                    embedded_list(&patches, p_idx, EmbeddedKey::Config)
-                                {
-                                    insert_list_ids(list, &mut affected);
-                                }
-                            }
+                            insert_patch_embedded_ids(&patches, indices, &mut affected);
                         }
                         state.mark_scoped_dirty(affected, [Some(id.clone())], &patches);
                     } else {
-                        // O(1) incremental re-evaluation of non-structural patches for `id`.
-                        let base_entry_opt = match owner {
-                            EntryOwner::Embedded { index: p_idx, key } => {
-                                embedded_list(&patches, p_idx, key)
+                        let base_entry = match owner {
+                            EntryOwner::Embedded { index, key } => {
+                                embedded_list(&patches, index, key)
                                     .and_then(|list| {
                                         state
                                             .embedded_indexes
-                                            .get(&(p_idx, key))
-                                            .and_then(|emb_idx| emb_idx.get_entry(list, id))
+                                            .get(&(index, key))?
+                                            .get_entry(list, id)
                                     })
                                     .cloned()
                             }
                             _ => state.data_index.get_entry(&data, id).cloned(),
                         };
-                        if let Some(mut next_tree_entry) = base_entry_opt {
-                            let old_was_group = state
+                        if let Some(mut next_te) = base_entry {
+                            let old_grp = state
                                 .tree_index
                                 .get_entry(&state.tree, id)
                                 .is_some_and(|e| e.spec_name() == Some(GROUP_NAME));
-                            state.apply_non_structural_patches_to(
-                                id,
-                                &mut next_tree_entry,
-                                &patches,
-                            );
-                            let new_is_group = next_tree_entry.spec_name() == Some(GROUP_NAME);
-                            if old_was_group || new_is_group {
-                                let mut affected = HashSet::new();
-                                affected.insert(id.clone());
-                                if let Some(tree_entry) =
-                                    state.tree_index.get_entry(&state.tree, id)
-                                {
-                                    insert_subtree_ids(tree_entry, &mut affected);
+                            state.apply_non_structural_patches_to(id, &mut next_te, &patches);
+                            if old_grp || next_te.spec_name() == Some(GROUP_NAME) {
+                                let mut affected = HashSet::from([id.clone()]);
+                                if let Some(e) = state.tree_index.get_entry(&state.tree, id) {
+                                    insert_subtree_ids(e, &mut affected);
                                 }
-                                insert_subtree_ids(&next_tree_entry, &mut affected);
+                                insert_subtree_ids(&next_te, &mut affected);
                                 state.mark_scoped_dirty(affected, [Some(id.clone())], &patches);
-                            } else if let Some(tree_entry) =
+                            } else if let Some(te) =
                                 state.tree_index.get_entry_mut(&mut state.tree, id)
                             {
-                                *tree_entry = next_tree_entry;
+                                *te = next_te;
                             }
                         } else {
-                            let mut affected = HashSet::new();
-                            affected.insert(id.clone());
-                            state.mark_scoped_dirty(affected, [], &patches);
+                            state.mark_scoped_dirty(HashSet::from([id.clone()]), [], &patches);
                         }
                     }
                 }
@@ -1744,21 +1464,17 @@ pub fn route_journal(
                 let effective_parent = current_parent.or(base_parent);
                 let target_parent = parent.as_option().unwrap_or(effective_parent.as_deref());
                 let parent_changed = effective_parent.as_deref() != target_parent;
-                let position_changed = if position.is_some() {
+                let pos_changed = if let Some(pos) = *position {
                     state.ensure_fresh_all(&mut data, &mut patches);
-                    if state.tree_index.has_tombstones() {
-                        state.tree_index.compact(&mut state.tree);
-                    }
-                    matches!(
-                        (*position, state.tree_index.position_of(id)),
-                        (Some(pos), Some(cur)) if pos != cur
-                    )
+                    state.tree_index.compact(&mut state.tree);
+                    state.tree_index.position_of(id).is_some_and(|c| pos != c)
                 } else {
                     false
                 };
-                if parent_changed || position_changed {
+                if parent_changed || pos_changed {
                     state.ensure_fresh_all(&mut data, &mut patches);
-                    state.compact_all(&mut data, &mut patches);
+                    state.compact_outputs(&mut data, &mut patches);
+                    state.tree_index.compact(&mut state.tree);
 
                     let Some(dest) = resolve_destination(target_parent, &state, &data, &patches)
                     else {
@@ -1768,26 +1484,16 @@ pub fn route_journal(
                         ));
                         continue;
                     };
-
-                    let current_owner = state.index.entry(Some(id));
-                    let detached = match current_owner {
-                        EntryOwner::Embedded { index: p_idx, key } => {
-                            patched = true;
-                            embedded_list_mut(&mut patches, p_idx, key)
-                                .and_then(|list| {
-                                    state
-                                        .embedded_indexes
-                                        .get_mut(&(p_idx, key))
-                                        .and_then(|emb_idx| emb_idx.detach(list, id))
-                                })
-                                .map(|(entry, _, _)| entry)
-                        }
-                        _ => state.data_index.detach(&mut data, id).map(|(e, _, _)| e),
-                    };
-
-                    if let Some(entry) = detached {
-                        let needs_rebuild = subtree_touches(&entry, &state.patch_target_ids)
-                            || state.subtree_collides_other_containers(&entry, None, true);
+                    let cur_owner = state.index.entry(Some(id));
+                    if matches!(cur_owner, EntryOwner::Embedded { .. }) {
+                        patched = true;
+                    }
+                    if let Some(entry) =
+                        state.detach_from_owner(cur_owner, id, &mut data, &mut patches, false)
+                    {
+                        let needs_rebuild =
+                            any_subtree(&entry, &|cid| state.patch_target_ids.contains(cid))
+                                || state.subtree_collides_other_containers(&entry, None, true);
                         if needs_rebuild {
                             if insert_at_destination(
                                 &dest,
@@ -1802,7 +1508,7 @@ pub fn route_journal(
                             {
                                 patched = true;
                             }
-                            state.mark_full_dirty();
+                            state.dirty = DirtyState::Full;
                         } else {
                             let tree_copy = entry.clone();
                             if let Some(inserted_pos) = insert_at_destination(
@@ -1816,7 +1522,7 @@ pub fn route_journal(
                                 if dest.is_embedded() {
                                     patched = true;
                                     insert_subtree_ids(&tree_copy, &mut state.patch_referenced_ids);
-                                } else if matches!(current_owner, EntryOwner::Embedded { .. }) {
+                                } else if matches!(cur_owner, EntryOwner::Embedded { .. }) {
                                     remove_subtree_ids(
                                         &tree_copy,
                                         &mut state.patch_referenced_ids,
@@ -1848,7 +1554,6 @@ pub fn route_journal(
     for patch in &mut patches {
         patch.overrides.compact();
     }
-
     RouteResult {
         data,
         patches,

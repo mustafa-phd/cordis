@@ -16,7 +16,8 @@ use super::manifest::{
     resolve_decl_wasm_manifest, resolve_decl_wasm_manifest_with_sidecar, validate_decl_wasm_config,
 };
 use super::types::{
-    ComponentMap, decl_name, extract_group_items, is_decl_disabled, is_wasm_specifier, unwrap_raw,
+    ComponentMap, decl_name, extract_group_items_slice, is_decl_disabled, is_wasm_specifier,
+    unwrap_raw,
 };
 use super::wasm_path::{
     canonicalize_base_dir, canonicalize_base_dir_async,
@@ -24,8 +25,6 @@ use super::wasm_path::{
     resolve_confined_wasm_path_with_canonical_base_async,
 };
 
-/// Single pre-validated declarative `.wasm` entry handed off from off-lock pre-validation
-/// (or synchronous batch fallback) to [`super::NativeSpecHost`] and [`super::spawner`].
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct ValidatedWasmEntry {
@@ -35,8 +34,6 @@ pub struct ValidatedWasmEntry {
     pub(crate) checked_with_loader: bool,
 }
 
-/// Batch of pre-validated declarative `.wasm` entries keyed by deterministic BLAKE3 digest
-/// of each unwrapped declaration [`ConfigValue`].
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct ValidatedWasmBatch {
@@ -47,23 +44,18 @@ impl ValidatedWasmBatch {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
     #[doc(hidden)]
     pub fn get(&self, key: &Blake3Hash) -> Option<&ValidatedWasmEntry> {
         self.entries.get(key)
     }
-
     pub(crate) fn insert(&mut self, key: Blake3Hash, entry: ValidatedWasmEntry) {
         self.entries.insert(key, entry);
     }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
 
-/// Shared handoff slot connecting [`super::NativeSpecHost`] and [`super::spawner`] so
-/// `spawn_inner_fiber` and initial async activation reuse pre-validated entries in O(1) time.
 pub(crate) type SharedValidatedWasmBatch = Arc<Mutex<ValidatedWasmBatch>>;
 
 pub(crate) fn new_shared_validated_wasm_batch() -> SharedValidatedWasmBatch {
@@ -84,8 +76,6 @@ pub(crate) fn publish_shared_validated_wasm(
     *lock(shared) = batch;
 }
 
-/// Computes a deterministic, zero-allocation BLAKE3 key for an unwrapped declarative
-/// [`ConfigValue`] entry so `ValidatedWasmBatch` lookups are O(1) and collision-free.
 #[doc(hidden)]
 pub fn decl_validation_key(decl: &ConfigValue) -> Blake3Hash {
     let mut hasher = Blake3Hasher::new();
@@ -93,64 +83,60 @@ pub fn decl_validation_key(decl: &ConfigValue) -> Blake3Hash {
     hasher.finalize()
 }
 
-fn hash_config_value(hasher: &mut Blake3Hasher, value: &ConfigValue) {
+fn hash_config_value(h: &mut Blake3Hasher, value: &ConfigValue) {
     match unwrap_raw(value) {
         ConfigValue::Null => {
-            hasher.update(&[0u8]);
+            h.update(&[0u8]);
         }
         ConfigValue::Bool(b) => {
-            hasher.update(&[1u8, u8::from(*b)]);
+            h.update(&[1u8, u8::from(*b)]);
         }
         ConfigValue::Int(n) => {
-            hasher.update(&[2u8]);
-            hasher.update(&n.to_le_bytes());
+            h.update(&[2u8]);
+            h.update(&n.to_le_bytes());
         }
         ConfigValue::Float(f) => {
-            hasher.update(&[3u8]);
-            hasher.update(&f.to_bits().to_le_bytes());
+            h.update(&[3u8]);
+            h.update(&f.to_bits().to_le_bytes());
         }
         ConfigValue::String(s) => {
-            hasher.update(&[4u8]);
-            hasher.update_len_prefixed(s.as_bytes());
+            h.update(&[4u8]);
+            h.update_len_prefixed(s.as_bytes());
         }
         ConfigValue::JsExpr(expr) => {
-            hasher.update(&[5u8]);
-            hasher.update_len_prefixed(expr.as_bytes());
+            h.update(&[5u8]);
+            h.update_len_prefixed(expr.as_bytes());
         }
         ConfigValue::Array(items) => {
-            hasher.update(&[6u8]);
-            hasher.update(&(items.len() as u64).to_le_bytes());
+            h.update(&[6u8]);
+            h.update(&(items.len() as u64).to_le_bytes());
             for item in items {
-                hash_config_value(hasher, item);
+                hash_config_value(h, item);
             }
         }
         ConfigValue::Object(entries) => {
-            hasher.update(&[7u8]);
-            hasher.update(&(entries.len() as u64).to_le_bytes());
+            h.update(&[7u8]);
+            h.update(&(entries.len() as u64).to_le_bytes());
             for (k, v) in entries.as_slice() {
-                hasher.update_len_prefixed(k.as_bytes());
-                hash_config_value(hasher, v);
+                h.update_len_prefixed(k.as_bytes());
+                hash_config_value(h, v);
             }
         }
         ConfigValue::Opaque(id) => {
-            hasher.update(&[8u8]);
-            hasher.update(&id.to_le_bytes());
+            h.update(&[8u8]);
+            h.update(&id.to_le_bytes());
         }
         ConfigValue::RawValue(_) => unreachable!("unwrap_raw removes RawValue"),
     }
 }
 
-fn validate_manifest_and_config(
-    decl: &ConfigValue,
-    name: &str,
-    sidecar: Option<(PathBuf, WasmPluginManifest)>,
-    wasm_loader: Option<&WasmPluginLoader>,
-    wasm_profile: WasmResourceProfile,
-) -> Result<(Arc<WasmPluginManifest>, bool), HostError> {
-    let manifest = resolve_decl_wasm_manifest_with_sidecar(decl, sidecar)
-        .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
-
-    validate_resolved_manifest_and_config(decl, name, manifest, wasm_loader, wasm_profile)
+fn map_wasm_path_err(err: String) -> HostError {
+    let code = if err.starts_with("INVALID_WASM_URL:") {
+        "INVALID_WASM_URL"
+    } else {
+        "WASM_PATH_OUTSIDE_BASE_DIR"
+    };
+    HostError::new(code, err)
 }
 
 fn validate_resolved_manifest_and_config(
@@ -164,17 +150,17 @@ fn validate_resolved_manifest_and_config(
         validate_decl_wasm_config(name, decl.get("config"), schema)
             .map_err(|err| HostError::new("INVALID_WASM_CONFIG", err.to_string()))?;
     }
-
     let checked_with_loader = if let Some(loader) = wasm_loader {
-        loader
-            .resolve_manifest_limits(&manifest)
-            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+        let map_err = |err: cordis_package_wasm::WasmHostError| {
+            HostError::new("INVALID_WASM_MANIFEST", err.to_string())
+        };
+        loader.resolve_manifest_limits(&manifest).map_err(map_err)?;
         loader
             .resolve_manifest_wasi_policy(&manifest)
-            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+            .map_err(map_err)?;
         loader
             .resolve_manifest_fs_scope(&manifest)
-            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+            .map_err(map_err)?;
         true
     } else {
         WasmResourceLimits::from_profile(wasm_profile)
@@ -182,7 +168,6 @@ fn validate_resolved_manifest_and_config(
             .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
         false
     };
-
     Ok((Arc::new(manifest), checked_with_loader))
 }
 
@@ -200,25 +185,24 @@ fn collect_enabled_wasm_decls<'a>(
         for item in extract_group_items_slice(decl) {
             collect_enabled_wasm_decls(item, components, out);
         }
-        return;
-    }
-    if is_wasm_specifier(&name) && !components.contains(&name) {
+    } else if is_wasm_specifier(&name) && !components.contains(&name) {
         out.push((name, decl));
     }
 }
 
-fn extract_group_items_slice(decl: &ConfigValue) -> &[ConfigValue] {
-    match decl.get("config").map(unwrap_raw) {
-        Some(ConfigValue::Array(items)) => items.as_slice(),
-        _ => &[],
+fn collect_action_wasm_decls<'a>(
+    actions: &'a [GroupAction],
+    components: &ComponentMap,
+) -> Vec<(String, &'a ConfigValue)> {
+    let mut decls = Vec::new();
+    for action in actions {
+        if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = action {
+            collect_enabled_wasm_decls(config, components, &mut decls);
+        }
     }
+    decls
 }
 
-/// Async off-lock pre-validation stage for all enabled declarative `.wasm` entries in `actions`
-/// (including nested `@cordisjs/group` declarations).
-///
-/// Canonicalizes `base_dir` at most once per call using `tokio::fs::canonicalize` and validates
-/// every entry before `Mutex<IncludeInner>` is acquired.
 #[doc(hidden)]
 pub async fn prevalidate_wasm_actions_async(
     actions: &[GroupAction],
@@ -236,8 +220,6 @@ pub async fn prevalidate_wasm_actions_async(
     .await
 }
 
-/// Async off-lock pre-validation stage using an explicit host [`WasmResourceProfile`] ceiling
-/// when `wasm_loader` is `None`.
 #[doc(hidden)]
 pub async fn prevalidate_wasm_actions_async_with_profile(
     actions: &[GroupAction],
@@ -246,20 +228,10 @@ pub async fn prevalidate_wasm_actions_async_with_profile(
     wasm_profile: WasmResourceProfile,
     components: &ComponentMap,
 ) -> Result<ValidatedWasmBatch, HostError> {
-    let mut decls = Vec::new();
-    for action in actions {
-        match action {
-            GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => {
-                collect_enabled_wasm_decls(config, components, &mut decls);
-            }
-            GroupAction::Remove { .. } => {}
-        }
-    }
-
+    let decls = collect_action_wasm_decls(actions, components);
     if decls.is_empty() {
         return Ok(ValidatedWasmBatch::new());
     }
-
     let canonical_base = match base_dir {
         Some(dir) => Some(
             canonicalize_base_dir_async(dir)
@@ -278,19 +250,12 @@ pub async fn prevalidate_wasm_actions_async_with_profile(
         let path =
             resolve_confined_wasm_path_with_canonical_base_async(&name, canonical_base.as_deref())
                 .await
-                .map_err(|err| {
-                    if err.starts_with("INVALID_WASM_URL:") {
-                        HostError::new("INVALID_WASM_URL", err)
-                    } else {
-                        HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err)
-                    }
-                })?;
-        let path_for_sidecar = path.clone();
-        let base_for_sidecar = canonical_base.clone();
+                .map_err(map_wasm_path_err)?;
+        let (p, b) = (path.clone(), canonical_base.clone());
         let sidecar = tokio::task::spawn_blocking(move || {
             load_wasm_sidecar_manifest_confined(
-                &path_for_sidecar,
-                base_for_sidecar.as_deref(),
+                &p,
+                b.as_deref(),
                 DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
             )
         })
@@ -302,8 +267,15 @@ pub async fn prevalidate_wasm_actions_async_with_profile(
             )
         })?
         .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
-        let (manifest, checked_with_loader) =
-            validate_manifest_and_config(decl, &name, sidecar, wasm_loader, wasm_profile)?;
+        let manifest = resolve_decl_wasm_manifest_with_sidecar(decl, sidecar)
+            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+        let (manifest, checked_with_loader) = validate_resolved_manifest_and_config(
+            decl,
+            &name,
+            manifest,
+            wasm_loader,
+            wasm_profile,
+        )?;
         batch.insert(
             key,
             ValidatedWasmEntry {
@@ -313,16 +285,9 @@ pub async fn prevalidate_wasm_actions_async_with_profile(
             },
         );
     }
-
     Ok(batch)
 }
 
-/// Synchronous validation fallback for [`super::NativeSpecHost::apply_group_actions`].
-///
-/// Reuses any entries already present in `prevalidated` with zero syscalls; for direct callers
-/// or entries missing from `prevalidated`, canonicalizes `base_dir` at most once per call and
-/// populates the returned [`ValidatedWasmBatch`] so `spawn_inner_fiber` and initial activation
-/// still avoid redundant passes.
 #[doc(hidden)]
 pub fn validate_wasm_actions_sync(
     actions: &[GroupAction],
@@ -341,8 +306,6 @@ pub fn validate_wasm_actions_sync(
     )
 }
 
-/// Synchronous validation fallback using an explicit host [`WasmResourceProfile`] ceiling
-/// when `wasm_loader` is `None`.
 #[doc(hidden)]
 pub fn validate_wasm_actions_sync_with_profile(
     actions: &[GroupAction],
@@ -355,98 +318,42 @@ pub fn validate_wasm_actions_sync_with_profile(
     let mut batch = prevalidated.unwrap_or_default();
     let mut canonical_base: Option<PathBuf> = None;
 
-    for action in actions {
-        match action {
-            GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => {
-                validate_decl_tree_sync(
-                    config,
-                    base_dir,
-                    &mut canonical_base,
-                    wasm_loader,
-                    wasm_profile,
-                    components,
-                    &mut batch,
-                )?;
-            }
-            GroupAction::Remove { .. } => {}
+    for (name, decl) in collect_action_wasm_decls(actions, components) {
+        let key = decl_validation_key(decl);
+        if batch.get(&key).is_some() {
+            continue;
         }
-    }
-
-    Ok(batch)
-}
-
-fn validate_decl_tree_sync(
-    decl: &ConfigValue,
-    base_dir: Option<&Path>,
-    canonical_base: &mut Option<PathBuf>,
-    wasm_loader: Option<&WasmPluginLoader>,
-    wasm_profile: WasmResourceProfile,
-    components: &ComponentMap,
-    batch: &mut ValidatedWasmBatch,
-) -> Result<(), HostError> {
-    let decl = unwrap_raw(decl);
-    if is_decl_disabled(decl) {
-        return Ok(());
-    }
-
-    let name = decl_name(decl);
-    if name == GROUP_NAME {
-        for item in extract_group_items(decl) {
-            validate_decl_tree_sync(
-                &item,
-                base_dir,
-                canonical_base,
-                wasm_loader,
-                wasm_profile,
-                components,
-                batch,
-            )?;
-        }
-        return Ok(());
-    }
-
-    if !is_wasm_specifier(&name) || components.contains(&name) {
-        return Ok(());
-    }
-
-    let key = decl_validation_key(decl);
-    if batch.get(&key).is_some() {
-        return Ok(());
-    }
-
-    let resolved_base = match base_dir {
-        Some(dir) => {
-            if canonical_base.is_none() {
-                *canonical_base = Some(
-                    canonicalize_base_dir(dir)
-                        .map_err(|err| HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err))?,
-                );
+        let resolved_base = match base_dir {
+            Some(dir) => {
+                if canonical_base.is_none() {
+                    canonical_base = Some(
+                        canonicalize_base_dir(dir)
+                            .map_err(|err| HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err))?,
+                    );
+                }
+                canonical_base.as_deref()
             }
-            canonical_base.as_deref()
-        }
-        None => None,
-    };
-
-    let path =
-        resolve_confined_wasm_path_with_canonical_base(&name, resolved_base).map_err(|err| {
-            if err.starts_with("INVALID_WASM_URL:") {
-                HostError::new("INVALID_WASM_URL", err)
-            } else {
-                HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err)
-            }
-        })?;
-
-    let manifest = resolve_decl_wasm_manifest(decl, &path, resolved_base)
-        .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
-    let (manifest, checked_with_loader) =
-        validate_resolved_manifest_and_config(decl, &name, manifest, wasm_loader, wasm_profile)?;
-    batch.insert(
-        key,
-        ValidatedWasmEntry {
-            path,
+            None => None,
+        };
+        let path = resolve_confined_wasm_path_with_canonical_base(&name, resolved_base)
+            .map_err(map_wasm_path_err)?;
+        let manifest = resolve_decl_wasm_manifest(decl, &path, resolved_base)
+            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
+        let (manifest, checked_with_loader) = validate_resolved_manifest_and_config(
+            decl,
+            &name,
             manifest,
-            checked_with_loader,
-        },
-    );
-    Ok(())
+            wasm_loader,
+            wasm_profile,
+        )?;
+        batch.insert(
+            key,
+            ValidatedWasmEntry {
+                path,
+                manifest,
+                checked_with_loader,
+            },
+        );
+    }
+    Ok(batch)
 }

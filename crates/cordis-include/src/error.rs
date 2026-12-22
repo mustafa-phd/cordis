@@ -1,14 +1,13 @@
 use std::fmt;
 
+use cordis_core::integrity::IntegrityError;
+use cordis_core::{AggregateError, CoreError};
+use cordis_fs::FsError;
 use cordis_spec::HostError;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::LoadReconcileError;
-use cordis_core::integrity::IntegrityError;
-use cordis_core::{AggregateError, CoreError};
-use cordis_fs::FsError;
 
-/// Serializable category of an [`IncludeError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IncludeErrorKind {
     UnsupportedExtension,
@@ -23,7 +22,6 @@ pub enum IncludeErrorKind {
     Integrity,
 }
 
-/// Errors produced by [`crate::Include`] operations.
 #[derive(Debug)]
 pub enum IncludeError {
     UnsupportedExtension(String),
@@ -39,7 +37,6 @@ pub enum IncludeError {
 }
 
 impl IncludeError {
-    /// Returns the coarse-grained [`IncludeErrorKind`] for this error in O(1) time.
     #[must_use]
     pub const fn kind(&self) -> IncludeErrorKind {
         match self {
@@ -61,53 +58,34 @@ impl fmt::Display for IncludeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedExtension(p) => write!(f, "unsupported config file extension: {p}"),
-            Self::Fs(err) => write!(f, "fs error: {err}"),
-            Self::LoadReconcile(err) => write!(f, "config load/reconcile error: {err}"),
-            Self::Host(err) => write!(f, "host error: {err}"),
-            Self::Core(err) => write!(f, "core error: {err}"),
-            Self::Aggregate(err) => write!(f, "{err}"),
+            Self::Fs(e) => write!(f, "fs error: {e}"),
+            Self::LoadReconcile(e) => write!(f, "config load/reconcile error: {e}"),
+            Self::Host(e) => write!(f, "host error: {e}"),
+            Self::Core(e) => write!(f, "core error: {e}"),
+            Self::Aggregate(e) => write!(f, "{e}"),
             Self::NotFound(p) => write!(f, "config file not found: {p}"),
             Self::StaleWrite => write!(f, "config file changed before atomic rename"),
-            Self::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
-            Self::Integrity(err) => write!(f, "integrity error: {err}"),
+            Self::InvalidConfig(m) => write!(f, "invalid config: {m}"),
+            Self::Integrity(e) => write!(f, "integrity error: {e}"),
         }
     }
 }
 
 impl std::error::Error for IncludeError {}
 
-impl From<FsError> for IncludeError {
-    fn from(err: FsError) -> Self {
-        Self::Fs(err)
-    }
+macro_rules! impl_from_err {
+    ($($ty:ty => $var:ident),* $(,)?) => {
+        $(impl From<$ty> for IncludeError {
+            fn from(err: $ty) -> Self { Self::$var(err) }
+        })*
+    };
 }
 
-impl From<LoadReconcileError> for IncludeError {
-    fn from(err: LoadReconcileError) -> Self {
-        Self::LoadReconcile(err)
-    }
-}
-
-impl From<HostError> for IncludeError {
-    fn from(err: HostError) -> Self {
-        Self::Host(err)
-    }
-}
-
-impl From<CoreError> for IncludeError {
-    fn from(err: CoreError) -> Self {
-        Self::Core(err)
-    }
-}
-
-impl From<AggregateError> for IncludeError {
-    fn from(err: AggregateError) -> Self {
-        Self::Aggregate(err)
-    }
-}
-
-impl From<IntegrityError> for IncludeError {
-    fn from(err: IntegrityError) -> Self {
-        Self::Integrity(err)
-    }
-}
+impl_from_err!(
+    FsError => Fs,
+    LoadReconcileError => LoadReconcile,
+    HostError => Host,
+    CoreError => Core,
+    AggregateError => Aggregate,
+    IntegrityError => Integrity,
+);
