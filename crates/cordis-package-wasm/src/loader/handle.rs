@@ -501,12 +501,27 @@ impl WasmPluginHandle {
         match result {
             Ok(guest_result) => {
                 self.return_instance(live);
-                guest_result.map_err(|msg| {
+                let html = guest_result.map_err(|msg| {
                     WasmHostError::GuestError(msg).with_context(
                         WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
                             .with_event(event_name),
                     )
-                })
+                })?;
+                let max_bytes = self.pool.factory.limits.max_payload_bytes;
+                if html.len() > max_bytes {
+                    return Err(WasmHostError::PayloadTooLarge {
+                        actual_bytes: html.len(),
+                        max_bytes,
+                    }
+                    .with_context(
+                        WasmErrorContext::new(
+                            self.plugin_name.as_ref(),
+                            WasmLifecycleStage::Decode,
+                        )
+                        .with_event(event_name),
+                    ));
+                }
+                Ok(html)
             }
             Err(err) => {
                 let stderr_excerpt = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();

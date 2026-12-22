@@ -436,6 +436,188 @@ async fn v0_2_0_direct_embedder_into_component_with_manifest_enforces_manifest_c
     ok_fiber.dispose().await.unwrap();
 }
 
+const ZERO_CAP_V2_WAT: &str = r#"
+(component
+  (type $header' (record (field "name" string) (field "value" string)))
+  (export $header "header" (type $header'))
+  (type $key-value' (record (field "key" string) (field "value" string)))
+  (export $key-value "key-value" (type $key-value'))
+  (type $config-field' (record (field "key" string) (field "node" u32)))
+  (export $config-field "config-field" (type $config-field'))
+  (type $config-value' (variant
+    (case "null-val")
+    (case "bool-val" bool)
+    (case "int-val" s64)
+    (case "float-val" f64)
+    (case "string-val" string)
+    (case "array-val" (list u32))
+    (case "object-val" (list $config-field))
+  ))
+  (export $config-value "config-value" (type $config-value'))
+  (type $config-entry' (record (field "key" string) (field "value" $config-value) (field "nodes" (list $config-value))))
+  (export $config-entry "config-entry" (type $config-entry'))
+  (type $http-request-envelope' (record
+    (field "method" string)
+    (field "url" string)
+    (field "path" string)
+    (field "query" (list $key-value))
+    (field "headers" (list $header))
+    (field "params" (list $key-value))
+    (field "body" (list u8))
+  ))
+  (export $http-request-envelope "http-request-envelope" (type $http-request-envelope'))
+  (type $http-response-envelope' (record
+    (field "status" u16)
+    (field "status-text" string)
+    (field "headers" (list $header))
+    (field "body" (list u8))
+  ))
+  (export $http-response-envelope "http-response-envelope" (type $http-response-envelope'))
+  (type $watch-event-kind' (enum "create" "modify" "remove" "any" "create-dir" "remove-dir"))
+  (export $watch-event-kind "watch-event-kind" (type $watch-event-kind'))
+  (type $watch-event' (record (field "path" string) (field "kind" $watch-event-kind)))
+  (export $watch-event "watch-event" (type $watch-event'))
+  (type $page-info' (record (field "path" string) (field "title" string)))
+  (export $page-info "page-info" (type $page-info'))
+  (type $meta-element' (record (field "name" string) (field "content" string)))
+  (export $meta-element "meta-element" (type $meta-element'))
+  (type $link-element' (record (field "rel" string) (field "href" string)))
+  (export $link-element "link-element" (type $link-element'))
+  (type $head-element' (variant
+    (case "meta" $meta-element)
+    (case "link" $link-element)
+    (case "style" string)
+  ))
+  (export $head-element "head-element" (type $head-element'))
+
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (data (i32.const 512) "abcd")
+
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-http-request") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store16 (i32.const 260) (i32.const 200))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.store (i32.const 268) (i32.const 0))
+      (i32.store (i32.const 272) (i32.const 0))
+      (i32.store (i32.const 276) (i32.const 0))
+      (i32.store (i32.const 280) (i32.const 0))
+      (i32.store (i32.const 284) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-fs-watch") (param i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    ;; Returns empty list when event-name length is 0, else 1 Style("abcd") element (4 bytes).
+    (func (export "on-ssr-head") (param $ev_ptr i32) (param $ev_len i32) (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (if (i32.eqz (local.get $ev_len))
+        (then
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+        )
+        (else
+          ;; Variant head-element::style("abcd") at offset 320 (tag=2, ptr=512, len=4).
+          (i32.store8 (i32.const 320) (i32.const 2))
+          (i32.store (i32.const 324) (i32.const 512))
+          (i32.store (i32.const 328) (i32.const 4))
+          (i32.store (i32.const 260) (i32.const 320))
+          (i32.store (i32.const 264) (i32.const 1))
+        )
+      )
+      (i32.const 256)
+    )
+    ;; Returns empty string when event-name length is 0, else "abcd" (4 bytes).
+    (func (export "on-ssr-slot") (param $ev_ptr i32) (param $ev_len i32) (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (if (i32.eqz (local.get $ev_len))
+        (then
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+        )
+        (else
+          (i32.store (i32.const 260) (i32.const 512))
+          (i32.store (i32.const 264) (i32.const 4))
+        )
+      )
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list $config-entry)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_http_request (param "event-name" string) (param "request" $http-request-envelope) (result (result $http-response-envelope (error string)))
+    (canon lift (core func $impl_inst "on-http-request") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_fs_watch (param "event-name" string) (param "event" $watch-event) (result (result (error string)))
+    (canon lift (core func $impl_inst "on-fs-watch") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_ssr_head (param "event-name" string) (param "page" $page-info) (result (result (list $head-element) (error string)))
+    (canon lift (core func $impl_inst "on-ssr-head") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_ssr_slot (param "event-name" string) (param "slot-name" string) (param "props" (list $config-entry)) (result (result string (error string)))
+    (canon lift (core func $impl_inst "on-ssr-slot") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "on-http-request" (func $lifted_on_http_request))
+    (export "on-fs-watch" (func $lifted_on_fs_watch))
+    (export "on-ssr-head" (func $lifted_on_ssr_head))
+    (export "on-ssr-slot" (func $lifted_on_ssr_slot))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
+)
+"#;
+
 #[tokio::test]
 async fn v0_2_0_ssr_head_enforces_max_bytes_bounds() {
     use cordis_package_wasm::{SsrHeadElement, WasmHostError, WasmLifecycleStage};
@@ -570,179 +752,7 @@ async fn v0_2_0_ssr_head_enforces_max_bytes_bounds() {
 
     // 3. max_bytes == 0 still returns Ok(Vec::new()) for an empty list, but fails fast on non-empty.
     // Use a minimal schema-less v0.2.0 WAT component so instantiation succeeds with max_payload_bytes == 0.
-    let zero_wat = r#"
-(component
-  (type $header' (record (field "name" string) (field "value" string)))
-  (export $header "header" (type $header'))
-  (type $key-value' (record (field "key" string) (field "value" string)))
-  (export $key-value "key-value" (type $key-value'))
-  (type $config-field' (record (field "key" string) (field "node" u32)))
-  (export $config-field "config-field" (type $config-field'))
-  (type $config-value' (variant
-    (case "null-val")
-    (case "bool-val" bool)
-    (case "int-val" s64)
-    (case "float-val" f64)
-    (case "string-val" string)
-    (case "array-val" (list u32))
-    (case "object-val" (list $config-field))
-  ))
-  (export $config-value "config-value" (type $config-value'))
-  (type $config-entry' (record (field "key" string) (field "value" $config-value) (field "nodes" (list $config-value))))
-  (export $config-entry "config-entry" (type $config-entry'))
-  (type $http-request-envelope' (record
-    (field "method" string)
-    (field "url" string)
-    (field "path" string)
-    (field "query" (list $key-value))
-    (field "headers" (list $header))
-    (field "params" (list $key-value))
-    (field "body" (list u8))
-  ))
-  (export $http-request-envelope "http-request-envelope" (type $http-request-envelope'))
-  (type $http-response-envelope' (record
-    (field "status" u16)
-    (field "status-text" string)
-    (field "headers" (list $header))
-    (field "body" (list u8))
-  ))
-  (export $http-response-envelope "http-response-envelope" (type $http-response-envelope'))
-  (type $watch-event-kind' (enum "create" "modify" "remove" "any" "create-dir" "remove-dir"))
-  (export $watch-event-kind "watch-event-kind" (type $watch-event-kind'))
-  (type $watch-event' (record (field "path" string) (field "kind" $watch-event-kind)))
-  (export $watch-event "watch-event" (type $watch-event'))
-  (type $page-info' (record (field "path" string) (field "title" string)))
-  (export $page-info "page-info" (type $page-info'))
-  (type $meta-element' (record (field "name" string) (field "content" string)))
-  (export $meta-element "meta-element" (type $meta-element'))
-  (type $link-element' (record (field "rel" string) (field "href" string)))
-  (export $link-element "link-element" (type $link-element'))
-  (type $head-element' (variant
-    (case "meta" $meta-element)
-    (case "link" $link-element)
-    (case "style" string)
-  ))
-  (export $head-element "head-element" (type $head-element'))
-
-  (core module $mem_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-      (local $ptr i32)
-      (local $mask i32)
-      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-      (local.get $ptr)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-
-  (core module $impl_mod
-    (import "env" "memory" (memory 1))
-    (data (i32.const 512) "abcd")
-
-    (func (export "init") (param i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-http-request") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store16 (i32.const 260) (i32.const 200))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.store (i32.const 268) (i32.const 0))
-      (i32.store (i32.const 272) (i32.const 0))
-      (i32.store (i32.const 276) (i32.const 0))
-      (i32.store (i32.const 280) (i32.const 0))
-      (i32.store (i32.const 284) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-fs-watch") (param i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    ;; Returns empty list when event-name length is 0, else 1 Style("abcd") element (4 bytes).
-    (func (export "on-ssr-head") (param $ev_ptr i32) (param $ev_len i32) (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (if (i32.eqz (local.get $ev_len))
-        (then
-          (i32.store (i32.const 260) (i32.const 0))
-          (i32.store (i32.const 264) (i32.const 0))
-        )
-        (else
-          ;; Variant head-element::style("abcd") at offset 320 (tag=2, ptr=512, len=4).
-          (i32.store8 (i32.const 320) (i32.const 2))
-          (i32.store (i32.const 324) (i32.const 512))
-          (i32.store (i32.const 328) (i32.const 4))
-          (i32.store (i32.const 260) (i32.const 320))
-          (i32.store (i32.const 264) (i32.const 1))
-        )
-      )
-      (i32.const 256)
-    )
-    (func (export "on-ssr-slot") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "dispose") (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance
-      (export "memory" (memory $memory))
-    ))
-  ))
-
-  (func $lifted_init (param "config" (list $config-entry)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_http_request (param "event-name" string) (param "request" $http-request-envelope) (result (result $http-response-envelope (error string)))
-    (canon lift (core func $impl_inst "on-http-request") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_fs_watch (param "event-name" string) (param "event" $watch-event) (result (result (error string)))
-    (canon lift (core func $impl_inst "on-fs-watch") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_ssr_head (param "event-name" string) (param "page" $page-info) (result (result (list $head-element) (error string)))
-    (canon lift (core func $impl_inst "on-ssr-head") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_ssr_slot (param "event-name" string) (param "slot-name" string) (param "props" (list $config-entry)) (result (result string (error string)))
-    (canon lift (core func $impl_inst "on-ssr-slot") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-
-  (instance $lifecycle_inst
-    (export "init" (func $lifted_init))
-    (export "on-event" (func $lifted_on_event))
-    (export "on-http-request" (func $lifted_on_http_request))
-    (export "on-fs-watch" (func $lifted_on_fs_watch))
-    (export "on-ssr-head" (func $lifted_on_ssr_head))
-    (export "on-ssr-slot" (func $lifted_on_ssr_slot))
-    (export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
-)
-"#;
-    let zero_wasm = wat::parse_str(zero_wat).expect("valid v0.2.0 WAT");
+    let zero_wasm = wat::parse_str(ZERO_CAP_V2_WAT).expect("valid v0.2.0 WAT");
     let zero_loader = WasmPluginLoader::new(WasmResourceLimits {
         max_payload_bytes: 0,
         ..WasmResourceLimits::default()
@@ -859,6 +869,259 @@ async fn v0_2_0_ssr_bridge_collect_head_elements_mixed_valid_and_oversized() {
                 content: "ok3".to_owned(),
             },
         ]
+    );
+
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn v0_2_0_ssr_slot_enforces_max_payload_bytes_bounds() {
+    use cordis_package_wasm::{WasmHostError, WasmLifecycleStage};
+
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+
+    let ctx = Context::new();
+
+    // 1. Exact boundary (48 bytes == max_payload_bytes) accepted; oversized (256 bytes > 48) rejected.
+    let exact_loader = WasmPluginLoader::new(WasmResourceLimits {
+        max_payload_bytes: 48,
+        ..WasmResourceLimits::default()
+    })
+    .expect("exact loader")
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let exact_compiled = exact_loader.compile_file(&v2_path).expect("compile v2");
+    assert_eq!(exact_compiled.abi_version(), WasmPluginAbiVersion::V0_2_0);
+
+    let exact_obs = WasmPluginObserver::new();
+    let exact_comp = exact_loader.into_component_with_observer(
+        exact_compiled,
+        Inject::empty(),
+        Some(exact_obs.clone()),
+    );
+    let exact_fiber = ctx
+        .components()
+        .use_component_with(
+            exact_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(exact_fiber.settle().await, FiberSnapshot::Active);
+    let exact_handle = exact_obs.latest_handle().expect("exact v2 handle");
+
+    let accepted = exact_handle
+        .call_ssr_slot("ssr:v2_slot_exact", "sidebar", &[])
+        .await
+        .expect("boundary-sized slot payload equal to max_payload_bytes must be accepted");
+    assert_eq!(accepted.len(), 48);
+    assert_eq!(accepted, "<b>exact-v2-slot-payload-0123456789abcdef012</b>");
+
+    let oversized_err = exact_handle
+        .call_ssr_slot("ssr:v2_slot_oversized", "sidebar", &[])
+        .await
+        .expect_err("oversized slot payload must be rejected");
+    let oversized_display = oversized_err.to_string();
+    assert!(
+        oversized_display.contains("256 bytes") && oversized_display.contains("48 bytes"),
+        "expected byte counts in Display output, got: {oversized_display}"
+    );
+    match oversized_err {
+        WasmHostError::Plugin { context, source } => {
+            assert_eq!(context.stage, WasmLifecycleStage::Decode);
+            assert_eq!(context.event_name.as_deref(), Some("ssr:v2_slot_oversized"));
+            assert!(
+                matches!(
+                    source.as_ref(),
+                    WasmHostError::PayloadTooLarge {
+                        actual_bytes: 256,
+                        max_bytes: 48
+                    }
+                ),
+                "expected PayloadTooLarge(256, 48), got: {source:?}"
+            );
+        }
+        other => panic!("expected contextualized PayloadTooLarge, got: {other:?}"),
+    }
+
+    // Instance remains healthy and reusable after rejecting an oversized slot response.
+    let reused = exact_handle
+        .call_ssr_slot("ssr:v2_slot_exact", "sidebar", &[])
+        .await
+        .expect("in-budget slot call after oversized rejection must succeed");
+    assert_eq!(reused, "<b>exact-v2-slot-payload-0123456789abcdef012</b>");
+    exact_fiber.dispose().await.unwrap();
+
+    // 2. One byte under boundary (48 > 47) rejected with PayloadTooLarge at Decode stage.
+    let tight_loader = WasmPluginLoader::new(WasmResourceLimits {
+        max_payload_bytes: 47,
+        ..WasmResourceLimits::default()
+    })
+    .expect("tight loader")
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let tight_compiled = tight_loader.compile_file(&v2_path).expect("compile v2");
+    let tight_obs = WasmPluginObserver::new();
+    let tight_comp = tight_loader.into_component_with_observer(
+        tight_compiled,
+        Inject::empty(),
+        Some(tight_obs.clone()),
+    );
+    let tight_fiber = ctx
+        .components()
+        .use_component_with(
+            tight_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(tight_fiber.settle().await, FiberSnapshot::Active);
+    let tight_handle = tight_obs.latest_handle().expect("tight v2 handle");
+
+    let tight_err = tight_handle
+        .call_ssr_slot("ssr:v2_slot_exact", "sidebar", &[])
+        .await
+        .expect_err("48-byte slot payload must exceed 47-byte limit");
+    match tight_err {
+        WasmHostError::Plugin { context, source } => {
+            assert_eq!(context.stage, WasmLifecycleStage::Decode);
+            assert_eq!(context.event_name.as_deref(), Some("ssr:v2_slot_exact"));
+            assert!(
+                matches!(
+                    source.as_ref(),
+                    WasmHostError::PayloadTooLarge {
+                        actual_bytes: 48,
+                        max_bytes: 47
+                    }
+                ),
+                "expected PayloadTooLarge(48, 47), got: {source:?}"
+            );
+        }
+        other => panic!("expected contextualized PayloadTooLarge, got: {other:?}"),
+    }
+    tight_fiber.dispose().await.unwrap();
+
+    // 3. max_payload_bytes == 0 accepts empty string but rejects non-empty slot response.
+    let zero_wasm = wat::parse_str(ZERO_CAP_V2_WAT).expect("valid v0.2.0 WAT");
+    let zero_loader = WasmPluginLoader::new(WasmResourceLimits {
+        max_payload_bytes: 0,
+        ..WasmResourceLimits::default()
+    })
+    .expect("zero loader")
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let zero_compiled = zero_loader
+        .compile_bytes_async("v2-zero-slot-cap", zero_wasm)
+        .await
+        .expect("compile zero-cap v2");
+    assert_eq!(zero_compiled.abi_version(), WasmPluginAbiVersion::V0_2_0);
+    let zero_obs = WasmPluginObserver::new();
+    let zero_comp = zero_loader.into_component_with_observer(
+        zero_compiled,
+        Inject::empty(),
+        Some(zero_obs.clone()),
+    );
+    let zero_fiber = ctx
+        .components()
+        .use_component_with(
+            zero_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(zero_fiber.settle().await, FiberSnapshot::Active);
+    let zero_handle = zero_obs.latest_handle().expect("zero v2 handle");
+
+    let empty = zero_handle
+        .call_ssr_slot("", "sidebar", &[])
+        .await
+        .expect("empty slot string must succeed when max_payload_bytes == 0");
+    assert!(empty.is_empty());
+
+    let zero_err = zero_handle
+        .call_ssr_slot("ssr:v2_slot_nonempty", "sidebar", &[])
+        .await
+        .expect_err("non-empty slot string must fail when max_payload_bytes == 0");
+    match zero_err {
+        WasmHostError::Plugin { context, source } => {
+            assert_eq!(context.stage, WasmLifecycleStage::Decode);
+            assert_eq!(context.event_name.as_deref(), Some("ssr:v2_slot_nonempty"));
+            assert!(
+                matches!(
+                    source.as_ref(),
+                    WasmHostError::PayloadTooLarge {
+                        actual_bytes: 4,
+                        max_bytes: 0
+                    }
+                ),
+                "expected PayloadTooLarge(4, 0), got: {source:?}"
+            );
+        }
+        other => panic!("expected contextualized PayloadTooLarge, got: {other:?}"),
+    }
+    zero_fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "ssr-bridge")]
+#[tokio::test]
+async fn v0_2_0_ssr_bridge_render_slot_enforces_max_payload_bytes() {
+    use cordis_package_wasm::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
+
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+
+    let loader = WasmPluginLoader::new(WasmResourceLimits {
+        max_payload_bytes: 48,
+        ..WasmResourceLimits::default()
+    })
+    .expect("loader")
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_file(&v2_path).expect("compile v2");
+    assert_eq!(compiled.abi_version(), WasmPluginAbiVersion::V0_2_0);
+
+    let ctx = Context::new();
+    let ssr_bridge = SsrBridge::new();
+    ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(ssr_bridge.clone())))
+        .unwrap();
+
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(
+        compiled,
+        Inject::from([SERVICE_SSR]),
+        Some(observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().expect("v2 ssr handle");
+
+    handle
+        .call_event("cmd:ssr_register_bounded_slot_providers", Vec::new())
+        .await
+        .expect("register bounded v2 slot providers");
+
+    let rendered_ok = ssr_bridge
+        .render_slot_with_props("slot_ok", &[])
+        .await
+        .expect("in-budget v2 slot must render");
+    assert_eq!(
+        rendered_ok,
+        "&lt;b&gt;exact-v2-slot-payload-0123456789abcdef012&lt;/b&gt;"
+    );
+
+    let rendered_err = ssr_bridge
+        .render_slot_with_props("slot_big", &[])
+        .await
+        .expect_err("oversized v2 slot must be rejected by max_payload_bytes");
+    assert!(
+        rendered_err.contains("256 bytes") && rendered_err.contains("48 bytes"),
+        "expected PayloadTooLarge details from SsrBridge, got: {rendered_err}"
     );
 
     fiber.dispose().await.unwrap();
