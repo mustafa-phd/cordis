@@ -1,6 +1,6 @@
 use cordis_core::{
     AbortController, AsyncCascadeMode, CascadeMode, CascadeOptions, Component, Context, CoreError,
-    EffectOutput, EventKey, EventOptions,
+    CoreErrorKind, EffectOutput, EventKey, EventOptions,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,7 @@ fn pre_aborted_sync_cascade_skips_all_listeners_and_inner() {
     controller.abort();
     assert!(controller.is_aborted());
 
-    // 1. Even with zero listeners, pre-aborted cascade returns CoreError::Aborted.
+    // 1. Even with zero listeners, pre-aborted cascade returns CoreError::aborted().
     let inner_ran = Arc::new(AtomicBool::new(false));
     let inner_flag = Arc::clone(&inner_ran);
     let err = root
@@ -42,7 +42,7 @@ fn pre_aborted_sync_cascade_skips_all_listeners_and_inner() {
             },
         )
         .unwrap_err();
-    assert_eq!(err, CoreError::Aborted);
+    assert_eq!(err, CoreError::aborted());
     assert!(!inner_ran.load(Ordering::SeqCst));
 
     // 2. With registered listeners, neither listeners nor inner run.
@@ -71,7 +71,7 @@ fn pre_aborted_sync_cascade_skips_all_listeners_and_inner() {
             },
         )
         .unwrap_err();
-    assert_eq!(err, CoreError::Aborted);
+    assert_eq!(err, CoreError::aborted());
     assert!(!listener_ran.load(Ordering::SeqCst));
     assert!(!inner_ran.load(Ordering::SeqCst));
 }
@@ -112,7 +112,7 @@ async fn pre_aborted_async_cascade_skips_all_listeners_and_inner() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err, CoreError::Aborted);
+    assert_eq!(err, CoreError::aborted());
     assert!(!listener_ran.load(Ordering::SeqCst));
     assert!(!inner_ran.load(Ordering::SeqCst));
 }
@@ -163,7 +163,7 @@ fn mid_chain_sync_abort_stops_downstream_listener_and_inner() {
         )
         .unwrap_err();
 
-    assert_eq!(err, CoreError::Aborted);
+    assert_eq!(err, CoreError::aborted());
     assert!(!l2_ran.load(Ordering::SeqCst));
     assert!(!inner_ran.load(Ordering::SeqCst));
 }
@@ -220,7 +220,7 @@ async fn mid_chain_async_abort_stops_downstream_listener_and_inner() {
         .await
         .unwrap_err();
 
-    assert_eq!(err, CoreError::Aborted);
+    assert_eq!(err, CoreError::aborted());
     assert!(!l2_ran.load(Ordering::SeqCst));
     assert!(!inner_ran.load(Ordering::SeqCst));
 }
@@ -269,7 +269,7 @@ async fn fiber_signal_cancels_cascade_when_fiber_disposes() {
         .await
         .unwrap_err();
 
-    assert_eq!(err, CoreError::Aborted);
+    assert_eq!(err, CoreError::aborted());
     assert!(!inner_ran.load(Ordering::SeqCst));
 }
 
@@ -410,7 +410,7 @@ async fn mixed_legacy_and_signal_aware_chains_compose_with_panic_and_duplicate_n
             Ok(vec![])
         })
         .unwrap_err();
-    assert!(matches!(p_err, CoreError::Panic(ref m) if m.contains("signal sync boom")));
+    assert!(matches!(p_err.kind(), CoreErrorKind::Panic(m) if m.contains("signal sync boom")));
 
     let _p_async = root3
         .events()
@@ -428,5 +428,5 @@ async fn mixed_legacy_and_signal_aware_chains_compose_with_panic_and_duplicate_n
         )
         .await
         .unwrap_err();
-    assert!(matches!(pa_err, CoreError::Panic(ref m) if m.contains("signal async boom")));
+    assert!(matches!(pa_err.kind(), CoreErrorKind::Panic(m) if m.contains("signal async boom")));
 }

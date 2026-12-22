@@ -4,7 +4,7 @@ use crate::component::{
     ComponentRuntime, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent, StatusChange, StatusEvent,
 };
 use crate::context::{Context, RealmId, RootState};
-use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError};
+use crate::error::{CoreError, CoreErrorKind, FiberError, FiberErrorCode, UpdateSupersededError};
 use crate::events::{AsyncCascadeMode, EventBus, EventEmitter, EventKey, EventOptions};
 use crate::lock::{lock, read, write};
 use crate::service::ServiceImpl;
@@ -574,7 +574,7 @@ impl Fiber {
         fn timeout_err(&self, phase: &str, d: Duration) -> CoreError => FiberError::timeout_with_details(Some(self.name()), phase, u64::try_from(d.as_millis()).unwrap_or(u64::MAX), None).into();
         fn resolved_timeout(&self, is_apply: bool) -> (Option<Duration>, Option<SleepFn>) => { let cfg = read(&self.inner.root.timeouts); (if is_apply { self.inner.options.apply_timeout.or(cfg.apply_timeout) } else { self.inner.options.dispose_timeout.or(cfg.dispose_timeout) }, self.inner.options.sleep.clone().or_else(|| cfg.sleep.clone())) };
         fn wake_settle(&self) => { for w in std::mem::take(&mut write(&self.inner.data).settle_waiters) { w.wake(); } self.inner.root.scheduler.wake_all(); };
-        fn annotate_err(&self, err: CoreError) -> CoreError => match err { CoreError::Custom(m) if !m.contains(" (at ") => CoreError::Custom(format!("{m} (at {})", self.name())), other => other };
+        fn annotate_err(&self, err: CoreError) -> CoreError => match err.kind() { CoreErrorKind::Custom(m) if !m.contains(" (at ") => CoreError::custom(format!("{m} (at {})", self.name())), _ => err };
         pub fn assert_running_generation(&self, generation: u64) -> Result<(), FiberError> => { let d = read(&self.inner.data); if d.disposed { Err(FiberError::new(FiberErrorCode::Disposed)) } else if !d.is_running() { Err(FiberError::new(FiberErrorCode::NotRunning)) } else if !self.is_root() && d.generation != generation { Err(FiberError::stale_context(d.generation, generation)) } else { Ok(()) } };
         pub fn snapshot(&self) -> FiberSnapshot => { let (state, reason) = { let d = read(&self.inner.data); (d.state, d.failure.as_ref().map(ToString::to_string)) }; match state { FiberState::Pending => FiberSnapshot::Pending { missing: self.missing_required() }, FiberState::Loading => FiberSnapshot::Loading, FiberState::Active => FiberSnapshot::Active, FiberState::Failed => FiberSnapshot::Failed { reason: reason.unwrap_or_else(|| "fiber failed".to_owned()) }, FiberState::Disposed => FiberSnapshot::Disposed, FiberState::Unloading => FiberSnapshot::Unloading, FiberState::Updating => FiberSnapshot::Updating } };
         fn set_state(&self, new_state: FiberState) => { let old_state = { let mut d = write(&self.inner.data); if d.state == new_state { return; } std::mem::replace(&mut d.state, new_state) }; let _ = self.inner.root.components.events_for(&self.ctx()).emit::<StatusEvent>(&StatusChange { fiber: self.clone(), old_state }); };
@@ -1018,8 +1018,8 @@ impl Fiber {
             FiberSnapshot::Failed { reason } => Err(read(&self.inner.data)
                 .failure
                 .clone()
-                .unwrap_or(CoreError::Custom(reason))),
-            FiberSnapshot::Pending { missing } => Err(CoreError::Fiber(
+                .unwrap_or_else(|| CoreError::custom(reason))),
+            FiberSnapshot::Pending { missing } => Err(CoreError::from(
                 match crate::diagnostics::collect_pending_diagnostic(
                     &self.inner.root.components,
                     self,

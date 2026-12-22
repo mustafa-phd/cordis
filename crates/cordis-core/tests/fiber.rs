@@ -1,6 +1,6 @@
 use cordis_core::{
-    AccessErrorKind, Component, Context, CoreError, EffectOutput, FiberErrorCode, FiberSnapshot,
-    FiberState, Inject, Service,
+    AccessErrorKind, Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberErrorCode,
+    FiberSnapshot, FiberState, Inject, Service,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,8 +44,8 @@ async fn fiber_lifecycle_states_and_transitions() {
 
     // Awaiting a pending fiber returns FiberError(Pending) with missing services.
     let err = fiber.await_active().await.unwrap_err();
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::Pending);
             assert_eq!(fe.missing, Some(vec!["foo".to_owned()]));
         }
@@ -78,8 +78,8 @@ async fn fiber_lifecycle_states_and_transitions() {
 
     // Restarting or awaiting a disposed fiber returns FiberError(Disposed).
     assert_eq!(fiber.restart().unwrap_err().code, FiberErrorCode::Disposed);
-    match fiber.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Disposed),
+    match fiber.await_active().await.unwrap_err().kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Disposed),
         other => panic!("expected Disposed FiberError, got {other:?}"),
     }
     assert!(!fiber.is_running());

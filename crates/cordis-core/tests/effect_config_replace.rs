@@ -1,6 +1,6 @@
 use cordis_core::{
-    AccessErrorKind, Component, Context, CoreError, EffectOutput, FiberErrorCode, FiberOptions,
-    FiberSnapshot, RealmId, UpdateSupersededError, ValidationError, ValidationIssue,
+    AccessErrorKind, Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberErrorCode,
+    FiberOptions, FiberSnapshot, RealmId, UpdateSupersededError, ValidationError, ValidationIssue,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -177,7 +177,7 @@ async fn config_validation_in_place_update_and_update_superseded_error() {
                 .downcast_ref::<i32>()
                 .ok_or_else(|| ValidationError::new(vec![ValidationIssue::new("expected i32")]))?;
             if val < 0 {
-                return Err(CoreError::Validation(ValidationError::new(vec![
+                return Err(CoreError::from(ValidationError::new(vec![
                     ValidationIssue::with_path("must be non-negative", vec!["value".to_owned()]),
                 ])));
             }
@@ -198,7 +198,7 @@ async fn config_validation_in_place_update_and_update_superseded_error() {
 
     // Invalid update rejects with ValidationError
     let err = fiber.update(Arc::new(-5i32)).await.unwrap_err();
-    assert!(matches!(err, CoreError::Validation(_)));
+    assert!(matches!(err.kind(), CoreErrorKind::Validation(_)));
 
     // Concurrent updates: slow update(10) is superseded by fast update(20)!
     let slow = fiber.update(Arc::new(10i32));
@@ -207,10 +207,7 @@ async fn config_validation_in_place_update_and_update_superseded_error() {
     fiber.await_active().await.unwrap();
     gate.notify_one();
     let slow_err = slow.await.unwrap_err();
-    assert_eq!(
-        slow_err,
-        CoreError::UpdateSuperseded(UpdateSupersededError::new())
-    );
+    assert_eq!(slow_err, CoreError::from(UpdateSupersededError::new()));
     // Applied in place without restarting!
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(*applied.lock().unwrap(), vec![1, 20]);
@@ -305,7 +302,7 @@ fn postcard_binary_serde_round_trip_for_core_metadata_types() {
     let decoded: RealmId = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, realm);
 
-    let superseded = CoreError::UpdateSuperseded(UpdateSupersededError::new());
+    let superseded = CoreError::from(UpdateSupersededError::new());
     let bytes = postcard::to_allocvec(&superseded).unwrap();
     let decoded: CoreError = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, superseded);

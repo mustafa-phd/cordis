@@ -614,7 +614,10 @@ async fn pending_updates_middle_rejection_with_later_valid_supersedes_earlier() 
 
     gate_30.notify_one();
     f30.await.unwrap();
-    assert!(matches!(f10.await, Err(CoreError::UpdateSuperseded(_))));
+    assert!(matches!(
+        f10.await.unwrap_err().kind(),
+        cordis_core::CoreErrorKind::UpdateSuperseded(_)
+    ));
 
     fiber.await_active().await.unwrap();
     assert_eq!(*applied.lock().unwrap(), vec![1, 30]);

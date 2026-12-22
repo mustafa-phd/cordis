@@ -1,6 +1,6 @@
 use cordis_core::{
-    Component, Context, CoreError, EffectOutput, EventKey, EventOptions, FiberErrorCode,
-    FiberOptions, FiberState, Service, SyncMode,
+    Component, Context, CoreError, CoreErrorKind, EffectOutput, EventKey, EventOptions,
+    FiberErrorCode, FiberOptions, FiberState, Service, SyncMode,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,8 +30,8 @@ async fn service_handle_rejects_dispose_sync_and_recovers_with_dispose_await() {
     let err = handle
         .dispose_sync()
         .expect_err("service handle must reject dispose_sync");
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
         other => panic!("expected Fiber(AsyncDisposalRequired), got {other:?}"),
     }
 
@@ -112,8 +112,8 @@ async fn nested_async_disposer_rejects_dispose_sync_without_running_siblings_and
     let err = composite
         .dispose_sync()
         .expect_err("composite containing async child must reject dispose_sync");
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
         other => panic!("expected Fiber(AsyncDisposalRequired), got {other:?}"),
     }
 

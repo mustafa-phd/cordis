@@ -55,8 +55,8 @@ pub use diagnostics::{
     format_pending_details, format_utc,
 };
 pub use error::{
-    AccessError, AccessErrorKind, AggregateError, CoreError, FiberError, FiberErrorCode,
-    UpdateSupersededError, ValidationError, ValidationIssue,
+    AccessError, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError,
+    FiberErrorCode, UpdateSupersededError, ValidationError, ValidationIssue,
 };
 pub use events::{
     AsyncCascadeMode, AsyncMode, CascadeMode, CascadeOptions, EventEmitter, EventKey, EventMode,

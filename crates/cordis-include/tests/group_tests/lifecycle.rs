@@ -335,8 +335,8 @@ async fn disposed_group_rejects_reconcile_and_apply_actions_before_spawning() {
         .reconcile(vec![make_decl("a", "comp", 1)])
         .unwrap_err();
     assert!(matches!(
-        err,
-        CoreError::Fiber(ref fe) if fe.code == FiberErrorCode::Disposed
+        err.kind(),
+        cordis_core::CoreErrorKind::Fiber(fe) if fe.code == FiberErrorCode::Disposed
     ));
 
     let err = group
@@ -346,8 +346,8 @@ async fn disposed_group_rejects_reconcile_and_apply_actions_before_spawning() {
         }])
         .unwrap_err();
     assert!(matches!(
-        err,
-        CoreError::Fiber(ref fe) if fe.code == FiberErrorCode::Disposed
+        err.kind(),
+        cordis_core::CoreErrorKind::Fiber(fe) if fe.code == FiberErrorCode::Disposed
     ));
 
     assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);

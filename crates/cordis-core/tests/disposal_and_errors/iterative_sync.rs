@@ -1,4 +1,4 @@
-use cordis_core::{Context, CoreError, EffectOutput, FiberErrorCode};
+use cordis_core::{Context, CoreError, CoreErrorKind, EffectOutput, FiberErrorCode};
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -308,8 +308,8 @@ async fn dispose_sync_deep_tree_with_pre_disposed_async_child_succeeds() {
     let err = current
         .dispose_sync()
         .expect_err("deep live async child must reject dispose_sync");
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
         other => panic!("expected Fiber(AsyncDisposalRequired), got {other:?}"),
     }
     assert!(order.lock().unwrap().is_empty());

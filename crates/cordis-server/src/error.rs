@@ -235,9 +235,9 @@ impl From<ValidationError> for ServerError {
 }
 impl From<CoreError> for ServerError {
     fn from(v: CoreError) -> Self {
-        match v {
-            CoreError::Validation(err) => Self::Validation(err),
-            other => Self::Core(other),
+        match v.into_kind() {
+            cordis_core::CoreErrorKind::Validation(err) => Self::Validation(err),
+            other => Self::Core(other.into()),
         }
     }
 }

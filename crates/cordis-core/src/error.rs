@@ -129,10 +129,9 @@ impl FiberError {
             }
             _ => format!("fiber {phase} timed out after {timeout_ms}ms"),
         };
-        let message = match missing.as_deref() {
-            Some(deps) => format!("{base}: missing {}", deps.join(", ")),
-            None => base,
-        };
+        let message = missing.as_deref().map_or(base.clone(), |d| {
+            format!("{base}: missing {}", d.join(", "))
+        });
         Self {
             missing,
             component,
@@ -284,7 +283,7 @@ impl fmt::Display for AggregateError {
 impl std::error::Error for AggregateError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CoreError {
+pub enum CoreErrorKind {
     Fiber(FiberError),
     UpdateSuperseded(UpdateSupersededError),
     Validation(ValidationError),
@@ -294,35 +293,44 @@ pub enum CoreError {
     Panic(String),
     Custom(String),
 }
+impl fmt::Display for CoreErrorKind {
+    methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self { Self::Fiber(e) => e.fmt(f), Self::UpdateSuperseded(e) => e.fmt(f), Self::Validation(e) => e.fmt(f), Self::Access(e) => e.fmt(f), Self::Aggregate(e) => e.fmt(f), Self::Aborted => f.write_str("operation aborted"), Self::Panic(m) | Self::Custom(m) => f.write_str(m) }; }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CoreError(Box<CoreErrorKind>);
+
 impl CoreError {
-    methods! { pub fn custom(msg: impl Into<String>) -> Self => Self::Custom(msg.into()); }
+    methods! {
+        pub fn new(kind: CoreErrorKind) -> Self => Self(Box::new(kind));
+        pub fn kind(&self) -> &CoreErrorKind => &self.0;
+        pub fn into_kind(self) -> CoreErrorKind => *self.0;
+        pub fn aborted() -> Self => Self::new(CoreErrorKind::Aborted);
+        pub fn custom(msg: impl Into<String>) -> Self => Self::new(CoreErrorKind::Custom(msg.into()));
+    }
     pub fn from_panic(payload: Box<dyn std::any::Any + Send>, ctx: &str) -> Self {
         let d = payload
             .downcast_ref::<&str>()
             .map(|s| (*s).to_owned())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "non-string panic payload".to_owned());
-        Self::Panic(format!("{ctx} panicked: {d}"))
+        Self::new(CoreErrorKind::Panic(format!("{ctx} panicked: {d}")))
     }
 }
-macro_rules! impl_core_from { ($($ty:ty => $var:ident),+ $(,)?) => { $(impl From<$ty> for CoreError { fn from(v: $ty) -> Self { Self::$var(v) } })+ }; }
+impl std::ops::Deref for CoreError {
+    type Target = CoreErrorKind;
+    methods! { fn deref(&self) -> &Self::Target => &self.0; }
+}
+impl From<CoreErrorKind> for CoreError {
+    methods! { fn from(kind: CoreErrorKind) -> Self => Self::new(kind); }
+}
+macro_rules! impl_core_from { ($($ty:ty => $var:ident),+ $(,)?) => { $(impl From<$ty> for CoreError { fn from(v: $ty) -> Self { Self::new(CoreErrorKind::$var(v)) } })+ }; }
 impl_core_from!(FiberError => Fiber, UpdateSupersededError => UpdateSuperseded, ValidationError => Validation, AccessError => Access, AggregateError => Aggregate, String => Custom);
 impl From<&str> for CoreError {
-    fn from(v: &str) -> Self {
-        Self::Custom(v.to_owned())
-    }
+    methods! { fn from(v: &str) -> Self => Self::custom(v); }
 }
 impl fmt::Display for CoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fiber(e) => e.fmt(f),
-            Self::UpdateSuperseded(e) => e.fmt(f),
-            Self::Validation(e) => e.fmt(f),
-            Self::Access(e) => e.fmt(f),
-            Self::Aggregate(e) => e.fmt(f),
-            Self::Aborted => f.write_str("operation aborted"),
-            Self::Panic(m) | Self::Custom(m) => f.write_str(m),
-        }
-    }
+    methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => self.0.fmt(f); }
 }
 impl std::error::Error for CoreError {}

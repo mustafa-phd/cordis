@@ -1,7 +1,7 @@
 use super::common::*;
 use cordis_core::{
-    Component, Context, CoreError, EffectOutput, EventKey, EventOptions, FiberErrorCode,
-    FiberSnapshot, FiberState,
+    Component, Context, CoreError, CoreErrorKind, EffectOutput, EventKey, EventOptions,
+    FiberErrorCode, FiberSnapshot, FiberState,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,7 +70,7 @@ async fn panicking_sync_plugin_rolls_back_partial_effects_and_transitions_to_fai
         let errs = reported.lock().unwrap();
         assert!(
             errs.iter().any(
-                |e| matches!(e, CoreError::Panic(msg) if msg.contains("sync plugin explosion"))
+                |e| matches!(e.kind(), CoreErrorKind::Panic(msg) if msg.contains("sync plugin explosion"))
             )
         );
     }
@@ -178,7 +178,7 @@ fn panicking_sync_disposer_returns_panic_error_and_runs_siblings_in_lifo() {
 
     let err = group.dispose_sync().unwrap_err();
     assert!(
-        matches!(err, CoreError::Panic(ref msg) if msg.contains("sync disposer boom")),
+        matches!(err.kind(), CoreErrorKind::Panic(msg) if msg.contains("sync disposer boom")),
         "expected CoreError::Panic, got {err:?}"
     );
     // Siblings 3, 2 (panicked), and 1 all executed in strict LIFO order.
@@ -245,7 +245,7 @@ async fn panicking_async_disposer_returns_panic_error_and_runs_siblings_in_lifo(
 
     let err = group.dispose().await.unwrap_err();
     assert!(
-        matches!(err, CoreError::Panic(ref msg) if msg.contains("async disposer boom")),
+        matches!(err.kind(), CoreErrorKind::Panic(msg) if msg.contains("async disposer boom")),
         "expected CoreError::Panic, got {err:?}"
     );
     assert_eq!(*order.lock().unwrap(), vec![3, 2, 1]);
@@ -351,7 +351,7 @@ async fn panicking_async_event_listener_reports_aggregate_error_and_runs_sibling
     root.on::<SyncBail, _>(|_| panic!("bail boom"), EventOptions::default())
         .unwrap();
     let bail_err = root.events().bail::<SyncBail, _>(&1).unwrap_err();
-    assert!(matches!(bail_err, CoreError::Panic(ref m) if m.contains("bail boom")));
+    assert!(matches!(bail_err.kind(), CoreErrorKind::Panic(m) if m.contains("bail boom")));
 
     root.events()
         .on_cascade::<SyncCascade, _>(|_, _| panic!("cascade boom"), EventOptions::default())
@@ -360,7 +360,7 @@ async fn panicking_async_event_listener_reports_aggregate_error_and_runs_sibling
         .events()
         .cascade::<SyncCascade, _>(&1, || Ok(1))
         .unwrap_err();
-    assert!(matches!(cascade_err, CoreError::Panic(ref m) if m.contains("cascade boom")));
+    assert!(matches!(cascade_err.kind(), CoreErrorKind::Panic(m) if m.contains("cascade boom")));
 
     root.events()
         .on_cascade_async::<AsyncCascade, _>(
@@ -374,7 +374,7 @@ async fn panicking_async_event_listener_reports_aggregate_error_and_runs_sibling
         .await
         .unwrap_err();
     assert!(
-        matches!(async_cascade_err, CoreError::Panic(ref m) if m.contains("async cascade boom"))
+        matches!(async_cascade_err.kind(), CoreErrorKind::Panic(m) if m.contains("async cascade boom"))
     );
 }
 
@@ -423,8 +423,8 @@ async fn stale_context_from_epoch_1_is_rejected_after_fiber_reloads_into_epoch_2
         )
         .unwrap_err();
     assert!(!setup_ran.load(Ordering::SeqCst));
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::StaleContext),
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::StaleContext),
         other => panic!("expected StaleContext, got {other:?}"),
     }
 
@@ -432,8 +432,8 @@ async fn stale_context_from_epoch_1_is_rejected_after_fiber_reloads_into_epoch_2
     let err = epoch1_derived
         .on::<SyncPing, _>(|_| Ok(()), EventOptions::default())
         .unwrap_err();
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::StaleContext),
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::StaleContext),
         other => panic!("expected StaleContext, got {other:?}"),
     }
 
@@ -441,8 +441,8 @@ async fn stale_context_from_epoch_1_is_rejected_after_fiber_reloads_into_epoch_2
     let err = epoch1_ctx
         .provide_named("stale_svc", Arc::new(1u32))
         .unwrap_err();
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::StaleContext),
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::StaleContext),
         other => panic!("expected StaleContext, got {other:?}"),
     }
 
@@ -450,8 +450,8 @@ async fn stale_context_from_epoch_1_is_rejected_after_fiber_reloads_into_epoch_2
         Err(err) => err,
         Ok(_) => panic!("stale context should not register child component"),
     };
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::StaleContext),
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::StaleContext),
         other => panic!("expected StaleContext, got {other:?}"),
     }
 

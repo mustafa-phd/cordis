@@ -191,8 +191,8 @@ impl Context {
         pub fn meta[T: Any + Send + Sync + 'static](&self, key: &str) -> Option<Arc<T>> => self.inner.meta.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok());
         pub fn on[E: EventKey, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError> where [E::Mode: SupportsSyncListener] => self.events().on::<E, F>(listener, options);
         pub fn once[E: EventKey, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError> where [E::Mode: SupportsSyncListener] => self.events().once::<E, F>(listener, options);
-        pub fn emit[E: EventKey<Mode = SyncMode>](&self, payload: &E::Payload) -> Result<(), AggregateError> => self.events().emit::<E>(payload);
-        pub fn emit_with[E: EventKey<Mode = SyncMode>](&self, source: &Context, payload: &E::Payload) -> Result<(), AggregateError> => self.events().emit_with::<E>(source, payload);
+        pub fn emit[E: EventKey<Mode = SyncMode>](&self, payload: &E::Payload) -> Result<(), AggregateError> => self.inner.root.events.emit_sync::<E>(self, payload);
+        pub fn emit_with[E: EventKey<Mode = SyncMode>](&self, source: &Context, payload: &E::Payload) -> Result<(), AggregateError> => self.inner.root.events.emit_sync::<E>(source, payload);
         pub fn before_shutdown[F: FnOnce(Option<&str>) -> Fut + Send + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static](&self, hook: F) -> Result<Disposable, CoreError> => self.register_shutdown_hook(true, Box::new(move |s| Box::pin(hook(s))));
         pub fn on_shutdown[F: FnOnce(Option<&str>) -> Fut + Send + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static](&self, hook: F) -> Result<Disposable, CoreError> => self.register_shutdown_hook(false, Box::new(move |s| Box::pin(hook(s))));
     }
@@ -360,9 +360,7 @@ impl Context {
         let result = if errors.is_empty() {
             Ok(())
         } else {
-            Err(CoreError::Aggregate(AggregateError::new(
-                "shutdown", errors,
-            )))
+            Err(CoreError::from(AggregateError::new("shutdown", errors)))
         };
         let waiters = match std::mem::replace(
             &mut lock(&root.shutdown).run_state,

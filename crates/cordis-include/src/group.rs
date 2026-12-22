@@ -284,7 +284,7 @@ impl Group {
         let prev = {
             let state = lock(&self.state);
             if state.disposed {
-                return Err(CoreError::Fiber(FiberError::new(FiberErrorCode::Disposed)));
+                return Err(CoreError::from(FiberError::new(FiberErrorCode::Disposed)));
             }
             state.config.clone()
         };
@@ -295,7 +295,7 @@ impl Group {
 
     pub fn apply_actions(&self, actions: &[GroupAction]) -> Result<(), CoreError> {
         if lock(&self.state).disposed {
-            return Err(CoreError::Fiber(FiberError::new(FiberErrorCode::Disposed)));
+            return Err(CoreError::from(FiberError::new(FiberErrorCode::Disposed)));
         }
         if actions.is_empty() {
             return Ok(());
@@ -398,7 +398,7 @@ impl Group {
             for fiber in staged_iter {
                 self.track_disposal(fiber);
             }
-            return Err(CoreError::Fiber(FiberError::new(FiberErrorCode::Disposed)));
+            return Err(CoreError::from(FiberError::new(FiberErrorCode::Disposed)));
         }
         for (id, fiber, config) in updates {
             self.dispatch_update(id, fiber, config);
@@ -426,7 +426,7 @@ impl Group {
                 let mut g = lock(&state);
                 g.pending_updates.remove(&uid);
                 if let Err(err) = res
-                    && !matches!(err, CoreError::UpdateSuperseded(_))
+                    && !matches!(err.kind(), cordis_core::CoreErrorKind::UpdateSuperseded(_))
                 {
                     g.update_errors.push(format!("{child_id}: {err}"));
                 }

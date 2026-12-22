@@ -1,6 +1,6 @@
 use cordis_core::diagnostics::{find_closest_services, levenshtein};
 use cordis_core::{
-    Component, Context, CoreError, EffectOutput, FiberError, FiberErrorCode, FiberState,
+    Component, Context, CoreErrorKind, EffectOutput, FiberError, FiberErrorCode, FiberState,
     PendingDiagnostic, format_pending_details,
 };
 use std::collections::BTreeMap;
@@ -83,8 +83,8 @@ async fn await_active_enriches_pending_fiber_error_with_component_and_typo_sugge
 
     let fiber = root.use_component(consumer).unwrap();
     let err = fiber.await_active().await.unwrap_err();
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.into_kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::Pending);
             assert_eq!(fe.component.as_deref(), Some("UserService"));
             assert_eq!(
@@ -126,8 +126,8 @@ async fn detects_two_component_circular_dependency_via_case_insensitive_names() 
     let fiber_a = root.use_component(service_a).unwrap();
     let fiber_b = root.use_component(service_b).unwrap();
 
-    match fiber_a.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => {
+    match fiber_a.await_active().await.unwrap_err().into_kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::Pending);
             assert_eq!(fe.component.as_deref(), Some("ServiceA"));
             assert_eq!(fe.missing, Some(vec!["serviceB".to_owned()]));
@@ -211,8 +211,8 @@ async fn detects_three_node_cycle_with_explicit_provide_metadata() {
     assert_eq!(runtime_alpha.provide(), &["svc:alpha".to_owned()]);
     assert_eq!(fiber_alpha.state(), FiberState::Pending);
 
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
@@ -263,19 +263,19 @@ async fn avoids_false_positive_cycles_and_suggestions_across_isolated_realms() {
     let fiber_b = realm2.use_component(service_b.clone()).unwrap();
     let fiber_consumer = realm2.use_component(consumer_realm2).unwrap();
 
-    match fiber_a.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => assert_eq!(fe.cycle, None),
+    match fiber_a.await_active().await.unwrap_err().into_kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.cycle, None),
         other => panic!("expected Pending FiberError, got {other:?}"),
     }
 
-    match fiber_b.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => assert_eq!(fe.cycle, None),
+    match fiber_b.await_active().await.unwrap_err().into_kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.cycle, None),
         other => panic!("expected Pending FiberError, got {other:?}"),
     }
 
     // Typo suggestion must not leak `database` from realm1 into realm2.
-    match fiber_consumer.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => {
+    match fiber_consumer.await_active().await.unwrap_err().into_kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.suggestions.as_deref(), Some(&BTreeMap::new()));
             assert!(!fe.message.contains("did you mean"));
         }
@@ -287,8 +287,8 @@ async fn avoids_false_positive_cycles_and_suggestions_across_isolated_realms() {
     let err = realm1
         .use_component(service_b)
         .expect_err("expected circular dependency error");
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,

@@ -1,4 +1,6 @@
-use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState, Service, Spawner};
+use cordis_core::{
+    Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberState, Service, Spawner,
+};
 use futures_util::future::{BoxFuture, join};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -230,8 +232,8 @@ async fn shutdown_isolates_errors_and_sync_async_panics_into_aggregate_error() {
         .shutdown(None)
         .await
         .expect_err("expected AggregateError");
-    match err {
-        CoreError::Aggregate(agg) => {
+    match err.kind() {
+        CoreErrorKind::Aggregate(agg) => {
             assert_eq!(agg.event, "shutdown");
             assert_eq!(agg.errors.len(), 4);
             assert!(agg.errors.iter().any(|m| m.contains("flush failed")));

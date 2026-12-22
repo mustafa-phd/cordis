@@ -5,6 +5,25 @@ use cordis_core::{
 };
 use std::sync::Arc;
 
+const _: () = assert!(std::mem::size_of::<CoreError>() <= 16);
+const _: () = assert!(std::mem::size_of::<Result<(), CoreError>>() <= 16);
+
+#[test]
+fn core_error_is_boxed_and_niche_optimized() {
+    assert!(std::mem::size_of::<CoreError>() <= 16);
+    assert!(std::mem::size_of::<Result<(), CoreError>>() <= 16);
+    assert_eq!(
+        std::mem::size_of::<CoreError>(),
+        std::mem::size_of::<usize>(),
+        "CoreError should be a single boxed pointer"
+    );
+    assert_eq!(
+        std::mem::size_of::<Result<(), CoreError>>(),
+        std::mem::size_of::<usize>(),
+        "Result<(), CoreError> should use Box niche optimization"
+    );
+}
+
 #[tokio::test]
 async fn aggregate_error_display_lists_all_listener_causes_and_preserves_serde() {
     let agg = AggregateError::new("demo", vec!["a failed".into(), "b failed".into()]);
@@ -25,7 +44,7 @@ async fn aggregate_error_display_lists_all_listener_causes_and_preserves_serde()
     let decoded: AggregateError = postcard::from_bytes(&encoded).unwrap();
     assert_eq!(decoded, agg);
 
-    let core_err = CoreError::Aggregate(agg);
+    let core_err = CoreError::from(agg);
     let encoded_core = postcard::to_allocvec(&core_err).unwrap();
     let decoded_core: CoreError = postcard::from_bytes(&encoded_core).unwrap();
     assert_eq!(decoded_core, core_err);

@@ -881,7 +881,10 @@ fn spawn_decl_fiber(
                         let res = inner.update(boxed).await;
                         lock(&u_state).pending_update_ptrs.remove(&ptr);
                         if let Err(err) = res
-                            && !matches!(err, CoreError::UpdateSuperseded(_))
+                            && !matches!(
+                                err.kind(),
+                                cordis_core::CoreErrorKind::UpdateSuperseded(_)
+                            )
                         {
                             return Err(err);
                         }
