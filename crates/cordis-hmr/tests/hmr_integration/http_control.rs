@@ -276,15 +276,19 @@ async fn hmr_events_endpoint_streams_sse_postcard_replay_and_full_reload_on_evic
     let (conn_env, consumed): (HmrEventEnvelope, usize) =
         decode_postcard_frame(&first_bin).unwrap();
     assert_eq!(consumed, first_bin.len());
+    let epoch = hmr.server_epoch().to_owned();
     assert!(matches!(
         conn_env.event,
-        ReloadEvent::Connected { latest_seq: 0 }
+        ReloadEvent::Connected { latest_seq: 0, .. }
     ));
 
     // Trigger 1 live reload and verify both SSE and postcard streams receive it.
     let _ = hmr.reload_path(&canonical).await;
     let sse_reload = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
-    assert!(sse_reload.contains("id: 1\n"), "got: {sse_reload}");
+    assert!(
+        sse_reload.contains(&format!("id: {epoch}:1\n")),
+        "got: {sse_reload}"
+    );
     assert!(
         sse_reload.contains("event: reloaded\n"),
         "got: {sse_reload}"
@@ -309,7 +313,10 @@ async fn hmr_events_endpoint_streams_sse_postcard_replay_and_full_reload_on_evic
     std::fs::write(&plugin_path, b"BAD_WASM").unwrap();
     let _ = hmr.reload_path(&canonical).await;
     let sse_fail = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
-    assert!(sse_fail.contains("id: 2\n"), "got: {sse_fail}");
+    assert!(
+        sse_fail.contains(&format!("id: {epoch}:2\n")),
+        "got: {sse_fail}"
+    );
     assert!(sse_fail.contains("event: failed\n"), "got: {sse_fail}");
     assert!(
         sse_fail.contains("\"phase\":\"compile\""),
@@ -332,7 +339,7 @@ async fn hmr_events_endpoint_streams_sse_postcard_replay_and_full_reload_on_evic
         decode_postcard_frame(&next_stream_chunk(&mut replay_body).await).unwrap();
     assert!(matches!(
         c_env.event,
-        ReloadEvent::Connected { latest_seq: 2 }
+        ReloadEvent::Connected { latest_seq: 2, .. }
     ));
     let (r_env, _): (HmrEventEnvelope, usize) =
         decode_postcard_frame(&next_stream_chunk(&mut replay_body).await).unwrap();
@@ -360,7 +367,7 @@ async fn hmr_events_endpoint_streams_sse_postcard_replay_and_full_reload_on_evic
         decode_postcard_frame(&next_stream_chunk(&mut evicted_body).await).unwrap();
     assert!(matches!(
         ec_env.event,
-        ReloadEvent::Connected { latest_seq: 4 }
+        ReloadEvent::Connected { latest_seq: 4, .. }
     ));
     let (fr_env, _): (HmrEventEnvelope, usize) =
         decode_postcard_frame(&next_stream_chunk(&mut evicted_body).await).unwrap();
@@ -781,11 +788,12 @@ async fn hmr_events_concurrent_sse_and_postcard_subscribers_receive_byte_identic
         let (env, _): (HmrEventEnvelope, usize) = decode_postcard_frame(&connected).unwrap();
         assert!(matches!(
             env.event,
-            ReloadEvent::Connected { latest_seq: 2 }
+            ReloadEvent::Connected { latest_seq: 2, .. }
         ));
     }
 
     // Verify replayed seq 1 and seq 2 are byte-identical across all subscribers of each format.
+    let epoch = hmr.server_epoch();
     for expected_seq in [1u64, 2u64] {
         let mut sse_frames = Vec::with_capacity(4);
         for body in &mut sse_bodies {
@@ -794,7 +802,7 @@ async fn hmr_events_concurrent_sse_and_postcard_subscribers_receive_byte_identic
         assert!(
             std::str::from_utf8(&sse_frames[0])
                 .unwrap()
-                .contains(&format!("id: {expected_seq}\n"))
+                .contains(&format!("id: {epoch}:{expected_seq}\n"))
         );
         for frame in &sse_frames[1..] {
             assert_eq!(frame, &sse_frames[0]);
@@ -823,7 +831,7 @@ async fn hmr_events_concurrent_sse_and_postcard_subscribers_receive_byte_identic
         assert!(
             std::str::from_utf8(&sse_frames[0])
                 .unwrap()
-                .contains(&format!("id: {expected_seq}\n"))
+                .contains(&format!("id: {epoch}:{expected_seq}\n"))
         );
         for frame in &sse_frames[1..] {
             assert_eq!(frame, &sse_frames[0]);

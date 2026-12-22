@@ -1,10 +1,13 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use cordis_core::integrity::{Blake3Hash, IntegrityLedger};
+use cordis_core::integrity::{Blake3Hash, IntegrityLedger, blake3_hash};
 use cordis_core::{Component, Context, Inject};
 use cordis_fs::Watcher;
 use cordis_wasm_host::{WasmPluginLoader, WasmPluginManifest, WasmPluginObserver};
@@ -91,6 +94,7 @@ pub(super) struct WasmHmrInner {
     pub(super) ctx: Context,
     pub(super) loader: WasmPluginLoader,
     pub(super) config: HmrConfig,
+    pub(super) server_epoch: Arc<str>,
     pub(super) plugins: Mutex<HashMap<PathBuf, WatchedPlugin>>,
     pub(super) reload_lock: AsyncMutex<()>,
     pub(super) events_tx: broadcast::Sender<HmrEventEnvelope>,
@@ -165,6 +169,7 @@ impl WasmHmr {
     pub fn new(ctx: Context, loader: WasmPluginLoader, config: HmrConfig) -> Self {
         let cap = config.event_channel_capacity.max(1);
         let replay_cap = config.replay_buffer_capacity;
+        let server_epoch = generate_server_epoch();
         let (events_tx, _) = broadcast::channel(cap);
         let (shared_events_tx, _) = broadcast::channel(cap);
         Self {
@@ -172,11 +177,12 @@ impl WasmHmr {
                 ctx,
                 loader,
                 config,
+                server_epoch: Arc::clone(&server_epoch),
                 plugins: Mutex::new(HashMap::new()),
                 reload_lock: AsyncMutex::new(()),
                 events_tx,
                 shared_events_tx,
-                event_state: Mutex::new(EventReplayState::new(replay_cap)),
+                event_state: Mutex::new(EventReplayState::new(replay_cap, server_epoch)),
                 reloaded_count: AtomicU64::new(0),
                 failed_count: AtomicU64::new(0),
                 skipped_count: AtomicU64::new(0),
@@ -193,6 +199,39 @@ impl WasmHmr {
     pub fn with_defaults(ctx: Context, loader: WasmPluginLoader) -> Self {
         Self::new(ctx, loader, HmrConfig::default())
     }
+
+    /// Returns the unique per-instance server epoch identifier for this [`WasmHmr`] instance.
+    pub fn server_epoch(&self) -> &str {
+        &self.inner.server_epoch
+    }
+}
+
+static SERVER_EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn generate_server_epoch() -> Arc<str> {
+    let mut entropy = [0u8; 32];
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = SERVER_EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    for (idx, chunk) in entropy.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mut hasher = RandomState::new().build_hasher();
+        idx.hash(&mut hasher);
+        nanos.hash(&mut hasher);
+        pid.hash(&mut hasher);
+        seq.hash(&mut hasher);
+        *chunk = hasher.finish().to_le_bytes();
+    }
+    let digest = blake3_hash(&entropy);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &b in &digest.as_bytes()[..8] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Arc::from(out)
 }
 
 #[doc(hidden)]

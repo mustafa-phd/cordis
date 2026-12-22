@@ -161,6 +161,20 @@ impl WasmHmr {
             b.dispose();
         }
 
+        {
+            let mut state = self
+                .inner
+                .event_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let raw_str = path.to_string_lossy();
+            state.remove_active_error(raw_str.as_ref());
+            if let Some(ref canon) = canonical_key {
+                let canon_str = canon.to_string_lossy();
+                state.remove_active_error(canon_str.as_ref());
+            }
+        }
+
         removed_plugin || removed_local || binding.is_some()
     }
 
@@ -290,7 +304,7 @@ impl WasmHmr {
                 .event_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            (state.next_seq, state.last_error.clone())
+            (state.next_seq, state.last_active_error())
         };
         HmrStatusResponse {
             watched_plugins,

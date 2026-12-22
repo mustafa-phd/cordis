@@ -2,10 +2,11 @@
 
 use cordis_hmr::http::{
     EventWireFormat, HMR_CLIENT_JS, HMR_SESSION_COOKIE_NAME, HmrCookieError,
-    MAX_COOKIE_HEADER_BYTES, MAX_COOKIE_PAIRS, SseFormatError, encode_event_chunk,
-    encode_shared_event_chunk, format_envelope_json, format_hmr_session_cookie, format_sse_event,
-    generate_ephemeral_token, is_allowed_sec_fetch_site, is_loopback_authority,
-    is_valid_loopback_origin, is_valid_loopback_referer, scan_cookie_header_for_name,
+    MAX_COOKIE_HEADER_BYTES, MAX_COOKIE_PAIRS, ParsedLastEventId, SseFormatError,
+    encode_event_chunk, encode_shared_event_chunk, format_envelope_json, format_hmr_session_cookie,
+    format_sse_event, generate_ephemeral_token, is_allowed_sec_fetch_site, is_loopback_authority,
+    is_valid_loopback_origin, is_valid_loopback_referer, parse_last_event_id_str,
+    scan_cookie_header_for_name,
 };
 use cordis_hmr::protocol::{HmrEventEnvelope, ReloadEvent};
 use cordis_hmr::watcher::SharedHmrEvent;
@@ -411,4 +412,68 @@ fn bounded_cookie_scanner_extracts_first_match_and_enforces_limits() {
         scan_cookie_header_for_name(&many_pairs, HMR_SESSION_COOKIE_NAME, &mut count),
         None
     );
+}
+
+#[test]
+fn parse_last_event_id_str_supports_epoch_prefixed_and_legacy_numeric_cursors() {
+    assert_eq!(
+        parse_last_event_id_str("a1b2c3d4e5f60718:42"),
+        Some(ParsedLastEventId {
+            epoch: Some("a1b2c3d4e5f60718".to_owned()),
+            seq: 42,
+        })
+    );
+    assert_eq!(
+        parse_last_event_id_str("  epoch1:0  "),
+        Some(ParsedLastEventId {
+            epoch: Some("epoch1".to_owned()),
+            seq: 0,
+        })
+    );
+    assert_eq!(
+        parse_last_event_id_str("7"),
+        Some(ParsedLastEventId {
+            epoch: None,
+            seq: 7,
+        })
+    );
+
+    for invalid in ["", "   ", ":1", "epoch:", "epoch:abc", "abc", "a:b:1"] {
+        assert_eq!(
+            parse_last_event_id_str(invalid),
+            None,
+            "expected invalid Last-Event-ID to return None: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn format_envelope_json_includes_server_epoch_in_connected_payload() {
+    let env = HmrEventEnvelope {
+        seq: 3,
+        timestamp_ms: 1_700_000_000_000,
+        event: ReloadEvent::Connected {
+            latest_seq: 3,
+            server_epoch: "0123456789abcdef".to_owned(),
+        },
+    };
+    let json = format_envelope_json(&env);
+    assert_eq!(
+        json,
+        "{\"seq\":3,\"timestamp_ms\":1700000000000,\"type\":\"connected\",\"event\":{\"latest_seq\":3,\"server_epoch\":\"0123456789abcdef\"}}"
+    );
+}
+
+#[test]
+fn client_js_implements_onerror_recovery_backoff_epoch_reload_and_per_plugin_error_map() {
+    assert!(HMR_CLIENT_JS.contains("cordis-hmr-status"));
+    assert!(HMR_CLIENT_JS.contains("source.onerror"));
+    assert!(HMR_CLIENT_JS.contains("method: \"HEAD\""));
+    assert!(HMR_CLIENT_JS.contains("credentials: \"include\""));
+    assert!(HMR_CLIENT_JS.contains("cache: \"no-store\""));
+    assert!(HMR_CLIENT_JS.contains("RECONNECT_INITIAL_MS = 250"));
+    assert!(HMR_CLIENT_JS.contains("RECONNECT_MAX_MS = 5000"));
+    assert!(HMR_CLIENT_JS.contains("server_epoch"));
+    assert!(HMR_CLIENT_JS.contains("activeErrors = new Map()"));
+    assert!(HMR_CLIENT_JS.contains("activeErrors.delete("));
 }

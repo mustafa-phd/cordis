@@ -277,6 +277,9 @@ pub enum ReloadEvent {
     Connected {
         /// Latest monotonic event sequence ID observed at subscription time.
         latest_seq: u64,
+        /// Unique per-instance server epoch identifier used to detect restarts.
+        #[serde(default)]
+        server_epoch: String,
     },
     /// Advisory signal instructing the client to perform a full reload because intermediate
     /// events were evicted from the bounded replay buffer or the subscriber lagged behind.

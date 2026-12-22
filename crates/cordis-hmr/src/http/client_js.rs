@@ -108,6 +108,7 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
   });
 
   var OVERLAY_TAG = "cordis-error-overlay";
+  var STATUS_TAG = "cordis-hmr-status";
 
   function resolveEventsUrl() {
     var scriptSrc =
@@ -128,7 +129,59 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     }
   }
 
+  function resolveClientUrl() {
+    var scriptSrc =
+      document.currentScript && typeof document.currentScript.src === "string"
+        ? document.currentScript.src
+        : "";
+    if (!scriptSrc || typeof URL === "undefined") {
+      return "/hmr/client.js";
+    }
+    try {
+      var resolved = new URL("/hmr/client.js", scriptSrc);
+      if (typeof window.location !== "undefined" && resolved.origin === window.location.origin) {
+        return "/hmr/client.js";
+      }
+      return resolved.toString();
+    } catch (_err) {
+      return "/hmr/client.js";
+    }
+  }
+
   var EVENTS_URL = resolveEventsUrl();
+  var CLIENT_URL = resolveClientUrl();
+
+  var STATUS_CSS = [
+    ":host {",
+    "  all: initial;",
+    "  position: fixed;",
+    "  right: 16px;",
+    "  bottom: 16px;",
+    "  z-index: 2147483646;",
+    "  pointer-events: none;",
+    "  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;",
+    "}",
+    ".pill {",
+    "  display: inline-flex;",
+    "  align-items: center;",
+    "  gap: 8px;",
+    "  padding: 7px 12px;",
+    "  border-radius: 9999px;",
+    "  background: rgba(20, 23, 31, 0.92);",
+    "  border: 1px solid #303646;",
+    "  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);",
+    "  color: #e5e7eb;",
+    "  font-size: 12px;",
+    "  line-height: 1.2;",
+    "}",
+    ".dot {",
+    "  width: 8px;",
+    "  height: 8px;",
+    "  border-radius: 50%;",
+    "  background: #f59e0b;",
+    "  flex-shrink: 0;",
+    "}"
+  ].join("\n");
 
   var OVERLAY_CSS = [
     ":host {",
@@ -390,6 +443,62 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     customElements.define(OVERLAY_TAG, CordisErrorOverlay);
   }
 
+  if (typeof customElements !== "undefined" && !customElements.get(STATUS_TAG)) {
+    class CordisHmrStatus extends HTMLElement {
+      constructor() {
+        super();
+        this._shadow = this.attachShadow({ mode: "open" });
+      }
+
+      setStatus(text) {
+        var root = this._shadow;
+        clearNode(root);
+
+        var style = document.createElement("style");
+        style.textContent = STATUS_CSS;
+        root.appendChild(style);
+
+        var pill = document.createElement("div");
+        pill.className = "pill";
+        pill.setAttribute("role", "status");
+        pill.setAttribute("aria-live", "polite");
+
+        var dot = document.createElement("span");
+        dot.className = "dot";
+        pill.appendChild(dot);
+
+        var label = document.createElement("span");
+        label.textContent = text;
+        pill.appendChild(label);
+
+        root.appendChild(pill);
+      }
+    }
+
+    customElements.define(STATUS_TAG, CordisHmrStatus);
+  }
+
+  function showReconnectingStatus(text) {
+    var existing = document.querySelector(STATUS_TAG);
+    var badge = existing || document.createElement(STATUS_TAG);
+    if (typeof badge.setStatus === "function") {
+      badge.setStatus(text);
+    }
+    if (!existing) {
+      var mountTarget = document.body || document.documentElement;
+      if (mountTarget) {
+        mountTarget.appendChild(badge);
+      }
+    }
+  }
+
+  function hideReconnectingStatus() {
+    var existing = document.querySelector(STATUS_TAG);
+    if (existing) {
+      existing.remove();
+    }
+  }
+
   function showOverlay(err) {
     var existing = document.querySelector(OVERLAY_TAG);
     var overlay = existing || document.createElement(OVERLAY_TAG);
@@ -423,74 +532,192 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     return;
   }
 
-  var source = new EventSource(EVENTS_URL, { withCredentials: true });
+  var RECONNECT_INITIAL_MS = 250;
+  var RECONNECT_MAX_MS = 5000;
+  var activeErrors = new Map();
+  var currentSource = null;
+  var reconnectTimer = null;
+  var reconnectDelayMs = RECONNECT_INITIAL_MS;
+  var reconnecting = false;
+  var knownServerEpoch = null;
 
-  source.addEventListener("connected", function (ev) {
-    var payload = parsePayload(ev.data);
-    if (!payload) {
+  function errorKeyFor(path, err) {
+    if (typeof path === "string" && path) {
+      return path;
+    }
+    if (err && typeof err.path === "string" && err.path) {
+      return err.path;
+    }
+    if (err && typeof err.plugin_name === "string" && err.plugin_name) {
+      return err.plugin_name;
+    }
+    return "__unknown__";
+  }
+
+  function refreshAndReconnect() {
+    if (typeof fetch !== "function") {
+      reconnecting = false;
+      connect();
       return;
     }
-    dispatch("connected", payload.event, payload);
-  });
+    fetch(CLIENT_URL, {
+      method: "HEAD",
+      credentials: "include",
+      cache: "no-store"
+    })
+      .then(function (resp) {
+        if (resp && (resp.ok || resp.status === 204)) {
+          reconnecting = false;
+          connect();
+        } else {
+          reconnecting = false;
+          scheduleReconnect();
+        }
+      })
+      .catch(function () {
+        reconnecting = false;
+        scheduleReconnect();
+      });
+  }
 
-  source.addEventListener("failed", function (ev) {
-    var payload = parsePayload(ev.data);
-    if (!payload || !payload.event) {
+  function scheduleReconnect() {
+    if (reconnecting) {
       return;
     }
-    var err = payload.event.error || payload.event;
-    if (err && !err.path && typeof payload.event.path === "string") {
-      err = {
-        phase: err.phase,
-        plugin_name: err.plugin_name,
-        path: payload.event.path,
-        message: err.message,
-        fiber_ids: err.fiber_ids
-      };
+    reconnecting = true;
+    if (currentSource) {
+      currentSource.close();
+      currentSource = null;
     }
-    showOverlay(err);
-    dispatch("failed", payload.event, payload);
-  });
+    showReconnectingStatus("HMR reconnecting...");
+    var delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_MS);
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+    }
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      refreshAndReconnect();
+    }, delay);
+  }
 
-  source.addEventListener("reloaded", function (ev) {
-    clearOverlay();
-    var payload = parsePayload(ev.data);
-    if (!payload) {
-      return;
+  function connect() {
+    if (currentSource) {
+      currentSource.close();
     }
-    dispatch("reloaded", payload.event, payload);
-  });
+    var source = new EventSource(EVENTS_URL, { withCredentials: true });
+    currentSource = source;
 
-  source.addEventListener("skipped", function (ev) {
-    var payload = parsePayload(ev.data);
-    if (!payload) {
-      return;
-    }
-    dispatch("skipped", payload.event, payload);
-  });
-
-  source.addEventListener("full-reload", function (ev) {
-    var payload = parsePayload(ev.data);
-    if (payload) {
-      dispatch("full-reload", payload.event, payload);
-    }
-    window.location.reload();
-  });
-
-  source.addEventListener("custom", function (ev) {
-    var payload = parsePayload(ev.data);
-    if (!payload || !payload.event || typeof payload.event.event !== "string" || !payload.event.event) {
-      return;
-    }
-    var customName = payload.event.event;
-    var customData = {
-      event: customName,
-      payload: typeof payload.event.payload === "string" ? payload.event.payload : ""
+    source.onerror = function () {
+      if (currentSource !== source) {
+        return;
+      }
+      scheduleReconnect();
     };
-    dispatch(customName, customData, payload);
-    if (customName !== "custom") {
-      dispatch("custom", customData, payload);
-    }
-  });
+
+    source.addEventListener("connected", function (ev) {
+      reconnectDelayMs = RECONNECT_INITIAL_MS;
+      hideReconnectingStatus();
+      var payload = parsePayload(ev.data);
+      if (!payload) {
+        return;
+      }
+      var incomingEpoch =
+        payload.event &&
+        typeof payload.event.server_epoch === "string" &&
+        payload.event.server_epoch
+          ? payload.event.server_epoch
+          : null;
+      if (
+        knownServerEpoch !== null &&
+        incomingEpoch !== null &&
+        incomingEpoch !== knownServerEpoch
+      ) {
+        dispatch("connected", payload.event, payload);
+        window.location.reload();
+        return;
+      }
+      if (incomingEpoch !== null) {
+        knownServerEpoch = incomingEpoch;
+      }
+      dispatch("connected", payload.event, payload);
+    });
+
+    source.addEventListener("failed", function (ev) {
+      var payload = parsePayload(ev.data);
+      if (!payload || !payload.event) {
+        return;
+      }
+      var err = payload.event.error || payload.event;
+      if (err && !err.path && typeof payload.event.path === "string") {
+        err = {
+          phase: err.phase,
+          plugin_name: err.plugin_name,
+          path: payload.event.path,
+          message: err.message,
+          fiber_ids: err.fiber_ids
+        };
+      }
+      var key = errorKeyFor(payload.event.path, err);
+      activeErrors.set(key, err);
+      showOverlay(err);
+      dispatch("failed", payload.event, payload);
+    });
+
+    source.addEventListener("reloaded", function (ev) {
+      var payload = parsePayload(ev.data);
+      if (!payload) {
+        return;
+      }
+      if (payload.event && typeof payload.event.path === "string" && payload.event.path) {
+        activeErrors.delete(payload.event.path);
+      }
+      if (activeErrors.size === 0) {
+        clearOverlay();
+      } else {
+        showOverlay(activeErrors.values().next().value);
+      }
+      dispatch("reloaded", payload.event, payload);
+    });
+
+    source.addEventListener("skipped", function (ev) {
+      var payload = parsePayload(ev.data);
+      if (!payload) {
+        return;
+      }
+      dispatch("skipped", payload.event, payload);
+    });
+
+    source.addEventListener("full-reload", function (ev) {
+      var payload = parsePayload(ev.data);
+      if (payload) {
+        dispatch("full-reload", payload.event, payload);
+      }
+      window.location.reload();
+    });
+
+    source.addEventListener("custom", function (ev) {
+      var payload = parsePayload(ev.data);
+      if (
+        !payload ||
+        !payload.event ||
+        typeof payload.event.event !== "string" ||
+        !payload.event.event
+      ) {
+        return;
+      }
+      var customName = payload.event.event;
+      var customData = {
+        event: customName,
+        payload: typeof payload.event.payload === "string" ? payload.event.payload : ""
+      };
+      dispatch(customName, customData, payload);
+      if (customName !== "custom") {
+        dispatch("custom", customData, payload);
+      }
+    });
+  }
+
+  connect();
 })();
 "#;

@@ -139,6 +139,7 @@ impl HmrHttpControl {
 
         match (req.method().as_str(), req.path()) {
             ("GET", HMR_CLIENT_ROUTE) => self.handle_client_js(),
+            ("HEAD", HMR_CLIENT_ROUTE) => self.handle_client_js_head(req),
             ("GET", HMR_EVENTS_ROUTE) => {
                 let format = negotiate_wire_format(req);
                 let authorized = match format {
@@ -205,6 +206,31 @@ impl HmrHttpControl {
             .body(HMR_CLIENT_JS)
     }
 
+    fn handle_client_js_head(&self, req: &web::HttpRequest) -> web::HttpResponse {
+        if self.auth_token.is_empty() {
+            return unauthorized_response();
+        }
+        let Ok(set_cookie) = format_hmr_session_cookie(&self.auth_token) else {
+            return postcard_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &HmrErrorEnvelope::new(
+                    "invalid_session_cookie",
+                    "HMR auth token cannot be encoded as an RFC 6265 cookie",
+                ),
+            );
+        };
+
+        let mut resp = web::HttpResponse::NoContent();
+        resp.set_header("cache-control", "no-store")
+            .set_header("set-cookie", set_cookie);
+        if let Some(origin) = validated_loopback_origin(req) {
+            resp.set_header("access-control-allow-origin", origin)
+                .set_header("access-control-allow-credentials", "true")
+                .set_header("vary", "Origin");
+        }
+        resp.build()
+    }
+
     async fn handle_reload(&self, req: &web::HttpRequest, body: Bytes) -> web::HttpResponse {
         if !has_valid_postcard_content_type(req) {
             return postcard_response(
@@ -240,33 +266,61 @@ impl HmrHttpControl {
     }
 
     fn handle_events(&self, req: &web::HttpRequest, format: EventWireFormat) -> web::HttpResponse {
-        let last_event_id = parse_last_event_id(req);
+        let parsed_last_id = parse_last_event_id(req);
+        let last_event_epoch = parsed_last_id.as_ref().and_then(|p| p.epoch.as_deref());
+        let last_event_seq = parsed_last_id.as_ref().map(|p| p.seq);
+        let server_epoch: Arc<str> = Arc::from(self.hmr.server_epoch());
 
-        let (missed, needs_full_reload, latest_seq, rx) =
-            self.hmr.subscribe_shared_with_replay(last_event_id);
+        let sub = self
+            .hmr
+            .subscribe_shared_with_replay(last_event_epoch, last_event_seq);
+        let missed = sub.missed;
+        let needs_full_reload = sub.needs_full_reload;
+        let latest_seq = sub.latest_seq;
+        let active_errors = sub.active_errors;
+        let rx = sub.rx;
 
         enum InitialEvent {
             Owned(HmrEventEnvelope),
             Shared(Arc<SharedHmrEvent>),
         }
 
-        let mut initial = VecDeque::with_capacity(missed.len() + 2);
+        let mut initial = VecDeque::with_capacity(missed.len() + active_errors.len() + 2);
         initial.push_back(InitialEvent::Owned(HmrEventEnvelope {
             seq: latest_seq,
             timestamp_ms: now_epoch_ms(),
-            event: ReloadEvent::Connected { latest_seq },
+            event: ReloadEvent::Connected {
+                latest_seq,
+                server_epoch: server_epoch.to_string(),
+            },
         }));
         if needs_full_reload {
+            let reason = if let Some(epoch) = last_event_epoch
+                && epoch != server_epoch.as_ref()
+            {
+                format!(
+                    "server epoch changed (client={epoch}, current={})",
+                    server_epoch.as_ref()
+                )
+            } else {
+                format!(
+                    "requested Last-Event-ID {} is out of range or was evicted from the bounded replay buffer (latest_seq={latest_seq})",
+                    last_event_seq.unwrap_or(0)
+                )
+            };
             initial.push_back(InitialEvent::Owned(HmrEventEnvelope {
                 seq: latest_seq,
                 timestamp_ms: now_epoch_ms(),
-                event: ReloadEvent::FullReload {
-                    reason: format!(
-                        "requested Last-Event-ID {} was evicted from the bounded replay buffer (latest_seq={latest_seq})",
-                        last_event_id.unwrap_or(0)
-                    ),
-                },
+                event: ReloadEvent::FullReload { reason },
             }));
+        } else if last_event_seq.is_none() {
+            for (path, error) in active_errors {
+                initial.push_back(InitialEvent::Owned(HmrEventEnvelope {
+                    seq: latest_seq,
+                    timestamp_ms: now_epoch_ms(),
+                    event: ReloadEvent::Failed { path, error },
+                }));
+            }
         } else {
             for shared in missed {
                 initial.push_back(InitialEvent::Shared(shared));
@@ -275,6 +329,7 @@ impl HmrHttpControl {
 
         struct StreamState {
             format: EventWireFormat,
+            server_epoch: Arc<str>,
             initial: VecDeque<InitialEvent>,
             rx: broadcast::Receiver<Arc<SharedHmrEvent>>,
             last_seq: u64,
@@ -282,6 +337,7 @@ impl HmrHttpControl {
 
         let state = StreamState {
             format,
+            server_epoch,
             initial,
             rx,
             last_seq: latest_seq,
@@ -290,7 +346,9 @@ impl HmrHttpControl {
         let body_stream = stream::unfold(state, |mut st| async move {
             if let Some(item) = st.initial.pop_front() {
                 let bytes = match item {
-                    InitialEvent::Owned(env) => encode_event_chunk(st.format, &env),
+                    InitialEvent::Owned(env) => {
+                        encode_event_chunk_with_epoch(st.format, &st.server_epoch, &env)
+                    }
                     InitialEvent::Shared(shared) => encode_shared_event_chunk(st.format, &shared),
                 };
                 return Some((Ok::<Bytes, std::io::Error>(bytes), st));
@@ -309,7 +367,7 @@ impl HmrHttpControl {
                             reason: format!("event stream lagged behind by {skipped} message(s)"),
                         },
                     };
-                    let bytes = encode_event_chunk(st.format, &env);
+                    let bytes = encode_event_chunk_with_epoch(st.format, &st.server_epoch, &env);
                     Some((Ok::<Bytes, std::io::Error>(bytes), st))
                 }
                 Err(broadcast::error::RecvError::Closed) => None,
@@ -332,7 +390,7 @@ impl HmrHttpControl {
         resp.streaming(Box::pin(body_stream))
     }
 
-    /// Mounts `/hmr/client.js` (`GET`), `/hmr/reload` (`POST`), `/hmr/status` (`GET`),
+    /// Mounts `/hmr/client.js` (`GET`, `HEAD`), `/hmr/reload` (`POST`), `/hmr/status` (`GET`),
     /// and `/hmr/events` (`GET`) onto an `ntex` [`web::ServiceConfig`].
     pub fn configure_ntex(self, cfg: &mut web::ServiceConfig) {
         let client_ctrl = self.clone();
@@ -340,6 +398,14 @@ impl HmrHttpControl {
             HMR_CLIENT_ROUTE,
             web::get().to(move |req: web::HttpRequest| {
                 let ctrl = client_ctrl.clone();
+                async move { ctrl.handle_ntex_request(&req, Bytes::new()).await }
+            }),
+        );
+        let client_head_ctrl = self.clone();
+        cfg.route(
+            HMR_CLIENT_ROUTE,
+            web::head().to(move |req: web::HttpRequest| {
+                let ctrl = client_head_ctrl.clone();
                 async move { ctrl.handle_ntex_request(&req, Bytes::new()).await }
             }),
         );
@@ -394,8 +460,10 @@ fn validate_loopback_guard(req: &web::HttpRequest) -> Result<(), web::HttpRespon
         ));
     }
 
-    let allow_loopback_same_site =
-        req.method() == "GET" && matches!(req.path(), HMR_CLIENT_ROUTE | HMR_EVENTS_ROUTE);
+    let allow_loopback_same_site = matches!(
+        (req.method().as_str(), req.path()),
+        ("GET" | "HEAD", HMR_CLIENT_ROUTE) | ("GET", HMR_EVENTS_ROUTE)
+    );
     let valid_fetch_site = if allow_loopback_same_site {
         has_valid_read_sec_fetch_site(req)
     } else {
@@ -443,18 +511,48 @@ fn negotiate_wire_format(req: &web::HttpRequest) -> EventWireFormat {
     }
 }
 
-fn parse_last_event_id(req: &web::HttpRequest) -> Option<u64> {
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLastEventId {
+    pub epoch: Option<String>,
+    pub seq: u64,
+}
+
+#[doc(hidden)]
+pub fn parse_last_event_id_str(raw: &str) -> Option<ParsedLastEventId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((epoch, seq_str)) = trimmed.split_once(':') {
+        if epoch.is_empty() {
+            return None;
+        }
+        let seq = seq_str.parse::<u64>().ok()?;
+        Some(ParsedLastEventId {
+            epoch: Some(epoch.to_owned()),
+            seq,
+        })
+    } else {
+        let seq = trimmed.parse::<u64>().ok()?;
+        Some(ParsedLastEventId { epoch: None, seq })
+    }
+}
+
+fn parse_last_event_id(req: &web::HttpRequest) -> Option<ParsedLastEventId> {
     req.headers()
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(parse_last_event_id_str)
 }
 
 #[doc(hidden)]
 pub fn encode_shared_event_chunk(format: EventWireFormat, shared: &SharedHmrEvent) -> Bytes {
     match format {
-        EventWireFormat::Sse => shared.sse_frame(encode_sse_chunk),
+        EventWireFormat::Sse => {
+            let epoch = shared.server_epoch();
+            shared.sse_frame(|env| encode_sse_chunk_with_epoch(env, epoch))
+        }
         EventWireFormat::Postcard => shared.postcard_frame(encode_postcard_chunk),
     }
 }
@@ -462,7 +560,18 @@ pub fn encode_shared_event_chunk(format: EventWireFormat, shared: &SharedHmrEven
 #[doc(hidden)]
 pub fn encode_event_chunk(format: EventWireFormat, env: &HmrEventEnvelope) -> Bytes {
     match format {
-        EventWireFormat::Sse => encode_sse_chunk(env),
+        EventWireFormat::Sse => encode_sse_chunk_with_epoch(env, None),
+        EventWireFormat::Postcard => encode_postcard_chunk(env),
+    }
+}
+
+fn encode_event_chunk_with_epoch(
+    format: EventWireFormat,
+    server_epoch: &str,
+    env: &HmrEventEnvelope,
+) -> Bytes {
+    match format {
+        EventWireFormat::Sse => encode_sse_chunk_with_epoch(env, Some(server_epoch)),
         EventWireFormat::Postcard => encode_postcard_chunk(env),
     }
 }
@@ -524,9 +633,12 @@ pub fn format_sse_event(id: &str, event: &str, data: &str) -> Result<Vec<u8>, Ss
     Ok(out)
 }
 
-fn encode_sse_chunk(env: &HmrEventEnvelope) -> Bytes {
+fn encode_sse_chunk_with_epoch(env: &HmrEventEnvelope, server_epoch: Option<&str>) -> Bytes {
     let json = format_envelope_json(env);
-    let id = env.seq.to_string();
+    let id = match server_epoch {
+        Some(epoch) if !epoch.is_empty() => format!("{epoch}:{}", env.seq),
+        _ => env.seq.to_string(),
+    };
     let event_type = env.event.event_type();
     let frame = format_sse_event(&id, event_type, &json).unwrap_or_default();
     Bytes::from(frame)
@@ -547,8 +659,13 @@ pub fn format_envelope_json(env: &HmrEventEnvelope) -> String {
         env.event.event_type()
     );
     match &env.event {
-        ReloadEvent::Connected { latest_seq } => {
-            let _ = write!(out, "{{\"latest_seq\":{latest_seq}}}");
+        ReloadEvent::Connected {
+            latest_seq,
+            server_epoch,
+        } => {
+            let _ = write!(out, "{{\"latest_seq\":{latest_seq},\"server_epoch\":");
+            push_json_string(&mut out, server_epoch);
+            out.push('}');
         }
         ReloadEvent::FullReload { reason } => {
             out.push_str("{\"reason\":");
