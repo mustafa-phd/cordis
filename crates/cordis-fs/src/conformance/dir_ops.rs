@@ -27,8 +27,151 @@ pub async fn access_resolves_for_existing_entry(h: &dyn ConformanceHarness) {
 
 pub async fn access_rejects_missing_entry(h: &dyn ConformanceHarness) {
     let f = h.setup().await;
+    for mode in [
+        AccessMode::Exists,
+        AccessMode::Read,
+        AccessMode::Write,
+        AccessMode::Execute,
+    ] {
+        assert_code(
+            f.fs.access(f.url("missing.txt"), mode).await,
+            &[FsErrorCode::NotFound],
+        );
+    }
+}
+
+pub async fn access_checks_modes_and_set_permissions(h: &dyn ConformanceHarness) {
+    let f = h.setup().await;
+    let url = f.url("script.sh");
+    f.write_text("script.sh", "#!/bin/sh\necho hi\n").await;
+
+    f.fs.access(url.clone(), AccessMode::Exists).await.unwrap();
+    f.fs.access(url.clone(), AccessMode::Read).await.unwrap();
+    f.fs.access(url.clone(), AccessMode::Write).await.unwrap();
+
+    if !f.capabilities.windows {
+        f.fs.set_permissions(url.clone(), 0o755).await.unwrap();
+        let stats =
+            f.fs.stat(url.clone(), StatOptions::default())
+                .await
+                .unwrap();
+        assert_eq!(stats.mode, Some(0o755));
+        f.fs.access(url.clone(), AccessMode::Execute).await.unwrap();
+
+        f.fs.set_permissions(url.clone(), 0o444).await.unwrap();
+        let ro_stats =
+            f.fs.stat(url.clone(), StatOptions::default())
+                .await
+                .unwrap();
+        assert_eq!(ro_stats.mode, Some(0o444));
+        f.fs.access(url.clone(), AccessMode::Exists).await.unwrap();
+        f.fs.access(url.clone(), AccessMode::Read).await.unwrap();
+        assert_code(
+            f.fs.access(url.clone(), AccessMode::Write).await,
+            &[FsErrorCode::PermissionDenied],
+        );
+        assert_code(
+            f.fs.access(url.clone(), AccessMode::Execute).await,
+            &[FsErrorCode::PermissionDenied],
+        );
+
+        // Restore writable permissions before fixture teardown.
+        f.fs.set_permissions(url.clone(), 0o644).await.unwrap();
+    }
+
     assert_code(
-        f.fs.access(f.url("missing.txt"), AccessMode::Write).await,
+        f.fs.set_permissions(f.url("missing.txt"), 0o644).await,
+        &[FsErrorCode::NotFound],
+    );
+}
+
+pub async fn set_times_updates_timestamps_without_altering_content(h: &dyn ConformanceHarness) {
+    let f = h.setup().await;
+    let url = f.url("timed.txt");
+    f.write_text("timed.txt", "keep-this-content").await;
+
+    let target_atime = 1_700_000_000_000i64;
+    let target_mtime = 1_700_000_123_000i64;
+    f.fs.set_times(url.clone(), Some(target_atime), Some(target_mtime))
+        .await
+        .unwrap();
+
+    let stats =
+        f.fs.stat(url.clone(), StatOptions::default())
+            .await
+            .unwrap();
+    assert_eq!(stats.mtime_ms, target_mtime);
+    assert_eq!(f.text("timed.txt").await, "keep-this-content");
+
+    assert_code(
+        f.fs.set_times(f.url("missing.txt"), Some(target_atime), Some(target_mtime))
+            .await,
+        &[FsErrorCode::NotFound],
+    );
+}
+
+pub async fn set_len_truncates_extends_and_rejects_directories(h: &dyn ConformanceHarness) {
+    let f = h.setup().await;
+    let url = f.url("sized.txt");
+    f.write_text("sized.txt", "hello world").await;
+
+    let initial_version = if f.capabilities.conditional.stat {
+        f.fs.stat(url.clone(), StatOptions::default())
+            .await
+            .unwrap()
+            .version
+    } else {
+        None
+    };
+
+    // Shrink
+    f.fs.set_len(url.clone(), 5).await.unwrap();
+    let stats =
+        f.fs.stat(url.clone(), StatOptions::default())
+            .await
+            .unwrap();
+    assert_eq!(stats.size, 5);
+    assert_eq!(f.text("sized.txt").await, "hello");
+    if let Some(prev) = initial_version {
+        assert_ne!(stats.version.as_deref(), Some(prev.as_str()));
+    }
+
+    // Zero-extend
+    f.fs.set_len(url.clone(), 8).await.unwrap();
+    let stats_ext =
+        f.fs.stat(url.clone(), StatOptions::default())
+            .await
+            .unwrap();
+    assert_eq!(stats_ext.size, 8);
+    let bytes = f.fs.file(url.clone()).unwrap().bytes(None).await.unwrap();
+    assert_eq!(bytes, b"hello\0\0\0");
+
+    // Truncate to zero
+    f.fs.set_len(url.clone(), 0).await.unwrap();
+    assert_eq!(
+        f.fs.stat(url.clone(), StatOptions::default())
+            .await
+            .unwrap()
+            .size,
+        0
+    );
+
+    // Reject directories
+    f.fs.mkdir(f.url("subdir"), MkdirOptions::default())
+        .await
+        .unwrap();
+    assert_code(
+        f.fs.set_len(f.url("subdir"), 0).await,
+        &[FsErrorCode::IsADirectory],
+    );
+    assert_code(
+        f.fs.set_len(f.url("subdir/"), 0).await,
+        &[FsErrorCode::IsADirectory],
+    );
+
+    // Missing file
+    assert_code(
+        f.fs.set_len(f.url("missing.txt"), 4).await,
         &[FsErrorCode::NotFound],
     );
 }

@@ -272,6 +272,7 @@ impl Fs {
     pub async fn access(&self, path: impl Into<PathInput>, mode: AccessMode) -> FsResult<()> {
         let url = self.resolve(path)?;
         let required = match mode {
+            AccessMode::Exists | AccessMode::Read | AccessMode::Execute => FsPermissionSet::READ,
             AccessMode::Write => FsPermissionSet::WRITE,
         };
         self.check_policy(&url, required, "access")?;
@@ -281,6 +282,56 @@ impl Fs {
             .resolve_policy_url(&mount, &url, required, "access", true)
             .await?;
         mount.provider.access(canonical, mode).await
+    }
+
+    /// Update permission bits (lower 12 bits of POSIX mode) for `path`.
+    pub async fn set_permissions(&self, path: impl Into<PathInput>, mode: u32) -> FsResult<()> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "set_permissions")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::SetPermissions, &url)?;
+        let canonical = self
+            .resolve_policy_url(
+                &mount,
+                &url,
+                FsPermissionSet::WRITE,
+                "set_permissions",
+                true,
+            )
+            .await?;
+        mount.provider.set_permissions(canonical, mode).await
+    }
+
+    /// Update access and/or modification timestamps (in milliseconds since Unix epoch) for `path`.
+    pub async fn set_times(
+        &self,
+        path: impl Into<PathInput>,
+        atime_ms: Option<i64>,
+        mtime_ms: Option<i64>,
+    ) -> FsResult<()> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "set_times")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::SetTimes, &url)?;
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "set_times", true)
+            .await?;
+        mount
+            .provider
+            .set_times(canonical, atime_ms, mtime_ms)
+            .await
+    }
+
+    /// Truncate or zero-extend a regular file to `size` bytes.
+    pub async fn set_len(&self, path: impl Into<PathInput>, size: u64) -> FsResult<()> {
+        let url = self.resolve(path)?;
+        self.check_policy(&url, FsPermissionSet::WRITE, "set_len")?;
+        let mount = self.route(&url)?;
+        mount.require_op(FsOp::SetLen, &url)?;
+        let canonical = self
+            .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "set_len", true)
+            .await?;
+        mount.provider.set_len(canonical, size).await
     }
 
     /// Rename an entry within the same mount.

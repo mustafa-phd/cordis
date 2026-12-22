@@ -72,9 +72,12 @@ macro_rules! define_conformance_tests {
             conformance_case!(conditional_does_not_replace_directory);
             conformance_case!(conditional_does_not_match_version_after_rename);
 
-            // 4. access (2)
+            // 4. access and metadata (5)
             conformance_case!(access_resolves_for_existing_entry);
             conformance_case!(access_rejects_missing_entry);
+            conformance_case!(access_checks_modes_and_set_permissions);
+            conformance_case!(set_times_updates_timestamps_without_altering_content);
+            conformance_case!(set_len_truncates_extends_and_rejects_directories);
 
             // 5. stat (4)
             conformance_case!(stat_reports_file_with_length);

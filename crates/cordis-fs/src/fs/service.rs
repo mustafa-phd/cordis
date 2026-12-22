@@ -9,7 +9,7 @@ use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::intercept::{FsIntercept, FsPolicy};
 use crate::path::{PathInput, assert_location, is_hierarchical, resolve_path};
 use crate::provider::FsProvider;
-use crate::ref_::{DirRef, FileRef};
+use crate::ref_::{DirRef, EntryRef, FileRef};
 use crate::walk::{GlobOptions, WalkOptions, WalkStream, start_glob, start_walk};
 use crate::watcher::Watcher;
 
@@ -219,6 +219,15 @@ impl Fs {
         let url = resolve_path(path, base)?;
         assert_location(&url)?;
         Ok(url)
+    }
+
+    /// Create an [`EntryRef`] for `path`.
+    pub fn entry(&self, path: impl Into<PathInput>) -> FsResult<EntryRef> {
+        let url = self.resolve(path)?;
+        Ok(EntryRef {
+            fs: self.clone(),
+            url,
+        })
     }
 
     /// Create a [`FileRef`] for `path`.

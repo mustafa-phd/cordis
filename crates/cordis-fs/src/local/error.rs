@@ -18,11 +18,23 @@ pub enum Operation {
     Symlink,
     Readlink,
     Realpath,
+    SetPermissions,
+    SetTimes,
+    SetLen,
 }
 
 impl Operation {
     fn is_mutating_existing(self) -> bool {
-        matches!(self, Self::Write | Self::Rename | Self::Remove | Self::Copy)
+        matches!(
+            self,
+            Self::Write
+                | Self::Rename
+                | Self::Remove
+                | Self::Copy
+                | Self::SetPermissions
+                | Self::SetTimes
+                | Self::SetLen
+        )
     }
 }
 

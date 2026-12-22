@@ -13,8 +13,8 @@ use crate::{
 
 use super::state::MemoryState;
 use super::types::{
-    ClockFn, DirNode, Entry, EntryRef, FileNode, MemoryTree, Scope, Subscription, locate,
-    match_entry, place, slice_bytes, starts_with, unlink,
+    ClockFn, DEFAULT_DIR_MODE, DEFAULT_FILE_MODE, DirNode, Entry, EntryMut, EntryRef, FileNode,
+    MemoryTree, Scope, Subscription, locate, match_entry, place, slice_bytes, starts_with, unlink,
 };
 
 /// Pure-Rust in-memory virtual filesystem provider.
@@ -129,7 +129,7 @@ fn populate_tree(
                         format!("expected a file at {url}"),
                     ));
                 }
-                let file = state.create_file(Arc::new(bytes.clone()), now);
+                let file = state.create_file(Arc::new(bytes.clone()), now, None);
                 let (parent, name) =
                     state
                         .lookup_parent_mut(&location, true, now)?
@@ -169,6 +169,8 @@ fn populate_tree(
                         Entry::Directory(DirNode {
                             children: BTreeMap::new(),
                             mtime_ms: now,
+                            atime_ms: None,
+                            mode: DEFAULT_DIR_MODE,
                         })
                     });
                 }
@@ -282,11 +284,21 @@ impl FsProvider for MemoryFs {
                 {
                     Arc::make_mut(&mut existing.content).extend_from_slice(&content);
                     existing.mtime_ms = now;
+                    if let Some(mode) = options.mode {
+                        existing.mode = mode & 0o7777;
+                    }
                     existing.version = version.clone();
                 } else {
+                    let preserved_mode = match parent.children.get(&name) {
+                        Some(Entry::File(existing)) => existing.mode,
+                        _ => DEFAULT_FILE_MODE,
+                    };
+                    let mode = options.mode.map_or(preserved_mode, |m| m & 0o7777);
                     let file = FileNode {
                         content: Arc::new(content),
                         mtime_ms: now,
+                        atime_ms: None,
+                        mode,
                         version: version.clone(),
                     };
                     place(parent, name, Entry::File(file), now);
@@ -303,12 +315,142 @@ impl FsProvider for MemoryFs {
         })
     }
 
-    fn access(&self, url: Url, _mode: AccessMode) -> BoxFuture<'_, FsResult<()>> {
+    fn access(&self, url: Url, mode: AccessMode) -> BoxFuture<'_, FsResult<()>> {
         Box::pin(async move {
             let location = locate(&url)?;
             let now = (self.clock)();
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            state.find_entry(&location, now)?;
+            let entry = state.find_entry(&location, now)?;
+            let bits = entry.mode();
+            let permitted = match mode {
+                AccessMode::Exists => true,
+                AccessMode::Read => (bits & 0o400) != 0,
+                AccessMode::Write => (bits & 0o200) != 0,
+                AccessMode::Execute => (bits & 0o100) != 0,
+            };
+            if !permitted {
+                return Err(FsError::new(
+                    FsErrorCode::PermissionDenied,
+                    Some(url.clone()),
+                    format!("permission denied: {url}"),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn set_permissions(&self, url: Url, mode: u32) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            let location = locate(&url)?;
+            let notifications = {
+                let now = (self.clock)();
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let next_rev = state.revision + 1;
+                let is_dir = match state.find_entry_mut(&location, now)? {
+                    EntryMut::File(file) => {
+                        file.mode = mode & 0o7777;
+                        file.version = next_rev.to_string();
+                        false
+                    }
+                    EntryMut::Directory(dir) => {
+                        dir.mode = mode & 0o7777;
+                        true
+                    }
+                };
+                state.revision = next_rev;
+                state.collect_notifications(&location.root, &location.names, is_dir)
+            };
+            for (watcher, changed_url) in notifications {
+                watcher.emit_change(changed_url);
+            }
+            Ok(())
+        })
+    }
+
+    fn set_times(
+        &self,
+        url: Url,
+        atime_ms: Option<i64>,
+        mtime_ms: Option<i64>,
+    ) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            let location = locate(&url)?;
+            let notifications = {
+                let now = (self.clock)();
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let next_rev = state.revision + 1;
+                let is_dir = match state.find_entry_mut(&location, now)? {
+                    EntryMut::File(file) => {
+                        if let Some(a) = atime_ms {
+                            file.atime_ms = Some(a);
+                        }
+                        if let Some(m) = mtime_ms {
+                            file.mtime_ms = m;
+                        }
+                        file.version = next_rev.to_string();
+                        false
+                    }
+                    EntryMut::Directory(dir) => {
+                        if let Some(a) = atime_ms {
+                            dir.atime_ms = Some(a);
+                        }
+                        if let Some(m) = mtime_ms {
+                            dir.mtime_ms = m;
+                        }
+                        true
+                    }
+                };
+                state.revision = next_rev;
+                state.collect_notifications(&location.root, &location.names, is_dir)
+            };
+            for (watcher, changed_url) in notifications {
+                watcher.emit_change(changed_url);
+            }
+            Ok(())
+        })
+    }
+
+    fn set_len(&self, url: Url, size: u64) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            let location = locate(&url)?;
+            if location.directory || location.names.is_empty() {
+                return Err(FsError::new(
+                    FsErrorCode::IsADirectory,
+                    Some(url.clone()),
+                    format!("is a directory: {url}"),
+                ));
+            }
+            let new_len = usize::try_from(size).map_err(|_| {
+                FsError::new(
+                    FsErrorCode::Unknown,
+                    Some(url.clone()),
+                    format!("file length {size} exceeds platform usize"),
+                )
+            })?;
+            let notifications = {
+                let now = (self.clock)();
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let next_rev = state.revision + 1;
+                match state.find_entry_mut(&location, now)? {
+                    EntryMut::File(file) => {
+                        Arc::make_mut(&mut file.content).resize(new_len, 0);
+                        file.mtime_ms = now;
+                        file.version = next_rev.to_string();
+                    }
+                    EntryMut::Directory(_) => {
+                        return Err(FsError::new(
+                            FsErrorCode::IsADirectory,
+                            Some(url.clone()),
+                            format!("is a directory: {url}"),
+                        ));
+                    }
+                }
+                state.revision = next_rev;
+                state.collect_notifications(&location.root, &location.names, false)
+            };
+            for (watcher, changed_url) in notifications {
+                watcher.emit_change(changed_url);
+            }
             Ok(())
         })
     }
@@ -453,7 +595,7 @@ impl FsProvider for MemoryFs {
                     entry_type: EntryType::File,
                     size: f.content.len() as u64,
                     mtime_ms: f.mtime_ms,
-                    mode: None,
+                    mode: Some(f.mode),
                     ino: None,
                     dev: None,
                     version: if self.capabilities.conditional.stat {
@@ -466,7 +608,7 @@ impl FsProvider for MemoryFs {
                     entry_type: EntryType::Directory,
                     size: 0,
                     mtime_ms: d.mtime_ms,
-                    mode: None,
+                    mode: Some(d.mode),
                     ino: None,
                     dev: None,
                     version: None,
@@ -475,7 +617,7 @@ impl FsProvider for MemoryFs {
                     entry_type: EntryType::Directory,
                     size: 0,
                     mtime_ms,
-                    mode: None,
+                    mode: Some(DEFAULT_DIR_MODE),
                     ino: None,
                     dev: None,
                     version: None,
@@ -541,6 +683,8 @@ impl FsProvider for MemoryFs {
                     Entry::Directory(DirNode {
                         children: BTreeMap::new(),
                         mtime_ms: now,
+                        atime_ms: None,
+                        mode: DEFAULT_DIR_MODE,
                     }),
                     now,
                 );
@@ -563,6 +707,8 @@ impl FsProvider for MemoryFs {
                         Entry::Directory(DirNode {
                             children: BTreeMap::new(),
                             mtime_ms: now,
+                            atime_ms: None,
+                            mode: DEFAULT_DIR_MODE,
                         }),
                         now,
                     );
@@ -599,8 +745,8 @@ impl FsProvider for MemoryFs {
             let notifications = {
                 let now = (self.clock)();
                 let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                let src_content = match state.find_entry(&from, now)? {
-                    EntryRef::File(src_file) => Arc::clone(&src_file.content),
+                let (src_content, src_mode) = match state.find_entry(&from, now)? {
+                    EntryRef::File(src_file) => (Arc::clone(&src_file.content), src_file.mode),
                     EntryRef::Directory(_) | EntryRef::EmptyDir(_) => {
                         return Err(FsError::new(
                             FsErrorCode::IsADirectory,
@@ -610,7 +756,7 @@ impl FsProvider for MemoryFs {
                     }
                 };
                 state.check_write_target(&to, exclusive, None, now)?;
-                let new_file = state.create_file(src_content, now);
+                let new_file = state.create_file(src_content, now, Some(src_mode));
                 let (parent, name) = state
                     .lookup_parent_mut(&to, false, now)?
                     .expect("verified non-root target");

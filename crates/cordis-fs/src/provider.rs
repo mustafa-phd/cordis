@@ -123,10 +123,16 @@ pub struct SupportedOps {
     pub readlink: bool,
     pub realpath: bool,
     pub watch: bool,
+    #[serde(default)]
+    pub set_permissions: bool,
+    #[serde(default)]
+    pub set_times: bool,
+    #[serde(default)]
+    pub set_len: bool,
 }
 
 impl SupportedOps {
-    /// All 13 operations enabled.
+    /// All operations enabled.
     pub const ALL: Self = Self {
         read: true,
         write: true,
@@ -141,6 +147,9 @@ impl SupportedOps {
         readlink: true,
         realpath: true,
         watch: true,
+        set_permissions: true,
+        set_times: true,
+        set_len: true,
     };
 
     /// Standard non-symlink operations (as supported by `MemoryFs`).
@@ -158,6 +167,9 @@ impl SupportedOps {
         readlink: false,
         realpath: false,
         watch: true,
+        set_permissions: true,
+        set_times: true,
+        set_len: true,
     };
 }
 
@@ -362,6 +374,44 @@ pub trait FsProvider: Send + Sync {
             Some(watcher.url().clone()),
             "provider does not support watch()",
         ))
+    }
+
+    /// 14. Update permission bits (lower 12 bits of POSIX mode) for an entry.
+    fn set_permissions(&self, url: Url, _mode: u32) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            Err(FsError::new(
+                FsErrorCode::NotSupported,
+                Some(url),
+                "provider does not support set_permissions()",
+            ))
+        })
+    }
+
+    /// 15. Update access and/or modification timestamps (in milliseconds since Unix epoch).
+    fn set_times(
+        &self,
+        url: Url,
+        _atime_ms: Option<i64>,
+        _mtime_ms: Option<i64>,
+    ) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            Err(FsError::new(
+                FsErrorCode::NotSupported,
+                Some(url),
+                "provider does not support set_times()",
+            ))
+        })
+    }
+
+    /// 16. Truncate or zero-extend a regular file to `size` bytes.
+    fn set_len(&self, url: Url, _size: u64) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            Err(FsError::new(
+                FsErrorCode::NotSupported,
+                Some(url),
+                "provider does not support set_len()",
+            ))
+        })
     }
 
     /// Synchronously resolve all symbolic links in `url` for policy-checked `watch()` calls.

@@ -20,9 +20,15 @@ pub(super) fn try_ficlone(src: &std::fs::File, dest: &std::fs::File) -> io::Resu
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-pub(super) fn check_write_access(c_path: &std::ffi::CStr) -> io::Result<()> {
+pub(super) fn check_access(c_path: &std::ffi::CStr, mode: crate::AccessMode) -> io::Result<()> {
+    let amode = match mode {
+        crate::AccessMode::Exists => libc::F_OK,
+        crate::AccessMode::Read => libc::R_OK,
+        crate::AccessMode::Write => libc::W_OK,
+        crate::AccessMode::Execute => libc::X_OK,
+    };
     // SAFETY: `c_path` is a valid NUL-terminated C string for the duration of the call.
-    let rc = unsafe { libc::access(c_path.as_ptr(), libc::W_OK) };
+    let rc = unsafe { libc::access(c_path.as_ptr(), amode) };
     if rc == 0 {
         Ok(())
     } else {
