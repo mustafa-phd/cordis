@@ -5,8 +5,8 @@ use cordis_hmr::http::{
     MAX_COOKIE_HEADER_BYTES, MAX_COOKIE_PAIRS, ParsedLastEventId, SseFormatError,
     encode_event_chunk, encode_shared_event_chunk, format_envelope_json, format_hmr_session_cookie,
     format_sse_event, generate_ephemeral_token, is_allowed_sec_fetch_site, is_loopback_authority,
-    is_valid_loopback_origin, is_valid_loopback_referer, parse_last_event_id_str,
-    scan_cookie_header_for_name,
+    is_valid_loopback_origin, is_valid_loopback_referer, parse_last_event_id_query,
+    parse_last_event_id_str, scan_cookie_header_for_name,
 };
 use cordis_hmr::protocol::{HmrEventEnvelope, ReloadEvent};
 use cordis_hmr::watcher::SharedHmrEvent;
@@ -514,5 +514,432 @@ fn client_js_skipped_listener_clears_active_error_and_reconciles_overlay_on_unch
     assert!(
         skipped_block.contains("dispatch(\"skipped\", payload.event, payload)"),
         "expected skipped listener to continue dispatching skipped events"
+    );
+}
+
+#[test]
+fn parse_last_event_id_query_decodes_and_validates_bounded_cursors() {
+    assert_eq!(
+        parse_last_event_id_query("last_event_id=a1b2c3d4e5f60718%3A42"),
+        Some(ParsedLastEventId {
+            epoch: Some("a1b2c3d4e5f60718".to_owned()),
+            seq: 42,
+        })
+    );
+    assert_eq!(
+        parse_last_event_id_query("foo=1&last_event_id=epoch1%3a0&bar=2"),
+        Some(ParsedLastEventId {
+            epoch: Some("epoch1".to_owned()),
+            seq: 0,
+        })
+    );
+    assert_eq!(
+        parse_last_event_id_query("last_event_id=epoch1:9"),
+        Some(ParsedLastEventId {
+            epoch: Some("epoch1".to_owned()),
+            seq: 9,
+        })
+    );
+    assert_eq!(
+        parse_last_event_id_query("last_event_id=17"),
+        Some(ParsedLastEventId {
+            epoch: None,
+            seq: 17,
+        })
+    );
+    // First matching `last_event_id` parameter wins.
+    assert_eq!(
+        parse_last_event_id_query("last_event_id=ep1%3A3&last_event_id=ep2%3A9"),
+        Some(ParsedLastEventId {
+            epoch: Some("ep1".to_owned()),
+            seq: 3,
+        })
+    );
+
+    // Malformed, empty, control-char, or invalid percent-encoded values return None.
+    for invalid in [
+        "",
+        "other=1",
+        "last_event_id=",
+        "last_event_id=%20",
+        "last_event_id=%3A1",
+        "last_event_id=epoch%3A",
+        "last_event_id=epoch%3Aabc",
+        "last_event_id=epoch%3",
+        "last_event_id=epoch%",
+        "last_event_id=epoch%ZZ1",
+        "last_event_id=%FF%FE%3A1",
+        "last_event_id=bad%00epoch%3A1",
+        "last_event_id=bad%0Depoch%3A1",
+        "last_event_id=bad%0Aepoch%3A1",
+        "last_event_id=bad%20epoch%3A1",
+    ] {
+        assert_eq!(
+            parse_last_event_id_query(invalid),
+            None,
+            "expected invalid query string to return None: {invalid:?}"
+        );
+    }
+
+    // Oversized value (> 128 bytes) returns None.
+    let oversized_val = format!("last_event_id={}:1", "a".repeat(128));
+    assert_eq!(parse_last_event_id_query(&oversized_val), None);
+    assert_eq!(
+        parse_last_event_id_str(&format!("{}:1", "a".repeat(128))),
+        None
+    );
+
+    // Oversized query string (> 2048 bytes) returns None.
+    let oversized_query = format!("pad={}&last_event_id=ep1%3A1", "x".repeat(2048));
+    assert_eq!(parse_last_event_id_query(&oversized_query), None);
+
+    // Excessive query pairs (> 64) returns None.
+    let mut many_pairs = String::new();
+    for i in 0..65 {
+        many_pairs.push_str(&format!("k{i}=v&"));
+    }
+    many_pairs.push_str("last_event_id=ep1%3A1");
+    assert_eq!(parse_last_event_id_query(&many_pairs), None);
+}
+
+#[test]
+fn client_js_tracks_last_event_id_and_reconciles_active_errors_on_non_replayed_connected() {
+    assert!(HMR_CLIENT_JS.contains("var lastEventId = null;"));
+    assert!(HMR_CLIENT_JS.contains("function recordLastEventId(ev)"));
+    assert!(HMR_CLIENT_JS.contains("ev.lastEventId"));
+    assert!(HMR_CLIENT_JS.contains("function buildEventsUrl(cursor)"));
+    assert!(HMR_CLIENT_JS.contains("last_event_id="));
+    assert!(HMR_CLIENT_JS.contains("encodeURIComponent(cursor)"));
+
+    let connected_start = HMR_CLIENT_JS
+        .find("source.addEventListener(\"connected\"")
+        .expect("expected connected EventSource listener");
+    let failed_start = HMR_CLIENT_JS
+        .find("source.addEventListener(\"failed\"")
+        .expect("expected failed EventSource listener");
+    assert!(connected_start < failed_start);
+
+    let connected_block = &HMR_CLIENT_JS[connected_start..failed_start];
+    assert!(connected_block.contains("recordLastEventId(ev)"));
+    assert!(connected_block.contains("if (!sentCursor)"));
+    assert!(connected_block.contains("activeErrors.clear()"));
+    assert!(connected_block.contains("clearOverlay()"));
+}
+
+#[test]
+fn client_js_runtime_preserves_last_event_id_and_reconciles_active_errors_on_reconnect() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let harness = r##"
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+const clientCode = fs.readFileSync(0, "utf8");
+
+function runScenario(fn) {
+  const sources = [];
+  const timers = [];
+  let reloadCount = 0;
+
+  class FakeElement {
+    constructor(tag = "") {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.attributes = new Map();
+      this.className = "";
+      this.textContent = "";
+    }
+    get firstChild() {
+      return this.children[0] || null;
+    }
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, v);
+    }
+    addEventListener() {}
+    attachShadow() {
+      return new FakeElement("#shadow-root");
+    }
+  }
+
+  const registry = new Map();
+  const body = new FakeElement("body");
+  const document = {
+    currentScript: null,
+    body,
+    documentElement: body,
+    createElement(tag) {
+      const Ctor = registry.get(tag);
+      const el = Ctor ? new Ctor() : new FakeElement(tag);
+      el.tagName = String(tag).toUpperCase();
+      return el;
+    },
+    querySelector(tag) {
+      return body.children.find((c) => c.tagName === tag.toUpperCase()) || null;
+    }
+  };
+
+  class FakeEventSource {
+    constructor(url, opts) {
+      this.url = url;
+      this.opts = opts;
+      this.closed = false;
+      this.listeners = new Map();
+      this.onerror = null;
+      sources.push(this);
+    }
+    addEventListener(name, cb) {
+      const list = this.listeners.get(name) || [];
+      list.push(cb);
+      this.listeners.set(name, list);
+    }
+    emit(name, dataObj, lastEventId = "") {
+      const list = this.listeners.get(name) || [];
+      const ev = { data: JSON.stringify(dataObj), lastEventId };
+      for (const cb of list) cb(ev);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const sandbox = {
+    HTMLElement: FakeElement,
+    customElements: {
+      get: (tag) => registry.get(tag),
+      define: (tag, ctor) => registry.set(tag, ctor)
+    },
+    document,
+    EventSource: FakeEventSource,
+    URL,
+    encodeURIComponent,
+    console,
+    setTimeout(cb) {
+      const id = timers.length + 1;
+      timers.push({ id, cb, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    fetch: () => Promise.resolve({ ok: true, status: 204 }),
+    window: null
+  };
+  sandbox.window = {
+    location: {
+      origin: "http://127.0.0.1:3000",
+      reload() {
+        reloadCount += 1;
+      }
+    },
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  vm.runInNewContext(clientCode, sandbox);
+
+  async function flushReconnect() {
+    while (timers.length > 0) {
+      const t = timers.shift();
+      if (!t.cleared) t.cb();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  return fn({
+    sources,
+    document,
+    flushReconnect,
+    getReloadCount: () => reloadCount
+  });
+}
+
+(async () => {
+  // Scenario 1: Cursor-replayed reconnect appends ?last_event_id=<encoded>, preserves
+  // activeErrors on connected, and clears overlay when replayed reloaded events arrive.
+  await runScenario(async ({ sources, document, flushReconnect, getReloadCount }) => {
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0].url, "/hmr/events");
+
+    sources[0].emit(
+      "connected",
+      { seq: 0, event: { latest_seq: 0, server_epoch: "ep1" } },
+      "ep1:0"
+    );
+    sources[0].emit(
+      "failed",
+      {
+        seq: 1,
+        event: {
+          path: "/a.wasm",
+          error: { phase: "compile", plugin_name: "a", path: "/a.wasm", message: "err a", fiber_ids: [] }
+        }
+      },
+      "ep1:1"
+    );
+    sources[0].emit(
+      "failed",
+      {
+        seq: 2,
+        event: {
+          path: "/b.wasm",
+          error: { phase: "compile", plugin_name: "b", path: "/b.wasm", message: "err b", fiber_ids: [] }
+        }
+      },
+      "ep1:2"
+    );
+    assert.ok(document.querySelector("cordis-error-overlay"));
+
+    sources[0].onerror();
+    assert.equal(sources[0].closed, true);
+    await flushReconnect();
+
+    assert.equal(sources.length, 2);
+    assert.equal(sources[1].url, "/hmr/events?last_event_id=ep1%3A2");
+
+    // Replayed connected keeps existing activeErrors until replayed events clear them.
+    sources[1].emit(
+      "connected",
+      { seq: 4, event: { latest_seq: 4, server_epoch: "ep1" } },
+      "ep1:4"
+    );
+    assert.ok(document.querySelector("cordis-error-overlay"));
+
+    sources[1].emit(
+      "reloaded",
+      { seq: 3, event: { path: "/a.wasm", plugin_name: "a", replaced_fibers: 1 } },
+      "ep1:3"
+    );
+    assert.ok(document.querySelector("cordis-error-overlay"));
+
+    sources[1].emit(
+      "reloaded",
+      { seq: 4, event: { path: "/b.wasm", plugin_name: "b", replaced_fibers: 1 } },
+      "ep1:4"
+    );
+    assert.equal(document.querySelector("cordis-error-overlay"), null);
+    assert.equal(getReloadCount(), 0);
+  });
+
+  // Scenario 2: Non-replayed snapshot reconnect (no lastEventId) clears stale activeErrors
+  // and overlay on connected before subsequent snapshot failed frames arrive.
+  await runScenario(async ({ sources, document, flushReconnect, getReloadCount }) => {
+    sources[0].emit("connected", { seq: 0, event: { latest_seq: 0, server_epoch: "ep1" } }, "");
+    sources[0].emit(
+      "failed",
+      {
+        seq: 1,
+        event: {
+          path: "/stale.wasm",
+          error: { phase: "compile", plugin_name: "stale", path: "/stale.wasm", message: "old", fiber_ids: [] }
+        }
+      },
+      ""
+    );
+    sources[0].emit(
+      "failed",
+      {
+        seq: 2,
+        event: {
+          path: "/still-bad.wasm",
+          error: { phase: "compile", plugin_name: "bad", path: "/still-bad.wasm", message: "bad", fiber_ids: [] }
+        }
+      },
+      ""
+    );
+    assert.ok(document.querySelector("cordis-error-overlay"));
+
+    sources[0].onerror();
+    await flushReconnect();
+    assert.equal(sources.length, 2);
+    assert.equal(sources[1].url, "/hmr/events");
+
+    // Fresh snapshot connected clears stale errors & overlay before snapshot failed frames.
+    sources[1].emit("connected", { seq: 3, event: { latest_seq: 3, server_epoch: "ep1" } }, "");
+    assert.equal(document.querySelector("cordis-error-overlay"), null);
+
+    // Server sends only /still-bad.wasm in the fresh snapshot; fixing it clears the overlay completely.
+    sources[1].emit(
+      "failed",
+      {
+        seq: 3,
+        event: {
+          path: "/still-bad.wasm",
+          error: { phase: "compile", plugin_name: "bad", path: "/still-bad.wasm", message: "bad", fiber_ids: [] }
+        }
+      },
+      ""
+    );
+    assert.ok(document.querySelector("cordis-error-overlay"));
+
+    sources[1].emit(
+      "reloaded",
+      { seq: 4, event: { path: "/still-bad.wasm", plugin_name: "bad", replaced_fibers: 1 } },
+      ""
+    );
+    assert.equal(document.querySelector("cordis-error-overlay"), null);
+    assert.equal(getReloadCount(), 0);
+  });
+
+  // Scenario 3: Epoch mismatch on reconnect triggers window.location.reload().
+  await runScenario(async ({ sources, flushReconnect, getReloadCount }) => {
+    sources[0].emit("connected", { seq: 0, event: { latest_seq: 0, server_epoch: "ep1" } }, "ep1:0");
+    sources[0].onerror();
+    await flushReconnect();
+    assert.equal(sources[1].url, "/hmr/events?last_event_id=ep1%3A0");
+
+    sources[1].emit("connected", { seq: 0, event: { latest_seq: 0, server_epoch: "ep2" } }, "ep2:0");
+    assert.equal(getReloadCount(), 1);
+  });
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+
+    let mut child = match Command::new("node")
+        .arg("-e")
+        .arg(harness)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to spawn node for client_js runtime test: {err}"),
+    };
+
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(HMR_CLIENT_JS.as_bytes())
+        .expect("write HMR_CLIENT_JS to node stdin");
+
+    let output = child.wait_with_output().expect("wait for node");
+    assert!(
+        output.status.success(),
+        "node client_js runtime test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }

@@ -1214,3 +1214,189 @@ async fn skipped_digest_unchanged_clears_fresh_tab_active_errors_while_other_ski
         "expected no stale active error before live custom event, got: {next_frame}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hmr_events_supports_last_event_id_query_fallback_and_header_precedence() {
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr = WasmHmr::new(
+        ctx,
+        loader,
+        cordis_hmr::HmrConfig {
+            replay_buffer_capacity: 3,
+            event_channel_capacity: 8,
+            ..cordis_hmr::HmrConfig::default()
+        },
+    );
+    let control = HmrHttpControl::new(hmr.clone());
+    let cookie = format!("{HMR_SESSION_COOKIE_NAME}={}", control.auth_token());
+    let epoch = hmr.server_epoch().to_owned();
+
+    // Emit seq 1 (failed), seq 2 (reloaded), seq 3 (custom).
+    let path_a = "/workspace/plugins/alpha.wasm";
+    hmr.publish_event(ReloadEvent::Failed {
+        path: path_a.to_owned(),
+        error: ReloadError {
+            phase: ReloadErrorPhase::Compile,
+            plugin_name: "alpha".to_owned(),
+            path: path_a.to_owned(),
+            message: "syntax error".to_owned(),
+            fiber_ids: Vec::new(),
+        },
+    });
+    hmr.publish_event(ReloadEvent::Reloaded {
+        path: path_a.to_owned(),
+        plugin_name: "alpha".to_owned(),
+        replaced_fibers: 1,
+    });
+    hmr.publish_custom_event("island:refresh", "v2").unwrap();
+    assert_eq!(hmr.status().latest_seq, 3);
+
+    // 1. Query parameter fallback (percent-encoded epoch%3Aseq) replays seq 2 and seq 3.
+    let query_uri = format!("{HMR_EVENTS_ROUTE}?last_event_id={epoch}%3A1");
+    let query_req = TestRequest::get()
+        .uri(&query_uri)
+        .header("host", "127.0.0.1:41234")
+        .header("accept", SSE_CONTENT_TYPE)
+        .header("cookie", cookie.as_str())
+        .to_http_request();
+    let mut query_body = control
+        .handle_ntex_request(&query_req, Bytes::new())
+        .await
+        .take_body();
+    let conn = String::from_utf8(next_stream_chunk(&mut query_body).await.to_vec()).unwrap();
+    assert!(conn.contains("event: connected\n"), "got: {conn}");
+    let replay_reloaded =
+        String::from_utf8(next_stream_chunk(&mut query_body).await.to_vec()).unwrap();
+    assert!(
+        replay_reloaded.contains(&format!("id: {epoch}:2\n"))
+            && replay_reloaded.contains("event: reloaded\n"),
+        "expected replayed reloaded seq 2, got: {replay_reloaded}"
+    );
+    let replay_custom =
+        String::from_utf8(next_stream_chunk(&mut query_body).await.to_vec()).unwrap();
+    assert!(
+        replay_custom.contains(&format!("id: {epoch}:3\n"))
+            && replay_custom.contains("event: custom\n")
+            && replay_custom.contains("island:refresh"),
+        "expected replayed custom seq 3, got: {replay_custom}"
+    );
+
+    // 2. Empty/whitespace Last-Event-ID header falls back to last_event_id query parameter.
+    let empty_hdr_req = TestRequest::get()
+        .uri(&query_uri)
+        .header("host", "127.0.0.1:41234")
+        .header("accept", SSE_CONTENT_TYPE)
+        .header("cookie", cookie.as_str())
+        .header("last-event-id", "   ")
+        .to_http_request();
+    let mut empty_hdr_body = control
+        .handle_ntex_request(&empty_hdr_req, Bytes::new())
+        .await
+        .take_body();
+    let _ = next_stream_chunk(&mut empty_hdr_body).await;
+    let first_replayed =
+        String::from_utf8(next_stream_chunk(&mut empty_hdr_body).await.to_vec()).unwrap();
+    assert!(
+        first_replayed.contains(&format!("id: {epoch}:2\n")),
+        "expected empty header to fall back to query param, got: {first_replayed}"
+    );
+
+    // 3. Present Last-Event-ID header takes precedence over last_event_id query parameter.
+    let hdr_wins_req = TestRequest::get()
+        .uri(&query_uri)
+        .header("host", "127.0.0.1:41234")
+        .header("accept", SSE_CONTENT_TYPE)
+        .header("cookie", cookie.as_str())
+        .header("last-event-id", format!("{epoch}:2"))
+        .to_http_request();
+    let mut hdr_wins_body = control
+        .handle_ntex_request(&hdr_wins_req, Bytes::new())
+        .await
+        .take_body();
+    let _ = next_stream_chunk(&mut hdr_wins_body).await;
+    let only_seq3 =
+        String::from_utf8(next_stream_chunk(&mut hdr_wins_body).await.to_vec()).unwrap();
+    assert!(
+        only_seq3.contains(&format!("id: {epoch}:3\n")) && only_seq3.contains("event: custom\n"),
+        "expected header cursor to take precedence over query cursor, got: {only_seq3}"
+    );
+
+    // 4. Epoch mismatch via last_event_id query parameter triggers FullReload.
+    let wrong_epoch_req = TestRequest::get()
+        .uri(&format!("{HMR_EVENTS_ROUTE}?last_event_id=deadbeef%3A1"))
+        .header("host", "127.0.0.1:41234")
+        .header("accept", SSE_CONTENT_TYPE)
+        .header("cookie", cookie.as_str())
+        .to_http_request();
+    let mut wrong_epoch_body = control
+        .handle_ntex_request(&wrong_epoch_req, Bytes::new())
+        .await
+        .take_body();
+    let _ = next_stream_chunk(&mut wrong_epoch_body).await;
+    let fr_epoch =
+        String::from_utf8(next_stream_chunk(&mut wrong_epoch_body).await.to_vec()).unwrap();
+    assert!(
+        fr_epoch.contains("event: full-reload\n"),
+        "expected full-reload on mismatched query epoch, got: {fr_epoch}"
+    );
+
+    // 5. Evicted cursor via last_event_id query parameter triggers FullReload.
+    hmr.publish_event(ReloadEvent::Failed {
+        path: "/workspace/plugins/beta.wasm".to_owned(),
+        error: ReloadError {
+            phase: ReloadErrorPhase::Compile,
+            plugin_name: "beta".to_owned(),
+            path: "/workspace/plugins/beta.wasm".to_owned(),
+            message: "beta error".to_owned(),
+            fiber_ids: Vec::new(),
+        },
+    });
+    hmr.publish_custom_event("island:refresh", "v3").unwrap();
+    // latest_seq is now 5 with capacity 3 (oldest_seq = 3), so seq 1 is evicted.
+    let evicted_req = TestRequest::get()
+        .uri(&query_uri)
+        .header("host", "127.0.0.1:41234")
+        .header("accept", SSE_CONTENT_TYPE)
+        .header("cookie", cookie.as_str())
+        .to_http_request();
+    let mut evicted_body = control
+        .handle_ntex_request(&evicted_req, Bytes::new())
+        .await
+        .take_body();
+    let _ = next_stream_chunk(&mut evicted_body).await;
+    let fr_evicted =
+        String::from_utf8(next_stream_chunk(&mut evicted_body).await.to_vec()).unwrap();
+    assert!(
+        fr_evicted.contains("event: full-reload\n"),
+        "expected full-reload on evicted query cursor, got: {fr_evicted}"
+    );
+
+    // 6. Malformed or oversized last_event_id query values safely fall back to None (fresh snapshot).
+    for bad_uri in [
+        format!("{HMR_EVENTS_ROUTE}?last_event_id=%ZZ"),
+        format!("{HMR_EVENTS_ROUTE}?last_event_id={}:1", "a".repeat(200)),
+    ] {
+        let bad_req = TestRequest::get()
+            .uri(&bad_uri)
+            .header("host", "127.0.0.1:41234")
+            .header("accept", SSE_CONTENT_TYPE)
+            .header("cookie", cookie.as_str())
+            .to_http_request();
+        let mut bad_body = control
+            .handle_ntex_request(&bad_req, Bytes::new())
+            .await
+            .take_body();
+        let conn = String::from_utf8(next_stream_chunk(&mut bad_body).await.to_vec()).unwrap();
+        assert!(conn.contains("event: connected\n"), "got: {conn}");
+        let active_err =
+            String::from_utf8(next_stream_chunk(&mut bad_body).await.to_vec()).unwrap();
+        assert!(
+            active_err.contains("event: failed\n")
+                && active_err.contains("\"plugin_name\":\"beta\""),
+            "expected fresh active_errors snapshot for malformed query {bad_uri}, got: {active_err}"
+        );
+    }
+}

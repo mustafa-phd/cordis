@@ -52,6 +52,9 @@ pub const HMR_CLIENT_ROUTE: &str = "/hmr/client.js";
 pub const HMR_SESSION_COOKIE_NAME: &str = "cordis_hmr_session";
 
 const MAX_ACCEPT_HEADER_BYTES: usize = 512;
+const MAX_LAST_EVENT_ID_BYTES: usize = 128;
+const MAX_QUERY_STRING_BYTES: usize = 2048;
+const MAX_QUERY_PAIRS: usize = 64;
 
 /// Returns a loopback-only (`127.0.0.1`) [`SocketAddr`] for binding the HMR control server.
 pub const fn loopback_bind_addr(port: u16) -> SocketAddr {
@@ -521,11 +524,15 @@ pub struct ParsedLastEventId {
 #[doc(hidden)]
 pub fn parse_last_event_id_str(raw: &str) -> Option<ParsedLastEventId> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_LAST_EVENT_ID_BYTES {
         return None;
     }
     if let Some((epoch, seq_str)) = trimmed.split_once(':') {
-        if epoch.is_empty() {
+        if epoch.is_empty()
+            || epoch
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
             return None;
         }
         let seq = seq_str.parse::<u64>().ok()?;
@@ -539,11 +546,72 @@ pub fn parse_last_event_id_str(raw: &str) -> Option<ParsedLastEventId> {
     }
 }
 
+#[doc(hidden)]
+pub fn parse_last_event_id_query(query: &str) -> Option<ParsedLastEventId> {
+    if query.is_empty() || query.len() > MAX_QUERY_STRING_BYTES {
+        return None;
+    }
+    let mut pair_count = 0usize;
+    for segment in query.split('&') {
+        pair_count = pair_count.saturating_add(1);
+        if pair_count > MAX_QUERY_PAIRS {
+            return None;
+        }
+        let Some((key, raw_val)) = segment.split_once('=') else {
+            continue;
+        };
+        if key == "last_event_id" {
+            let decoded = percent_decode_bounded(raw_val, MAX_LAST_EVENT_ID_BYTES)?;
+            return parse_last_event_id_str(&decoded);
+        }
+    }
+    None
+}
+
+fn percent_decode_bounded(input: &str, max_bytes: usize) -> Option<String> {
+    if input.len() > max_bytes.saturating_mul(3) {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let decoded_byte = if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if out.len() >= max_bytes {
+            return None;
+        }
+        out.push(decoded_byte);
+    }
+    String::from_utf8(out).ok()
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_last_event_id(req: &web::HttpRequest) -> Option<ParsedLastEventId> {
-    req.headers()
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_last_event_id_str)
+    if let Some(header_val) = req.headers().get("last-event-id") {
+        let raw = header_val.to_str().ok()?;
+        if !raw.trim().is_empty() {
+            return parse_last_event_id_str(raw);
+        }
+    }
+    parse_last_event_id_query(req.query_string())
 }
 
 #[doc(hidden)]
