@@ -644,6 +644,7 @@ async fn open_websocket_short_timeout_does_not_affect_concurrent_dial_to_same_ho
                 pinned_addrs: None,
                 block_private_ips: false,
                 allow_loopback: false,
+                tls: None,
             },
             None,
         )
@@ -732,6 +733,7 @@ async fn overlapping_http_fetches_enforce_independent_connect_timeouts() {
         pinned_addrs: None,
         block_private_ips: false,
         allow_loopback: false,
+        tls: None,
     };
 
     // Wave 1: short (100ms) and long (2000ms) launched together to the exact same host:port.

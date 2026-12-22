@@ -1,7 +1,4 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::hash::Hash;
-use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,349 +15,24 @@ use crate::body::HttpResponse;
 use crate::config::HttpProxyScope;
 use crate::error::HttpError;
 use crate::events::{ClientWebSocket, FetchInit, WebSocketInit, WsMessage};
-use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT, ProxyKey, ProxyScopeKey};
+use crate::proxy_pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};
 use crate::ssrf::SsrfDnsCache;
 use crate::tls::{HttpTlsConfig, build_rustls_client_config};
 
 use super::HttpTransport;
+use super::client_cache::{
+    CachedPinnedClient, DirectTlsClientKey, LruClientCache, PinnedClientKey, TimeoutClientKey,
+};
 use super::connector::{
     CachedProxyClient, DirectConnector, build_shared_client_cfg, validate_request_headers,
 };
 use super::fetch::execute_fetch;
+use super::tls_cache::{DEFAULT_TLS_CONFIG_CACHE_CAPACITY, TlsConfigCache};
 use super::websocket::execute_websocket;
 use super::ws_handle::{NtexWsState, WsOutCmd, open_ws_channel_pair};
 
 pub const MIN_WORKERS: usize = 1;
 pub const MAX_WORKERS: usize = 16;
-
-fn normalize_pinned_host(host: &str) -> String {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
-        .to_ascii_lowercase()
-}
-
-/// Canonical cache key for pooled pinned direct clients, isolating by host, port,
-/// sorted deduplicated `SocketAddr` list, `block_private_ips`, `allow_loopback`, and
-/// optional explicit `connect_timeout_ms`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PinnedClientKey {
-    host: String,
-    port: u16,
-    addrs: Vec<SocketAddr>,
-    block_private_ips: bool,
-    allow_loopback: bool,
-    connect_timeout_ms: Option<u64>,
-}
-
-impl PinnedClientKey {
-    pub fn new(
-        host: &str,
-        port: u16,
-        addrs: &[SocketAddr],
-        block_private_ips: bool,
-        allow_loopback: bool,
-        connect_timeout_ms: Option<u64>,
-    ) -> Self {
-        let mut canonical_addrs = addrs.to_vec();
-        canonical_addrs.sort_unstable();
-        canonical_addrs.dedup();
-        Self {
-            host: normalize_pinned_host(host),
-            port,
-            addrs: canonical_addrs,
-            block_private_ips,
-            allow_loopback,
-            connect_timeout_ms,
-        }
-    }
-
-    #[inline]
-    pub fn host(&self) -> &str {
-        &self.host
-    }
-
-    #[inline]
-    pub(super) fn port(&self) -> u16 {
-        self.port
-    }
-
-    #[inline]
-    pub fn addrs(&self) -> &[SocketAddr] {
-        &self.addrs
-    }
-
-    #[inline]
-    pub fn connect_timeout_ms(&self) -> Option<u64> {
-        self.connect_timeout_ms
-    }
-}
-
-/// Canonical cache key for per-worker HTTP clients with explicit `connect_timeout` overrides,
-/// isolating by transport security mode, proxy descriptor/scope, and timeout value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct TimeoutClientKey {
-    block_private_ips: bool,
-    proxy: Option<ProxyKey>,
-    connect_timeout_ms: u64,
-}
-
-impl TimeoutClientKey {
-    pub(super) fn direct(block_private_ips: bool, connect_timeout_ms: u64) -> Self {
-        Self {
-            block_private_ips,
-            proxy: None,
-            connect_timeout_ms,
-        }
-    }
-
-    pub(super) fn proxied(
-        block_private_ips: bool,
-        proxy: ProxyKey,
-        connect_timeout_ms: u64,
-    ) -> Self {
-        Self {
-            block_private_ips,
-            proxy: Some(proxy),
-            connect_timeout_ms,
-        }
-    }
-
-    fn matches_proxy_scope(&self, registration_id: u64, scheme: Option<&str>) -> bool {
-        let Some(ref proxy_key) = self.proxy else {
-            return false;
-        };
-        let scope = match proxy_key {
-            ProxyKey::Http { scope, .. }
-            | ProxyKey::Socks { scope, .. }
-            | ProxyKey::Custom { scope, .. } => scope.as_ref(),
-        };
-        let Some(ProxyScopeKey {
-            registration_id: reg_id,
-            scheme: entry_scheme,
-        }) = scope
-        else {
-            return false;
-        };
-        *reg_id == registration_id && scheme.is_none_or(|s| entry_scheme == s)
-    }
-}
-
-/// Pooled pinned direct `ntex::client::Client` whose connector holds an immutable
-/// `PinnedTarget` and optional `connect_timeout_ms`.
-#[derive(Clone)]
-pub(super) struct CachedPinnedClient {
-    pub(super) client: Client,
-}
-
-impl CachedPinnedClient {
-    pub(super) fn new(client: Client) -> Self {
-        Self { client }
-    }
-
-    pub(super) fn close(self) {
-        drop(self.client);
-    }
-}
-
-struct LruCacheNode<K, V> {
-    key: K,
-    value: V,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-/// Bounded O(1) per-worker LRU client cache.
-///
-/// Uses a `HashMap` index paired with a `Vec`-backed doubly-linked list
-/// (`head` = oldest / least recently used, `tail` = newest / most recently used)
-/// under `#![forbid(unsafe_code)]`.
-pub struct LruClientCache<K, V> {
-    max_entries: usize,
-    index: HashMap<K, usize>,
-    nodes: Vec<Option<LruCacheNode<K, V>>>,
-    free_slots: Vec<usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-}
-
-impl<K, V> LruClientCache<K, V>
-where
-    K: Eq + Hash + Clone,
-{
-    pub fn with_capacity(max_entries: usize) -> Self {
-        let initial = max_entries.min(PROXY_DISPATCHER_CACHE_LIMIT);
-        Self {
-            max_entries,
-            index: HashMap::with_capacity(initial),
-            nodes: Vec::with_capacity(initial),
-            free_slots: Vec::new(),
-            head: None,
-            tail: None,
-        }
-    }
-
-    #[inline]
-    pub(super) fn capacity(&self) -> usize {
-        self.max_entries
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
-    #[inline]
-    fn detach(&mut self, idx: usize) {
-        let (prev, next) = {
-            let node = self.nodes[idx].as_mut().expect("valid lru cache node");
-            (node.prev.take(), node.next.take())
-        };
-        match prev {
-            Some(p) => self.nodes[p].as_mut().expect("valid prev node").next = next,
-            None => self.head = next,
-        }
-        match next {
-            Some(n) => self.nodes[n].as_mut().expect("valid next node").prev = prev,
-            None => self.tail = prev,
-        }
-    }
-
-    #[inline]
-    fn push_tail(&mut self, idx: usize) {
-        let old_tail = self.tail;
-        {
-            let node = self.nodes[idx].as_mut().expect("valid lru cache node");
-            node.prev = old_tail;
-            node.next = None;
-        }
-        match old_tail {
-            Some(t) => self.nodes[t].as_mut().expect("valid tail node").next = Some(idx),
-            None => self.head = Some(idx),
-        }
-        self.tail = Some(idx);
-    }
-
-    #[inline]
-    fn move_to_tail(&mut self, idx: usize) {
-        if self.tail == Some(idx) {
-            return;
-        }
-        self.detach(idx);
-        self.push_tail(idx);
-    }
-
-    fn remove_node(&mut self, idx: usize) -> LruCacheNode<K, V> {
-        self.detach(idx);
-        let node = self.nodes[idx].take().expect("valid lru cache node");
-        self.free_slots.push(idx);
-        self.index.remove(&node.key);
-        node
-    }
-
-    fn insert_node(&mut self, key: K, value: V) -> usize {
-        let node = LruCacheNode {
-            key: key.clone(),
-            value,
-            prev: None,
-            next: None,
-        };
-        let idx = match self.free_slots.pop() {
-            Some(slot) => {
-                self.nodes[slot] = Some(node);
-                slot
-            }
-            None => {
-                let slot = self.nodes.len();
-                self.nodes.push(Some(node));
-                slot
-            }
-        };
-        self.index.insert(key, idx);
-        self.push_tail(idx);
-        idx
-    }
-
-    pub fn get_or_insert_with<F, E, C>(
-        &mut self,
-        key: K,
-        create: F,
-        mut on_evict: C,
-    ) -> Result<V, E>
-    where
-        V: Clone,
-        F: FnOnce(&K) -> Result<V, E>,
-        C: FnMut(V),
-    {
-        if self.max_entries == 0 {
-            return create(&key);
-        }
-
-        if let Some(&idx) = self.index.get(&key) {
-            self.move_to_tail(idx);
-            return Ok(self.nodes[idx]
-                .as_ref()
-                .expect("valid lru cache node")
-                .value
-                .clone());
-        }
-
-        let value = create(&key)?;
-        let result = value.clone();
-        self.insert_node(key, value);
-
-        while self.index.len() > self.max_entries {
-            if let Some(lru_idx) = self.head {
-                let evicted = self.remove_node(lru_idx);
-                on_evict(evicted.value);
-            } else {
-                break;
-            }
-        }
-
-        Ok(result)
-    }
-
-    pub(super) fn evict_where(&mut self, predicate: impl Fn(&K) -> bool) -> Vec<V> {
-        let mut evicted = Vec::new();
-        let mut cur = self.head;
-        while let Some(idx) = cur {
-            let (next, should_evict) = match self.nodes[idx].as_ref() {
-                Some(node) => (node.next, predicate(&node.key)),
-                None => break,
-            };
-            if should_evict {
-                evicted.push(self.remove_node(idx).value);
-            }
-            cur = next;
-        }
-        evicted
-    }
-
-    pub fn drain_all(&mut self) -> Vec<V> {
-        let mut values = Vec::with_capacity(self.index.len());
-        let mut cur = self.head;
-        while let Some(idx) = cur {
-            if let Some(node) = self.nodes[idx].take() {
-                cur = node.next;
-                values.push(node.value);
-            } else {
-                break;
-            }
-        }
-        self.index.clear();
-        self.nodes.clear();
-        self.free_slots.clear();
-        self.head = None;
-        self.tail = None;
-        values
-    }
-}
 
 fn default_worker_count() -> usize {
     std::thread::available_parallelism()
@@ -400,7 +72,7 @@ pub struct NtexHttpTransport {
     next_worker: AtomicUsize,
     closed: AtomicBool,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
-    http_tls: Arc<RustlsClientConfig>,
+    tls_cache: Arc<TlsConfigCache>,
 }
 
 impl NtexHttpTransport {
@@ -459,6 +131,13 @@ impl NtexHttpTransport {
         let http_tls =
             build_rustls_client_config(&tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
         let ws_tls = build_rustls_client_config(&tls, vec![b"http/1.1".to_vec()])?;
+        let root_tls_digest = tls.digest();
+        let tls_cache = Arc::new(TlsConfigCache::new(
+            Arc::clone(&http_tls),
+            ws_tls,
+            root_tls_digest,
+            DEFAULT_TLS_CONFIG_CACHE_CAPACITY,
+        ));
         let count = worker_count.clamp(MIN_WORKERS, MAX_WORKERS);
         let mut workers = Vec::with_capacity(count);
         let mut threads = Vec::with_capacity(count);
@@ -467,7 +146,7 @@ impl NtexHttpTransport {
         for idx in 0..count {
             let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCmd>();
             let worker_http_tls = Arc::clone(&http_tls);
-            let worker_ws_tls = Arc::clone(&ws_tls);
+            let worker_tls_cache = Arc::clone(&tls_cache);
             let worker_dns_cache = shared_dns_cache.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("cordis-http-ntex-{idx}"))
@@ -523,6 +202,12 @@ impl NtexHttpTransport {
                         >::with_capacity(
                             max_proxy_entries
                         )));
+                        let direct_tls_client_pool = Rc::new(RefCell::new(LruClientCache::<
+                            DirectTlsClientKey,
+                            Client,
+                        >::with_capacity(
+                            max_proxy_entries
+                        )));
 
                         while let Some(cmd) = rx.recv().await {
                             match cmd {
@@ -532,13 +217,23 @@ impl NtexHttpTransport {
                                     scope,
                                     reply,
                                 } => {
+                                    let resolved_tls =
+                                        match worker_tls_cache.resolve(init.tls.as_deref()) {
+                                            Ok(r) => r,
+                                            Err(err) => {
+                                                let _ = reply.send(Err(err));
+                                                continue;
+                                            }
+                                        };
                                     let default_client = default_client.clone();
                                     let guarded_client = guarded_client.clone();
                                     let pool = Rc::clone(&pool);
                                     let guarded_pool = Rc::clone(&guarded_pool);
                                     let pinned_pool = Rc::clone(&pinned_pool);
                                     let timeout_client_pool = Rc::clone(&timeout_client_pool);
-                                    let http_tls = Arc::clone(&worker_http_tls);
+                                    let direct_tls_client_pool = Rc::clone(&direct_tls_client_pool);
+                                    let http_tls = resolved_tls.http_tls;
+                                    let tls_digest = resolved_tls.digest;
                                     let dns_cache = worker_dns_cache.clone();
                                     ntex::rt::spawn(async move {
                                         let res = execute_fetch(
@@ -548,7 +243,9 @@ impl NtexHttpTransport {
                                             &guarded_pool,
                                             &pinned_pool,
                                             &timeout_client_pool,
+                                            &direct_tls_client_pool,
                                             &http_tls,
+                                            tls_digest,
                                             &dns_cache,
                                             url,
                                             init,
@@ -566,10 +263,21 @@ impl NtexHttpTransport {
                                     in_tx,
                                     cmd_rx,
                                 } => {
+                                    let resolved_tls =
+                                        match worker_tls_cache.resolve(init.tls.as_deref()) {
+                                            Ok(r) => r,
+                                            Err(err) => {
+                                                state.closed.store(true, Ordering::SeqCst);
+                                                state.set_ready(Err(err.clone()));
+                                                let _ = in_tx.try_send(Err(err));
+                                                continue;
+                                            }
+                                        };
                                     let pool = Rc::clone(&pool);
                                     let guarded_pool = Rc::clone(&guarded_pool);
-                                    let http_tls = Arc::clone(&worker_http_tls);
-                                    let ws_tls = Arc::clone(&worker_ws_tls);
+                                    let http_tls = resolved_tls.http_tls;
+                                    let ws_tls = resolved_tls.ws_tls;
+                                    let tls_digest = resolved_tls.digest;
                                     let dns_cache = worker_dns_cache.clone();
                                     ntex::rt::spawn(async move {
                                         execute_websocket(
@@ -577,6 +285,7 @@ impl NtexHttpTransport {
                                             &guarded_pool,
                                             &http_tls,
                                             &ws_tls,
+                                            tls_digest,
                                             &dns_cache,
                                             url,
                                             init,
@@ -628,6 +337,9 @@ impl NtexHttpTransport {
                                     }
                                     let all_timeout = timeout_client_pool.borrow_mut().drain_all();
                                     drop(all_timeout);
+                                    let all_direct_tls =
+                                        direct_tls_client_pool.borrow_mut().drain_all();
+                                    drop(all_direct_tls);
                                     break;
                                 }
                             }
@@ -644,14 +356,32 @@ impl NtexHttpTransport {
             next_worker: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             threads: Mutex::new(threads),
-            http_tls,
+            tls_cache,
         })
     }
 
     /// Returns the shared `Arc<rustls::ClientConfig>` used by this transport.
     #[inline]
     pub fn tls_client_config(&self) -> &Arc<RustlsClientConfig> {
-        &self.http_tls
+        self.tls_cache.root_http_tls()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn tls_cache_len(&self) -> usize {
+        self.tls_cache.len()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn tls_cache_builds(&self) -> usize {
+        self.tls_cache.builds()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn tls_cache_hits(&self) -> usize {
+        self.tls_cache.hits()
     }
 
     /// Returns the number of sharded `ntex` worker threads in this transport pool.

@@ -500,58 +500,112 @@ impl Hash for ProxyKeyRef<'_> {
     }
 }
 
-pub(super) trait KeyBorrow {
-    fn key_ref(&self) -> ProxyKeyRef<'_>;
+pub(super) struct ProxyKeyLookup<'a> {
+    pub(super) proxy: ProxyKeyRef<'a>,
+    pub(super) tls_digest: Option<[u8; 32]>,
 }
 
-impl KeyBorrow for ProxyKeyRef<'_> {
+impl<'a> ProxyKeyLookup<'a> {
     #[inline]
-    fn key_ref(&self) -> ProxyKeyRef<'_> {
-        match self {
-            Self::Http { scope, url } => ProxyKeyRef::Http {
-                scope: *scope,
-                url: Cow::Borrowed(url.as_ref()),
+    pub(super) fn from_descriptor(
+        proxy: &'a ProxyDescriptor,
+        scope: Option<&'a HttpProxyScope>,
+        tls_digest: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            proxy: ProxyKeyRef::from_descriptor(proxy, scope),
+            tls_digest,
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_owned(key: &'a ProxyKey, tls_digest: Option<[u8; 32]>) -> Self {
+        Self {
+            proxy: ProxyKeyRef::from_owned(key),
+            tls_digest,
+        }
+    }
+
+    pub(super) fn into_owned(self) -> (ProxyKey, Option<[u8; 32]>) {
+        (self.proxy.into_owned(), self.tls_digest)
+    }
+}
+
+impl PartialEq for ProxyKeyLookup<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.tls_digest == other.tls_digest && self.proxy == other.proxy
+    }
+}
+
+impl Eq for ProxyKeyLookup<'_> {}
+
+impl Hash for ProxyKeyLookup<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tls_digest.hash(state);
+        self.proxy.hash(state);
+    }
+}
+
+pub(super) trait KeyBorrow {
+    fn key_ref(&self) -> ProxyKeyLookup<'_>;
+}
+
+impl KeyBorrow for ProxyKeyLookup<'_> {
+    #[inline]
+    fn key_ref(&self) -> ProxyKeyLookup<'_> {
+        ProxyKeyLookup {
+            proxy: match &self.proxy {
+                ProxyKeyRef::Http { scope, url } => ProxyKeyRef::Http {
+                    scope: *scope,
+                    url: Cow::Borrowed(url.as_ref()),
+                },
+                ProxyKeyRef::Socks {
+                    scope,
+                    version,
+                    host,
+                    port,
+                    dns,
+                    username,
+                    password,
+                    timeout,
+                } => ProxyKeyRef::Socks {
+                    scope: *scope,
+                    version: *version,
+                    host,
+                    port: *port,
+                    dns: *dns,
+                    username: *username,
+                    password: *password,
+                    timeout: *timeout,
+                },
+                ProxyKeyRef::Custom {
+                    scope,
+                    kind,
+                    fields,
+                } => ProxyKeyRef::Custom {
+                    scope: *scope,
+                    kind,
+                    fields,
+                },
             },
-            Self::Socks {
-                scope,
-                version,
-                host,
-                port,
-                dns,
-                username,
-                password,
-                timeout,
-            } => ProxyKeyRef::Socks {
-                scope: *scope,
-                version: *version,
-                host,
-                port: *port,
-                dns: *dns,
-                username: *username,
-                password: *password,
-                timeout: *timeout,
-            },
-            Self::Custom {
-                scope,
-                kind,
-                fields,
-            } => ProxyKeyRef::Custom {
-                scope: *scope,
-                kind,
-                fields,
-            },
+            tls_digest: self.tls_digest,
         }
     }
 }
 
-/// Owned `HashMap` key wrapper whose `Hash`/`Eq` match `dyn KeyBorrow` via `ProxyKeyRef`.
+/// Owned `HashMap` key wrapper whose `Hash`/`Eq` match `dyn KeyBorrow` via `ProxyKeyLookup`.
 #[derive(Debug, Clone)]
-pub(super) struct IndexKey(pub(super) ProxyKey);
+pub(super) struct IndexKey {
+    pub(super) proxy: ProxyKey,
+    pub(super) tls_digest: Option<[u8; 32]>,
+}
 
 impl KeyBorrow for IndexKey {
     #[inline]
-    fn key_ref(&self) -> ProxyKeyRef<'_> {
-        ProxyKeyRef::from_owned(&self.0)
+    fn key_ref(&self) -> ProxyKeyLookup<'_> {
+        ProxyKeyLookup::from_owned(&self.proxy, self.tls_digest)
     }
 }
 

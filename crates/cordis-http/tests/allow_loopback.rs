@@ -35,6 +35,7 @@ fn make_fetch_init(
         pinned_addrs,
         block_private_ips,
         allow_loopback,
+        tls: None,
     }
 }
 

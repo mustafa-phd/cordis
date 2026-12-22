@@ -19,6 +19,7 @@ use url::Url;
 use crate::body::{HttpResponse, RequestBody};
 use crate::config::{HttpConfig, HttpHeaders, ProxyDescriptor, RedirectMode};
 use crate::error::HttpError;
+use crate::tls::HttpTlsConfig;
 
 type CloseListener = Box<dyn FnOnce() + Send + 'static>;
 pub type WsRecvFuture = Pin<Box<dyn Future<Output = Option<Result<WsMessage, HttpError>>> + Send>>;
@@ -143,6 +144,8 @@ pub struct FetchInit {
     pub block_private_ips: bool,
     /// When `true` alongside `block_private_ips`, permit native loopback targets (`127.0.0.0/8` and `::1`).
     pub allow_loopback: bool,
+    /// Optional per-request / extended-client TLS configuration override.
+    pub tls: Option<Arc<HttpTlsConfig>>,
 }
 
 /// Outgoing WebSocket handshake parameters passed through `http/websocket` cascade listeners and transports.
@@ -163,6 +166,8 @@ pub struct WebSocketInit {
     pub pinned_addrs: Option<Vec<SocketAddr>>,
     /// When `true`, enforce fail-closed SSRF private-IP filtering on direct connections.
     pub block_private_ips: bool,
+    /// Optional per-connection / extended-client TLS configuration override.
+    pub tls: Option<Arc<HttpTlsConfig>>,
 }
 
 /// Payload for the `http/fetch` async cascade event.

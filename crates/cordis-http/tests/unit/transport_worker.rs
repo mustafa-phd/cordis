@@ -74,6 +74,7 @@ async fn fetch_after_close_returns_network_error_without_panicking() {
                 pinned_addrs: None,
                 block_private_ips: false,
                 allow_loopback: false,
+                tls: None,
             },
             None,
         )

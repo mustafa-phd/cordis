@@ -28,6 +28,9 @@ use crate::events::{AbortSignal, FetchInit};
 use crate::proxy_pool::{LruProxyPool, ProxyKey};
 use crate::ssrf::{SsrfDnsCache, is_blocked_ip};
 
+use super::client_cache::{
+    CachedPinnedClient, DirectTlsClientKey, LruClientCache, PinnedClientKey, TimeoutClientKey,
+};
 use super::connector::{
     CachedProxyClient, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_HEADERS_TIMEOUT_MS, DirectConnector,
     INLINE_BUFFER_MAX_BYTES, PinnedTarget, SSRF_BLOCKED_PREFIX, build_cached_proxy_client,
@@ -35,7 +38,6 @@ use super::connector::{
     validate_request_headers,
 };
 use super::forward_proxy::{HttpForwardProxyConn, execute_http_forward_proxy};
-use super::worker::{CachedPinnedClient, LruClientCache, PinnedClientKey, TimeoutClientKey};
 
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 
@@ -47,7 +49,9 @@ pub(super) async fn execute_fetch(
     guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     pinned_pool: &Rc<RefCell<LruClientCache<PinnedClientKey, CachedPinnedClient>>>,
     timeout_client_pool: &Rc<RefCell<LruClientCache<TimeoutClientKey, Client>>>,
+    direct_tls_client_pool: &Rc<RefCell<LruClientCache<DirectTlsClientKey, Client>>>,
     http_tls: &Arc<RustlsClientConfig>,
+    tls_digest: Option<[u8; 32]>,
     dns_cache: &SsrfDnsCache,
     mut url: Url,
     mut init: FetchInit,
@@ -64,7 +68,9 @@ pub(super) async fn execute_fetch(
             guarded_pool,
             pinned_pool,
             timeout_client_pool,
+            direct_tls_client_pool,
             http_tls,
+            tls_digest,
             dns_cache,
             &url,
             &init,
@@ -259,7 +265,9 @@ async fn execute_fetch_once(
     guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     pinned_pool: &Rc<RefCell<LruClientCache<PinnedClientKey, CachedPinnedClient>>>,
     timeout_client_pool: &Rc<RefCell<LruClientCache<TimeoutClientKey, Client>>>,
+    direct_tls_client_pool: &Rc<RefCell<LruClientCache<DirectTlsClientKey, Client>>>,
     http_tls: &Arc<RustlsClientConfig>,
+    tls_digest: Option<[u8; 32]>,
     dns_cache: &SsrfDnsCache,
     url: &Url,
     init: &FetchInit,
@@ -294,9 +302,10 @@ async fn execute_fetch_once(
                 };
                 let proxy_desc = init.proxy.as_ref().unwrap();
                 let mut p = target_pool.borrow_mut();
-                let entry = p.get_or_insert_with(
+                let entry = p.get_or_insert_with_tls(
                     proxy_desc,
                     scope,
+                    tls_digest,
                     || {
                         build_cached_proxy_client(
                             proxy_desc,
@@ -356,6 +365,7 @@ async fn execute_fetch_once(
                 init.block_private_ips,
                 ProxyKey::from_descriptor(proxy, scope),
                 timeout_ms,
+                tls_digest,
             );
             let mut p = timeout_client_pool.borrow_mut();
             p.get_or_insert_with(
@@ -391,9 +401,10 @@ async fn execute_fetch_once(
                 pool
             };
             let mut p = target_pool.borrow_mut();
-            let entry = p.get_or_insert_with(
+            let entry = p.get_or_insert_with_tls(
                 proxy,
                 scope,
+                tls_digest,
                 || {
                     build_cached_proxy_client(
                         proxy,
@@ -440,7 +451,8 @@ async fn execute_fetch_once(
             init.block_private_ips,
             init.allow_loopback,
             init.connect_timeout,
-        );
+        )
+        .with_tls_digest(tls_digest);
         let entry = {
             let mut p = pinned_pool.borrow_mut();
             used_pooled_pinned_client = p.capacity() > 0;
@@ -486,7 +498,7 @@ async fn execute_fetch_once(
             .tls_connector(RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector))
             .build(build_shared_client_cfg("CORDIS-HTTP-GUARDED-LOOPBACK"))
     } else if let Some(timeout_ms) = init.connect_timeout {
-        let key = TimeoutClientKey::direct(init.block_private_ips, timeout_ms);
+        let key = TimeoutClientKey::direct(init.block_private_ips, timeout_ms, tls_digest);
         let mut p = timeout_client_pool.borrow_mut();
         p.get_or_insert_with(
             key,
@@ -508,6 +520,37 @@ async fn execute_fetch_once(
                             "CORDIS-HTTP-GUARDED-TIMEOUT"
                         } else {
                             "CORDIS-HTTP-TIMEOUT"
+                        })),
+                )
+            },
+            drop,
+        )?
+    } else if let Some(digest) = tls_digest {
+        let key = DirectTlsClientKey {
+            block_private_ips: init.block_private_ips,
+            tls_digest: digest,
+        };
+        let mut p = direct_tls_client_pool.borrow_mut();
+        p.get_or_insert_with(
+            key,
+            |_| {
+                let connector = DirectConnector {
+                    connect_timeout_ms: None,
+                    pinned_target: None,
+                    block_private_ips: init.block_private_ips,
+                    allow_loopback: false,
+                    dns_cache: init.block_private_ips.then(|| dns_cache.clone()),
+                };
+                Ok::<Client, HttpError>(
+                    Client::builder()
+                        .connector(connector.clone())
+                        .tls_connector(
+                            RustlsTlsConnector::from(Arc::clone(http_tls)).connector(connector),
+                        )
+                        .build(build_shared_client_cfg(if init.block_private_ips {
+                            "CORDIS-HTTP-GUARDED-TLS"
+                        } else {
+                            "CORDIS-HTTP-TLS"
                         })),
                 )
             },

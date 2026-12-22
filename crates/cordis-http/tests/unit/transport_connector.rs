@@ -102,6 +102,7 @@ async fn pinned_addrs_dials_target_directly_preserves_host_and_isolates_pool() {
                 pinned_addrs: Some(vec![addr_a]),
                 block_private_ips: false,
                 allow_loopback: false,
+                tls: None,
             },
             None,
         )
@@ -132,6 +133,7 @@ async fn pinned_addrs_dials_target_directly_preserves_host_and_isolates_pool() {
                 pinned_addrs: Some(vec![addr_b]),
                 block_private_ips: false,
                 allow_loopback: false,
+                tls: None,
             },
             None,
         )
@@ -162,6 +164,7 @@ async fn pinned_addrs_dials_target_directly_preserves_host_and_isolates_pool() {
                 pinned_addrs: Some(Vec::new()),
                 block_private_ips: false,
                 allow_loopback: false,
+                tls: None,
             },
             None,
         )
@@ -212,6 +215,7 @@ async fn pinned_addrs_streams_large_response_without_premature_close() {
                 pinned_addrs: Some(vec![addr]),
                 block_private_ips: false,
                 allow_loopback: false,
+                tls: None,
             },
             None,
         )
@@ -274,6 +278,7 @@ async fn block_private_ips_isolates_pool_and_fails_closed() {
                 pinned_addrs: None,
                 block_private_ips: false,
                 allow_loopback: false,
+                tls: None,
             },
             None,
         )
@@ -309,6 +314,7 @@ async fn block_private_ips_isolates_pool_and_fails_closed() {
                     pinned_addrs: None,
                     block_private_ips: true,
                     allow_loopback: false,
+                    tls: None,
                 },
                 None,
             )
@@ -345,6 +351,7 @@ async fn block_private_ips_isolates_pool_and_fails_closed() {
                 pinned_addrs: Some(vec![addr]),
                 block_private_ips: true,
                 allow_loopback: false,
+                tls: None,
             },
             None,
         )

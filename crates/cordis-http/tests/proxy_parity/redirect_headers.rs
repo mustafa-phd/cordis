@@ -46,6 +46,7 @@ fn fetch_init(method: &str, headers: HttpHeaders, body: RequestBody) -> FetchIni
         pinned_addrs: None,
         block_private_ips: false,
         allow_loopback: true,
+        tls: None,
     }
 }
 

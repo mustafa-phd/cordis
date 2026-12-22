@@ -185,6 +185,7 @@ fn base_fetch_init(
         pinned_addrs: None,
         block_private_ips: false,
         allow_loopback: true,
+        tls: None,
     }
 }
 
