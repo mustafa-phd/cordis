@@ -677,6 +677,170 @@ async fn logger_bridge_stamps_host_plugin_identity_and_preserves_direct_host_cal
 }
 
 #[tokio::test]
+async fn logger_sink_bridge_stamps_host_plugin_identity_and_preserves_direct_host_calls() {
+    use cordis_wasm_host::{WasmResourceLimits, WasmRpcCallerContext};
+
+    let captured = Arc::new(Mutex::new(Vec::<LogRpcRequest>::new()));
+    let captured_clone = Arc::clone(&captured);
+    let sink_svc = Arc::new(logger_rpc_service_with_sink(move |entry| {
+        captured_clone.lock().unwrap().push(entry);
+    }));
+
+    // 1. Plugin caller attempting to forge `target`, `"plugin"`, and `"guest_target"` fields.
+    let plugin_caller = WasmRpcCallerContext::for_plugin(
+        11,
+        Arc::new(std::collections::HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_name("real-sink-plugin");
+
+    let forged_payload = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Warn,
+        target: "forged-target".to_owned(),
+        message: "spoof attempt".to_owned(),
+        fields: vec![
+            ("plugin".to_owned(), "forged-plugin".to_owned()),
+            ("guest_target".to_owned(), "forged-guest-target".to_owned()),
+            ("request_id".to_owned(), "req-42".to_owned()),
+        ],
+    })
+    .unwrap();
+    sink_svc
+        .call_with_context(&plugin_caller, "log", forged_payload)
+        .await
+        .unwrap();
+
+    // 2. Plugin caller with empty target omits `"guest_target"` while preserving fields and stamping `"plugin"`.
+    let empty_target_payload = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Info,
+        target: String::new(),
+        message: "no guest target".to_owned(),
+        fields: vec![("env".to_owned(), "prod".to_owned())],
+    })
+    .unwrap();
+    sink_svc
+        .call_with_context(&plugin_caller, "log", empty_target_payload)
+        .await
+        .unwrap();
+
+    // 3. Direct host caller preserves explicit `target` and `fields` unchanged.
+    let host_payload = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Error,
+        target: "host-audit".to_owned(),
+        message: "host log".to_owned(),
+        fields: vec![
+            ("plugin".to_owned(), "custom".to_owned()),
+            ("trace".to_owned(), "t-1".to_owned()),
+        ],
+    })
+    .unwrap();
+    sink_svc
+        .call_with_context(&WasmRpcCallerContext::host(), "log", host_payload)
+        .await
+        .unwrap();
+
+    // 4. End-to-end sandboxed WASM plugin calling SERVICE_LOGGER backed by logger_rpc_service_with_sink.
+    let ctx = Context::new();
+    ctx.provide_named(SERVICE_LOGGER, Arc::clone(&sink_svc))
+        .unwrap();
+    let wasm = common::build_service_calling_plugin_wasm(SERVICE_LOGGER, "log", None);
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_bytes("wasm-sink-plugin", &wasm).unwrap();
+    let component = loader.into_component(compiled, Inject::from([SERVICE_LOGGER]));
+    let cfg = WasmPluginConfig::from_value(&LogRpcRequest {
+        level: LogRpcLevel::Debug,
+        target: "spoofed-wasm-target".to_owned(),
+        message: "from wasm guest".to_owned(),
+        fields: vec![
+            ("plugin".to_owned(), "spoofed-plugin".to_owned()),
+            ("tenant".to_owned(), "acme".to_owned()),
+        ],
+    })
+    .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(component, Arc::new(cfg), FiberOptions::default())
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    fiber.dispose().await.unwrap();
+
+    let entries = captured.lock().unwrap();
+    assert_eq!(entries.len(), 4);
+
+    assert_eq!(entries[0].target, "real-sink-plugin");
+    assert_eq!(entries[0].message, "spoof attempt");
+    assert_eq!(
+        entries[0]
+            .fields
+            .iter()
+            .filter(|(k, _)| k == "plugin")
+            .collect::<Vec<_>>(),
+        vec![&("plugin".to_owned(), "real-sink-plugin".to_owned())]
+    );
+    assert_eq!(
+        entries[0]
+            .fields
+            .iter()
+            .filter(|(k, _)| k == "guest_target")
+            .collect::<Vec<_>>(),
+        vec![&("guest_target".to_owned(), "forged-target".to_owned())]
+    );
+    assert!(
+        entries[0]
+            .fields
+            .contains(&("request_id".to_owned(), "req-42".to_owned()))
+    );
+
+    assert_eq!(entries[1].target, "real-sink-plugin");
+    assert!(
+        entries[1]
+            .fields
+            .contains(&("plugin".to_owned(), "real-sink-plugin".to_owned()))
+    );
+    assert!(
+        entries[1]
+            .fields
+            .contains(&("env".to_owned(), "prod".to_owned()))
+    );
+    assert!(!entries[1].fields.iter().any(|(k, _)| k == "guest_target"));
+
+    assert_eq!(entries[2].target, "host-audit");
+    assert_eq!(
+        entries[2].fields,
+        vec![
+            ("plugin".to_owned(), "custom".to_owned()),
+            ("trace".to_owned(), "t-1".to_owned()),
+        ]
+    );
+
+    assert_eq!(entries[3].target, "wasm-sink-plugin");
+    assert_eq!(entries[3].level, LogRpcLevel::Debug);
+    assert_eq!(
+        entries[3]
+            .fields
+            .iter()
+            .filter(|(k, _)| k == "plugin")
+            .collect::<Vec<_>>(),
+        vec![&("plugin".to_owned(), "wasm-sink-plugin".to_owned())]
+    );
+    assert_eq!(
+        entries[3]
+            .fields
+            .iter()
+            .filter(|(k, _)| k == "guest_target")
+            .collect::<Vec<_>>(),
+        vec![&("guest_target".to_owned(), "spoofed-wasm-target".to_owned())]
+    );
+    assert!(
+        entries[3]
+            .fields
+            .contains(&("tenant".to_owned(), "acme".to_owned()))
+    );
+}
+
+#[tokio::test]
 async fn wasm_plugin_observer_records_invocation_fuel_and_latency_on_normal_and_trapped_calls() {
     use cordis_wasm_host::WasmResourceLimits;
 

@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cordis_core::{Context, CoreError};
 #[cfg(feature = "http")]
 use cordis_http::{Http, HttpConfig};
-use cordis_logger::Logger;
+use cordis_logger::{LogValue, Logger};
 use cordis_wasm_host::{
-    LogRpcLevel, SERVICE_ENV, SERVICE_LOGGER, ServerRouteRegistry, env_rpc_service,
-    env_rpc_service_process, logger_rpc_service_with_sink,
+    KvStore, LogRpcLevel, SERVICE_ENV, SERVICE_KV, SERVICE_LOGGER, SERVICE_VARIABLES,
+    ServerRouteRegistry, VariablesStore, env_rpc_service, env_rpc_service_process, kv_rpc_service,
+    logger_rpc_service_with_sink, variables_rpc_service,
 };
 #[cfg(feature = "http")]
 use cordis_wasm_host::{
@@ -152,6 +153,8 @@ pub(super) fn build_cli_http_rpc_service(
 /// Lifecycle guard owning host resources created for WASM RPC bridges.
 pub struct WasmRpcBridges {
     server_route_registry: ServerRouteRegistry,
+    kv_store: KvStore,
+    variables_store: VariablesStore,
     #[cfg(feature = "http")]
     http_bridge: LateBindingHttpBridge,
 }
@@ -160,6 +163,16 @@ impl WasmRpcBridges {
     /// Returns the shared [`ServerRouteRegistry`] backing the `server` WASM RPC bridge.
     pub fn server_route_registry(&self) -> &ServerRouteRegistry {
         &self.server_route_registry
+    }
+
+    /// Returns the shared [`KvStore`] backing the `kv` WASM RPC bridge.
+    pub fn kv_store(&self) -> &KvStore {
+        &self.kv_store
+    }
+
+    /// Returns the shared [`VariablesStore`] backing the `variables` WASM RPC bridge.
+    pub fn variables_store(&self) -> &VariablesStore {
+        &self.variables_store
     }
 
     /// Returns the shared [`LateBindingHttpBridge`] backing the `http` WASM RPC bridge.
@@ -183,9 +196,13 @@ impl WasmRpcBridges {
 
 /// Registers binary `postcard` [`cordis_wasm_host::WasmRpcService`] host bridges on `ctx`.
 ///
-/// - `logger`: forwards structured logs into the runtime [`Logger`].
+/// - `logger`: forwards structured logs (including host-verified attribution and `entry.fields`)
+///   into the runtime [`Logger`].
 /// - `env`: read-only `std::env::var` restricted strictly to the O(1) `env_allow` allowlist
 ///   (empty by default so no host secrets leak).
+/// - `kv`: bounded O(1) in-memory [`KvStore`] enforcing per-plugin `allowed_kv_stores` grants.
+/// - `variables`: O(1) [`VariablesStore`] backed by `env_map` (or `std::env::var` fallback)
+///   enforcing per-plugin `allowed_variables` grants.
 /// - `timer` (feature `timer`): cancellation-scoped timer bridge disposed on runtime shutdown.
 /// - `http` (feature `http`): outbound HTTP bridge backed lazily by `cordis-http::Http`.
 /// - `server` (feature `server`): coupled to `@cordisjs/server`'s lifecycle (and also provided
@@ -202,7 +219,16 @@ pub fn register_wasm_rpc_bridges(
     // 1. Logger RPC bridge.
     let log_target = logger.clone();
     let logger_svc = Arc::new(logger_rpc_service_with_sink(move |entry| {
-        let mut child = log_target.clone();
+        let mut child = if entry.fields.is_empty() {
+            log_target.clone()
+        } else {
+            log_target.child(
+                entry
+                    .fields
+                    .into_iter()
+                    .map(|(k, v)| (k, LogValue::String(v))),
+            )
+        };
         let trimmed = entry.target.trim();
         if !trimmed.is_empty() {
             child.name = trimmed.to_owned();
@@ -224,13 +250,36 @@ pub fn register_wasm_rpc_bridges(
         .filter(|k| !k.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    let env_svc = match env_map {
-        Some(map) => Arc::new(env_rpc_service(allowlist, move |key| map.get(key).cloned())),
+    let env_svc = match env_map.as_ref() {
+        Some(map) => {
+            let map = Arc::clone(map);
+            Arc::new(env_rpc_service(allowlist, move |key| map.get(key).cloned()))
+        }
         None => Arc::new(env_rpc_service_process(allowlist)),
     };
     ctx.provide_named(SERVICE_ENV, env_svc)?;
 
-    // 3. Timer RPC bridge (feature-gated).
+    // 3. KV RPC bridge with default KvStoreLimits and deny-by-default caller.check_kv_store.
+    let kv_store = KvStore::new();
+    let kv_svc = Arc::new(kv_rpc_service(kv_store.clone()));
+    ctx.provide_named(SERVICE_KV, kv_svc)?;
+
+    // 4. Variables RPC bridge backed by env_map when present or std::env::var fallback,
+    //    enforcing deny-by-default caller.check_variable and caller.allowed_variables().
+    let variables_store = match env_map.as_ref() {
+        Some(map) => {
+            let store = VariablesStore::new();
+            for (key, value) in map.iter() {
+                store.set(key.clone(), value.clone());
+            }
+            store
+        }
+        None => VariablesStore::new().with_provider(|_plugin, key| std::env::var(key).ok()),
+    };
+    let variables_svc = Arc::new(variables_rpc_service(variables_store.clone()));
+    ctx.provide_named(SERVICE_VARIABLES, variables_svc)?;
+
+    // 5. Timer RPC bridge (feature-gated).
     #[cfg(feature = "timer")]
     {
         let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
@@ -272,6 +321,8 @@ pub fn register_wasm_rpc_bridges(
 
     Ok(WasmRpcBridges {
         server_route_registry,
+        kv_store,
+        variables_store,
         #[cfg(feature = "http")]
         http_bridge,
     })

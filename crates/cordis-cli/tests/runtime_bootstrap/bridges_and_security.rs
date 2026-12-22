@@ -1365,3 +1365,402 @@ async fn wasm_http_bridge_allow_loopback_still_blocks_private_and_metadata_ips()
     rt.shutdown(None).await;
     target_ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_logger_bridge_enforces_host_attribution_and_forwards_structured_fields() {
+    use crate::harness::build_on_event_rpc_calling_wasm;
+    use cordis_logger::LogValue;
+    use cordis_wasm_host::{LogRpcLevel, LogRpcRequest, SERVICE_LOGGER, WasmPluginManifest};
+
+    let ws = TempWorkspace::new("cli-logger-attribution");
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+    std::fs::write(
+        ws.path().join("logger_fields.wasm"),
+        build_on_event_rpc_calling_wasm(SERVICE_LOGGER, "log"),
+    )
+    .unwrap();
+    let manifest = WasmPluginManifest::new("verified-logger-plugin")
+        .with_inject(vec![SERVICE_LOGGER.to_owned()]);
+    std::fs::write(
+        ws.path().join("logger_fields.manifest.json"),
+        sonic_rs::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("cli-logger-test");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./logger_fields.wasm".to_owned()],
+        wasm_manifests: vec!["./logger_fields.manifest.json".to_owned()],
+        wasm_inject: vec![SERVICE_LOGGER.to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let rt = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("logger plugin should boot");
+    let handle = rt.preloaded_plugins()[0].observer.latest_handle().unwrap();
+
+    // 1. Plugin attempting to spoof target and "plugin" field with structured entry.fields.
+    let forged_req = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Warn,
+        target: "forged-target".to_owned(),
+        message: "structured-cli-log".to_owned(),
+        fields: vec![
+            ("plugin".to_owned(), "forged-plugin".to_owned()),
+            ("request_id".to_owned(), "req-99".to_owned()),
+            ("tier".to_owned(), "gold".to_owned()),
+        ],
+    })
+    .unwrap();
+    handle
+        .call_event("emit", forged_req)
+        .await
+        .expect("logger#log RPC with fields should succeed");
+
+    // 2. Plugin with empty target omits "guest_target" while preserving fields and host target.
+    let empty_target_req = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Info,
+        target: String::new(),
+        message: "empty-target-cli-log".to_owned(),
+        fields: vec![("trace_id".to_owned(), "tr-7".to_owned())],
+    })
+    .unwrap();
+    handle
+        .call_event("emit", empty_target_req)
+        .await
+        .expect("logger#log RPC with empty target should succeed");
+
+    let snapshot = logger_svc.buffer_snapshot();
+    let forged_record = snapshot
+        .iter()
+        .find(|r| format!("{:?}", r.args).contains("structured-cli-log"))
+        .expect("expected structured-cli-log record");
+    assert_eq!(forged_record.name.as_ref(), "verified-logger-plugin");
+    assert_eq!(
+        forged_record.bindings.get("plugin"),
+        Some(&LogValue::String("verified-logger-plugin".to_owned()))
+    );
+    assert_eq!(
+        forged_record.bindings.get("guest_target"),
+        Some(&LogValue::String("forged-target".to_owned()))
+    );
+    assert_eq!(
+        forged_record.bindings.get("request_id"),
+        Some(&LogValue::String("req-99".to_owned()))
+    );
+    assert_eq!(
+        forged_record.bindings.get("tier"),
+        Some(&LogValue::String("gold".to_owned()))
+    );
+
+    let empty_record = snapshot
+        .iter()
+        .find(|r| format!("{:?}", r.args).contains("empty-target-cli-log"))
+        .expect("expected empty-target-cli-log record");
+    assert_eq!(empty_record.name.as_ref(), "verified-logger-plugin");
+    assert_eq!(
+        empty_record.bindings.get("plugin"),
+        Some(&LogValue::String("verified-logger-plugin".to_owned()))
+    );
+    assert!(!empty_record.bindings.contains_key("guest_target"));
+    assert_eq!(
+        empty_record.bindings.get("trace_id"),
+        Some(&LogValue::String("tr-7".to_owned()))
+    );
+
+    rt.shutdown(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_kv_bridge_enforces_allowed_kv_stores_and_persists_entries() {
+    use crate::harness::build_on_event_rpc_calling_wasm;
+    use cordis_wasm_host::{
+        KvGetRequest, KvGetResponse, KvSetRequest, SERVICE_KV, WasmPluginManifest, decode_postcard,
+    };
+
+    let ws = TempWorkspace::new("cli-kv-bridge");
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+    std::fs::write(
+        ws.path().join("kv_set.wasm"),
+        build_on_event_rpc_calling_wasm(SERVICE_KV, "set"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("kv_get.wasm"),
+        build_on_event_rpc_calling_wasm(SERVICE_KV, "get"),
+    )
+    .unwrap();
+
+    let set_manifest = WasmPluginManifest::new("kv-writer")
+        .with_inject(vec![SERVICE_KV.to_owned()])
+        .with_allowed_kv_stores(vec!["app_cache".to_owned()]);
+    let get_manifest = WasmPluginManifest::new("kv-reader")
+        .with_inject(vec![SERVICE_KV.to_owned()])
+        .with_allowed_kv_stores(vec!["app_cache".to_owned()]);
+    std::fs::write(
+        ws.path().join("kv_set.manifest.json"),
+        sonic_rs::to_string(&set_manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("kv_get.manifest.json"),
+        sonic_rs::to_string(&get_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("cli-kv-test");
+
+    // 1. Granted store succeeds for set + get; ungranted store fails closed.
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./kv_set.wasm".to_owned(), "./kv_get.wasm".to_owned()],
+        wasm_manifests: vec![
+            "./kv_set.manifest.json".to_owned(),
+            "./kv_get.manifest.json".to_owned(),
+        ],
+        wasm_inject: vec![SERVICE_KV.to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let rt = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("KV plugins should boot");
+    let writer = rt.preloaded_plugins()[0].observer.latest_handle().unwrap();
+    let reader = rt.preloaded_plugins()[1].observer.latest_handle().unwrap();
+
+    let set_ok = encode_postcard(&KvSetRequest {
+        store: "app_cache".to_owned(),
+        key: "greeting".to_owned(),
+        value: b"hello-kv".to_vec(),
+    })
+    .unwrap();
+    writer
+        .call_event("write", set_ok)
+        .await
+        .expect("kv#set on granted store should succeed");
+
+    let get_ok = encode_postcard(&KvGetRequest {
+        store: "app_cache".to_owned(),
+        key: "greeting".to_owned(),
+    })
+    .unwrap();
+    let get_bytes = reader
+        .call_event("read", get_ok)
+        .await
+        .expect("kv#get on granted store should succeed");
+    let get_resp: KvGetResponse = decode_postcard(&get_bytes).unwrap();
+    assert_eq!(get_resp.value, Some(b"hello-kv".to_vec()));
+
+    let set_denied = encode_postcard(&KvSetRequest {
+        store: "secret_store".to_owned(),
+        key: "k".to_owned(),
+        value: b"v".to_vec(),
+    })
+    .unwrap();
+    let set_err = writer
+        .call_event("write", set_denied)
+        .await
+        .expect_err("kv#set on ungranted store must be denied");
+    assert!(
+        set_err.to_string().contains("capability denied")
+            && set_err.to_string().contains("allowed_kv_stores"),
+        "expected allowed_kv_stores denial, got: {set_err}"
+    );
+    rt.shutdown(None).await;
+
+    // 2. Deny-by-default when manifest omits allowed_kv_stores.
+    let no_grant_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./kv_get.wasm".to_owned()],
+        wasm_inject: vec![SERVICE_KV.to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let no_grant_rt = NativeRuntime::boot(&no_grant_cfg, &logger)
+        .await
+        .expect("plugin without allowed_kv_stores should still boot");
+    let no_grant_reader = no_grant_rt.preloaded_plugins()[0]
+        .observer
+        .latest_handle()
+        .unwrap();
+    let denied_get = encode_postcard(&KvGetRequest {
+        store: "app_cache".to_owned(),
+        key: "greeting".to_owned(),
+    })
+    .unwrap();
+    let denied_err = no_grant_reader
+        .call_event("read", denied_get)
+        .await
+        .expect_err("kv#get without allowed_kv_stores must fail closed");
+    assert!(
+        denied_err.to_string().contains("capability denied")
+            && denied_err.to_string().contains("allowed_kv_stores"),
+        "expected deny-by-default allowed_kv_stores error, got: {denied_err}"
+    );
+    no_grant_rt.shutdown(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_variables_bridge_enforces_allowed_variables_with_env_map_and_process_env() {
+    use crate::harness::build_on_event_rpc_calling_wasm;
+    use cordis_wasm_host::{
+        SERVICE_VARIABLES, ServerRouteRegistry, VariableGetRequest, VariableGetResponse,
+        WasmPluginManifest, decode_postcard,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let ws = TempWorkspace::new("cli-variables-bridge");
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+    std::fs::write(
+        ws.path().join("vars_get.wasm"),
+        build_on_event_rpc_calling_wasm(SERVICE_VARIABLES, "get"),
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("cli-vars-test");
+
+    // 1. Explicit env_map populates VariablesStore; granted key succeeds and ungranted fails closed.
+    let map_manifest = WasmPluginManifest::new("vars-map-reader")
+        .with_inject(vec![SERVICE_VARIABLES.to_owned()])
+        .with_allowed_variables(vec!["APP_STAGE".to_owned()]);
+    std::fs::write(
+        ws.path().join("vars_map.manifest.json"),
+        sonic_rs::to_string(&map_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let env_map = BTreeMap::from([
+        ("APP_STAGE".to_owned(), "staging".to_owned()),
+        ("SECRET_TOKEN".to_owned(), "do-not-leak".to_owned()),
+    ]);
+    let map_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./vars_get.wasm".to_owned()],
+        wasm_manifests: vec!["./vars_map.manifest.json".to_owned()],
+        wasm_inject: vec![SERVICE_VARIABLES.to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let map_rt = NativeRuntime::boot_with_options(&map_cfg, &logger, Some(&env_map), &[])
+        .await
+        .expect("variables plugin with env_map should boot");
+    let map_handle = map_rt.preloaded_plugins()[0]
+        .observer
+        .latest_handle()
+        .unwrap();
+
+    let ok_req = encode_postcard(&VariableGetRequest {
+        key: "APP_STAGE".to_owned(),
+    })
+    .unwrap();
+    let ok_bytes = map_handle
+        .call_event("read", ok_req)
+        .await
+        .expect("variables#get on granted key should succeed");
+    let ok_resp: VariableGetResponse = decode_postcard(&ok_bytes).unwrap();
+    assert_eq!(ok_resp.value.as_deref(), Some("staging"));
+
+    let secret_req = encode_postcard(&VariableGetRequest {
+        key: "SECRET_TOKEN".to_owned(),
+    })
+    .unwrap();
+    let secret_err = map_handle
+        .call_event("read", secret_req)
+        .await
+        .expect_err("variables#get on ungranted key must fail closed");
+    assert!(
+        secret_err.to_string().contains("capability denied")
+            && secret_err.to_string().contains("allowed_variables"),
+        "expected allowed_variables denial, got: {secret_err}"
+    );
+    map_rt.shutdown(None).await;
+
+    // 2. Process env fallback when env_map is None (NativeRuntime::boot).
+    let proc_manifest = WasmPluginManifest::new("vars-proc-reader")
+        .with_inject(vec![SERVICE_VARIABLES.to_owned()])
+        .with_allowed_variables(vec!["PATH".to_owned()]);
+    std::fs::write(
+        ws.path().join("vars_proc.manifest.json"),
+        sonic_rs::to_string(&proc_manifest).unwrap(),
+    )
+    .unwrap();
+    let proc_cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./vars_get.wasm".to_owned()],
+        wasm_manifests: vec!["./vars_proc.manifest.json".to_owned()],
+        wasm_inject: vec![SERVICE_VARIABLES.to_owned()],
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+    let proc_rt = NativeRuntime::boot(&proc_cfg, &logger)
+        .await
+        .expect("variables plugin with process env fallback should boot");
+    let proc_handle = proc_rt.preloaded_plugins()[0]
+        .observer
+        .latest_handle()
+        .unwrap();
+
+    let path_req = encode_postcard(&VariableGetRequest {
+        key: "PATH".to_owned(),
+    })
+    .unwrap();
+    let path_bytes = proc_handle
+        .call_event("read", path_req)
+        .await
+        .expect("variables#get on granted PATH should succeed via process env fallback");
+    let path_resp: VariableGetResponse = decode_postcard(&path_bytes).unwrap();
+    assert!(
+        path_resp.value.as_deref().is_some_and(|v| !v.is_empty()),
+        "expected non-empty PATH from process env fallback"
+    );
+
+    let ungranted_req = encode_postcard(&VariableGetRequest {
+        key: "UNGRANTED_SECRET".to_owned(),
+    })
+    .unwrap();
+    let ungranted_err = proc_handle
+        .call_event("read", ungranted_req)
+        .await
+        .expect_err("ungranted variable must fail closed under process env fallback");
+    assert!(
+        ungranted_err.to_string().contains("capability denied")
+            && ungranted_err.to_string().contains("allowed_variables"),
+        "expected allowed_variables denial under process env fallback, got: {ungranted_err}"
+    );
+    proc_rt.shutdown(None).await;
+
+    // 3. WasmRpcBridges exposes read-only kv_store() and variables_store() accessors.
+    let direct_ctx = cordis_core::Context::new();
+    let bridges = cordis_cli::builtin_registry::register_wasm_rpc_bridges(
+        &direct_ctx,
+        &logger,
+        &[],
+        Some(Arc::new(env_map)),
+        &[],
+        false,
+        ServerRouteRegistry::new(),
+    )
+    .expect("register_wasm_rpc_bridges should succeed");
+    assert_eq!(
+        bridges.variables_store().get(None, "APP_STAGE").as_deref(),
+        Some("staging")
+    );
+    bridges
+        .kv_store()
+        .set("inspect", "k".to_owned(), b"v".to_vec())
+        .unwrap();
+    assert_eq!(bridges.kv_store().get("inspect", "k"), Some(b"v".to_vec()));
+    bridges.dispose();
+    direct_ctx.fiber().dispose().await.unwrap();
+}
