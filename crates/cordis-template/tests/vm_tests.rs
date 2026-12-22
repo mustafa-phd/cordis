@@ -501,3 +501,197 @@ fn operand_stack_overflow_spills_cleanly_and_enforces_max_depth() {
         }
     ));
 }
+
+#[test]
+fn block_scoping_allows_sibling_if_else_consts_and_does_not_leak_slot_map() {
+    let script = r#"
+        let chosen = "";
+        if flag == 1 {
+            const label = "branch-one";
+            chosen = label;
+        } else if flag == 2 {
+            const label = "branch-two";
+            chosen = label;
+        } else {
+            const label = "branch-else";
+            chosen = label;
+        }
+        let looped = "";
+        for item in ["a", "b"] {
+            const tag = item + "!";
+            looped = looped + tag;
+        }
+    "#;
+    let limits = VmLimits::default();
+    let hosts = HostRegistry::new();
+    let chunk = compile_frontmatter_with_prebound(script, &["flag".to_owned()], &limits)
+        .expect("compile sibling if/else consts");
+
+    // Block-local bindings must not leak into BytecodeChunk::slot_map
+    assert!(chunk.slot_map.contains_key("flag"));
+    assert!(chunk.slot_map.contains_key("chosen"));
+    assert!(chunk.slot_map.contains_key("looped"));
+    assert!(!chunk.slot_map.contains_key("label"));
+    assert!(!chunk.slot_map.contains_key("tag"));
+    assert!(!chunk.slot_map.contains_key("item"));
+
+    for (flag, expected) in [(1, "branch-one"), (2, "branch-two"), (3, "branch-else")] {
+        let frame = execute_chunk(&chunk, vec![TemplateValue::Int(flag)], &hosts, &limits)
+            .expect("execute");
+        assert_eq!(
+            frame.get_slot(chunk.slot_map["chosen"]),
+            Some(&TemplateValue::from(expected))
+        );
+        assert_eq!(
+            frame.get_slot(chunk.slot_map["looped"]),
+            Some(&TemplateValue::from("a!b!"))
+        );
+    }
+
+    // Referencing a block-local variable after block exit fails with UndefinedVariable
+    let leak_err = compile_frontmatter(
+        "if true { const secret = 42; }\nconst leaked = secret;",
+        &limits,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        leak_err,
+        TemplateError::Vm {
+            kind: VmErrorKind::UndefinedVariable(ref name),
+            ..
+        } if name == "secret"
+    ));
+}
+
+#[test]
+fn block_scoping_shadowing_self_ref_init_and_multiple_redeclarations() {
+    let script = r#"
+        let x = 10;
+        const c = 100;
+        let seen_inner_let = 0;
+        let seen_inner_const = 0;
+        let seen_redecl = 0;
+
+        if true {
+            // Initializer reads outer `x` (10) before inserting inner binding
+            let x = x + 1;
+            seen_inner_let = x;
+            // Inner `const` shadowing outer `const` and reading outer `c`
+            const c = c + 5;
+            seen_inner_const = c;
+        }
+
+        // Outer `x` remains mutable and unchanged; inner `const` did not freeze it
+        if true {
+            const x = x + 20;
+            seen_redecl = x;
+        }
+        x = x + 1;
+
+        // Multiple `let` redeclarations inside one block restore outer `x` on exit
+        let outer_after_redecl = 0;
+        if true {
+            let x = 1000;
+            let x = x + 1;
+            let x = x + 1;
+            outer_after_redecl = x;
+        }
+    "#;
+    let limits = VmLimits::default();
+    let hosts = HostRegistry::new();
+    let chunk = compile_frontmatter(script, &limits).expect("compile shadowing");
+    let frame = execute_chunk(&chunk, Vec::new(), &hosts, &limits).expect("execute shadowing");
+
+    let get = |name: &str| frame.get_slot(chunk.slot_map[name]).cloned();
+    assert_eq!(get("seen_inner_let"), Some(TemplateValue::Int(11)));
+    assert_eq!(get("seen_inner_const"), Some(TemplateValue::Int(105)));
+    assert_eq!(get("seen_redecl"), Some(TemplateValue::Int(30)));
+    assert_eq!(get("outer_after_redecl"), Some(TemplateValue::Int(1002)));
+    assert_eq!(get("x"), Some(TemplateValue::Int(11)));
+    assert_eq!(get("c"), Some(TemplateValue::Int(100)));
+}
+
+#[test]
+fn block_scoping_rejects_same_block_const_redeclaration() {
+    let limits = VmLimits::default();
+
+    for script in [
+        "if true { const a = 1; const a = 2; }",
+        "if true { const a = 1; let a = 2; }",
+        "const a = 1; if true { const a = 2; const a = 3; }",
+        "if true { let a = 1; const a = 2; let a = 3; }",
+    ] {
+        let err = compile_frontmatter(script, &limits)
+            .expect_err(&format!("expected ConstReassignment for `{script}`"));
+        assert!(
+            matches!(
+                err,
+                TemplateError::Vm {
+                    kind: VmErrorKind::ConstReassignment(ref name),
+                    ..
+                } if name == "a"
+            ),
+            "expected ConstReassignment(a) for `{script}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn frontmatter_for_in_map_iterates_keys_in_deterministic_sorted_order() {
+    let script = r#"
+        let out = "";
+        for k in data {
+            out = out + k + "=" + data[k] + ";";
+        }
+    "#;
+    let limits = VmLimits::default();
+    let hosts = HostRegistry::new();
+    let chunk = compile_frontmatter_with_prebound(script, &["data".to_owned()], &limits)
+        .expect("compile map loop");
+
+    let pairs = [
+        ("zebra", "1"),
+        ("apple", "2"),
+        ("mango", "3"),
+        ("banana", "4"),
+        ("cherry", "5"),
+        ("date", "6"),
+        ("fig", "7"),
+        ("grape", "8"),
+        ("kiwi", "9"),
+        ("lemon", "10"),
+    ];
+    let mut map = HashMap::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        map.insert(k.to_owned(), TemplateValue::from(v));
+    }
+
+    let expected =
+        "apple=2;banana=4;cherry=5;date=6;fig=7;grape=8;kiwi=9;lemon=10;mango=3;zebra=1;";
+
+    // Run across freshly built HashMaps to ensure independence from HashMap iteration order
+    for _ in 0..5 {
+        let fresh_map: HashMap<String, TemplateValue> = map.clone().into_iter().collect();
+        let frame = execute_chunk(&chunk, vec![TemplateValue::Map(fresh_map)], &hosts, &limits)
+            .expect("execute map loop");
+        assert_eq!(
+            frame.get_slot(chunk.slot_map["out"]),
+            Some(&TemplateValue::from(expected))
+        );
+    }
+
+    // Allocation budget is still enforced during map iteration init
+    let tight = VmLimits {
+        max_allocations: 5,
+        ..VmLimits::default()
+    };
+    let err = execute_chunk(&chunk, vec![TemplateValue::Map(map)], &hosts, &tight)
+        .expect_err("expected AllocationLimitExceeded");
+    assert!(matches!(
+        err,
+        TemplateError::Vm {
+            kind: VmErrorKind::AllocationLimitExceeded { limit: 5 },
+            ..
+        }
+    ));
+}

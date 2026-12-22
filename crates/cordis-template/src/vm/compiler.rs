@@ -17,6 +17,8 @@ pub(super) struct Compiler<'a> {
     constants: Vec<TemplateValue>,
     slot_map: HashMap<String, u16>,
     const_flags: Vec<bool>,
+    slot_depths: Vec<usize>,
+    scope_stack: Vec<Vec<(String, Option<u16>)>>,
     local_count: u16,
     imports: Vec<TemplateImport>,
     limits: VmLimits,
@@ -33,6 +35,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<Self, TemplateError> {
         let mut slot_map = HashMap::with_capacity(prebound_locals.len());
         let mut const_flags = Vec::with_capacity(prebound_locals.len());
+        let mut slot_depths = Vec::with_capacity(prebound_locals.len());
         let mut local_count = 0u16;
         for name in prebound_locals {
             if !slot_map.contains_key(name) {
@@ -41,6 +44,7 @@ impl<'a> Compiler<'a> {
                 })?;
                 slot_map.insert(name.clone(), local_count);
                 const_flags.push(true);
+                slot_depths.push(0);
                 local_count = next_count;
             }
         }
@@ -53,6 +57,8 @@ impl<'a> Compiler<'a> {
             constants: Vec::new(),
             slot_map,
             const_flags,
+            slot_depths,
+            scope_stack: Vec::new(),
             local_count,
             imports: Vec::new(),
             limits,
@@ -75,6 +81,7 @@ impl<'a> Compiler<'a> {
             None => 0,
         };
         let const_flags = vec![true; usize::from(local_count)];
+        let slot_depths = vec![0; usize::from(local_count)];
         Ok(Self {
             _source: source,
             tokens,
@@ -84,6 +91,8 @@ impl<'a> Compiler<'a> {
             constants: Vec::new(),
             slot_map: slot_map.clone(),
             const_flags,
+            slot_depths,
+            scope_stack: Vec::new(),
             local_count,
             imports: Vec::new(),
             limits,
@@ -194,6 +203,7 @@ impl<'a> Compiler<'a> {
         let slot = self.local_count;
         self.local_count += 1;
         self.const_flags.push(is_const);
+        self.slot_depths.push(self.scope_stack.len());
         if let Some(n) = name {
             self.slot_map.insert(n, slot);
         }
@@ -307,17 +317,35 @@ impl<'a> Compiler<'a> {
         };
         self.expect(&TokenKind::Assign, "`=`")?;
         self.compile_expr()?;
+        let current_depth = self.scope_stack.len();
         let slot = if let Some(&existing) = self.slot_map.get(&name) {
-            if self.const_flags.get(usize::from(existing)).copied() == Some(true) {
-                return Err(TemplateError::vm(
-                    VmErrorKind::ConstReassignment(name),
-                    decl_span,
-                ));
+            let existing_depth = self
+                .slot_depths
+                .get(usize::from(existing))
+                .copied()
+                .unwrap_or(0);
+            if existing_depth == current_depth {
+                if self.const_flags.get(usize::from(existing)).copied() == Some(true) {
+                    return Err(TemplateError::vm(
+                        VmErrorKind::ConstReassignment(name),
+                        decl_span,
+                    ));
+                }
+                self.const_flags[usize::from(existing)] = is_const;
+                existing
+            } else {
+                let new_slot = self.alloc_local(Some(name.clone()), is_const, decl_span)?;
+                if let Some(frame) = self.scope_stack.last_mut() {
+                    frame.push((name, Some(existing)));
+                }
+                new_slot
             }
-            self.const_flags[usize::from(existing)] = is_const;
-            existing
         } else {
-            self.alloc_local(Some(name), is_const, decl_span)?
+            let new_slot = self.alloc_local(Some(name.clone()), is_const, decl_span)?;
+            if let Some(frame) = self.scope_stack.last_mut() {
+                frame.push((name, None));
+            }
+            new_slot
         };
         self.emit(Op::StoreLocal(slot), decl_span);
         Ok(())
@@ -428,15 +456,28 @@ impl<'a> Compiler<'a> {
 
     fn compile_block(&mut self) -> Result<(), TemplateError> {
         self.expect(&TokenKind::LBrace, "`{`")?;
-        while self.peek().kind != TokenKind::RBrace {
-            if self.peek().kind == TokenKind::Eof {
-                return Err(TemplateError::parse("unclosed block `{`", self.peek().span));
+        self.scope_stack.push(Vec::new());
+        let res = (|| {
+            while self.peek().kind != TokenKind::RBrace {
+                if self.peek().kind == TokenKind::Eof {
+                    return Err(TemplateError::parse("unclosed block `{`", self.peek().span));
+                }
+                self.compile_stmt()?;
+                self.eat(&TokenKind::Semicolon);
             }
-            self.compile_stmt()?;
-            self.eat(&TokenKind::Semicolon);
+            self.bump(); // '}'
+            Ok(())
+        })();
+        if let Some(saved) = self.scope_stack.pop() {
+            for (name, prev_slot) in saved.into_iter().rev() {
+                if let Some(slot) = prev_slot {
+                    self.slot_map.insert(name, slot);
+                } else {
+                    self.slot_map.remove(&name);
+                }
+            }
         }
-        self.bump(); // '}'
-        Ok(())
+        res
     }
 
     fn compile_expr(&mut self) -> Result<(), TemplateError> {

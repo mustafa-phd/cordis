@@ -432,3 +432,77 @@ fn borrowed_vm_each_loop_avoids_cloning_large_list_and_supports_nested_and_map_l
         render_to_string(&nested_tpl, &nested_props, &RenderContext::new()).expect("render nested");
     assert_eq!(nested_html, "0:0:a;0:1:b;a=1;z=2;");
 }
+
+#[test]
+fn frontmatter_block_scoping_deterministic_map_iteration_and_body_isolation() {
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile(
+            r#"---
+let badge = "default";
+let count = 1;
+if props.active {
+    const label = "ON";
+    let count = count + 10;
+    badge = label + ":" + count;
+} else {
+    const label = "OFF";
+    let count = count + 20;
+    badge = label + ":" + count;
+}
+let entries = "";
+for k in props.meta {
+    const pair = k + "=" + props.meta[k] + ";";
+    entries = entries + pair;
+}
+---
+<div data-badge="{badge}" data-count="{count}">{entries}</div>"#,
+        )
+        .expect("compile scoped frontmatter template");
+
+    let mut meta = HashMap::new();
+    meta.insert("z_key".to_owned(), TemplateValue::from("3"));
+    meta.insert("a_key".to_owned(), TemplateValue::from("1"));
+    meta.insert("m_key".to_owned(), TemplateValue::from("2"));
+
+    let active_props = HashMap::from([
+        ("active".to_owned(), TemplateValue::Bool(true)),
+        ("meta".to_owned(), TemplateValue::Map(meta.clone())),
+    ]);
+    let active_html =
+        render_to_string(&tpl, &active_props, &RenderContext::new()).expect("render active branch");
+    assert_eq!(
+        active_html,
+        "<div data-badge=\"ON:11\" data-count=\"1\">a_key=1;m_key=2;z_key=3;</div>"
+    );
+
+    let inactive_props = HashMap::from([
+        ("active".to_owned(), TemplateValue::Bool(false)),
+        ("meta".to_owned(), TemplateValue::Map(meta)),
+    ]);
+    let inactive_html = render_to_string(&tpl, &inactive_props, &RenderContext::new())
+        .expect("render inactive branch");
+    assert_eq!(
+        inactive_html,
+        "<div data-badge=\"OFF:21\" data-count=\"1\">a_key=1;m_key=2;z_key=3;</div>"
+    );
+
+    // Template body cannot see block-local frontmatter variables
+    let leak_err = compiler
+        .compile(
+            r#"---
+if props.active {
+    const hidden = "secret";
+}
+---
+<p>{hidden}</p>"#,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        leak_err,
+        TemplateError::Vm {
+            kind: VmErrorKind::UndefinedVariable(ref name),
+            ..
+        } if name == "hidden"
+    ));
+}
