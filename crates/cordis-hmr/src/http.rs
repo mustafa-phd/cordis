@@ -786,6 +786,17 @@ pub fn format_envelope_json(env: &HmrEventEnvelope) -> String {
             push_json_string(&mut out, payload);
             out.push('}');
         }
+        ReloadEvent::CssUpdated {
+            path,
+            href,
+            timestamp_ms,
+        } => {
+            out.push_str("{\"path\":");
+            push_json_string(&mut out, path);
+            out.push_str(",\"href\":");
+            push_json_string(&mut out, href);
+            let _ = write!(out, ",\"timestamp_ms\":{timestamp_ms}}}");
+        }
     }
     out.push('}');
     out

@@ -548,7 +548,11 @@ async fn watch_dir_expands_wasm_watch_patterns_with_sidecars_and_deduplicates() 
         Some(WatchFilter::Patterns(patterns)) => {
             assert_eq!(
                 patterns,
-                &vec!["**/*.wasm".to_owned(), "**/*.wasm.sig".to_owned()]
+                &vec![
+                    "**/*.wasm".to_owned(),
+                    "**/*.wasm.sig".to_owned(),
+                    "**/*.css".to_owned(),
+                ]
             );
         }
         other => panic!("expected WatchFilter::Patterns, got: {other:?}"),

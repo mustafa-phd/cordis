@@ -79,8 +79,26 @@ pub fn decode_postcard_frame<T: for<'de> Deserialize<'de>>(
 /// (`.node`, `.so`, `.dylib`, `.dll`, `.pyd`, `.sl`) using plain suffix checks (zero regex).
 pub use cordis_package_wasm::is_forbidden_native_extension;
 
-/// Returns `true` if `path` ends with `.wasm` (case-insensitive, zero regex).
+/// Returns `true` if `path` ends with `.wasm` (case-insensitive, ignoring `?query`/`#fragment`,
+/// zero regex).
 pub use cordis_package_wasm::is_wasm_path;
+
+/// Returns `true` if `path` ends with `.css` (ASCII case-insensitive, ignoring `?query`/`#fragment`,
+/// zero regex) and has a non-empty file stem before `.css`.
+pub fn is_css_path(path: &str) -> bool {
+    let without_frag = path.split('#').next().unwrap_or(path);
+    let clean = without_frag
+        .split('?')
+        .next()
+        .unwrap_or(without_frag)
+        .trim();
+    if clean.is_empty() || clean.ends_with('/') || clean.ends_with('\\') {
+        return false;
+    }
+    let file_name = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    let bytes = file_name.as_bytes();
+    bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".css")
+}
 
 /// Validates that `path` is a `.wasm` file and not a forbidden native dynamic library.
 pub fn validate_wasm_path(path: &Path) -> Result<(), HmrError> {
@@ -141,7 +159,11 @@ impl Default for HmrConfig {
             debounce: DEFAULT_DEBOUNCE,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             replay_buffer_capacity: DEFAULT_REPLAY_BUFFER_CAPACITY,
-            watch_patterns: vec!["**/*.wasm".to_owned(), "**/*.wasm.sig".to_owned()],
+            watch_patterns: vec![
+                "**/*.wasm".to_owned(),
+                "**/*.wasm.sig".to_owned(),
+                "**/*.css".to_owned(),
+            ],
         }
     }
 }
@@ -317,6 +339,15 @@ pub enum ReloadEvent {
         /// Bounded UTF-8 event payload (e.g. serialized JSON or plain text).
         payload: String,
     },
+    /// A watched `.css` stylesheet changed and can be hot-swapped in place without a full reload.
+    CssUpdated {
+        /// Canonical file path of the updated `.css` stylesheet.
+        path: String,
+        /// Browser-facing stylesheet href/URL path to match against `<link rel="stylesheet">`.
+        href: String,
+        /// Unix epoch timestamp in milliseconds used for cache-busting (`?t=<timestamp_ms>`).
+        timestamp_ms: u64,
+    },
 }
 
 impl ReloadEvent {
@@ -329,6 +360,7 @@ impl ReloadEvent {
             Self::Failed { .. } => "failed",
             Self::Skipped { .. } => "skipped",
             Self::Custom { .. } => "custom",
+            Self::CssUpdated { .. } => "css-update",
         }
     }
 }

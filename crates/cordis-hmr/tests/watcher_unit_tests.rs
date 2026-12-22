@@ -886,3 +886,218 @@ fn server_epochs_have_expected_format_uniqueness_and_entropy_distribution() {
         "unexpected bit balance across {SAMPLES} server epochs: {ones}/{total_bits} ones"
     );
 }
+
+#[tokio::test]
+async fn notify_css_update_records_in_replay_buffer_without_mutating_wasm_counters() {
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let mut live_rx = hmr.subscribe();
+
+    let env1 = hmr.notify_css_update("/public/styles/app.css", "/styles/app.css");
+    let env2 = hmr.notify_css_update("/public/styles/theme.css", "/styles/theme.css");
+
+    assert_eq!(env1.seq, 1);
+    assert_eq!(env2.seq, 2);
+    assert!(matches!(
+        &env1.event,
+        ReloadEvent::CssUpdated {
+            path,
+            href,
+            timestamp_ms,
+        } if path == "/public/styles/app.css" && href == "/styles/app.css" && *timestamp_ms > 0
+    ));
+
+    // Live subscriber receives both envelopes in sequence order.
+    let recv1 = live_rx.recv().await.expect("receive css env1");
+    let recv2 = live_rx.recv().await.expect("receive css env2");
+    assert_eq!(recv1, env1);
+    assert_eq!(recv2, env2);
+
+    // Last-Event-ID replay recovery returns missed CssUpdated events cleanly.
+    let (missed, needs_full_reload, latest_seq, _rx) = hmr.subscribe_with_replay(Some(1));
+    assert!(!needs_full_reload);
+    assert_eq!(latest_seq, 2);
+    assert_eq!(missed, vec![env2]);
+
+    // WASM status counters remain untouched.
+    let status = hmr.status();
+    assert_eq!(status.reloaded_count, 0);
+    assert_eq!(status.failed_count, 0);
+    assert_eq!(status.skipped_count, 0);
+    assert_eq!(status.latest_seq, 2);
+}
+
+#[tokio::test]
+async fn watch_dir_routes_css_changes_to_css_updated_without_invoking_wasm_compiler() {
+    use cordis_fs::LocalFs;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cordis-hmr-unit-css-watch-dir-{}",
+        std::process::id()
+    ));
+    let styles_dir = temp_dir.join("styles");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&styles_dir).unwrap();
+
+    let css_path = styles_dir.join("app.css");
+    std::fs::write(&css_path, "body { color: black; }\n").unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr = WasmHmr::new(
+        ctx,
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(20),
+            ..HmrConfig::default()
+        },
+    );
+    let mut rx = hmr.subscribe();
+
+    let fs = Fs::new();
+    let guard = fs.mount("file:", Arc::new(LocalFs::new()));
+    let watcher = hmr
+        .watch_dir(
+            &fs,
+            PathInput::from(Url::from_directory_path(&temp_dir).unwrap()),
+        )
+        .expect("watch_dir");
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+    let _unsub_ready = watcher.on_ready(move || {
+        if let Some(tx) = ready_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("watcher ready timeout")
+        .expect("watcher ready");
+
+    // Modify the watched CSS file.
+    std::fs::write(&css_path, "body { color: rebeccapurple; }\n").unwrap();
+
+    let canonical_css = canonicalize_best_effort(&css_path)
+        .to_string_lossy()
+        .into_owned();
+    let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("expected css-update event")
+        .expect("broadcast recv");
+
+    assert!(
+        matches!(
+            &received.event,
+            ReloadEvent::CssUpdated {
+                path,
+                href,
+                timestamp_ms,
+            } if path == &canonical_css && href == "/styles/app.css" && *timestamp_ms > 0
+        ),
+        "unexpected event for watched CSS change: {:?}",
+        received.event
+    );
+
+    // WASM compiler was never invoked: no reloaded, failed, or skipped counters incremented.
+    let status = hmr.status();
+    assert_eq!(status.reloaded_count, 0);
+    assert_eq!(status.failed_count, 0);
+    assert_eq!(status.skipped_count, 0);
+
+    hmr.dispose();
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn watch_file_routes_css_changes_without_sig_sidecar_and_preserves_native_extension_guard() {
+    use cordis_fs::LocalFs;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cordis-hmr-unit-css-watch-file-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let css_path = temp_dir.join("theme.css");
+    std::fs::write(&css_path, ":root { --bg: #fff; }\n").unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr = WasmHmr::new(
+        ctx,
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(20),
+            ..HmrConfig::default()
+        },
+    );
+    let mut rx = hmr.subscribe();
+
+    let fs = Fs::new();
+    let guard = fs.mount("file:", Arc::new(LocalFs::new()));
+    let watcher = hmr
+        .watch_file(
+            &fs,
+            PathInput::from(Url::from_file_path(&css_path).unwrap()),
+        )
+        .expect("watch_file");
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+    let _unsub_ready = watcher.on_ready(move || {
+        if let Some(tx) = ready_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("watcher ready timeout")
+        .expect("watcher ready");
+
+    std::fs::write(&css_path, ":root { --bg: #111; }\n").unwrap();
+
+    let canonical_css = canonicalize_best_effort(&css_path)
+        .to_string_lossy()
+        .into_owned();
+    let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("expected css-update event")
+        .expect("broadcast recv");
+
+    assert!(
+        matches!(
+            &received.event,
+            ReloadEvent::CssUpdated {
+                path,
+                href,
+                timestamp_ms,
+            } if path == &canonical_css && href == "/theme.css" && *timestamp_ms > 0
+        ),
+        "unexpected event for watched CSS file: {:?}",
+        received.event
+    );
+
+    // Forbidden native extension guard remains enforced on reload_path.
+    let native_ev = hmr.reload_path(temp_dir.join("evil.so")).await;
+    assert!(matches!(
+        native_ev,
+        ReloadEvent::Skipped { reason, .. } if reason.contains("forbidden native addon extension")
+    ));
+
+    assert!(hmr.unregister(&css_path));
+    assert_eq!(hmr.watched_file_count(), 0);
+
+    hmr.dispose();
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
