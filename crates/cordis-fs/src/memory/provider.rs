@@ -544,8 +544,9 @@ impl FsProvider for MemoryFs {
                     now,
                 )?;
             }
-            // Consume body without holding the lock, bounded by max_file_bytes.
-            let content = collect_stream_bounded(body, self.max_file_bytes, Some(&url)).await?;
+            // Consume body without holding the lock, bounded by both file and total quotas.
+            let stream_limit = self.max_file_bytes.min(self.max_total_bytes);
+            let content = collect_stream_bounded(body, stream_limit, Some(&url)).await?;
             // Re-validate and commit atomically.
             let (version, notifications) = {
                 let now = (self.clock)();
