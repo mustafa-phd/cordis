@@ -626,3 +626,134 @@ async fn compressed_sse_delivers_events_incrementally_before_stream_closes() {
     assert!(sse.next().await.is_none());
     server_task.abort();
 }
+
+#[tokio::test]
+async fn bounded_layer_dec_enforces_byte_and_ratio_budgets_across_codecs() {
+    // 32 MiB of zeros compresses to ~32 KiB in gzip/deflate and <1 KiB in brotli.
+    let zeros_32m = vec![0u8; 32 * 1024 * 1024];
+    let gz_bomb = gzip_bytes(&zeros_32m);
+    let zlib_bomb = zlib_bytes(&zeros_32m);
+    let raw_deflate_bomb = raw_deflate_bytes(&zeros_32m);
+    let br_bomb = brotli_bytes(&zeros_32m);
+    let stacked_gz_bomb = gzip_bytes(&gz_bomb);
+    drop(zeros_32m);
+
+    // Exact boundary payloads (64 KiB vs 64 KiB + 1 byte) and small ratio-floor payload.
+    let exact_64k = gzip_bytes(&vec![b'a'; 64 * 1024]);
+    let over_64k = gzip_bytes(&vec![b'a'; 64 * 1024 + 1]);
+
+    let (base_url, server_task) = spawn_http1_server(move |_method, path, _headers| {
+        let (gz, zlib, raw, br, stacked, exact, over) = (
+            gz_bomb.clone(),
+            zlib_bomb.clone(),
+            raw_deflate_bomb.clone(),
+            br_bomb.clone(),
+            stacked_gz_bomb.clone(),
+            exact_64k.clone(),
+            over_64k.clone(),
+        );
+        async move {
+            match path.as_str() {
+                "/gz" => (200, vec![("Content-Encoding".into(), "gzip".into())], gz),
+                "/zlib" => (
+                    200,
+                    vec![("Content-Encoding".into(), "deflate".into())],
+                    zlib,
+                ),
+                "/raw-deflate" => (
+                    200,
+                    vec![("Content-Encoding".into(), "deflate".into())],
+                    raw,
+                ),
+                "/br" => (200, vec![("Content-Encoding".into(), "br".into())], br),
+                "/stacked" => (
+                    200,
+                    vec![("Content-Encoding".into(), "gzip, gzip".into())],
+                    stacked,
+                ),
+                "/exact-64k" => (200, vec![("Content-Encoding".into(), "gzip".into())], exact),
+                "/over-64k" => (200, vec![("Content-Encoding".into(), "gzip".into())], over),
+                _ => (404, vec![], b"not found".to_vec()),
+            }
+        }
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // 1. Every codec and stacked encoding must fail with DecodeError under max_body_bytes(64 KiB).
+    for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
+        let resp = http
+            .request(
+                &format!("{base_url}{path}"),
+                RequestConfig::new()
+                    .max_body_bytes(64 * 1024)
+                    .max_decompression_ratio(0),
+            )
+            .await
+            .unwrap();
+        let err = resp
+            .bytes()
+            .await
+            .expect_err(&format!("{path} bomb must fail max_body_bytes"));
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+        assert!(
+            err.message().contains("max_body_bytes"),
+            "expected max_body_bytes reason for {path}, got: {}",
+            err.message()
+        );
+    }
+
+    // 2. Every codec and stacked encoding must fail with DecodeError under max_decompression_ratio(10).
+    for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
+        let resp = http
+            .request(
+                &format!("{base_url}{path}"),
+                RequestConfig::new()
+                    .max_body_bytes(64 * 1024 * 1024)
+                    .max_decompression_ratio(10),
+            )
+            .await
+            .unwrap();
+        let err = resp
+            .bytes()
+            .await
+            .expect_err(&format!("{path} bomb must fail max_decompression_ratio"));
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+        assert!(
+            err.message().contains("safety ratio"),
+            "expected safety ratio reason for {path}, got: {}",
+            err.message()
+        );
+    }
+
+    // 3. Exact 64 KiB payload succeeds (and stays within the 64 KiB ratio floor even with ratio=2);
+    //    64 KiB + 1 byte fails max_body_bytes.
+    let ok_resp = http
+        .request(
+            &format!("{base_url}/exact-64k"),
+            RequestConfig::new()
+                .max_body_bytes(64 * 1024)
+                .max_decompression_ratio(2),
+        )
+        .await
+        .unwrap();
+    let ok_bytes = ok_resp.bytes().await.unwrap();
+    assert_eq!(ok_bytes.len(), 64 * 1024);
+
+    let over_resp = http
+        .request(
+            &format!("{base_url}/over-64k"),
+            RequestConfig::new()
+                .max_body_bytes(64 * 1024)
+                .max_decompression_ratio(0),
+        )
+        .await
+        .unwrap();
+    let over_err = over_resp.bytes().await.unwrap_err();
+    assert_eq!(over_err.code(), Some(HttpErrorCode::DecodeError));
+    assert!(over_err.message().contains("max_body_bytes"));
+
+    server_task.abort();
+}
