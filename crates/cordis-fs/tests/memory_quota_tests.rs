@@ -461,3 +461,213 @@ async fn memory_remove_and_rename_large_nested_subtree_o1_accounting() {
     mem.remove(mem_url("/moved"), true).await.unwrap();
     assert_eq!(mem.debug_accounting(), (0, 0, 0));
 }
+
+#[tokio::test]
+async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
+    let mem = MemoryFs::new().with_max_total_bytes(256);
+
+    mem.write(
+        mem_url("/existing_file"),
+        bytes_stream(b"original".to_vec()),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mem.debug_accounting(), (8, 1, 0));
+
+    // File descendant under an existing file ancestor, preceded by a valid sibling key.
+    let mut file_conflict_tree = BTreeMap::new();
+    file_conflict_tree.insert(
+        "00_sibling.txt".to_string(),
+        MemoryTree::bytes(b"should-not-be-written".to_vec()),
+    );
+    file_conflict_tree.insert(
+        "existing_file/child.txt".to_string(),
+        MemoryTree::bytes(b"conflict".to_vec()),
+    );
+    let err = mem
+        .populate("memory://test/", &file_conflict_tree)
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotADirectory);
+    assert_eq!(mem.debug_accounting(), (8, 1, 0));
+    assert_eq!(
+        mem.stat(mem_url("/00_sibling.txt"), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+
+    // Directory entry colliding with an existing file, preceded by a valid sibling key.
+    let mut dir_conflict_tree = BTreeMap::new();
+    dir_conflict_tree.insert(
+        "00_sibling.txt".to_string(),
+        MemoryTree::bytes(b"should-not-be-written".to_vec()),
+    );
+    dir_conflict_tree.insert(
+        "existing_file".to_string(),
+        MemoryTree::Dir(BTreeMap::new()),
+    );
+    let err = mem
+        .populate("memory://test/", &dir_conflict_tree)
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotADirectory);
+    assert_eq!(mem.debug_accounting(), (8, 1, 0));
+    assert_eq!(
+        mem.stat(mem_url("/00_sibling.txt"), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+
+    // Quota remains intact: removing the original file allows writing up to the full 256-byte limit.
+    mem.remove(mem_url("/existing_file"), false).await.unwrap();
+    assert_eq!(mem.debug_accounting(), (0, 0, 0));
+    mem.write(
+        mem_url("/full.bin"),
+        bytes_stream(vec![b'f'; 256]),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mem.debug_accounting(), (256, 1, 0));
+}
+
+#[tokio::test]
+async fn memory_populate_rejects_same_tree_file_and_dir_conflicts_atomically() {
+    let mem = MemoryFs::new();
+
+    // Case 1: File followed by a descendant file under the same path -> NotADirectory.
+    let mut file_then_child = BTreeMap::new();
+    file_then_child.insert(
+        "00_before.txt".to_string(),
+        MemoryTree::bytes(b"before".to_vec()),
+    );
+    file_then_child.insert("node".to_string(), MemoryTree::bytes(b"file".to_vec()));
+    file_then_child.insert(
+        "node/child.txt".to_string(),
+        MemoryTree::bytes(b"child".to_vec()),
+    );
+    let err = mem
+        .populate("memory://test/", &file_then_child)
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotADirectory);
+    assert_eq!(mem.debug_accounting(), (0, 0, 0));
+    assert_eq!(
+        mem.stat(mem_url("/00_before.txt"), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+
+    // Case 2: File followed by a directory at the same path -> NotADirectory.
+    let mut file_then_dir = BTreeMap::new();
+    file_then_dir.insert(
+        "00_before.txt".to_string(),
+        MemoryTree::bytes(b"before".to_vec()),
+    );
+    file_then_dir.insert("node".to_string(), MemoryTree::bytes(b"file".to_vec()));
+    file_then_dir.insert("node/".to_string(), MemoryTree::Dir(BTreeMap::new()));
+    let err = mem.populate("memory://test/", &file_then_dir).unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotADirectory);
+    assert_eq!(mem.debug_accounting(), (0, 0, 0));
+
+    // Case 3: Planned directory followed by a file at the same path -> IsADirectory.
+    let mut nested = BTreeMap::new();
+    nested.insert("sub".to_string(), MemoryTree::Dir(BTreeMap::new()));
+    let mut dir_then_file = BTreeMap::new();
+    dir_then_file.insert(
+        "00_before.txt".to_string(),
+        MemoryTree::bytes(b"before".to_vec()),
+    );
+    dir_then_file.insert("dir".to_string(), MemoryTree::dir(nested));
+    dir_then_file.insert(
+        "dir/sub".to_string(),
+        MemoryTree::bytes(b"collides-with-dir".to_vec()),
+    );
+    let err = mem.populate("memory://test/", &dir_then_file).unwrap_err();
+    assert_eq!(err.code, FsErrorCode::IsADirectory);
+    assert_eq!(mem.debug_accounting(), (0, 0, 0));
+    assert_eq!(
+        mem.stat(mem_url("/00_before.txt"), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+    assert_eq!(
+        mem.stat(mem_url("/dir"), false).await.unwrap_err().code,
+        FsErrorCode::NotFound
+    );
+}
+
+#[tokio::test]
+async fn memory_populate_shrinking_conflict_does_not_desync_budget_or_block_writes() {
+    let max_total = 200usize;
+    let mem = MemoryFs::new().with_max_total_bytes(max_total);
+
+    // Seed an existing large file and an existing file that will collide as an ancestor.
+    mem.write(
+        mem_url("/z_big.bin"),
+        bytes_stream(vec![b'z'; 100]),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+    mem.write(
+        mem_url("/m_file"),
+        bytes_stream(vec![b'm'; 10]),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mem.debug_accounting(), (110, 2, 0));
+
+    // Projected byte_delta <= 0 (+40 for a_grow.bin, +10 for m_file/child.txt, -90 for z_big.bin).
+    // Previously, validation swallowed NotADirectory on m_file/child.txt, populate_tree inserted
+    // a_grow.bin before failing, and populate skipped updating budget_used because byte_delta <= 0.
+    // Subsequent remove() then wrapped budget_used near usize::MAX and blocked all future writes.
+    let mut tree = BTreeMap::new();
+    tree.insert("a_grow.bin".to_string(), MemoryTree::bytes(vec![b'a'; 40]));
+    tree.insert(
+        "m_file/child.txt".to_string(),
+        MemoryTree::bytes(vec![b'c'; 10]),
+    );
+    tree.insert("z_big.bin".to_string(), MemoryTree::bytes(vec![b'z'; 10]));
+
+    let err = mem.populate("memory://test/", &tree).unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotADirectory);
+    assert_eq!(mem.debug_accounting(), (110, 2, 0));
+    assert_eq!(
+        mem.stat(mem_url("/a_grow.bin"), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+
+    // Also exercise a valid shrinking populate (byte_delta < 0) to verify budget_used decrements.
+    let mut shrink_tree = BTreeMap::new();
+    shrink_tree.insert("a_grow.bin".to_string(), MemoryTree::bytes(vec![b'a'; 40]));
+    shrink_tree.insert("z_big.bin".to_string(), MemoryTree::bytes(vec![b'z'; 10]));
+    mem.populate("memory://test/", &shrink_tree).unwrap();
+    assert_eq!(mem.debug_accounting(), (60, 3, 0));
+
+    // Remove every stored file; budget_used must reach 0 without underflow.
+    mem.remove(mem_url("/a_grow.bin"), false).await.unwrap();
+    mem.remove(mem_url("/m_file"), false).await.unwrap();
+    mem.remove(mem_url("/z_big.bin"), false).await.unwrap();
+    assert_eq!(mem.debug_accounting(), (0, 0, 0));
+
+    // Writing the full max_total_bytes must succeed, proving budget_used == 0 and did not wrap.
+    mem.write(
+        mem_url("/after_cleanup.bin"),
+        bytes_stream(vec![b'w'; max_total]),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mem.debug_accounting(), (max_total, 1, 0));
+}
