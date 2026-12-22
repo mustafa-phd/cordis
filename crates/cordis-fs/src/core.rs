@@ -68,12 +68,13 @@ pub mod entry {
         #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct WriteResult { pub version: Option<String> }
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct VersionedText { pub text: String, pub version: Option<String> }
         #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct ReadOptions { pub start: Option<i64>, pub end: Option<i64>, pub if_match: Option<String> }
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ReadlinkResult { pub target: String }
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct RealpathResult { pub url: Url }
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ResolveAndStatResult { pub url: Url, pub stats: Stats }
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct CopyOptions { pub recursive: bool, pub dereference: bool, pub exclusive: bool, pub atomic: bool }
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct EntryRefData { pub url: Url, pub name: String, pub entry_type: Option<EntryType> }
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum AccessMode { Exists, Read, Write, Execute }
+        #[derive(Debug, Clone, PartialEq, Eq)] pub struct ReaddirEntry { pub(crate) name: String, pub(crate) entry_type: EntryType }
+        impl ReaddirEntry {
+            pub fn name(&self) -> String { self.name.clone() }
+            pub fn entry_type(&self) -> EntryType { self.entry_type }
+        }
     }
 
     pub fn now_millis() -> i64 {
@@ -309,115 +310,6 @@ pub mod path {
     }
 }
 
-pub mod slice {
-    use crate::entry::ReadOptions;
-    use crate::provider::ByteStream;
-    use futures_util::{StreamExt, stream};
-    use serde::{Deserialize, Serialize};
-    use std::collections::VecDeque;
-
-    items! {
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-        pub struct SliceRange { pub start: Option<i64>, pub end: Option<i64> }
-        impl SliceRange {
-            pub fn into_read_options(self) -> ReadOptions { ReadOptions { start: self.start, end: self.end, if_match: None } }
-        }
-        pub fn append_slice(slices: &[SliceRange], start: i64, end: Option<i64>) -> Vec<SliceRange> {
-            let mut out = slices.to_vec();
-            if start != 0 || end.is_some() { out.push(SliceRange { start: (start != 0).then_some(start), end }); }
-            out
-        }
-        fn off(i: i64, sz: u64) -> u64 { if i < 0 { sz.saturating_sub(i.unsigned_abs()) } else { (i as u64).min(sz) } }
-        pub fn resolve_slices(slices: &[SliceRange], size: u64) -> SliceRange {
-            let (mut st, mut len) = (0u64, size);
-            for &s in slices {
-                let (from, to) = (off(s.start.unwrap_or(0), len), s.end.map_or(len, |e| off(e, len)));
-                st = st.saturating_add(from);
-                len = to.saturating_sub(from);
-            }
-            let s = st.min(i64::MAX as u64) as i64;
-            SliceRange { start: (s != 0).then_some(s), end: Some(st.saturating_add(len).min(i64::MAX as u64) as i64) }
-        }
-    }
-
-    pub fn slice_stream(source: ByteStream, slice: SliceRange) -> ByteStream {
-        let (start, end) = (slice.start.unwrap_or(0), slice.end);
-        let abs_end = end.and_then(|e| (e >= 0).then_some(e as u64));
-        let limit = abs_end.map(|ae| {
-            if start < 0 {
-                ae.saturating_add(start.unsigned_abs())
-            } else {
-                ae
-            }
-        });
-        Box::pin(stream::unfold(
-            (source, 0u64, VecDeque::<u8>::new(), false),
-            move |(mut src, mut sz, mut tail, mut done)| async move {
-                while !done {
-                    match src.next().await {
-                        Some(Err(err)) => return Some((Err(err), (src, sz, tail, true))),
-                        None => {
-                            if start < 0 {
-                                let n = end
-                                    .map_or(sz, |e| off(e, sz))
-                                    .saturating_sub(off(start, sz))
-                                    as usize;
-                                let out: Vec<u8> = tail.drain(..n.min(tail.len())).collect();
-                                if !out.is_empty() {
-                                    return Some((Ok(out), (src, sz, tail, true)));
-                                }
-                            }
-                            return None;
-                        }
-                        Some(Ok(chunk)) => {
-                            let pos = sz;
-                            sz = sz.saturating_add(chunk.len() as u64);
-                            let from = if start > 0 {
-                                (start as u64).saturating_sub(pos).min(chunk.len() as u64) as usize
-                            } else {
-                                0
-                            };
-                            let to_abs = abs_end.map_or(sz, |ae| sz.min(ae));
-                            let to_rel =
-                                to_abs.saturating_sub(pos).min(chunk.len() as u64) as usize;
-                            let part = if from < to_rel {
-                                &chunk[from..to_rel]
-                            } else {
-                                &[]
-                            };
-                            let keep = if start < 0 {
-                                to_abs.saturating_sub(off(start, sz)) as usize
-                            } else {
-                                end.filter(|&e| e < 0)
-                                    .map_or(0, |e| e.unsigned_abs() as usize)
-                            };
-                            done = limit.is_some_and(|lim| sz >= lim);
-                            if start >= 0 && keep == 0 {
-                                if !part.is_empty() {
-                                    return Some((Ok(part.to_vec()), (src, sz, tail, done)));
-                                }
-                            } else {
-                                tail.extend(part);
-                                if tail.len() > keep {
-                                    let n = tail.len() - keep;
-                                    if start >= 0 {
-                                        return Some((
-                                            Ok(tail.drain(..n).collect()),
-                                            (src, sz, tail, done),
-                                        ));
-                                    }
-                                    tail.drain(..n);
-                                }
-                            }
-                        }
-                    }
-                }
-                None
-            },
-        ))
-    }
-}
-
 pub mod write {
     use crate::entry::{EntryType, Stats};
     use crate::error::{FsError, FsErrorCode, FsResult};
@@ -545,8 +437,8 @@ pub mod write {
 
 pub mod provider {
     use crate::entry::{
-        AccessMode, DirEntry, ReadOptions, ReadlinkResult, RealpathResult, ResolveAndStatResult,
-        Stats, TransferOptions, WriteResult,
+        DirEntry, ReadOptions, RealpathResult, ResolveAndStatResult, Stats, TransferOptions,
+        WriteResult,
     };
     use crate::error::{FsError, FsResult};
     use crate::fs::{append_encoded_segments, is_root_path, split_parent_leaf};
@@ -574,10 +466,10 @@ pub mod provider {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum RangeCapability { Unsigned, Signed }
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)] pub struct ConditionalCapabilities { pub stat: bool, pub read: bool, pub write: bool }
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)] pub struct Capabilities { pub range: Option<RangeCapability>, pub atomic: bool, pub exclusive: bool, pub conditional: ConditionalCapabilities, #[serde(default)] pub append: bool }
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)] pub struct SupportedOps { pub read: bool, pub write: bool, pub access: bool, pub rename: bool, pub remove: bool, pub stat: bool, pub readdir: bool, pub mkdir: bool, pub copy: bool, pub symlink: bool, pub readlink: bool, pub realpath: bool, pub watch: bool, #[serde(default)] pub set_permissions: bool, #[serde(default)] pub set_times: bool, #[serde(default)] pub set_len: bool }
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)] pub struct SupportedOps { pub read: bool, pub write: bool, pub rename: bool, pub remove: bool, pub stat: bool, pub readdir: bool, pub mkdir: bool, pub realpath: bool, pub watch: bool, #[serde(default)] pub set_permissions: bool }
         impl SupportedOps {
-            pub const ALL: Self = Self { read: true, write: true, access: true, rename: true, remove: true, stat: true, readdir: true, mkdir: true, copy: true, symlink: true, readlink: true, realpath: true, watch: true, set_permissions: true, set_times: true, set_len: true };
-            pub const WITHOUT_SYMLINKS: Self = Self { symlink: false, readlink: false, realpath: false, ..Self::ALL };
+            pub const ALL: Self = Self { read: true, write: true, rename: true, remove: true, stat: true, readdir: true, mkdir: true, realpath: true, watch: true, set_permissions: true };
+            pub const WITHOUT_SYMLINKS: Self = Self { realpath: false, ..Self::ALL };
         }
         fn unsup<T: Send + 'static>(url: Url, op: &'static str) -> BoxFuture<'static, FsResult<T>> {
             Box::pin(async move { Err(FsError::not_supported(Some(url), format!("provider does not support {op}()"))) })
@@ -587,19 +479,13 @@ pub mod provider {
             fn supported_ops(&self) -> SupportedOps { SupportedOps::default() }
             fn read(&self, url: Url, _o: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> { unsup(url, "read") }
             fn write(&self, url: Url, _b: ByteStream, _o: TransferOptions) -> BoxFuture<'_, FsResult<WriteResult>> { unsup(url, "write") }
-            fn access(&self, url: Url, _m: AccessMode) -> BoxFuture<'_, FsResult<()>> { unsup(url, "access") }
             fn rename(&self, src: Url, _d: Url) -> BoxFuture<'_, FsResult<()>> { unsup(src, "rename") }
             fn remove(&self, url: Url, _r: bool) -> BoxFuture<'_, FsResult<()>> { unsup(url, "remove") }
             fn stat(&self, url: Url, _f: bool) -> BoxFuture<'_, FsResult<Stats>> { unsup(url, "stat") }
             fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<DirEntryStream>> { unsup(url, "readdir") }
             fn mkdir(&self, url: Url, _r: bool) -> BoxFuture<'_, FsResult<()>> { unsup(url, "mkdir") }
-            fn copy(&self, src: Url, _d: Url, _e: bool, _a: bool) -> BoxFuture<'_, FsResult<()>> { unsup(src, "copy") }
-            fn symlink(&self, _t: String, url: Url) -> BoxFuture<'_, FsResult<()>> { unsup(url, "symlink") }
-            fn readlink(&self, url: Url) -> BoxFuture<'_, FsResult<ReadlinkResult>> { unsup(url, "readlink") }
             fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> { unsup(url, "realpath") }
             fn set_permissions(&self, url: Url, _m: u32) -> BoxFuture<'_, FsResult<()>> { unsup(url, "set_permissions") }
-            fn set_times(&self, url: Url, _a: Option<i64>, _m: Option<i64>) -> BoxFuture<'_, FsResult<()>> { unsup(url, "set_times") }
-            fn set_len(&self, url: Url, _s: u64) -> BoxFuture<'_, FsResult<()>> { unsup(url, "set_len") }
             fn resolve_and_stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
                 Box::pin(async move {
                     let fl = follow || (is_hierarchical(&url) && !is_root_path(&url) && url.path().ends_with('/'));
@@ -621,13 +507,11 @@ pub mod provider {
 }
 
 pub mod ref_ {
-    use crate::entry::{EntryRefData, EntryType, VersionedText, WriteOptions, WriteResult};
+    use crate::entry::{VersionedText, WriteOptions, WriteResult};
     use crate::error::{FsError, FsResult};
     use crate::fs::Fs;
-    use crate::path::{PathInput, assert_location, is_hierarchical, percent_decode_segment};
+    use crate::path::percent_decode_segment;
     use crate::provider::{ByteStream, collect_stream};
-    use crate::slice::{SliceRange, append_slice};
-    use crate::walk::{GlobOptions, WalkOptions, WalkStream};
     use std::fmt;
     use url::Url;
 
@@ -644,64 +528,21 @@ pub mod ref_ {
             percent_decode_segment(raw, url).unwrap_or_else(|_| raw.to_owned())
         }
 
-        #[derive(Clone)] pub struct EntryRef { pub(crate) fs: Fs, pub(crate) url: Url }
-        #[derive(Clone)] pub struct FileRef { pub(crate) fs: Fs, pub(crate) url: Url, pub(crate) slices: Option<Vec<SliceRange>> }
-        #[derive(Clone)] pub struct DirRef { pub(crate) fs: Fs, pub(crate) url: Url }
-        #[derive(Clone)] pub enum DirEntryRef { File(FileRef), Directory(DirRef), Other { entry: EntryRef, entry_type: EntryType } }
-
-        impl EntryRef {
-            pub fn url(&self) -> &Url { &self.url }
-            pub fn name(&self) -> String { entry_name(&self.url) }
-            pub fn fs(&self) -> &Fs { &self.fs }
-            pub fn to_data(&self) -> EntryRefData { EntryRefData { url: self.url.clone(), name: self.name(), entry_type: None } }
-            pub async fn set_permissions(&self, mode: u32) -> FsResult<()> { self.fs.set_permissions(self.url.clone(), mode).await }
-            pub async fn set_times(&self, a: Option<i64>, m: Option<i64>) -> FsResult<()> { self.fs.set_times(self.url.clone(), a, m).await }
-            pub async fn set_len(&self, size: u64) -> FsResult<()> { self.fs.set_len(self.url.clone(), size).await }
-        }
+        #[derive(Clone)] pub struct FileRef { pub(crate) fs: Fs, pub(crate) url: Url, pub(crate) range: Option<(Option<i64>, Option<i64>)> }
         impl FileRef {
-            pub(crate) fn new(fs: Fs, url: Url, slices: Option<Vec<SliceRange>>) -> Self { Self { fs, url, slices } }
+            pub(crate) fn new(fs: Fs, url: Url) -> Self { Self { fs, url, range: None } }
             pub fn url(&self) -> &Url { &self.url }
             pub fn name(&self) -> String { entry_name(&self.url) }
-            pub fn slice(&self, start: Option<i64>, end: Option<i64>) -> Self {
-                Self { fs: self.fs.clone(), url: self.url.clone(), slices: Some(append_slice(self.slices.as_deref().unwrap_or(&[]), start.unwrap_or(0), end)) }
-            }
-            pub fn stream(&self, if_match: Option<String>) -> FsResult<ByteStream> { self.fs.read_stream(&self.url, self.slices.as_deref().unwrap_or(&[]), if_match) }
+            pub fn slice(&self, start: Option<i64>, end: Option<i64>) -> Self { Self { fs: self.fs.clone(), url: self.url.clone(), range: Some((start, end)) } }
+            pub fn stream(&self, if_match: Option<String>) -> FsResult<ByteStream> { self.fs.read_stream(&self.url, self.range, if_match) }
             pub async fn bytes(&self, if_match: Option<String>) -> FsResult<Vec<u8>> { collect_stream(self.stream(if_match)?).await }
             pub async fn text(&self, if_match: Option<String>) -> FsResult<String> { Ok(crate::fs::decode_utf8_strip_bom(self.bytes(if_match).await?)) }
-            pub async fn text_with_version(&self, if_match: Option<String>) -> FsResult<VersionedText> { self.fs.read_text_with_version_url(&self.url, self.slices.as_deref().unwrap_or(&[]), if_match).await }
-            fn reject_slice(&self, action: &str) -> FsResult<()> { if self.slices.is_some() { Err(FsError::invalid_path(Some(self.url.clone()), format!("cannot {action} a slice"))) } else { Ok(()) } }
+            pub async fn text_with_version(&self, if_match: Option<String>) -> FsResult<VersionedText> { self.fs.read_text_with_version_url(&self.url, self.range, if_match).await }
+            fn reject_slice(&self, action: &str) -> FsResult<()> { if self.range.is_some() { Err(FsError::invalid_path(Some(self.url.clone()), format!("cannot {action} a slice"))) } else { Ok(()) } }
             pub async fn write(&self, data: impl Into<WriteSource>, opts: WriteOptions) -> FsResult<WriteResult> { self.reject_slice("write")?; self.fs.write_source(&self.url, data.into(), opts).await }
             pub async fn append(&self, data: impl Into<WriteSource>, mut opts: WriteOptions) -> FsResult<WriteResult> { self.reject_slice("append to")?; opts.append = true; self.fs.write_source(&self.url, data.into(), opts).await }
             pub async fn set_permissions(&self, mode: u32) -> FsResult<()> { self.fs.set_permissions(self.url.clone(), mode).await }
-            pub async fn set_times(&self, a: Option<i64>, m: Option<i64>) -> FsResult<()> { self.fs.set_times(self.url.clone(), a, m).await }
-            pub async fn set_len(&self, size: u64) -> FsResult<()> { self.reject_slice("set_len on")?; self.fs.set_len(self.url.clone(), size).await }
         }
-        impl DirRef {
-            pub(crate) fn new(fs: Fs, mut url: Url) -> FsResult<Self> {
-                assert_location(&url)?;
-                if !is_hierarchical(&url) { return Err(FsError::invalid_path(Some(url.clone()), format!("non-hierarchical {url}"))); }
-                if !url.path().ends_with('/') { let p = format!("{}/", url.path()); url.set_path(&p); }
-                Ok(Self { fs, url })
-            }
-            pub fn url(&self) -> &Url { &self.url }
-            pub fn name(&self) -> String { entry_name(&self.url) }
-            pub fn dir(&self, p: impl Into<PathInput>) -> FsResult<DirRef> { DirRef::new(self.fs.clone(), self.fs.resolve_from(p, Some(&self.url))?) }
-            pub fn file(&self, p: impl Into<PathInput>) -> FsResult<FileRef> { Ok(FileRef::new(self.fs.clone(), self.fs.resolve_from(p, Some(&self.url))?, None)) }
-            pub async fn list(&self) -> FsResult<Vec<DirEntryRef>> { self.fs.list_dir(&self.url).await }
-            pub fn walk(&self, o: WalkOptions) -> FsResult<WalkStream> { self.fs.walk_dir(self.url.clone(), o) }
-            pub fn glob(&self, o: GlobOptions) -> FsResult<WalkStream> { self.fs.glob_dir(self.url.clone(), o) }
-        }
-        impl DirEntryRef {
-            pub fn entry_type(&self) -> EntryType { match self { Self::File(_) => EntryType::File, Self::Directory(_) => EntryType::Directory, Self::Other { entry_type, .. } => *entry_type } }
-            pub fn url(&self) -> &Url { match self { Self::File(f) => f.url(), Self::Directory(d) => d.url(), Self::Other { entry, .. } => entry.url() } }
-            pub fn name(&self) -> String { entry_name(self.url()) }
-            pub fn as_file(&self) -> Option<&FileRef> { if let Self::File(f) = self { Some(f) } else { None } }
-            pub fn as_dir(&self) -> Option<&DirRef> { if let Self::Directory(d) = self { Some(d) } else { None } }
-            pub fn to_data(&self) -> EntryRefData { EntryRefData { url: self.url().clone(), name: self.name(), entry_type: Some(self.entry_type()) } }
-        }
-        impl fmt::Debug for EntryRef { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("EntryRef").field("url", &self.url.as_str()).finish() } }
-        impl fmt::Debug for FileRef { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("FileRef").field("url", &self.url.as_str()).field("slices", &self.slices).finish() } }
-        impl fmt::Debug for DirRef { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("DirRef").field("url", &self.url.as_str()).finish() } }
-        impl fmt::Debug for DirEntryRef { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("DirEntryRef").field("url", &self.url().as_str()).field("entry_type", &self.entry_type()).finish() } }
+        impl fmt::Debug for FileRef { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("FileRef").field("url", &self.url.as_str()).field("range", &self.range).finish() } }
     }
 }

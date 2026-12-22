@@ -21,7 +21,7 @@ mod imp {
     use std::io::{self, SeekFrom};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     use futures_util::{StreamExt, stream};
     use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -30,24 +30,21 @@ mod imp {
     use super::watcher::watch_path;
     use crate::fs::current_local_confinement;
     use crate::{
-        AccessMode, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry,
-        DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability,
-        ReadOptions, ReadResult, ReadlinkResult, RealpathResult, ResolveAndStatResult, Stats,
-        SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult,
+        BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry, DirEntryStream,
+        EntryType, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability, ReadOptions,
+        ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions,
+        WatchDisposer, Watcher, WriteResult,
     };
 
     #[cfg(unix)]
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    };
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     const CHUNK: usize = 256 * 1024;
     const MAX_LINKS: usize = 40;
 
     items! {
         #[derive(Clone, Copy, PartialEq, Eq)]
-        pub(super) enum Op { Read, Mut, DirMut, Readlink, Other }
+        pub(super) enum Op { Read, Mut, DirMut, Other }
         pub(super) fn io_err(err: io::Error, url: &Url, op: Op) -> FsError {
             let (code, msg) = (classify_io(&err, op), err.to_string());
             FsError::new(code, Some(url.clone()), msg).with_cause(err)
@@ -90,7 +87,7 @@ mod imp {
             if t.is_absolute() { t.to_path_buf() } else { file.parent().map_or_else(|| t.to_path_buf(), |p| p.join(t)) }
         }
         #[derive(Default, Clone, Copy)]
-        struct OpenSpec { read: bool, write: bool, append: bool, create: bool, create_new: bool, truncate: bool, mode: Option<u32>, allow_dir: bool }
+        struct OpenSpec { read: bool, write: bool, append: bool, create: bool, create_new: bool, truncate: bool, mode: Option<u32> }
         #[derive(Debug, Default, Clone)] pub struct LocalFs;
         impl LocalFs { pub fn new() -> Self { Self } }
         pub(super) fn classify_io(err: &io::Error, op: Op) -> FsErrorCode {
@@ -103,7 +100,6 @@ mod imp {
                     libc::EEXIST => C::AlreadyExists,
                     libc::ENOTDIR => C::NotADirectory,
                     libc::EISDIR => C::IsADirectory,
-                    libc::EINVAL if op == Op::Readlink => C::NotALink,
                     libc::ENOTEMPTY => C::DirectoryNotEmpty,
                     libc::EPERM | libc::EACCES | libc::EROFS => C::PermissionDenied,
                     libc::EBUSY => C::Busy,
@@ -129,7 +125,7 @@ mod imp {
                 K::PermissionDenied if cfg!(windows) && matches!(op, Op::Mut | Op::DirMut) => C::Busy,
                 K::PermissionDenied => C::PermissionDenied, K::ResourceBusy => C::Busy,
                 K::CrossesDevices => C::CrossesDevices, K::Unsupported => C::NotSupported,
-                K::InvalidInput if op == Op::Readlink => C::NotALink, _ => C::Unknown,
+                _ => C::Unknown,
             }
         }
         fn to_version(m: &Metadata) -> String {
@@ -203,8 +199,8 @@ mod imp {
                 if !meta.is_file() { return Err(mismatch(url, exp, if meta.is_dir() { "a directory" } else { "other type" })); }
                 let ver = to_version(&meta);
                 if ver != exp { return Err(mismatch(url, exp, &format!("version {ver:?}"))); }
-            } else if meta.is_dir() && !s.allow_dir { return Err(ferr(FsErrorCode::IsADirectory, url, "is a directory")); }
-            else if !meta.is_file() && !(s.allow_dir && meta.is_dir()) { return Err(ferr(FsErrorCode::NotSupported, url, "non-regular file")); }
+            } else if meta.is_dir() { return Err(ferr(FsErrorCode::IsADirectory, url, "is a directory")); }
+            else if !meta.is_file() { return Err(ferr(FsErrorCode::NotSupported, url, "non-regular file")); }
             Ok((file, meta))
         }
         fn resolve_realpath_sync(path: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<Url> {
@@ -322,21 +318,6 @@ mod imp {
                 }
                 Ok(WriteResult::default())
             }
-            fn access(&self, url: Url, mode: AccessMode) -> () {
-                let (p, t) = to_path(&url)?;
-                let e = to_entry(&p);
-                check_trail_dir(&e, t, &url, Op::Other).await?;
-                #[cfg(unix)] {
-                    let c = std::ffi::CString::new(e.as_os_str().as_bytes()).map_err(|_| ferr(FsErrorCode::InvalidPath, &url, "NUL"))?;
-                    let u = url.clone();
-                    spawn_fs(&url, move || super::sys::check_access(&c, mode).map_err(|e| io_err(e, &u, Op::Other))).await
-                }
-                #[cfg(not(unix))] {
-                    let m = tokio::fs::metadata(&e).await.map_err(|e| io_err(e, &url, Op::Other))?;
-                    if matches!(mode, AccessMode::Write) && m.permissions().readonly() { return Err(ferr(FsErrorCode::PermissionDenied, &url, "denied")); }
-                    Ok(())
-                }
-            }
             fn set_permissions(&self, url: Url, mode: u32) -> () {
                 let (p, t) = to_path(&url)?;
                 let e = to_entry(&p);
@@ -348,33 +329,6 @@ mod imp {
                     pm.set_readonly((mode & 0o222) == 0);
                     tokio::fs::set_permissions(&e, pm).await.map_err(me)
                 }
-            }
-            fn set_times(&self, url: Url, atime_ms: Option<i64>, mtime_ms: Option<i64>) -> () {
-                let (p, t) = to_path(&url)?;
-                let (e, root, u) = (to_entry(&p), current_local_confinement().primary, url.clone());
-                let conv = |ms: i64| (if ms >= 0 { UNIX_EPOCH.checked_add(Duration::from_millis(ms as u64)) } else { UNIX_EPOCH.checked_sub(Duration::from_millis(ms.unsigned_abs())) })
-                    .ok_or_else(|| ferr(FsErrorCode::Unknown, &url, "timestamp out of range"));
-                let (at, mt) = (atime_ms.map(conv).transpose()?, mtime_ms.map(conv).transpose()?);
-                spawn_fs(&url, move || {
-                    let (rd, wr) = (OpenSpec { read: true, allow_dir: true, ..Default::default() }, OpenSpec { write: true, allow_dir: true, ..Default::default() });
-                    let (a, b) = if cfg!(unix) { (rd, wr) } else { (wr, rd) };
-                    let (f, m) = match open_local(&e, root.as_deref(), &u, Op::Mut, a, None) {
-                        Ok(pair) => pair,
-                        Err(err) if !cfg!(unix) || err.code == FsErrorCode::PermissionDenied => open_local(&e, root.as_deref(), &u, Op::Mut, b, None)?,
-                        Err(err) => return Err(err),
-                    };
-                    if t && !m.is_dir() { return Err(ferr(FsErrorCode::NotADirectory, &u, "expected dir")); }
-                    let mut ft = std::fs::FileTimes::new();
-                    if let Some(a) = at { ft = ft.set_accessed(a); }
-                    if let Some(m) = mt { ft = ft.set_modified(m); }
-                    f.set_times(ft).map_err(|e| io_err(e, &u, Op::Mut))
-                }).await
-            }
-            fn set_len(&self, url: Url, size: u64) -> () {
-                let (p, t) = to_path(&url)?;
-                assert_file(t, &url)?;
-                let (root, u) = (current_local_confinement().primary, url.clone());
-                spawn_fs(&url, move || open_local(&p, root.as_deref(), &u, Op::Mut, OpenSpec { write: true, ..Default::default() }, None)?.0.set_len(size).map_err(|e| io_err(e, &u, Op::Mut))).await
             }
             fn rename(&self, src: Url, dest: Url) -> () {
                 let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
@@ -417,42 +371,6 @@ mod imp {
                 let (p, _) = to_path(&url)?;
                 let e = to_entry(&p);
                 (if recursive { tokio::fs::create_dir_all(&e).await } else { tokio::fs::create_dir(&e).await }).map_err(|e| io_err(e, &url, Op::Other))
-            }
-            fn copy(&self, src: Url, dest: Url, exclusive: bool, _atomic: bool) -> () {
-                let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
-                assert_file(ft, &src)?; assert_file(tt, &dest)?;
-                let (conf, su, du) = (current_local_confinement(), src.clone(), dest.clone());
-                spawn_fs(&src, move || {
-                    let (mut sf, sm) = open_local(&fp, conf.copy_src.as_deref(), &su, Op::Mut, OpenSpec { read: true, ..Default::default() }, None)?;
-                    #[cfg(unix)] let mode = Some(sm.mode() & 0o7777);
-                    #[cfg(not(unix))] let mode = None;
-                    let (mut df, _) = open_local(&tp, conf.primary.as_deref(), &du, Op::Mut, OpenSpec { write: true, create: !exclusive, create_new: exclusive, truncate: !exclusive, mode, ..Default::default() }, None)?;
-                    #[cfg(target_os = "linux")] let cloned = super::sys::try_ficlone(&sf, &df).is_ok();
-                    #[cfg(not(target_os = "linux"))] let cloned = false;
-                    if !cloned && let Err(e) = io::copy(&mut sf, &mut df) {
-                        drop(df); if exclusive { let _ = std::fs::remove_file(&tp); }
-                        return Err(io_err(e, &du, Op::Mut));
-                    }
-                    #[cfg(unix)] if let Some(m) = mode { let _ = df.set_permissions(std::fs::Permissions::from_mode(m)); }
-                    Ok(())
-                }).await
-            }
-            fn symlink(&self, target: String, url: Url) -> () {
-                let (p, t) = to_path(&url)?;
-                assert_file(t, &url)?;
-                let u = url.clone();
-                spawn_fs(&url, move || {
-                    #[cfg(unix)] { std::os::unix::fs::symlink(&target, &p).map_err(|e| io_err(e, &u, Op::Other)) }
-                    #[cfg(windows)] {
-                        let is_dir = target.ends_with(['/', '\\']) || std::fs::metadata(link_target(&p, &target)).is_ok_and(|m| m.is_dir());
-                        (if is_dir { std::os::windows::fs::symlink_dir(&target, &p) } else { std::os::windows::fs::symlink_file(&target, &p) }).map_err(|e| io_err(e, &u, Op::Other))
-                    }
-                }).await
-            }
-            fn readlink(&self, url: Url) -> ReadlinkResult {
-                let (p, t) = to_path(&url)?;
-                assert_file(t, &url)?;
-                Ok(ReadlinkResult { target: decode_os(tokio::fs::read_link(&p).await.map_err(|e| io_err(e, &url, Op::Readlink))?.as_os_str(), &url)? })
             }
             fn realpath(&self, url: Url) -> RealpathResult {
                 let (p, t) = to_path(&url)?;
@@ -506,15 +424,6 @@ mod sys {
     items! {
         fn cstr(s: &OsStr) -> io::Result<CString> { CString::new(s.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL")) }
         fn check_fd(fd: libc::c_int) -> io::Result<RawFd> { if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(fd) } }
-        #[cfg(target_os = "linux")] #[allow(unsafe_code)]
-        pub(super) fn try_ficlone(src: &std::fs::File, dst: &std::fs::File) -> io::Result<()> {
-            if unsafe { libc::ioctl(dst.as_raw_fd(), 0x4004_9409 as _, src.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-        }
-        #[allow(unsafe_code)]
-        pub(super) fn check_access(c_path: &CStr, mode: crate::AccessMode) -> io::Result<()> {
-            let m = match mode { crate::AccessMode::Exists => libc::F_OK, crate::AccessMode::Read => libc::R_OK, crate::AccessMode::Write => libc::W_OK, crate::AccessMode::Execute => libc::X_OK };
-            if unsafe { libc::access(c_path.as_ptr(), m) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-        }
         #[allow(unsafe_code)]
         pub(super) fn open_root(root: &Path) -> io::Result<OwnedFd> {
             let c = cstr(root.as_os_str())?;
