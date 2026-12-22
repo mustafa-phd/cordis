@@ -112,8 +112,8 @@ async fn extractors_json_form_multipart_cookies_and_body_limits() {
             "/json",
             Arc::new(|req, res, _| {
                 Box::pin(async move {
-                    let v: sonic_rs::Value = req.json().await?;
-                    res.json(&sonic_rs::json!({ "echo": v }))?;
+                    let v: serde_json::Value = req.json().await?;
+                    res.json(&serde_json::json!({ "echo": v }))?;
                     Ok(None)
                 })
             }),
@@ -143,7 +143,7 @@ async fn extractors_json_form_multipart_cookies_and_body_limits() {
             Arc::new(|req, res, _| {
                 Box::pin(async move {
                     let form = req.multipart(MultipartLimits::default()).await?;
-                    res.json(&sonic_rs::json!({
+                    res.json(&serde_json::json!({
                         "fields": form.fields,
                         "files": form.files.iter().map(|(k, f)| (k, &f.filename, f.bytes.len())).collect::<Vec<_>>()
                     }))?;
@@ -416,7 +416,7 @@ async fn openapi_schema_validation_health_and_wasm_routes() {
             version: "1.0.0".into(),
         })
         .unwrap();
-    let doc: sonic_rs::Value = sonic_rs::from_slice(&doc_bytes).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
     assert_eq!(
         doc["paths"]["/items/{id}"]["post"]["summary"],

@@ -6,10 +6,7 @@ use std::collections::HashMap;
 
 use cordis_core::{ValidationError, ValidationIssue};
 use serde::{Deserialize, Serialize};
-#[cfg(target_arch = "wasm32")]
 use serde_json::json;
-#[cfg(not(target_arch = "wasm32"))]
-use sonic_rs::json;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http::decode_percent_lenient;
@@ -197,8 +194,6 @@ fn issue(issues: &mut Vec<ValidationIssue>, p: &str, msg: &str) {
 
 impl SchemaType {
     pub fn validate(&self, val: &JsonValue, path: &str, issues: &mut Vec<ValidationIssue>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
         let mut check = |cond: bool, p: &str, msg: &str| {
             if cond {
                 issue(issues, p, msg);

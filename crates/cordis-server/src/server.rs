@@ -17,7 +17,6 @@ use ntex::http::header::{HeaderName, HeaderValue};
 use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, StatusCode};
 use ntex::time::Seconds;
 use ntex::web::{self, App, HttpRequest, HttpResponse, types::Payload};
-use sonic_rs::JsonValueMutTrait;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::body::{FinalizedBody, Headers, HttpResponseData, Request, Response};
@@ -831,16 +830,16 @@ async fn handle_error(state: &Arc<ServerState>, req: &Request, res: &Response, e
     let (ct, mut obj) = match state.config.error_format {
         ErrorFormat::ProblemDetails => (
             "application/problem+json",
-            sonic_rs::json!({ "type": "about:blank", "title": default_status_message(status), "status": status, "detail": msg }),
+            serde_json::json!({ "type": "about:blank", "title": default_status_message(status), "status": status, "detail": msg }),
         ),
         ErrorFormat::Legacy => (
             "application/json",
-            sonic_rs::json!({ "status": status, "message": msg }),
+            serde_json::json!({ "status": status, "message": msg }),
         ),
     };
     if let Some(map) = obj.as_object_mut() {
-        code.map(|c| map.insert("code", sonic_rs::json!(c)));
-        issues.map(|iss| map.insert("issues", sonic_rs::json!(iss)));
+        code.map(|c| map.insert("code".into(), serde_json::json!(c)));
+        issues.map(|iss| map.insert("issues".into(), serde_json::json!(iss)));
     }
     res.set_header("content-type", ct)
         .bytes(to_json_vec(&obj).unwrap_or_default());
