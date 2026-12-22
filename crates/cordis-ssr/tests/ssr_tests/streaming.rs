@@ -642,19 +642,22 @@ async fn in_order_boundary_timeout_and_cumulative_render_timeout() {
         document(
             "en",
             h("head"),
-            h("body")
-                .child(suspense("f1", async {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    h("p").text("b1")
-                }))
-                .child(suspense("f2", async {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    h("p").text("b2")
-                }))
-                .child(suspense("f3", async {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    h("p").text("b3")
-                })),
+            h("body").child(suspense("f1", async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                fragment([
+                    h("p").text("b1"),
+                    suspense("f2", async {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        fragment([
+                            h("p").text("b2"),
+                            suspense("f3", async {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                h("p").text("b3")
+                            }),
+                        ])
+                    }),
+                ])
+            })),
         )
     };
 
@@ -737,4 +740,174 @@ async fn in_order_handles_deferred_head_after_head_flushed_without_scripts() {
     assert!(full.ends_with("<article>Deferred Content</article></body></html>"));
     assert!(!full.contains("Late Deferred Title"));
     assert_js_free_in_order_html(&full);
+}
+
+#[tokio::test]
+async fn in_order_polls_sibling_suspense_boundaries_concurrently() {
+    // Boundary 1 waits for boundary 2 to start polling before resolving.
+    // This would deadlock if sibling boundaries were serialized.
+    let (mark_second_polled, wait_second_polled) = make_gate();
+    let (mark_first_done, wait_first_done) = make_gate();
+
+    let page = document(
+        "en",
+        h("head").child(h("title").text("Concurrent InOrder")),
+        h("body")
+            .child(h("header").text("Prefix"))
+            .child(suspense("fb-1", async move {
+                wait_second_polled.await;
+                mark_first_done();
+                h("section").text("FIRST")
+            }))
+            .child(h("span").text("|"))
+            .child(suspense("fb-2", async move {
+                mark_second_polled();
+                wait_first_done.await;
+                h("section").text("SECOND")
+            }))
+            .child(h("footer").text("Suffix")),
+    );
+
+    let mut stream = render_stream_with_options(
+        page,
+        opts(
+            StreamingMode::InOrder,
+            ErrorMode::Strict,
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(2)),
+        ),
+    );
+
+    let prefix = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        prefix,
+        "<!doctype html><html lang=\"en\"><head><title>Concurrent InOrder</title></head><body><header>Prefix</header>"
+    );
+
+    let mut chunks = vec![prefix];
+    while let Some(item) = stream.next().await {
+        chunks.push(item.expect("concurrent chunk ok"));
+    }
+    let full = chunks.concat();
+    assert_eq!(
+        full,
+        "<!doctype html><html lang=\"en\"><head><title>Concurrent InOrder</title></head><body><header>Prefix</header><section>FIRST</section><span>|</span><section>SECOND</section><footer>Suffix</footer></body></html>"
+    );
+    assert_js_free_in_order_html(&full);
+}
+
+#[tokio::test]
+async fn in_order_out_of_order_sibling_completion_emits_document_order() {
+    let (open_1, wait_1) = make_gate();
+    let (open_2, wait_2) = make_gate();
+    let (open_3, wait_3) = make_gate();
+
+    let page = h("div")
+        .child(suspense("fb-1", async move {
+            wait_1.await;
+            h("p").text("one")
+        }))
+        .child("-")
+        .child(suspense("fb-2", async move {
+            wait_2.await;
+            h("p").text("two")
+        }))
+        .child("-")
+        .child(suspense("fb-3", async move {
+            wait_3.await;
+            h("p").text("three")
+        }));
+
+    let mut stream = render_stream_with_options(
+        page,
+        opts(StreamingMode::InOrder, ErrorMode::Fallback, None, None),
+    );
+
+    assert_eq!(stream.next().await.unwrap().unwrap(), "<div>");
+
+    // Resolve siblings strictly in reverse order: 3 -> 2 -> 1.
+    open_3();
+    open_2();
+    open_1();
+
+    let mut chunks = vec!["<div>".to_owned()];
+    while let Some(item) = stream.next().await {
+        chunks.push(item.expect("chunk ok"));
+    }
+    let full = chunks.concat();
+    assert_eq!(full, "<div><p>one</p>-<p>two</p>-<p>three</p></div>");
+    assert_js_free_in_order_html(&full);
+}
+
+#[tokio::test]
+async fn in_order_nested_suspense_inside_concurrent_siblings_preserves_document_order() {
+    let (mark_s2_polled, wait_s2_polled) = make_gate();
+    let (mark_s1_inner_polled, wait_s1_inner_polled) = make_gate();
+
+    let page = h("main")
+        .child(suspense("fb-s1", async move {
+            wait_s2_polled.await;
+            h("div")
+                .child("s1:")
+                .child(suspense("fb-s1-inner", async move {
+                    mark_s1_inner_polled();
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    h("b").text("s1-inner")
+                }))
+        }))
+        .child(suspense("fb-s2", async move {
+            mark_s2_polled();
+            h("div")
+                .child("s2:")
+                .child(suspense("fb-s2-inner", async move {
+                    wait_s1_inner_polled.await;
+                    h("i").text("s2-inner")
+                }))
+        }));
+
+    let mut stream = render_stream_with_options(
+        page,
+        opts(
+            StreamingMode::InOrder,
+            ErrorMode::Strict,
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(2)),
+        ),
+    );
+
+    let mut chunks = Vec::new();
+    while let Some(item) = stream.next().await {
+        chunks.push(item.expect("nested concurrent chunk ok"));
+    }
+    let full = chunks.concat();
+    assert_eq!(
+        full,
+        "<main><div>s1:<b>s1-inner</b></div><div>s2:<i>s2-inner</i></div></main>"
+    );
+    assert_js_free_in_order_html(&full);
+}
+
+#[tokio::test]
+async fn in_order_strict_mode_propagates_errors_in_document_order() {
+    let page = h("div")
+        .child(h("p").text("lead"))
+        .child(try_suspense("fb-1", async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Err::<Html, _>("first-error")
+        }))
+        .child(try_suspense("fb-2", async {
+            Err::<Html, _>("second-error")
+        }));
+
+    let mut stream = render_stream_with_options(
+        page,
+        opts(StreamingMode::InOrder, ErrorMode::Strict, None, None),
+    );
+
+    assert_eq!(stream.next().await.unwrap().unwrap(), "<div><p>lead</p>");
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err(),
+        SsrError::Deferred("first-error".to_owned())
+    );
+    assert!(stream.next().await.is_none());
 }
