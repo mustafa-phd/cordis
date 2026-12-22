@@ -1,7 +1,4 @@
-//! Streaming RFC 7578 `multipart/form-data` request body builder (`MultipartForm`, `MultipartPart`).
-//!
-//! Supports text, `Bytes`, arbitrary `BoxByteStream` parts, and (on non-`wasm32` targets)
-//! async streaming file parts without buffering entire files in memory.
+//! Streaming RFC 7578 `multipart/form-data` request body builder.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -21,8 +18,7 @@ const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 fn generate_boundary() -> String {
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).expect("OS CSPRNG failed while generating multipart boundary");
-    let value = u128::from_be_bytes(random);
-    format!("----cordis-formdata-{value:032x}")
+    format!("----cordis-formdata-{:032x}", u128::from_be_bytes(random))
 }
 
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
@@ -30,27 +26,19 @@ fn generate_boundary() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    static WASM_BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    let seq = WASM_BOUNDARY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut h1 = RandomState::new().build_hasher();
     h1.write_u64(seq);
-    let a = h1.finish();
     let mut h2 = RandomState::new().build_hasher();
     h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let b = h2.finish();
-
     let mut seed = [0u8; 24];
     seed[..8].copy_from_slice(&seq.to_le_bytes());
-    seed[8..16].copy_from_slice(&a.to_le_bytes());
-    seed[16..24].copy_from_slice(&b.to_le_bytes());
-
+    seed[8..16].copy_from_slice(&h1.finish().to_le_bytes());
+    seed[16..24].copy_from_slice(&h2.finish().to_le_bytes());
     let digest = cordis_core::integrity::blake3_hash(&seed);
-    let mut random = [0u8; 16];
-    random.copy_from_slice(&digest.as_bytes()[..16]);
-    let value = u128::from_be_bytes(random);
-    format!("----cordis-formdata-{value:032x}")
+    let random: [u8; 16] = digest.as_bytes()[..16].try_into().unwrap();
+    format!("----cordis-formdata-{:032x}", u128::from_be_bytes(random))
 }
 
 enum PartBody {
@@ -59,7 +47,6 @@ enum PartBody {
     Stream(BoxByteStream),
 }
 
-/// Single part inside a [`MultipartForm`].
 pub struct MultipartPart {
     filename: Option<String>,
     content_type: Option<String>,
@@ -82,43 +69,26 @@ impl fmt::Debug for MultipartPart {
 }
 
 impl MultipartPart {
-    /// Creates a UTF-8 text part.
+    fn new(body: PartBody) -> Self {
+        Self {
+            filename: None,
+            content_type: None,
+            body,
+        }
+    }
     pub fn text(value: impl Into<String>) -> Self {
-        Self {
-            filename: None,
-            content_type: None,
-            body: PartBody::Text(value.into()),
-        }
+        Self::new(PartBody::Text(value.into()))
     }
-
-    /// Creates an in-memory binary part from `Bytes`.
     pub fn bytes(value: impl Into<Bytes>) -> Self {
-        Self {
-            filename: None,
-            content_type: None,
-            body: PartBody::Bytes(value.into()),
-        }
+        Self::new(PartBody::Bytes(value.into()))
+    }
+    pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(stream: S) -> Self {
+        Self::new(PartBody::Stream(Box::pin(stream)))
     }
 
-    /// Creates a streaming binary part from an arbitrary [`Stream`] of byte chunks.
-    pub fn stream<S>(stream: S) -> Self
-    where
-        S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
-    {
-        Self {
-            filename: None,
-            content_type: None,
-            body: PartBody::Stream(Box::pin(stream)),
-        }
-    }
-
-    /// Creates an async streaming file part on non-`wasm32` targets without buffering the file
-    /// in memory.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn file(path: impl AsRef<std::path::Path>) -> Result<Self, HttpError> {
-        use futures_util::stream;
         use tokio::io::AsyncReadExt;
-
         let path_ref = path.as_ref();
         let file = tokio::fs::File::open(path_ref).await.map_err(|err| {
             HttpError::config_error(format!(
@@ -127,38 +97,30 @@ impl MultipartPart {
             ))
             .with_cause(err)
         })?;
-
         let filename = path_ref
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| !n.is_empty());
-
         let guessed_ct = filename
             .as_deref()
-            .map(crate::protocol::guess_mime_type)
-            .unwrap_or("application/octet-stream");
-
+            .map_or("application/octet-stream", crate::protocol::guess_mime_type);
         let display_path = path_ref.display().to_string();
-        let file_stream = stream::unfold(
+        let file_stream = futures_util::stream::unfold(
             (file, vec![0u8; FILE_STREAM_CHUNK_BYTES], display_path),
             |(mut file, mut buf, path_str)| async move {
                 match file.read(&mut buf).await {
                     Ok(0) => None,
-                    Ok(n) => {
-                        let chunk = Bytes::copy_from_slice(&buf[..n]);
-                        Some((Ok(chunk), (file, buf, path_str)))
-                    }
-                    Err(err) => {
-                        let http_err = HttpError::config_error(format!(
+                    Ok(n) => Some((Ok(Bytes::copy_from_slice(&buf[..n])), (file, buf, path_str))),
+                    Err(err) => Some((
+                        Err(HttpError::config_error(format!(
                             "failed to read multipart file {path_str}: {err}"
                         ))
-                        .with_cause(err);
-                        Some((Err(http_err), (file, buf, path_str)))
-                    }
+                        .with_cause(err)),
+                        (file, buf, path_str),
+                    )),
                 }
             },
         );
-
         let mut part = Self::stream(file_stream).content_type(guessed_ct);
         if let Some(name) = filename {
             part = part.file_name(name);
@@ -166,14 +128,11 @@ impl MultipartPart {
         Ok(part)
     }
 
-    /// Attaches a `filename` parameter to this part's `Content-Disposition` header.
     pub fn file_name(mut self, filename: impl Into<String>) -> Self {
         self.filename = Some(filename.into());
         self
     }
 
-    /// Sets this part's `Content-Type` header, sanitizing control characters by falling back
-    /// to `application/octet-stream`.
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
         let raw = content_type.into();
         let sanitized = sanitize_content_type(&raw);
@@ -185,25 +144,15 @@ impl MultipartPart {
         self
     }
 
-    /// Alias for [`Self::content_type`], matching `reqwest::multipart::Part::mime_str`.
     pub fn mime_str(self, content_type: impl Into<String>) -> Self {
         self.content_type(content_type)
     }
 }
 
-/// Streaming RFC 7578 `multipart/form-data` builder.
+#[derive(Debug)]
 pub struct MultipartForm {
     boundary: String,
     parts: Vec<(String, MultipartPart)>,
-}
-
-impl fmt::Debug for MultipartForm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MultipartForm")
-            .field("boundary", &self.boundary)
-            .field("parts", &self.parts)
-            .finish()
-    }
 }
 
 impl Default for MultipartForm {
@@ -213,12 +162,6 @@ impl Default for MultipartForm {
 }
 
 impl MultipartForm {
-    /// Creates a new [`MultipartForm`] with a randomly generated 128-bit boundary token.
-    ///
-    /// On native and WASI targets, the boundary is populated directly from the OS CSPRNG
-    /// (`getrandom`) and fails closed if entropy is unavailable. On bare `wasm32-unknown-unknown`,
-    /// callers requiring cryptographic boundaries should supply an explicit random token via
-    /// [`Self::with_boundary`].
     pub fn new() -> Self {
         Self {
             boundary: generate_boundary(),
@@ -226,7 +169,6 @@ impl MultipartForm {
         }
     }
 
-    /// Creates a new [`MultipartForm`] with an explicit boundary token (validated per RFC 2046).
     pub fn with_boundary(boundary: impl Into<String>) -> Result<Self, HttpError> {
         let boundary = boundary.into();
         if boundary.is_empty()
@@ -243,47 +185,32 @@ impl MultipartForm {
         })
     }
 
-    /// Returns the boundary token used for this form.
     pub fn boundary(&self) -> &str {
         &self.boundary
     }
-
-    /// Returns the complete `Content-Type` header value (`multipart/form-data; boundary=<token>`).
     pub fn content_type(&self) -> String {
         format!("multipart/form-data; boundary={}", self.boundary)
     }
-
-    /// Appends a UTF-8 text field.
-    pub fn text(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.parts.push((name.into(), MultipartPart::text(value)));
-        self
+    pub fn text(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.part(name, MultipartPart::text(value))
     }
-
-    /// Appends an in-memory binary part.
-    pub fn bytes(mut self, name: impl Into<String>, value: impl Into<Bytes>) -> Self {
-        self.parts.push((name.into(), MultipartPart::bytes(value)));
-        self
+    pub fn bytes(self, name: impl Into<String>, value: impl Into<Bytes>) -> Self {
+        self.part(name, MultipartPart::bytes(value))
     }
-
-    /// Appends a custom [`MultipartPart`] (text, bytes, stream, or file).
     pub fn part(mut self, name: impl Into<String>, part: MultipartPart) -> Self {
         self.parts.push((name.into(), part));
         self
     }
 
-    /// Appends an async streaming file part on non-`wasm32` targets.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn file(
         self,
         name: impl Into<String>,
         path: impl AsRef<std::path::Path>,
     ) -> Result<Self, HttpError> {
-        let part = MultipartPart::file(path).await?;
-        Ok(self.part(name, part))
+        Ok(self.part(name, MultipartPart::file(path).await?))
     }
 
-    /// Converts this form into a lazy [`BoxByteStream`] that yields MIME frames incrementally
-    /// without buffering streaming parts in memory.
     pub fn into_stream(self) -> BoxByteStream {
         Box::pin(MultipartStream {
             boundary: self.boundary,
@@ -310,21 +237,18 @@ impl Stream for MultipartStream {
         let this = self.as_mut().get_mut();
         loop {
             if let Some(chunk) = this.queued_chunks.pop_front() {
-                if chunk.is_empty() {
-                    continue;
+                if !chunk.is_empty() {
+                    return Poll::Ready(Some(Ok(chunk)));
                 }
-                return Poll::Ready(Some(Ok(chunk)));
+                continue;
             }
-
             if let Some(stream) = this.current_stream.as_mut() {
                 match stream.as_mut().poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Ok(chunk))) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
+                    Poll::Ready(Some(Ok(chunk))) if !chunk.is_empty() => {
                         return Poll::Ready(Some(Ok(chunk)));
                     }
+                    Poll::Ready(Some(Ok(_))) => continue,
                     Poll::Ready(Some(Err(err))) => {
                         this.current_stream = None;
                         this.pending_parts.clear();
@@ -338,54 +262,45 @@ impl Stream for MultipartStream {
                     }
                 }
             }
-
             if this.finished {
                 return Poll::Ready(None);
             }
-
             let Some((name, part)) = this.pending_parts.pop_front() else {
                 this.finished = true;
-                let closing = format!("--{}--\r\n", this.boundary);
-                return Poll::Ready(Some(Ok(Bytes::from(closing))));
+                return Poll::Ready(Some(Ok(Bytes::from(format!("--{}--\r\n", this.boundary)))));
             };
-
             let escaped_name = escape_form_data(&normalize_linefeeds(&name));
             let mut header = format!(
                 "--{}\r\nContent-Disposition: form-data; name=\"{escaped_name}\"",
                 this.boundary
             );
             if let Some(ref filename) = part.filename {
-                let escaped_filename = escape_form_data(filename);
-                header.push_str(&format!("; filename=\"{escaped_filename}\""));
+                header.push_str(&format!("; filename=\"{}\"", escape_form_data(filename)));
             }
-            let effective_ct = match part.content_type.as_deref() {
-                Some(ct) => Some(sanitize_content_type(ct)),
-                None if part.filename.is_some() => Some("application/octet-stream"),
-                None => None,
-            };
-            if let Some(ct) = effective_ct {
+            let ct = part
+                .content_type
+                .as_deref()
+                .map(sanitize_content_type)
+                .or(part
+                    .filename
+                    .is_some()
+                    .then_some("application/octet-stream"));
+            if let Some(ct) = ct {
                 header.push_str(&format!("\r\nContent-Type: {ct}"));
             }
             header.push_str("\r\n\r\n");
-
             this.queued_chunks.push_back(Bytes::from(header));
             match part.body {
-                PartBody::Text(value) => {
-                    let normalized = normalize_linefeeds(&value);
-                    if !normalized.is_empty() {
-                        this.queued_chunks.push_back(Bytes::from(normalized));
-                    }
+                PartBody::Text(v) => {
+                    this.queued_chunks
+                        .push_back(Bytes::from(normalize_linefeeds(&v)));
                     this.queued_chunks.push_back(Bytes::from_static(b"\r\n"));
                 }
-                PartBody::Bytes(bytes) => {
-                    if !bytes.is_empty() {
-                        this.queued_chunks.push_back(bytes);
-                    }
+                PartBody::Bytes(b) => {
+                    this.queued_chunks.push_back(b);
                     this.queued_chunks.push_back(Bytes::from_static(b"\r\n"));
                 }
-                PartBody::Stream(stream) => {
-                    this.current_stream = Some(stream);
-                }
+                PartBody::Stream(s) => this.current_stream = Some(s),
             }
         }
     }
@@ -393,15 +308,9 @@ impl Stream for MultipartStream {
 
 #[doc(hidden)]
 pub fn is_valid_boundary_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?'
-        )
+    b.is_ascii_alphanumeric() || b"'()+_,-./:=?".contains(&b)
 }
 
-/// Sanitizes a part `Content-Type` header value, falling back to `application/octet-stream`
-/// if empty or containing any control characters (`< 0x20` or `0x7f`).
 #[doc(hidden)]
 pub fn sanitize_content_type(content_type: &str) -> &str {
     let trimmed = content_type.trim();
@@ -412,48 +321,38 @@ pub fn sanitize_content_type(content_type: &str) -> &str {
     }
 }
 
-/// Escapes `name` and `filename` values per RFC 7578 / WHATWG multipart rules without regex.
 #[doc(hidden)]
 pub fn escape_form_data(value: &str) -> String {
     if !value.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'"')) {
         return value.to_owned();
     }
-    let mut escaped = String::with_capacity(value.len() + 4);
+    let mut out = String::with_capacity(value.len() + 4);
     for ch in value.chars() {
         match ch {
-            '\n' => escaped.push_str("%0A"),
-            '\r' => escaped.push_str("%0D"),
-            '"' => escaped.push_str("%22"),
-            other => escaped.push(other),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            '"' => out.push_str("%22"),
+            other => out.push(other),
         }
     }
-    escaped
+    out
 }
 
-/// Normalizes bare `\r` and `\n` line endings to `\r\n` (matching `cordis-server`).
 #[doc(hidden)]
 pub fn normalize_linefeeds(value: &str) -> String {
     if !value.bytes().any(|b| b == b'\r' || b == b'\n') {
         return value.to_owned();
     }
     let mut out = String::with_capacity(value.len());
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            out.push_str("\r\n");
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-            } else {
-                i += 1;
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                out.push_str("\r\n");
+                chars.next_if_eq(&'\n');
             }
-        } else if bytes[i] == b'\n' {
-            out.push_str("\r\n");
-            i += 1;
-        } else {
-            let ch = value[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            '\n' => out.push_str("\r\n"),
+            other => out.push(other),
         }
     }
     out
