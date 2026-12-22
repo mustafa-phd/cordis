@@ -15,6 +15,12 @@ async fn websocket_subprotocol_and_sanitized_accept_headers() {
     // Header sanitization unit check
     let sanitized = cordis_server::sanitize_ws_accept_headers(&[
         ("X-Custom\r\n".to_owned(), "val\r\nInjected: bad".to_owned()),
+        (
+            "X-Control".to_owned(),
+            "ok\x00\x07\tkeep\x1f\x7f".to_owned(),
+        ),
+        ("Bad Name".to_owned(), "drop".to_owned()),
+        ("Bad:Name".to_owned(), "drop".to_owned()),
         ("Connection".to_owned(), "keep-alive, x-strip-me".to_owned()),
         ("x-strip-me".to_owned(), "secret".to_owned()),
         ("Upgrade".to_owned(), "h2c".to_owned()),
@@ -29,6 +35,7 @@ async fn websocket_subprotocol_and_sanitized_accept_headers() {
         sanitized,
         vec![
             ("X-Custom".to_owned(), "valInjected: bad".to_owned()),
+            ("X-Control".to_owned(), "ok\tkeep".to_owned()),
             ("X-Safe".to_owned(), "allowed".to_owned()),
         ]
     );

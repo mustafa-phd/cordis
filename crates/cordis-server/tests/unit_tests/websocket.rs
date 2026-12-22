@@ -533,3 +533,77 @@ fn close_on_drop_handles_panic_cancellation_disarm_and_idempotency() {
         }
     });
 }
+
+#[test]
+fn format_upgrade_rejection_enforces_rfc9110_header_names_and_strips_control_bytes() {
+    use cordis_server::HttpResponseData;
+
+    let mut resp = HttpResponseData::new(403, b"denied".to_vec())
+        .with_status_text("For\x00bid\x07den\tRea\x1fson\r\n\x7f");
+    // Valid token headers with dirty values (including tab which must be kept)
+    resp.headers
+        .append("x-valid", "ok\x00\x07\tkeep\x1f\r\n\x7f");
+    // Invalid header names that must be dropped
+    resp.headers.append("", "empty-name");
+    resp.headers.append("   ", "whitespace-name");
+    resp.headers.append("bad name", "has-space");
+    resp.headers.append("bad:name", "has-colon");
+    resp.headers.append("bad\x00name", "has-nul");
+    resp.headers.append("bad\x07name", "has-bel");
+    resp.headers.append("bad\x7fname", "has-del");
+    // Hop-by-hop & Connection-referenced headers remain blocked
+    resp.headers.append("connection", "keep-alive, x-drop-hop");
+    resp.headers.append("x-drop-hop", "secret");
+    resp.headers.append("transfer-encoding", "chunked");
+    resp.headers.append("content-length", "999");
+
+    let raw = format_upgrade_rejection(&resp);
+    let text = std::str::from_utf8(&raw).expect("valid UTF-8 rejection response");
+    assert_eq!(
+        text,
+        concat!(
+            "HTTP/1.1 403 Forbidden\tReason\r\n",
+            "x-valid: ok\tkeep\r\n",
+            "content-length: 6\r\n",
+            "connection: close\r\n",
+            "\r\n",
+            "denied",
+        )
+    );
+}
+
+#[test]
+fn format_upgrade_rejection_omits_trailing_space_when_custom_status_text_strips_empty() {
+    use cordis_server::HttpResponseData;
+
+    let resp = HttpResponseData::empty(403).with_status_text("\x00\x07\x1f\r\n\x7f");
+    let raw = format_upgrade_rejection(&resp);
+    let text = std::str::from_utf8(&raw).expect("valid UTF-8 rejection response");
+    assert_eq!(
+        text,
+        "HTTP/1.1 403\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+}
+
+#[test]
+fn sanitize_ws_accept_headers_strips_control_bytes_preserves_tabs_and_drops_invalid_names() {
+    let sanitized = sanitize_ws_accept_headers(&[
+        (
+            "X-Control".to_owned(),
+            "a\x00b\x07c\td\x1fe\r\nf\x7fg".to_owned(),
+        ),
+        ("X-Tab-Only".to_owned(), "left\tright".to_owned()),
+        ("Bad Name".to_owned(), "drop".to_owned()),
+        ("Bad:Name".to_owned(), "drop".to_owned()),
+        ("Bad\x00Name".to_owned(), "drop".to_owned()),
+        ("Bad\x7fName".to_owned(), "drop".to_owned()),
+        ("".to_owned(), "drop".to_owned()),
+    ]);
+    assert_eq!(
+        sanitized,
+        vec![
+            ("X-Control".to_owned(), "abc\tdefg".to_owned()),
+            ("X-Tab-Only".to_owned(), "left\tright".to_owned()),
+        ]
+    );
+}

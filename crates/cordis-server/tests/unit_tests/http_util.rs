@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use cordis_server::http_util::*;
@@ -21,6 +22,31 @@ fn validates_rfc9110_header_values_strictly() {
     assert!(!is_valid_header_value("has\x01soh"));
     assert!(!is_valid_header_value("has\x1fus"));
     assert!(!is_valid_header_value("has\x7fdel"));
+}
+
+#[test]
+fn sanitizes_rfc9110_header_values_with_borrowed_fast_path() {
+    assert!(matches!(
+        sanitize_header_value("application/json;\tcharset=utf-8"),
+        Cow::Borrowed("application/json;\tcharset=utf-8")
+    ));
+    assert!(matches!(
+        sanitize_header_value("café\tOK"),
+        Cow::Borrowed("café\tOK")
+    ));
+
+    let dirty = "a\x00b\x01c\x08d\te\x0af\x0dg\x1fh\x7fi";
+    let clean = sanitize_header_value(dirty);
+    assert!(matches!(clean, Cow::Owned(_)));
+    assert_eq!(clean.as_ref(), "abcd\tefghi");
+    assert!(is_valid_header_value(&clean));
+
+    // Every forbidden ASCII control byte (0x00..=0x08, 0x0A..=0x1F, 0x7F) is stripped
+    let all_ascii: String = (0u8..=0x7f).map(char::from).collect();
+    let sanitized_ascii = sanitize_header_value(&all_ascii);
+    assert!(is_valid_header_value(&sanitized_ascii));
+    assert_eq!(sanitized_ascii.len(), 1 + (0x7e - 0x20 + 1)); // HTAB + printable ASCII
+    assert!(sanitized_ascii.starts_with('\t'));
 }
 
 #[test]
