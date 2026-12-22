@@ -63,40 +63,37 @@ fn schema_string_or_list() -> SchemaType {
 fn root_entry_schema() -> &'static SchemaType {
     static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
     SCHEMA.get_or_init(|| {
-        SchemaType::object()
+        let mut base = SchemaType::object()
             .field("id", schema_optional(schema_string()), false)
             .field("name", schema_non_empty_string(), true)
             .field("disabled", schema_optional(SchemaType::Boolean), false)
             .field("config", SchemaType::Any, false)
-            .field(
-                "config_schema",
-                schema_optional(SchemaType::object().lenient().build()),
-                false,
-            )
             .field("when", SchemaType::Any, false)
-            // Declarative WASM manifest fields accepted by cordis-include
-            .field("inject", schema_optional(schema_string_or_list()), false)
-            .field(
-                "limits",
-                schema_optional(SchemaType::object().lenient().build()),
-                false,
-            )
-            .field("fs_allow", schema_optional(schema_string_or_list()), false)
-            .field("fs_deny", schema_optional(schema_string_or_list()), false)
-            .field("sha256", schema_optional(schema_string()), false)
-            .field("blake3", schema_optional(schema_string()), false)
-            .field(
-                "signature",
-                schema_optional(SchemaType::object().lenient().build()),
-                false,
-            )
             // Declarative build fields accepted by `cordis build` / `cordis dev`
             .field("source", schema_optional(schema_string()), false)
             .field("output", schema_optional(schema_string()), false)
             .field("artifact", schema_optional(schema_string()), false)
             .field("watch", schema_optional(schema_string_or_list()), false)
             .field("build", schema_optional(schema_string_or_list()), false)
-            .build()
+            .build();
+
+        if let (
+            SchemaType::Object {
+                fields: root_fields,
+                ..
+            },
+            SchemaType::Object {
+                fields: manifest_fields,
+                ..
+            },
+        ) = (&mut base, cordis_include::decl_wasm_manifest_schema())
+        {
+            for (name, field) in manifest_fields {
+                root_fields.insert(name.clone(), field.clone());
+            }
+        }
+
+        base
     })
 }
 
@@ -537,7 +534,11 @@ fn validate_inline_wasm_config_schema_wasm32(
     entry: &ConfigValue,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let Some(schema_val) = entry.get("config_schema").map(unwrap_raw_config_value) else {
+    let Some(schema_val) = entry
+        .get("config_schema")
+        .or_else(|| entry.get("configSchema"))
+        .map(unwrap_raw_config_value)
+    else {
         return;
     };
     if matches!(schema_val, ConfigValue::Null) {
@@ -751,8 +752,8 @@ pub(super) fn validate_root_entries(
             }
         }
 
-        // Validate declarative `.wasm` plugin entries with inline `config_schema`.
-        if validate_wasm_plugin_path(name).is_ok() && raw_item.get("config_schema").is_some() {
+        // Validate declarative `.wasm` plugin manifest fields and optional inline `config_schema`.
+        if validate_wasm_plugin_path(name).is_ok() {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 match cordis_include::parse_decl_wasm_manifest(raw_item) {
@@ -775,7 +776,7 @@ pub(super) fn validate_root_entries(
                     Err(err) => {
                         diagnostics.push(CheckDiagnostic {
                             kind: CheckDiagnosticKind::Schema,
-                            message: format!("{entry_path}.config_schema: {err}"),
+                            message: format!("{entry_path}: {err}"),
                             line: None,
                             column: None,
                         });

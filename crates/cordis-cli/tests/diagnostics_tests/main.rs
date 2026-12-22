@@ -10,3 +10,4 @@ mod native_checks;
 mod phase2_checks;
 #[cfg(not(target_arch = "wasm32"))]
 mod schema_export;
+mod wasm_manifest_validation;

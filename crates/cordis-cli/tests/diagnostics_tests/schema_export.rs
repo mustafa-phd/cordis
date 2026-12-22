@@ -129,7 +129,7 @@ fn export_root_config_json_schema_is_valid_draft_2020_12_and_deterministic() {
         Some(false)
     );
 
-    // Verify top-level cordis.yml entry properties from root_entry_schema().
+    // Verify top-level cordis.yml entry properties from root_entry_schema() + decl_wasm_manifest_schema().
     let props = items
         .get("properties")
         .and_then(|v| v.as_object())
@@ -140,13 +140,28 @@ fn export_root_config_json_schema_is_valid_draft_2020_12_and_deterministic() {
         "disabled",
         "config",
         "config_schema",
+        "configSchema",
         "when",
         "inject",
+        "events",
+        "allowed_events",
+        "allowed_outbound_hosts",
+        "allowedOutboundHosts",
+        "allowed_env",
+        "allowedEnv",
+        "allowed_kv_stores",
+        "allowedKvStores",
+        "allowed_variables",
+        "allowedVariables",
+        "fs_root",
+        "fsRoot",
+        "profile",
         "limits",
-        "fs_allow",
-        "fs_deny",
+        "wasi",
         "sha256",
+        "expected_sha256",
         "blake3",
+        "expected_blake3",
         "signature",
         "source",
         "output",
@@ -157,6 +172,14 @@ fn export_root_config_json_schema_is_valid_draft_2020_12_and_deterministic() {
         assert!(
             props.get(&key).is_some(),
             "expected root entry property `{key}` in items.properties"
+        );
+    }
+
+    // Verify unused phantom fields are no longer advertised.
+    for removed in ["fs_allow", "fs_deny"] {
+        assert!(
+            props.get(&removed).is_none(),
+            "removed phantom property `{removed}` must not appear in items.properties"
         );
     }
 

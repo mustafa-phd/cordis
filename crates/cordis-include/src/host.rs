@@ -1,6 +1,7 @@
 mod decl;
 #[cfg(not(target_arch = "wasm32"))]
 mod manifest;
+mod manifest_schema;
 mod native_host;
 mod spawner;
 mod types;
@@ -15,6 +16,7 @@ mod wasm_validation;
 pub use decl::{SpecIsolateState, apply_decl_intercepts, parse_fs_intercept};
 #[cfg(not(target_arch = "wasm32"))]
 pub use manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
+pub use manifest_schema::decl_wasm_manifest_schema;
 pub use native_host::NativeSpecHost;
 pub use spawner::build_spec_spawner;
 #[cfg(target_arch = "wasm32")]
