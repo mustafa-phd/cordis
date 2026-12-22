@@ -5,7 +5,9 @@ use tokio::io::AsyncWriteExt;
 
 use crate::body::HttpResponseData;
 use crate::error::default_status_message;
-use crate::http_util::{HOP_BY_HOP_HEADERS, collect_connection_tokens, is_valid_http_token};
+use crate::http_util::{
+    HOP_BY_HOP_HEADERS, collect_connection_tokens, is_valid_http_token, sanitize_header_value,
+};
 
 const RESERVED_WS_HANDSHAKE_HEADERS: &[&str] = &[
     "content-length",
@@ -17,7 +19,7 @@ const RESERVED_WS_HANDSHAKE_HEADERS: &[&str] = &[
 ];
 
 /// Sanitizes custom `WsAcceptOptions` handshake headers:
-/// - strips `\r` and `\n` characters from names and values
+/// - strips `\r` and `\n` characters from names and forbidden ASCII control bytes from values
 /// - drops empty or syntactically invalid header names
 /// - blocks hop-by-hop headers (including tokens named in any `Connection` header)
 /// - blocks reserved WebSocket handshake headers (`Sec-WebSocket-*`, `Upgrade`, `Connection`, `Content-Length`)
@@ -51,18 +53,16 @@ pub fn sanitize_ws_accept_headers(headers: &[(String, String)]) -> Vec<(String, 
         if !is_valid_http_token(&name) || blocked.contains(&name.to_ascii_lowercase()) {
             continue;
         }
-        let value: String = raw_value
-            .chars()
-            .filter(|&c| c != '\r' && c != '\n')
-            .collect();
+        let value = sanitize_header_value(raw_value).into_owned();
         sanitized.push((name, value));
     }
     sanitized
 }
 
-/// Formats a pre-accept WebSocket upgrade HTTP rejection response while stripping
-/// all hop-by-hop headers (including header names listed in `Connection`),
-/// setting `content-length` and `connection: close`.
+/// Formats a pre-accept WebSocket upgrade HTTP rejection response while validating
+/// header names against RFC 9110, stripping forbidden ASCII control bytes from status
+/// text and header values, stripping all hop-by-hop headers (including header names
+/// listed in `Connection`), and setting `content-length` and `connection: close`.
 pub fn format_upgrade_rejection(response: &HttpResponseData) -> Vec<u8> {
     let status = response.status;
     let raw_status_text = if response.status_text.is_empty() {
@@ -70,10 +70,7 @@ pub fn format_upgrade_rejection(response: &HttpResponseData) -> Vec<u8> {
     } else {
         response.status_text.as_str()
     };
-    let status_text: String = raw_status_text
-        .chars()
-        .filter(|&c| c != '\r' && c != '\n')
-        .collect();
+    let status_text = sanitize_header_value(raw_status_text);
 
     let mut lines = Vec::new();
     if status_text.is_empty() {
@@ -96,13 +93,10 @@ pub fn format_upgrade_rejection(response: &HttpResponseData) -> Vec<u8> {
             .collect::<String>()
             .trim()
             .to_owned();
-        if name.is_empty() || blocked.contains(&name.to_ascii_lowercase()) {
+        if !is_valid_http_token(&name) || blocked.contains(&name.to_ascii_lowercase()) {
             continue;
         }
-        let value: String = raw_value
-            .chars()
-            .filter(|&c| c != '\r' && c != '\n')
-            .collect();
+        let value = sanitize_header_value(raw_value);
         lines.push(format!("{name}: {value}"));
     }
 

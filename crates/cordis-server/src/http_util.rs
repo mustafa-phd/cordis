@@ -56,6 +56,24 @@ pub fn is_valid_header_value(value: &str) -> bool {
     !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
+/// Strips forbidden RFC 9110 ASCII control bytes (`0x00..=0x08`, `0x0A..=0x1F`, and `0x7F`)
+/// from an HTTP field value or status text while preserving horizontal tab (`0x09`),
+/// printable ASCII, and valid UTF-8 non-ASCII characters.
+///
+/// Fast-paths clean values via [`is_valid_header_value`] to avoid allocating.
+#[inline]
+pub fn sanitize_header_value(value: &str) -> Cow<'_, str> {
+    if is_valid_header_value(value) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .chars()
+            .filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F'))
+            .collect(),
+    )
+}
+
 /// Extracts normalized lowercase, non-empty header tokens from a `Connection` header value
 /// (stripping any `\r`/`\n` characters) and inserts them into `out`.
 pub fn collect_connection_tokens(value: &str, out: &mut impl Extend<String>) {
