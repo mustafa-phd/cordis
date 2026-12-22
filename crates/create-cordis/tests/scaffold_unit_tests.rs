@@ -4,12 +4,11 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use create_cordis::args::ScaffoldOptions;
 use create_cordis::scaffold::{
     TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_reader,
     write_template_files,
 };
-use create_cordis::templates::BuiltinTemplate;
+use create_cordis::{BuiltinTemplate, ScaffoldOptions};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -58,7 +57,7 @@ fn refuses_preexisting_symlinked_parent_directory() {
     std::fs::create_dir_all(&target).unwrap();
     symlink(&outside, target.join("src")).unwrap();
 
-    let err = write_template_files(&target, "app", BuiltinTemplate::RustApp).unwrap_err();
+    let err = write_template_files(&target, "app", BuiltinTemplate::RustApp, false).unwrap_err();
     assert!(
         err.contains("symlinked directory"),
         "expected symlink rejection, got: {err}"
@@ -103,7 +102,7 @@ fn ensure_safe_overwrite_target_blocks_cwd_and_ancestors_and_allows_siblings() {
 
     // Defense in depth: prepare_dir refuses to wipe cwd even if called directly.
     std::fs::write(nested.join("keep.txt"), "safe").unwrap();
-    let err = prepare_dir(&nested, &nested, ".", &TargetState::NonEmptyDir).unwrap_err();
+    let err = prepare_dir(&nested, &nested, ".", &TargetState::NonEmptyDir, false).unwrap_err();
     assert!(err.contains("ancestor directory"), "got: {err}");
     assert_eq!(
         std::fs::read_to_string(nested.join("keep.txt")).unwrap(),
