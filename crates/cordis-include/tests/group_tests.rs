@@ -1,9 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use cordis_core::{Component, Context, EffectOutput, FiberOptions};
-use cordis_include::{
-    ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner, validate_group_config,
-};
+use cordis_include::{ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner};
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
     ConfigValue::object(
@@ -12,21 +10,6 @@ fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> Config
             .map(|(k, v)| (k.to_owned(), v))
             .collect::<Vec<_>>(),
     )
-}
-
-#[test]
-fn validates_group_declarations() {
-    let issues = validate_group_config(&[
-        ConfigValue::Int(1),
-        obj([("name", ConfigValue::String("a".into()))]),
-        obj([("id", ConfigValue::String("dup".into()))]),
-        obj([("id", ConfigValue::String("dup".into()))]),
-    ]);
-    assert_eq!(issues.len(), 4);
-    assert!(issues[0].message.contains("object"));
-    assert!(issues[1].message.contains("id is required"));
-    assert!(issues[2].message.contains("duplicate id dup"));
-    assert!(issues[3].message.contains("duplicate id dup"));
 }
 
 #[tokio::test]
@@ -78,6 +61,19 @@ async fn group_reconciles_create_update_remove_and_preserves_order() {
     let ids: Vec<String> = group.children().into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids, vec!["a"]);
     assert!(group.child("b").is_none());
+
+    let err = group
+        .reconcile(vec![
+            ConfigValue::Int(1),
+            obj([("name", ConfigValue::String("a".into()))]),
+            obj([("id", ConfigValue::String("dup".into()))]),
+            obj([("id", ConfigValue::String("dup".into()))]),
+        ])
+        .expect_err("invalid group config must fail reconcile");
+    let msg = err.to_string();
+    assert!(msg.contains("object"), "got: {msg}");
+    assert!(msg.contains("id is required"), "got: {msg}");
+    assert!(msg.contains("duplicate id dup"), "got: {msg}");
 
     group.dispose().await;
     assert!(group.children().is_empty());

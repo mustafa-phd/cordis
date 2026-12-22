@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_core::{Component, Context, EffectOutput, EventOptions};
+use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
 use cordis_include::{
-    ChangeValue, ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError,
-    IncludeErrorEvent, IncludeErrorKind, is_native_dynamic_library, parse_fs_intercept,
+    ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, is_native_dynamic_library,
+    parse_fs_intercept,
 };
 use url::Url;
 
@@ -153,15 +153,38 @@ async fn loads_yaml_overlays_env_and_refreshes() {
 }
 
 #[tokio::test]
-async fn creates_initial_json_updates_flushes_and_detects_stale_write() {
-    let ws = TempWorkspace::new("json-init");
+async fn loads_json_reloads_on_file_edit_and_supports_initial_fallback() {
+    let ws = TempWorkspace::new("json-reload");
     let ctx = Context::new();
+    let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let seen_c = Arc::clone(&seen);
     let comps = ComponentMap::new();
-    comps.register("noop", Component::new(|_| Ok(EffectOutput::None)));
+    comps.register(
+        "counter",
+        Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
+            let record = |c: &ConfigValue, s: &Arc<Mutex<Vec<i64>>>| {
+                if let Some(ConfigValue::Int(n)) = c.get("count") {
+                    s.lock().unwrap().push(*n);
+                }
+            };
+            record(&cfg, &seen_c);
+            let sc = Arc::clone(&seen_c);
+            let _ = ctx.fiber().on_update(move |next, _| {
+                let sc = Arc::clone(&sc);
+                Box::pin(async move {
+                    if let Ok(c) = next.downcast::<ConfigValue>() {
+                        record(&c, &sc);
+                    }
+                    Ok(())
+                })
+            });
+            Ok(EffectOutput::None)
+        }),
+    );
 
     let initial = vec![obj([
         ("id", ConfigValue::String("n1".into())),
-        ("name", ConfigValue::String("noop".into())),
+        ("name", ConfigValue::String("counter".into())),
         ("config", obj([("count", ConfigValue::Int(1))])),
     ])];
 
@@ -177,51 +200,32 @@ async fn creates_initial_json_updates_flushes_and_detects_stale_write() {
         comps,
     )
     .await
-    .expect("start with initial json");
+    .expect("start with initial json fallback");
     inc.settle().await.expect("settle");
-    assert!(ws.dir.join("cordis.json").exists());
+    assert!(!ws.dir.join("cordis.json").exists());
+    assert_eq!(*seen.lock().unwrap(), vec![1]);
 
-    inc.update_entry(
-        "n1",
-        vec![(
-            "config".into(),
-            ChangeValue::Set(obj([("count", ConfigValue::Int(2))])),
-        )],
-    )
-    .expect("update_entry");
-    inc.flush().await.expect("flush write");
-    inc.verify_ledger().expect("ledger after write");
-    let written = std::fs::read_to_string(ws.dir.join("cordis.json")).expect("read json");
-    assert!(written.contains("\"count\": 2") || written.contains("\"count\":2"));
-
-    // External modification triggers StaleWrite on next flush.
-    ws.write("cordis.json", "[{\"id\":\"n1\",\"name\":\"noop\"}]\n");
-    inc.remove_entry("n1").expect("remove_entry");
-    let err = inc.flush().await.expect_err("must detect stale write");
-    assert!(matches!(err, IncludeError::StaleWrite), "got: {err:?}");
+    ws.write(
+        "cordis.json",
+        "[{\"id\":\"n1\",\"name\":\"counter\",\"config\":{\"count\":2}}]\n",
+    );
+    inc.refresh().await.expect("refresh after json created");
+    inc.settle().await.expect("settle after refresh");
+    inc.verify_ledger().expect("ledger after read");
+    assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+    assert_eq!(inc.effective_tree().len(), 1);
 
     inc.dispose().await.expect("dispose");
 }
 
 #[tokio::test]
-async fn emits_error_event_on_missing_file_and_rejects_native_dylib() {
+async fn errors_on_missing_file_and_rejects_native_dylib() {
     let ws = TempWorkspace::new("err-event");
     let ctx = Context::new();
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let ev_c = Arc::clone(&events);
-    let _sub = ctx
-        .on::<IncludeErrorEvent, _>(
-            move |snap| {
-                ev_c.lock().unwrap().push(snap.clone());
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .expect("subscribe");
 
     let (fs, _mount) = ws.fs();
     let err = Include::start(
-        ctx.clone(),
+        ctx,
         fs,
         IncludeConfig {
             path: "missing.yml".into(),
@@ -232,9 +236,7 @@ async fn emits_error_event_on_missing_file_and_rejects_native_dylib() {
     .await
     .err()
     .expect("missing file must error");
-    assert_eq!(err.kind(), IncludeErrorKind::NotFound);
-    assert_eq!(events.lock().unwrap().len(), 1);
-    assert_eq!(events.lock().unwrap()[0].kind, IncludeErrorKind::NotFound);
+    assert!(matches!(err, IncludeError::NotFound(_)), "got: {err:?}");
 
     assert!(is_native_dynamic_library("plugin.so"));
     assert!(is_native_dynamic_library("plugin.dll"));

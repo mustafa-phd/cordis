@@ -1,6 +1,6 @@
 [package]
 name = "cordis-include"
-description = "Native Rust Include, Group, and YAML/patch/journal configuration engine for Cordis backed by cordis-spec and cordis-fs"
+description = "Native Rust Include, Group, and YAML/patch configuration engine for Cordis backed by cordis-spec and cordis-fs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

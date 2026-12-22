@@ -16,7 +16,7 @@ use crate::group::{Group, SpecSpawner};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use crate::wasm::{WasmSpawnerState, spawn_wasm_inner_fiber};
 
-pub type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
+pub(crate) type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
 
 #[derive(Clone, Default)]
 pub struct ComponentMap {
@@ -57,7 +57,7 @@ pub fn is_native_dynamic_library(spec: &str) -> bool {
     let c = strip_query_and_fragment(spec);
     FORBIDDEN_NATIVE_EXTS.iter().any(|e| ends_with_ci(c, e))
 }
-pub fn is_wasm_specifier(spec: &str) -> bool {
+pub(crate) fn is_wasm_specifier(spec: &str) -> bool {
     ends_with_ci(strip_query_and_fragment(spec), ".wasm")
 }
 pub(crate) fn unwrap_raw(v: &ConfigValue) -> &ConfigValue {
@@ -136,7 +136,7 @@ pub(crate) fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
         .fold(decl, |m, n| if m.contains(&n) { m } else { m.with_name(n) })
 }
 
-pub fn apply_decl_isolates(
+fn apply_decl_isolates(
     base_ctx: &Context,
     decl: &ConfigValue,
     local_realms: &mut HashMap<String, RealmId>,
@@ -284,7 +284,7 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
     Ok(icpt)
 }
 
-pub fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
+fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
     let entries = match decl.get("intercept").map(unwrap_raw) {
         None | Some(ConfigValue::Null) => return Ok(ctx.clone()),
         Some(ConfigValue::Object(e)) => e,

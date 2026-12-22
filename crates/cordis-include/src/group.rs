@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
@@ -8,7 +7,7 @@ use cordis_spec::value::{ConfigValue, deep_equal};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 
-pub const GROUP_META_KEY: &str = "cordis.group";
+const GROUP_META_KEY: &str = "cordis.group";
 pub type SpecSpawner =
     Arc<dyn Fn(&Context, ConfigValue) -> Result<Fiber, CoreError> + Send + Sync + 'static>;
 
@@ -19,7 +18,7 @@ pub enum GroupAction {
     Remove { id: String },
 }
 
-pub fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
+pub(crate) fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
     let prev_map: HashMap<&str, &ConfigValue> = prev
         .iter()
         .filter_map(|d| d.spec_id().map(|id| (id, d)))
@@ -52,67 +51,36 @@ pub fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction
     actions
 }
 
-#[doc(hidden)]
-pub fn decl_id(decl: &ConfigValue) -> Option<&str> {
+fn decl_id(decl: &ConfigValue) -> Option<&str> {
     decl.get("id").and_then(ConfigValue::as_str)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupValidationIssue {
-    pub message: String,
-    pub path: Vec<String>,
-}
-
-impl fmt::Display for GroupValidationIssue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.path.is_empty() {
-            f.write_str(&self.message)
-        } else {
-            write!(f, "{} (at {})", self.message, self.path.join("."))
-        }
-    }
-}
-
-pub fn validate_group_config(decls: &[ConfigValue]) -> Vec<GroupValidationIssue> {
+fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
     let mut counts: HashMap<&str, usize> = HashMap::with_capacity(decls.len());
     for id in decls.iter().filter_map(decl_id).filter(|s| !s.is_empty()) {
         *counts.entry(id).or_default() += 1;
     }
     let mut issues = Vec::new();
-    let mut push = |m: String, p| {
-        issues.push(GroupValidationIssue {
-            message: m,
-            path: p,
-        })
-    };
     for (i, d) in decls.iter().enumerate() {
-        let idx = i.to_string();
         if d.as_object().is_none() {
-            push("declaration must be an object".into(), vec![idx]);
+            issues.push(format!("declaration must be an object (at {i})"));
         } else if let Some(msg) = match decl_id(d) {
-            None | Some("") => Some("id is required".into()),
+            None | Some("") => Some(format!("id is required (at {i}.id)")),
             Some(id) if counts.get(id).copied().unwrap_or(0) > 1 => {
-                Some(format!("duplicate id {id}"))
+                Some(format!("duplicate id {id} (at {i}.id)"))
             }
             _ => None,
         } {
-            push(msg, vec![idx, "id".into()]);
+            issues.push(msg);
         }
     }
-    issues
-}
-
-fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
-    let issues = validate_group_config(decls);
     if issues.is_empty() {
         return Ok(());
     }
-    let joined = issues
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ");
-    Err(CoreError::custom(format!("invalid group config: {joined}")))
+    Err(CoreError::custom(format!(
+        "invalid group config: {}",
+        issues.join("; ")
+    )))
 }
 
 #[derive(Default)]
