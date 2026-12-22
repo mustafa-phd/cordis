@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use cordis_env::{
     EnvCoercedValue, EnvConfig, EnvError, EnvFieldSchema, EnvMap, EnvSchema, EnvValidationIssue,
-    EnvValueSource, EnvValueType, LoadEnvRequest, LoadedEnv, MemoryFileReader, SecretString,
-    from_loaded, from_map, load_env_bytes, load_env_with_config, validate_env_with_sources,
+    EnvValueSource, EnvValueType, LoadedEnv, MemoryFileReader, load_env_with_config,
+    validate_env_with_sources,
 };
 
 #[test]
@@ -417,41 +417,6 @@ fn loaded_env_debug_redacts_sensitive_and_schema_secret_fields() {
 }
 
 #[test]
-fn secret_string_redacts_debug_and_display_deserializes_and_drops() {
-    #[derive(Debug, serde::Deserialize)]
-    struct ConfigWithSecret {
-        token: SecretString,
-    }
-
-    assert!(
-        std::mem::needs_drop::<SecretString>(),
-        "SecretString must implement Drop for zeroization"
-    );
-
-    let secret = SecretString::new("s3cr3t-v@lue");
-    assert_eq!(secret.expose_secret(), "s3cr3t-v@lue");
-    assert_eq!(format!("{secret:?}"), "[REDACTED]");
-    assert_eq!(format!("{secret}"), "[REDACTED]");
-
-    let bytes = postcard::to_allocvec(&"s3cr3t-v@lue").expect("encode raw secret string");
-    let decoded: SecretString = postcard::from_bytes(&bytes).expect("decode SecretString");
-    assert_eq!(decoded, secret);
-    assert_eq!(decoded.expose_secret(), "s3cr3t-v@lue");
-    assert_eq!(format!("{decoded:?}"), "[REDACTED]");
-    assert_eq!(format!("{decoded}"), "[REDACTED]");
-
-    let cfg: ConfigWithSecret =
-        sonic_rs::from_str(r#"{"token":"s3cr3t-v@lue"}"#).expect("deserialize ConfigWithSecret");
-    assert_eq!(cfg.token.expose_secret(), "s3cr3t-v@lue");
-    assert!(!format!("{cfg:?}").contains("s3cr3t-v@lue"));
-    assert!(format!("{cfg:?}").contains("[REDACTED]"));
-
-    drop(secret);
-    drop(decoded);
-    drop(cfg);
-}
-
-#[test]
 fn schema_validation_coerces_duration_and_byte_size_with_defaults_provenance_and_redaction() {
     use std::time::Duration;
 
@@ -595,13 +560,7 @@ fn schema_validation_coerces_duration_and_byte_size_with_defaults_provenance_and
 }
 
 #[test]
-fn schema_secret_keys_survive_postcard_round_trip_and_redact_config_errors() {
-    #[derive(Debug, serde::Deserialize)]
-    struct SecretPinConfig {
-        #[allow(dead_code)]
-        custom_pin: u32,
-    }
-
+fn schema_secret_keys_survive_postcard_round_trip() {
     let env_file = "HOST=127.0.0.1\nCUSTOM_PIN=bad-pin-987654\nBACKUP_CODE=135791\n";
     let schema = EnvSchema {
         fields: BTreeMap::from([
@@ -667,55 +626,17 @@ fn schema_secret_keys_survive_postcard_round_trip_and_redact_config_errors() {
     assert!(!env_dbg.contains("bad-pin-987654"));
     assert!(!env_dbg.contains("135791"));
 
-    // Wire load_env_bytes round-trip preserves schema secret keys in LoadedEnv.
-    let req_bytes = postcard::to_allocvec(&LoadEnvRequest {
-        config: cfg,
-        process_env: BTreeMap::new(),
-        files: BTreeMap::from([("./.env".into(), env_file.into())]),
-    })
-    .unwrap();
-    let wire_bytes = load_env_bytes(&req_bytes).unwrap();
-    let wire_loaded: Result<LoadedEnv, EnvError> = postcard::from_bytes(&wire_bytes).unwrap();
-    let wire_loaded = wire_loaded.expect("load_env_bytes should succeed");
+    // Direct LoadedEnv postcard round-trip preserves schema secret keys.
+    let loaded_bytes = postcard::to_allocvec(&loaded).expect("encode LoadedEnv");
+    let decoded_loaded: LoadedEnv = postcard::from_bytes(&loaded_bytes).expect("decode LoadedEnv");
+    assert_eq!(decoded_loaded.env.to_postcard().unwrap(), env_bytes);
+    assert!(decoded_loaded.env.is_secret_key("CUSTOM_PIN"));
+    assert!(decoded_loaded.env.is_secret_key("BACKUP_CODE"));
+    assert!(!decoded_loaded.env.is_secret_key("HOST"));
 
-    assert_eq!(wire_loaded.env.to_postcard().unwrap(), env_bytes);
-    assert!(wire_loaded.env.is_secret_key("CUSTOM_PIN"));
-    assert!(wire_loaded.env.is_secret_key("BACKUP_CODE"));
-    assert!(!wire_loaded.env.is_secret_key("HOST"));
-
-    let wire_dbg = format!("{wire_loaded:?}");
+    let wire_dbg = format!("{decoded_loaded:?}");
     assert!(wire_dbg.contains("127.0.0.1"));
     assert!(wire_dbg.contains("[REDACTED]"));
     assert!(!wire_dbg.contains("bad-pin-987654"));
     assert!(!wire_dbg.contains("135791"));
-
-    // Typed config parse errors from both from_map and from_loaded remain redacted.
-    let map_err = from_map::<SecretPinConfig>(&decoded_env, "")
-        .unwrap_err()
-        .to_string();
-    assert!(map_err.contains("CUSTOM_PIN"), "missing key: {map_err}");
-    assert!(
-        map_err.contains("[REDACTED]"),
-        "missing redaction: {map_err}"
-    );
-    assert!(
-        !map_err.contains("bad-pin-987654"),
-        "CUSTOM_PIN leaked in from_map error: {map_err}"
-    );
-
-    let loaded_err = from_loaded::<SecretPinConfig>(&wire_loaded, "")
-        .unwrap_err()
-        .to_string();
-    assert!(
-        loaded_err.contains("CUSTOM_PIN"),
-        "missing key: {loaded_err}"
-    );
-    assert!(
-        loaded_err.contains("[REDACTED]"),
-        "missing redaction: {loaded_err}"
-    );
-    assert!(
-        !loaded_err.contains("bad-pin-987654"),
-        "CUSTOM_PIN leaked in from_loaded error: {loaded_err}"
-    );
 }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
-use cordis_spec::value::{ConfigValue, PathSegment, SourceLocation};
+use crate::SourceLocation;
+use cordis_spec::value::{ConfigValue, PathSegment};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_INTERPOLATION_DEPTH: usize = 64;
@@ -90,8 +91,7 @@ fn walk<E: EnvLookup>(
     }
     match v {
         ConfigValue::String(s) if s.as_bytes().contains(&b'$') => {
-            let mut b = HashMap::new();
-            let (mut st, bytes, mut i) = (Vec::new(), s.as_bytes(), 0);
+            let (mut braces, mut st, bytes, mut i) = (HashMap::new(), Vec::new(), s.as_bytes(), 0);
             while i < bytes.len() {
                 if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
                     st.push(i);
@@ -101,40 +101,42 @@ fn walk<E: EnvLookup>(
                 if bytes[i] == b'}'
                     && let Some(open) = st.pop()
                 {
-                    b.insert(open, i);
+                    braces.insert(open, i);
                 }
                 i += 1;
             }
-            ConfigValue::String(
-                Interp {
-                    input: s,
-                    braces: b,
-                    env,
-                    path,
-                    issues,
-                }
-                .run(0, s.len(), depth),
-            )
+            let mut interp = Interp {
+                input: s,
+                braces,
+                env,
+                path,
+                issues,
+            };
+            ConfigValue::String(interp.run(0, s.len(), depth))
         }
-        ConfigValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                path.push(PathSegment::Index(idx));
-                out.push(walk(item, env, path, issues, depth + 1));
-                path.pop();
-            }
-            ConfigValue::Array(out)
-        }
-        ConfigValue::Object(entries) => {
-            let mut out = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                path.push(PathSegment::Key(k.clone()));
-                let val = walk(v, env, path, issues, depth + 1);
-                path.pop();
-                out.push((k.clone(), val));
-            }
-            ConfigValue::object(out)
-        }
+        ConfigValue::Array(items) => ConfigValue::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    path.push(PathSegment::Index(idx));
+                    let val = walk(item, env, path, issues, depth + 1);
+                    path.pop();
+                    val
+                })
+                .collect(),
+        ),
+        ConfigValue::Object(entries) => ConfigValue::object(
+            entries
+                .iter()
+                .map(|(k, v)| {
+                    path.push(PathSegment::Key(k.clone()));
+                    let val = walk(v, env, path, issues, depth + 1);
+                    path.pop();
+                    (k.clone(), val)
+                })
+                .collect::<Vec<_>>(),
+        ),
         _ => v.clone(),
     }
 }
@@ -189,40 +191,34 @@ impl<E: EnvLookup> Interp<'_, E> {
             .position(|w| w[0] == b':' && (w[1] == b'-' || w[1] == b'?'))
             .map(|p| (p, b[p + 1]));
         match op {
-            Some((pos, b'-')) if is_var(&expr[..pos]) => {
-                let (var, def_raw) = (&expr[..pos], &self.input[start + pos + 2..end]);
-                match self.env.get_var(var) {
-                    Some(v) if !v.is_empty() => Some(v.to_owned()),
-                    _ if def_raw.as_bytes().contains(&b'$') => {
-                        Some(self.run(start + pos + 2, end, depth + 1))
-                    }
-                    _ => Some(def_raw.to_owned()),
+            Some((pos, kind)) if is_var(&expr[..pos]) => {
+                let var = &expr[..pos];
+                if let Some(v) = self.env.get_var(var).filter(|v| !v.is_empty()) {
+                    return Some(v.to_owned());
                 }
-            }
-            Some((pos, b'?')) if is_var(&expr[..pos]) => {
-                let (var, custom) = (&expr[..pos], &expr[pos + 2..]);
-                match self.env.get_var(var) {
-                    Some(v) if !v.is_empty() => Some(v.to_owned()),
-                    _ => {
-                        let msg = if custom.is_empty() {
-                            format!("missing or empty required environment variable {var}")
-                        } else {
-                            format!("missing required environment variable {var}: {custom}")
-                        };
-                        push_issue(self.issues, var, self.path, msg);
-                        Some(String::new())
+                if kind == b'-' {
+                    let def_raw = &self.input[start + pos + 2..end];
+                    if def_raw.as_bytes().contains(&b'$') {
+                        Some(self.run(start + pos + 2, end, depth + 1))
+                    } else {
+                        Some(def_raw.to_owned())
                     }
+                } else {
+                    let custom = &expr[pos + 2..];
+                    let msg = if custom.is_empty() {
+                        format!("missing or empty required environment variable {var}")
+                    } else {
+                        format!("missing required environment variable {var}: {custom}")
+                    };
+                    push_issue(self.issues, var, self.path, msg);
+                    Some(String::new())
                 }
             }
             None if is_var(expr) => match self.env.get_var(expr) {
                 Some(v) => Some(v.to_owned()),
                 None => {
-                    push_issue(
-                        self.issues,
-                        expr,
-                        self.path,
-                        format!("missing environment variable {expr}"),
-                    );
+                    let msg = format!("missing environment variable {expr}");
+                    push_issue(self.issues, expr, self.path, msg);
                     Some(String::new())
                 }
             },

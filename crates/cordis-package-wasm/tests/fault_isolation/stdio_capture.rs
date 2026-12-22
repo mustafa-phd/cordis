@@ -1390,12 +1390,14 @@ async fn manifest_wasi_policy_enforces_env_args_isolation_and_clock_policy() {
     assert_eq!(mono_ns, 0, "monotonic clock must be zeroed when denied");
     f1.dispose().await.unwrap();
 
-    // 2. Host ceiling permits clocks + manifest supplies explicit env & args.
+    // 2. Host ceiling permits clocks + explicit env & args allowlist; manifest supplies matching entries.
     let clock_loader = WasmPluginLoader::with_defaults()
         .expect("loader")
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
         .with_wasi_policy(
             WasmWasiPolicy::bounded_logger()
+                .with_env("APP_MODE", "allowed")
+                .with_args(["--mode", "fast"])
                 .with_wall_clock(true)
                 .with_monotonic_clock(true),
         );
@@ -1461,8 +1463,8 @@ async fn manifest_wasi_policy_enforces_env_args_isolation_and_clock_policy() {
     assert_eq!(f3.settle().await, FiberSnapshot::Active);
     let (env_count, arg_count, wall_secs, mono_ns) =
         decode_probe_output(obs3.latest_handle().unwrap().init_output_bytes());
-    assert_eq!(env_count, 1);
-    assert_eq!(arg_count, 2);
+    assert_eq!(env_count, 0, "default host ceiling denies undeclared env");
+    assert_eq!(arg_count, 0, "default host ceiling denies undeclared args");
     assert_eq!(
         wall_secs, 0,
         "manifest cannot enable wall clock above host ceiling"

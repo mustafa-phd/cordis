@@ -9,12 +9,12 @@ use cordis_fs::{
     FileRef, Fs, FsErrorCode, PathInput, RemoveOptions, VersionedText, WatchFilter, WatchOptions,
     Watcher, WriteOptions,
 };
-use cordis_spec::{ConfigValue, GroupAction, diff_group, dump_json_array};
+use cordis_spec::{ConfigValue, dump_json_array};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{IncludeError, IncludeErrorKind, LoadReconcileError};
-use crate::group::Group;
+use crate::group::{Group, GroupAction, diff_group};
 use crate::host::{
     ComponentMap, GlobalRealmMap, SpecRuntimeEnv, build_spec_spawner_from_env, validate_decl_target,
 };
@@ -67,8 +67,8 @@ fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Bla
     }
     let mut buf = [0u8; 32 + 3 * 33];
     buf[..32].copy_from_slice(base.as_bytes());
-    for (i, d) in overlays.iter().enumerate() {
-        if let Some(h) = d {
+    for (i, h) in overlays.iter().enumerate() {
+        if let Some(h) = h {
             buf[32 + i * 33] = 1;
             buf[33 + i * 33..65 + i * 33].copy_from_slice(h.as_bytes());
         }
@@ -96,8 +96,11 @@ impl Drop for WatchGuard {
     }
 }
 
-#[derive(Default)]
-struct IncludeCache {
+struct IncludeInner {
+    group: Group,
+    components: ComponentMap,
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+    wasm: WasmSpawnerState,
     base_data: Vec<ConfigValue>,
     effective_tree: Vec<ConfigValue>,
     overlay_patches: Vec<PatchOptions>,
@@ -113,14 +116,6 @@ struct IncludeCache {
     disposed: bool,
 }
 
-struct IncludeInner {
-    group: Group,
-    components: ComponentMap,
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-    wasm: WasmSpawnerState,
-    c: IncludeCache,
-}
-
 impl IncludeInner {
     fn apply_pipeline(
         &mut self,
@@ -128,16 +123,16 @@ impl IncludeInner {
         overlays: &[PatchOptions],
     ) -> Result<(), IncludeError> {
         let mut combined = overlays.to_vec();
-        combined.extend_from_slice(&self.c.programmatic_patches);
+        combined.extend_from_slice(&self.programmatic_patches);
         let mut candidate = apply_patches(base, &combined).data;
-        if !self.c.journal.is_empty() {
-            apply_journal(&mut candidate, &self.c.journal);
+        if !self.journal.is_empty() {
+            apply_journal(&mut candidate, &self.journal);
         }
-        let (interpolated, issues) = interpolate_env_items(&candidate, self.c.env.as_ref(), &[]);
+        let (interpolated, issues) = interpolate_env_items(&candidate, self.env.as_ref(), &[]);
         if !issues.is_empty() {
             return Err(LoadReconcileError::EnvInterpolation(issues).into());
         }
-        let actions = diff_group(&self.c.effective_tree, &interpolated);
+        let actions = diff_group(&self.effective_tree, &interpolated);
         for a in &actions {
             if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
                 validate_decl_target(config, &self.components, false)?;
@@ -154,7 +149,7 @@ impl IncludeInner {
             )?;
         }
         self.group.apply_actions(&actions)?;
-        self.c.effective_tree = interpolated;
+        self.effective_tree = interpolated;
         Ok(())
     }
 }
@@ -187,7 +182,7 @@ impl IncludeState {
             message: err.to_string(),
             count,
         };
-        lock(&self.inner).c.last_error = Some(snap.clone());
+        lock(&self.inner).last_error = Some(snap.clone());
         let _ = self.ctx.emit::<IncludeErrorEvent>(&snap);
     }
 }
@@ -204,12 +199,15 @@ impl Include {
         config: IncludeConfig,
         components: ComponentMap,
     ) -> Result<Self, IncludeError> {
-        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-        {
-            Self::start_internal(ctx, fs, config, components, None).await
-        }
-        #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
-        Self::start_internal(ctx, fs, config, components).await
+        Self::start_internal(
+            ctx,
+            fs,
+            config,
+            components,
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+            None,
+        )
+        .await
     }
 
     #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
@@ -252,9 +250,9 @@ impl Include {
         let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         let (wasm, spawner) = {
-            let base_dir = (url.scheme() == "file")
-                .then(|| url.to_file_path().ok())
-                .flatten()
+            let base_dir = url
+                .to_file_path()
+                .ok()
                 .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
             let loader = match (wasm_loader, base_dir.as_ref()) {
                 (Some(l), Some(d)) if l.module_root().is_none() => {
@@ -262,33 +260,22 @@ impl Include {
                 }
                 (l, _) => l,
             };
-            let wasm = WasmSpawnerState {
-                loader: Arc::new(Mutex::new(loader)),
-                profile: cordis_package_wasm::WasmResourceProfile::Minimal,
-                plugins: WasmPluginTable::default(),
-                base_dir,
-            };
-            let sp = build_spec_spawner_from_env(SpecRuntimeEnv {
+            let wasm = WasmSpawnerState::new(loader, base_dir);
+            let env = SpecRuntimeEnv {
                 components: components.clone(),
                 global_realms,
                 wasm: wasm.clone(),
-            });
-            (wasm, sp)
+            };
+            (wasm, build_spec_spawner_from_env(env))
         };
         #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
         let spawner = build_spec_spawner_from_env(SpecRuntimeEnv {
             components: components.clone(),
             global_realms,
         });
-
         let env = config
             .env
             .unwrap_or_else(|| Arc::new(std::env::vars().collect()));
-        let cache = IncludeCache {
-            programmatic_patches: config.patches,
-            env,
-            ..Default::default()
-        };
         let group = Group::new(ctx.clone(), spawner);
         let include = Self {
             state: Arc::new(IncludeState {
@@ -309,7 +296,19 @@ impl Include {
                     components,
                     #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
                     wasm,
-                    c: cache,
+                    base_data: Vec::new(),
+                    effective_tree: Vec::new(),
+                    overlay_patches: Vec::new(),
+                    programmatic_patches: config.patches,
+                    journal: Journal::new(),
+                    env,
+                    env_dirty: false,
+                    cached_digest: None,
+                    cached_version: None,
+                    ledger: IntegrityLedger::new(),
+                    last_error: None,
+                    watch: None,
+                    disposed: false,
                 }),
             }),
         };
@@ -317,7 +316,6 @@ impl Include {
             include.setup_watch()?;
         }
         let init_res = match include.read_and_reconcile().await {
-            Ok(()) => Ok(()),
             Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => match config.initial {
                 Some(decls) => {
                     include.write_atomic(&include.dump(&decls), None).await?;
@@ -327,7 +325,7 @@ impl Include {
                     include.state.url.as_str().to_owned(),
                 )),
             },
-            Err(e) => Err(e),
+            res => res,
         };
         if let Err(err) = init_res {
             include.state.record_error(&err);
@@ -351,8 +349,7 @@ impl Include {
             })
             .collect();
         let dir = st.url.join("./").unwrap_or_else(|_| st.url.clone());
-        let filter =
-            WatchFilter::Predicate(Arc::new(move |rel, is_dir| !is_dir && names.contains(rel)));
+        let filter = WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)));
         let watcher = st.fs.watch(
             PathInput::from(dir),
             WatchOptions {
@@ -374,7 +371,7 @@ impl Include {
             Some(tokio::spawn(async move {
                 loop {
                     notify.notified().await;
-                    if lock(&bg.state.inner).c.disposed {
+                    if lock(&bg.state.inner).disposed {
                         break;
                     }
                     if let Err(err) = bg.flush().await {
@@ -383,7 +380,7 @@ impl Include {
                 }
             }))
         };
-        lock(&st.inner).c.watch = Some(WatchGuard {
+        lock(&st.inner).watch = Some(WatchGuard {
             watcher,
             unsub: Some(unsub),
             #[cfg(not(target_arch = "wasm32"))]
@@ -403,22 +400,19 @@ impl Include {
     async fn write_atomic(
         &self,
         text: &str,
-        expected_ver: Option<&str>,
+        exp: Option<&str>,
     ) -> Result<Option<String>, IncludeError> {
         let st = &self.state;
         let target = st.file(&st.url)?;
-        if let Some(exp) = expected_ver
+        if let Some(e) = exp
             && let Ok(cur) = target.text_with_version(None).await
-            && cur.version.as_deref() != Some(exp)
+            && cur.version.as_deref() != Some(e)
         {
             return Err(IncludeError::StaleWrite);
         }
         let mut tmp = st.url.clone();
-        tmp.set_path(&format!(
-            "{}.tmp.{}",
-            tmp.path(),
-            st.error_count.load(Ordering::Relaxed)
-        ));
+        let n = st.error_count.load(Ordering::Relaxed);
+        tmp.set_path(&format!("{}.tmp.{n}", tmp.path()));
         st.file(&tmp)?.write(text, WriteOptions::default()).await?;
         if let Err(err) = st
             .fs
@@ -462,35 +456,32 @@ impl Include {
         let digest = composite_digest(blake3_hash(content.as_bytes()), &ov_digests);
         {
             let mut inner = lock(&st.inner);
-            if !inner.c.env_dirty && inner.c.cached_digest == Some(digest) {
-                inner.c.cached_version = version;
+            if !inner.env_dirty && inner.cached_digest == Some(digest) {
+                inner.cached_version = version;
                 return Ok(());
             }
         }
         let base_items =
             parse_top_level_array(st.url.as_str(), &content).map_err(LoadReconcileError::Yaml)?;
-        let next_ov = if ov_texts.is_empty() {
-            Vec::new()
-        } else {
-            let layers = ov_texts
-                .iter()
-                .map(|(n, t)| parse_overlay_yaml(n, t).map_err(LoadReconcileError::Yaml))
-                .collect::<Result<Vec<_>, _>>()?;
-            let slices: Vec<&[ConfigValue]> = layers.iter().map(Vec::as_slice).collect();
-            overlay_layers_to_patches(&base_items, &slices)
-        };
+        let layers = ov_texts
+            .iter()
+            .map(|(n, t)| parse_overlay_yaml(n, t).map_err(LoadReconcileError::Yaml))
+            .collect::<Result<Vec<_>, _>>()?;
+        let slices: Vec<&[ConfigValue]> = layers.iter().map(Vec::as_slice).collect();
+        let next_ov = overlay_layers_to_patches(&base_items, &slices);
         let mut inner = lock(&st.inner);
-        if inner.c.disposed {
+        if inner.disposed {
             return Ok(());
         }
         inner.apply_pipeline(&base_items, &next_ov)?;
-        inner.c.base_data = base_items;
-        inner.c.overlay_patches = next_ov;
-        inner.c.cached_digest = Some(digest);
-        inner.c.cached_version = version;
-        inner.c.env_dirty = false;
+        (
+            inner.base_data,
+            inner.overlay_patches,
+            inner.cached_digest,
+            inner.cached_version,
+            inner.env_dirty,
+        ) = (base_items, next_ov, Some(digest), version, false);
         let _ = inner
-            .c
             .ledger
             .append_postcard("include.read", &(st.url.as_str(), digest));
         Ok(())
@@ -509,10 +500,10 @@ impl Include {
         self.state.dirty_read.load(Ordering::SeqCst)
     }
     pub fn effective_tree(&self) -> Vec<ConfigValue> {
-        lock(&self.state.inner).c.effective_tree.clone()
+        lock(&self.state.inner).effective_tree.clone()
     }
     pub fn last_error(&self) -> Option<IncludeErrorSnapshot> {
-        lock(&self.state.inner).c.last_error.clone()
+        lock(&self.state.inner).last_error.clone()
     }
     pub fn children(&self) -> Vec<(String, Fiber)> {
         lock(&self.state.inner).group.children()
@@ -522,7 +513,7 @@ impl Include {
         lock(&self.state.inner).wasm.plugins.clone()
     }
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
-        lock(&self.state.inner).c.ledger.verify()
+        lock(&self.state.inner).ledger.verify()
     }
     pub async fn refresh(&self) -> Result<(), IncludeError> {
         self.state.dirty_read.store(true, Ordering::SeqCst);
@@ -534,8 +525,7 @@ impl Include {
     ) -> Result<(), IncludeError> {
         {
             let mut i = lock(&self.state.inner);
-            i.c.env = env;
-            i.c.env_dirty = true;
+            (i.env, i.env_dirty) = (env, true);
         }
         self.refresh().await
     }
@@ -544,26 +534,22 @@ impl Include {
         let _guard = self.state.flush_lock.lock().await;
         if self.state.dirty_write.swap(false, Ordering::SeqCst) {
             let pending = {
-                let mut inner = lock(&self.state.inner);
-                if inner.c.disposed || inner.c.journal.is_empty() {
-                    None
-                } else {
-                    let mut next = inner.c.base_data.clone();
-                    apply_journal(&mut next, &inner.c.journal);
+                let mut i = lock(&self.state.inner);
+                (!i.disposed && !i.journal.is_empty()).then(|| {
+                    let mut next = i.base_data.clone();
+                    apply_journal(&mut next, &i.journal);
                     let text = self.dump(&next);
-                    inner.c.base_data = next;
-                    inner.c.journal.clear();
-                    Some((text, inner.c.cached_version.clone()))
-                }
+                    i.base_data = next;
+                    i.journal.clear();
+                    (text, i.cached_version.clone())
+                })
             };
             if let Some((text, expected_ver)) = pending {
                 let new_ver = self.write_atomic(&text, expected_ver.as_deref()).await?;
                 let digest = blake3_hash(text.as_bytes());
-                let mut inner = lock(&self.state.inner);
-                inner.c.cached_digest = Some(digest);
-                inner.c.cached_version = new_ver;
-                let _ = inner
-                    .c
+                let mut i = lock(&self.state.inner);
+                (i.cached_digest, i.cached_version) = (Some(digest), new_ver);
+                let _ = i
                     .ledger
                     .append_postcard("include.write", &(self.state.url.as_str(), digest));
             }
@@ -575,8 +561,8 @@ impl Include {
     }
     fn mutate(&self, id: &str, record: JournalRecord) -> Result<(), IncludeError> {
         let mut inner = lock(&self.state.inner);
-        inner.c.journal.upsert(id, record);
-        let (base, overlays) = (inner.c.base_data.clone(), inner.c.overlay_patches.clone());
+        inner.journal.upsert(id, record);
+        let (base, overlays) = (inner.base_data.clone(), inner.overlay_patches.clone());
         inner.apply_pipeline(&base, &overlays)?;
         self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(())
@@ -598,13 +584,12 @@ impl Include {
     }
     pub async fn dispose(&self) -> Result<(), IncludeError> {
         let group = {
-            let mut inner = lock(&self.state.inner);
-            if inner.c.disposed {
+            let mut i = lock(&self.state.inner);
+            if i.disposed {
                 return Ok(());
             }
-            inner.c.disposed = true;
-            inner.c.watch = None;
-            inner.group.clone()
+            (i.disposed, i.watch) = (true, None);
+            i.group.clone()
         };
         group.dispose().await;
         Ok(())

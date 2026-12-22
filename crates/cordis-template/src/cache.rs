@@ -12,9 +12,15 @@ use cordis_core::integrity::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::codec::{
+    DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_with_limits,
+};
 use crate::error::TemplateError;
 use crate::ir::{CompiledTemplate, PropSchema, TemplateCompiler, compute_template_hash};
 use crate::service::ComponentRegistryLink;
+
+/// Current binary format version of [`SignedTemplateBundle`].
+pub const TEMPLATE_BUNDLE_VERSION: u16 = 1;
 
 /// Domain-separation context string for FIPS 204 ML-DSA-65 template bundle signatures.
 pub const TEMPLATE_BUNDLE_CONTEXT: &[u8] = b"cordis-template-bundle-v1";
@@ -79,6 +85,8 @@ impl CacheUpdateOutcome {
 /// Signed `postcard`-encoded production template bundle verified with FIPS 204 ML-DSA-65.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedTemplateBundle {
+    pub version: u16,
+    pub key_id: Blake3Hash,
     pub path: String,
     pub payload: Vec<u8>,
     pub digest: Blake3Hash,
@@ -86,29 +94,43 @@ pub struct SignedTemplateBundle {
 }
 
 impl SignedTemplateBundle {
-    /// Computes the canonical domain-separated, length-prefixed BLAKE3 digest binding `path` and `payload`.
-    pub fn compute_digest(path: &str, payload: &[u8]) -> Blake3Hash {
+    /// Computes the canonical domain-separated, length-prefixed BLAKE3 digest binding
+    /// `version`, `key_id`, `path`, and `payload`.
+    pub fn compute_digest(
+        version: u16,
+        key_id: &Blake3Hash,
+        path: &str,
+        payload: &[u8],
+    ) -> Blake3Hash {
         let mut hasher = Blake3Hasher::new();
-        hasher.update(TEMPLATE_BUNDLE_CONTEXT);
-        hasher.update(&[0u8]);
-        hasher.update_len_prefixed(path.as_bytes());
-        hasher.update_len_prefixed(payload);
+        hasher
+            .update(TEMPLATE_BUNDLE_CONTEXT)
+            .update(&[0u8])
+            .update(&version.to_le_bytes())
+            .update(key_id.as_bytes())
+            .update_len_prefixed(path.as_bytes())
+            .update_len_prefixed(payload);
         hasher.finalize()
     }
 
-    /// Signs a [`CompiledTemplate`] into a [`SignedTemplateBundle`] using `keypair`.
+    /// Signs a [`CompiledTemplate`] into a [`SignedTemplateBundle`] using hedged FIPS 204
+    /// ML-DSA-65 signing with the OS CSPRNG.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn sign(
         path: impl Into<String>,
         template: &CompiledTemplate,
         keypair: &MlDsa65Keypair,
     ) -> Result<Self, TemplateError> {
         let path = path.into();
+        let key_id = keypair.public_key().key_id();
         let payload = template.to_postcard()?;
-        let digest = Self::compute_digest(&path, &payload);
+        let digest = Self::compute_digest(TEMPLATE_BUNDLE_VERSION, &key_id, &path, &payload);
         let signature = keypair
             .secret_key()
-            .sign_deterministic(digest.as_bytes(), TEMPLATE_BUNDLE_CONTEXT)?;
+            .sign(digest.as_bytes(), TEMPLATE_BUNDLE_CONTEXT)?;
         Ok(Self {
+            version: TEMPLATE_BUNDLE_VERSION,
+            key_id,
             path,
             payload,
             digest,
@@ -116,9 +138,58 @@ impl SignedTemplateBundle {
         })
     }
 
-    /// Verifies the BLAKE3 digest and FIPS 204 ML-DSA-65 signature before decoding.
+    /// Signs a [`CompiledTemplate`] into a [`SignedTemplateBundle`] using deterministic FIPS 204
+    /// ML-DSA-65 signing for reproducible builds and `wasm32-unknown-unknown` targets.
+    pub fn sign_deterministic(
+        path: impl Into<String>,
+        template: &CompiledTemplate,
+        keypair: &MlDsa65Keypair,
+    ) -> Result<Self, TemplateError> {
+        let path = path.into();
+        let key_id = keypair.public_key().key_id();
+        let payload = template.to_postcard()?;
+        let digest = Self::compute_digest(TEMPLATE_BUNDLE_VERSION, &key_id, &path, &payload);
+        let signature = keypair
+            .secret_key()
+            .sign_deterministic(digest.as_bytes(), TEMPLATE_BUNDLE_CONTEXT)?;
+        Ok(Self {
+            version: TEMPLATE_BUNDLE_VERSION,
+            key_id,
+            path,
+            payload,
+            digest,
+            signature,
+        })
+    }
+
+    /// Verifies the payload byte cap, bundle version, `key_id`, BLAKE3 digest, and FIPS 204
+    /// ML-DSA-65 signature against `public_key` before decoding the [`CompiledTemplate`].
     pub fn verify(&self, public_key: &MlDsa65PublicKey) -> Result<CompiledTemplate, TemplateError> {
-        let actual_digest = Self::compute_digest(&self.path, &self.payload);
+        self.verify_with_max_bytes(public_key, DEFAULT_MAX_POSTCARD_BYTES)
+    }
+
+    /// Verifies this bundle against `public_key` while enforcing `max_bytes` on `self.payload`
+    /// before hashing, signature verification, or deserialization.
+    pub fn verify_with_max_bytes(
+        &self,
+        public_key: &MlDsa65PublicKey,
+        max_bytes: usize,
+    ) -> Result<CompiledTemplate, TemplateError> {
+        if self.payload.len() > max_bytes {
+            return Err(TemplateError::Codec(format!(
+                "signed template bundle payload length {} exceeds maximum {} bytes",
+                self.payload.len(),
+                max_bytes
+            )));
+        }
+        if self.version != TEMPLATE_BUNDLE_VERSION {
+            return Err(TemplateError::Codec(format!(
+                "unsupported signed template bundle version {} (expected {})",
+                self.version, TEMPLATE_BUNDLE_VERSION
+            )));
+        }
+        let actual_digest =
+            Self::compute_digest(self.version, &self.key_id, &self.path, &self.payload);
         if actual_digest != self.digest {
             return Err(TemplateError::Integrity(IntegrityError::DigestMismatch {
                 label: self.path.clone(),
@@ -126,12 +197,54 @@ impl SignedTemplateBundle {
                 actual: actual_digest,
             }));
         }
+        if self.key_id != public_key.key_id() {
+            return Err(TemplateError::Integrity(IntegrityError::VerificationFailed));
+        }
         public_key.verify_strict(
             actual_digest.as_bytes(),
             &self.signature,
             TEMPLATE_BUNDLE_CONTEXT,
         )?;
-        CompiledTemplate::from_postcard(&self.payload)
+        CompiledTemplate::from_postcard_with_limits(
+            &self.payload,
+            max_bytes,
+            DEFAULT_MAX_POSTCARD_DEPTH,
+        )
+    }
+
+    /// Verifies this bundle against a [`TemplateTrustStore`] in O(1) time using
+    /// [`DEFAULT_MAX_POSTCARD_BYTES`].
+    pub fn verify_with_trust_store(
+        &self,
+        trust_store: &TemplateTrustStore,
+    ) -> Result<CompiledTemplate, TemplateError> {
+        self.verify_with_trust_store_and_max_bytes(trust_store, DEFAULT_MAX_POSTCARD_BYTES)
+    }
+
+    /// Verifies this bundle against a [`TemplateTrustStore`] in O(1) time while enforcing
+    /// `max_bytes` before key lookup, hashing, signature verification, or decoding.
+    pub fn verify_with_trust_store_and_max_bytes(
+        &self,
+        trust_store: &TemplateTrustStore,
+        max_bytes: usize,
+    ) -> Result<CompiledTemplate, TemplateError> {
+        if self.payload.len() > max_bytes {
+            return Err(TemplateError::Codec(format!(
+                "signed template bundle payload length {} exceeds maximum {} bytes",
+                self.payload.len(),
+                max_bytes
+            )));
+        }
+        if self.version != TEMPLATE_BUNDLE_VERSION {
+            return Err(TemplateError::Codec(format!(
+                "unsupported signed template bundle version {} (expected {})",
+                self.version, TEMPLATE_BUNDLE_VERSION
+            )));
+        }
+        let Some(public_key) = trust_store.get(&self.key_id) else {
+            return Err(TemplateError::Integrity(IntegrityError::VerificationFailed));
+        };
+        self.verify_with_max_bytes(public_key, max_bytes)
     }
 
     pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
@@ -139,7 +252,216 @@ impl SignedTemplateBundle {
     }
 
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-        crate::codec::from_postcard_bounded(bytes)
+        Self::from_postcard_with_limits(
+            bytes,
+            DEFAULT_MAX_POSTCARD_BYTES,
+            DEFAULT_MAX_POSTCARD_DEPTH,
+        )
+    }
+
+    /// Decodes a [`SignedTemplateBundle`] from `postcard` bytes with explicit byte-length
+    /// and nesting-depth caps enforced before deserialization.
+    pub fn from_postcard_with_limits(
+        bytes: &[u8],
+        max_bytes: usize,
+        max_depth: usize,
+    ) -> Result<Self, TemplateError> {
+        from_postcard_with_limits(bytes, max_bytes, max_depth)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct TemplateTrustStoreWire {
+    keys: Vec<MlDsa65PublicKey>,
+    revoked: Vec<Blake3Hash>,
+}
+
+/// O(1) trust store managing active and permanently revoked FIPS 204 ML-DSA-65 public keys
+/// for [`SignedTemplateBundle`] verification, rotation, and revocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TemplateTrustStore {
+    keys: HashMap<Blake3Hash, MlDsa65PublicKey>,
+    revoked: HashSet<Blake3Hash>,
+}
+
+impl TemplateTrustStore {
+    /// Creates an empty [`TemplateTrustStore`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a trusted [`MlDsa65PublicKey`] and returns its BLAKE3 key ID.
+    ///
+    /// Rejects re-inserting a permanently revoked key unless its revocation was explicitly cleared.
+    pub fn insert(&mut self, public_key: MlDsa65PublicKey) -> Result<Blake3Hash, TemplateError> {
+        let key_id = public_key.key_id();
+        if self.revoked.contains(&key_id) {
+            return Err(TemplateError::Integrity(IntegrityError::InvalidKey(
+                format!("cannot insert revoked ML-DSA-65 key {key_id}"),
+            )));
+        }
+        self.keys.insert(key_id, public_key);
+        Ok(key_id)
+    }
+
+    /// Builder helper inserting a trusted [`MlDsa65PublicKey`].
+    pub fn with_key(mut self, public_key: MlDsa65PublicKey) -> Result<Self, TemplateError> {
+        self.insert(public_key)?;
+        Ok(self)
+    }
+
+    /// Looks up an active, non-revoked [`MlDsa65PublicKey`] by `key_id` in O(1) time.
+    #[inline]
+    pub fn get(&self, key_id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
+        if self.revoked.contains(key_id) {
+            return None;
+        }
+        self.keys.get(key_id)
+    }
+
+    /// Returns `true` if `key_id` is currently active and not revoked.
+    #[inline]
+    pub fn contains(&self, key_id: &Blake3Hash) -> bool {
+        !self.revoked.contains(key_id) && self.keys.contains_key(key_id)
+    }
+
+    /// Returns `true` if `key_id` has been permanently revoked.
+    #[inline]
+    pub fn is_revoked(&self, key_id: &Blake3Hash) -> bool {
+        self.revoked.contains(key_id)
+    }
+
+    /// Removes a key from the active set without permanently revoking it.
+    pub fn remove(&mut self, key_id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
+        self.keys.remove(key_id)
+    }
+
+    /// Permanently revokes `key_id`, removing it from active keys and blocking future re-insertion
+    /// unless explicitly cleared via [`Self::clear_revocation`].
+    ///
+    /// Returns `true` if `key_id` was not already revoked.
+    pub fn revoke(&mut self, key_id: Blake3Hash) -> bool {
+        self.keys.remove(&key_id);
+        self.revoked.insert(key_id)
+    }
+
+    /// Explicitly clears the revocation mark for `key_id`, allowing future re-insertion.
+    pub fn clear_revocation(&mut self, key_id: &Blake3Hash) -> bool {
+        self.revoked.remove(key_id)
+    }
+
+    /// Explicitly clears all revocation marks.
+    pub fn clear_revocations(&mut self) {
+        self.revoked.clear();
+    }
+
+    /// Merges `other`'s revocations and non-revoked keys into `self`.
+    pub fn extend_from(&mut self, other: Self) {
+        for revoked_id in other.revoked {
+            self.keys.remove(&revoked_id);
+            self.revoked.insert(revoked_id);
+        }
+        for (key_id, pk) in other.keys {
+            if !self.revoked.contains(&key_id) {
+                self.keys.insert(key_id, pk);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    #[inline]
+    pub fn revoked_len(&self) -> usize {
+        self.revoked.len()
+    }
+
+    pub fn key_ids(&self) -> impl Iterator<Item = &Blake3Hash> {
+        self.keys.keys()
+    }
+
+    pub fn revoked_key_ids(&self) -> impl Iterator<Item = &Blake3Hash> {
+        self.revoked.iter()
+    }
+
+    /// Computes a canonical BLAKE3 digest of the active key IDs and revoked key IDs.
+    pub fn digest(&self) -> Blake3Hash {
+        let mut active: Vec<Blake3Hash> = self.keys.keys().copied().collect();
+        active.sort_unstable();
+        let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
+        revoked.sort_unstable();
+        let mut hasher = Blake3Hasher::new();
+        hasher
+            .update(b"cordis-template-trust-store-v1\0")
+            .update(&(active.len() as u64).to_le_bytes());
+        for id in active {
+            hasher.update(id.as_bytes());
+        }
+        hasher.update(&(revoked.len() as u64).to_le_bytes());
+        for id in revoked {
+            hasher.update(id.as_bytes());
+        }
+        hasher.finalize()
+    }
+
+    /// Serializes this trust store canonically to binary `postcard` bytes.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
+        postcard::to_allocvec(self).map_err(TemplateError::from)
+    }
+
+    /// Deserializes a [`TemplateTrustStore`] from `postcard` bytes using default limits.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
+        Self::from_postcard_with_limits(
+            bytes,
+            DEFAULT_MAX_POSTCARD_BYTES,
+            DEFAULT_MAX_POSTCARD_DEPTH,
+        )
+    }
+
+    /// Deserializes a [`TemplateTrustStore`] from `postcard` bytes with explicit limits.
+    pub fn from_postcard_with_limits(
+        bytes: &[u8],
+        max_bytes: usize,
+        max_depth: usize,
+    ) -> Result<Self, TemplateError> {
+        from_postcard_with_limits(bytes, max_bytes, max_depth)
+    }
+}
+
+impl Serialize for TemplateTrustStore {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut pairs: Vec<(Blake3Hash, &MlDsa65PublicKey)> =
+            self.keys.iter().map(|(&id, pk)| (id, pk)).collect();
+        pairs.sort_unstable_by_key(|(id, _)| *id);
+        let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
+        revoked.sort_unstable();
+        let wire = TemplateTrustStoreWire {
+            keys: pairs.into_iter().map(|(_, pk)| pk.clone()).collect(),
+            revoked,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TemplateTrustStore {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = TemplateTrustStoreWire::deserialize(deserializer)?;
+        let revoked: HashSet<Blake3Hash> = wire.revoked.into_iter().collect();
+        let mut keys = HashMap::with_capacity(wire.keys.len());
+        for pk in wire.keys {
+            let key_id = pk.key_id();
+            if !revoked.contains(&key_id) {
+                keys.insert(key_id, pk);
+            }
+        }
+        Ok(Self { keys, revoked })
     }
 }
 
@@ -164,7 +486,8 @@ pub struct TemplateCache {
     reverse_deps: HashMap<TemplateId, HashSet<TemplateId>>,
     component_link: Option<Arc<ComponentRegistryLink>>,
     ledger: IntegrityLedger,
-    public_key: Option<MlDsa65PublicKey>,
+    trust_store: TemplateTrustStore,
+    max_bundle_bytes: usize,
     compiler: TemplateCompiler,
     next_id: u64,
     compile_count: u64,
@@ -193,7 +516,8 @@ impl TemplateCache {
             reverse_deps: HashMap::new(),
             component_link: None,
             ledger: IntegrityLedger::new(),
-            public_key: None,
+            trust_store: TemplateTrustStore::new(),
+            max_bundle_bytes: DEFAULT_MAX_POSTCARD_BYTES,
             compiler: TemplateCompiler::new(),
             next_id: 1,
             compile_count: 0,
@@ -206,8 +530,21 @@ impl TemplateCache {
         self
     }
 
+    /// Compatibility wrapper inserting `public_key` into the cache's [`TemplateTrustStore`].
     pub fn with_public_key(mut self, public_key: MlDsa65PublicKey) -> Self {
-        self.public_key = Some(public_key);
+        let _ = self.add_trusted_key(public_key);
+        self
+    }
+
+    /// Replaces the cache's [`TemplateTrustStore`] and records the update in [`IntegrityLedger`].
+    pub fn with_trust_store(mut self, trust_store: TemplateTrustStore) -> Self {
+        self.set_trust_store(trust_store);
+        self
+    }
+
+    /// Sets the maximum accepted byte length for signed bundles and payloads.
+    pub fn with_max_bundle_bytes(mut self, max_bundle_bytes: usize) -> Self {
+        self.max_bundle_bytes = max_bundle_bytes;
         self
     }
 
@@ -255,8 +592,52 @@ impl TemplateCache {
         self
     }
 
+    /// Compatibility wrapper inserting `public_key` into the cache's [`TemplateTrustStore`].
     pub fn set_public_key(&mut self, public_key: MlDsa65PublicKey) {
-        self.public_key = Some(public_key);
+        let _ = self.add_trusted_key(public_key);
+    }
+
+    /// Replaces the cache's [`TemplateTrustStore`] and records the update in [`IntegrityLedger`].
+    pub fn set_trust_store(&mut self, trust_store: TemplateTrustStore) {
+        let digest = trust_store.digest();
+        self.trust_store = trust_store;
+        self.ledger.append("template.trust_store_updated", digest);
+    }
+
+    #[inline]
+    pub const fn trust_store(&self) -> &TemplateTrustStore {
+        &self.trust_store
+    }
+
+    /// Adds a trusted ML-DSA-65 public key to the [`TemplateTrustStore`] and records it in
+    /// [`IntegrityLedger`]. Rejects re-inserting a revoked key.
+    pub fn add_trusted_key(
+        &mut self,
+        public_key: MlDsa65PublicKey,
+    ) -> Result<Blake3Hash, TemplateError> {
+        let key_id = self.trust_store.insert(public_key)?;
+        self.ledger.append("template.key_trusted", key_id);
+        Ok(key_id)
+    }
+
+    /// Permanently revokes `key_id` in the [`TemplateTrustStore`] and records the revocation
+    /// in [`IntegrityLedger`].
+    pub fn revoke_key(&mut self, key_id: Blake3Hash) -> bool {
+        let newly_revoked = self.trust_store.revoke(key_id);
+        if newly_revoked {
+            self.ledger.append("template.key_revoked", key_id);
+        }
+        newly_revoked
+    }
+
+    #[inline]
+    pub fn set_max_bundle_bytes(&mut self, max_bundle_bytes: usize) {
+        self.max_bundle_bytes = max_bundle_bytes;
+    }
+
+    #[inline]
+    pub const fn max_bundle_bytes(&self) -> usize {
+        self.max_bundle_bytes
     }
 
     fn wire_import_dependencies(
@@ -517,10 +898,8 @@ impl TemplateCache {
         &mut self,
         bundle: &SignedTemplateBundle,
     ) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
-        let Some(pk) = &self.public_key else {
-            return Err(TemplateError::Integrity(IntegrityError::VerificationFailed));
-        };
-        let compiled = bundle.verify(pk)?;
+        let compiled = bundle
+            .verify_with_trust_store_and_max_bytes(&self.trust_store, self.max_bundle_bytes)?;
         let hash = compiled.hash;
         let prop_schema = compiled.prop_schema.clone();
         let bundle_path = Path::new(&bundle.path);
@@ -533,9 +912,25 @@ impl TemplateCache {
             arc
         };
         self.bind_template(id, bundle_path, hash, prop_schema, &template);
-        self.ledger
-            .append("template.bundle_verified", bundle.digest);
+        self.ledger.append(
+            format!("template.bundle_verified:{}", bundle.key_id),
+            bundle.digest,
+        );
         Ok((id, template))
+    }
+
+    /// Decodes a raw `postcard`-encoded [`SignedTemplateBundle`] under [`Self::max_bundle_bytes`]
+    /// and verifies/loads it into the cache.
+    pub fn load_signed_bundle_postcard(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
+        let bundle = SignedTemplateBundle::from_postcard_with_limits(
+            bytes,
+            self.max_bundle_bytes,
+            DEFAULT_MAX_POSTCARD_DEPTH,
+        )?;
+        self.load_signed_bundle(&bundle)
     }
 
     pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {

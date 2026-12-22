@@ -4,13 +4,53 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
 use cordis_core::{AggregateError, Component, Context, CoreError, EffectOutput, Fiber};
-use cordis_spec::{ConfigValue, GroupAction, diff_group};
+use cordis_spec::value::{ConfigValue, deep_equal};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 
 pub const GROUP_META_KEY: &str = "cordis.group";
 pub type SpecSpawner =
     Arc<dyn Fn(&Context, ConfigValue) -> Result<Fiber, CoreError> + Send + Sync + 'static>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GroupAction {
+    Create { id: String, config: ConfigValue },
+    Update { id: String, config: ConfigValue },
+    Remove { id: String },
+}
+
+pub fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
+    let prev_map: HashMap<&str, &ConfigValue> = prev
+        .iter()
+        .filter_map(|d| d.spec_id().map(|id| (id, d)))
+        .collect();
+    let mut actions = Vec::new();
+    let mut next_ids = HashSet::with_capacity(next.len());
+    for d in next {
+        let Some(id) = d.spec_id() else { continue };
+        next_ids.insert(id);
+        match prev_map.get(id) {
+            None => actions.push(GroupAction::Create {
+                id: id.to_owned(),
+                config: d.clone(),
+            }),
+            Some(o) if !deep_equal(o, d) => {
+                actions.push(GroupAction::Update {
+                    id: id.to_owned(),
+                    config: d.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    actions.extend(
+        prev.iter()
+            .filter_map(ConfigValue::spec_id)
+            .filter(|id| !next_ids.contains(id))
+            .map(|id| GroupAction::Remove { id: id.to_owned() }),
+    );
+    actions
+}
 
 #[doc(hidden)]
 pub fn decl_id(decl: &ConfigValue) -> Option<&str> {
@@ -39,24 +79,24 @@ pub fn validate_group_config(decls: &[ConfigValue]) -> Vec<GroupValidationIssue>
         *counts.entry(id).or_default() += 1;
     }
     let mut issues = Vec::new();
+    let mut push = |m: String, p| {
+        issues.push(GroupValidationIssue {
+            message: m,
+            path: p,
+        })
+    };
     for (i, d) in decls.iter().enumerate() {
         let idx = i.to_string();
         if d.as_object().is_none() {
-            issues.push(GroupValidationIssue {
-                message: "declaration must be an object".into(),
-                path: vec![idx],
-            });
-        } else if let Some(message) = match decl_id(d) {
+            push("declaration must be an object".into(), vec![idx]);
+        } else if let Some(msg) = match decl_id(d) {
             None | Some("") => Some("id is required".into()),
             Some(id) if counts.get(id).copied().unwrap_or(0) > 1 => {
                 Some(format!("duplicate id {id}"))
             }
             _ => None,
         } {
-            issues.push(GroupValidationIssue {
-                message,
-                path: vec![idx, "id".into()],
-            });
+            push(msg, vec![idx, "id".into()]);
         }
     }
     issues
@@ -67,12 +107,12 @@ fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
     if issues.is_empty() {
         return Ok(());
     }
-    let msg = issues
+    let joined = issues
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("; ");
-    Err(CoreError::custom(format!("invalid group config: {msg}")))
+    Err(CoreError::custom(format!("invalid group config: {joined}")))
 }
 
 #[derive(Default)]
@@ -109,8 +149,7 @@ impl Group {
                     let list = next_cfg
                         .downcast::<Vec<ConfigValue>>()
                         .map_err(|_| CoreError::custom("group update config type mismatch"))?;
-                    ug.reconcile((*list).clone())?;
-                    Ok(())
+                    ug.reconcile((*list).clone()).map(|_| ())
                 })
             })?;
             Ok(EffectOutput::async_disposer(move || {

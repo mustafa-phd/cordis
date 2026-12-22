@@ -42,12 +42,7 @@ pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
             "max_stdio_line_bytes max_stdio_buffer_bytes",
             u,
         ).build();
-        let sig = SchemaType::object()
-            .field("algorithm", s(), true)
-            .field("public_key", opt(s()), false)
-            .field("publicKey", opt(s()), false)
-            .field("signature", s(), true)
-            .build();
+        let sig = add_opt(SchemaType::object().field("algorithm", s(), true).field("signature", s(), true), "public_key publicKey", s).build();
         let b = SchemaType::object()
             .field("inject", opt(SchemaType::Union { variants: vec![s(), arr(), SchemaType::object().lenient().build()] }), false)
             .field("limits", opt(limits), false)
@@ -105,19 +100,17 @@ mod native {
         let Some(v) = val else { return Ok(None) };
         let mut set = HashSet::new();
         let mut add = |x: &str| {
-            if !x.trim().is_empty() {
-                set.insert(x.trim().to_owned());
+            let t = x.trim();
+            if !t.is_empty() {
+                set.insert(t.to_owned());
             }
         };
         match v {
             ConfigValue::String(x) => add(x),
             ConfigValue::Array(items) => {
+                let msg = format!("`{name}` entries must be strings");
                 for it in items {
-                    add(need_str(
-                        s,
-                        &format!("`{name}` entries must be strings"),
-                        it,
-                    )?);
+                    add(need_str(s, &msg, it)?);
                 }
             }
             ConfigValue::Object(entries) if name == "inject" => {
@@ -142,42 +135,25 @@ mod native {
             return Err(merr(s, "`limits` must be object"));
         };
         let mut l = WasmManifestLimits::default();
+        macro_rules! set_lim {
+            ($k:expr, $u:expr, $n:expr; u: [$($uf:ident),*]; n: [$($nf:ident),*]) => {
+                match $k {
+                    $(stringify!($uf) => l.$uf = Some($u),)*
+                    $(stringify!($nf) => l.$nf = Some($n),)*
+                    "max_event_hops" => l.max_event_hops = Some(u8::try_from($n).map_err(|_| merr(s, "`max_event_hops` > 255"))?),
+                    "max_table_elements" => l.max_table_elements = Some(u32::try_from($n).map_err(|_| merr(s, "`max_table_elements` overflow"))?),
+                    o => return Err(merr(s, format!("unknown limits field `{o}`"))),
+                }
+            };
+        }
         for (k, v) in entries {
             if matches!(unwrap_raw(v), ConfigValue::Null) {
                 continue;
             }
             let n = parse_u64(s, k, v)?;
-            let u = n as usize;
-            match k.as_str() {
-                "max_memory_bytes" => l.max_memory_bytes = Some(u),
-                "max_payload_bytes" => l.max_payload_bytes = Some(u),
-                "max_stdio_line_bytes" => l.max_stdio_line_bytes = Some(u),
-                "max_stdio_buffer_bytes" => l.max_stdio_buffer_bytes = Some(u),
-                "max_subscriptions" => l.max_subscriptions = Some(u),
-                "max_routes_per_plugin" => l.max_routes_per_plugin = Some(u),
-                "max_head_hooks_per_plugin" => l.max_head_hooks_per_plugin = Some(u),
-                "max_active_timers" => l.max_active_timers = Some(u),
-                "event_queue_capacity" => l.event_queue_capacity = Some(u),
-                "max_concurrent_instances" => l.max_concurrent_instances = Some(u),
-                "max_instances" => l.max_instances = Some(u),
-                "max_tables" => l.max_tables = Some(u),
-                "max_memories" => l.max_memories = Some(u),
-                "min_timer_interval_ms" => l.min_timer_interval_ms = Some(n),
-                "init_fuel" => l.init_fuel = Some(n),
-                "initial_fuel" => l.initial_fuel = Some(n),
-                "dispose_fuel" => l.dispose_fuel = Some(n),
-                "epoch_deadline" => l.epoch_deadline = Some(n),
-                "max_event_hops" => {
-                    l.max_event_hops =
-                        Some(u8::try_from(n).map_err(|_| merr(s, "`max_event_hops` > 255"))?)
-                }
-                "max_table_elements" => {
-                    l.max_table_elements = Some(
-                        u32::try_from(n).map_err(|_| merr(s, "`max_table_elements` overflow"))?,
-                    )
-                }
-                o => return Err(merr(s, format!("unknown limits field `{o}`"))),
-            }
+            set_lim!(k.as_str(), n as usize, n;
+                u: [max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_subscriptions, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, event_queue_capacity, max_concurrent_instances, max_instances, max_tables, max_memories];
+                n: [min_timer_interval_ms, init_fuel, initial_fuel, dispose_fuel, epoch_deadline]);
         }
         Ok(l)
     }
@@ -211,17 +187,14 @@ mod native {
                 }
                 ("env", ConfigValue::Object(m)) => {
                     for (ek, ev) in m {
-                        p.env.insert(
-                            ek.clone(),
-                            need_str(s, "`wasi.env` values must be strings", ev)?.to_owned(),
-                        );
+                        let s = need_str(s, "`wasi.env` values must be strings", ev)?;
+                        p.env.insert(ek.clone(), s.to_owned());
                     }
                 }
                 ("args", ConfigValue::Array(items)) => {
                     for it in items {
-                        p.args.push(
-                            need_str(s, "`wasi.args` entries must be strings", it)?.to_owned(),
-                        );
+                        let s = need_str(s, "`wasi.args` entries must be strings", it)?;
+                        p.args.push(s.to_owned());
                     }
                 }
                 (o, _) => return Err(merr(s, format!("invalid wasi field `{o}`"))),
@@ -234,14 +207,10 @@ mod native {
         let ConfigValue::Object(entries) = unwrap_raw(val) else {
             return Err(merr(s, "`config_schema` must be object"));
         };
+        let is_true =
+            |v: Option<&ConfigValue>| matches!(v.map(unwrap_raw), Some(ConfigValue::Bool(true)));
         let (src, strict) = match entries.get("fields").map(unwrap_raw) {
-            Some(ConfigValue::Object(f)) => (
-                f,
-                matches!(
-                    entries.get("strict").map(unwrap_raw),
-                    Some(ConfigValue::Bool(true))
-                ),
-            ),
+            Some(ConfigValue::Object(f)) => (f, is_true(entries.get("strict"))),
             _ => (entries, false),
         };
         let ftype = |ty: &str| match ty.trim().to_ascii_lowercase().as_str() {
@@ -254,27 +223,28 @@ mod native {
             "any" => Ok(WasmConfigFieldType::Any),
             o => Err(merr(s, format!("unknown config_schema type `{o}`"))),
         };
-        let mut fields = HashMap::new();
-        for (fname, fspec) in src {
-            let fs = match unwrap_raw(fspec) {
-                ConfigValue::String(ty) => WasmConfigFieldSchema::optional(ftype(ty)?),
-                ConfigValue::Object(o) => {
-                    let ty = o
-                        .get("type")
-                        .and_then(|v| unwrap_raw(v).as_str())
-                        .ok_or_else(|| merr(s, format!("config_schema.{fname} needs `type`")))?;
-                    WasmConfigFieldSchema {
-                        field_type: ftype(ty)?,
-                        required: matches!(
-                            o.get("required").map(unwrap_raw),
-                            Some(ConfigValue::Bool(true))
-                        ),
+        let fields = src
+            .iter()
+            .map(|(fname, fspec)| {
+                let fs = match unwrap_raw(fspec) {
+                    ConfigValue::String(ty) => WasmConfigFieldSchema::optional(ftype(ty)?),
+                    ConfigValue::Object(o) => {
+                        let ty = o
+                            .get("type")
+                            .and_then(|v| unwrap_raw(v).as_str())
+                            .ok_or_else(|| {
+                                merr(s, format!("config_schema.{fname} needs `type`"))
+                            })?;
+                        WasmConfigFieldSchema {
+                            field_type: ftype(ty)?,
+                            required: is_true(o.get("required")),
+                        }
                     }
-                }
-                _ => return Err(merr(s, format!("invalid config_schema.{fname}"))),
-            };
-            fields.insert(fname.clone(), fs);
-        }
+                    _ => return Err(merr(s, format!("invalid config_schema.{fname}"))),
+                };
+                Ok((fname.clone(), fs))
+            })
+            .collect::<Result<HashMap<_, _>, CoreError>>()?;
         Ok(WasmConfigSchema { fields, strict })
     }
 
@@ -288,12 +258,12 @@ mod native {
                 .and_then(|v| unwrap_raw(v).as_str())
                 .ok_or_else(|| merr(s, format!("`signature.{k}` required")))
         };
+        let hx =
+            |k, a| decode_hex_bytes(gs(k, a)?).map_err(|e| merr(s, format!("signature.{k}: {e}")));
         Ok(WasmManifestSignature {
             algorithm: gs("algorithm", None)?.to_owned(),
-            public_key: decode_hex_bytes(gs("public_key", Some("publicKey"))?)
-                .map_err(|e| merr(s, format!("signature.public_key: {e}")))?,
-            signature: decode_hex_bytes(gs("signature", None)?)
-                .map_err(|e| merr(s, format!("signature.signature: {e}")))?,
+            public_key: hx("public_key", Some("publicKey"))?,
+            signature: hx("signature", None)?,
         })
     }
 
@@ -339,26 +309,7 @@ mod native {
                 format!("inline `{k}` cannot alter signed sidecar {p}"),
             )
         };
-        for (k, a, dst) in [
-            ("inject", None, &mut m.inject),
-            ("events", Some("allowed_events"), &mut m.allowed_events),
-            (
-                "allowed_outbound_hosts",
-                Some("allowedOutboundHosts"),
-                &mut m.allowed_outbound_hosts,
-            ),
-            ("allowed_env", Some("allowedEnv"), &mut m.allowed_env),
-            (
-                "allowed_kv_stores",
-                Some("allowedKvStores"),
-                &mut m.allowed_kv_stores,
-            ),
-            (
-                "allowed_variables",
-                Some("allowedVariables"),
-                &mut m.allowed_variables,
-            ),
-        ] {
+        let set = |k, a, dst: &mut HashSet<String>| -> Result<(), CoreError> {
             if let Some(v) = parse_str_set(&spec, k, field(decl, k, a))? {
                 if signed && v != *dst {
                     return Err(deny(k));
@@ -367,11 +318,30 @@ mod native {
                     *dst = v;
                 }
             }
-        }
+            Ok(())
+        };
+        set("inject", None, &mut m.inject)?;
+        set("events", Some("allowed_events"), &mut m.allowed_events)?;
+        set(
+            "allowed_outbound_hosts",
+            Some("allowedOutboundHosts"),
+            &mut m.allowed_outbound_hosts,
+        )?;
+        set("allowed_env", Some("allowedEnv"), &mut m.allowed_env)?;
+        set(
+            "allowed_kv_stores",
+            Some("allowedKvStores"),
+            &mut m.allowed_kv_stores,
+        )?;
+        set(
+            "allowed_variables",
+            Some("allowedVariables"),
+            &mut m.allowed_variables,
+        )?;
         macro_rules! opt {
-            ($k:expr, $a:expr, $dst:expr, $fill:expr, $parse:expr) => {
+            ($k:expr, $a:expr => $dst:expr; $fill:expr; $f:expr) => {
                 if let Some(raw) = field(decl, $k, $a) {
-                    let v = ($parse)(raw)?;
+                    let v = ($f)(raw)?;
                     if signed && $dst.as_ref() != Some(&v) && !($fill && $dst.is_none()) {
                         return Err(deny($k));
                     }
@@ -379,39 +349,14 @@ mod native {
                 }
             };
         }
-        opt!("fs_root", Some("fsRoot"), m.fs_root, false, |v| {
-            need_str(&spec, "`fs_root` must be string", v).map(str::to_owned)
-        });
-        opt!("profile", None, m.profile, false, |v| {
-            let p = need_str(&spec, "`profile` must be string", v)?;
-            WasmResourceProfile::parse(p).ok_or_else(|| merr(&spec, "invalid `profile`"))
-        });
-        opt!("limits", None, m.limits, false, |v| parse_limits(&spec, v));
-        opt!("wasi", None, m.wasi, false, |v| parse_wasi(&spec, v));
-        opt!(
-            "config_schema",
-            Some("configSchema"),
-            m.config_schema,
-            false,
-            |v| { parse_config_schema(&spec, v) }
-        );
-        opt!("signature", None, m.signature, false, |v| parse_sig(
-            &spec, v
-        ));
-        opt!(
-            "blake3",
-            Some("expected_blake3"),
-            m.expected_blake3,
-            true,
-            |v| { parse_hex(&spec, "blake3", v, parse_blake3_hex) }
-        );
-        opt!(
-            "sha256",
-            Some("expected_sha256"),
-            m.expected_sha256,
-            true,
-            |v| { parse_hex(&spec, "sha256", v, parse_sha256_hex) }
-        );
+        opt!("fs_root", Some("fsRoot") => m.fs_root; false; |v| need_str(&spec, "`fs_root` must be string", v).map(str::to_owned));
+        opt!("profile", None => m.profile; false; |v| WasmResourceProfile::parse(need_str(&spec, "`profile` must be string", v)?).ok_or_else(|| merr(&spec, "invalid `profile`")));
+        opt!("limits", None => m.limits; false; |v| parse_limits(&spec, v));
+        opt!("wasi", None => m.wasi; false; |v| parse_wasi(&spec, v));
+        opt!("config_schema", Some("configSchema") => m.config_schema; false; |v| parse_config_schema(&spec, v));
+        opt!("signature", None => m.signature; false; |v| parse_sig(&spec, v));
+        opt!("blake3", Some("expected_blake3") => m.expected_blake3; true; |v| parse_hex(&spec, "blake3", v, parse_blake3_hex));
+        opt!("sha256", Some("expected_sha256") => m.expected_sha256; true; |v| parse_hex(&spec, "sha256", v, parse_sha256_hex));
         if m.name.trim().is_empty() {
             m.name = logical;
         }
@@ -447,34 +392,35 @@ mod native {
         if depth > 32 || nodes.len() >= 2_048 {
             return Err(CoreError::custom("WASM config exceeds depth or node limit"));
         }
+        let push = |v, ns: &mut Vec<WasmConfigValue>| -> Result<u32, CoreError> {
+            let lv = lower_val(v, depth + 1, ns)?;
+            let idx = ns.len() as u32;
+            ns.push(lv);
+            Ok(idx)
+        };
         match unwrap_raw(val) {
             ConfigValue::Null => Ok(WasmConfigValue::Null),
             ConfigValue::Bool(b) => Ok(WasmConfigValue::Bool(*b)),
             ConfigValue::Int(i) => Ok(WasmConfigValue::Int(*i)),
             ConfigValue::Float(f) => Ok(WasmConfigValue::Float(*f)),
             ConfigValue::String(s) => Ok(WasmConfigValue::String(s.clone())),
-            ConfigValue::Array(items) => {
-                let mut idxs = Vec::with_capacity(items.len());
-                for it in items {
-                    let v = lower_val(it, depth + 1, nodes)?;
-                    idxs.push(nodes.len() as u32);
-                    nodes.push(v);
-                }
-                Ok(WasmConfigValue::Array(idxs))
-            }
-            ConfigValue::Object(entries) => {
-                let mut fields = Vec::with_capacity(entries.len());
-                for (k, v) in entries {
-                    let lv = lower_val(v, depth + 1, nodes)?;
-                    let node = nodes.len() as u32;
-                    nodes.push(lv);
-                    fields.push(WasmConfigField {
-                        key: k.clone(),
-                        node,
-                    });
-                }
-                Ok(WasmConfigValue::Object(fields))
-            }
+            ConfigValue::Array(items) => Ok(WasmConfigValue::Array(
+                items
+                    .iter()
+                    .map(|it| push(it, nodes))
+                    .collect::<Result<_, _>>()?,
+            )),
+            ConfigValue::Object(entries) => Ok(WasmConfigValue::Object(
+                entries
+                    .iter()
+                    .map(|(k, v)| {
+                        Ok(WasmConfigField {
+                            key: k.clone(),
+                            node: push(v, nodes)?,
+                        })
+                    })
+                    .collect::<Result<_, CoreError>>()?,
+            )),
             o => Err(CoreError::custom(format!(
                 "unsupported WASM config kind: {}",
                 o.kind()

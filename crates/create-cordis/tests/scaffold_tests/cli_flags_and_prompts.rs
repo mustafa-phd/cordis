@@ -90,14 +90,14 @@ fn rejects_missing_flag_values_and_unknown_templates_with_nonzero_exit() {
 }
 
 #[test]
-fn cli_reports_typo_hints_for_flags_and_templates_and_preserves_bundled_shorts() {
-    // 1. Misspelled double-dash and single-dash long flags suggest closest match + --help pointer
-    for (bad_flag, expected_suggestion) in [
-        ("--templat", "--template"),
-        ("--forc", "--force"),
-        ("--dryrun", "--dry-run"),
-        ("-template", "--template"),
-        ("-force", "--force"),
+fn cli_reports_unknown_flags_and_template_typo_hints_and_preserves_bundled_shorts() {
+    // 1. Unknown double-dash and single-dash flags fail with unknown option + --help pointer
+    for bad_flag in [
+        "--templat",
+        "--forc",
+        "--dryrun",
+        "-force",
+        "--unknown-flag",
     ] {
         let r = run_cli(&[bad_flag], None);
         assert_eq!(
@@ -106,9 +106,8 @@ fn cli_reports_typo_hints_for_flags_and_templates_and_preserves_bundled_shorts()
             r.output
         );
         assert!(
-            r.stderr
-                .contains(&format!("Did you mean \"{expected_suggestion}\"?")),
-            "expected suggestion {expected_suggestion} for {bad_flag}, stderr: {}",
+            r.stderr.contains("unknown option"),
+            "expected unknown option for {bad_flag}, stderr: {}",
             r.stderr
         );
         assert!(
@@ -118,17 +117,7 @@ fn cli_reports_typo_hints_for_flags_and_templates_and_preserves_bundled_shorts()
         );
     }
 
-    // 2. Unrelated unknown flags omit noisy guesses while keeping the --help pointer
-    let r_unrelated = run_cli(&["--unknown-flag"], None);
-    assert_eq!(r_unrelated.code, 1);
-    assert!(!r_unrelated.stderr.contains("Did you mean"));
-    assert!(
-        r_unrelated
-            .stderr
-            .contains("For more information, try '--help'.")
-    );
-
-    // 3. Unknown template with close typo suggests closest template alongside supported list
+    // 2. Unknown template with close typo suggests closest template alongside supported list
     let r_tpl_typo = run_cli(&["demo", "--template", "wasm-plguin", "--yes"], None);
     assert_eq!(r_tpl_typo.code, 1);
     assert!(

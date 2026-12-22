@@ -1,837 +1,322 @@
-mod client_js;
-mod guard;
-
-use std::collections::VecDeque;
-use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use cordis_core::integrity::blake3_hash;
+use cordis_core::encode_hex_lower;
+use cordis_core::integrity::{Blake3Hash, blake3_hash};
+use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
+use cordis_server::sse::SseEvent;
 use futures_util::stream;
-use ntex::http::StatusCode;
 use ntex::util::Bytes;
 use ntex::web;
-use tokio::sync::broadcast;
+use sonic_rs::JsonContainerTrait;
+use tokio::sync::broadcast::error::RecvError;
+use url::{Host, Url};
 
-use crate::protocol::{
-    HmrErrorEnvelope, HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE,
-    ReloadEvent, SSE_CONTENT_TYPE, decode_postcard, encode_postcard, encode_postcard_frame,
-};
-use crate::watcher::{SharedHmrEvent, WasmHmr};
-
-pub use client_js::JS_CONTENT_TYPE;
-
-#[doc(hidden)]
-pub use client_js::HMR_CLIENT_JS;
-#[doc(hidden)]
-pub use guard::{
-    HmrCookieError, MAX_COOKIE_HEADER_BYTES, MAX_COOKIE_PAIRS, format_hmr_session_cookie,
-    generate_ephemeral_token, is_allowed_sec_fetch_site, is_loopback_authority,
-    is_valid_loopback_origin, is_valid_loopback_referer, scan_cookie_header_for_name,
-};
-use guard::{
-    has_valid_bearer_token, has_valid_loopback_host, has_valid_origin,
-    has_valid_postcard_content_type, has_valid_read_sec_fetch_site, has_valid_referer,
-    has_valid_sec_fetch_site, has_valid_session_cookie, validated_loopback_origin,
+use crate::watcher::{WasmHmr, now_ms};
+use crate::{
+    HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE, ReloadEvent,
+    SSE_CONTENT_TYPE, decode_postcard, encode_postcard,
 };
 
-/// Route path for triggering manual or supervisor-driven `.wasm` hot reloads.
 pub const HMR_RELOAD_ROUTE: &str = "/hmr/reload";
-
-/// Route path for querying HMR status and reload counters.
-pub const HMR_STATUS_ROUTE: &str = "/hmr/status";
-
-/// Route path for streaming live HMR events (`text/event-stream` SSE or length-prefixed `application/x-postcard`).
 pub const HMR_EVENTS_ROUTE: &str = "/hmr/events";
-
-/// Route path for serving the self-contained browser HMR client and Shadow DOM error overlay.
 pub const HMR_CLIENT_ROUTE: &str = "/hmr/client.js";
-
-/// Cookie name used for the `HttpOnly`, `SameSite=Strict`, `Path=/hmr/events` browser SSE session cookie.
 pub const HMR_SESSION_COOKIE_NAME: &str = "cordis_hmr_session";
+pub const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
 
-const MAX_ACCEPT_HEADER_BYTES: usize = 512;
-const MAX_LAST_EVENT_ID_BYTES: usize = 128;
-const MAX_QUERY_STRING_BYTES: usize = 2048;
-const MAX_QUERY_PAIRS: usize = 64;
-
-/// Returns a loopback-only (`127.0.0.1`) [`SocketAddr`] for binding the HMR control server.
 pub const fn loopback_bind_addr(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventWireFormat {
-    Sse,
-    Postcard,
-}
-
-/// Optional loopback-only `ntex` control and event-stream endpoint for [`WasmHmr`].
-///
-/// Every request is guarded before route dispatch:
-/// - `Host` must be a loopback authority (`127.0.0.1`, `localhost`, or `[::1]`, with optional port).
-/// - `Sec-Fetch-Site` (when present) must be `same-origin` or `none`, except `GET /hmr/client.js`
-///   and `GET /hmr/events` which also permit `same-site` when `Origin` or `Referer` confirms a
-///   validated loopback origin.
-/// - `Origin` and `Referer` (when present) must be `http`/`https` loopback origins.
-/// - `GET /hmr/client.js` serves the browser HMR client and issues a `SameSite=Strict`,
-///   `HttpOnly`, `Path=/hmr/events` session cookie containing the ephemeral HMR token.
-/// - `GET /hmr/events` with `Accept: text/event-stream` accepts either `Authorization: Bearer`
-///   or the `SameSite=Strict` session cookie (verified in constant time via BLAKE3), and echoes
-///   `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true`, and `Vary: Origin`
-///   when a validated loopback `Origin` header is present.
-/// - `POST /hmr/reload`, `GET /hmr/status`, and non-SSE `GET /hmr/events` strictly require
-///   `Authorization: Bearer <token>` (cookie-only requests are rejected with HTTP 401).
-/// - `POST /hmr/reload` unconditionally requires `Content-Type: application/x-postcard`.
-///
-/// Wire formats:
-/// - `POST /hmr/reload` & `GET /hmr/status`: `application/x-postcard` binary framing (zero JSON).
-/// - `GET /hmr/client.js`: `application/javascript; charset=utf-8` with `Cache-Control: no-store`.
-/// - `GET /hmr/events`: negotiates `text/event-stream` (SSE with JSON payload) when `Accept`
-///   contains `text/event-stream`, or length-prefixed `application/x-postcard` binary frames otherwise.
 #[derive(Clone)]
 pub struct HmrHttpControl {
     hmr: WasmHmr,
     auth_token: Arc<str>,
-    auth_token_digest: [u8; 32],
+    auth_digest: Blake3Hash,
 }
 
 impl HmrHttpControl {
-    /// Creates a new [`HmrHttpControl`] backed by `hmr` with a fresh cryptographically random
-    /// 32-byte ephemeral bearer token (64 lowercase hexadecimal characters).
     pub fn new(hmr: WasmHmr) -> Self {
-        let token = generate_ephemeral_token();
-        Self::with_token(hmr, token)
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("OS CSPRNG failed");
+        Self::with_token(hmr, encode_hex_lower(&bytes))
     }
 
-    /// Creates a new [`HmrHttpControl`] backed by `hmr` using an explicit bearer `token`.
-    ///
-    /// Intended for supervisors and integration tests that configure deterministic credentials.
     pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
         let token = token.into();
-        let auth_token_digest = *blake3_hash(token.as_bytes()).as_bytes();
+        let auth_digest = blake3_hash(token.as_bytes());
         Self {
             hmr,
             auth_token: Arc::from(token),
-            auth_token_digest,
+            auth_digest,
         }
     }
 
-    /// Returns the bearer token required in `Authorization: Bearer <token>` requests.
     pub fn auth_token(&self) -> &str {
         &self.auth_token
     }
 
-    /// Returns a reference to the underlying [`WasmHmr`] manager.
-    pub fn hmr(&self) -> &WasmHmr {
-        &self.hmr
-    }
-
-    /// Handles a single `ntex` HTTP request for `/hmr/client.js`, `/hmr/reload`, `/hmr/status`,
-    /// or `/hmr/events`.
     pub async fn handle_ntex_request(
         &self,
         req: &web::HttpRequest,
         body: Bytes,
     ) -> web::HttpResponse {
-        if let Err(rejected) = validate_loopback_guard(req) {
-            return rejected;
+        if !is_valid_loopback_request(req) {
+            return web::HttpResponse::Forbidden().body("forbidden");
         }
-
         match (req.method().as_str(), req.path()) {
-            ("GET", HMR_CLIENT_ROUTE) => self.handle_client_js(),
-            ("HEAD", HMR_CLIENT_ROUTE) => self.handle_client_js_head(req),
-            ("GET", HMR_EVENTS_ROUTE) => {
-                let format = negotiate_wire_format(req);
-                let authorized = match format {
-                    EventWireFormat::Sse => {
-                        self.has_valid_bearer(req) || self.has_valid_cookie(req)
-                    }
-                    EventWireFormat::Postcard => self.has_valid_bearer(req),
-                };
-                if !authorized {
-                    return unauthorized_response();
-                }
-                self.handle_events(req, format)
+            ("GET" | "HEAD", HMR_CLIENT_ROUTE) => {
+                self.handle_client_js(req, req.method() == "HEAD")
             }
-            ("POST", HMR_RELOAD_ROUTE) => {
-                if !self.has_valid_bearer(req) {
-                    return unauthorized_response();
-                }
+            ("GET", HMR_EVENTS_ROUTE) if self.has_bearer(req) || self.has_cookie(req) => {
+                self.handle_events(req)
+            }
+            ("POST", HMR_RELOAD_ROUTE) if self.has_bearer(req) => {
                 self.handle_reload(req, body).await
             }
-            ("GET", HMR_STATUS_ROUTE) => {
-                if !self.has_valid_bearer(req) {
-                    return unauthorized_response();
-                }
-                self.handle_status()
-            }
-            _ => {
-                if !self.has_valid_bearer(req) {
-                    return unauthorized_response();
-                }
-                postcard_response(
-                    StatusCode::NOT_FOUND,
-                    &HmrErrorEnvelope::new("not_found", "unknown HMR control route"),
-                )
-            }
+            _ if !self.has_bearer(req) => web::HttpResponse::Unauthorized().body("unauthorized"),
+            _ => web::HttpResponse::NotFound().body("not found"),
         }
     }
 
-    fn has_valid_bearer(&self, req: &web::HttpRequest) -> bool {
-        has_valid_bearer_token(req, &self.auth_token, &self.auth_token_digest)
+    fn verify(&self, tok: &str) -> bool {
+        !self.auth_token.is_empty()
+            && !tok.is_empty()
+            && self.auth_digest == blake3_hash(tok.as_bytes())
     }
 
-    fn has_valid_cookie(&self, req: &web::HttpRequest) -> bool {
-        has_valid_session_cookie(req, &self.auth_token, &self.auth_token_digest)
+    fn has_bearer(&self, req: &web::HttpRequest) -> bool {
+        single_hdr(req, "authorization", 4096).is_some_and(|raw| {
+            let s = raw.trim();
+            s.len() >= 7
+                && s.is_char_boundary(7)
+                && s[..7].eq_ignore_ascii_case("bearer ")
+                && self.verify(&s[7..])
+        })
     }
 
-    fn handle_client_js(&self) -> web::HttpResponse {
+    fn has_cookie(&self, req: &web::HttpRequest) -> bool {
+        let (mut bytes, mut pairs) = (0usize, 0usize);
+        for v in req.headers().get_all("cookie") {
+            bytes += v.as_bytes().len();
+            let Some(raw) = (bytes <= 4096).then(|| v.to_str().ok()).flatten() else {
+                return false;
+            };
+            for (k, val) in raw.split(';').filter_map(|s| s.split_once('=')) {
+                pairs += 1;
+                if pairs > 64 {
+                    return false;
+                }
+                if k.trim() == HMR_SESSION_COOKIE_NAME {
+                    return self.verify(val.trim().trim_matches('"'));
+                }
+            }
+        }
+        false
+    }
+
+    fn handle_client_js(&self, req: &web::HttpRequest, head: bool) -> web::HttpResponse {
         if self.auth_token.is_empty() {
-            return unauthorized_response();
+            return web::HttpResponse::Unauthorized().body("unauthorized");
         }
-        let Ok(set_cookie) = format_hmr_session_cookie(&self.auth_token) else {
-            return postcard_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &HmrErrorEnvelope::new(
-                    "invalid_session_cookie",
-                    "HMR auth token cannot be encoded as an RFC 6265 cookie",
-                ),
-            );
+        let opts = CookieOptions::new()
+            .with_path(HMR_EVENTS_ROUTE)
+            .with_same_site(SameSite::Strict);
+        let Ok(cookie) = format_set_cookie(HMR_SESSION_COOKIE_NAME, &self.auth_token, &opts) else {
+            return web::HttpResponse::InternalServerError().body("invalid cookie");
         };
-
-        web::HttpResponse::Ok()
-            .set_header("content-type", JS_CONTENT_TYPE)
-            .set_header("cache-control", "no-store")
-            .set_header("set-cookie", set_cookie)
+        let mut r = if head {
+            web::HttpResponse::NoContent()
+        } else {
+            web::HttpResponse::Ok()
+        };
+        r.set_header("cache-control", "no-store")
+            .set_header("set-cookie", cookie);
+        if head {
+            apply_cors(&mut r, req);
+            return r.build();
+        }
+        r.set_header("content-type", JS_CONTENT_TYPE)
             .body(HMR_CLIENT_JS)
     }
 
-    fn handle_client_js_head(&self, req: &web::HttpRequest) -> web::HttpResponse {
-        if self.auth_token.is_empty() {
-            return unauthorized_response();
-        }
-        let Ok(set_cookie) = format_hmr_session_cookie(&self.auth_token) else {
-            return postcard_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &HmrErrorEnvelope::new(
-                    "invalid_session_cookie",
-                    "HMR auth token cannot be encoded as an RFC 6265 cookie",
-                ),
-            );
-        };
-
-        let mut resp = web::HttpResponse::NoContent();
-        resp.set_header("cache-control", "no-store")
-            .set_header("set-cookie", set_cookie);
-        if let Some(origin) = validated_loopback_origin(req) {
-            resp.set_header("access-control-allow-origin", origin)
-                .set_header("access-control-allow-credentials", "true")
-                .set_header("vary", "Origin");
-        }
-        resp.build()
-    }
-
     async fn handle_reload(&self, req: &web::HttpRequest, body: Bytes) -> web::HttpResponse {
-        if !has_valid_postcard_content_type(req) {
-            return postcard_response(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                &HmrErrorEnvelope::new(
-                    "unsupported_media_type",
-                    "HMR control endpoint requires application/x-postcard",
-                ),
-            );
+        let ct_ok = single_hdr(req, "content-type", 256)
+            .and_then(|r| r.split(';').next())
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case(POSTCARD_CONTENT_TYPE));
+        if !ct_ok {
+            return web::HttpResponse::UnsupportedMediaType()
+                .body("requires application/x-postcard");
         }
-
-        let reload_req = if body.is_empty() {
+        let parsed = if body.is_empty() {
             HmrReloadRequest::default()
         } else {
             match decode_postcard::<HmrReloadRequest>(&body) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    return postcard_response(
-                        StatusCode::BAD_REQUEST,
-                        &HmrErrorEnvelope::new("invalid_postcard", err.to_string()),
-                    );
-                }
+                Ok(v) => v,
+                Err(e) => return web::HttpResponse::BadRequest().body(e.to_string()),
             }
         };
-
-        let results = self.hmr.reload_paths(&reload_req.paths).await;
-        postcard_response(StatusCode::OK, &HmrReloadResponse { results })
+        let results = self.hmr.reload_paths(&parsed.paths).await;
+        web::HttpResponse::Ok()
+            .set_header("content-type", POSTCARD_CONTENT_TYPE)
+            .body(encode_postcard(&HmrReloadResponse { results }).unwrap_or_default())
     }
 
-    fn handle_status(&self) -> web::HttpResponse {
-        let status = self.hmr.status();
-        postcard_response(StatusCode::OK, &status)
-    }
-
-    fn handle_events(&self, req: &web::HttpRequest, format: EventWireFormat) -> web::HttpResponse {
-        let parsed_last_id = parse_last_event_id(req);
-        let last_event_epoch = parsed_last_id.as_ref().and_then(|p| p.epoch.as_deref());
-        let last_event_seq = parsed_last_id.as_ref().map(|p| p.seq);
-        let server_epoch: Arc<str> = Arc::from(self.hmr.server_epoch());
-
-        let sub = self
-            .hmr
-            .subscribe_shared_with_replay(last_event_epoch, last_event_seq);
-        let missed = sub.missed;
-        let needs_full_reload = sub.needs_full_reload;
-        let latest_seq = sub.latest_seq;
-        let active_errors = sub.active_errors;
-        let rx = sub.rx;
-
-        enum InitialEvent {
-            Owned(HmrEventEnvelope),
-            Shared(Arc<SharedHmrEvent>),
-        }
-
-        let mut initial = VecDeque::with_capacity(missed.len() + active_errors.len() + 2);
-        initial.push_back(InitialEvent::Owned(HmrEventEnvelope {
-            seq: latest_seq,
-            timestamp_ms: now_epoch_ms(),
-            event: ReloadEvent::Connected {
-                latest_seq,
-                server_epoch: server_epoch.to_string(),
-            },
-        }));
-        if needs_full_reload {
-            let reason = if let Some(epoch) = last_event_epoch
-                && epoch != server_epoch.as_ref()
-            {
-                format!(
-                    "server epoch changed (client={epoch}, current={})",
-                    server_epoch.as_ref()
-                )
-            } else {
-                format!(
-                    "requested Last-Event-ID {} is out of range or was evicted from the bounded replay buffer (latest_seq={latest_seq})",
-                    last_event_seq.unwrap_or(0)
-                )
+    fn handle_events(&self, req: &web::HttpRequest) -> web::HttpResponse {
+        let (rx, seq) = (self.hmr.subscribe(), self.hmr.latest_seq());
+        let body = stream::unfold((true, rx, seq), |(first, mut rx, mut s)| async move {
+            let mk = |seq, event| HmrEventEnvelope {
+                seq,
+                timestamp_ms: now_ms(),
+                event,
             };
-            initial.push_back(InitialEvent::Owned(HmrEventEnvelope {
-                seq: latest_seq,
-                timestamp_ms: now_epoch_ms(),
-                event: ReloadEvent::FullReload { reason },
-            }));
-        } else if last_event_seq.is_none() {
-            for (path, error) in active_errors {
-                initial.push_back(InitialEvent::Owned(HmrEventEnvelope {
-                    seq: latest_seq,
-                    timestamp_ms: now_epoch_ms(),
-                    event: ReloadEvent::Failed { path, error },
-                }));
-            }
-        } else {
-            for shared in missed {
-                initial.push_back(InitialEvent::Shared(shared));
-            }
-        }
-
-        struct StreamState {
-            format: EventWireFormat,
-            server_epoch: Arc<str>,
-            initial: VecDeque<InitialEvent>,
-            rx: broadcast::Receiver<Arc<SharedHmrEvent>>,
-            last_seq: u64,
-        }
-
-        let state = StreamState {
-            format,
-            server_epoch,
-            initial,
-            rx,
-            last_seq: latest_seq,
-        };
-
-        let body_stream = stream::unfold(state, |mut st| async move {
-            if let Some(item) = st.initial.pop_front() {
-                let bytes = match item {
-                    InitialEvent::Owned(env) => {
-                        encode_event_chunk_with_epoch(st.format, &st.server_epoch, &env)
+            let env = if first {
+                mk(s, ReloadEvent::Connected { latest_seq: s })
+            } else {
+                match rx.recv().await {
+                    Ok(env) => {
+                        s = env.seq;
+                        env
                     }
-                    InitialEvent::Shared(shared) => encode_shared_event_chunk(st.format, &shared),
-                };
-                return Some((Ok::<Bytes, std::io::Error>(bytes), st));
-            }
-            match st.rx.recv().await {
-                Ok(shared) => {
-                    st.last_seq = shared.envelope().seq;
-                    let bytes = encode_shared_event_chunk(st.format, &shared);
-                    Some((Ok::<Bytes, std::io::Error>(bytes), st))
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    let env = HmrEventEnvelope {
-                        seq: st.last_seq,
-                        timestamp_ms: now_epoch_ms(),
-                        event: ReloadEvent::FullReload {
-                            reason: format!("event stream lagged behind by {skipped} message(s)"),
+                    Err(RecvError::Lagged(n)) => mk(
+                        s,
+                        ReloadEvent::FullReload {
+                            reason: format!("lagged {n}"),
                         },
-                    };
-                    let bytes = encode_event_chunk_with_epoch(st.format, &st.server_epoch, &env);
-                    Some((Ok::<Bytes, std::io::Error>(bytes), st))
+                    ),
+                    Err(RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Closed) => None,
-            }
+            };
+            Some((
+                Ok::<Bytes, std::io::Error>(encode_sse(&env)),
+                (false, rx, s),
+            ))
         });
-
-        let content_type = match format {
-            EventWireFormat::Sse => SSE_CONTENT_TYPE,
-            EventWireFormat::Postcard => POSTCARD_CONTENT_TYPE,
-        };
-
         let mut resp = web::HttpResponse::Ok();
-        resp.set_header("content-type", content_type)
+        resp.set_header("content-type", SSE_CONTENT_TYPE)
             .set_header("cache-control", "no-cache");
-        if let Some(origin) = validated_loopback_origin(req) {
-            resp.set_header("access-control-allow-origin", origin)
-                .set_header("access-control-allow-credentials", "true")
-                .set_header("vary", "Origin");
-        }
-        resp.streaming(Box::pin(body_stream))
+        apply_cors(&mut resp, req);
+        resp.streaming(Box::pin(body))
     }
 
-    /// Mounts `/hmr/client.js` (`GET`, `HEAD`), `/hmr/reload` (`POST`), `/hmr/status` (`GET`),
-    /// and `/hmr/events` (`GET`) onto an `ntex` [`web::ServiceConfig`].
     pub fn configure_ntex(self, cfg: &mut web::ServiceConfig) {
-        let client_ctrl = self.clone();
-        cfg.route(
-            HMR_CLIENT_ROUTE,
-            web::get().to(move |req: web::HttpRequest| {
-                let ctrl = client_ctrl.clone();
-                async move { ctrl.handle_ntex_request(&req, Bytes::new()).await }
-            }),
-        );
-        let client_head_ctrl = self.clone();
-        cfg.route(
-            HMR_CLIENT_ROUTE,
-            web::head().to(move |req: web::HttpRequest| {
-                let ctrl = client_head_ctrl.clone();
-                async move { ctrl.handle_ntex_request(&req, Bytes::new()).await }
-            }),
-        );
-        let reload_ctrl = self.clone();
-        cfg.route(
-            HMR_RELOAD_ROUTE,
-            web::post().to(move |req: web::HttpRequest, body: Bytes| {
-                let ctrl = reload_ctrl.clone();
-                async move { ctrl.handle_ntex_request(&req, body).await }
-            }),
-        );
-        let status_ctrl = self.clone();
-        cfg.route(
-            HMR_STATUS_ROUTE,
-            web::get().to(move |req: web::HttpRequest| {
-                let ctrl = status_ctrl.clone();
-                async move { ctrl.handle_ntex_request(&req, Bytes::new()).await }
-            }),
-        );
-        let events_ctrl = self;
-        cfg.route(
-            HMR_EVENTS_ROUTE,
-            web::get().to(move |req: web::HttpRequest| {
-                let ctrl = events_ctrl.clone();
-                async move { ctrl.handle_ntex_request(&req, Bytes::new()).await }
-            }),
-        );
-    }
-
-    /// Binds an `ntex` HTTP server strictly on loopback (`127.0.0.1:<port>`) so external hosts
-    /// cannot trigger plugin reloads or subscribe to HMR events.
-    pub fn bind_loopback(self, port: u16) -> std::io::Result<ntex::server::Server> {
-        let addr = loopback_bind_addr(port);
-        let server = web::HttpServer::new(async move |_| {
-            let ctrl = self.clone();
-            web::App::new().configure(move |cfg| ctrl.configure_ntex(cfg))
-        })
-        .bind(addr, ntex::SharedCfg::new("cordis-hmr"))?
-        .run();
-        Ok(server)
+        for (path, route) in [
+            (HMR_CLIENT_ROUTE, web::get()),
+            (HMR_CLIENT_ROUTE, web::head()),
+            (HMR_EVENTS_ROUTE, web::get()),
+            (HMR_RELOAD_ROUTE, web::post()),
+        ] {
+            let c = self.clone();
+            cfg.route(
+                path,
+                route.to(move |req: web::HttpRequest, body: Bytes| {
+                    let c = c.clone();
+                    async move { c.handle_ntex_request(&req, body).await }
+                }),
+            );
+        }
     }
 }
 
-fn validate_loopback_guard(req: &web::HttpRequest) -> Result<(), web::HttpResponse> {
-    if !has_valid_loopback_host(req) {
-        return Err(postcard_response(
-            StatusCode::FORBIDDEN,
-            &HmrErrorEnvelope::new(
-                "forbidden_host",
-                "HMR control endpoint requires a loopback Host header (127.0.0.1, localhost, or [::1])",
-            ),
-        ));
+fn apply_cors(resp: &mut web::HttpResponseBuilder, req: &web::HttpRequest) {
+    if let Some(o) = single_hdr(req, "origin", 128)
+        .map(str::trim)
+        .filter(|o| is_loopback(o, false))
+    {
+        resp.set_header("access-control-allow-origin", o)
+            .set_header("access-control-allow-credentials", "true")
+            .set_header("vary", "Origin");
     }
+}
 
-    let allow_loopback_same_site = matches!(
+fn is_valid_loopback_request(req: &web::HttpRequest) -> bool {
+    if !single_hdr(req, "host", 128).is_some_and(|h| {
+        let h = h.trim();
+        !h.is_empty()
+            && !h.contains(['/', '?', '#', '@', '\\'])
+            && is_loopback(&format!("http://{h}"), false)
+    }) {
+        return false;
+    }
+    let allow_ss = matches!(
         (req.method().as_str(), req.path()),
         ("GET" | "HEAD", HMR_CLIENT_ROUTE) | ("GET", HMR_EVENTS_ROUTE)
     );
-    let valid_fetch_site = if allow_loopback_same_site {
-        has_valid_read_sec_fetch_site(req)
-    } else {
-        has_valid_sec_fetch_site(req)
-    };
-
-    if !valid_fetch_site || !has_valid_origin(req) || !has_valid_referer(req) {
-        return Err(postcard_response(
-            StatusCode::FORBIDDEN,
-            &HmrErrorEnvelope::new(
-                "forbidden_origin",
-                "HMR control endpoint rejected cross-origin or untrusted fetch metadata",
-            ),
-        ));
+    let mut saw_ss = false;
+    for v in req.headers().get_all("sec-fetch-site") {
+        let Some(t) = (v.as_bytes().len() <= 32)
+            .then(|| v.to_str().ok())
+            .flatten()
+        else {
+            return false;
+        };
+        match t.trim().to_ascii_lowercase().as_str() {
+            "same-origin" | "none" => {}
+            "same-site" if allow_ss => saw_ss = true,
+            _ => return false,
+        }
     }
-
-    Ok(())
+    let hdr_ok = [("origin", 128, false), ("referer", 2048, true)]
+        .into_iter()
+        .all(|(n, max, ap)| {
+            req.headers().get_all(n).all(|v| {
+                v.as_bytes().len() <= max && v.to_str().is_ok_and(|s| is_loopback(s.trim(), ap))
+            })
+        });
+    hdr_ok
+        && (!saw_ss
+            || req.headers().contains_key("origin")
+            || req.headers().contains_key("referer"))
 }
 
-fn unauthorized_response() -> web::HttpResponse {
-    postcard_response(
-        StatusCode::UNAUTHORIZED,
-        &HmrErrorEnvelope::new("unauthorized", "missing or invalid bearer token"),
-    )
-}
-
-fn negotiate_wire_format(req: &web::HttpRequest) -> EventWireFormat {
-    let Some(header) = req.headers().get("accept") else {
-        return EventWireFormat::Postcard;
+fn is_loopback(raw: &str, allow_path: bool) -> bool {
+    let Some(url) = (!raw.contains('\\'))
+        .then(|| Url::parse(raw).ok())
+        .flatten()
+    else {
+        return false;
     };
-    if header.as_bytes().len() > MAX_ACCEPT_HEADER_BYTES {
-        return EventWireFormat::Postcard;
-    }
-    let Ok(accept) = header.to_str() else {
-        return EventWireFormat::Postcard;
-    };
-    if accept
-        .split(',')
-        .map(|part| part.split(';').next().unwrap_or("").trim())
-        .any(|media| media.eq_ignore_ascii_case(SSE_CONTENT_TYPE))
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port() == Some(0)
     {
-        EventWireFormat::Sse
-    } else {
-        EventWireFormat::Postcard
+        return false;
     }
-}
-
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedLastEventId {
-    pub epoch: Option<String>,
-    pub seq: u64,
-}
-
-#[doc(hidden)]
-pub fn parse_last_event_id_str(raw: &str) -> Option<ParsedLastEventId> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_LAST_EVENT_ID_BYTES {
-        return None;
-    }
-    if let Some((epoch, seq_str)) = trimmed.split_once(':') {
-        if epoch.is_empty()
-            || epoch
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        {
-            return None;
-        }
-        let seq = seq_str.parse::<u64>().ok()?;
-        Some(ParsedLastEventId {
-            epoch: Some(epoch.to_owned()),
-            seq,
-        })
-    } else {
-        let seq = trimmed.parse::<u64>().ok()?;
-        Some(ParsedLastEventId { epoch: None, seq })
-    }
-}
-
-#[doc(hidden)]
-pub fn parse_last_event_id_query(query: &str) -> Option<ParsedLastEventId> {
-    if query.is_empty() || query.len() > MAX_QUERY_STRING_BYTES {
-        return None;
-    }
-    let mut pair_count = 0usize;
-    for segment in query.split('&') {
-        pair_count = pair_count.saturating_add(1);
-        if pair_count > MAX_QUERY_PAIRS {
-            return None;
-        }
-        let Some((key, raw_val)) = segment.split_once('=') else {
-            continue;
-        };
-        if key == "last_event_id" {
-            let decoded = percent_decode_bounded(raw_val, MAX_LAST_EVENT_ID_BYTES)?;
-            return parse_last_event_id_str(&decoded);
-        }
-    }
-    None
-}
-
-fn percent_decode_bounded(input: &str, max_bytes: usize) -> Option<String> {
-    if input.len() > max_bytes.saturating_mul(3) {
-        return None;
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let decoded_byte = if bytes[i] == b'%' {
-            let hi = hex_nibble(*bytes.get(i + 1)?)?;
-            let lo = hex_nibble(*bytes.get(i + 2)?)?;
-            i += 3;
-            (hi << 4) | lo
-        } else {
-            let b = bytes[i];
-            i += 1;
-            b
-        };
-        if out.len() >= max_bytes {
-            return None;
-        }
-        out.push(decoded_byte);
-    }
-    String::from_utf8(out).ok()
-}
-
-#[inline]
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_last_event_id(req: &web::HttpRequest) -> Option<ParsedLastEventId> {
-    if let Some(header_val) = req.headers().get("last-event-id") {
-        let raw = header_val.to_str().ok()?;
-        if !raw.trim().is_empty() {
-            return parse_last_event_id_str(raw);
-        }
-    }
-    parse_last_event_id_query(req.query_string())
-}
-
-#[doc(hidden)]
-pub fn encode_shared_event_chunk(format: EventWireFormat, shared: &SharedHmrEvent) -> Bytes {
-    match format {
-        EventWireFormat::Sse => {
-            let epoch = shared.server_epoch();
-            shared.sse_frame(|env| encode_sse_chunk_with_epoch(env, epoch))
-        }
-        EventWireFormat::Postcard => shared.postcard_frame(encode_postcard_chunk),
-    }
-}
-
-#[doc(hidden)]
-pub fn encode_event_chunk(format: EventWireFormat, env: &HmrEventEnvelope) -> Bytes {
-    match format {
-        EventWireFormat::Sse => encode_sse_chunk_with_epoch(env, None),
-        EventWireFormat::Postcard => encode_postcard_chunk(env),
-    }
-}
-
-fn encode_event_chunk_with_epoch(
-    format: EventWireFormat,
-    server_epoch: &str,
-    env: &HmrEventEnvelope,
-) -> Bytes {
-    match format {
-        EventWireFormat::Sse => encode_sse_chunk_with_epoch(env, Some(server_epoch)),
-        EventWireFormat::Postcard => encode_postcard_chunk(env),
-    }
-}
-
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SseFormatError {
-    InvalidEventName,
-    InvalidEventId,
-}
-
-/// Formats a single Server-Sent Event frame in a single pass with zero regular expressions.
-///
-/// Rejects `\r` and `\n` in `event`, rejects `\r`, `\n`, and `\0` in `id`, splits `data`
-/// on `\r\n`, `\r`, and `\n` into `data:` lines, and terminates the frame with a blank line.
-#[doc(hidden)]
-pub fn format_sse_event(id: &str, event: &str, data: &str) -> Result<Vec<u8>, SseFormatError> {
-    let id_bytes = id.as_bytes();
-    if id_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | b'\0')) {
-        return Err(SseFormatError::InvalidEventId);
-    }
-    let event_bytes = event.as_bytes();
-    if event_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n')) {
-        return Err(SseFormatError::InvalidEventName);
-    }
-
-    let data_bytes = data.as_bytes();
-    let mut out = Vec::with_capacity(id_bytes.len() + event_bytes.len() + data_bytes.len() + 32);
-    out.extend_from_slice(b"id: ");
-    out.extend_from_slice(id_bytes);
-    out.push(b'\n');
-
-    out.extend_from_slice(b"event: ");
-    out.extend_from_slice(event_bytes);
-    out.push(b'\n');
-
-    let mut i = 0usize;
-    let mut line_start = 0usize;
-    while i < data_bytes.len() {
-        let b = data_bytes[i];
-        if b == b'\r' || b == b'\n' {
-            out.extend_from_slice(b"data: ");
-            out.extend_from_slice(&data_bytes[line_start..i]);
-            out.push(b'\n');
-            if b == b'\r' && data_bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            line_start = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.extend_from_slice(b"data: ");
-    out.extend_from_slice(&data_bytes[line_start..]);
-    out.push(b'\n');
-    out.push(b'\n');
-    Ok(out)
-}
-
-fn encode_sse_chunk_with_epoch(env: &HmrEventEnvelope, server_epoch: Option<&str>) -> Bytes {
-    let json = format_envelope_json(env);
-    let id = match server_epoch {
-        Some(epoch) if !epoch.is_empty() => format!("{epoch}:{}", env.seq),
-        _ => env.seq.to_string(),
+    let after = raw.get(url.scheme().len() + 3..).unwrap_or("");
+    let ok = match url.host() {
+        Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(Ipv4Addr::LOCALHOST)) => after.starts_with("127.0.0.1"),
+        Some(Host::Ipv6(Ipv6Addr::LOCALHOST)) => after.starts_with("[::1]"),
+        _ => false,
     };
-    let event_type = env.event.event_type();
-    let frame = format_sse_event(&id, event_type, &json).unwrap_or_default();
-    Bytes::from(frame)
+    ok && (allow_path
+        || (url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && !raw.ends_with(['/', ':', '?', '#'])))
 }
 
-fn encode_postcard_chunk(env: &HmrEventEnvelope) -> Bytes {
-    Bytes::from(encode_postcard_frame(env).unwrap_or_default())
+fn single_hdr<'a>(req: &'a web::HttpRequest, name: &str, max: usize) -> Option<&'a str> {
+    let mut it = req.headers().get_all(name);
+    let v = it.next()?;
+    (it.next().is_none() && v.as_bytes().len() <= max)
+        .then(|| v.to_str().ok())
+        .flatten()
+}
+
+fn encode_sse(env: &HmrEventEnvelope) -> Bytes {
+    let val = sonic_rs::to_value(&env.event).unwrap_or_default();
+    let ev = val
+        .as_object()
+        .and_then(|o| o.iter().next().map(|(_, v)| v));
+    let data = sonic_rs::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": ev }).to_string();
+    SseEvent::new()
+        .id(env.seq.to_string())
+        .and_then(|e| e.event(env.event.event_type()))
+        .map(|e| Bytes::from(e.data(&data).into_bytes().to_vec()))
+        .unwrap_or_default()
 }
 
 #[doc(hidden)]
-pub fn format_envelope_json(env: &HmrEventEnvelope) -> String {
-    let mut out = String::with_capacity(192);
-    let _ = write!(
-        out,
-        "{{\"seq\":{},\"timestamp_ms\":{},\"type\":\"{}\",\"event\":",
-        env.seq,
-        env.timestamp_ms,
-        env.event.event_type()
-    );
-    match &env.event {
-        ReloadEvent::Connected {
-            latest_seq,
-            server_epoch,
-        } => {
-            let _ = write!(out, "{{\"latest_seq\":{latest_seq},\"server_epoch\":");
-            push_json_string(&mut out, server_epoch);
-            out.push('}');
-        }
-        ReloadEvent::FullReload { reason } => {
-            out.push_str("{\"reason\":");
-            push_json_string(&mut out, reason);
-            out.push('}');
-        }
-        ReloadEvent::Reloaded {
-            path,
-            plugin_name,
-            replaced_fibers,
-        } => {
-            out.push_str("{\"path\":");
-            push_json_string(&mut out, path);
-            out.push_str(",\"plugin_name\":");
-            push_json_string(&mut out, plugin_name);
-            let _ = write!(out, ",\"replaced_fibers\":{replaced_fibers}}}");
-        }
-        ReloadEvent::Failed { path, error } => {
-            out.push_str("{\"path\":");
-            push_json_string(&mut out, path);
-            out.push_str(",\"error\":{\"phase\":");
-            push_json_string(&mut out, error.phase.as_str());
-            out.push_str(",\"plugin_name\":");
-            push_json_string(&mut out, &error.plugin_name);
-            out.push_str(",\"path\":");
-            push_json_string(&mut out, &error.path);
-            out.push_str(",\"message\":");
-            push_json_string(&mut out, &error.message);
-            out.push_str(",\"fiber_ids\":[");
-            for (i, id) in error.fiber_ids.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let _ = write!(out, "{id}");
-            }
-            out.push_str("]}}");
-        }
-        ReloadEvent::Skipped { path, reason } => {
-            out.push_str("{\"path\":");
-            push_json_string(&mut out, path);
-            out.push_str(",\"reason\":");
-            push_json_string(&mut out, reason);
-            out.push('}');
-        }
-        ReloadEvent::Custom { event, payload } => {
-            out.reserve(event.len().saturating_add(payload.len()).saturating_add(32));
-            out.push_str("{\"event\":");
-            push_json_string(&mut out, event);
-            out.push_str(",\"payload\":");
-            push_json_string(&mut out, payload);
-            out.push('}');
-        }
-        ReloadEvent::CssUpdated {
-            path,
-            href,
-            timestamp_ms,
-        } => {
-            out.push_str("{\"path\":");
-            push_json_string(&mut out, path);
-            out.push_str(",\"href\":");
-            push_json_string(&mut out, href);
-            let _ = write!(out, ",\"timestamp_ms\":{timestamp_ms}}}");
-        }
-    }
-    out.push('}');
-    out
-}
-
-fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn postcard_response<T: serde::Serialize>(status: StatusCode, payload: &T) -> web::HttpResponse {
-    let bytes = encode_postcard(payload).unwrap_or_default();
-    web::HttpResponse::builder(status)
-        .set_header("content-type", POSTCARD_CONTENT_TYPE)
-        .body(bytes)
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub const HMR_CLIENT_JS: &str = r##"(function(){"use strict";if(typeof window==="undefined"||typeof document==="undefined"||window.__CORDIS_HMR_CLIENT__)return;var L=new Map(),O=new Map();function on(e,h){if(typeof e!=="string"||!e||typeof h!=="function")return;var b=L.get(e);if(!b){b=new Set();L.set(e,b);}b.add(h);}function off(e,h){if(typeof e!=="string"||!e||typeof h!=="function")return;var b=L.get(e),om=O.get(e);if(b)b.delete(h);if(om){var w=om.get(h);if(w){om.delete(h);if(b)b.delete(w);if(!om.size)O.delete(e);}}if(b&&!b.size)L.delete(e);}function once(e,h){if(typeof e!=="string"||!e||typeof h!=="function")return;var om=O.get(e);if(!om){om=new Map();O.set(e,om);}if(om.has(h))return;function w(d,v){off(e,h);h(d,v);}om.set(h,w);on(e,w);}function emit(e,d,v){var b=L.get(e);if(!b||!b.size)return;for(var s=Array.from(b),i=0;i<s.length;i++)try{s[i](d,v);}catch(err){if(typeof console!=="undefined"&&typeof console.error==="function")console.error("[cordis-hmr]",err);}}window.__CORDIS_HMR_CLIENT__=Object.freeze({on:on,off:off,once:once});var OT="cordis-error-overlay",ST="cordis-hmr-status",ss=document.currentScript&&typeof document.currentScript.src==="string"?document.currentScript.src:"";function rr(p){if(!ss||typeof URL==="undefined")return p;try{var r=new URL(p,ss);return typeof window.location!=="undefined"&&r.origin===window.location.origin?p:r.toString();}catch(_){return p;}}var EU=rr("/hmr/events"),CU=rr("/hmr/client.js"),SCSS=":host{all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483646;pointer-events:none;font-family:ui-monospace,monospace}.pill{display:inline-flex;align-items:center;gap:8px;padding:7px 12px;border-radius:9999px;background:rgba(20,23,31,.92);border:1px solid #303646;color:#e5e7eb;font-size:12px}.dot{width:8px;height:8px;border-radius:50%;background:#f59e0b}",OCSS=":host{all:initial;position:fixed;inset:0;z-index:2147483647;display:flex;align-items:flex-start;justify-content:center;padding:40px 20px;box-sizing:border-box;background:rgba(10,12,16,.78);font-family:ui-monospace,monospace;color:#f3f4f6;overflow:auto}.panel{width:100%;max-width:820px;background:#14171f;border:1px solid #303646;border-top:4px solid #ef4444;border-radius:10px;overflow:hidden}.header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:#1b1f2a;border-bottom:1px solid #2a3040}.badge{padding:3px 8px;border-radius:4px;background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.45);color:#fca5a5;font-size:11px;font-weight:700;text-transform:uppercase}.title{margin:0;font-size:14px;font-weight:700;color:#fff}.dismiss{border:1px solid #3a4256;background:#232836;color:#e5e7eb;border-radius:6px;padding:6px 12px;font:inherit;font-size:12px;cursor:pointer}.body{padding:18px}.message{margin:0;padding:14px;border-radius:6px;background:#0d1017;border:1px solid #262c3a;color:#fecaca;font-size:13px;white-space:pre-wrap;word-break:break-word}";function el(t,c,x){var n=document.createElement(t);if(c)n.className=c;if(x!==undefined)n.textContent=x;return n;}function clr(n){while(n.firstChild)n.removeChild(n.firstChild);}if(typeof customElements!=="undefined"&&!customElements.get(OT)){class E extends HTMLElement{constructor(){super();this._s=this.attachShadow({mode:"open"});this._k=function(e){if(e&&e.key==="Escape")this.remove();}.bind(this);}connectedCallback(){window.addEventListener("keydown",this._k);}disconnectedCallback(){window.removeEventListener("keydown",this._k);}setError(err){var r=this._s;clr(r);r.appendChild(el("style","",OCSS));var p=el("div","panel"),h=el("div","header"),ph=err&&err.phase||"error",nm=err&&err.plugin_name||"unknown";p.setAttribute("role","alertdialog");h.appendChild(el("span","badge",ph));h.appendChild(el("h2","title","HMR Reload Failed: "+nm));var b=el("button","dismiss","Dismiss (Esc)"),s=this;b.type="button";b.addEventListener("click",function(){s.remove();});h.appendChild(b);p.appendChild(h);var bd=el("div","body");bd.appendChild(el("pre","message",err&&err.message||"Hot reload failed."));p.appendChild(bd);r.appendChild(p);}}customElements.define(OT,E);}if(typeof customElements!=="undefined"&&!customElements.get(ST)){class S extends HTMLElement{constructor(){super();this._s=this.attachShadow({mode:"open"});}setStatus(t){var r=this._s;clr(r);r.appendChild(el("style","",SCSS));var p=el("div","pill");p.setAttribute("role","status");p.appendChild(el("span","dot"));p.appendChild(el("span","",t));r.appendChild(p);}}customElements.define(ST,S);}function mount(t,f,a){var ex=document.querySelector(t),n=ex||document.createElement(t);if(typeof n[f]==="function")n[f](a);if(!ex){var p=document.body||document.documentElement;if(p)p.appendChild(n);}}function rm(t){var ex=document.querySelector(t);if(ex)ex.remove();}function pj(raw){try{return JSON.parse(raw);}catch(_){return null;}}function bh(){return window.location&&typeof window.location.href==="string"?window.location.href:"http://localhost/";}function ncss(raw){if(typeof raw!=="string")return"";var s=raw.trim().split("\\").join("/");if(!s)return"";if(typeof URL!=="undefined"){try{return new URL(s,bh()).pathname;}catch(_){}}var h=s.indexOf("#");if(h!==-1)s=s.slice(0,h);var q=s.indexOf("?");if(q!==-1)s=s.slice(0,q);return s.charAt(0)==="/"?s:"/"+s;}function bust(raw,ts){var st=String(ts);if(typeof URL!=="undefined"){try{var u=new URL(raw,bh());u.searchParams.set("t",st);return u.href;}catch(_){}}var h=raw.indexOf("#"),hs=h!==-1?raw.slice(h):"",bs=h!==-1?raw.slice(0,h):raw;return bs+(bs.indexOf("?")===-1?"?":"&")+"t="+encodeURIComponent(st)+hs;}function swapCss(href,ts){var t=ncss(href);if(!t||typeof document.querySelectorAll!=="function")return 0;var ls=document.querySelectorAll('link[rel="stylesheet"]'),m=0;for(var i=0;i<ls.length;i++){var l=ls[i];if(l.dataset&&l.dataset.cordisHmrPending==="1")continue;var raw=typeof l.getAttribute==="function"?l.getAttribute("href"):l.href;if(!raw||ncss(raw)!==t||!l.parentNode)continue;var nx=l.cloneNode(false);if(nx.dataset)nx.dataset.cordisHmrPending="1";nx.href=bust(raw,ts);(function(o,n){var d=false;n.onload=function(){if(d)return;d=true;if(n.dataset)delete n.dataset.cordisHmrPending;if(o.parentNode)o.parentNode.removeChild(o);};n.onerror=function(){if(d)return;d=true;if(n.parentNode)n.parentNode.removeChild(n);};})(l,nx);l.parentNode.insertBefore(nx,l.nextSibling);m++;}return m;}if(typeof EventSource==="undefined")return;var ae=new Map(),cs=null,rt=null,rd=250,rc=false;function refresh(){if(typeof fetch!=="function"){rc=false;connect();return;}fetch(CU,{method:"HEAD",credentials:"include",cache:"no-store"}).then(function(r){rc=false;if(r&&(r.ok||r.status===204))connect();else sched();}).catch(function(){rc=false;sched();});}function sched(){if(rc)return;rc=true;if(cs){cs.close();cs=null;}mount(ST,"setStatus","HMR reconnecting...");var d=rd;rd=Math.min(rd*2,5000);if(rt!==null)clearTimeout(rt);rt=setTimeout(function(){rt=null;refresh();},d);}function connect(){if(cs)cs.close();var src=new EventSource(EU,{withCredentials:true});cs=src;src.onerror=function(){if(cs===src)sched();};src.addEventListener("connected",function(e){rd=250;rm(ST);var p=pj(e.data);if(p)emit("connected",p.event,p);});src.addEventListener("failed",function(e){var p=pj(e.data);if(!p||!p.event)return;var err=p.event.error||p.event;ae.set(p.event.path||err.plugin_name||"_",err);mount(OT,"setError",err);emit("failed",p.event,p);});src.addEventListener("reloaded",function(e){var p=pj(e.data);if(!p)return;if(p.event&&p.event.path)ae.delete(p.event.path);if(!ae.size)rm(OT);else mount(OT,"setError",ae.values().next().value);emit("reloaded",p.event,p);});src.addEventListener("skipped",function(e){var p=pj(e.data);if(p)emit("skipped",p.event,p);});src.addEventListener("full-reload",function(e){var p=pj(e.data);if(p)emit("full-reload",p.event,p);window.location.reload();});src.addEventListener("custom",function(e){var p=pj(e.data);if(!p||!p.event||!p.event.event)return;var n=p.event.event,d={event:n,payload:p.event.payload||""};emit(n,d,p);if(n!=="custom")emit("custom",d,p);});src.addEventListener("css-update",function(e){var p=pj(e.data);if(!p||!p.event)return;var d=p.event,h=d.href||d.path||"",ts=d.timestamp_ms||p.timestamp_ms||Date.now();if(h)swapCss(h,ts);emit("css-update",d,p);});}connect();})();"##;

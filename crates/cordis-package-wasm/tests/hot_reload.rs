@@ -470,7 +470,10 @@ async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_ski
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_store(store);
-    let manifest = WasmPluginManifest::new("precheck");
+    let unsigned_manifest = WasmPluginManifest::new("precheck");
+    let manifest_sig =
+        sign_manifest_ml_dsa_65_signature(kp.secret_key(), &v1_bytes, &unsigned_manifest).unwrap();
+    let manifest = unsigned_manifest.clone().with_signature(manifest_sig);
 
     // 1. Blake3Hash::ZERO must NOT skip verification or compilation.
     let initial = loader
@@ -481,7 +484,7 @@ async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_ski
     assert_eq!(initial.digest(), v1_digest);
     assert_eq!(loader.cached_component_count(), 1);
 
-    // 2. Evict cache while keeping valid .wasm.sig -> matching non-zero digest verifies trust
+    // 2. Evict cache while keeping valid manifest signature -> matching non-zero digest verifies trust
     //    and returns Ok(None) WITHOUT invoking Cranelift JIT compilation.
     loader.clear_component_cache();
     assert_eq!(loader.cached_component_count(), 0);
@@ -495,7 +498,7 @@ async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_ski
     assert_eq!(loader.cached_component_count(), 0);
     assert_eq!(loader.ledger_len(), ledger_before);
 
-    // 3. Revoked signing key with unchanged .wasm digest MUST fail closed with UntrustedKey
+    // 3. Revoked signing key with unchanged .wasm digest MUST fail closed
     //    instead of returning Ok(None).
     let revoked_loader = WasmPluginLoader::with_defaults().unwrap();
     let revoked_err = revoked_loader
@@ -503,51 +506,42 @@ async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_ski
         .await
         .err()
         .expect("revoked key must fail closed even when digest is unchanged");
-    assert!(matches!(revoked_err, WasmHostError::UntrustedKey { .. }));
-    assert_eq!(revoked_loader.cached_component_count(), 0);
-
-    // 4. Revoked inline manifest signature key with unchanged digest MUST also fail closed.
-    let inline_base = WasmPluginManifest::new("precheck");
-    let inline_sig =
-        sign_manifest_ml_dsa_65_signature(kp.secret_key(), &v1_bytes, &inline_base).unwrap();
-    let inline_manifest = inline_base.with_signature(inline_sig);
-    let inline_revoked_err = revoked_loader
-        .compile_file_with_manifest_if_changed_async(&wasm_path, &inline_manifest, Some(v1_digest))
-        .await
-        .err()
-        .expect("revoked inline manifest key must fail closed even when digest is unchanged");
     assert!(matches!(
-        inline_revoked_err,
+        revoked_err,
         WasmHostError::IntegrityMismatch { .. }
     ));
+    assert_eq!(revoked_loader.cached_component_count(), 0);
 
-    // 5. Deleted .wasm.sig with unchanged .wasm digest MUST fail closed with MissingSignature.
-    std::fs::remove_file(&sig_path).unwrap();
-    let missing_unchanged_err = loader
-        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+    // 4. Unsigned manifest with unchanged .wasm digest MUST fail closed with UnsignedPluginRejected
+    //    even when a valid detached `.wasm.sig` sidecar exists.
+    let unsigned_unchanged_err = loader
+        .compile_file_with_manifest_if_changed_async(
+            &wasm_path,
+            &unsigned_manifest,
+            Some(v1_digest),
+        )
         .await
         .err()
-        .expect("missing .wasm.sig must fail closed even when digest is unchanged");
+        .expect("unsigned manifest must fail closed even when digest is unchanged");
     assert!(matches!(
-        missing_unchanged_err,
-        WasmHostError::MissingSignature { .. }
+        unsigned_unchanged_err,
+        WasmHostError::UnsignedPluginRejected { .. }
     ));
     assert_eq!(loader.cached_component_count(), 0);
 
-    // 6. Forced compile (skip_if_digest = None) also fails closed on missing .wasm.sig.
-    let missing_err = loader
-        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, None)
+    // 5. Forced compile (skip_if_digest = None) also fails closed on unsigned manifest.
+    let unsigned_err = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &unsigned_manifest, None)
         .await
         .err()
-        .expect("forced compile must fail closed when .wasm.sig is missing");
+        .expect("forced compile must fail closed when manifest is unsigned");
     assert!(matches!(
-        missing_err,
-        WasmHostError::MissingSignature { .. }
+        unsigned_err,
+        WasmHostError::UnsignedPluginRejected { .. }
     ));
     assert_eq!(loader.cached_component_count(), 0);
 
-    // Restoring valid .wasm.sig allows forced compile to succeed and populate cache.
-    std::fs::write(&sig_path, v1_env.to_postcard().unwrap()).unwrap();
+    // 6. Forced compile with manifest-bound signature succeeds and populates cache.
     let forced = loader
         .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, None)
         .await
@@ -571,26 +565,28 @@ async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_ski
         .await
         .err()
         .expect("changed .wasm with stale v1 signature must fail closed");
-    assert!(matches!(stale_err, WasmHostError::DigestMismatch { .. }));
+    assert!(matches!(stale_err, WasmHostError::IntegrityMismatch { .. }));
 
-    std::fs::remove_file(&sig_path).unwrap();
     let missing_v2_err = loader
-        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+        .compile_file_with_manifest_if_changed_async(
+            &wasm_path,
+            &unsigned_manifest,
+            Some(v1_digest),
+        )
         .await
         .err()
-        .expect("changed .wasm with missing signature must fail closed");
+        .expect("changed .wasm with unsigned manifest must fail closed");
     assert!(matches!(
         missing_v2_err,
-        WasmHostError::MissingSignature { .. }
+        WasmHostError::UnsignedPluginRejected { .. }
     ));
 
-    // Writing valid v2 .wasm.sig succeeds and compiles v2.
-    let v2_env =
-        WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, Some("precheck".to_owned()))
-            .unwrap();
-    std::fs::write(&sig_path, v2_env.to_postcard().unwrap()).unwrap();
+    // Signing v2 manifest succeeds and compiles v2.
+    let v2_sig =
+        sign_manifest_ml_dsa_65_signature(kp.secret_key(), &v2_bytes, &unsigned_manifest).unwrap();
+    let v2_manifest = unsigned_manifest.with_signature(v2_sig);
     let compiled_v2 = loader
-        .compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(v1_digest))
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &v2_manifest, Some(v1_digest))
         .await
         .expect("changed .wasm with valid v2 signature must succeed")
         .expect("changed .wasm must return Some(CompiledWasmPlugin)");

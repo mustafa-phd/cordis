@@ -1,9 +1,4 @@
 //! Zero-regex OpenAPI 3.1 document generation for `cordis-server`.
-//!
-//! Translates portable `RouteDescriptor` patterns (`:param` -> `{param}`) and
-//! [`crate::schema::SchemaType`] definitions into an OpenAPI 3.1.0 JSON document
-//! serialized via [`crate::http_util::to_json_vec`] (`sonic-rs` on native targets,
-//! `serde_json` on `wasm32`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -12,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::{RouteDescriptor, RouteKind, RoutePatternDescriptor};
 use crate::schema::{RouteSchema, SchemaType};
 
-/// Top-level metadata (`info` object) for a generated OpenAPI 3.1.0 document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenApiInfo {
     pub title: String,
@@ -21,7 +15,6 @@ pub struct OpenApiInfo {
 }
 
 impl OpenApiInfo {
-    /// Creates an [`OpenApiInfo`] with `title` and `version`.
     pub fn new(title: impl Into<String>, version: impl Into<String>) -> Self {
         Self {
             title: title.into(),
@@ -30,33 +23,25 @@ impl OpenApiInfo {
         }
     }
 
-    /// Attaches an optional API description.
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
     }
 
-    /// Serializes this info descriptor to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         cordis_core::encode_postcard(self)
     }
 
-    /// Deserializes an [`OpenApiInfo`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         cordis_core::decode_postcard(bytes)
     }
 }
 
-/// Translates a `cordis-server` route pattern (e.g. `"/users/:id/posts/:post_id"`,
-/// `"/files/*path"`, `"/items{/:id}"`) into an OpenAPI 3.1 path template
-/// (`"/users/{id}/posts/{post_id}"`) without using regex, and returns the
-/// extracted parameter names in order of appearance.
 pub fn translate_route_pattern(pattern: &str) -> (String, Vec<String>) {
     let bytes = pattern.as_bytes();
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut params = Vec::new();
     let mut i = 0;
-
     while i < bytes.len() {
         match bytes[i] {
             b'\\' if i + 1 < bytes.len() => {
@@ -64,44 +49,37 @@ pub fn translate_route_pattern(pattern: &str) -> (String, Vec<String>) {
                 out.push(ch);
                 i += 1 + ch.len_utf8();
             }
-            b'{' | b'}' => {
-                // Flatten optional group braces for OpenAPI path templates.
-                i += 1;
-            }
+            b'{' | b'}' => i += 1,
             b':' | b'*' => {
                 i += 1;
-                if i < bytes.len() && bytes[i] == b'"' {
+                let name = if i < bytes.len() && bytes[i] == b'"' {
                     i += 1;
                     let start = i;
                     while i < bytes.len() && bytes[i] != b'"' {
-                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                            i += 2;
+                        i += if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            2
                         } else {
-                            i += 1;
-                        }
+                            1
+                        };
                     }
-                    let name = pattern[start..i].to_owned();
+                    let n = &pattern[start..i];
                     if i < bytes.len() && bytes[i] == b'"' {
                         i += 1;
                     }
-                    if !name.is_empty() {
-                        out.push('{');
-                        out.push_str(&name);
-                        out.push('}');
-                        params.push(name);
-                    }
+                    n
                 } else {
                     let start = i;
-                    while i < bytes.len() && is_param_ident_byte(bytes[i]) {
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
                         i += 1;
                     }
-                    let name = pattern[start..i].to_owned();
-                    if !name.is_empty() {
-                        out.push('{');
-                        out.push_str(&name);
-                        out.push('}');
-                        params.push(name);
-                    }
+                    &pattern[start..i]
+                };
+                if !name.is_empty() {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                    params.push(name.to_owned());
                 }
             }
             _ => {
@@ -111,17 +89,10 @@ pub fn translate_route_pattern(pattern: &str) -> (String, Vec<String>) {
             }
         }
     }
-
     if !out.starts_with('/') {
         out.insert(0, '/');
     }
-
     (out, params)
-}
-
-#[inline]
-const fn is_param_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,15 +142,6 @@ struct OpenApiSchema {
     additional_properties: Option<bool>,
     #[serde(rename = "anyOf", skip_serializing_if = "Option::is_none")]
     any_of: Option<Vec<OpenApiSchema>>,
-}
-
-impl OpenApiSchema {
-    fn null() -> Self {
-        Self {
-            ty: Some(OpenApiType::Single("null")),
-            ..Self::default()
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -288,35 +250,18 @@ fn build_openapi_schema(schema: &SchemaType) -> OpenApiSchema {
             properties,
             required,
             additional_properties,
-        } => {
-            let props = if properties.is_empty() {
-                None
-            } else {
-                Some(
-                    properties
-                        .iter()
-                        .map(|(k, v)| (k.clone(), build_openapi_schema(v)))
-                        .collect(),
-                )
-            };
-            let req = if required.is_empty() {
-                None
-            } else {
-                Some(required.clone())
-            };
-            let add_props = if *additional_properties {
-                None
-            } else {
-                Some(false)
-            };
-            OpenApiSchema {
-                ty: Some(OpenApiType::Single("object")),
-                properties: props,
-                required: req,
-                additional_properties: add_props,
-                ..OpenApiSchema::default()
-            }
-        }
+        } => OpenApiSchema {
+            ty: Some(OpenApiType::Single("object")),
+            properties: (!properties.is_empty()).then(|| {
+                properties
+                    .iter()
+                    .map(|(k, v)| (k.clone(), build_openapi_schema(v)))
+                    .collect()
+            }),
+            required: (!required.is_empty()).then(|| required.clone()),
+            additional_properties: (!*additional_properties).then_some(false),
+            ..OpenApiSchema::default()
+        },
         SchemaType::Nullable(inner) => {
             let mut inner_schema = build_openapi_schema(inner);
             if let Some(OpenApiType::Single(ty)) = inner_schema.ty {
@@ -324,7 +269,13 @@ fn build_openapi_schema(schema: &SchemaType) -> OpenApiSchema {
                 return inner_schema;
             }
             OpenApiSchema {
-                any_of: Some(vec![inner_schema, OpenApiSchema::null()]),
+                any_of: Some(vec![
+                    inner_schema,
+                    OpenApiSchema {
+                        ty: Some(OpenApiType::Single("null")),
+                        ..OpenApiSchema::default()
+                    },
+                ]),
                 ..OpenApiSchema::default()
             }
         }
@@ -332,12 +283,11 @@ fn build_openapi_schema(schema: &SchemaType) -> OpenApiSchema {
     }
 }
 
-fn build_openapi_document<'a>(
-    info: &'a OpenApiInfo,
+pub fn build_openapi_document_bytes(
+    info: &OpenApiInfo,
     routes: &[RouteDescriptor],
-) -> OpenApiDocument<'a> {
+) -> Result<Vec<u8>, String> {
     let mut paths: BTreeMap<String, BTreeMap<String, OpenApiOperation>> = BTreeMap::new();
-
     for route in routes {
         let RouteKind::Http { ref method } = route.kind else {
             continue;
@@ -346,12 +296,10 @@ fn build_openapi_document<'a>(
         if schema.is_some_and(|s| s.hidden) {
             continue;
         }
-
         let RoutePatternDescriptor::Pattern {
             ref full_pattern, ..
         } = route.pattern;
         let (openapi_path, path_params) = translate_route_pattern(full_pattern);
-
         let methods: &[&str] = match method.as_str() {
             "get" => &["get"],
             "post" => &["post"],
@@ -363,7 +311,6 @@ fn build_openapi_document<'a>(
             "all" => &["get", "post", "put", "patch", "delete"],
             _ => continue,
         };
-
         let operation = build_operation(schema, &path_params);
         let path_item = paths.entry(openapi_path).or_default();
         for &m in methods {
@@ -372,8 +319,7 @@ fn build_openapi_document<'a>(
                 .or_insert_with(|| operation.clone());
         }
     }
-
-    OpenApiDocument {
+    crate::http_util::to_json_vec(&OpenApiDocument {
         openapi: "3.1.0",
         info: OpenApiInfoDoc {
             title: &info.title,
@@ -381,24 +327,12 @@ fn build_openapi_document<'a>(
             description: info.description.as_deref(),
         },
         paths,
-    }
-}
-
-/// Builds and serializes an OpenAPI 3.1.0 JSON document to UTF-8 bytes via
-/// [`crate::http_util::to_json_vec`] (`sonic-rs` on native, `serde_json` on `wasm32`)
-/// without constructing an intermediate JSON DOM.
-pub fn build_openapi_document_bytes(
-    info: &OpenApiInfo,
-    routes: &[RouteDescriptor],
-) -> Result<Vec<u8>, String> {
-    let doc = build_openapi_document(info, routes);
-    crate::http_util::to_json_vec(&doc)
+    })
 }
 
 fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> OpenApiOperation {
     let mut parameters = Vec::new();
     let mut declared_path_params = BTreeSet::new();
-
     if let Some(s) = schema {
         if let Some(SchemaType::Object { ref properties, .. }) = s.params {
             for (name, prop_schema) in properties {
@@ -406,32 +340,25 @@ fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> Open
                 parameters.push(build_parameter(name, "path", true, prop_schema));
             }
         }
-        if let Some(SchemaType::Object {
-            ref properties,
-            ref required,
-            ..
-        }) = s.query
-        {
-            let required_set: HashSet<&str> = required.iter().map(String::as_str).collect();
-            for (name, prop_schema) in properties {
-                let is_req = required_set.contains(name.as_str());
-                parameters.push(build_parameter(name, "query", is_req, prop_schema));
-            }
-        }
-        if let Some(SchemaType::Object {
-            ref properties,
-            ref required,
-            ..
-        }) = s.headers
-        {
-            let required_set: HashSet<&str> = required.iter().map(String::as_str).collect();
-            for (name, prop_schema) in properties {
-                let is_req = required_set.contains(name.as_str());
-                parameters.push(build_parameter(name, "header", is_req, prop_schema));
+        for (loc, field) in [("query", &s.query), ("header", &s.headers)] {
+            if let Some(SchemaType::Object {
+                properties,
+                required,
+                ..
+            }) = field
+            {
+                let req_set: HashSet<&str> = required.iter().map(String::as_str).collect();
+                for (name, prop_schema) in properties {
+                    parameters.push(build_parameter(
+                        name,
+                        loc,
+                        req_set.contains(name.as_str()),
+                        prop_schema,
+                    ));
+                }
             }
         }
     }
-
     for param_name in path_params {
         if declared_path_params.insert(param_name.clone()) {
             parameters.push(build_parameter(
@@ -443,37 +370,31 @@ fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> Open
         }
     }
 
-    let request_body = schema.and_then(|s| s.body.as_ref()).map(|body_schema| {
-        let mut content = BTreeMap::new();
-        content.insert(
-            "application/json".to_owned(),
-            OpenApiMediaType {
-                schema: build_openapi_schema(body_schema),
-            },
-        );
-        OpenApiRequestBody {
+    let request_body = schema
+        .and_then(|s| s.body.as_ref())
+        .map(|body_schema| OpenApiRequestBody {
             required: true,
-            content,
-        }
-    });
+            content: BTreeMap::from([(
+                "application/json".to_owned(),
+                OpenApiMediaType {
+                    schema: build_openapi_schema(body_schema),
+                },
+            )]),
+        });
 
     let mut responses = BTreeMap::new();
     if let Some(s) = schema {
         for (status, resp) in &s.responses {
-            let content = resp.schema.as_ref().map(|resp_schema| {
-                let ct = resp
-                    .content_type
-                    .as_deref()
-                    .unwrap_or("application/json")
-                    .to_owned();
-                let mut map = BTreeMap::new();
-                map.insert(
-                    ct,
+            let content = resp.schema.as_ref().map(|rs| {
+                BTreeMap::from([(
+                    resp.content_type
+                        .as_deref()
+                        .unwrap_or("application/json")
+                        .to_owned(),
                     OpenApiMediaType {
-                        schema: build_openapi_schema(resp_schema),
+                        schema: build_openapi_schema(rs),
                     },
-                );
-                map
+                )])
             });
             responses.insert(
                 status.to_string(),
@@ -493,7 +414,6 @@ fn build_operation(schema: Option<&RouteSchema>, path_params: &[String]) -> Open
             },
         );
     }
-
     OpenApiOperation {
         summary: schema.and_then(|s| s.summary.clone()),
         description: schema.and_then(|s| s.description.clone()),

@@ -14,14 +14,16 @@ mod wasm;
 mod wasm_manifest;
 mod yaml;
 
-pub use cordis_spec::value::{
-    ConfigObject, ConfigValue, DiagnosticWarning, PathSegment, SourceLocation,
-};
-pub use cordis_spec::{GROUP_NAME, GroupAction, HostError};
+pub use cordis_spec::GROUP_NAME;
+pub use cordis_spec::value::{ConfigObject, ConfigValue, PathSegment};
 
-pub use error::{IncludeError, IncludeErrorKind, LoadReconcileError};
+pub use error::{
+    DiagnosticWarning, HostError, IncludeError, IncludeErrorKind, LoadReconcileError,
+    SourceLocation,
+};
 pub use group::{
-    GROUP_META_KEY, Group, GroupValidationIssue, SpecSpawner, decl_id, validate_group_config,
+    GROUP_META_KEY, Group, GroupAction, GroupValidationIssue, SpecSpawner, decl_id, diff_group,
+    validate_group_config,
 };
 pub use host::{
     ComponentMap, GlobalRealmMap, apply_decl_intercepts, apply_decl_isolates, build_spec_spawner,

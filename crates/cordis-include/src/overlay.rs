@@ -14,15 +14,6 @@ pub struct InvalidModeError {
     pub reason: String,
 }
 
-impl InvalidModeError {
-    fn new(mode: &str, reason: &str) -> Self {
-        Self {
-            mode: mode.to_owned(),
-            reason: reason.to_owned(),
-        }
-    }
-}
-
 impl fmt::Display for InvalidModeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "invalid config mode {:?}: {}", self.mode, self.reason)
@@ -31,29 +22,22 @@ impl fmt::Display for InvalidModeError {
 impl std::error::Error for InvalidModeError {}
 
 pub fn validate_mode_name(mode: &str) -> Result<&str, InvalidModeError> {
-    if mode.contains('\0') {
-        return Err(InvalidModeError::new(
-            mode,
-            "mode name cannot contain null bytes",
-        ));
-    }
-    if mode.contains(['/', '\\']) {
-        return Err(InvalidModeError::new(
-            mode,
-            "mode name cannot contain path separators",
-        ));
-    }
     let trimmed = mode.trim();
-    if trimmed.is_empty() {
-        return Err(InvalidModeError::new(mode, "mode name cannot be empty"));
-    }
-    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
-        return Err(InvalidModeError::new(
-            mode,
-            "mode name cannot contain '..' segments",
-        ));
-    }
-    Ok(trimmed)
+    let reason = if mode.contains('\0') {
+        "mode name cannot contain null bytes"
+    } else if mode.contains(['/', '\\']) {
+        "mode name cannot contain path separators"
+    } else if trimmed.is_empty() {
+        "mode name cannot be empty"
+    } else if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        "mode name cannot contain '..' segments"
+    } else {
+        return Ok(trimmed);
+    };
+    Err(InvalidModeError {
+        mode: mode.to_owned(),
+        reason: reason.to_owned(),
+    })
 }
 
 pub fn resolve_overlay_paths(
@@ -103,12 +87,9 @@ fn merge_objects(base: &ConfigValue, overlay: &ConfigValue) -> ConfigValue {
     };
     let mut merged = b.clone();
     for (k, v) in o {
-        let next = match merged.get(k) {
-            Some(ex) if matches!((ex, v), (ConfigValue::Object(_), ConfigValue::Object(_))) => {
-                merge_objects(ex, v)
-            }
-            _ => v.clone(),
-        };
+        let next = merged
+            .get(k)
+            .map_or_else(|| v.clone(), |ex| merge_objects(ex, v));
         merged.insert(k.clone(), next);
     }
     ConfigValue::Object(merged)
@@ -128,12 +109,7 @@ pub fn overlay_layers_to_patches(
                     insert: Some(vec![entry.clone()]),
                     ..Default::default()
                 });
-                if let Some(id) = entry.spec_id() {
-                    known.insert(id, Cow::Borrowed(entry));
-                    if let Some(c) = entry.group_members() {
-                        index_entries(c, &mut known);
-                    }
-                }
+                index_entries(std::slice::from_ref(entry), &mut known);
                 continue;
             };
             let Some(fields) = entry.as_object() else {
@@ -152,15 +128,9 @@ pub fn overlay_layers_to_patches(
                     patch.name = value.as_str().map(str::to_owned);
                     continue;
                 }
-                let eff = if key == "config"
-                    && let Some(ex) = existing.get("config")
-                    && matches!(
-                        (ex, value),
-                        (ConfigValue::Object(_), ConfigValue::Object(_))
-                    ) {
-                    merge_objects(ex, value)
-                } else {
-                    value.clone()
+                let eff = match (key.as_str(), existing.get("config")) {
+                    ("config", Some(ex)) => merge_objects(ex, value),
+                    _ => value.clone(),
                 };
                 patch.set_override(key.clone(), eff.clone());
                 existing.to_mut().set_field(key.clone(), eff);

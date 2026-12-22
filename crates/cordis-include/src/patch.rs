@@ -1,5 +1,7 @@
-use cordis_spec::value::{ConfigValue, DiagnosticWarning};
+use cordis_spec::value::ConfigValue;
 use serde::{Deserialize, Serialize};
+
+use crate::error::DiagnosticWarning;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ChangeValue {
@@ -16,6 +18,14 @@ pub enum JournalRecord {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Journal {
     entries: Vec<(String, JournalRecord)>,
+}
+
+fn vec_upsert<T>(list: &mut Vec<(String, T)>, k: String, val: T) {
+    if let Some(slot) = list.iter_mut().find(|(ek, _)| ek == &k) {
+        slot.1 = val;
+    } else {
+        list.push((k, val));
+    }
 }
 
 impl Journal {
@@ -40,11 +50,7 @@ impl Journal {
         let merged = match (prev, record) {
             (Some(JournalRecord::Update(mut old)), JournalRecord::Update(new)) => {
                 for (k, v) in new {
-                    if let Some(slot) = old.iter_mut().find(|(ek, _)| ek == &k) {
-                        slot.1 = v;
-                    } else {
-                        old.push((k, v));
-                    }
+                    vec_upsert(&mut old, k, v);
                 }
                 JournalRecord::Update(old)
             }
@@ -59,9 +65,7 @@ pub fn find_entry_mut<'a>(list: &'a mut [ConfigValue], id: &str) -> Option<&'a m
         if item.spec_id() == Some(id) {
             return Some(item);
         }
-        if let Some(m) = item.group_members_mut()
-            && let Some(found) = find_entry_mut(m, id)
-        {
+        if let Some(found) = item.group_members_mut().and_then(|m| find_entry_mut(m, id)) {
             return Some(found);
         }
     }
@@ -84,16 +88,15 @@ pub fn apply_journal(data: &mut Vec<ConfigValue>, journal: &Journal) {
                 detach(data, id);
             }
             JournalRecord::Update(changes) => {
-                if let Some(ex) = find_entry_mut(data, id) {
-                    for (k, v) in changes {
-                        match v {
-                            ChangeValue::Delete => {
-                                ex.remove_field(k);
-                            }
-                            ChangeValue::Set(val) => {
-                                ex.set_field(k.clone(), val.clone());
-                            }
+                let Some(ex) = find_entry_mut(data, id) else {
+                    continue;
+                };
+                for (k, v) in changes {
+                    match v {
+                        ChangeValue::Delete => {
+                            ex.remove_field(k);
                         }
+                        ChangeValue::Set(val) => ex.set_field(k.clone(), val.clone()),
                     }
                 }
             }
@@ -111,11 +114,7 @@ pub struct PatchOptions {
 
 impl PatchOptions {
     pub fn set_override(&mut self, key: String, value: ConfigValue) {
-        if let Some(slot) = self.overrides.iter_mut().find(|(k, _)| k == &key) {
-            slot.1 = value;
-        } else {
-            self.overrides.push((key, value));
-        }
+        vec_upsert(&mut self.overrides, key, value);
     }
 }
 
@@ -127,20 +126,18 @@ pub struct PatchResult {
 
 pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchResult {
     let (mut out, mut warnings) = (data.to_vec(), Vec::new());
+    let mut warn = |fmt: &str, args| warnings.push(DiagnosticWarning::new(fmt, args));
     for p in patches {
         if let Some(ref ins) = p.insert {
             match p.id.as_deref() {
                 None => out.extend(ins.iter().cloned()),
                 Some(gid) => {
-                    if let Some(m) =
-                        find_entry_mut(&mut out, gid).and_then(ConfigValue::group_members_mut)
-                    {
-                        m.extend(ins.iter().cloned());
-                    } else {
-                        warnings.push(DiagnosticWarning::new(
+                    match find_entry_mut(&mut out, gid).and_then(ConfigValue::group_members_mut) {
+                        Some(m) => m.extend(ins.iter().cloned()),
+                        None => warn(
                             "cannot insert into group %C: not found",
                             vec![gid.to_owned()],
-                        ));
+                        ),
                     }
                 }
             }
@@ -148,19 +145,16 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
         }
         let Some(ref id) = p.id else { continue };
         let Some(entry) = find_entry_mut(&mut out, id) else {
-            warnings.push(DiagnosticWarning::new(
-                "cannot patch entry %C: not found",
-                vec![id.clone()],
-            ));
+            warn("cannot patch entry %C: not found", vec![id.clone()]);
             continue;
         };
         if let Some(ref exp) = p.name
             && entry.spec_name() != Some(exp.as_str())
         {
-            warnings.push(DiagnosticWarning::new(
+            warn(
                 "patch name mismatch for %C: expected %C",
                 vec![id.clone(), exp.clone()],
-            ));
+            );
             continue;
         }
         for (k, v) in &p.overrides {

@@ -1,10 +1,4 @@
 //! RFC 6265 byte-level HTTP cookie parsing, `Set-Cookie` serialization, and BLAKE3 signing.
-//!
-//! Features:
-//! - Zero `regex` and zero `unsafe` code (`#![forbid(unsafe_code)]`)
-//! - Full `wasm32-unknown-unknown` compatibility and `postcard` serialization for [`CookieOptions`] and [`SameSite`]
-//! - Strict validation rejecting invalid cookie names, control characters, CR/LF injection bytes, and `SameSite=None` without `Secure`
-//! - Keyed BLAKE3 signing ([`CookieSigner`]) with ordered multi-secret rotation and constant-time tag verification
 
 use std::collections::HashMap;
 use std::fmt;
@@ -15,22 +9,14 @@ use serde::{Deserialize, Serialize};
 const UNIX_EPOCH_HTTP_DATE: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
 const COOKIE_KEY_DERIVATION_CONTEXT: &str = "cordis-server cookie-signer v1";
 
-/// Errors returned when validating, formatting, signing, or verifying HTTP cookies.
 #[derive(Debug)]
 pub enum CookieError {
-    /// Cookie name is empty or contains non-token bytes (RFC 7230 / RFC 6265).
     InvalidName,
-    /// Cookie value contains forbidden control characters, whitespace, quotes, or delimiters.
     InvalidValue,
-    /// A cookie attribute (`Path`, `Domain`, `Expires`) contains control characters, CR/LF, or `;`.
     InvalidAttribute(&'static str),
-    /// `SameSite=None` requires `Secure` to be `true`.
     SameSiteNoneRequiresSecure,
-    /// Cookie signature is missing, malformed, or failed verification against all configured secrets.
     InvalidSignature,
-    /// [`CookieSigner`] was constructed with no secrets or an empty secret.
     EmptySecrets,
-    /// Binary `postcard` serialization or deserialization error.
     Postcard(postcard::Error),
 }
 
@@ -65,19 +51,14 @@ impl From<postcard::Error> for CookieError {
     }
 }
 
-/// RFC 6265bis `SameSite` attribute policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SameSite {
-    /// `SameSite=Strict`
     Strict,
-    /// `SameSite=Lax`
     Lax,
-    /// `SameSite=None` (requires `secure: true`)
     None,
 }
 
 impl SameSite {
-    /// Returns the canonical `Set-Cookie` attribute value.
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -88,12 +69,6 @@ impl SameSite {
     }
 }
 
-/// Typed `Set-Cookie` attribute options, serializable via `postcard`.
-///
-/// Defaults to secure session-friendly settings:
-/// - `http_only: true`
-/// - `same_site: Some(SameSite::Lax)`
-/// - `path: Some("/")`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookieOptions {
     pub path: Option<String>,
@@ -122,107 +97,78 @@ impl Default for CookieOptions {
 }
 
 impl CookieOptions {
-    /// Creates [`CookieOptions`] with secure defaults (`HttpOnly`, `SameSite=Lax`, `Path=/`).
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Sets the `Path` attribute.
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
         self
     }
-
-    /// Clears the `Path` attribute.
     pub fn without_path(mut self) -> Self {
         self.path = None;
         self
     }
-
-    /// Sets the `Domain` attribute.
     pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
         self.domain = Some(domain.into());
         self
     }
-
-    /// Sets the `Max-Age` attribute in seconds.
     pub fn with_max_age(mut self, seconds: i64) -> Self {
         self.max_age = Some(seconds);
         self
     }
-
-    /// Sets the `Expires` attribute (IMF-fixdate HTTP date string).
     pub fn with_expires(mut self, expires: impl Into<String>) -> Self {
         self.expires = Some(expires.into());
         self
     }
-
-    /// Sets the `HttpOnly` flag.
     pub fn with_http_only(mut self, http_only: bool) -> Self {
         self.http_only = http_only;
         self
     }
-
-    /// Sets the `Secure` flag.
     pub fn with_secure(mut self, secure: bool) -> Self {
         self.secure = secure;
         self
     }
-
-    /// Sets the `SameSite` attribute.
     pub fn with_same_site(mut self, same_site: SameSite) -> Self {
         self.same_site = Some(same_site);
         self
     }
-
-    /// Omits the `SameSite` attribute.
     pub fn without_same_site(mut self) -> Self {
         self.same_site = None;
         self
     }
-
-    /// Sets the CHIPS `Partitioned` flag.
     pub fn with_partitioned(mut self, partitioned: bool) -> Self {
         self.partitioned = partitioned;
         self
     }
-
-    /// Serializes these options to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         cordis_core::encode_postcard(self)
     }
-
-    /// Deserializes [`CookieOptions`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         cordis_core::decode_postcard(bytes)
     }
 }
 
-/// Returns `true` if `b` is an RFC 6265 `cookie-octet`.
 #[inline]
 const fn is_cookie_octet(b: u8) -> bool {
     matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E)
 }
 
-/// Validates an RFC 6265 cookie name (non-empty HTTP token).
 #[inline]
 pub fn is_valid_cookie_name(name: &str) -> bool {
     crate::http_util::is_valid_http_token(name)
 }
 
-/// Validates an RFC 6265 cookie value (either unquoted `cookie-octet`s or `"..."` quoted `cookie-octet`s).
 #[inline]
 pub fn is_valid_cookie_value(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let inner = if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        &bytes[1..bytes.len() - 1]
+    let b = value.as_bytes();
+    let inner = if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+        &b[1..b.len() - 1]
     } else {
-        bytes
+        b
     };
     inner.iter().copied().all(is_cookie_octet)
 }
 
-/// Validates an RFC 6265 `extension-av` / attribute value (printable ASCII excluding `;` and CTLs).
 #[inline]
 fn is_valid_attr_value(value: &str) -> bool {
     !value.is_empty()
@@ -231,48 +177,26 @@ fn is_valid_attr_value(value: &str) -> bool {
             .all(|b| (0x20..=0x7E).contains(&b) && b != b';')
 }
 
-/// Parses a raw RFC 6265 `Cookie` header value into `out` without using regular expressions.
-///
-/// Follows RFC 6265 §4.2.1 and `@fastify/cookie` semantics:
-/// - Splits pairs on `;`
-/// - Trims surrounding ASCII whitespace (` ` and `\t`) on names and values
-/// - Unwraps a single matching pair of double quotes around values
-/// - Preserves the first occurrence when duplicate cookie names appear
 pub(crate) fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>) {
-    let bytes = header.as_bytes();
-    let mut start = 0usize;
-
-    while start < bytes.len() {
-        let mut end = start;
-        while end < bytes.len() && bytes[end] != b';' {
-            end += 1;
-        }
-
-        let pair = &bytes[start..end];
+    for pair in header.as_bytes().split(|&b| b == b';') {
         if let Some(eq_pos) = pair.iter().position(|&b| b == b'=') {
             let name_bytes = trim_ascii_ows(&pair[..eq_pos]);
             if !name_bytes.is_empty()
                 && let Ok(name) = std::str::from_utf8(name_bytes)
                 && !out.contains_key(name)
             {
-                let mut val_bytes = trim_ascii_ows(&pair[eq_pos + 1..]);
-                if val_bytes.len() >= 2
-                    && val_bytes[0] == b'"'
-                    && val_bytes[val_bytes.len() - 1] == b'"'
-                {
-                    val_bytes = &val_bytes[1..val_bytes.len() - 1];
+                let mut val = trim_ascii_ows(&pair[eq_pos + 1..]);
+                if val.len() >= 2 && val[0] == b'"' && val[val.len() - 1] == b'"' {
+                    val = &val[1..val.len() - 1];
                 }
-                if let Ok(val) = std::str::from_utf8(val_bytes) {
+                if let Ok(val) = std::str::from_utf8(val) {
                     out.insert(name.to_owned(), val.to_owned());
                 }
             }
         }
-
-        start = end.saturating_add(1);
     }
 }
 
-/// Parses an RFC 6265 `Cookie` header value into a `HashMap<String, String>`.
 pub fn parse_cookie_header(header: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     parse_cookie_header_into(header, &mut out);
@@ -280,25 +204,20 @@ pub fn parse_cookie_header(header: &str) -> HashMap<String, String> {
 }
 
 #[inline]
-fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&first) = bytes.first() {
-        if first == b' ' || first == b'\t' {
-            bytes = &bytes[1..];
-        } else {
-            break;
-        }
+fn trim_ascii_ows(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first()
+        && (first == b' ' || first == b'\t')
+    {
+        b = &b[1..];
     }
-    while let Some(&last) = bytes.last() {
-        if last == b' ' || last == b'\t' {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
-        }
+    while let Some(&last) = b.last()
+        && (last == b' ' || last == b'\t')
+    {
+        b = &b[..b.len() - 1];
     }
-    bytes
+    b
 }
 
-/// Validates and serializes a `Set-Cookie` header value according to RFC 6265.
 pub fn format_set_cookie(
     name: &str,
     value: &str,
@@ -313,30 +232,24 @@ pub fn format_set_cookie(
     if options.same_site == Some(SameSite::None) && !options.secure {
         return Err(CookieError::SameSiteNoneRequiresSecure);
     }
-    if let Some(ref path) = options.path
-        && !is_valid_attr_value(path)
-    {
-        return Err(CookieError::InvalidAttribute("Path"));
-    }
-    if let Some(ref domain) = options.domain
-        && !is_valid_attr_value(domain)
-    {
-        return Err(CookieError::InvalidAttribute("Domain"));
-    }
-    if let Some(ref expires) = options.expires
-        && !is_valid_attr_value(expires)
-    {
-        return Err(CookieError::InvalidAttribute("Expires"));
+    for (attr, val) in [
+        ("Path", options.path.as_deref()),
+        ("Domain", options.domain.as_deref()),
+        ("Expires", options.expires.as_deref()),
+    ] {
+        if let Some(v) = val
+            && !is_valid_attr_value(v)
+        {
+            return Err(CookieError::InvalidAttribute(attr));
+        }
     }
 
     let mut out = String::with_capacity(name.len() + value.len() + 64);
     out.push_str(name);
     out.push('=');
     out.push_str(value);
-
     if let Some(max_age) = options.max_age {
-        out.push_str("; Max-Age=");
-        out.push_str(&max_age.to_string());
+        out.push_str(&format!("; Max-Age={max_age}"));
     }
     if let Some(ref domain) = options.domain {
         out.push_str("; Domain=");
@@ -363,12 +276,9 @@ pub fn format_set_cookie(
         out.push_str("; SameSite=");
         out.push_str(same_site.as_str());
     }
-
     Ok(out)
 }
 
-/// Formats a `Set-Cookie` header that clears `name` by setting `Max-Age=0` and
-/// `Expires=Thu, 01 Jan 1970 00:00:00 GMT` while preserving matching scope attributes.
 pub fn format_clear_cookie(name: &str, options: &CookieOptions) -> Result<String, CookieError> {
     let mut clear_opts = options.clone();
     clear_opts.max_age = Some(0);
@@ -376,8 +286,6 @@ pub fn format_clear_cookie(name: &str, options: &CookieOptions) -> Result<String
     format_set_cookie(name, "", &clear_opts)
 }
 
-/// Keyed BLAKE3 cookie signer supporting ordered multi-secret key rotation
-/// and constant-time MAC verification.
 #[derive(Clone)]
 pub struct CookieSigner {
     keys: Vec<Blake3Hash>,
@@ -392,15 +300,10 @@ impl fmt::Debug for CookieSigner {
 }
 
 impl CookieSigner {
-    /// Creates a [`CookieSigner`] from a single secret.
     pub fn new(secret: impl AsRef<[u8]>) -> Result<Self, CookieError> {
         Self::with_secrets([secret])
     }
 
-    /// Creates a [`CookieSigner`] from an ordered list of secrets.
-    ///
-    /// The first secret signs new cookies; all secrets are tried in order when verifying
-    /// incoming cookies to support zero-downtime secret rotation.
     pub fn with_secrets<I, S>(secrets: I) -> Result<Self, CookieError>
     where
         I: IntoIterator<Item = S>,
@@ -420,106 +323,74 @@ impl CookieSigner {
         Ok(Self { keys })
     }
 
-    /// Signs `value` with the primary (first) secret, returning `<value>.<base64url-tag>`.
     pub fn sign(&self, value: &str) -> String {
         let mac = blake3_keyed_hash(self.keys[0].as_bytes(), value.as_bytes());
-        let tag = encode_base64url_32(mac.as_bytes());
-        let mut out = String::with_capacity(value.len() + 1 + tag.len());
-        out.push_str(value);
-        out.push('.');
-        out.push_str(&tag);
-        out
+        format!("{value}.{}", encode_base64url_32(mac.as_bytes()))
     }
 
-    /// Verifies a signed cookie value against all configured secrets in order using
-    /// constant-time tag comparison, returning the original payload on success.
     pub fn unsign<'a>(&self, signed: &'a str) -> Option<&'a str> {
-        let dot = signed.rfind('.')?;
-        let value = &signed[..dot];
-        let tag_str = &signed[dot + 1..];
-        let decoded = decode_base64url_32(tag_str)?;
-        let expected = Blake3Hash::from_bytes(decoded);
-
-        for key in &self.keys {
-            let computed = blake3_keyed_hash(key.as_bytes(), value.as_bytes());
-            // `Blake3Hash::eq` performs constant-time comparison via `blake3::Hash`.
-            if computed == expected {
-                return Some(value);
-            }
-        }
-        None
+        let (value, tag_str) = signed.rsplit_once('.')?;
+        let expected = Blake3Hash::from_bytes(decode_base64url_32(tag_str)?);
+        self.keys
+            .iter()
+            .any(|k| blake3_keyed_hash(k.as_bytes(), value.as_bytes()) == expected)
+            .then_some(value)
     }
 
-    /// Verifies a signed cookie value, returning [`CookieError::InvalidSignature`] on failure.
     pub fn verify<'a>(&self, signed: &'a str) -> Result<&'a str, CookieError> {
         self.unsign(signed).ok_or(CookieError::InvalidSignature)
     }
 }
 
-const B64URL_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// Encodes a 32-byte digest into an unpadded 43-character URL-safe base64 string.
 fn encode_base64url_32(input: &[u8; 32]) -> String {
     let mut out = String::with_capacity(43);
-    let mut i = 0usize;
-    while i < 30 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(B64URL_ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-        out.push(B64URL_ALPHABET[((n >> 12) & 0x3F) as usize] as char);
-        out.push(B64URL_ALPHABET[((n >> 6) & 0x3F) as usize] as char);
-        out.push(B64URL_ALPHABET[(n & 0x3F) as usize] as char);
-        i += 3;
+    for chunk in input[..30].as_chunks::<3>().0 {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        for shift in [18, 12, 6, 0] {
+            out.push(B64URL[((n >> shift) & 0x3F) as usize] as char);
+        }
     }
-    // Final 2 bytes -> 3 base64url chars (no padding)
     let n = ((input[30] as u32) << 16) | ((input[31] as u32) << 8);
-    out.push(B64URL_ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-    out.push(B64URL_ALPHABET[((n >> 12) & 0x3F) as usize] as char);
-    out.push(B64URL_ALPHABET[((n >> 6) & 0x3F) as usize] as char);
+    for shift in [18, 12, 6] {
+        out.push(B64URL[((n >> shift) & 0x3F) as usize] as char);
+    }
     out
 }
 
 #[inline]
-const fn decode_b64url_char(b: u8) -> Option<u8> {
+const fn decode_b64url_char(b: u8) -> Option<u32> {
     match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'A'..=b'Z' => Some((b - b'A') as u32),
+        b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((b - b'0' + 52) as u32),
         b'-' => Some(62),
         b'_' => Some(63),
         _ => None,
     }
 }
 
-/// Decodes an unpadded 43-character URL-safe base64 string into a 32-byte digest.
 fn decode_base64url_32(input: &str) -> Option<[u8; 32]> {
-    let bytes = input.as_bytes();
-    if bytes.len() != 43 {
+    let b = input.as_bytes();
+    if b.len() != 43 {
         return None;
     }
     let mut out = [0u8; 32];
-    let mut in_idx = 0usize;
-    let mut out_idx = 0usize;
-    while out_idx < 30 {
-        let a = decode_b64url_char(bytes[in_idx])? as u32;
-        let b = decode_b64url_char(bytes[in_idx + 1])? as u32;
-        let c = decode_b64url_char(bytes[in_idx + 2])? as u32;
-        let d = decode_b64url_char(bytes[in_idx + 3])? as u32;
-        let n = (a << 18) | (b << 12) | (c << 6) | d;
-        out[out_idx] = ((n >> 16) & 0xFF) as u8;
-        out[out_idx + 1] = ((n >> 8) & 0xFF) as u8;
-        out[out_idx + 2] = (n & 0xFF) as u8;
-        in_idx += 4;
-        out_idx += 3;
+    for (i, chunk) in b[..40].as_chunks::<4>().0.iter().enumerate() {
+        let n = (decode_b64url_char(chunk[0])? << 18)
+            | (decode_b64url_char(chunk[1])? << 12)
+            | (decode_b64url_char(chunk[2])? << 6)
+            | decode_b64url_char(chunk[3])?;
+        out[i * 3] = ((n >> 16) & 0xFF) as u8;
+        out[i * 3 + 1] = ((n >> 8) & 0xFF) as u8;
+        out[i * 3 + 2] = (n & 0xFF) as u8;
     }
-    // Final 3 chars -> 2 bytes; trailing 2 bits must be zero for canonical encoding.
-    let a = decode_b64url_char(bytes[40])? as u32;
-    let b = decode_b64url_char(bytes[41])? as u32;
-    let c = decode_b64url_char(bytes[42])? as u32;
+    let c = decode_b64url_char(b[42])?;
     if (c & 0x03) != 0 {
         return None;
     }
-    let n = (a << 18) | (b << 12) | (c << 6);
+    let n = (decode_b64url_char(b[40])? << 18) | (decode_b64url_char(b[41])? << 12) | (c << 6);
     out[30] = ((n >> 16) & 0xFF) as u8;
     out[31] = ((n >> 8) & 0xFF) as u8;
     Some(out)

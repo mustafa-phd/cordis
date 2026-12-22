@@ -7,12 +7,14 @@ use cordis_core::{
     Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service,
 };
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet, PathInput, resolve_path};
-use cordis_spec::{ConfigValue, GROUP_NAME, HostError};
+use cordis_spec::{ConfigValue, GROUP_NAME};
 use url::Url;
+
+use crate::error::HostError;
 
 use crate::group::{Group, SpecSpawner};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-use crate::wasm::{WasmPluginTable, WasmSpawnerState, spawn_wasm_inner_fiber};
+use crate::wasm::{WasmSpawnerState, spawn_wasm_inner_fiber};
 
 pub type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
 
@@ -91,12 +93,10 @@ pub(crate) fn parse_decl_inject(decl: &ConfigValue) -> Inject {
     match unwrap_raw(raw) {
         ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(n.clone()),
         ConfigValue::Array(items) => {
-            for n in items
-                .iter()
-                .filter_map(|i| unwrap_raw(i).as_str())
-                .filter(|s| !s.is_empty())
-            {
-                inject = inject.with_name(n.to_owned());
+            for n in items.iter().filter_map(|i| unwrap_raw(i).as_str()) {
+                if !n.is_empty() {
+                    inject = inject.with_name(n.to_owned());
+                }
             }
         }
         ConfigValue::Object(entries) => {
@@ -107,20 +107,16 @@ pub(crate) fn parse_decl_inject(decl: &ConfigValue) -> Inject {
                 match unwrap_raw(raw_spec) {
                     ConfigValue::Bool(false) | ConfigValue::Null => {}
                     ConfigValue::Bool(true) => inject = inject.with_name(svc.clone()),
-                    spec @ ConfigValue::Object(_) => {
+                    s @ ConfigValue::Object(_)
                         if matches!(
-                            spec.get("required").map(unwrap_raw),
+                            s.get("required").map(unwrap_raw),
                             Some(ConfigValue::Bool(false))
-                        ) {
-                            continue;
-                        }
-                        if svc == Fs::NAME
-                            && let Ok(fs_icpt) = parse_fs_intercept(spec)
-                        {
-                            inject = inject.with_named_meta(svc.clone(), fs_icpt);
-                        } else {
-                            inject = inject.with_named_meta(svc.clone(), spec.clone());
-                        }
+                        ) => {}
+                    s @ ConfigValue::Object(_) if svc == Fs::NAME => {
+                        inject = match parse_fs_intercept(s) {
+                            Ok(ic) => inject.with_named_meta(svc.clone(), ic),
+                            Err(_) => inject.with_named_meta(svc.clone(), s.clone()),
+                        };
                     }
                     other => inject = inject.with_named_meta(svc.clone(), other.clone()),
                 }
@@ -135,13 +131,9 @@ pub(crate) fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
     if decl.names().is_empty() {
         return comp.clone();
     }
-    let mut m = decl;
-    for name in comp.names() {
-        if !m.contains(&name) {
-            m = m.with_name(name);
-        }
-    }
-    m
+    comp.names()
+        .into_iter()
+        .fold(decl, |m, n| if m.contains(&n) { m } else { m.with_name(n) })
 }
 
 pub fn apply_decl_isolates(
@@ -160,30 +152,16 @@ pub fn apply_decl_isolates(
         if svc.is_empty() {
             continue;
         }
-        match unwrap_raw(raw_t) {
-            ConfigValue::Null | ConfigValue::Bool(false) => {}
-            ConfigValue::Bool(true) => {
-                batch.push((
-                    svc.clone(),
-                    Some(*local_realms.entry(svc.clone()).or_default()),
-                ));
-            }
-            ConfigValue::String(l) if !l.trim().is_empty() => {
-                let id = *lock(global_realms)
-                    .entry((svc.clone(), l.clone()))
-                    .or_default();
-                batch.push((svc.clone(), Some(id)));
-            }
-            ConfigValue::String(_) => {
-                return Err(cerr(format!("isolate.{svc} label must not be empty")));
-            }
-            o => {
-                return Err(cerr(format!(
-                    "isolate.{svc} must be bool or string, got {}",
-                    o.kind()
-                )));
-            }
-        }
+        let id = match unwrap_raw(raw_t) {
+            ConfigValue::Null | ConfigValue::Bool(false) => continue,
+            ConfigValue::Bool(true) => *local_realms.entry(svc.clone()).or_default(),
+            ConfigValue::String(l) if !l.trim().is_empty() => *lock(global_realms)
+                .entry((svc.clone(), l.clone()))
+                .or_default(),
+            ConfigValue::String(_) => return Err(cerr(format!("isolate.{svc} label empty"))),
+            o => return Err(cerr(format!("isolate.{svc} invalid: {}", o.kind()))),
+        };
+        batch.push((svc.clone(), Some(id)));
     }
     Ok(base_ctx.isolate_named_batch(batch))
 }
@@ -239,7 +217,7 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
     }
     if spec.as_object().is_none() {
         return Err(fserr(format!(
-            "must be object or string, got {}",
+            "expected object/string, got {}",
             spec.kind()
         )));
     }
@@ -251,22 +229,16 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
             Ok(norm_fs_dir(t)?.as_str().to_owned())
         }
     };
-    let flag = |k, a| {
-        matches!(
-            spec.get(k).or_else(|| spec.get(a)).map(unwrap_raw),
-            Some(ConfigValue::Bool(true))
-        )
-    };
-    let opt_s = |k: &str, a: Option<&str>| -> Result<Option<&str>, CoreError> {
-        match spec
-            .get(k)
+    let get = |k, a: Option<&str>| {
+        spec.get(k)
             .or_else(|| a.and_then(|al| spec.get(al)))
             .map(unwrap_raw)
-        {
-            None | Some(ConfigValue::Null) => Ok(None),
-            Some(ConfigValue::String(s)) => Ok(Some(s.as_str())),
-            Some(o) => Err(fserr(format!("`{k}` must be string, got {}", o.kind()))),
-        }
+    };
+    let flag = |k, a| matches!(get(k, Some(a)), Some(ConfigValue::Bool(true)));
+    let opt_s = |k, a| match get(k, a) {
+        None | Some(ConfigValue::Null) => Ok(None),
+        Some(ConfigValue::String(s)) => Ok(Some(s.as_str())),
+        Some(o) => Err(fserr(format!("`{k}` must be string, got {}", o.kind()))),
     };
     if flag("deny_all", "denyAll") {
         return Ok(FsIntercept::deny_all());
@@ -292,18 +264,21 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
         icpt = icpt.with_rule(norm_pfx(s)?, perms);
     }
     if let Some(s) = opt_s("scheme", None)?
-        && !s.trim().is_empty()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        icpt = icpt.with_scheme(s.trim(), perms);
+        icpt = icpt.with_scheme(s, perms);
     }
     if let Some(ConfigValue::Array(items)) = spec.get("rules").map(unwrap_raw) {
         for item in items.iter().map(unwrap_raw) {
-            let prefix = item
+            let pfx = item
                 .get("prefix")
                 .and_then(|v| unwrap_raw(v).as_str())
                 .ok_or_else(|| fserr("rule needs `prefix`"))?;
-            let rp = item.get("permissions").map_or(Ok(perms), parse_fs_perms)?;
-            icpt = icpt.with_rule(norm_pfx(prefix)?, rp);
+            icpt = icpt.with_rule(
+                norm_pfx(pfx)?,
+                item.get("permissions").map_or(Ok(perms), parse_fs_perms)?,
+            );
         }
     }
     Ok(icpt)
@@ -340,10 +315,8 @@ pub(crate) fn validate_decl_target(
     let decl = unwrap_raw(decl);
     let name = decl_name(decl);
     if is_native_dynamic_library(&name) {
-        return Err(HostError::new(
-            "NATIVE_MODULE_REJECTED",
-            format!("native dynamic library `{name}` is forbidden"),
-        ));
+        let msg = format!("native dynamic library `{name}` is forbidden");
+        return Err(HostError::new("NATIVE_MODULE_REJECTED", msg));
     }
     let dis = anc_dis || is_decl_disabled(decl);
     if name == GROUP_NAME {
@@ -364,10 +337,8 @@ pub(crate) fn validate_decl_target(
         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         return Ok(());
     }
-    Err(HostError::new(
-        "MODULE_NOT_FOUND",
-        format!("component `{name}` is not registered"),
-    ))
+    let msg = format!("component `{name}` is not registered");
+    Err(HostError::new("MODULE_NOT_FOUND", msg))
 }
 
 #[derive(Clone)]
@@ -383,12 +354,7 @@ pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
         components,
         global_realms: Arc::new(Mutex::new(HashMap::new())),
         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-        wasm: WasmSpawnerState {
-            loader: Arc::new(Mutex::new(None)),
-            profile: cordis_package_wasm::WasmResourceProfile::Minimal,
-            plugins: WasmPluginTable::default(),
-            base_dir: None,
-        },
+        wasm: WasmSpawnerState::new(None, None),
     })
 }
 
@@ -404,39 +370,41 @@ fn spawn_inner(
     let name = decl_name(decl);
     let inner_ctx = apply_decl_intercepts(ctx, decl)?;
     let decl_inject = parse_decl_inject(decl);
-    if name == GROUP_NAME {
+    let (comp, cfg): (Component, Arc<dyn Any + Send + Sync>) = if name == GROUP_NAME {
         let items = extract_group_items_slice(decl).to_vec();
-        let comp = Group::component(build_spec_spawner_from_env(env.clone()));
-        let merged = merge_component_inject(comp.inject_deps(), decl_inject);
-        return inner_ctx.use_component_with(
-            comp.with_inject(merged),
+        (
+            Group::component(build_spec_spawner_from_env(env.clone())),
             Arc::new(items),
-            FiberOptions::default(),
-        );
-    }
-    if let Some(comp) = env.components.get(&name) {
-        let cfg = decl.get("config").cloned().unwrap_or(ConfigValue::Null);
-        let merged = merge_component_inject(comp.inject_deps(), decl_inject);
-        return inner_ctx.use_component_with(
-            comp.with_inject(merged),
-            Arc::new(cfg),
-            FiberOptions::default(),
-        );
-    }
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-    if is_wasm_specifier(&name) {
-        return spawn_wasm_inner_fiber(&inner_ctx, decl, &name, decl_inject, &env.wasm);
-    }
-    Err(cerr(format!(
-        "MODULE_NOT_FOUND: component `{name}` not registered"
-    )))
+        )
+    } else if let Some(comp) = env.components.get(&name) {
+        (
+            comp,
+            Arc::new(decl.get("config").cloned().unwrap_or(ConfigValue::Null)),
+        )
+    } else {
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+        if is_wasm_specifier(&name) {
+            return spawn_wasm_inner_fiber(&inner_ctx, decl, &name, decl_inject, &env.wasm);
+        }
+        return Err(cerr(format!(
+            "MODULE_NOT_FOUND: component `{name}` not registered"
+        )));
+    };
+    let merged = merge_component_inject(comp.inject_deps(), decl_inject);
+    inner_ctx.use_component_with(comp.with_inject(merged), cfg, FiberOptions::default())
 }
 
-struct CtrlState {
-    current: ConfigValue,
-    local_realms: HashMap<String, RealmId>,
-    inner: Option<Fiber>,
-    disposed: bool,
+async fn start_inner(
+    iso: &Context,
+    decl: &ConfigValue,
+    env: &SpecRuntimeEnv,
+) -> Result<Option<Fiber>, CoreError> {
+    if is_decl_disabled(decl) {
+        return Ok(None);
+    }
+    let f = spawn_inner(iso, decl, env)?;
+    f.await_active().await?;
+    Ok(Some(f))
 }
 
 fn spawn_decl_fiber(
@@ -451,21 +419,10 @@ fn spawn_decl_fiber(
         let env = env.clone();
         Box::pin(async move {
             let init = (*initial_cfg).clone();
-            let (base_ctx, mut local_realms) = (ctx.clone(), HashMap::new());
-            let iso = apply_decl_isolates(&base_ctx, &init, &mut local_realms, &env.global_realms)?;
-            let inner = if !is_decl_disabled(&init) {
-                let f = spawn_inner(&iso, &init, &env)?;
-                f.await_active().await?;
-                Some(f)
-            } else {
-                None
-            };
-            let state = Arc::new(Mutex::new(CtrlState {
-                current: init,
-                local_realms,
-                inner,
-                disposed: false,
-            }));
+            let (base_ctx, mut realms) = (ctx.clone(), HashMap::new());
+            let iso = apply_decl_isolates(&base_ctx, &init, &mut realms, &env.global_realms)?;
+            let inner = start_inner(&iso, &init, &env).await?;
+            let state = Arc::new(Mutex::new((init, realms, inner, false)));
             let (u_st, u_env, u_ctx) = (Arc::clone(&state), env, base_ctx);
             let _sub = ctx.fiber().on_update(move |next_cfg, _| {
                 let (u_st, u_env, u_ctx) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone());
@@ -476,26 +433,18 @@ fn spawn_decl_fiber(
                     .clone();
                     let (old, iso) = {
                         let mut st = lock(&u_st);
-                        if st.disposed || st.current == next {
+                        if st.3 || st.0 == next {
                             return Ok(());
                         }
-                        let iso = apply_decl_isolates(
-                            &u_ctx,
-                            &next,
-                            &mut st.local_realms,
-                            &u_env.global_realms,
-                        )?;
-                        st.current = next.clone();
-                        (st.inner.take(), iso)
+                        let iso =
+                            apply_decl_isolates(&u_ctx, &next, &mut st.1, &u_env.global_realms)?;
+                        st.0 = next.clone();
+                        (st.2.take(), iso)
                     };
                     if let Some(prev) = old {
                         let _ = prev.dispose().await;
                     }
-                    if !is_decl_disabled(&next) {
-                        let f = spawn_inner(&iso, &next, &u_env)?;
-                        f.await_active().await?;
-                        lock(&u_st).inner = Some(f);
-                    }
+                    lock(&u_st).2 = start_inner(&iso, &next, &u_env).await?;
                     Ok(())
                 })
             })?;
@@ -503,8 +452,8 @@ fn spawn_decl_fiber(
                 Box::pin(async move {
                     let prev = {
                         let mut st = lock(&state);
-                        st.disposed = true;
-                        st.inner.take()
+                        st.3 = true;
+                        st.2.take()
                     };
                     if let Some(f) = prev {
                         let _ = f.dispose().await;

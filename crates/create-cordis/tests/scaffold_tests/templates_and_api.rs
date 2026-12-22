@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
 use create_cordis::{
-    ScaffoldOptions, is_valid_cargo_name, parse_args, to_valid_cargo_name, try_parse_args,
-    validate_template_rel_path,
+    ScaffoldOptions, to_valid_cargo_name, try_parse_args, validate_template_rel_path,
 };
 
 use crate::harness::{make_temp_dir, run_cli};
@@ -144,20 +143,22 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
 
 #[test]
 fn public_helpers_and_postcard_round_trip() {
-    let args = parse_args(["-y", "myapp", "-t", "wasm-plugin"]);
+    let args = try_parse_args(["-y", "myapp", "-t", "wasm-plugin"]).unwrap();
     assert!(args.yes);
     assert_eq!(args.project.as_deref(), Some("myapp"));
     assert_eq!(args.template.as_deref(), Some("wasm-plugin"));
 
     assert!(try_parse_args(["--template", "--yes"]).is_err());
-    assert!(is_valid_cargo_name("my_app-1"));
     assert_eq!(to_valid_cargo_name("My App!"), "my-app");
     assert!(validate_template_rel_path(".GIT/config").is_err());
 
     let opts = ScaffoldOptions::default();
     assert_eq!(opts.template, "rust-app");
-    let bytes = opts.to_postcard().unwrap();
-    assert_eq!(ScaffoldOptions::from_postcard(&bytes).unwrap(), opts);
+    let bytes = postcard::to_allocvec(&opts).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<ScaffoldOptions>(&bytes).unwrap(),
+        opts
+    );
 }
 
 #[test]

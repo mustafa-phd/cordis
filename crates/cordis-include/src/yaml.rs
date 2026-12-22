@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use cordis_spec::value::{ConfigObject, ConfigValue};
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
@@ -56,17 +56,15 @@ pub fn resolve_core_scalar(s: &str) -> ConfigValue {
         "-.inf" | "-.Inf" | "-.INF" => ConfigValue::Float(f64::NEG_INFINITY),
         ".nan" | ".NaN" | ".NAN" => ConfigValue::Float(f64::NAN),
         _ => {
-            if let Some(h) = s.strip_prefix("0x")
-                && let Ok(v) = i64::from_str_radix(h, 16)
-            {
-                return ConfigValue::Int(v);
-            }
-            if let Some(o) = s.strip_prefix("0o")
-                && let Ok(v) = i64::from_str_radix(o, 8)
-            {
-                return ConfigValue::Int(v);
-            }
-            if let Ok(v) = s.parse::<i64>() {
+            let int = s
+                .strip_prefix("0x")
+                .and_then(|h| i64::from_str_radix(h, 16).ok())
+                .or_else(|| {
+                    s.strip_prefix("0o")
+                        .and_then(|o| i64::from_str_radix(o, 8).ok())
+                })
+                .or_else(|| s.parse::<i64>().ok());
+            if let Some(v) = int {
                 return ConfigValue::Int(v);
             }
             if s.contains(['.', 'e', 'E'])
@@ -102,11 +100,10 @@ fn apply_merge(target: &mut ConfigObject, val: &ConfigValue) {
     match val {
         ConfigValue::Object(m) => merge(m),
         ConfigValue::Array(items) => {
-            for m in items.iter().filter_map(|i| match i {
-                ConfigValue::Object(m) => Some(m),
-                _ => None,
-            }) {
-                merge(m);
+            for item in items {
+                if let ConfigValue::Object(m) = item {
+                    merge(m);
+                }
             }
         }
         _ => {}
@@ -128,12 +125,7 @@ fn push_val(val: ConfigValue, stack: &mut [Frame], root: &mut Option<ConfigValue
         Some(Frame::Seq(items, ..)) => items.push(val),
         Some(Frame::Map(entries, pk, ..)) => match pk.take() {
             Some((k, m)) => entries.push((k, val, m)),
-            None => {
-                *pk = Some((
-                    scalar_key(&val),
-                    matches!(&val, ConfigValue::String(s) if s == "<<"),
-                ))
-            }
+            None => *pk = Some((scalar_key(&val), val.as_str() == Some("<<"))),
         },
         None => *root = Some(val),
     }
@@ -152,28 +144,25 @@ fn count_nodes(val: &ConfigValue, rem: &mut usize) -> bool {
     }
 }
 
-fn tag_suffix(tag: Option<&saphyr_parser::Tag>) -> Option<&str> {
-    tag.filter(|t| t.handle == "!" || t.handle == "tag:yaml.org,2002:")
-        .map(|t| t.suffix.as_str())
-}
-
-fn limit_err(span: Span) -> YamlError {
-    YamlError::at(
-        format!("YAML node limit exceeded (max {MAX_EVAL_NODES})"),
-        span,
-    )
-}
-
 pub fn parse_yaml(content: &str) -> ParsedDocument {
     let (mut errors, mut stack, mut anchors) = (Vec::new(), Vec::with_capacity(8), HashMap::new());
     let (mut root, mut root_pos, mut budget) = (None, None, MAX_EVAL_NODES);
+    fn tag_sfx(tag: Option<&saphyr_parser::Tag>) -> Option<&str> {
+        tag.filter(|t| t.handle == "!" || t.handle == "tag:yaml.org,2002:")
+            .map(|t| t.suffix.as_str())
+    }
+    let lim_err = |span| {
+        YamlError::at(
+            format!("YAML node limit exceeded (max {MAX_EVAL_NODES})"),
+            span,
+        )
+    };
 
     for item in Parser::new_from_str(content) {
         let (event, span) = match item {
             Ok(pair) => pair,
             Err(err) => {
-                let m = err.marker();
-                let info = err.info();
+                let (m, info) = (err.marker(), err.info());
                 let msg = if info.contains("unknown anchor") {
                     format!("Unresolved alias ({info})")
                 } else {
@@ -203,34 +192,28 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
             | Event::DocumentEnd => {}
             Event::Alias(aid) => {
                 let Some(cloned) = anchors.get(&aid).cloned() else {
-                    errors.push(YamlError::at(
-                        format!("Unresolved alias anchor #{aid}"),
-                        span,
-                    ));
+                    errors.push(YamlError::at(format!("Unresolved alias #{aid}"), span));
                     push_val(ConfigValue::Null, &mut stack, &mut root);
                     continue;
                 };
                 if !count_nodes(&cloned, &mut budget) {
-                    errors.push(limit_err(span));
+                    errors.push(lim_err(span));
                     break;
                 }
                 push_val(cloned, &mut stack, &mut root);
             }
             Event::Scalar(text, style, aid, tag) => {
                 if budget == 0 {
-                    errors.push(limit_err(span));
+                    errors.push(lim_err(span));
                     break;
                 }
                 budget -= 1;
                 let raw = text.as_ref();
-                let plain = |r| {
-                    if style == ScalarStyle::Plain {
-                        resolve_core_scalar(r)
-                    } else {
-                        ConfigValue::String(r.to_owned())
-                    }
+                let plain = |r| match style {
+                    ScalarStyle::Plain => resolve_core_scalar(r),
+                    _ => ConfigValue::String(r.to_owned()),
                 };
-                let val = match (tag.as_deref(), tag_suffix(tag.as_deref())) {
+                let val = match (tag.as_deref(), tag_sfx(tag.as_deref())) {
                     (None, _) => plain(raw),
                     (_, Some("js")) => ConfigValue::JsExpr(raw.to_owned()),
                     (_, Some("str")) => ConfigValue::String(raw.to_owned()),
@@ -238,15 +221,13 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
                     (_, Some("bool" | "int" | "float")) => resolve_core_scalar(raw),
                     (_, Some("raw")) => ConfigValue::RawValue(Box::new(plain(raw))),
                     (Some(t), _) => {
-                        errors.push(YamlError::at(
-                            format!("Unresolved tag: {}{}", t.handle, t.suffix),
-                            span,
-                        ));
+                        let msg = format!("Unresolved tag: {}{}", t.handle, t.suffix);
+                        errors.push(YamlError::at(msg, span));
                         ConfigValue::String(raw.to_owned())
                     }
                 };
                 if style != ScalarStyle::Plain
-                    && matches!(val, ConfigValue::String(ref s) if s == "<<")
+                    && val.as_str() == Some("<<")
                     && let Some(Frame::Map(_, pk @ None, ..)) = stack.last_mut()
                 {
                     *pk = Some(("<<".to_owned(), false));
@@ -259,25 +240,21 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
             }
             Event::SequenceStart(aid, ref tag) | Event::MappingStart(aid, ref tag) => {
                 if stack.len() >= MAX_EVAL_DEPTH {
-                    errors.push(YamlError::at(
-                        format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"),
-                        span,
-                    ));
+                    let msg = format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})");
+                    errors.push(YamlError::at(msg, span));
                     break;
                 }
                 if budget == 0 {
-                    errors.push(limit_err(span));
+                    errors.push(lim_err(span));
                     break;
                 }
                 budget -= 1;
-                let suffix = tag_suffix(tag.as_deref());
+                let suffix = tag_sfx(tag.as_deref());
                 if let Some(t) = tag.as_deref()
                     && !matches!(suffix, Some("raw" | "seq" | "map"))
                 {
-                    errors.push(YamlError::at(
-                        format!("Unresolved tag: {}{}", t.handle, t.suffix),
-                        span,
-                    ));
+                    let msg = format!("Unresolved tag: {}{}", t.handle, t.suffix);
+                    errors.push(YamlError::at(msg, span));
                 }
                 let raw = suffix == Some("raw");
                 stack.push(if matches!(event, Event::SequenceStart(..)) {
@@ -288,11 +265,10 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
             }
             Event::SequenceEnd | Event::MappingEnd => {
                 let Some(frame) = stack.pop() else { continue };
-                let (val, aid, raw) = match frame {
+                let (mut val, aid, raw) = match frame {
                     Frame::Seq(items, aid, raw) => (ConfigValue::Array(items), aid, raw),
                     Frame::Map(entries, _, aid, raw) => {
-                        let (mut obj, mut merges) =
-                            (ConfigObject::with_capacity(entries.len()), Vec::new());
+                        let (mut obj, mut merges) = (ConfigObject::new(), Vec::new());
                         for (k, v, m) in entries {
                             if m {
                                 merges.push(v);
@@ -306,11 +282,9 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
                         (ConfigValue::Object(obj), aid, raw)
                     }
                 };
-                let val = if raw {
-                    ConfigValue::RawValue(Box::new(val))
-                } else {
-                    val
-                };
+                if raw {
+                    val = ConfigValue::RawValue(Box::new(val));
+                }
                 if aid != 0 {
                     anchors.insert(aid, val.clone());
                 }
@@ -386,7 +360,6 @@ fn emit_str(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -410,11 +383,13 @@ fn emit_value(val: &ConfigValue, indent: usize, out: &mut String) {
         ConfigValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         ConfigValue::Int(i) => out.push_str(&i.to_string()),
         ConfigValue::Float(f) if f.is_nan() => out.push_str(".nan"),
-        ConfigValue::Float(f) if f.is_infinite() => out.push_str(if f.is_sign_negative() {
-            "-.inf"
-        } else {
-            ".inf"
-        }),
+        ConfigValue::Float(f) if f.is_infinite() => {
+            out.push_str(if f.is_sign_negative() {
+                "-.inf"
+            } else {
+                ".inf"
+            });
+        }
         ConfigValue::Float(f) => {
             let s = f.to_string();
             out.push_str(&s);
@@ -434,33 +409,31 @@ fn emit_value(val: &ConfigValue, indent: usize, out: &mut String) {
         }
         ConfigValue::Opaque(id) => out.push_str(&id.to_string()),
         ConfigValue::Array(items) if items.is_empty() => out.push_str("[]"),
-        ConfigValue::Array(items) => emit_seq(items, indent, out),
+        ConfigValue::Array(items) => {
+            let pad = " ".repeat(indent);
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&pad);
+                match item {
+                    ConfigValue::Object(obj) if !obj.is_empty() => {
+                        out.push_str("- ");
+                        emit_map(obj, indent + 2, true, out);
+                    }
+                    ConfigValue::Array(sub) if !sub.is_empty() => {
+                        out.push_str("-\n");
+                        emit_value(item, indent + 2, out);
+                    }
+                    _ => {
+                        out.push_str("- ");
+                        emit_value(item, indent + 2, out);
+                    }
+                }
+            }
+        }
         ConfigValue::Object(obj) if obj.is_empty() => out.push_str("{}"),
         ConfigValue::Object(obj) => emit_map(obj, indent, false, out),
-    }
-}
-
-fn emit_seq(items: &[ConfigValue], indent: usize, out: &mut String) {
-    let pad = " ".repeat(indent);
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(&pad);
-        match item {
-            ConfigValue::Object(obj) if !obj.is_empty() => {
-                out.push_str("- ");
-                emit_map(obj, indent + 2, true, out);
-            }
-            ConfigValue::Array(sub) if !sub.is_empty() => {
-                out.push_str("-\n");
-                emit_seq(sub, indent + 2, out);
-            }
-            _ => {
-                out.push_str("- ");
-                emit_value(item, indent + 2, out);
-            }
-        }
     }
 }
 

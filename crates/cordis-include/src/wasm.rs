@@ -12,8 +12,11 @@ use cordis_package_wasm::{
     WasmPluginObserver, WasmResourceProfile, find_wasm_sidecar_manifest,
     load_wasm_sidecar_manifest,
 };
-use cordis_spec::{ConfigValue, GROUP_NAME, GroupAction, HostError};
+use cordis_spec::{ConfigValue, GROUP_NAME};
 use url::Url;
+
+use crate::error::HostError;
+use crate::group::GroupAction;
 
 use crate::host::{
     ComponentMap, decl_name, extract_group_items_slice, is_decl_disabled, is_wasm_specifier,
@@ -101,14 +104,12 @@ impl WasmPluginTable {
     pub fn record_for_fiber(&self, fiber_id: u64, plugin: ActiveWasmPlugin) {
         let mut st = lock(&self.inner);
         let path = plugin.path.clone();
-        let _ = st.ledger.append_postcard(
-            "include.wasm.load",
-            &(
-                path.to_string_lossy().into_owned(),
-                plugin.digest,
-                plugin.signer_key_id,
-            ),
+        let rec = (
+            path.to_string_lossy().into_owned(),
+            plugin.digest,
+            plugin.signer_key_id,
         );
+        let _ = st.ledger.append_postcard("include.wasm.load", &rec);
         if let Some(prev) = st.by_fiber.insert(fiber_id, path.clone()) {
             if prev == path
                 && let Some((slot, _)) = st.by_path.get_mut(&path)
@@ -118,12 +119,13 @@ impl WasmPluginTable {
             }
             st.evict(&prev);
         }
-        if let Some((slot, refs)) = st.by_path.get_mut(&path) {
-            *slot = plugin;
-            *refs += 1;
-        } else {
-            st.by_path.insert(path, (plugin, 1));
-        }
+        st.by_path
+            .entry(path)
+            .and_modify(|(slot, refs)| {
+                *slot = plugin.clone();
+                *refs += 1;
+            })
+            .or_insert((plugin, 1));
     }
 }
 
@@ -152,31 +154,22 @@ pub(crate) fn resolve_confined_wasm_path(
             Ok(PathBuf::from(clean))
         };
     };
-    if clean.is_empty()
-        || clean.contains('\0')
-        || (clean.len() >= 5 && clean[..5].eq_ignore_ascii_case("file:"))
-        || Path::new(clean).is_absolute()
-    {
+    let is_file = clean.len() >= 5 && clean[..5].eq_ignore_ascii_case("file:");
+    if clean.is_empty() || clean.contains('\0') || is_file || Path::new(clean).is_absolute() {
         return Err(format!(
-            "wasm specifier `{spec}` must be relative to {}",
+            "wasm `{spec}` must be relative to {}",
             base.display()
         ));
     }
-    let mut has_normal = false;
-    for c in Path::new(clean).components() {
-        match c {
-            PathComponent::CurDir => {}
-            PathComponent::Normal(_) => has_normal = true,
-            _ => {
-                return Err(format!(
-                    "wasm specifier `{spec}` escapes {}",
-                    base.display()
-                ));
-            }
-        }
-    }
+    let has_normal = Path::new(clean)
+        .components()
+        .try_fold(false, |ok, c| match c {
+            PathComponent::CurDir => Ok(ok),
+            PathComponent::Normal(_) => Ok(true),
+            _ => Err(format!("wasm `{spec}` escapes {}", base.display())),
+        })?;
     if !has_normal {
-        return Err(format!("wasm specifier `{spec}` has no file component"));
+        return Err(format!("wasm `{spec}` has no file component"));
     }
     ensure_confined(&base.join(clean), base, spec)
 }
@@ -203,6 +196,14 @@ pub(crate) struct WasmSpawnerState {
 }
 
 impl WasmSpawnerState {
+    pub(crate) fn new(loader: Option<WasmPluginLoader>, base_dir: Option<PathBuf>) -> Self {
+        Self {
+            loader: Arc::new(Mutex::new(loader)),
+            profile: WasmResourceProfile::Minimal,
+            plugins: WasmPluginTable::default(),
+            base_dir,
+        }
+    }
     fn loader(&self) -> Result<WasmPluginLoader, CoreError> {
         let mut g = lock(&self.loader);
         if let Some(ref l) = *g {
@@ -232,15 +233,10 @@ fn prepare_wasm_decl(
             .map_err(|e| herr("INVALID_WASM_CONFIG", e))?;
     }
     if let Some(l) = loader {
-        let _ = l
-            .resolve_manifest_limits(&manifest)
-            .map_err(|e| herr("WASM_POLICY_DENIED", e))?;
-        let _ = l
-            .resolve_manifest_wasi_policy(&manifest)
-            .map_err(|e| herr("WASM_POLICY_DENIED", e))?;
-        let _ = l
-            .resolve_manifest_fs_scope(&manifest)
-            .map_err(|e| herr("WASM_POLICY_DENIED", e))?;
+        let pe = |e| herr("WASM_POLICY_DENIED", e);
+        l.resolve_manifest_limits(&manifest).map_err(pe)?;
+        l.resolve_manifest_wasi_policy(&manifest).map_err(pe)?;
+        l.resolve_manifest_fs_scope(&manifest).map_err(pe)?;
     }
     Ok((path, manifest))
 }
@@ -251,28 +247,26 @@ pub(crate) fn validate_wasm_actions_sync(
     loader: Option<&WasmPluginLoader>,
     components: &ComponentMap,
 ) -> Result<(), HostError> {
+    let ctx = (base_dir, loader, components);
     fn walk(
         decl: &ConfigValue,
-        base: Option<&Path>,
-        loader: Option<&WasmPluginLoader>,
-        comps: &ComponentMap,
+        ctx: (Option<&Path>, Option<&WasmPluginLoader>, &ComponentMap),
         anc_dis: bool,
     ) -> Result<(), HostError> {
         let decl = unwrap_raw(decl);
-        let dis = anc_dis || is_decl_disabled(decl);
-        let name = decl_name(decl);
+        let (dis, name) = (anc_dis || is_decl_disabled(decl), decl_name(decl));
         if name == GROUP_NAME {
             for item in extract_group_items_slice(decl) {
-                walk(item, base, loader, comps, dis)?;
+                walk(item, ctx, dis)?;
             }
-        } else if !dis && !comps.contains(&name) && is_wasm_specifier(&name) {
-            let _ = prepare_wasm_decl(decl, &name, base, loader)?;
+        } else if !dis && !ctx.2.contains(&name) && is_wasm_specifier(&name) {
+            let _ = prepare_wasm_decl(decl, &name, ctx.0, ctx.1)?;
         }
         Ok(())
     }
     for a in actions {
         if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
-            walk(config, base_dir, loader, components, false)?;
+            walk(config, ctx, false)?;
         }
     }
     Ok(())
@@ -290,24 +284,25 @@ pub(crate) fn spawn_wasm_inner_fiber(
         .map_err(|e| cerr(format!("{}: {}", e.code, e.message)))?;
     let manifest = Arc::new(manifest);
     let inject = merge_component_inject(&manifest.to_inject(), decl_inject);
-    let (table, spec, m_exec) = (wasm.plugins.clone(), name.to_owned(), Arc::clone(&manifest));
+    let shared = Arc::new((
+        path,
+        manifest,
+        loader,
+        wasm.plugins.clone(),
+        name.to_owned(),
+    ));
     let wrapper = Component::from_executor(Arc::new(move |ctx, raw_cfg| {
-        let (path, manifest, loader, table, spec) = (
-            path.clone(),
-            Arc::clone(&m_exec),
-            loader.clone(),
-            table.clone(),
-            spec.clone(),
-        );
+        let shared = Arc::clone(&shared);
         Box::pin(async move {
+            let (path, manifest, loader, table, spec) = &*shared;
             let cur = raw_cfg
                 .downcast::<ConfigValue>()
-                .map_err(|_| cerr("wasm config type mismatch"))?;
+                .map_err(|_| cerr("wasm config mismatch"))?;
             if is_decl_disabled(&cur) {
                 return Ok(EffectOutput::None);
             }
             let compiled = loader
-                .compile_file_with_manifest_async(&path, &manifest)
+                .compile_file_with_manifest_async(path, manifest)
                 .await
                 .map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))?;
             let (digest, signer_key_id) = (compiled.digest(), compiled.signer_key_id());
@@ -322,29 +317,33 @@ pub(crate) fn spawn_wasm_inner_fiber(
                 _ => WasmPluginConfig::empty(),
             };
             let observer = WasmPluginObserver::new();
-            let comp = loader
-                .into_component_with_manifest(compiled, &manifest, Some(observer.clone()))
+            let component = loader
+                .into_component_with_manifest(compiled, manifest, Some(observer.clone()))
                 .map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?;
-            let child =
-                ctx.use_component_with(comp.clone(), Arc::new(wasm_cfg), FiberOptions::default())?;
+            let child = ctx.use_component_with(
+                component.clone(),
+                Arc::new(wasm_cfg),
+                FiberOptions::default(),
+            )?;
             child.await_active().await?;
             let fid = ctx.fiber().id();
             table.record_for_fiber(
                 fid,
                 ActiveWasmPlugin {
-                    path,
-                    specifier: spec,
-                    component: comp,
-                    manifest,
+                    path: path.clone(),
+                    specifier: spec.clone(),
+                    component,
+                    manifest: Arc::clone(manifest),
                     observer,
                     digest,
                     signer_key_id,
                 },
             );
+            let tbl = table.clone();
             Ok(EffectOutput::async_disposer(move || {
                 Box::pin(async move {
                     let _ = child.dispose().await;
-                    let _ = table.remove_by_fiber(fid);
+                    let _ = tbl.remove_by_fiber(fid);
                     Ok(())
                 })
             }))
