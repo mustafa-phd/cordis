@@ -2,7 +2,7 @@
 
 use cordis_core::lock::lock;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -712,5 +712,106 @@ async fn populate_enforces_quotas_atomically_and_accounts_for_overwrites() {
             .unwrap()
             .size,
         8
+    );
+}
+
+#[tokio::test]
+async fn stream_write_bounded_by_max_total_bytes_stops_reading_early() {
+    let mem = MemoryFs::new().with_max_total_bytes(1024);
+    let url = Url::parse("memory:///oversized.bin").unwrap();
+
+    let chunks_polled = Arc::new(AtomicUsize::new(0));
+    let bytes_polled = Arc::new(AtomicUsize::new(0));
+    let chunks_counter = Arc::clone(&chunks_polled);
+    let bytes_counter = Arc::clone(&bytes_polled);
+
+    // 64 chunks * 256 bytes = 16 KiB (> 1024 bytes, << 64 MiB default max_file_bytes).
+    let stream: cordis_fs::ByteStream =
+        Box::pin(futures_util::stream::unfold(0usize, move |idx| {
+            let chunks_counter = Arc::clone(&chunks_counter);
+            let bytes_counter = Arc::clone(&bytes_counter);
+            async move {
+                if idx >= 64 {
+                    return None;
+                }
+                chunks_counter.fetch_add(1, Ordering::SeqCst);
+                bytes_counter.fetch_add(256, Ordering::SeqCst);
+                Some((Ok(vec![0xABu8; 256]), idx + 1))
+            }
+        }));
+
+    let err = mem
+        .write(url.clone(), stream, TransferOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::Unknown);
+    // 4 chunks fit (1024 bytes); the 5th chunk (1280 > 1024) triggers immediate rejection.
+    assert_eq!(chunks_polled.load(Ordering::SeqCst), 5);
+    assert_eq!(bytes_polled.load(Ordering::SeqCst), 1280);
+    assert_eq!(
+        mem.stat(url.clone(), false).await.unwrap_err().code,
+        FsErrorCode::NotFound
+    );
+
+    // A stream at the exact 1024-byte quota still succeeds.
+    mem.write(
+        url.clone(),
+        bytes_stream(vec![0xCDu8; 1024]),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mem.stat(url, false).await.unwrap().size, 1024);
+}
+
+#[tokio::test]
+async fn stream_write_with_zero_max_total_bytes_allows_empty_and_rejects_non_empty() {
+    let mem = MemoryFs::new().with_max_total_bytes(0);
+    let empty_url = Url::parse("memory:///empty.bin").unwrap();
+    let nonempty_url = Url::parse("memory:///nonempty.bin").unwrap();
+
+    // 0-byte writes succeed (both empty stream and stream yielding only empty chunks).
+    mem.write(
+        empty_url.clone(),
+        bytes_stream(Vec::new()),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mem.stat(empty_url.clone(), false).await.unwrap().size, 0);
+
+    let zero_chunks: cordis_fs::ByteStream = Box::pin(futures_util::stream::iter(vec![
+        Ok(Vec::new()),
+        Ok(Vec::new()),
+    ]));
+    mem.write(empty_url.clone(), zero_chunks, TransferOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(mem.stat(empty_url, false).await.unwrap().size, 0);
+
+    // Non-empty stream is rejected on the very first non-empty chunk without polling further.
+    let chunks_polled = Arc::new(AtomicUsize::new(0));
+    let chunks_counter = Arc::clone(&chunks_polled);
+    let stream: cordis_fs::ByteStream =
+        Box::pin(futures_util::stream::unfold(0usize, move |idx| {
+            let chunks_counter = Arc::clone(&chunks_counter);
+            async move {
+                if idx >= 8 {
+                    return None;
+                }
+                chunks_counter.fetch_add(1, Ordering::SeqCst);
+                Some((Ok(vec![1u8; 1]), idx + 1))
+            }
+        }));
+
+    let err = mem
+        .write(nonempty_url.clone(), stream, TransferOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::Unknown);
+    assert_eq!(chunks_polled.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mem.stat(nonempty_url, false).await.unwrap_err().code,
+        FsErrorCode::NotFound
     );
 }
