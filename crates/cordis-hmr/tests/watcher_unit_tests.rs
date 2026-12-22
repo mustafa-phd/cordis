@@ -762,3 +762,86 @@ fn server_epoch_is_unique_per_instance_and_cursor_ahead_triggers_full_reload() {
     assert!(full_ahead);
     assert_eq!(latest_ahead, 0);
 }
+
+#[test]
+fn skipped_digest_unchanged_clears_active_error_while_other_skip_reasons_preserve_it() {
+    use cordis_hmr::protocol::ReloadError;
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+
+    let path_a = "/plugins/alpha.wasm";
+    let path_b = "/plugins/beta.wasm";
+
+    hmr.publish_event(ReloadEvent::Failed {
+        path: path_a.to_owned(),
+        error: ReloadError {
+            phase: ReloadErrorPhase::Compile,
+            plugin_name: "alpha".to_owned(),
+            path: path_a.to_owned(),
+            message: "alpha broken".to_owned(),
+            fiber_ids: Vec::new(),
+        },
+    });
+    hmr.publish_event(ReloadEvent::Failed {
+        path: path_b.to_owned(),
+        error: ReloadError {
+            phase: ReloadErrorPhase::Compile,
+            plugin_name: "beta".to_owned(),
+            path: path_b.to_owned(),
+            message: "beta broken".to_owned(),
+            fiber_ids: Vec::new(),
+        },
+    });
+    assert_eq!(
+        hmr.status()
+            .last_error
+            .as_ref()
+            .map(|e| e.plugin_name.as_str()),
+        Some("beta")
+    );
+
+    // Unrelated skip reasons must NOT clear active errors.
+    for reason in [
+        "non-.wasm file ignored",
+        "plugin path is not registered",
+        "debounced",
+    ] {
+        hmr.publish_event(ReloadEvent::Skipped {
+            path: path_b.to_owned(),
+            reason: reason.to_owned(),
+        });
+        assert_eq!(
+            hmr.status()
+                .last_error
+                .as_ref()
+                .map(|e| e.plugin_name.as_str()),
+            Some("beta"),
+            "unrelated skip reason `{reason}` must not clear active error"
+        );
+    }
+
+    // Skipped with "artifact digest unchanged" clears beta and falls back to alpha.
+    hmr.publish_event(ReloadEvent::Skipped {
+        path: path_b.to_owned(),
+        reason: "artifact digest unchanged".to_owned(),
+    });
+    assert_eq!(
+        hmr.status()
+            .last_error
+            .as_ref()
+            .map(|e| e.plugin_name.as_str()),
+        Some("alpha")
+    );
+
+    // Skipped with "artifact digest unchanged" for alpha clears the last active error.
+    hmr.publish_event(ReloadEvent::Skipped {
+        path: path_a.to_owned(),
+        reason: "artifact digest unchanged".to_owned(),
+    });
+    assert_eq!(hmr.status().last_error, None);
+    assert_eq!(hmr.status().skipped_count, 5);
+}

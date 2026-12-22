@@ -534,6 +534,7 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
 
   var RECONNECT_INITIAL_MS = 250;
   var RECONNECT_MAX_MS = 5000;
+  var SKIP_REASON_DIGEST_UNCHANGED = "artifact digest unchanged";
   var activeErrors = new Map();
   var currentSource = null;
   var reconnectTimer = null;
@@ -684,6 +685,19 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
       var payload = parsePayload(ev.data);
       if (!payload) {
         return;
+      }
+      if (
+        payload.event &&
+        payload.event.reason === SKIP_REASON_DIGEST_UNCHANGED &&
+        typeof payload.event.path === "string" &&
+        payload.event.path
+      ) {
+        activeErrors.delete(payload.event.path);
+        if (activeErrors.size === 0) {
+          clearOverlay();
+        } else {
+          showOverlay(activeErrors.values().next().value);
+        }
       }
       dispatch("skipped", payload.event, payload);
     });
