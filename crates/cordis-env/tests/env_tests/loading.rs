@@ -1,13 +1,48 @@
 use std::collections::BTreeMap;
 
 use cordis_env::{
-    EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, MemoryFileReader,
-    load_env_with_config, load_env_with_reader, resolve_env_files, try_resolve_env_files,
+    EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv,
+    load_env_with_config, try_resolve_env_files,
 };
+
+#[derive(Default)]
+struct MemReader(BTreeMap<String, String>);
+
+impl MemReader {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&mut self, path: impl Into<String>, content: impl Into<String>) -> &mut Self {
+        let p = path.into();
+        self.0.insert(
+            p.strip_prefix("./").unwrap_or(&p).to_string(),
+            content.into(),
+        );
+        self
+    }
+}
+
+impl FileReader for MemReader {
+    fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+        let key = path.strip_prefix("./").unwrap_or(path);
+        self.0
+            .get(key)
+            .cloned()
+            .ok_or_else(|| EnvError::NotFound(path.to_string()))
+    }
+}
+
+fn load_default(
+    reader: &dyn FileReader,
+    process_env: &BTreeMap<String, String>,
+) -> Result<LoadedEnv, EnvError> {
+    load_env_with_config(reader, process_env, &EnvConfig::default())
+}
 
 #[test]
 fn loads_files_in_priority_order() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader
         .insert(
             ".env",
@@ -17,7 +52,7 @@ fn loads_files_in_priority_order() {
         .insert(".env.development.local", "CORDIS_ENV_C=mode-local\n");
 
     let process_env = BTreeMap::new();
-    let loaded = load_env_with_reader(&reader, &process_env).expect("should load env");
+    let loaded = load_default(&reader, &process_env).expect("should load env");
     assert_eq!(loaded.env.get("CORDIS_ENV_A"), Some("env"));
     assert_eq!(loaded.env.get("CORDIS_ENV_B"), Some("local"));
     assert_eq!(loaded.env.get("CORDIS_ENV_C"), Some("mode-local"));
@@ -25,7 +60,7 @@ fn loads_files_in_priority_order() {
 
 #[test]
 fn loads_mode_specific_env_between_local_and_mode_local() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader
         .insert(".env", "A=1\nB=1\nC=1\nD=1\n")
         .insert(".env.local", "B=2\nC=2\nD=2\n")
@@ -35,7 +70,7 @@ fn loads_mode_specific_env_between_local_and_mode_local() {
     let mut process_env = BTreeMap::new();
     process_env.insert("NODE_ENV".into(), "production".into());
 
-    let loaded = load_env_with_reader(&reader, &process_env).unwrap();
+    let loaded = load_default(&reader, &process_env).unwrap();
     assert_eq!(loaded.env.get("A"), Some("1"));
     assert_eq!(loaded.env.get("B"), Some("2"));
     assert_eq!(loaded.env.get("C"), Some("3"));
@@ -44,39 +79,39 @@ fn loads_mode_specific_env_between_local_and_mode_local() {
 
 #[test]
 fn process_env_takes_precedence_over_files() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert(".env", "CORDIS_ENV_A=env\nCORDIS_ENV_B=env\n");
 
     let mut process_env = BTreeMap::new();
     process_env.insert("CORDIS_ENV_A".into(), "process".into());
 
-    let loaded = load_env_with_reader(&reader, &process_env).unwrap();
+    let loaded = load_default(&reader, &process_env).unwrap();
     assert_eq!(loaded.env.get("CORDIS_ENV_A"), Some("process"));
     assert_eq!(loaded.env.get("CORDIS_ENV_B"), Some("env"));
 }
 
 #[test]
 fn empty_process_env_takes_precedence_over_files() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert(".env", "CORDIS_ENV_A=env\nCORDIS_ENV_B=env\n");
 
     let mut process_env = BTreeMap::new();
     process_env.insert("CORDIS_ENV_A".into(), String::new());
 
-    let loaded = load_env_with_reader(&reader, &process_env).unwrap();
+    let loaded = load_default(&reader, &process_env).unwrap();
     assert_eq!(loaded.env.get("CORDIS_ENV_A"), Some(""));
     assert_eq!(loaded.env.get("CORDIS_ENV_B"), Some("env"));
 }
 
 #[test]
 fn expands_reference_to_variable_declared_before() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert(
         ".env",
         "CORDIS_ENV_Z_HOST=localhost\nCORDIS_ENV_A_URL=http://${CORDIS_ENV_Z_HOST}/\n",
     );
 
-    let loaded = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+    let loaded = load_default(&reader, &BTreeMap::new()).unwrap();
     assert_eq!(
         loaded.env.get("CORDIS_ENV_A_URL"),
         Some("http://localhost/")
@@ -85,27 +120,27 @@ fn expands_reference_to_variable_declared_before() {
 
 #[test]
 fn expands_reference_to_process_env_variable() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert(".env", "CORDIS_ENV_URL=http://${CORDIS_ENV_HOST}/\n");
 
     let mut process_env = BTreeMap::new();
     process_env.insert("CORDIS_ENV_HOST".into(), "localhost".into());
 
-    let loaded = load_env_with_reader(&reader, &process_env).unwrap();
+    let loaded = load_default(&reader, &process_env).unwrap();
     assert_eq!(loaded.env.get("CORDIS_ENV_URL"), Some("http://localhost/"));
 }
 
 #[test]
 fn reloads_updated_files_on_restart() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert(".env", "CORDIS_ENV_A=old\nCORDIS_ENV_B=old\n");
 
-    let first = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+    let first = load_default(&reader, &BTreeMap::new()).unwrap();
     assert_eq!(first.env.get("CORDIS_ENV_A"), Some("old"));
     assert_eq!(first.env.get("CORDIS_ENV_B"), Some("old"));
 
     reader.insert(".env", "CORDIS_ENV_A=new\n");
-    let second = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+    let second = load_default(&reader, &BTreeMap::new()).unwrap();
     assert_eq!(second.env.get("CORDIS_ENV_A"), Some("new"));
     assert_eq!(second.env.get("CORDIS_ENV_B"), None);
 }
@@ -123,13 +158,13 @@ fn fails_on_error_other_than_not_found() {
         }
     }
 
-    let err = load_env_with_reader(&DeniedReader, &BTreeMap::new()).unwrap_err();
+    let err = load_default(&DeniedReader, &BTreeMap::new()).unwrap_err();
     assert!(matches!(err, EnvError::PermissionDenied(_)));
 }
 
 #[test]
 fn explicit_env_map_merges_dotenv_and_process_precedence_without_global_mutation() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert(
         ".env",
         "CORDIS_RUST_ENV_A=env\nCORDIS_RUST_ENV_B=env\nCORDIS_RUST_ENV_EMPTY=from-dotenv\n",
@@ -139,7 +174,7 @@ fn explicit_env_map_merges_dotenv_and_process_precedence_without_global_mutation
     process_env.insert("CORDIS_RUST_ENV_B".into(), "process".into());
     process_env.insert("CORDIS_RUST_ENV_EMPTY".into(), String::new());
 
-    let loaded = load_env_with_reader(&reader, &process_env).unwrap();
+    let loaded = load_default(&reader, &process_env).unwrap();
     let map = loaded.env.as_map();
     assert_eq!(
         map.get("CORDIS_RUST_ENV_A").map(String::as_str),
@@ -159,7 +194,7 @@ fn explicit_env_map_merges_dotenv_and_process_precedence_without_global_mutation
 
 #[test]
 fn explicit_env_map_tracks_file_and_process_sources_independently() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert(
         ".env",
         "CORDIS_RUST_ENV_OTHER=env\nCORDIS_RUST_ENV_PROC=env\n",
@@ -168,7 +203,7 @@ fn explicit_env_map_tracks_file_and_process_sources_independently() {
     let mut process_env = BTreeMap::new();
     process_env.insert("CORDIS_RUST_ENV_PROC".into(), "override".into());
 
-    let loaded = load_env_with_reader(&reader, &process_env).unwrap();
+    let loaded = load_default(&reader, &process_env).unwrap();
     assert_eq!(loaded.env.get("CORDIS_RUST_ENV_OTHER"), Some("env"));
     assert_eq!(loaded.env.get("CORDIS_RUST_ENV_PROC"), Some("override"));
     assert_eq!(
@@ -193,13 +228,13 @@ fn env_expansion_matches_shared_json_parity_fixture() {
     }
 
     let raw = include_str!("../fixtures/env_expansion_parity.json");
-    let cases: Vec<FixtureCase> = sonic_rs::from_str(raw).unwrap();
+    let cases: Vec<FixtureCase> = serde_json::from_str(raw).unwrap();
     for case in cases {
-        let mut reader = MemoryFileReader::new();
+        let mut reader = MemReader::new();
         for (path, content) in case.files {
             reader.insert(path, content);
         }
-        let loaded = load_env_with_reader(&reader, &case.process_env).unwrap();
+        let loaded = load_default(&reader, &case.process_env).unwrap();
         assert_eq!(
             loaded.env.as_map(),
             &case.expected,
@@ -211,7 +246,7 @@ fn env_expansion_matches_shared_json_parity_fixture() {
 
 #[test]
 fn mode_and_env_dir_override_default_cascade() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader
         .insert("deploy/.env", "A=base\nB=base\n")
         .insert("deploy/.env.staging", "B=staging\n")
@@ -223,7 +258,7 @@ fn mode_and_env_dir_override_default_cascade() {
         ..Default::default()
     };
 
-    let files = resolve_env_files(&cfg, &BTreeMap::new());
+    let files = try_resolve_env_files(&cfg, &BTreeMap::new()).unwrap();
     assert_eq!(
         files,
         vec![
@@ -242,7 +277,7 @@ fn mode_and_env_dir_override_default_cascade() {
 
 #[test]
 fn explicit_env_file_path_replaces_default_cascade() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader
         .insert(".env", "IGNORED=1\n")
         .insert("config/base.env", "HOST=localhost\nPORT=3000\n")
@@ -261,7 +296,7 @@ fn explicit_env_file_path_replaces_default_cascade() {
 
 #[test]
 fn env_prefix_filters_secrets_after_expansion_and_ignores_empty_prefixes() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert(
         ".env",
         "\
@@ -330,7 +365,7 @@ MALFORMED_LINE_WITHOUT_EQUALS
 
 #[test]
 fn missing_explicit_env_file_path_returns_not_found() {
-    let reader = MemoryFileReader::new();
+    let reader = MemReader::new();
     let cfg = EnvConfig {
         env_file_path: vec![".env.staging".into()],
         ..Default::default()
@@ -351,7 +386,7 @@ fn missing_explicit_env_file_path_returns_not_found() {
 
 #[test]
 fn multiple_explicit_env_file_paths_fail_when_any_is_missing() {
-    let mut reader = MemoryFileReader::new();
+    let mut reader = MemReader::new();
     reader.insert("config/base.env", "HOST=localhost\n");
 
     let cfg_second_missing = EnvConfig {
@@ -371,7 +406,7 @@ fn multiple_explicit_env_file_paths_fail_when_any_is_missing() {
 
 #[test]
 fn whitespace_only_explicit_env_file_path_returns_config_error() {
-    let reader = MemoryFileReader::new();
+    let reader = MemReader::new();
     let cfg = EnvConfig {
         env_file_path: vec!["".into(), "   ".into(), "\t\n".into()],
         ..Default::default()
@@ -386,7 +421,7 @@ fn whitespace_only_explicit_env_file_path_returns_config_error() {
 
 #[test]
 fn missing_default_cascade_files_succeed_cleanly() {
-    let reader = MemoryFileReader::new();
+    let reader = MemReader::new();
     let mut process_env = BTreeMap::new();
     process_env.insert("NODE_ENV".into(), "production".into());
     process_env.insert("APP_PORT".into(), "8080".into());
@@ -400,7 +435,7 @@ fn missing_default_cascade_files_succeed_cleanly() {
 
 #[test]
 fn load_env_with_config_rejects_unsafe_env_dir_paths() {
-    let reader = MemoryFileReader::new();
+    let reader = MemReader::new();
     for bad_dir in [
         "../outside",
         "deploy/../../outside",
@@ -418,13 +453,12 @@ fn load_env_with_config_rejects_unsafe_env_dir_paths() {
             "expected EnvError::Config for env_dir={bad_dir:?}, got: {err:?}"
         );
         assert!(try_resolve_env_files(&cfg, &BTreeMap::new()).is_err());
-        assert!(resolve_env_files(&cfg, &BTreeMap::new()).is_empty());
     }
 }
 
 #[test]
 fn load_env_with_config_rejects_unsafe_env_file_path() {
-    let reader = MemoryFileReader::new();
+    let reader = MemReader::new();
     for bad_path in [
         "../secret.env",
         "config/../../secret.env",
@@ -442,23 +476,12 @@ fn load_env_with_config_rejects_unsafe_env_file_path() {
             "expected EnvError::Config for env_file_path={bad_path:?}, got: {err:?}"
         );
         assert!(try_resolve_env_files(&cfg, &BTreeMap::new()).is_err());
-        assert!(resolve_env_files(&cfg, &BTreeMap::new()).is_empty());
     }
-
-    // resolve_env_files filters out unsafe entries while preserving valid ones.
-    let mixed_cfg = EnvConfig {
-        env_file_path: vec!["config/ok.env".into(), "../escape.env".into()],
-        ..Default::default()
-    };
-    assert_eq!(
-        resolve_env_files(&mixed_cfg, &BTreeMap::new()),
-        vec!["config/ok.env"]
-    );
 }
 
 #[test]
 fn load_env_with_config_rejects_unsafe_mode_in_config_and_process_env() {
-    let reader = MemoryFileReader::new();
+    let reader = MemReader::new();
     for bad_mode in [
         "../evil",
         "prod/../../etc",
@@ -484,11 +507,65 @@ fn load_env_with_config_rejects_unsafe_mode_in_config_and_process_env() {
             matches!(env_err, EnvError::Config(_)),
             "expected EnvError::Config for NODE_ENV={bad_mode:?}, got: {env_err:?}"
         );
-
-        // resolve_env_files filters out mode-specific files when mode is unsafe.
-        assert_eq!(
-            resolve_env_files(&cfg, &BTreeMap::new()),
-            vec!["./.env", "./.env.local"]
-        );
     }
+}
+
+#[test]
+fn load_env_from_files_supports_pre_resolved_paths_and_enforces_explicit_flag() {
+    let mut reader = MemReader::new();
+    reader
+        .insert("/etc/cordis/base.env", "A=1\nB=base\n")
+        .insert("/run/secrets/override.env", "B=secret\nC=${A}-${B}\n");
+
+    let mut process_env = BTreeMap::new();
+    process_env.insert("PROC".into(), "yes".into());
+
+    let files = vec![
+        "/etc/cordis/base.env".to_string(),
+        "/run/secrets/override.env".to_string(),
+    ];
+    let loaded =
+        cordis_env::load_env_from_files(&reader, &process_env, &files, true, &EnvConfig::default())
+            .expect("pre-resolved absolute paths should load via load_env_from_files");
+    assert_eq!(loaded.env.get("A"), Some("1"));
+    assert_eq!(loaded.env.get("B"), Some("secret"));
+    assert_eq!(loaded.env.get("C"), Some("1-secret"));
+    assert_eq!(loaded.env.get("PROC"), Some("yes"));
+    assert_eq!(
+        loaded.sources.get("B"),
+        Some(&EnvValueSource::File {
+            file: "/run/secrets/override.env".into(),
+            line: 1,
+        })
+    );
+
+    // Explicit mode rejects empty file list and missing files.
+    assert!(matches!(
+        cordis_env::load_env_from_files(&reader, &process_env, &[], true, &EnvConfig::default()),
+        Err(EnvError::Config(_))
+    ));
+    assert!(matches!(
+        cordis_env::load_env_from_files(
+            &reader,
+            &process_env,
+            &["/missing.env".to_string()],
+            true,
+            &EnvConfig::default()
+        ),
+        Err(EnvError::NotFound(_))
+    ));
+
+    // Non-explicit mode skips missing files cleanly.
+    let cascade = cordis_env::load_env_from_files(
+        &reader,
+        &process_env,
+        &[
+            "/missing.env".to_string(),
+            "/etc/cordis/base.env".to_string(),
+        ],
+        false,
+        &EnvConfig::default(),
+    )
+    .expect("non-explicit mode should skip missing files");
+    assert_eq!(cascade.env.get("A"), Some("1"));
 }

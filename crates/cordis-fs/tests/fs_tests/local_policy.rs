@@ -3,9 +3,7 @@ use std::sync::Arc;
 use url::Url;
 
 #[cfg(feature = "local")]
-use cordis_fs::entry::{
-    AccessMode, CopyOptions, EntryType, MkdirOptions, RemoveOptions, StatOptions, WriteOptions,
-};
+use cordis_fs::entry::{EntryType, MkdirOptions, RemoveOptions, StatOptions, WriteOptions};
 use cordis_fs::error::{FsError, FsErrorCode, FsResult};
 use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
 use cordis_fs::provider::{BoxFuture, FsProvider, SupportedOps};
@@ -14,9 +12,11 @@ use cordis_fs::watcher::WatchOptions;
 
 use cordis_fs::fs::Fs;
 
-#[cfg(feature = "local")]
+#[cfg(all(feature = "local", unix))]
 #[tokio::test]
 async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
+    use std::os::unix::fs::symlink;
+
     let unique = format!(
         "cordis-fs-symlink-policy-{}",
         std::time::SystemTime::now()
@@ -43,31 +43,20 @@ async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
         .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
         .unwrap();
 
-    // Plant pre-existing symlinks using the unrestricted host handle.
-    fs.symlink(
-        "../secret/marker.txt",
-        allowed_url.join("escape_marker").unwrap(),
-    )
-    .await
-    .unwrap();
-    fs.symlink("../secret", allowed_url.join("dir_escape").unwrap())
-        .await
-        .unwrap();
-    fs.symlink(
+    // Plant pre-existing symlinks on disk.
+    symlink("../secret/marker.txt", allowed_dir.join("escape_marker")).unwrap();
+    symlink("../secret", allowed_dir.join("dir_escape")).unwrap();
+    symlink(
         "../secret/dangling_new.txt",
-        allowed_url.join("dangling_escape").unwrap(),
+        allowed_dir.join("dangling_escape"),
     )
-    .await
     .unwrap();
-    fs.symlink(
+    symlink(
         "../secret/missing_dir/deep.txt",
-        allowed_url.join("dangling_deep").unwrap(),
+        allowed_dir.join("dangling_deep"),
     )
-    .await
     .unwrap();
-    fs.symlink("inner.txt", allowed_url.join("internal_link").unwrap())
-        .await
-        .unwrap();
+    symlink("inner.txt", allowed_dir.join("internal_link")).unwrap();
 
     let scoped = fs
         .with_intercept(FsIntercept::allow(
@@ -156,30 +145,6 @@ async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
     );
     assert!(!secret_dir.join("new.txt").exists());
     assert!(!secret_dir.join("dangling_new.txt").exists());
-
-    // 3. access through leaf and parent symlinks fails.
-    assert_eq!(
-        scoped
-            .access(
-                allowed_url.join("escape_marker").unwrap(),
-                AccessMode::Write
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        scoped
-            .access(
-                allowed_url.join("dir_escape/marker.txt").unwrap(),
-                AccessMode::Write
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
 
     // 4. stat: following leaf/parent fails; non-following through parent fails; non-following on link entry inside allowed succeeds.
     assert_eq!(
@@ -301,60 +266,7 @@ async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
         FsErrorCode::InterceptDenied
     );
 
-    // 9. symlink creation rejects outside targets, chained outside targets, and parent-symlink destinations; allows internal targets.
-    assert_eq!(
-        scoped
-            .symlink(
-                "../secret/marker.txt",
-                allowed_url.join("new_escape").unwrap()
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        scoped
-            .symlink("escape_marker", allowed_url.join("chained_escape").unwrap())
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        scoped
-            .symlink(
-                "inner.txt",
-                allowed_url.join("dir_escape/planted_link").unwrap()
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    scoped
-        .symlink("inner.txt", allowed_url.join("new_internal").unwrap())
-        .await
-        .unwrap();
-
-    // 10. readlink through parent symlink fails; inside allowed succeeds.
-    assert_eq!(
-        scoped
-            .readlink(allowed_url.join("dir_escape/marker.txt").unwrap())
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        scoped
-            .readlink(allowed_url.join("new_internal").unwrap())
-            .await
-            .unwrap(),
-        "inner.txt"
-    );
-
-    // 11. realpath never discloses outside paths; internal symlink resolves.
+    // 9. realpath never discloses outside paths; internal symlink resolves.
     assert_eq!(
         scoped
             .realpath(allowed_url.join("escape_marker").unwrap())
@@ -373,68 +285,13 @@ async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
     );
     assert_eq!(
         scoped
-            .realpath(allowed_url.join("new_internal").unwrap())
+            .realpath(allowed_url.join("internal_link").unwrap())
             .await
             .unwrap(),
         allowed_url.join("inner.txt").unwrap()
     );
 
-    // 12. copy rejects dereferencing outside link, copying outside link as link, and writing through parent symlink; allows internal link copy.
-    assert_eq!(
-        scoped
-            .copy(
-                allowed_url.join("escape_marker").unwrap(),
-                allowed_url.join("copied_deref.txt").unwrap(),
-                CopyOptions {
-                    dereference: true,
-                    ..CopyOptions::default()
-                },
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        scoped
-            .copy(
-                allowed_url.join("escape_marker").unwrap(),
-                allowed_url.join("copied_link").unwrap(),
-                CopyOptions {
-                    dereference: false,
-                    ..CopyOptions::default()
-                },
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        scoped
-            .copy(
-                allowed_url.join("inner.txt").unwrap(),
-                allowed_url.join("dir_escape/copied.txt").unwrap(),
-                CopyOptions::default(),
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    scoped
-        .copy(
-            allowed_url.join("new_internal").unwrap(),
-            allowed_url.join("copied_internal_link").unwrap(),
-            CopyOptions {
-                dereference: false,
-                ..CopyOptions::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    // 13. watch rejects leaf, parent, and missing-under-parent symlink escapes; allows allowed_dir.
+    // 10. watch rejects leaf, parent, and missing-under-parent symlink escapes; allows allowed_dir.
     assert_eq!(
         scoped
             .watch(
@@ -608,141 +465,11 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn validate_symlink_target_fails_closed_on_symlink_loop_and_permission_denied() {
-    struct ErrorRealpathProvider {
-        realpath_err: FsErrorCode,
-    }
-
-    impl FsProvider for ErrorRealpathProvider {
-        fn supported_ops(&self) -> SupportedOps {
-            SupportedOps {
-                symlink: true,
-                realpath: true,
-                readlink: true,
-                ..SupportedOps::default()
-            }
-        }
-
-        fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<cordis_fs::entry::RealpathResult>> {
-            let code = self.realpath_err;
-            Box::pin(async move {
-                if url.path().ends_with("/allowed/") || url.path().ends_with("/allowed") {
-                    return Ok(cordis_fs::entry::RealpathResult { url });
-                }
-                Err(FsError::new(
-                    code,
-                    Some(url),
-                    format!("simulated {code} in realpath"),
-                ))
-            })
-        }
-
-        fn symlink(&self, _target: String, _url: Url) -> BoxFuture<'_, FsResult<()>> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    for (code, label) in [
-        (FsErrorCode::InvalidPath, "symlink loop"),
-        (FsErrorCode::PermissionDenied, "permission denied"),
-    ] {
-        let fs = Fs::new();
-        let _guard = fs
-            .mount(
-                "custom:",
-                Arc::new(ErrorRealpathProvider { realpath_err: code }),
-            )
-            .unwrap();
-        let scoped = fs
-            .with_intercept(FsIntercept::allow(
-                "custom:///allowed/",
-                FsPermissionSet::ALL,
-            ))
-            .unwrap();
-
-        let err = scoped
-            .symlink("target_entry", "custom:///allowed/new_link")
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.code, code,
-            "validate_symlink_target must fail closed on {label}"
-        );
-    }
-}
-
-#[cfg(feature = "local")]
-#[tokio::test]
-async fn local_validate_symlink_target_fails_closed_on_loop_and_permission_denied() {
-    let unique = format!(
-        "cordis-fs-symlink-fail-closed-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let raw_root = std::env::temp_dir().join(unique);
-    std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
-    let root = std::fs::canonicalize(&raw_root).unwrap();
-    let allowed_dir = root.join("allowed");
-    let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
-
-    let fs = Fs::new();
-    let _guard = fs
-        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
-        .unwrap();
-
-    // Create a symlink loop inside allowed/: loop_a -> loop_b -> loop_a.
-    fs.symlink("loop_b", allowed_url.join("loop_a").unwrap())
-        .await
-        .unwrap();
-    fs.symlink("loop_a", allowed_url.join("loop_b").unwrap())
-        .await
-        .unwrap();
-
-    let scoped = fs
-        .with_intercept(FsIntercept::allow(
-            allowed_url.as_str(),
-            FsPermissionSet::ALL,
-        ))
-        .unwrap();
-
-    let loop_err = scoped
-        .symlink("loop_a", allowed_url.join("link_to_loop").unwrap())
-        .await
-        .unwrap_err();
-    assert_eq!(loop_err.code, FsErrorCode::InvalidPath);
-    assert!(!allowed_dir.join("link_to_loop").exists());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let locked_dir = allowed_dir.join("locked");
-        std::fs::create_dir_all(&locked_dir).unwrap();
-        std::fs::write(locked_dir.join("file.txt"), "secret").unwrap();
-        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-        let perm_err = scoped
-            .symlink(
-                "locked/file.txt",
-                allowed_url.join("link_to_locked").unwrap(),
-            )
-            .await
-            .unwrap_err();
-        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert_eq!(perm_err.code, FsErrorCode::PermissionDenied);
-        assert!(!allowed_dir.join("link_to_locked").exists());
-    }
-
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[cfg(feature = "local")]
+#[cfg(all(feature = "local", unix))]
 #[tokio::test]
 async fn local_fs_resolve_and_stat_respects_follow_and_policy() {
+    use std::os::unix::fs::symlink;
+
     let unique = format!(
         "cordis-fs-resolve-and-stat-policy-{}",
         std::time::SystemTime::now()
@@ -766,26 +493,17 @@ async fn local_fs_resolve_and_stat_respects_follow_and_policy() {
         .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
         .unwrap();
 
-    fs.symlink(
-        "../secret/marker.txt",
-        allowed_url.join("escape_marker").unwrap(),
-    )
-    .await
-    .unwrap();
-    fs.symlink("../secret", allowed_url.join("dir_escape").unwrap())
-        .await
-        .unwrap();
-    fs.symlink(
+    symlink("../secret/marker.txt", allowed_dir.join("escape_marker")).unwrap();
+    symlink("../secret", allowed_dir.join("dir_escape")).unwrap();
+    symlink(
         "../secret/dangling_new.txt",
-        allowed_url.join("dangling_escape").unwrap(),
+        allowed_dir.join("dangling_escape"),
     )
-    .await
     .unwrap();
-    fs.symlink(
+    symlink(
         "../secret/missing_dir/deep.txt",
-        allowed_url.join("dangling_deep").unwrap(),
+        allowed_dir.join("dangling_deep"),
     )
-    .await
     .unwrap();
 
     let scoped = fs

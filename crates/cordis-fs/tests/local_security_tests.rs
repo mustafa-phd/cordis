@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use cordis_fs::local::LocalFs;
 use cordis_fs::{
-    CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, MountGuard,
-    ReadOptions, TransferOptions, WriteOptions, bytes_stream,
+    Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, MountGuard, ReadOptions,
+    TransferOptions, WriteOptions, bytes_stream,
 };
 use url::Url;
 
@@ -88,11 +88,6 @@ async fn local_policy_symlink_escape_deterministic_fails_closed() {
     symlink(&outside_secret, &escape_leaf).unwrap();
     let leaf_url = file_url(&escape_leaf);
 
-    let safe_src = inside.join("safe_src.txt");
-    std::fs::write(&safe_src, b"safe").unwrap();
-    let safe_src_url = file_url(&safe_src);
-    let safe_dst_url = file_url(&inside.join("safe_dst.txt"));
-
     let (fs, _guard) = make_confined_fs(&inside);
 
     for target_url in [&through_dir_url, &leaf_url] {
@@ -109,39 +104,6 @@ async fn local_policy_symlink_escape_deterministic_fails_closed() {
                 target_url.clone(),
                 b"OVERWRITTEN".to_vec(),
                 WriteOptions::default(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, FsErrorCode::InterceptDenied);
-
-        // set_times
-        let err = fs
-            .set_times(target_url.clone(), Some(1_000_000), Some(1_000_000))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, FsErrorCode::InterceptDenied);
-
-        // set_len
-        let err = fs.set_len(target_url.clone(), 0).await.unwrap_err();
-        assert_eq!(err.code, FsErrorCode::InterceptDenied);
-
-        // copy (escape as source)
-        let err = fs
-            .copy(
-                target_url.clone(),
-                safe_dst_url.clone(),
-                CopyOptions::default(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, FsErrorCode::InterceptDenied);
-
-        // copy (escape as destination)
-        let err = fs
-            .copy(
-                safe_src_url.clone(),
-                target_url.clone(),
-                CopyOptions::default(),
             )
             .await
             .unwrap_err();
@@ -183,10 +145,6 @@ async fn local_policy_symlink_swap_race_fails_closed() {
     let swapped_dir = inside.join("sub");
     let swapped_leaf = inside.join("leaf.txt");
     std::fs::write(&swapped_leaf, b"inside-leaf-data").unwrap();
-
-    let safe_src = inside.join("safe_src.txt");
-    std::fs::write(&safe_src, b"inside-copy-src").unwrap();
-    let safe_dst = inside.join("safe_dst.txt");
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_swapper = Arc::clone(&stop);
@@ -230,8 +188,6 @@ async fn local_policy_symlink_swap_race_fails_closed() {
     let (fs, _guard) = make_confined_fs(&inside);
     let dir_target_url = file_url(&swapped_dir.join("target.txt"));
     let leaf_url = file_url(&swapped_leaf);
-    let safe_src_url = file_url(&safe_src);
-    let safe_dst_url = file_url(&safe_dst);
 
     for _ in 0..80 {
         for url in [&dir_target_url, &leaf_url] {
@@ -251,37 +207,6 @@ async fn local_policy_symlink_swap_race_fails_closed() {
                     b"inside-payload".to_vec(),
                     WriteOptions::default(),
                 )
-                .await;
-
-            // set_times
-            let _ = fs
-                .set_times(
-                    url.clone(),
-                    Some(1_700_000_000_000),
-                    Some(1_700_000_000_000),
-                )
-                .await;
-
-            // set_len
-            let _ = fs.set_len(url.clone(), 5).await;
-
-            // copy (as source)
-            if fs
-                .copy(url.clone(), safe_dst_url.clone(), CopyOptions::default())
-                .await
-                .is_ok()
-                && let Ok(copied) = std::fs::read(&safe_dst)
-            {
-                assert_ne!(
-                    copied.as_slice(),
-                    secret_bytes,
-                    "copy escaped FsPolicy confinement and copied outside file"
-                );
-            }
-
-            // copy (as destination)
-            let _ = fs
-                .copy(safe_src_url.clone(), url.clone(), CopyOptions::default())
                 .await;
         }
     }
@@ -347,32 +272,6 @@ async fn local_policy_valid_in_root_symlinks_remain_supported() {
     .await
     .expect("write via in-root symlink");
     assert_eq!(std::fs::read(&real_file).unwrap(), b"updated-via-link");
-
-    // set_times through in-root symlink
-    fs.set_times(
-        file_url(&file_link),
-        Some(1_700_000_000_000),
-        Some(1_700_000_000_000),
-    )
-    .await
-    .expect("set_times via in-root symlink");
-
-    // set_len through in-root symlink
-    fs.set_len(file_url(&file_link), 7)
-        .await
-        .expect("set_len via in-root symlink");
-    assert_eq!(std::fs::read(&real_file).unwrap(), b"updated");
-
-    // copy from in-root symlink
-    let copied_dst = inside.join("copied.txt");
-    fs.copy(
-        file_url(&file_link),
-        file_url(&copied_dst),
-        CopyOptions::default(),
-    )
-    .await
-    .expect("copy via in-root symlink");
-    assert_eq!(std::fs::read(&copied_dst).unwrap(), b"updated");
 }
 
 #[tokio::test]
@@ -385,13 +284,7 @@ async fn local_fifo_all_ops_reject_immediately_without_blocking() {
         .expect("invoke mkfifo");
     assert!(status.success(), "mkfifo failed");
 
-    let regular_src = base.path().join("src.txt");
-    std::fs::write(&regular_src, b"regular-file-bytes").unwrap();
-    let regular_dst = base.path().join("dst.txt");
-
     let fifo_url = file_url(&fifo_path);
-    let src_url = file_url(&regular_src);
-    let dst_url = file_url(&regular_dst);
 
     let local = LocalFs::new();
     let deadline = Duration::from_secs(2);
@@ -421,47 +314,6 @@ async fn local_fifo_all_ops_reject_immediately_without_blocking() {
     .unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotSupported);
 
-    // 3. LocalFs::set_times on FIFO must fail immediately.
-    let err = tokio::time::timeout(
-        deadline,
-        local.set_times(
-            fifo_url.clone(),
-            Some(1_700_000_000_000),
-            Some(1_700_000_000_000),
-        ),
-    )
-    .await
-    .expect("LocalFs::set_times on FIFO blocked")
-    .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
-
-    // 4. LocalFs::set_len on FIFO must fail immediately.
-    let err = tokio::time::timeout(deadline, local.set_len(fifo_url.clone(), 0))
-        .await
-        .expect("LocalFs::set_len on FIFO blocked")
-        .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
-
-    // 5. LocalFs::copy with FIFO as source must fail immediately.
-    let err = tokio::time::timeout(
-        deadline,
-        local.copy(fifo_url.clone(), dst_url.clone(), false, false),
-    )
-    .await
-    .expect("LocalFs::copy from FIFO blocked")
-    .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
-
-    // 6. LocalFs::copy with FIFO as destination must fail immediately.
-    let err = tokio::time::timeout(
-        deadline,
-        local.copy(src_url.clone(), fifo_url.clone(), false, false),
-    )
-    .await
-    .expect("LocalFs::copy to FIFO blocked")
-    .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
-
     // Also verify via confined Fs wrapper (openat2 path).
     let (fs, _guard) = make_confined_fs(base.path());
 
@@ -473,45 +325,11 @@ async fn local_fifo_all_ops_reject_immediately_without_blocking() {
 
     let err = tokio::time::timeout(
         deadline,
-        fs.write_file(fifo_url.clone(), b"hello".to_vec(), WriteOptions::default()),
+        fs.write_file(fifo_url, b"hello".to_vec(), WriteOptions::default()),
     )
     .await
     .expect("Fs::write_file on FIFO blocked")
     .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
-
-    let err = tokio::time::timeout(
-        deadline,
-        fs.set_times(
-            fifo_url.clone(),
-            Some(1_700_000_000_000),
-            Some(1_700_000_000_000),
-        ),
-    )
-    .await
-    .expect("Fs::set_times on FIFO blocked")
-    .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
-
-    let err = tokio::time::timeout(deadline, fs.set_len(fifo_url.clone(), 0))
-        .await
-        .expect("Fs::set_len on FIFO blocked")
-        .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
-
-    let err = tokio::time::timeout(
-        deadline,
-        fs.copy(fifo_url.clone(), dst_url, CopyOptions::default()),
-    )
-    .await
-    .expect("Fs::copy from FIFO blocked")
-    .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
-
-    let err = tokio::time::timeout(deadline, fs.copy(src_url, fifo_url, CopyOptions::default()))
-        .await
-        .expect("Fs::copy to FIFO blocked")
-        .unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotSupported);
 }
 

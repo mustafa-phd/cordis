@@ -10,39 +10,15 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use cron::{CronError, CronField, CronSchedule, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+pub use cron::{CronError, CronSchedule, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{TimerHandle, TimerService};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TimerError {
-    Disposed,
-    Timeout,
-}
-
-impl fmt::Display for TimerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Disposed => "Context has been disposed",
-            Self::Timeout => "Timer drain timed out",
-        })
-    }
-}
-
-impl std::error::Error for TimerError {}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConflictPolicy {
     #[default]
     Reject,
     Replace,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OverlapPolicy {
-    #[default]
-    Allow,
-    Skip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

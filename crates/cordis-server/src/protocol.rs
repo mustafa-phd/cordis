@@ -400,9 +400,10 @@ impl From<postcard::Error> for ServerError {
 }
 impl From<CoreError> for ServerError {
     fn from(v: CoreError) -> Self {
-        match v {
-            CoreError::Validation(e) => Self::Validation(e),
-            o => Self::Core(o),
+        match v.into_kind() {
+            cordis_core::CoreErrorKind::Validation(e) => Self::Validation(e),
+            cordis_core::CoreErrorKind::Panic(m) => Self::Internal(m),
+            o => Self::Core(o.into()),
         }
     }
 }

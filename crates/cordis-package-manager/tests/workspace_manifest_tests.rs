@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cordis_package_manager::{
-    PackageManager, PackageManagerConfig, PackageManagerError, load_workspace_manifests,
-    load_workspace_manifests_with_limit,
+    DEFAULT_MAX_FILE_BYTES, PackageManager, PackageManagerConfig, PackageManagerError,
+    load_workspace_manifests,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -60,34 +60,20 @@ async fn real_repo_root_workspace_resolves_canonical_member_paths_and_diagnostic
     let expected_core_dir = normalize_path(&canonical_root.join("crates/cordis-core"));
     assert_eq!(core_pkg.realpath, expected_core_dir);
 
-    // Verify diagnostics work on the real workspace graph.
+    // Verify adjacency queries on the real workspace graph.
     let pm_id = index.indices_by_name("cordis-package-manager")[0];
-    let tree = index.tree(pm_id, 2).expect("tree must exist for valid id");
-    assert_eq!(tree.name, "cordis-package-manager");
-    assert!(!tree.cycle);
     assert!(
-        tree.dependencies.iter().any(|d| d.name == "toml"),
-        "cordis-package-manager tree must include toml dependency"
+        index
+            .dependencies_of(pm_id)
+            .iter()
+            .any(|&d| index.packages()[d].name == "toml"),
+        "cordis-package-manager dependencies must include toml"
     );
-
-    let why_postcard = index.why("postcard");
+    let postcard_id = index.indices_by_name("postcard")[0];
     assert!(
-        why_postcard.iter().any(|chain| {
-            chain.path.first().map(|p| p.name.as_str()) == Some("postcard")
-                && chain.path.last().map(|p| p.name.as_str()) == Some("cordis-package-manager")
-        }),
-        "why(postcard) must trace back to cordis-package-manager root"
+        index.dependents_of(postcard_id).contains(&pm_id),
+        "postcard dependents must include cordis-package-manager"
     );
-
-    // Verify duplicates() entries are sorted and each has >= 2 distinct versions.
-    let dups = index.duplicates();
-    for pair in dups.windows(2) {
-        assert!(pair[0].name < pair[1].name);
-    }
-    for dup in dups {
-        assert!(dup.versions.len() >= 2);
-        assert!(dup.package_ids.len() >= 2);
-    }
 }
 
 #[tokio::test]
@@ -247,7 +233,7 @@ version = "0.3.0"
     );
 
     // Verify tool-ten was NOT matched by `tools/tool-?`.
-    let manifests = load_workspace_manifests(&tmp, Duration::from_secs(5))
+    let manifests = load_workspace_manifests(&tmp, DEFAULT_MAX_FILE_BYTES)
         .await
         .unwrap()
         .unwrap();
@@ -333,7 +319,7 @@ version = "0.1.0"
     )
     .unwrap();
 
-    let manifests = load_workspace_manifests(&tmp, Duration::from_secs(5))
+    let manifests = load_workspace_manifests(&tmp, DEFAULT_MAX_FILE_BYTES)
         .await
         .unwrap();
     assert!(manifests.is_none());
@@ -385,8 +371,8 @@ async fn malformed_root_and_member_toml_return_manifest_parse_error() {
         .err()
         .expect("malformed root Cargo.toml must fail");
     assert!(
-        matches!(err, PackageManagerError::ManifestParse { .. }),
-        "expected ManifestParse, got: {err:?}"
+        matches!(err, PackageManagerError::Parse(..)),
+        "expected Parse, got: {err:?}"
     );
 
     let tmp_member = unique_temp_dir("malformed-member");
@@ -405,8 +391,8 @@ members = ["crates/bad"]
         .err()
         .expect("malformed member Cargo.toml must fail");
     assert!(
-        matches!(member_err, PackageManagerError::ManifestParse { .. }),
-        "expected ManifestParse, got: {member_err:?}"
+        matches!(member_err, PackageManagerError::Parse(..)),
+        "expected Parse, got: {member_err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp_root);
@@ -426,19 +412,12 @@ edition = "2024"
     )
     .unwrap();
 
-    let err = load_workspace_manifests_with_limit(&tmp, Duration::from_secs(5), 16)
+    let err = load_workspace_manifests(&tmp, 16)
         .await
         .expect_err("oversized Cargo.toml must fail");
     assert!(
-        matches!(
-            err,
-            PackageManagerError::ManifestTooLarge {
-                size,
-                limit: 16,
-                ..
-            } if size > 16
-        ),
-        "expected ManifestTooLarge, got: {err:?}"
+        matches!(err, PackageManagerError::TooLarge(_, size, 16) if size > 16),
+        "expected TooLarge, got: {err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -460,8 +439,8 @@ members = ["../outside"]
         .err()
         .expect("path traversal in workspace members must fail");
     assert!(
-        matches!(err, PackageManagerError::InvalidManifestPath(_)),
-        "expected InvalidManifestPath, got: {err:?}"
+        matches!(err, PackageManagerError::InvalidPath(_)),
+        "expected InvalidPath, got: {err:?}"
     );
 
     let tmp_dir_toml = unique_temp_dir("dir-manifest");
@@ -471,8 +450,8 @@ members = ["../outside"]
         .err()
         .expect("directory Cargo.toml must fail");
     assert!(
-        matches!(dir_err, PackageManagerError::InvalidManifestPath(_)),
-        "expected InvalidManifestPath, got: {dir_err:?}"
+        matches!(dir_err, PackageManagerError::InvalidPath(_)),
+        "expected InvalidPath, got: {dir_err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp_traversal);
@@ -504,8 +483,8 @@ edition = "2024"
         .err()
         .expect("root Cargo.toml symlink escape must fail");
     assert!(
-        matches!(err1, PackageManagerError::InvalidManifestPath(_)),
-        "expected InvalidManifestPath, got: {err1:?}"
+        matches!(err1, PackageManagerError::InvalidPath(_)),
+        "expected InvalidPath, got: {err1:?}"
     );
 
     // 2. Member directory symlink escaping workspace root via glob.
@@ -524,8 +503,8 @@ members = ["crates/*"]
         .err()
         .expect("member directory symlink escape must fail");
     assert!(
-        matches!(err2, PackageManagerError::InvalidManifestPath(_)),
-        "expected InvalidManifestPath, got: {err2:?}"
+        matches!(err2, PackageManagerError::InvalidPath(_)),
+        "expected InvalidPath, got: {err2:?}"
     );
 
     // 3. Member Cargo.toml symlink escaping workspace root.
@@ -544,8 +523,8 @@ members = ["crates/local"]
         .err()
         .expect("member Cargo.toml symlink escape must fail");
     assert!(
-        matches!(err3, PackageManagerError::InvalidManifestPath(_)),
-        "expected InvalidManifestPath, got: {err3:?}"
+        matches!(err3, PackageManagerError::InvalidPath(_)),
+        "expected InvalidPath, got: {err3:?}"
     );
 
     let _ = std::fs::remove_dir_all(&outside);

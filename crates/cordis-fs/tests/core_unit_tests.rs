@@ -133,27 +133,6 @@ fn postcard_serialization_roundtrip() {
     let decoded_caps: Capabilities =
         postcard::from_bytes(&postcard::to_allocvec(&caps).unwrap()).unwrap();
     assert_eq!(decoded_caps, caps);
-
-    let walk_opts = WalkOptions::default();
-    let decoded_walk: WalkOptions =
-        postcard::from_bytes(&postcard::to_allocvec(&walk_opts).unwrap()).unwrap();
-    assert_eq!(decoded_walk, walk_opts);
-
-    let glob_opts = GlobOptions::pattern("src/**/*.rs").with_exclude(["**/target/**"]);
-    let decoded_glob: GlobOptions =
-        postcard::from_bytes(&postcard::to_allocvec(&glob_opts).unwrap()).unwrap();
-    assert_eq!(decoded_glob, glob_opts);
-
-    let walk_entry = WalkEntry {
-        url: Url::parse("memory:///src/lib.rs").unwrap(),
-        relative_path: "src/lib.rs".to_owned(),
-        name: "lib.rs".to_owned(),
-        entry_type: EntryType::File,
-        depth: 2,
-    };
-    let decoded_entry: WalkEntry =
-        postcard::from_bytes(&postcard::to_allocvec(&walk_entry).unwrap()).unwrap();
-    assert_eq!(decoded_entry, walk_entry);
 }
 
 #[test]

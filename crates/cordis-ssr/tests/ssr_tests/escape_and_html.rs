@@ -80,13 +80,13 @@ fn style_helper_and_defense_in_depth_names() {
         h("div")
             .attr("on click", "bad()")
             .attr("data-ok", "a&b\"c")
-            .flag("hidden")
+            .attr("hidden", "")
             .child(h("bad>tag").text("kept")),
     ]);
     let rendered = render_sync(tree);
     assert_eq!(
         rendered,
-        r#"<style>a { color: red; } <\/style><img src=x onerror=alert(1)></style><div data-ok="a&amp;b&quot;c" hidden>kept</div>"#
+        r#"<style>a { color: red; } <\/style><img src=x onerror=alert(1)></style><div data-ok="a&amp;b&quot;c" hidden="">kept</div>"#
     );
 }
 
@@ -193,23 +193,21 @@ fn escape_script_json_zero_alloc_and_breakout_protection() {
 
 #[test]
 fn script_json_and_script_json_raw_emit_safe_application_json_script() {
-    #[derive(serde::Serialize)]
-    struct State<'a> {
-        user: &'a str,
-        bio: &'a str,
-    }
-    let state = State {
-        user: "alice",
-        bio: "</script><!-- & >\u{2028}\u{2029}",
-    };
-    let node = script_json("cordis-state", &state).expect("serialize script json");
+    let json = "{\"user\":\"alice\",\"bio\":\"</script><!-- & >\u{2028}\u{2029}\"}";
+    let node = h("script")
+        .attr("id", "cordis-state")
+        .attr("type", "application/json")
+        .child(raw(escape_script_json(json).into_owned()));
     let rendered = render_sync(node);
     assert!(rendered.starts_with("<script id=\"cordis-state\" type=\"application/json\">"));
     assert!(rendered.ends_with("</script>"));
     assert!(!rendered.contains("<@/script>"));
     assert!(rendered.contains(r"\u003c/script\u003e\u003c!-- \u0026 \u003e\u2028\u2029"));
 
-    let raw_node = script_json_raw("raw-state", "{\"a\":\"<b>&</b>\"}");
+    let raw_node = h("script")
+        .attr("id", "raw-state")
+        .attr("type", "application/json")
+        .child(raw(escape_script_json("{\"a\":\"<b>&</b>\"}").into_owned()));
     let raw_rendered = render_sync(raw_node);
     assert_eq!(
         raw_rendered,

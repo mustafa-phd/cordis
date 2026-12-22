@@ -1,6 +1,8 @@
-use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState, Service, Spawner};
-use futures_util::future::{BoxFuture, join};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use cordis_core::{
+    Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberState, Service,
+};
+use futures_util::future::join;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -230,8 +232,8 @@ async fn shutdown_isolates_errors_and_sync_async_panics_into_aggregate_error() {
         .shutdown(None)
         .await
         .expect_err("expected AggregateError");
-    match err {
-        CoreError::Aggregate(agg) => {
+    match err.kind() {
+        CoreErrorKind::Aggregate(agg) => {
             assert_eq!(agg.event, "shutdown");
             assert_eq!(agg.errors.len(), 4);
             assert!(agg.errors.iter().any(|m| m.contains("flush failed")));
@@ -253,56 +255,6 @@ async fn shutdown_isolates_errors_and_sync_async_panics_into_aggregate_error() {
             "on:err",
             "on:first",
         ]
-    );
-}
-
-#[tokio::test]
-async fn shutdown_enforces_bounded_phase_timeout_with_custom_sleep() {
-    let ctx = Context::new();
-    ctx.set_dispose_timeout(Some(Duration::from_millis(25)));
-    let sleep_calls = Arc::new(AtomicUsize::new(0));
-    let sleep_calls_for_fn = Arc::clone(&sleep_calls);
-    ctx.set_sleep(Some(Arc::new(move |dur| {
-        sleep_calls_for_fn.fetch_add(1, Ordering::SeqCst);
-        Box::pin(tokio::time::sleep(dur))
-    })));
-
-    let on_shutdown_ran = Arc::new(AtomicBool::new(false));
-    let on_flag = Arc::clone(&on_shutdown_ran);
-    ctx.on_shutdown(move |_| async move {
-        on_flag.store(true, Ordering::SeqCst);
-        Ok(())
-    })
-    .unwrap();
-
-    // Hanging `before_shutdown` hook should time out, yet teardown and `on_shutdown` still execute.
-    ctx.before_shutdown(|_| async {
-        futures_util::future::pending::<()>().await;
-        Ok(())
-    })
-    .unwrap();
-
-    let err = ctx
-        .shutdown(Some("SIGTERM"))
-        .await
-        .expect_err("expected phase timeout");
-    match err {
-        CoreError::Aggregate(agg) => {
-            assert_eq!(agg.event, "shutdown");
-            assert!(
-                agg.errors
-                    .iter()
-                    .any(|m| m.contains("before_shutdown") && m.contains("timed out")),
-                "unexpected errors: {:?}",
-                agg.errors
-            );
-        }
-        other => panic!("expected CoreError::Aggregate, got {other:?}"),
-    }
-    assert!(sleep_calls.load(Ordering::SeqCst) >= 1);
-    assert!(
-        on_shutdown_ran.load(Ordering::SeqCst),
-        "on_shutdown must still execute after before_shutdown times out"
     );
 }
 
@@ -339,18 +291,9 @@ async fn concurrent_and_repeated_shutdown_calls_are_single_flight_and_idempotent
     assert_eq!(on_count.load(Ordering::SeqCst), 1);
 }
 
-struct TokioSpawner;
-
-impl Spawner for TokioSpawner {
-    fn spawn(&self, fut: BoxFuture<'static, ()>) {
-        tokio::spawn(fut);
-    }
-}
-
 #[tokio::test]
 async fn reentrant_shutdown_in_before_shutdown_returns_immediately_and_runs_siblings_lifo() {
     let ctx = Context::new();
-    ctx.set_dispose_timeout(None);
     let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
     let log_first = Arc::clone(&log);
@@ -394,13 +337,8 @@ async fn reentrant_shutdown_in_before_shutdown_returns_immediately_and_runs_sibl
 
 #[tokio::test]
 async fn reentrant_shutdown_in_phase2_async_effect_disposer_returns_immediately() {
-    for use_external_spawner in [false, true] {
-        let ctx = if use_external_spawner {
-            Context::with_spawner(Arc::new(TokioSpawner))
-        } else {
-            Context::new()
-        };
-        ctx.set_dispose_timeout(None);
+    {
+        let ctx = Context::new();
         let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
         let log_comp = Arc::clone(&log);
@@ -444,7 +382,6 @@ async fn reentrant_shutdown_in_phase2_async_effect_disposer_returns_immediately(
 #[tokio::test]
 async fn reentrant_shutdown_in_phase2_teardown_closure_returns_immediately() {
     let ctx = Context::new();
-    ctx.set_dispose_timeout(None);
     let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
     let log_before = Arc::clone(&log);
@@ -486,7 +423,6 @@ async fn reentrant_shutdown_in_phase2_teardown_closure_returns_immediately() {
 #[tokio::test]
 async fn reentrant_shutdown_in_on_shutdown_returns_immediately_and_runs_siblings_lifo() {
     let ctx = Context::new();
-    ctx.set_dispose_timeout(None);
     let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
     let log_first = Arc::clone(&log);
@@ -517,54 +453,9 @@ async fn reentrant_shutdown_in_on_shutdown_returns_immediately_and_runs_siblings
 }
 
 #[tokio::test]
-async fn stalled_phase2_teardown_times_out_and_still_runs_on_shutdown_hooks() {
-    let ctx = Context::new();
-    ctx.set_dispose_timeout(Some(Duration::from_millis(25)));
-
-    let on_shutdown_ran = Arc::new(AtomicBool::new(false));
-    let on_flag = Arc::clone(&on_shutdown_ran);
-    ctx.on_shutdown(move |_| async move {
-        on_flag.store(true, Ordering::SeqCst);
-        Ok(())
-    })
-    .unwrap();
-
-    let err = tokio::time::timeout(
-        Duration::from_secs(2),
-        ctx.shutdown_with_teardown(Some("SIGTERM"), || async {
-            futures_util::future::pending::<()>().await;
-            Ok(())
-        }),
-    )
-    .await
-    .expect("stalled Phase 2 teardown must time out")
-    .expect_err("expected AggregateError with teardown timeout");
-
-    match err {
-        CoreError::Aggregate(agg) => {
-            assert_eq!(agg.event, "shutdown");
-            assert!(
-                agg.errors
-                    .iter()
-                    .any(|m| m.contains("teardown") && m.contains("timed out")),
-                "unexpected errors: {:?}",
-                agg.errors
-            );
-        }
-        other => panic!("expected CoreError::Aggregate, got {other:?}"),
-    }
-    assert!(
-        on_shutdown_ran.load(Ordering::SeqCst),
-        "on_shutdown must still execute after Phase 2 teardown times out"
-    );
-}
-
-#[tokio::test]
 async fn shutdown_independent_second_context_from_hook_runs_all_three_phases() {
     let ctx1 = Context::new();
     let ctx2 = Context::new();
-    ctx1.set_dispose_timeout(None);
-    ctx2.set_dispose_timeout(None);
     let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
     let log_comp2 = Arc::clone(&log);

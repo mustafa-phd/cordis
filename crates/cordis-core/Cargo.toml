@@ -31,9 +31,5 @@ cordis-core = { path = ".", features = ["testing", "raw-events", "pqc"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
-[[test]]
-name = "testing_harness"
-required-features = ["testing"]
-
 [lints]
 workspace = true

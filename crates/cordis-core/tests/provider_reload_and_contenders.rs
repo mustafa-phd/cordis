@@ -1,5 +1,5 @@
 use cordis_core::{
-    AccessErrorKind, Component, Context, CoreError, EffectOutput, FiberState, Service,
+    AccessErrorKind, Component, Context, CoreErrorKind, EffectOutput, FiberState, Service,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -187,8 +187,8 @@ async fn failed_contender_restarts_automatically_when_active_holder_disposes() {
 
     let backup_fiber = root.use_component(backup).unwrap();
     let err = backup_fiber.await_active().await.unwrap_err();
-    match err {
-        CoreError::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
+    match err.kind() {
+        CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
         other => panic!("expected AlreadyRegistered, got {other:?}"),
     }
     assert_eq!(backup_fiber.state(), FiberState::Failed);
@@ -259,8 +259,8 @@ async fn duplicate_provide_by_same_fiber_does_not_register_self_as_contender() {
 
     let fiber = root.use_component(dup).unwrap();
     let err = fiber.await_active().await.unwrap_err();
-    match err {
-        CoreError::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
+    match err.kind() {
+        CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
         other => panic!("expected AlreadyRegistered, got {other:?}"),
     }
     assert_eq!(fiber.state(), FiberState::Failed);

@@ -153,12 +153,8 @@ async fn take_injected_config_from_declaring_fiber() {
     let configs_cb = Arc::clone(&configs);
 
     let fiber = root
-        .inject_async(
-            Inject::empty().with::<Foo>(FooConfig {
-                a: Some(1),
-                ..Default::default()
-            }),
-            move |ctx| {
+        .use_component(
+            Component::with_config_async::<(), _>(move |ctx, _| {
                 let configs = Arc::clone(&configs_cb);
                 Box::pin(async move {
                     let c1 = Arc::clone(&configs);
@@ -191,7 +187,11 @@ async fn take_injected_config_from_declaring_fiber() {
 
                     Ok(EffectOutput::None)
                 })
-            },
+            })
+            .with_inject(Inject::empty().with::<Foo>(FooConfig {
+                a: Some(1),
+                ..Default::default()
+            })),
         )
         .unwrap();
     fiber.await_active().await.unwrap();

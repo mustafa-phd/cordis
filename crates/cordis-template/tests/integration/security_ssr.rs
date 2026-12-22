@@ -7,8 +7,8 @@ use cordis_template::TEMPLATE_SERVICE_NAME;
 use cordis_template::{
     ComponentLibrary, DEFAULT_MAX_HTML_DEPTH, HostRegistry, PropSchema, RenderContext,
     TemplateCompiler, TemplateError, TemplateService, TemplateValue, VmErrorKind, VmLimits,
-    parse_template_body, parse_template_body_with_limit, render_to_string, render_via_ssr_stream,
-    render_via_ssr_string,
+    parse_template_body, parse_template_body_with_limit, render_to_ssr_html, render_to_string,
+    render_to_string_async,
 };
 use futures_util::StreamExt;
 
@@ -243,7 +243,10 @@ async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_option
             }
         });
 
-    let mut stream = render_via_ssr_stream(&tpl, &HashMap::new(), &ctx).expect("ssr stream");
+    let mut stream = cordis_ssr::render_stream_with_options(
+        render_to_ssr_html(&tpl, &HashMap::new(), &ctx).expect("ssr html"),
+        ctx.options.clone(),
+    );
     let first_chunk = stream
         .next()
         .await
@@ -270,15 +273,17 @@ async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_option
         .with_async_slot("feed", || async {
             Err(TemplateError::Render("boom".to_owned()))
         });
-    let mut fb_stream =
-        render_via_ssr_stream(&tpl, &HashMap::new(), &fallback_ctx).expect("fallback stream");
+    let mut fb_stream = cordis_ssr::render_stream_with_options(
+        render_to_ssr_html(&tpl, &HashMap::new(), &fallback_ctx).expect("fallback html"),
+        fallback_ctx.options.clone(),
+    );
     let mut fb_stream_out = String::new();
     while let Some(chunk) = fb_stream.next().await {
         fb_stream_out.push_str(&chunk.expect("fallback chunk ok"));
     }
     assert!(fb_stream_out.contains(FALLBACK));
 
-    let fb_str = render_via_ssr_string(&tpl, &HashMap::new(), &fallback_ctx)
+    let fb_str = render_to_string_async(&tpl, &HashMap::new(), &fallback_ctx)
         .await
         .expect("fallback string ok");
     assert!(fb_str.contains(FALLBACK));
@@ -289,8 +294,10 @@ async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_option
         .with_async_slot("feed", || async {
             Err(TemplateError::Render("strict-boom".to_owned()))
         });
-    let mut strict_stream =
-        render_via_ssr_stream(&tpl, &HashMap::new(), &strict_ctx).expect("strict stream");
+    let mut strict_stream = cordis_ssr::render_stream_with_options(
+        render_to_ssr_html(&tpl, &HashMap::new(), &strict_ctx).expect("strict html"),
+        strict_ctx.options.clone(),
+    );
     let mut saw_err = false;
     while let Some(chunk) = strict_stream.next().await {
         if chunk.is_err() {
@@ -300,7 +307,7 @@ async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_option
     }
     assert!(saw_err, "strict stream must yield an error");
 
-    let strict_err = render_via_ssr_string(&tpl, &HashMap::new(), &strict_ctx)
+    let strict_err = render_to_string_async(&tpl, &HashMap::new(), &strict_ctx)
         .await
         .unwrap_err();
     assert!(matches!(strict_err, TemplateError::Render(_)));
@@ -437,7 +444,7 @@ async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_sus
     use std::time::Duration;
 
     use cordis_ssr::{PageInfo, RenderHead, h, style};
-    use cordis_template::{render_to_ssr_html_with_head, render_via_ssr_document_stream};
+    use cordis_template::render_via_ssr_document_stream_async;
 
     let compiler = TemplateCompiler::new();
     let page_tpl = compiler
@@ -466,7 +473,7 @@ async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_sus
             Ok("<section>FAST_DATA</section>".to_owned())
         });
 
-    let mut stream = render_via_ssr_document_stream(
+    let mut stream = render_via_ssr_document_stream_async(
         &page_tpl,
         &HashMap::new(),
         &render_ctx,
@@ -474,6 +481,7 @@ async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_sus
         &page_info,
         &head,
     )
+    .await
     .expect("document stream");
 
     let mut chunks = Vec::new();
@@ -481,30 +489,30 @@ async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_sus
         chunks.push(chunk.expect("ssr chunk"));
     }
 
-    // Shell (prefix + head + suffix) + swap runtime + fast boundary + slow boundary = 6 chunks.
-    assert_eq!(chunks.len(), 6, "chunks: {chunks:?}");
-    assert_eq!(chunks[0], "<!doctype html><html lang=\"en\"><head>");
-    assert!(chunks[1].contains("<title>Cordis &lt;Dashboard&gt;</title>"));
-    assert!(chunks[1].contains("<meta name=\"description\" content=\"Page at /dashboard\">"));
-    assert!(chunks[1].contains("<style>main{display:block}</style>"));
-    assert!(chunks[2].starts_with("</head><body>"));
-    // Template <slot> fallbacks appear immediately in the initial shell suffix chunk.
-    assert!(chunks[2].contains("<span>Loading slow...</span>"));
-    assert!(chunks[2].contains("<span>Loading fast...</span>"));
+    // Shell (prefix + head + body + swap runtime) + fast boundary + slow boundary = 3 chunks.
+    assert_eq!(chunks.len(), 3, "chunks: {chunks:?}");
+    assert!(chunks[0].starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(chunks[0].contains("<title>Cordis &lt;Dashboard&gt;</title>"));
+    assert!(chunks[0].contains("<meta name=\"description\" content=\"Page at /dashboard\">"));
+    assert!(chunks[0].contains("<style>main{display:block}</style>"));
+    assert!(chunks[0].contains("</head><body>"));
+    // Template <slot> fallbacks appear immediately in the initial shell chunk.
+    assert!(chunks[0].contains("<span>Loading slow...</span>"));
+    assert!(chunks[0].contains("<span>Loading fast...</span>"));
+    assert!(chunks[0].contains("window.$cordisRC"));
     // Fast async slot swaps BEFORE slow async slot (out-of-order Suspense).
-    assert!(chunks[4].contains("<section>FAST_DATA</section>"));
-    assert!(chunks[5].contains("<section>SLOW_DATA</section>"));
-    assert!(chunks[5].ends_with("</body></html>"));
+    assert!(chunks[1].contains("<section>FAST_DATA</section>"));
+    assert!(chunks[2].contains("<section>SLOW_DATA</section>"));
+    assert!(chunks[2].ends_with("</body></html>"));
 
-    // Fragment-level RenderHead helper hoists head nodes into an enclosing document.
-    let frag = render_to_ssr_html_with_head(
+    // Fragment-level RenderHead composition hoists head nodes into an enclosing document.
+    let inner_html = render_to_ssr_html(
         &compiler.compile("<p>Inner</p>").unwrap(),
         &HashMap::new(),
         &RenderContext::new(),
-        &page_info,
-        &head,
     )
-    .expect("fragment with head");
+    .expect("inner html");
+    let frag = cordis_ssr::fragment([cordis_ssr::Html::Head(head.collect(&page_info)), inner_html]);
     let composed = cordis_ssr::document(
         "en",
         h("head").child(h("title").text("Shell")),
@@ -641,9 +649,7 @@ async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose()
 #[tokio::test]
 async fn render_ssr_document_async_executes_mixed_sync_and_async_head_hooks_with_streaming() {
     use cordis_ssr::{PageInfo, RenderHead, h, style};
-    use cordis_template::{
-        render_to_ssr_html_with_head_async, render_via_ssr_document_stream_async,
-    };
+    use cordis_template::render_via_ssr_document_stream_async;
 
     let compiler = TemplateCompiler::new();
     let page_tpl = compiler
@@ -709,16 +715,17 @@ async fn render_ssr_document_async_executes_mixed_sync_and_async_head_hooks_with
     assert!(full.contains("nonce=\"doc-nonce-42\""));
     assert!(full.contains("<section>ASYNC_WIDGET</section>"));
 
-    // Fragment helper also awaits async head hooks.
-    let frag = render_to_ssr_html_with_head_async(
+    // Fragment composition also awaits async head hooks.
+    let frag_inner = render_to_ssr_html(
         &compiler.compile("<p>Frag</p>").unwrap(),
         &HashMap::new(),
         &RenderContext::new(),
-        &page,
-        &head,
     )
-    .await
-    .expect("async fragment with head");
+    .expect("frag inner");
+    let frag = cordis_ssr::fragment([
+        cordis_ssr::Html::Head(head.collect_async(&page).await),
+        frag_inner,
+    ]);
     let composed = cordis_ssr::document(
         "en",
         h("head").child(h("title").text("Shell")),

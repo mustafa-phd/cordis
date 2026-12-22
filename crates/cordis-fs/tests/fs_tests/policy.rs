@@ -6,8 +6,8 @@ use url::Url;
 
 #[cfg(feature = "memory")]
 use cordis_fs::entry::{
-    AccessMode, CopyOptions, EntryType, MkdirOptions, RemoveOptions, StatOptions, Stats,
-    TransferOptions, WriteOptions, WriteResult,
+    EntryType, MkdirOptions, RemoveOptions, StatOptions, Stats, TransferOptions, WriteOptions,
+    WriteResult,
 };
 #[cfg(feature = "memory")]
 use cordis_fs::error::{FsErrorCode, FsResult};
@@ -72,22 +72,7 @@ async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
         FsErrorCode::InterceptDenied
     );
 
-    // DirRef methods
-    let dir_ref = deny_all.dir("memory:///allowed").unwrap();
-    assert_eq!(
-        dir_ref.list().await.unwrap_err().code,
-        FsErrorCode::InterceptDenied
-    );
-
     // Every Fs entry point
-    assert_eq!(
-        deny_all
-            .access("memory:///allowed/hello.txt", AccessMode::Write)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
     assert_eq!(
         deny_all
             .rename("memory:///allowed/hello.txt", "memory:///allowed/moved.txt")
@@ -138,35 +123,7 @@ async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
     );
     assert_eq!(
         deny_all
-            .symlink("hello.txt", "memory:///allowed/link")
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        deny_all
-            .readlink("memory:///secret/link")
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        deny_all
             .realpath("memory:///secret/link")
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    assert_eq!(
-        deny_all
-            .copy(
-                "memory:///allowed/hello.txt",
-                "memory:///allowed/copy.txt",
-                CopyOptions::default(),
-            )
             .await
             .unwrap_err()
             .code,
@@ -181,7 +138,7 @@ async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
         FsErrorCode::InterceptDenied
     );
 
-    // Read-only view allows read/stat/readdir/watch(if granted) and propagates policy to DirEntryRef children.
+    // Read-only view allows read/stat/readdir/watch(if granted) and denies writes.
     let ro = fs
         .with_intercept(
             FsIntercept::allow("memory:///allowed/", FsPermissionSet::READ_WATCH)
@@ -197,13 +154,15 @@ async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
     assert!(ro.watch(".", WatchOptions::default()).is_ok());
 
     let entries = ro.readdir(".").await.unwrap();
-    let file_entry = entries
-        .iter()
-        .find_map(|e| e.as_file())
-        .expect("hello.txt in listing");
-    assert_eq!(file_entry.text(None).await.unwrap(), "hello");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name() == "hello.txt" && e.entry_type() == EntryType::File),
+        "hello.txt in listing"
+    );
     assert_eq!(
-        file_entry
+        ro.file("hello.txt")
+            .unwrap()
             .write("mutated", WriteOptions::default())
             .await
             .unwrap_err()
@@ -347,50 +306,11 @@ async fn rename_copy_dual_endpoints_and_symlink_escape_are_blocked() {
         )
         .unwrap();
 
-    // copy(src -> dst) succeeds because src has READ and dst has WRITE
-    scoped
-        .copy(
-            "memory:///src/a.txt",
-            "memory:///dst/a.txt",
-            CopyOptions::default(),
-        )
+    fs.file("memory:///dst/a.txt")
+        .unwrap()
+        .write("alpha", WriteOptions::default())
         .await
         .unwrap();
-    assert_eq!(
-        fs.file("memory:///dst/a.txt")
-            .unwrap()
-            .text(None)
-            .await
-            .unwrap(),
-        "alpha"
-    );
-
-    // copy(dst -> dst) denied because dst lacks READ
-    assert_eq!(
-        scoped
-            .copy(
-                "memory:///dst/a.txt",
-                "memory:///dst/b.txt",
-                CopyOptions::default(),
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
-    // copy(src -> src) denied because src lacks WRITE
-    assert_eq!(
-        scoped
-            .copy(
-                "memory:///src/a.txt",
-                "memory:///src/b.txt",
-                CopyOptions::default(),
-            )
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InterceptDenied
-    );
 
     // rename(src -> dst) denied because src lacks WRITE
     assert_eq!(

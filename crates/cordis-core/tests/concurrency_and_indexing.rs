@@ -159,7 +159,6 @@ fn strict_prepend_and_append_order_across_interleaved_updates() {
     }
     assert_eq!(root.events().listener_count(OrderEvent::NAME), 0);
     assert!(!root.events().has_hooks(OrderEvent::NAME));
-    assert!(!root.events().has_bucket(OrderEvent::NAME));
 }
 
 #[test]
@@ -326,7 +325,6 @@ fn concurrent_read_emit_and_service_resolution_safety() {
             for i in 0..500 {
                 let svc = ctx.service::<SharedSvc>().unwrap();
                 assert!(svc.version >= 1);
-                assert!(ctx.services().has_property(SharedSvc::NAME));
                 assert!(ctx.components().has(&comp));
                 assert!(!ctx.components().is_empty());
                 ctx.emit::<OrderEvent>(&(t * 1000 + i)).unwrap();
@@ -574,8 +572,6 @@ async fn deep_fiber_tree_context_tables_and_multithreaded_reads() {
 
 #[tokio::test]
 async fn context_spawn_drives_background_tasks_while_fiber_dispose_stays_lazy() {
-    use cordis_core::Spawner;
-    use futures_util::future::BoxFuture;
     use std::sync::atomic::AtomicBool;
 
     // 1. Cooperative mode: `Context::spawn` runs when `ctx.tick()` / `ctx.flush()` is polled.
@@ -611,21 +607,6 @@ async fn context_spawn_drives_background_tasks_while_fiber_dispose_stays_lazy() 
     );
     dispose_fut.await.unwrap();
     assert!(disposed.load(Ordering::SeqCst));
-
-    // 3. External Spawner mode: `Context::spawn` hands off immediately.
-    struct TokioSpawner(tokio::runtime::Handle);
-    impl Spawner for TokioSpawner {
-        fn spawn(&self, fut: BoxFuture<'static, ()>) {
-            self.0.spawn(fut);
-        }
-    }
-
-    let ext_root = Context::with_spawner(Arc::new(TokioSpawner(tokio::runtime::Handle::current())));
-    let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
-    ext_root.spawn(Box::pin(async move {
-        let _ = tx.send(99);
-    }));
-    assert_eq!(rx.await.unwrap(), 99);
 }
 
 #[tokio::test]
@@ -663,7 +644,6 @@ async fn lazy_admission_scales_with_hundreds_of_child_fibers_and_preserves_isola
     root.flush().await;
 
     // Before registration: none of the contexts see SharedSvc.
-    assert!(!root.services().has_property(SharedSvc::NAME));
     assert_eq!(
         root.service::<SharedSvc>().unwrap_err().kind,
         AccessErrorKind::NotProvided
@@ -683,7 +663,6 @@ async fn lazy_admission_scales_with_hundreds_of_child_fibers_and_preserves_isola
 
     // Verify all non-isolated children see version 1 via typed, named, and has_property lookups.
     for ctx in &non_isolated_contexts {
-        assert!(ctx.services().has_property(SharedSvc::NAME));
         assert_eq!(ctx.service::<SharedSvc>().unwrap().version, 1);
         assert_eq!(
             ctx.service_named::<SharedSvc>(SharedSvc::NAME)

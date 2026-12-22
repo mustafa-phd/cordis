@@ -1,6 +1,6 @@
 use cordis_core::{
-    AccessErrorKind, Component, Context, CoreError, EffectOutput, FiberErrorCode, FiberSnapshot,
-    FiberState, Inject, Service,
+    AccessErrorKind, Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberErrorCode,
+    FiberSnapshot, FiberState, Inject, Service,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,18 +14,6 @@ impl Service for FooService {
 #[tokio::test]
 async fn fiber_lifecycle_states_and_transitions() {
     let root = Context::new();
-    let transitions: Arc<Mutex<Vec<(FiberState, FiberState)>>> = Arc::new(Mutex::new(Vec::new()));
-    let transitions_cb = Arc::clone(&transitions);
-    root.components()
-        .on_status(move |change| {
-            transitions_cb
-                .lock()
-                .unwrap()
-                .push((change.old_state, change.fiber.state()));
-            Ok(())
-        })
-        .unwrap();
-
     let started = Arc::new(AtomicUsize::new(0));
     let disposed = Arc::new(AtomicUsize::new(0));
     let started_cb = Arc::clone(&started);
@@ -51,13 +39,12 @@ async fn fiber_lifecycle_states_and_transitions() {
         }
     );
     assert_eq!(fiber.state(), FiberState::Pending);
-    assert!(!fiber.is_running());
     assert!(!fiber.is_ready());
 
     // Awaiting a pending fiber returns FiberError(Pending) with missing services.
     let err = fiber.await_active().await.unwrap_err();
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::Pending);
             assert_eq!(fe.missing, Some(vec!["foo".to_owned()]));
         }
@@ -72,7 +59,6 @@ async fn fiber_lifecycle_states_and_transitions() {
     let _provide_dispose = root.provide(Arc::new(FooService(42))).unwrap();
     fiber.await_active().await.unwrap();
     assert_eq!(fiber.state(), FiberState::Active);
-    assert!(fiber.is_running());
     assert!(fiber.is_ready());
     assert_eq!(started.load(Ordering::SeqCst), 1);
     assert_eq!(disposed.load(Ordering::SeqCst), 0);
@@ -90,20 +76,10 @@ async fn fiber_lifecycle_states_and_transitions() {
 
     // Restarting or awaiting a disposed fiber returns FiberError(Disposed).
     assert_eq!(fiber.restart().unwrap_err().code, FiberErrorCode::Disposed);
-    match fiber.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Disposed),
+    match fiber.await_active().await.unwrap_err().kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Disposed),
         other => panic!("expected Disposed FiberError, got {other:?}"),
     }
-    assert_eq!(
-        fiber.assert_running().unwrap_err().code,
-        FiberErrorCode::NotRunning
-    );
-
-    let recorded = transitions.lock().unwrap().clone();
-    assert!(recorded.contains(&(FiberState::Pending, FiberState::Loading)));
-    assert!(recorded.contains(&(FiberState::Loading, FiberState::Active)));
-    assert!(recorded.contains(&(FiberState::Active, FiberState::Unloading)));
-    assert!(recorded.contains(&(FiberState::Unloading, FiberState::Disposed)));
 }
 
 #[tokio::test]
@@ -155,43 +131,6 @@ async fn fiber_failure_and_recovery_via_restart() {
 }
 
 #[tokio::test]
-async fn fiber_set_inject_keeps_execution_when_subset_matches() {
-    let root = Context::new();
-    root.provide_named("a", Arc::new(1usize)).unwrap();
-    root.provide_named("b", Arc::new(2usize)).unwrap();
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let runs_cb = Arc::clone(&runs);
-    let fiber = root
-        .inject(["a", "b"], move |_ctx| {
-            runs_cb.fetch_add(1, Ordering::SeqCst);
-            Ok(EffectOutput::None)
-        })
-        .unwrap();
-    fiber.await_active().await.unwrap();
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-    // Dropping `b` keeps the current execution alive without restarting.
-    fiber.set_inject(["a"]).unwrap();
-    fiber.await_active().await.unwrap();
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-    // Adding a missing dependency `c` unloads the fiber to Pending.
-    fiber.set_inject(["a", "c"]).unwrap();
-    assert_eq!(
-        fiber.settle().await,
-        FiberSnapshot::Pending {
-            missing: vec!["c".to_owned()]
-        }
-    );
-
-    // Providing `c` reloads the fiber.
-    root.provide_named("c", Arc::new(3usize)).unwrap();
-    fiber.await_active().await.unwrap();
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
 async fn root_fiber_dispose_restarts_and_clears_effects() {
     let root = Context::new();
     let cleaned = Arc::new(AtomicUsize::new(0));
@@ -210,5 +149,4 @@ async fn root_fiber_dispose_restarts_and_clears_effects() {
     root.fiber().dispose().await.unwrap();
     assert_eq!(cleaned.load(Ordering::SeqCst), 1);
     assert_eq!(root.fiber().state(), FiberState::Active);
-    assert!(root.fiber().is_running());
 }

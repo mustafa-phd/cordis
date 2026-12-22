@@ -342,7 +342,8 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
         pan.headers().get("content-type").as_deref(),
         Some("application/problem+json")
     );
-    assert!(String::from_utf8_lossy(&pan.body).contains("handler panicked"));
+    let pan_body = String::from_utf8_lossy(&pan.body);
+    assert!(pan_body.contains("panicked") && pan_body.contains("boom"));
 
     // Conditional freshness helper
     let mut hdrs = Headers::new();
