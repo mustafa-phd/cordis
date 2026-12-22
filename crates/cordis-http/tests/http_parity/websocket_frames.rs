@@ -37,7 +37,6 @@ async fn websocket_drop_without_close_terminates_reader_and_closes_peer_socket()
         .open_websocket(
             url::Url::parse(&format!("ws://127.0.0.1:{port}/drop-test")).unwrap(),
             cordis_http::WebSocketInit::default(),
-            None,
         )
         .unwrap();
 
@@ -103,7 +102,6 @@ async fn websocket_single_frame_invalid_utf8_text_is_rejected_with_1007() {
         .open_websocket(
             url::Url::parse(&format!("ws://127.0.0.1:{port}/invalid-utf8")).unwrap(),
             cordis_http::WebSocketInit::default(),
-            None,
         )
         .unwrap();
 
@@ -170,7 +168,6 @@ async fn websocket_bounded_channels_handle_bursty_traffic_and_backpressured_clos
         .open_websocket(
             url::Url::parse(&format!("ws://127.0.0.1:{port}/burst")).unwrap(),
             cordis_http::WebSocketInit::default(),
-            None,
         )
         .unwrap();
 

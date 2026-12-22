@@ -384,7 +384,6 @@ dependencies = [
  "cordis-fs",
  "flate2",
  "futures-util",
- "httparse",
  "httpdate",
  "memchr",
  "ntex",

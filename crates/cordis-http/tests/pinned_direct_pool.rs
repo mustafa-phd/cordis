@@ -30,7 +30,6 @@ fn pinned_fetch_init(
         headers_timeout: Some(2_000),
         body_timeout: None,
         signal: None,
-        proxy: None,
         pinned_addrs: Some(pinned_addrs),
         block_private_ips,
         allow_loopback: false,
@@ -135,7 +134,7 @@ async fn pinned_direct_requests_reuse_keep_alive_connection() {
             vec![srv.addr]
         };
         let resp = transport
-            .fetch(url, pinned_fetch_init(addrs, false, None), None)
+            .fetch(url, pinned_fetch_init(addrs, false, None))
             .await
             .expect("pinned direct request must succeed");
         assert_eq!(resp.text().await.unwrap(), "pooled-ok");
@@ -172,7 +171,6 @@ async fn pinned_direct_respects_explicit_keep_alive_false() {
             .fetch(
                 url.clone(),
                 pinned_fetch_init(vec![srv.addr], false, Some(false)),
-                None,
             )
             .await
             .expect("pinned direct request with keep_alive=false must succeed");
@@ -204,7 +202,6 @@ async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() 
             .fetch(
                 url.clone(),
                 pinned_fetch_init(vec![srv_a.addr], false, None),
-                None,
             )
             .await
             .unwrap();
@@ -217,7 +214,6 @@ async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() 
             .fetch(
                 url.clone(),
                 pinned_fetch_init(vec![srv_b.addr], false, None),
-                None,
             )
             .await
             .unwrap();
@@ -229,7 +225,6 @@ async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() 
         .fetch(
             url.clone(),
             pinned_fetch_init(vec![srv_a.addr], false, None),
-            None,
         )
         .await
         .unwrap();
@@ -242,22 +237,14 @@ async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() 
 
     // Empty pinned_addrs fails closed before consulting or inserting into the pool.
     let empty_err = transport
-        .fetch(
-            url.clone(),
-            pinned_fetch_init(Vec::new(), false, None),
-            None,
-        )
+        .fetch(url.clone(), pinned_fetch_init(Vec::new(), false, None))
         .await
         .expect_err("empty pinned_addrs must fail closed");
     assert_eq!(empty_err.code(), Some(HttpErrorCode::NetworkError));
 
     // Private IP with block_private_ips=true fails closed before consulting or inserting into the pool.
     let ssrf_err = transport
-        .fetch(
-            url.clone(),
-            pinned_fetch_init(vec![srv_a.addr], true, None),
-            None,
-        )
+        .fetch(url.clone(), pinned_fetch_init(vec![srv_a.addr], true, None))
         .await
         .expect_err("private pinned_addrs with block_private_ips=true must fail closed");
     assert_eq!(ssrf_err.code(), Some(HttpErrorCode::ConfigError));
@@ -283,7 +270,7 @@ async fn pinned_direct_lru_eviction_closes_idle_socket_deterministically() {
     let srv_b = spawn_keep_alive_server("srv-b").await;
     let srv_c = spawn_keep_alive_server("srv-c").await;
 
-    let transport = NtexHttpTransport::with_workers_and_proxy_cache_limit(1, 2);
+    let transport = NtexHttpTransport::with_workers_and_pool_limit(1, 2);
 
     let url_a = Url::parse(&format!("http://a.cordis.invalid:{}/", srv_a.addr.port())).unwrap();
     let url_b = Url::parse(&format!("http://b.cordis.invalid:{}/", srv_b.addr.port())).unwrap();
@@ -294,7 +281,6 @@ async fn pinned_direct_lru_eviction_closes_idle_socket_deterministically() {
         .fetch(
             url_a.clone(),
             pinned_fetch_init(vec![srv_a.addr], false, None),
-            None,
         )
         .await
         .unwrap();
@@ -304,7 +290,6 @@ async fn pinned_direct_lru_eviction_closes_idle_socket_deterministically() {
         .fetch(
             url_b.clone(),
             pinned_fetch_init(vec![srv_b.addr], false, None),
-            None,
         )
         .await
         .unwrap();
@@ -318,7 +303,6 @@ async fn pinned_direct_lru_eviction_closes_idle_socket_deterministically() {
         .fetch(
             url_c.clone(),
             pinned_fetch_init(vec![srv_c.addr], false, None),
-            None,
         )
         .await
         .unwrap();
@@ -333,7 +317,6 @@ async fn pinned_direct_lru_eviction_closes_idle_socket_deterministically() {
         .fetch(
             url_b.clone(),
             pinned_fetch_init(vec![srv_b.addr], false, None),
-            None,
         )
         .await
         .unwrap();
@@ -342,11 +325,7 @@ async fn pinned_direct_lru_eviction_closes_idle_socket_deterministically() {
 
     // Re-requesting A must establish a fresh connection since A was evicted.
     let r_a2 = transport
-        .fetch(
-            url_a,
-            pinned_fetch_init(vec![srv_a.addr], false, None),
-            None,
-        )
+        .fetch(url_a, pinned_fetch_init(vec![srv_a.addr], false, None))
         .await
         .unwrap();
     assert_eq!(r_a2.text().await.unwrap(), "srv-a");
