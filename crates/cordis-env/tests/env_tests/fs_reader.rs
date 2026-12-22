@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use cordis_env::{
-    EnvConfig, EnvError, FileReader, FsFileReader, load_env_with_config, load_env_with_reader,
+    DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, FileReader, FsFileReader, load_env_with_config,
 };
 
 #[test]
@@ -22,7 +22,8 @@ fn fs_file_reader_io_error_includes_resolved_path() {
 
     let reader = FsFileReader::new(&dir);
     let direct_err = reader.read_to_string("./.env").unwrap_err();
-    let cascade_err = load_env_with_reader(&reader, &BTreeMap::new()).unwrap_err();
+    let cascade_err =
+        load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err();
 
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -63,7 +64,7 @@ fn fs_file_reader_permission_denied_includes_resolved_path() {
 
     let reader = FsFileReader::new(&dir);
     let direct_res = reader.read_to_string("./.env.local");
-    let cascade_res = load_env_with_reader(&reader, &BTreeMap::new());
+    let cascade_res = load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default());
 
     let _ = std::fs::set_permissions(&env_local, std::fs::Permissions::from_mode(0o644));
     let _ = std::fs::remove_dir_all(&dir);
@@ -203,15 +204,14 @@ fn fs_file_reader_enforces_max_bytes_limit() {
     let dir = unique_temp_dir("max-bytes");
     let exact = dir.join(".env.exact");
     let oversized = dir.join(".env.oversized");
-    std::fs::write(&exact, "A=12345678901234").unwrap(); // 16 bytes
-    std::fs::write(&oversized, "A=123456789012345").unwrap(); // 17 bytes
+    let exact_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 2));
+    let oversized_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 1));
+    std::fs::write(&exact, &exact_body).unwrap();
+    std::fs::write(&oversized, &oversized_body).unwrap();
 
-    let reader = FsFileReader::new(&dir).with_max_bytes(16);
+    let reader = FsFileReader::new(&dir);
 
-    assert_eq!(
-        reader.read_to_string(".env.exact").unwrap(),
-        "A=12345678901234"
-    );
+    assert_eq!(reader.read_to_string(".env.exact").unwrap(), exact_body);
 
     let err = reader.read_to_string(".env.oversized").unwrap_err();
     assert!(
