@@ -29,6 +29,36 @@ pub mod fiber;
 pub mod integrity;
 pub mod service;
 
+pub(crate) mod fast_hash {
+    use std::collections::HashMap;
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    #[derive(Default)]
+    pub(crate) struct FastHasher(u64);
+    impl Hasher for FastHasher {
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+            }
+        }
+        #[inline]
+        fn write_u64(&mut self, i: u64) {
+            self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+        }
+        #[inline]
+        fn write_u128(&mut self, i: u128) {
+            self.write_u64(i as u64);
+            self.write_u64((i >> 64) as u64);
+        }
+    }
+    pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+}
+
 pub mod lock {
     //! Poison-tolerant standard mutex and rwlock helpers.
     use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -49,8 +79,8 @@ pub use component::{
 pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
 pub use diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
 pub use error::{
-    AccessError, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError,
-    FiberErrorCode, ValidationError, ValidationIssue,
+    AccessError, AccessErrorInner, AccessErrorKind, AggregateError, CoreError, CoreErrorKind,
+    FiberError, FiberErrorCode, ValidationError, ValidationIssue,
 };
 pub use events::{
     AsyncCascadeMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, SyncMode,
