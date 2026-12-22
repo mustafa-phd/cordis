@@ -89,12 +89,13 @@ pub use config::{
 pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
-    CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, ConfigEnvOrigin,
-    ConfigLayerSource, ConfigOriginEntry, ConfigOriginReport, ConfigOutput, DoctorCheck,
-    DoctorReport, GraphOutput, InfoReport, REDACTED_VALUE, ResolvedConfig, WASM_MAGIC_HEADER,
-    WASM_POLICY_STATUS, build_dependency_graph_for_config, build_env_doctor_check,
-    builtin_plugin_schema, check_yaml_content, collect_info, export_config_json_schema,
-    extract_referenced_env_vars, format_check_report, format_dependency_graph,
+    CheckDiagnostic, CheckDiagnosticKind, CheckReport, CheckStatus, ConfigDiffEntry,
+    ConfigDiffKind, ConfigDiffOrigin, ConfigDiffReport, ConfigEnvOrigin, ConfigLayerSource,
+    ConfigOriginEntry, ConfigOriginReport, ConfigOutput, DoctorCheck, DoctorReport, GraphOutput,
+    InfoReport, REDACTED_VALUE, ResolvedConfig, WASM_MAGIC_HEADER, WASM_POLICY_STATUS,
+    build_dependency_graph_for_config, build_env_doctor_check, builtin_plugin_schema,
+    check_yaml_content, collect_info, diff_resolved_configs, export_config_json_schema,
+    extract_referenced_env_vars, format_check_report, format_config_diff, format_dependency_graph,
     format_doctor_report, format_info, format_log_level, format_resolved_config, lookup_config_key,
     redact_config_value, run_check, run_config, run_doctor, to_dot, to_mermaid, write_dot,
     write_mermaid,

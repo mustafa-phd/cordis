@@ -21,6 +21,7 @@ fn cli_parses_config_subcommand_defaults_and_flags() {
             env: EnvLoadOptions::default(),
             format: ConfigFormat::Yaml,
             key: None,
+            diff: None,
             show_origin: false,
             show_secrets: false,
         })
@@ -40,6 +41,8 @@ fn cli_parses_config_subcommand_defaults_and_flags() {
             "json",
             "--key",
             "server.port",
+            "--diff",
+            "production",
             "--show-origin",
             "--show-secrets",
         ]),
@@ -59,6 +62,7 @@ fn cli_parses_config_subcommand_defaults_and_flags() {
             },
             format: ConfigFormat::Json,
             key: Some("server.port".to_string()),
+            diff: Some("production".to_string()),
             show_origin: true,
             show_secrets: true,
         })
@@ -83,6 +87,16 @@ fn cli_parses_config_subcommand_defaults_and_flags() {
         false,
     );
     assert!(bad_format.is_err(), "expected invalid --format to fail");
+
+    // 5. Empty or missing --diff value rejected
+    for bad_args in [
+        vec!["config", "--diff", ""],
+        vec!["config", "--diff", "   "],
+        vec!["config", "--diff"],
+    ] {
+        let res = parse_args(&args(&bad_args), WorkerConfig::default(), false);
+        assert!(res.is_err(), "expected {bad_args:?} to fail");
+    }
 }
 
 #[test]
@@ -194,8 +208,8 @@ mod native_config_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use cordis_cli::{
-        ConfigFormat, ConfigOptions, ConfigOriginReport, ConfigOutput, EnvLoadOptions,
-        REDACTED_VALUE, run_config_with_process_env,
+        ConfigDiffKind, ConfigDiffReport, ConfigFormat, ConfigOptions, ConfigOriginReport,
+        ConfigOutput, EnvLoadOptions, REDACTED_VALUE, run_config_with_process_env,
     };
     use cordis_spec::{ConfigValue, decode_wire};
     use sonic_rs::{JsonContainerTrait, JsonValueTrait};
@@ -273,6 +287,7 @@ mod native_config_tests {
             },
             format: ConfigFormat::Yaml,
             key: None,
+            diff: None,
             show_origin: false,
             show_secrets: false,
         };
@@ -493,6 +508,361 @@ mod native_config_tests {
             .output()
             .expect("run cordis config invalid mode");
         assert!(!bad_mode.status.success());
+
+        // 6. Empty --diff exits non-zero
+        let empty_diff = Command::new(bin)
+            .args(["config", cfg.to_str().unwrap(), "--diff", ""])
+            .output()
+            .expect("run cordis config empty diff");
+        assert!(!empty_diff.status.success());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_diff_compares_modes_across_env_cascades_secrets_keys_origins_and_formats() {
+        let dir = temp_workspace("diff-modes");
+        let base_cfg = dir.join("cordis.yml");
+        let staging_cfg = dir.join("cordis.staging.yml");
+        let prod_cfg = dir.join("cordis.production.yml");
+        let env_base = dir.join(".env");
+        let env_staging = dir.join(".env.staging");
+        let env_prod = dir.join(".env.production");
+
+        std::fs::write(
+            &base_cfg,
+            r#"
+- id: server
+  name: "@cordisjs/server"
+  config:
+    host: "127.0.0.1"
+    port: "${PORT:-3000}"
+    api_key: "${API_KEY}"
+    dsn: "postgres://user:${DB_PASSWORD}@localhost/app"
+    mode_tag: "base"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &staging_cfg,
+            r#"
+- id: server
+  name: "@cordisjs/server"
+  config:
+    mode_tag: "staging-overlay"
+    debug_panel: true
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &prod_cfg,
+            r#"
+- id: server
+  name: "@cordisjs/server"
+  config:
+    mode_tag: "production-overlay"
+    tls_enabled: true
+    prod_token: "prod-only-secret"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &env_base,
+            "PORT=4000\nAPI_KEY=base-secret\nDB_PASSWORD=base-db-pass\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &env_staging,
+            "PORT=8443\nAPI_KEY=staging-secret\nDB_PASSWORD=staging-db-pass\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &env_prod,
+            "PORT=443\nAPI_KEY=prod-secret\nDB_PASSWORD=prod-db-pass\n",
+        )
+        .unwrap();
+
+        let process_env = BTreeMap::new();
+
+        let base_diff_opts = ConfigOptions {
+            path: base_cfg.display().to_string(),
+            env: EnvLoadOptions {
+                mode: Some("staging".to_string()),
+                env_files: Vec::new(),
+                no_env: false,
+            },
+            format: ConfigFormat::Json,
+            key: None,
+            diff: Some("production".to_string()),
+            show_origin: false,
+            show_secrets: false,
+        };
+
+        // 1. Default JSON diff: secrets are redacted BEFORE equality so api_key & dsn do NOT appear
+        //    as changed, and added prod_token is redacted as [REDACTED].
+        let json_out = run_config_with_process_env(&base_diff_opts, &process_env).unwrap();
+        let ConfigOutput::Text(json_text) = json_out else {
+            panic!("expected JSON diff text");
+        };
+        assert!(
+            !json_text.contains("staging-secret")
+                && !json_text.contains("prod-secret")
+                && !json_text.contains("staging-db-pass")
+                && !json_text.contains("prod-db-pass")
+                && !json_text.contains("prod-only-secret"),
+            "secret leaked in default JSON diff:\n{json_text}"
+        );
+        let parsed: sonic_rs::Value = sonic_rs::from_str(&json_text).expect("valid diff JSON");
+        assert_eq!(parsed["base_mode"], "staging");
+        assert_eq!(parsed["target_mode"], "production");
+        let entries = parsed["entries"].as_array().unwrap();
+        // Expected entries: port (changed), mode_tag (changed), debug_panel (removed),
+        // tls_enabled (added), prod_token (added as [REDACTED]).
+        assert_eq!(entries.len(), 5, "entries:\n{json_text}");
+        assert_eq!(entries[0]["path"], "[0].config.port");
+        assert_eq!(entries[0]["kind"], "changed");
+        assert_eq!(entries[0]["base_value"], "8443");
+        assert_eq!(entries[0]["target_value"], "443");
+        assert_eq!(entries[1]["path"], "[0].config.mode_tag");
+        assert_eq!(entries[1]["kind"], "changed");
+        assert_eq!(entries[1]["base_value"], "staging-overlay");
+        assert_eq!(entries[1]["target_value"], "production-overlay");
+        assert_eq!(entries[2]["path"], "[0].config.debug_panel");
+        assert_eq!(entries[2]["kind"], "removed");
+        assert_eq!(entries[2]["base_value"], true);
+        assert!(entries[2]["target_value"].is_null());
+        assert_eq!(entries[3]["path"], "[0].config.tls_enabled");
+        assert_eq!(entries[3]["kind"], "added");
+        assert!(entries[3]["base_value"].is_null());
+        assert_eq!(entries[3]["target_value"], true);
+        assert_eq!(entries[4]["path"], "[0].config.prod_token");
+        assert_eq!(entries[4]["kind"], "added");
+        assert_eq!(entries[4]["target_value"], REDACTED_VALUE);
+
+        // 2. --show-secrets reveals secret differences in both api_key, dsn, and prod_token
+        let secret_diff_opts = ConfigOptions {
+            show_secrets: true,
+            ..base_diff_opts.clone()
+        };
+        let secret_out = run_config_with_process_env(&secret_diff_opts, &process_env).unwrap();
+        let ConfigOutput::Text(secret_json) = secret_out else {
+            panic!("expected JSON diff text");
+        };
+        assert!(secret_json.contains("staging-secret"));
+        assert!(secret_json.contains("prod-secret"));
+        assert!(secret_json.contains("staging-db-pass"));
+        assert!(secret_json.contains("prod-db-pass"));
+        assert!(secret_json.contains("prod-only-secret"));
+        let secret_parsed: sonic_rs::Value =
+            sonic_rs::from_str(&secret_json).expect("valid secret diff JSON");
+        assert_eq!(secret_parsed["entries"].as_array().unwrap().len(), 7);
+
+        // 3. YAML output format with --show-origin includes diff markers and origins
+        let yaml_origin_opts = ConfigOptions {
+            format: ConfigFormat::Yaml,
+            show_origin: true,
+            ..base_diff_opts.clone()
+        };
+        let yaml_out = run_config_with_process_env(&yaml_origin_opts, &process_env).unwrap();
+        let ConfigOutput::Text(yaml_text) = yaml_out else {
+            panic!("expected YAML diff text");
+        };
+        assert!(
+            yaml_text.contains("# diff: staging -> production"),
+            "got:\n{yaml_text}"
+        );
+        assert!(
+            yaml_text.contains("- [0].config.port:") && yaml_text.contains(".env.staging"),
+            "got:\n{yaml_text}"
+        );
+        assert!(
+            yaml_text.contains("+ [0].config.port:") && yaml_text.contains(".env.production"),
+            "got:\n{yaml_text}"
+        );
+        assert!(
+            yaml_text.contains("cordis.staging.yml") && yaml_text.contains("cordis.production.yml"),
+            "got:\n{yaml_text}"
+        );
+        assert!(!yaml_text.contains("prod-only-secret"));
+
+        // 4. Postcard output format with --show-origin decodes cleanly into ConfigDiffReport
+        let postcard_opts = ConfigOptions {
+            format: ConfigFormat::Postcard,
+            show_origin: true,
+            ..base_diff_opts.clone()
+        };
+        let postcard_out = run_config_with_process_env(&postcard_opts, &process_env).unwrap();
+        let ConfigOutput::Binary(bytes) = postcard_out else {
+            panic!("expected binary postcard diff");
+        };
+        let report: ConfigDiffReport =
+            decode_wire(&bytes).expect("decode postcard ConfigDiffReport");
+        assert_eq!(report.base_mode, "staging");
+        assert_eq!(report.target_mode, "production");
+        assert_eq!(report.entries.len(), 5);
+        assert_eq!(report.entries[0].kind, ConfigDiffKind::Changed);
+        assert_eq!(
+            report.entries[0].base_value,
+            Some(ConfigValue::String("8443".to_string()))
+        );
+        assert_eq!(
+            report.entries[0].target_value,
+            Some(ConfigValue::String("443".to_string()))
+        );
+        let base_port_origin = report.entries[0]
+            .base_origin
+            .as_ref()
+            .expect("base_origin present");
+        assert!(base_port_origin.origin.ends_with("cordis.yml"));
+        assert_eq!(base_port_origin.env_sources[0].var, "PORT");
+        assert!(
+            base_port_origin.env_sources[0]
+                .source
+                .contains(".env.staging")
+        );
+        let target_port_origin = report.entries[0]
+            .target_origin
+            .as_ref()
+            .expect("target_origin present");
+        assert!(target_port_origin.origin.ends_with("cordis.yml"));
+        assert_eq!(target_port_origin.env_sources[0].var, "PORT");
+        assert!(
+            target_port_origin.env_sources[0]
+                .source
+                .contains(".env.production")
+        );
+        let tag_target_origin = report.entries[1]
+            .target_origin
+            .as_ref()
+            .expect("tag target_origin present");
+        assert!(tag_target_origin.origin.ends_with("cordis.production.yml"));
+
+        // 5. --key present only in base mode -> reported as Removed instead of failing
+        let removed_key_opts = ConfigOptions {
+            format: ConfigFormat::Postcard,
+            key: Some("server.debug_panel".to_string()),
+            show_origin: true,
+            ..base_diff_opts.clone()
+        };
+        let ConfigOutput::Binary(removed_bytes) =
+            run_config_with_process_env(&removed_key_opts, &process_env).unwrap()
+        else {
+            panic!("expected postcard");
+        };
+        let removed_report: ConfigDiffReport = decode_wire(&removed_bytes).unwrap();
+        assert_eq!(removed_report.entries.len(), 1);
+        assert_eq!(removed_report.entries[0].kind, ConfigDiffKind::Removed);
+        assert_eq!(
+            removed_report.entries[0].base_value,
+            Some(ConfigValue::Bool(true))
+        );
+        assert_eq!(removed_report.entries[0].target_value, None);
+        assert!(
+            removed_report.entries[0]
+                .base_origin
+                .as_ref()
+                .unwrap()
+                .origin
+                .ends_with("cordis.staging.yml")
+        );
+        assert!(removed_report.entries[0].target_origin.is_none());
+
+        // 6. --key present only in target mode -> reported as Added instead of failing
+        let added_key_opts = ConfigOptions {
+            format: ConfigFormat::Postcard,
+            key: Some("server.tls_enabled".to_string()),
+            show_origin: true,
+            ..base_diff_opts.clone()
+        };
+        let ConfigOutput::Binary(added_bytes) =
+            run_config_with_process_env(&added_key_opts, &process_env).unwrap()
+        else {
+            panic!("expected postcard");
+        };
+        let added_report: ConfigDiffReport = decode_wire(&added_bytes).unwrap();
+        assert_eq!(added_report.entries.len(), 1);
+        assert_eq!(added_report.entries[0].kind, ConfigDiffKind::Added);
+        assert_eq!(added_report.entries[0].base_value, None);
+        assert_eq!(
+            added_report.entries[0].target_value,
+            Some(ConfigValue::Bool(true))
+        );
+        assert!(added_report.entries[0].base_origin.is_none());
+        assert!(
+            added_report.entries[0]
+                .target_origin
+                .as_ref()
+                .unwrap()
+                .origin
+                .ends_with("cordis.production.yml")
+        );
+
+        // 7. --key missing in both modes -> error
+        let missing_key_opts = ConfigOptions {
+            key: Some("server.nonexistent".to_string()),
+            ..base_diff_opts.clone()
+        };
+        assert!(run_config_with_process_env(&missing_key_opts, &process_env).is_err());
+
+        // 8. Identical resolved configs -> empty diff list (JSON + YAML)
+        let identical_json_opts = ConfigOptions {
+            diff: Some("staging".to_string()),
+            ..base_diff_opts.clone()
+        };
+        let ConfigOutput::Text(identical_json) =
+            run_config_with_process_env(&identical_json_opts, &process_env).unwrap()
+        else {
+            panic!("expected JSON text");
+        };
+        let identical_parsed: sonic_rs::Value = sonic_rs::from_str(&identical_json).unwrap();
+        assert!(identical_parsed["entries"].as_array().unwrap().is_empty());
+
+        let identical_yaml_opts = ConfigOptions {
+            format: ConfigFormat::Yaml,
+            ..identical_json_opts
+        };
+        let ConfigOutput::Text(identical_yaml) =
+            run_config_with_process_env(&identical_yaml_opts, &process_env).unwrap()
+        else {
+            panic!("expected YAML text");
+        };
+        assert!(identical_yaml.contains("# no differences"));
+
+        // 9. Empty diff mode passed programmatically -> error
+        let empty_diff_opts = ConfigOptions {
+            diff: Some("   ".to_string()),
+            ..base_diff_opts.clone()
+        };
+        assert!(run_config_with_process_env(&empty_diff_opts, &process_env).is_err());
+
+        // 10. Binary CLI end-to-end invocation with --mode and --diff
+        let bin = env!("CARGO_BIN_EXE_cordis");
+        let cli_out = Command::new(bin)
+            .args([
+                "config",
+                base_cfg.to_str().unwrap(),
+                "--mode",
+                "staging",
+                "--diff",
+                "production",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run cordis config --diff");
+        assert!(
+            cli_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&cli_out.stderr)
+        );
+        let cli_json: sonic_rs::Value =
+            sonic_rs::from_slice(&cli_out.stdout).expect("valid CLI diff JSON");
+        assert_eq!(cli_json["base_mode"], "staging");
+        assert_eq!(cli_json["target_mode"], "production");
+        assert_eq!(cli_json["entries"].as_array().unwrap().len(), 5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

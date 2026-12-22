@@ -27,9 +27,10 @@ pub use check::{resolve_config_file_with_mode, run_check_file, run_check_file_wi
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::run_config_with_process_env;
 pub use config::{
-    ConfigEnvOrigin, ConfigOriginEntry, ConfigOriginReport, ConfigOutput, REDACTED_VALUE,
-    extract_referenced_env_vars, format_resolved_config, lookup_config_key, redact_config_value,
-    run_config,
+    ConfigDiffEntry, ConfigDiffKind, ConfigDiffOrigin, ConfigDiffReport, ConfigEnvOrigin,
+    ConfigOriginEntry, ConfigOriginReport, ConfigOutput, REDACTED_VALUE, diff_resolved_configs,
+    extract_referenced_env_vars, format_config_diff, format_resolved_config, lookup_config_key,
+    redact_config_value, run_config,
 };
 pub use doctor::{
     CheckStatus, DoctorCheck, DoctorReport, build_env_doctor_check, format_doctor_report,
