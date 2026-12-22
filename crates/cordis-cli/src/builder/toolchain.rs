@@ -81,6 +81,9 @@ pub fn preset_build_command(
             if release {
                 argv.push("--release".to_string());
             }
+            if source_dir.join("Cargo.lock").is_file() {
+                argv.push("--locked".to_string());
+            }
             (argv, None)
         }
         PluginToolchain::Go => {

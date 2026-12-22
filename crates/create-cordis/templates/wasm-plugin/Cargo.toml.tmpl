@@ -15,3 +15,12 @@ crate-type = ["cdylib", "rlib"]
 cordis-guest = "0.1.0"
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+overflow-checks = true

@@ -16,9 +16,167 @@ use super::types::{
     next_cordis_tmp_name,
 };
 use crate::cli::BuildOptions;
-use crate::config::{WASM_MANIFEST_SIDECAR_EXT, validate_wasm_plugin_path};
+use crate::config::{
+    PluginPolicyError, PluginToolchain, WASM_MANIFEST_SIDECAR_EXT, validate_wasm_plugin_path,
+};
 use crate::diagnostics::WASM_MAGIC_HEADER;
 use crate::integrity_cli::load_secret_key_async;
+
+/// Bounded upper limit for reading `Cargo.toml` during pre-build security validation (1 MiB).
+const MAX_CARGO_TOML_BYTES: u64 = 1024 * 1024;
+
+/// Ambient Cargo/rustc wrapper override environment variables stripped from default `cargo` builds
+/// so untrusted or hostile wrapper hooks cannot hijack compilation.
+const DANGEROUS_CARGO_ENV_VARS: &[&str] = &[
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+];
+
+fn rust_policy_error(source_dir: &Path, plugin_id: &str, reason: impl Into<String>) -> BuildError {
+    BuildError::Policy(PluginPolicyError {
+        path: format!("{plugin_id} ({})", source_dir.display()),
+        reason: reason.into(),
+    })
+}
+
+/// Strips a TOML `#` line comment outside single- or double-quoted strings (zero regex, O(len)).
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+/// Fail-closed, zero-regex, O(1)/bounded pre-build security gate for Rust WASM plugin sources.
+///
+/// Rejects host-execution and build-hijacking vectors before spawning any compiler process:
+/// - `.cargo/config.toml` or `.cargo/config` inside `source_dir`
+/// - `build.rs` inside `source_dir` (unless `[package]` explicitly sets `build = false`)
+/// - Explicit `build = "..."` script path under `[package]` in `Cargo.toml`
+/// - `proc-macro = true` or `proc_macro = true` under `[lib]` in `Cargo.toml`
+pub fn validate_rust_plugin_source(source_dir: &Path, plugin_id: &str) -> Result<(), BuildError> {
+    for rel in [".cargo/config.toml", ".cargo/config"] {
+        if std::fs::symlink_metadata(source_dir.join(rel)).is_ok() {
+            return Err(rust_policy_error(
+                source_dir,
+                plugin_id,
+                format!(
+                    "Rust plugin source contains forbidden `{rel}`; project-local Cargo config files are disallowed to prevent linker/rustc-wrapper/rustflags hijacking"
+                ),
+            ));
+        }
+    }
+
+    let mut build_script_disabled = false;
+    let cargo_toml_path = source_dir.join("Cargo.toml");
+    if std::fs::symlink_metadata(&cargo_toml_path).is_ok() {
+        let meta = std::fs::metadata(&cargo_toml_path).map_err(|err| {
+            rust_policy_error(
+                source_dir,
+                plugin_id,
+                format!("failed to inspect Cargo.toml before build: {err}"),
+            )
+        })?;
+        if meta.len() > MAX_CARGO_TOML_BYTES {
+            return Err(rust_policy_error(
+                source_dir,
+                plugin_id,
+                format!(
+                    "Cargo.toml exceeds maximum allowed size ({} > {MAX_CARGO_TOML_BYTES} bytes)",
+                    meta.len()
+                ),
+            ));
+        }
+        let content = std::fs::read_to_string(&cargo_toml_path).map_err(|err| {
+            rust_policy_error(
+                source_dir,
+                plugin_id,
+                format!("failed to read Cargo.toml before build: {err}"),
+            )
+        })?;
+
+        let mut section = "";
+        for raw_line in content.lines() {
+            let line = strip_toml_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim();
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+
+            let is_package_build = (section == "package" && key == "build")
+                || (section.is_empty() && key == "package.build");
+            if is_package_build {
+                if val == "false" {
+                    build_script_disabled = true;
+                } else if val == "true" {
+                    build_script_disabled = false;
+                } else {
+                    return Err(rust_policy_error(
+                        source_dir,
+                        plugin_id,
+                        format!(
+                            "Cargo.toml declares an explicit build script (`build = {val}`); Cargo build scripts are forbidden for WASM plugins"
+                        ),
+                    ));
+                }
+            }
+
+            let is_lib_proc_macro = (section == "lib"
+                && (key == "proc-macro" || key == "proc_macro"))
+                || (section.is_empty() && (key == "lib.proc-macro" || key == "lib.proc_macro"));
+            if is_lib_proc_macro && val == "true" {
+                return Err(rust_policy_error(
+                    source_dir,
+                    plugin_id,
+                    "Cargo.toml enables `proc-macro = true` under [lib]; procedural macro crates are forbidden for WASM plugins",
+                ));
+            }
+        }
+    }
+
+    if !build_script_disabled && std::fs::symlink_metadata(source_dir.join("build.rs")).is_ok() {
+        return Err(rust_policy_error(
+            source_dir,
+            plugin_id,
+            "Rust plugin source contains `build.rs` without `build = false` under [package]; Cargo build scripts are forbidden for WASM plugins",
+        ));
+    }
+
+    Ok(())
+}
 
 /// Validates and atomically writes `bytes` to `dest` (`.wasm` only, `\0asm` header required).
 ///
@@ -131,6 +289,14 @@ pub async fn build_single_plugin_with_signing(
         validate_wasm_plugin_path(&art.to_string_lossy())?;
     }
 
+    // Fail-closed pre-build security gate for Rust plugin builds.
+    let has_cargo_toml = spec.source_dir.join("Cargo.toml").is_file();
+    let is_rust_build = matches!(spec.toolchain, PluginToolchain::Rust)
+        || (matches!(spec.toolchain, PluginToolchain::Auto) && has_cargo_toml);
+    if is_rust_build && (spec.uses_default_cargo || has_cargo_toml) {
+        validate_rust_plugin_source(&spec.source_dir, &spec.id)?;
+    }
+
     let Some(program) = spec.command_argv.first() else {
         return Err(BuildError::Config(format!(
             "plugin {:?} has an empty build command argv",
@@ -151,6 +317,11 @@ pub async fn build_single_plugin_with_signing(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if spec.uses_default_cargo {
+        for var in DANGEROUS_CARGO_ENV_VARS {
+            cmd.env_remove(var);
+        }
+    }
 
     let output = cmd.output().await.map_err(|err| {
         let message = if err.kind() == std::io::ErrorKind::NotFound {

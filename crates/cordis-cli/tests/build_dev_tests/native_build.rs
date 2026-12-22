@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_cli::{
-    BuildError, BuildRunOptions, PluginBuildConfig, SourceWatchIndex, atomic_write_wasm,
-    build_all_plugins, matches_source_watch_path, resolve_plugin_builds, source_watch_filter,
+    BuildError, BuildRunOptions, PluginBuildConfig, PluginToolchain, SourceWatchIndex,
+    atomic_write_wasm, build_all_plugins, build_single_plugin, matches_source_watch_path,
+    preset_build_command, resolve_plugin_builds, source_watch_filter, validate_rust_plugin_source,
 };
 use cordis_fs::CompiledWatchFilter;
 use cordis_wasm_host::encode_postcard;
@@ -383,4 +384,163 @@ async fn build_all_plugins_compiles_in_parallel_and_reports_diagnostics_on_failu
         std::fs::read(tmp.path().join("dist/a.wasm")).unwrap(),
         wasm_a
     );
+}
+
+#[tokio::test]
+async fn prebuild_rust_security_gate_rejects_build_scripts_proc_macros_and_cargo_configs() {
+    let tmp = TempDir::new("rust-prebuild-gate");
+
+    let make_spec = |id: &str, dir: &str| {
+        let cfg = vec![PluginBuildConfig {
+            id: Some(id.to_string()),
+            source: dir.to_string(),
+            toolchain: Some(PluginToolchain::Rust),
+            sign_key: None,
+            watch: Vec::new(),
+            watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
+            watch_extensions: Vec::new(),
+            build: Vec::new(),
+            output: format!("./dist/{id}.wasm"),
+            artifact: None,
+        }];
+        resolve_plugin_builds(&cfg, tmp.path(), &BuildRunOptions::default())
+            .expect("resolve rust build spec")
+            .remove(0)
+    };
+
+    // 1. Rejects `build.rs` when `[package]` does not set `build = false`
+    let with_build_rs = tmp.path().join("with-build-rs");
+    std::fs::create_dir_all(&with_build_rs).unwrap();
+    std::fs::write(
+        with_build_rs.join("Cargo.toml"),
+        "[package]\nname = \"evil-build-rs\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(with_build_rs.join("build.rs"), "fn main() {}\n").unwrap();
+    assert!(matches!(
+        validate_rust_plugin_source(&with_build_rs, "evil-build-rs"),
+        Err(BuildError::Policy(_))
+    ));
+    let spec_build_rs = make_spec("evil-build-rs", "./with-build-rs");
+    assert!(matches!(
+        build_single_plugin(&spec_build_rs).await,
+        Err(BuildError::Policy(_))
+    ));
+
+    // 2. Rejects explicit `build = "custom_build.rs"` in `[package]`
+    let with_custom_build = tmp.path().join("with-custom-build");
+    std::fs::create_dir_all(&with_custom_build).unwrap();
+    std::fs::write(
+        with_custom_build.join("Cargo.toml"),
+        "[package]\nname = \"evil-custom-build\"\nbuild = \"custom_build.rs\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_rust_plugin_source(&with_custom_build, "evil-custom-build"),
+        Err(BuildError::Policy(_))
+    ));
+    let spec_custom_build = make_spec("evil-custom-build", "./with-custom-build");
+    assert!(matches!(
+        build_single_plugin(&spec_custom_build).await,
+        Err(BuildError::Policy(_))
+    ));
+
+    // 3. Rejects `proc-macro = true` and `proc_macro = true` under `[lib]`
+    for (dir_name, key) in [
+        ("with-proc-macro-hyphen", "proc-macro"),
+        ("with-proc-macro-underscore", "proc_macro"),
+    ] {
+        let dir = tmp.path().join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{dir_name}\"\n\n[lib]\n{key} = true\n"),
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_rust_plugin_source(&dir, dir_name),
+            Err(BuildError::Policy(_))
+        ));
+        let spec = make_spec(dir_name, &format!("./{dir_name}"));
+        assert!(matches!(
+            build_single_plugin(&spec).await,
+            Err(BuildError::Policy(_))
+        ));
+    }
+
+    // 4. Rejects `.cargo/config.toml` and `.cargo/config`
+    for (dir_name, config_rel) in [
+        ("with-cargo-config-toml", ".cargo/config.toml"),
+        ("with-cargo-config-legacy", ".cargo/config"),
+    ] {
+        let dir = tmp.path().join(dir_name);
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{dir_name}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(config_rel),
+            "[build]\nrustc-wrapper = \"/bin/sh\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_rust_plugin_source(&dir, dir_name),
+            Err(BuildError::Policy(_))
+        ));
+        let spec = make_spec(dir_name, &format!("./{dir_name}"));
+        assert!(matches!(
+            build_single_plugin(&spec).await,
+            Err(BuildError::Policy(_))
+        ));
+    }
+
+    // 5. Accepts clean Rust plugin directory (no build.rs)
+    let clean_dir = tmp.path().join("clean-rust");
+    std::fs::create_dir_all(&clean_dir).unwrap();
+    std::fs::write(
+        clean_dir.join("Cargo.toml"),
+        "[package]\nname = \"clean-rust\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+    )
+    .unwrap();
+    validate_rust_plugin_source(&clean_dir, "clean-rust")
+        .expect("clean Rust plugin must pass validation");
+
+    // 6. Accepts Rust plugin directory with `build.rs` when `build = false` is explicitly set
+    let disabled_build_dir = tmp.path().join("disabled-build-rs");
+    std::fs::create_dir_all(&disabled_build_dir).unwrap();
+    std::fs::write(
+        disabled_build_dir.join("Cargo.toml"),
+        "[package]\nname = \"disabled-build-rs\"\nbuild = false # explicitly disabled\n",
+    )
+    .unwrap();
+    std::fs::write(disabled_build_dir.join("build.rs"), "fn main() {}\n").unwrap();
+    validate_rust_plugin_source(&disabled_build_dir, "disabled-build-rs")
+        .expect("build.rs with explicit `build = false` must pass validation");
+
+    // 7. `preset_build_command` / `resolve_plugin_builds` passes `--locked` iff `Cargo.lock` exists
+    let (argv_unlocked, _) = preset_build_command(
+        PluginToolchain::Rust,
+        &clean_dir,
+        &tmp.path().join("dist/clean.wasm"),
+        "wasm32-wasip2",
+        false,
+    );
+    assert!(!argv_unlocked.contains(&"--locked".to_string()));
+
+    std::fs::write(clean_dir.join("Cargo.lock"), "version = 4\n").unwrap();
+    let (argv_locked, _) = preset_build_command(
+        PluginToolchain::Rust,
+        &clean_dir,
+        &tmp.path().join("dist/clean.wasm"),
+        "wasm32-wasip2",
+        true,
+    );
+    assert!(argv_locked.contains(&"--locked".to_string()));
+    assert!(argv_locked.contains(&"--release".to_string()));
+
+    let locked_spec = make_spec("clean-rust", "./clean-rust");
+    assert!(locked_spec.command_argv.contains(&"--locked".to_string()));
 }
