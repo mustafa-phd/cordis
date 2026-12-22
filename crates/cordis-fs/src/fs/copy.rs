@@ -15,6 +15,7 @@ use crate::provider::{BoxFuture, ByteStream, empty_stream};
 
 use super::copy_limiter::CopyLimiter;
 use super::mount::FsOp;
+use super::policy::{LocalConfinement, policy_confinement_root, with_local_confinement};
 use super::service::Fs;
 
 /// Maximum number of concurrent child operations during a recursive directory copy.
@@ -241,6 +242,9 @@ impl Fs {
 
         let fs = self.clone();
         let src_mode = stats.as_ref().and_then(|s| s.mode);
+        let src_root =
+            policy_confinement_root(self.policy.as_deref(), &from, FsPermissionSet::READ);
+        let policy = self.policy.clone();
         self.write_file_pipeline(
             dest_mount,
             &to,
@@ -250,12 +254,23 @@ impl Fs {
                 let source = source.clone();
                 let from = from.clone();
                 let fs = fs.clone();
+                let src_root = src_root.clone();
+                let policy = policy.clone();
                 Box::pin(async move {
+                    let dest_root =
+                        policy_confinement_root(policy.as_deref(), &dest, FsPermissionSet::WRITE);
                     if mount.id == source.id && mount.provider.supported_ops().copy {
-                        mount
-                            .provider
-                            .copy(from, dest, transfer.exclusive, transfer.atomic)
-                            .await?;
+                        let confinement = LocalConfinement {
+                            primary: dest_root,
+                            copy_src: src_root,
+                        };
+                        with_local_confinement(
+                            confinement,
+                            mount
+                                .provider
+                                .copy(from, dest, transfer.exclusive, transfer.atomic),
+                        )
+                        .await?;
                         return Ok(WriteResult::default());
                     }
                     mount.require_op(FsOp::Write, &dest)?;
@@ -268,11 +283,27 @@ impl Fs {
                             .and_then(|s| s.mode)
                             .or(transfer.mode),
                     };
-                    let read_res = source.provider.read(from, ReadOptions::default()).await?;
+                    let read_confinement = LocalConfinement {
+                        primary: src_root,
+                        copy_src: None,
+                    };
+                    let read_res = with_local_confinement(
+                        read_confinement,
+                        source.provider.read(from, ReadOptions::default()),
+                    )
+                    .await?;
                     let body = primed(read_res.stream).await?;
                     let mut opts = transfer;
                     opts.mode = effective_mode;
-                    mount.provider.write(dest, body, opts).await
+                    let write_confinement = LocalConfinement {
+                        primary: dest_root,
+                        copy_src: None,
+                    };
+                    with_local_confinement(
+                        write_confinement,
+                        mount.provider.write(dest, body, opts),
+                    )
+                    .await
                 })
             },
         )

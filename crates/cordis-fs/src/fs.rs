@@ -23,4 +23,6 @@ pub use policy::canonicalize_local_watch_url;
 pub use policy::split_parent_leaf;
 
 pub(crate) use mount::{FsOp, Mount};
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) use policy::current_local_confinement;
 pub(crate) use policy::{append_encoded_segments, canonicalize_for_policy, is_root_path};

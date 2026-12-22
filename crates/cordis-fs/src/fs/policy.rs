@@ -2,11 +2,77 @@ use url::Url;
 
 use crate::error::{FsError, FsErrorCode, FsResult};
 use crate::intercept::FsPermissionSet;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::intercept::FsPolicy;
 use crate::path::{is_hierarchical, resolve_path};
 use crate::provider::FsProvider;
 
 use super::mount::Mount;
 use super::service::Fs;
+
+/// Confinement root paths propagated from [`FsPolicy`] into [`crate::LocalFs`] operations.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalConfinement {
+    /// Confinement root for single-path operations (`read`, `write`, `set_times`, `set_len`)
+    /// or `copy` destination.
+    pub(crate) primary: Option<std::path::PathBuf>,
+    /// Confinement root for `copy` source.
+    pub(crate) copy_src: Option<std::path::PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+tokio::task_local! {
+    static LOCAL_CONFINEMENT: LocalConfinement;
+}
+
+/// Run `fut` with `confinement` active for [`crate::LocalFs`] opens.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn with_local_confinement<F, T>(confinement: LocalConfinement, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if confinement.primary.is_none() && confinement.copy_src.is_none() {
+        fut.await
+    } else {
+        LOCAL_CONFINEMENT.scope(confinement, fut).await
+    }
+}
+
+/// Zero-cost passthrough on `wasm32` where `LocalFs` is a stub.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn with_local_confinement<F, T>(confinement: LocalConfinement, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let _ = (confinement.primary, confinement.copy_src);
+    fut.await
+}
+
+/// Read the active [`LocalConfinement`] for the current task, if any.
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) fn current_local_confinement() -> LocalConfinement {
+    LOCAL_CONFINEMENT.try_with(Clone::clone).unwrap_or_default()
+}
+
+/// Resolve the local filesystem confinement root path from `policy` for `url` and `required`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn policy_confinement_root(
+    policy: Option<&FsPolicy>,
+    url: &Url,
+    required: FsPermissionSet,
+) -> Option<std::path::PathBuf> {
+    let root_url = policy?.confinement_root(url, required)?;
+    root_url.to_file_path().ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn policy_confinement_root(
+    _policy: Option<&crate::intercept::FsPolicy>,
+    _url: &Url,
+    _required: FsPermissionSet,
+) -> Option<std::path::PathBuf> {
+    None
+}
 
 /// Maximum number of symbolic link hops followed when canonicalizing missing paths for policy checks.
 const MAX_POLICY_SYMLINK_DEPTH: usize = 40;

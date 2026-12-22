@@ -6,13 +6,23 @@ use url::Url;
 use crate::{EntryType, FsError, FsErrorCode, FsResult, Watcher, resolve_path};
 
 use super::types::{
-    DEFAULT_DIR_MODE, DEFAULT_FILE_MODE, DirNode, Entry, EntryMut, EntryRef, FileNode, Location,
-    Subscription, WatchTrieNode, match_entry,
+    DEFAULT_FILE_MODE, DirNode, Entry, EntryMut, EntryRef, FileNode, Location, Subscription,
+    WatchTrieNode, match_entry,
 };
+
+#[inline]
+fn apply_delta(value: usize, delta: isize) -> usize {
+    if delta >= 0 {
+        value.saturating_add(delta as usize)
+    } else {
+        value.saturating_sub(delta.unsigned_abs())
+    }
+}
 
 pub(super) struct MemoryState {
     pub(super) roots: BTreeMap<String, DirNode>,
     pub(super) total_bytes: usize,
+    pub(super) total_entries: usize,
     pub(super) revision: u64,
     pub(super) next_sub_id: u64,
     pub(super) subscription_count: usize,
@@ -40,12 +50,119 @@ impl MemoryState {
     pub(super) fn ensure_root(&mut self, root: &str, now: i64) -> &mut DirNode {
         self.roots
             .entry(root.to_owned())
-            .or_insert_with(|| DirNode {
-                children: BTreeMap::new(),
-                mtime_ms: now,
-                atime_ms: None,
-                mode: DEFAULT_DIR_MODE,
-            })
+            .or_insert_with(|| DirNode::new(now))
+    }
+
+    /// Update `total_bytes`, `total_entries`, `root`, and every ancestor along `ancestor_names`
+    /// in O(depth) time.
+    pub(super) fn adjust_ancestors(
+        &mut self,
+        root: &str,
+        ancestor_names: &[String],
+        bytes_delta: isize,
+        entries_delta: isize,
+    ) {
+        if bytes_delta == 0 && entries_delta == 0 {
+            return;
+        }
+        self.total_bytes = apply_delta(self.total_bytes, bytes_delta);
+        self.total_entries = apply_delta(self.total_entries, entries_delta);
+        let Some(mut dir) = self.roots.get_mut(root) else {
+            return;
+        };
+        dir.subtree_bytes = apply_delta(dir.subtree_bytes, bytes_delta);
+        dir.subtree_entries = apply_delta(dir.subtree_entries, entries_delta);
+        for name in ancestor_names {
+            let Some(Entry::Directory(sub)) = dir.children.get_mut(name) else {
+                break;
+            };
+            sub.subtree_bytes = apply_delta(sub.subtree_bytes, bytes_delta);
+            sub.subtree_entries = apply_delta(sub.subtree_entries, entries_delta);
+            dir = sub;
+        }
+    }
+
+    /// Count how many missing directory segments exist along `dir_names`, returning `NotADirectory`
+    /// if any intermediate segment is a file or `AlreadyExists` if `fail_if_leaf_file` and the
+    /// final segment is a file.
+    pub(super) fn count_missing_dirs(
+        &self,
+        root: &str,
+        dir_names: &[String],
+        url: &Url,
+        fail_if_leaf_file: bool,
+    ) -> FsResult<usize> {
+        if dir_names.is_empty() {
+            return Ok(0);
+        }
+        let Some(mut dir) = self.roots.get(root) else {
+            return Ok(dir_names.len());
+        };
+        for (idx, name) in dir_names.iter().enumerate() {
+            match dir.children.get(name) {
+                Some(Entry::Directory(sub)) => dir = sub,
+                Some(Entry::File(_)) => {
+                    if fail_if_leaf_file && idx + 1 == dir_names.len() {
+                        return Err(FsError::new(
+                            FsErrorCode::AlreadyExists,
+                            Some(url.clone()),
+                            format!("file already exists: {url}"),
+                        ));
+                    }
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(url.clone()),
+                        format!("not a directory: {url}"),
+                    ));
+                }
+                None => return Ok(dir_names.len() - idx),
+            }
+        }
+        Ok(0)
+    }
+
+    /// Ensure all directories in `dir_names` exist, updating `subtree_entries` and `total_entries`
+    /// in a single O(depth) pass.
+    pub(super) fn ensure_dirs(
+        &mut self,
+        root: &str,
+        dir_names: &[String],
+        url: &Url,
+        now: i64,
+    ) -> FsResult<usize> {
+        if dir_names.is_empty() {
+            self.ensure_root(root, now);
+            return Ok(0);
+        }
+        let missing = self.count_missing_dirs(root, dir_names, url, false)?;
+        let root_dir = self.ensure_root(root, now);
+        if missing == 0 {
+            return Ok(0);
+        }
+        let first_missing = dir_names.len() - missing;
+        root_dir.subtree_entries = root_dir.subtree_entries.saturating_add(missing);
+        let mut dir = root_dir;
+        for name in &dir_names[..first_missing] {
+            match dir.children.get_mut(name) {
+                Some(Entry::Directory(sub)) => {
+                    sub.subtree_entries = sub.subtree_entries.saturating_add(missing);
+                    dir = sub;
+                }
+                _ => unreachable!("verified existing directory chain"),
+            }
+        }
+        for (offset, name) in dir_names[first_missing..].iter().enumerate() {
+            let mut node = DirNode::new(now);
+            node.subtree_entries = missing - 1 - offset;
+            dir.children.insert(name.clone(), Entry::Directory(node));
+            dir.mtime_ms = now;
+            match dir.children.get_mut(name) {
+                Some(Entry::Directory(sub)) => dir = sub,
+                _ => unreachable!("just inserted directory"),
+            }
+        }
+        self.total_entries = self.total_entries.saturating_add(missing);
+        Ok(missing)
     }
 
     pub(super) fn lookup_parent_mut<'a>(
@@ -54,32 +171,17 @@ impl MemoryState {
         create: bool,
         now: i64,
     ) -> FsResult<Option<(&'a mut DirNode, String)>> {
-        let root = self.ensure_root(&location.root, now);
         if location.names.is_empty() {
+            self.ensure_root(&location.root, now);
             return Ok(None);
         }
+        let parent_names = &location.names[..location.names.len() - 1];
+        if create {
+            self.ensure_dirs(&location.root, parent_names, &location.url, now)?;
+        }
+        let root = self.ensure_root(&location.root, now);
         let mut dir = root;
-        for name in &location.names[..location.names.len() - 1] {
-            if !dir.children.contains_key(name) {
-                if create {
-                    dir.children.insert(
-                        name.clone(),
-                        Entry::Directory(DirNode {
-                            children: BTreeMap::new(),
-                            mtime_ms: now,
-                            atime_ms: None,
-                            mode: DEFAULT_DIR_MODE,
-                        }),
-                    );
-                    dir.mtime_ms = now;
-                } else {
-                    return Err(FsError::new(
-                        FsErrorCode::NotFound,
-                        Some(location.url.clone()),
-                        format!("no such file or directory: {}", location.url),
-                    ));
-                }
-            }
+        for name in parent_names {
             match dir.children.get_mut(name) {
                 Some(Entry::Directory(sub)) => dir = sub,
                 Some(Entry::File(_)) => {
@@ -89,7 +191,13 @@ impl MemoryState {
                         format!("not a directory: {}", location.url),
                     ));
                 }
-                None => unreachable!(),
+                None => {
+                    return Err(FsError::new(
+                        FsErrorCode::NotFound,
+                        Some(location.url.clone()),
+                        format!("no such file or directory: {}", location.url),
+                    ));
+                }
             }
         }
         let leaf = location.names[location.names.len() - 1].clone();

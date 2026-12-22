@@ -57,9 +57,24 @@ pub(super) struct FileNode {
 
 pub(super) struct DirNode {
     pub(super) children: BTreeMap<String, Entry>,
+    pub(super) subtree_bytes: usize,
+    pub(super) subtree_entries: usize,
     pub(super) mtime_ms: i64,
     pub(super) atime_ms: Option<i64>,
     pub(super) mode: u32,
+}
+
+impl DirNode {
+    pub(super) fn new(now: i64) -> Self {
+        Self {
+            children: BTreeMap::new(),
+            subtree_bytes: 0,
+            subtree_entries: 0,
+            mtime_ms: now,
+            atime_ms: None,
+            mode: DEFAULT_DIR_MODE,
+        }
+    }
 }
 
 pub(super) enum Entry {
@@ -98,16 +113,20 @@ impl Entry {
         self.as_ref().entry_type()
     }
 
-    pub(super) fn total_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let mut stack = vec![self];
-        while let Some(entry) = stack.pop() {
-            match entry {
-                Self::File(file) => total = total.saturating_add(file.content.len()),
-                Self::Directory(dir) => stack.extend(dir.children.values()),
-            }
+    #[inline]
+    pub(super) fn subtree_bytes(&self) -> usize {
+        match self {
+            Self::File(file) => file.content.len(),
+            Self::Directory(dir) => dir.subtree_bytes,
         }
-        total
+    }
+
+    #[inline]
+    pub(super) fn subtree_entries(&self) -> usize {
+        match self {
+            Self::File(_) => 1,
+            Self::Directory(dir) => 1 + dir.subtree_entries,
+        }
     }
 }
 
@@ -174,7 +193,11 @@ impl WatchTrieNode {
     }
 }
 
-pub(super) fn locate(url: &Url) -> FsResult<Location> {
+pub(super) fn locate_with_limits(
+    url: &Url,
+    max_segment_bytes: usize,
+    max_path_depth: usize,
+) -> FsResult<Location> {
     let href = url.as_str();
     let path = url.path();
     let protocol_slashes = format!("{}://", url.scheme());
@@ -191,7 +214,25 @@ pub(super) fn locate(url: &Url) -> FsResult<Location> {
         if seg.is_empty() {
             continue;
         }
-        names.push(percent_decode_segment(seg, url)?);
+        if names.len() >= max_path_depth {
+            return Err(FsError::new(
+                FsErrorCode::InvalidPath,
+                Some(url.clone()),
+                format!("path depth exceeds max_path_depth limit of {max_path_depth}"),
+            ));
+        }
+        let decoded = percent_decode_segment(seg, url)?;
+        if decoded.len() > max_segment_bytes {
+            return Err(FsError::new(
+                FsErrorCode::InvalidPath,
+                Some(url.clone()),
+                format!(
+                    "path segment length {} exceeds max_segment_bytes limit of {max_segment_bytes}",
+                    decoded.len()
+                ),
+            ));
+        }
+        names.push(decoded);
     }
     Ok(Location {
         url: url.clone(),
@@ -319,13 +360,14 @@ impl Scope {
     }
 }
 
-pub(super) fn place(parent: &mut DirNode, name: String, entry: Entry, now: i64) {
+pub(super) fn place(parent: &mut DirNode, name: String, entry: Entry, now: i64) -> Option<Entry> {
     let prev_is_file = matches!(parent.children.get(&name), Some(Entry::File(_)));
     let next_is_file = matches!(entry, Entry::File(_));
-    parent.children.insert(name, entry);
+    let prev = parent.children.insert(name, entry);
     if !(prev_is_file && next_is_file) {
         parent.mtime_ms = now;
     }
+    prev
 }
 
 pub(super) fn unlink(parent: &mut DirNode, name: &str, now: i64) -> Option<Entry> {

@@ -62,7 +62,7 @@ async fn local_fifo_nonblock_and_bounded_range_reads() {
         FsErrorCode::VersionMismatch
     );
 
-    // Bounded range reads finish while FIFO writer stays open and do not over-read
+    // Unconditional reads on a FIFO fail immediately with NotSupported without consuming bytes.
     let mut rw = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -77,30 +77,13 @@ async fn local_fifo_nonblock_and_bounded_range_reads() {
             .slice(Some(0), Some(2))
             .text(None)
             .await
-            .unwrap(),
-        "ab"
-    );
-    assert_eq!(
-        fs.file(fifo_url.clone())
-            .unwrap()
-            .slice(Some(1), Some(2))
-            .text(None)
-            .await
-            .unwrap(),
-        "d"
-    );
-    assert_eq!(
-        fs.file(fifo_url.clone())
-            .unwrap()
-            .slice(Some(4), Some(4))
-            .text(None)
-            .await
-            .unwrap(),
-        ""
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotSupported
     );
     let mut rem = [0u8; 8];
     let n = rw.read(&mut rem).unwrap();
-    assert_eq!(&rem[..n], b"ef");
+    assert_eq!(&rem[..n], b"abcdef");
 }
 
 #[cfg(unix)]
@@ -540,11 +523,8 @@ async fn local_regular_file_persistent_streaming_range_and_early_drop() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn local_unbounded_fifo_multi_chunk_streaming() {
-    use std::io::Write;
-
+async fn local_fifo_rejects_unbounded_reads_without_blocking() {
     use cordis_fs::{FsProvider, ReadOptions};
-    use futures_util::StreamExt;
 
     let dir = TempDir::new("fifo-unbounded");
     let fifo_path = dir.path().join("stream.fifo");
@@ -557,64 +537,31 @@ async fn local_unbounded_fifo_multi_chunk_streaming() {
     let provider = LocalFs::new();
     let fifo_url = dir.url("stream.fifo");
 
-    // 1. Full unbounded multi-chunk FIFO read (> 2 * 256 KiB exercises scratch buffer reuse)
-    let payload_len = 600 * 1024 + 73;
-    let expected: Vec<u8> = (0..payload_len)
-        .map(|i: usize| ((i.wrapping_mul(13).wrapping_add(7)) & 0xff) as u8)
-        .collect();
-    let writer_path = fifo_path.clone();
-    let writer_data = expected.clone();
-    let writer = std::thread::spawn(move || {
-        let mut w = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&writer_path)
-            .unwrap();
-        w.write_all(&writer_data).unwrap();
-    });
+    // Without any writer peer open, LocalFs::read fails immediately with NotSupported.
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.read(fifo_url.clone(), ReadOptions::default()),
+    )
+    .await
+    .expect("FIFO read must not block")
+    .err()
+    .expect("FIFO read must fail");
+    assert_eq!(err.code, FsErrorCode::NotSupported);
 
-    let mut stream = provider
-        .read(fifo_url.clone(), ReadOptions::default())
-        .await
-        .unwrap()
-        .stream;
-    let mut got = Vec::with_capacity(payload_len);
-    let mut chunks = 0usize;
-    while let Some(chunk) = stream.next().await {
-        chunks += 1;
-        got.extend_from_slice(&chunk.unwrap());
-    }
-    writer.join().unwrap();
-    assert!(chunks >= 3, "expected >= 3 FIFO chunks, got {chunks}");
-    assert_eq!(got, expected);
-
-    // 2. Unbounded FIFO read with start offset > CHUNK_SIZE (skips full chunk on reused scratch)
-    let skip_start = 300_000usize;
-    let writer_path2 = fifo_path.clone();
-    let writer_data2 = expected.clone();
-    let writer2 = std::thread::spawn(move || {
-        let mut w = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&writer_path2)
-            .unwrap();
-        w.write_all(&writer_data2).unwrap();
-    });
-
-    let mut stream2 = provider
-        .read(
+    let err2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.read(
             fifo_url,
             ReadOptions {
-                start: Some(skip_start as i64),
+                start: Some(300_000),
                 end: None,
                 if_match: None,
             },
-        )
-        .await
-        .unwrap()
-        .stream;
-    let mut got2 = Vec::with_capacity(payload_len - skip_start);
-    while let Some(chunk) = stream2.next().await {
-        got2.extend_from_slice(&chunk.unwrap());
-    }
-    writer2.join().unwrap();
-    assert_eq!(got2, &expected[skip_start..]);
+        ),
+    )
+    .await
+    .expect("FIFO range read must not block")
+    .err()
+    .expect("FIFO range read must fail");
+    assert_eq!(err2.code, FsErrorCode::NotSupported);
 }

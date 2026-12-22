@@ -17,7 +17,10 @@ use crate::slice::{SliceRange, resolve_slices, slice_stream};
 use crate::version::match_version;
 
 use super::mount::FsOp;
-use super::policy::{canonicalize_for_policy, is_root_path};
+use super::policy::{
+    LocalConfinement, canonicalize_for_policy, is_root_path, policy_confinement_root,
+    with_local_confinement,
+};
 use super::service::Fs;
 
 const MKDTEMP_MAX_ATTEMPTS: usize = 16;
@@ -180,6 +183,8 @@ impl Fs {
                 url
             };
 
+            let read_root = policy_confinement_root(policy.as_deref(), &url, FsPermissionSet::READ);
+
             let check_stat = || async {
                 let stats = provider.stat(url.clone(), true).await?;
                 if let Some(ref expected) = if_match {
@@ -191,11 +196,17 @@ impl Fs {
             let do_read = |mut options: ReadOptions, rest: Vec<SliceRange>| {
                 let url = url.clone();
                 let if_match = if_match.clone();
+                let read_root = read_root.clone();
                 async move {
                     if native {
                         options.if_match = if_match;
                     }
-                    let result = provider.read(url, options).await?;
+                    let confinement = LocalConfinement {
+                        primary: read_root,
+                        copy_src: None,
+                    };
+                    let result =
+                        with_local_confinement(confinement, provider.read(url, options)).await?;
                     let mut stream = result.stream;
                     for slice in rest {
                         stream = slice_stream(stream, slice);
@@ -316,10 +327,19 @@ impl Fs {
         let canonical = self
             .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "set_times", true)
             .await?;
-        mount
-            .provider
-            .set_times(canonical, atime_ms, mtime_ms)
-            .await
+        let confinement = LocalConfinement {
+            primary: policy_confinement_root(
+                self.policy.as_deref(),
+                &canonical,
+                FsPermissionSet::WRITE,
+            ),
+            copy_src: None,
+        };
+        with_local_confinement(
+            confinement,
+            mount.provider.set_times(canonical, atime_ms, mtime_ms),
+        )
+        .await
     }
 
     /// Truncate or zero-extend a regular file to `size` bytes.
@@ -331,7 +351,15 @@ impl Fs {
         let canonical = self
             .resolve_policy_url(&mount, &url, FsPermissionSet::WRITE, "set_len", true)
             .await?;
-        mount.provider.set_len(canonical, size).await
+        let confinement = LocalConfinement {
+            primary: policy_confinement_root(
+                self.policy.as_deref(),
+                &canonical,
+                FsPermissionSet::WRITE,
+            ),
+            copy_src: None,
+        };
+        with_local_confinement(confinement, mount.provider.set_len(canonical, size)).await
     }
 
     /// Rename an entry within the same mount.

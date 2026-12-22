@@ -14,6 +14,7 @@ use crate::write::{Attempts, create_temporary, file_target, reserve_file};
 
 use super::mount::{FsOp, Mount};
 use super::ops::has_versioned_stat;
+use super::policy::{LocalConfinement, policy_confinement_root, with_local_confinement};
 use super::service::Fs;
 
 /// Number of retries of an atomic rename that fails with `Busy`.
@@ -226,7 +227,19 @@ impl Fs {
                 }
                 check_version_at(canonical_url.clone(), true).await?;
             }
-            return transfer(mount.clone(), canonical_url, forwarded).await;
+            let confinement = LocalConfinement {
+                primary: policy_confinement_root(
+                    self.policy.as_deref(),
+                    &canonical_url,
+                    FsPermissionSet::WRITE,
+                ),
+                copy_src: None,
+            };
+            return with_local_confinement(
+                confinement,
+                transfer(mount.clone(), canonical_url, forwarded),
+            )
+            .await;
         }
 
         let owns = |location: &Url| self.match_mount(location).is_some_and(|m| m.id == mount.id);
@@ -275,8 +288,16 @@ impl Fs {
             ));
         }
 
+        let dest_root =
+            policy_confinement_root(self.policy.as_deref(), &dest, FsPermissionSet::WRITE);
+
         if !staged {
-            return transfer(mount.clone(), dest, forwarded).await;
+            let confinement = LocalConfinement {
+                primary: dest_root,
+                copy_src: None,
+            };
+            return with_local_confinement(confinement, transfer(mount.clone(), dest, forwarded))
+                .await;
         }
 
         if let Some(ref s) = stats {
@@ -306,9 +327,13 @@ impl Fs {
                         if_match: None,
                         append: false,
                     };
+                    let confinement = LocalConfinement {
+                        primary: dest_root.clone(),
+                        copy_src: None,
+                    };
                     let fut = transfer(mount.clone(), candidate, opts);
                     async move {
-                        fut.await?;
+                        with_local_confinement(confinement, fut).await?;
                         Ok(())
                     }
                 },
@@ -332,7 +357,15 @@ impl Fs {
 
         let commit_result: FsResult<WriteResult> = async {
             if !retryable {
-                transfer(mount.clone(), temporary.clone(), forwarded).await?;
+                let confinement = LocalConfinement {
+                    primary: dest_root.clone(),
+                    copy_src: None,
+                };
+                with_local_confinement(
+                    confinement,
+                    transfer(mount.clone(), temporary.clone(), forwarded),
+                )
+                .await?;
             }
             for retries in 0.. {
                 if options.if_match.is_some() {

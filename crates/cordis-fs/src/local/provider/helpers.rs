@@ -303,52 +303,307 @@ pub(super) fn has_trailing_sep_str(s: &str) -> bool {
     }
 }
 
-/// Open a file for conditional write using `O_WRONLY | O_NONBLOCK` (or `O_APPEND | O_NONBLOCK`
-/// when `append` is true), with no create and no truncate, then verify its version on the open descriptor.
-pub(super) async fn open_matching_write(
-    path: &Path,
-    url: &Url,
-    if_match: &str,
-    append: bool,
-) -> FsResult<tokio::fs::File> {
-    let mut opts = tokio::fs::OpenOptions::new();
-    if append {
-        opts.append(true);
-    } else {
-        opts.write(true);
-    }
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NONBLOCK);
+/// Parameters for opening a local OS file descriptor safely.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LocalOpenSpec {
+    pub(super) read: bool,
+    pub(super) write: bool,
+    pub(super) append: bool,
+    pub(super) create: bool,
+    pub(super) create_new: bool,
+    pub(super) truncate: bool,
+    pub(super) mode: Option<u32>,
+    pub(super) allow_dir: bool,
+}
 
-    let file = match opts.open(path).await {
-        Ok(f) => f,
-        Err(err) => {
-            #[cfg(unix)]
-            if let Some(errno) = err.raw_os_error() {
-                if errno == libc::ENOENT {
-                    return Err(mismatch(url, if_match, "no entry").with_cause(err));
-                }
-                if errno == libc::ENXIO {
-                    return Err(mismatch(url, if_match, "an entry of another type").with_cause(err));
-                }
-                if errno == libc::EISDIR {
-                    return Err(mismatch(url, if_match, "a directory").with_cause(err));
-                }
-            }
-            if err.kind() == io::ErrorKind::NotFound {
-                return Err(mismatch(url, if_match, "no entry").with_cause(err));
-            }
-            if err.kind() == io::ErrorKind::IsADirectory {
-                return Err(mismatch(url, if_match, "a directory").with_cause(err));
-            }
-            return Err(to_fs_error(err, url, Operation::Write));
+#[cfg(unix)]
+fn build_unix_flags(spec: LocalOpenSpec) -> libc::c_int {
+    let mut flags = if spec.read && (spec.write || spec.append) {
+        libc::O_RDWR
+    } else if spec.write || spec.append {
+        libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
+    };
+    if spec.append {
+        flags |= libc::O_APPEND;
+    }
+    if spec.create_new {
+        flags |= libc::O_CREAT | libc::O_EXCL;
+    } else if spec.create {
+        flags |= libc::O_CREAT;
+    }
+    if spec.truncate {
+        flags |= libc::O_TRUNC;
+    }
+    flags | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC
+}
+
+fn map_open_error(
+    err: io::Error,
+    url: &Url,
+    op: Operation,
+    if_match: Option<&str>,
+    confined: bool,
+) -> FsError {
+    #[cfg(unix)]
+    if let Some(errno) = err.raw_os_error() {
+        if confined && (errno == libc::EXDEV || errno == libc::ELOOP) {
+            return FsError::intercept_denied(
+                Some(url.clone()),
+                format!("confinement policy blocked symlink or escape while opening {url}"),
+            )
+            .with_cause(err);
         }
+        if let Some(expected) = if_match {
+            if errno == libc::ENOENT {
+                return mismatch(url, expected, "no entry").with_cause(err);
+            }
+            if errno == libc::ENXIO {
+                return mismatch(url, expected, "an entry of another type").with_cause(err);
+            }
+            if errno == libc::EISDIR {
+                return mismatch(url, expected, "a directory").with_cause(err);
+            }
+        }
+        if errno == libc::ENXIO {
+            return FsError::not_supported(
+                Some(url.clone()),
+                format!("cannot open non-regular file: {url}"),
+            )
+            .with_cause(err);
+        }
+    }
+    if let Some(expected) = if_match {
+        if err.kind() == io::ErrorKind::NotFound {
+            return mismatch(url, expected, "no entry").with_cause(err);
+        }
+        if err.kind() == io::ErrorKind::IsADirectory {
+            return mismatch(url, expected, "a directory").with_cause(err);
+        }
+    }
+    let _ = confined;
+    to_fs_error(err, url, op)
+}
+
+#[cfg(unix)]
+fn resolve_unrestricted_symlink_target(
+    path: &Path,
+    allow_missing_leaf: bool,
+    url: &Url,
+    op: Operation,
+) -> FsResult<PathBuf> {
+    let mut current = to_entry(path);
+    for _ in 0..MAX_LINKS {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let raw_target =
+                    std::fs::read_link(&current).map_err(|err| to_fs_error(err, url, op))?;
+                let target = decode_os_str(raw_target.as_os_str(), url)?;
+                current = to_entry(&link_target(&current, &target));
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if allow_missing_leaf && err.kind() == io::ErrorKind::NotFound => {
+                return Ok(current);
+            }
+            Err(err) => return Err(to_fs_error(err, url, op)),
+        }
+    }
+    Err(FsError::new(
+        FsErrorCode::InvalidPath,
+        Some(url.clone()),
+        format!("too many symbolic links at {url}"),
+    ))
+}
+
+#[cfg(unix)]
+fn open_unrestricted_unix(
+    path: &Path,
+    spec: LocalOpenSpec,
+    url: &Url,
+    op: Operation,
+    if_match: Option<&str>,
+) -> FsResult<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let build_opts = || {
+        let mut opts = std::fs::OpenOptions::new();
+        if spec.read {
+            opts.read(true);
+        }
+        if spec.write {
+            opts.write(true);
+        }
+        if spec.append {
+            opts.append(true);
+        }
+        if spec.create_new {
+            opts.create_new(true);
+        } else if spec.create {
+            opts.create(true);
+        }
+        if spec.truncate {
+            opts.truncate(true);
+        }
+        if let Some(mode) = spec.mode {
+            opts.mode(mode & 0o7777);
+        }
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts
     };
 
-    let meta = file
-        .metadata()
-        .await
-        .map_err(|err| to_fs_error(err, url, Operation::Write))?;
-    match_file(url, &meta, if_match)?;
-    Ok(file)
+    match build_opts().open(path) {
+        Ok(file) => Ok(file),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            let resolved =
+                resolve_unrestricted_symlink_target(path, spec.create || spec.create_new, url, op)?;
+            build_opts()
+                .open(&resolved)
+                .map_err(|e| map_open_error(e, url, op, if_match, false))
+        }
+        Err(err) => Err(map_open_error(err, url, op, if_match, false)),
+    }
+}
+
+#[cfg(unix)]
+fn open_confined_unix(
+    path: &Path,
+    root: &Path,
+    spec: LocalOpenSpec,
+    url: &Url,
+    op: Operation,
+    if_match: Option<&str>,
+) -> FsResult<std::fs::File> {
+    use super::super::sys::{open_beneath, open_pinned_root};
+
+    let rel = path.strip_prefix(root).map_err(|_| {
+        FsError::intercept_denied(
+            Some(url.clone()),
+            format!("path {url} escapes policy confinement root"),
+        )
+    })?;
+    let flags = build_unix_flags(spec);
+    let create_mode = spec.mode.unwrap_or(0o666) & 0o7777;
+
+    let (root_fd, open_rel) = match open_pinned_root(root) {
+        Ok(fd) => (fd, rel),
+        Err(err)
+            if rel.as_os_str().is_empty()
+                && err.raw_os_error() == Some(libc::ENOTDIR)
+                && root.parent().is_some()
+                && root.file_name().is_some() =>
+        {
+            let parent = root.parent().expect("checked parent");
+            let leaf = root.file_name().expect("checked file_name");
+            let fd =
+                open_pinned_root(parent).map_err(|e| map_open_error(e, url, op, if_match, true))?;
+            (fd, Path::new(leaf))
+        }
+        Err(err) => return Err(map_open_error(err, url, op, if_match, true)),
+    };
+
+    open_beneath(&root_fd, open_rel, flags, create_mode)
+        .map_err(|err| map_open_error(err, url, op, if_match, true))
+}
+
+/// Open a local file safely (using descriptor-pinned `openat2`/`openat` when `root` is present,
+/// and `O_NONBLOCK | O_NOFOLLOW` on all Unix opens) and verify `fstat` metadata on the open
+/// descriptor to reject FIFOs and non-regular files before I/O.
+pub(super) fn open_local_file(
+    path: &Path,
+    root: Option<&Path>,
+    url: &Url,
+    op: Operation,
+    spec: LocalOpenSpec,
+    if_match: Option<&str>,
+) -> FsResult<(std::fs::File, Metadata)> {
+    #[cfg(unix)]
+    let file = if let Some(root_path) = root {
+        open_confined_unix(path, root_path, spec, url, op, if_match)?
+    } else {
+        open_unrestricted_unix(path, spec, url, op, if_match)?
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let _ = root;
+        let mut opts = std::fs::OpenOptions::new();
+        if spec.read {
+            opts.read(true);
+        }
+        if spec.write {
+            opts.write(true);
+        }
+        if spec.append {
+            opts.append(true);
+        }
+        if spec.create_new {
+            opts.create_new(true);
+        } else if spec.create {
+            opts.create(true);
+        }
+        if spec.truncate {
+            opts.truncate(true);
+        }
+        opts.open(path)
+            .map_err(|err| map_open_error(err, url, op, if_match, false))?
+    };
+
+    let meta = file.metadata().map_err(|err| to_fs_error(err, url, op))?;
+
+    if let Some(expected) = if_match {
+        match_file(url, &meta, expected)?;
+    } else if spec.allow_dir {
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(FsError::not_supported(
+                Some(url.clone()),
+                format!("cannot operate on non-regular file: {url}"),
+            ));
+        }
+    } else if meta.is_dir() {
+        return Err(FsError::new(
+            FsErrorCode::IsADirectory,
+            Some(url.clone()),
+            format!("is a directory: {url}"),
+        ));
+    } else if !meta.is_file() {
+        return Err(FsError::not_supported(
+            Some(url.clone()),
+            format!("cannot operate on non-regular file: {url}"),
+        ));
+    }
+
+    Ok((file, meta))
+}
+
+/// Open a file for conditional write using `O_WRONLY | O_NONBLOCK | O_NOFOLLOW` (or
+/// `O_APPEND | O_NONBLOCK | O_NOFOLLOW` when `append` is true), with no create and no truncate,
+/// pinned to `root` when confined, then verify its version on the open descriptor.
+pub(super) async fn open_matching_write(
+    path: PathBuf,
+    root: Option<PathBuf>,
+    url: Url,
+    if_match: String,
+    append: bool,
+) -> FsResult<tokio::fs::File> {
+    let err_url = url.clone();
+    let file = tokio::task::spawn_blocking(move || -> FsResult<std::fs::File> {
+        let spec = LocalOpenSpec {
+            write: !append,
+            append,
+            ..Default::default()
+        };
+        let (file, _meta) = open_local_file(
+            &path,
+            root.as_deref(),
+            &url,
+            Operation::Write,
+            spec,
+            Some(&if_match),
+        )?;
+        Ok(file)
+    })
+    .await
+    .map_err(|err| FsError::new(FsErrorCode::Unknown, Some(err_url), err.to_string()))??;
+    Ok(tokio::fs::File::from_std(file))
 }
