@@ -6,7 +6,8 @@ use url::Url;
 use crate::{EntryType, FsError, FsErrorCode, FsResult, Watcher, resolve_path};
 
 use super::types::{
-    DirNode, Entry, EntryRef, FileNode, Location, Subscription, WatchTrieNode, match_entry,
+    DEFAULT_DIR_MODE, DEFAULT_FILE_MODE, DirNode, Entry, EntryMut, EntryRef, FileNode, Location,
+    Subscription, WatchTrieNode, match_entry,
 };
 
 pub(super) struct MemoryState {
@@ -19,11 +20,18 @@ pub(super) struct MemoryState {
 }
 
 impl MemoryState {
-    pub(super) fn create_file(&mut self, content: Arc<Vec<u8>>, mtime_ms: i64) -> FileNode {
+    pub(super) fn create_file(
+        &mut self,
+        content: Arc<Vec<u8>>,
+        mtime_ms: i64,
+        mode: Option<u32>,
+    ) -> FileNode {
         self.revision += 1;
         FileNode {
             content,
             mtime_ms,
+            atime_ms: None,
+            mode: mode.map_or(DEFAULT_FILE_MODE, |m| m & 0o7777),
             version: self.revision.to_string(),
         }
     }
@@ -34,6 +42,8 @@ impl MemoryState {
             .or_insert_with(|| DirNode {
                 children: BTreeMap::new(),
                 mtime_ms: now,
+                atime_ms: None,
+                mode: DEFAULT_DIR_MODE,
             })
     }
 
@@ -56,6 +66,8 @@ impl MemoryState {
                         Entry::Directory(DirNode {
                             children: BTreeMap::new(),
                             mtime_ms: now,
+                            atime_ms: None,
+                            mode: DEFAULT_DIR_MODE,
                         }),
                     );
                     dir.mtime_ms = now;
@@ -144,6 +156,59 @@ impl MemoryState {
             ));
         }
         Ok(entry)
+    }
+
+    pub(super) fn find_entry_mut(
+        &mut self,
+        location: &Location,
+        now: i64,
+    ) -> FsResult<EntryMut<'_>> {
+        if location.names.is_empty() {
+            return Ok(EntryMut::Directory(self.ensure_root(&location.root, now)));
+        }
+        let Some(root) = self.roots.get_mut(&location.root) else {
+            return Err(FsError::new(
+                FsErrorCode::NotFound,
+                Some(location.url.clone()),
+                format!("no such file or directory: {}", location.url),
+            ));
+        };
+        let mut dir = root;
+        for name in &location.names[..location.names.len() - 1] {
+            match dir.children.get_mut(name) {
+                Some(Entry::Directory(sub)) => dir = sub,
+                Some(Entry::File(_)) => {
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(location.url.clone()),
+                        format!("not a directory: {}", location.url),
+                    ));
+                }
+                None => {
+                    return Err(FsError::new(
+                        FsErrorCode::NotFound,
+                        Some(location.url.clone()),
+                        format!("no such file or directory: {}", location.url),
+                    ));
+                }
+            }
+        }
+        let leaf = &location.names[location.names.len() - 1];
+        let entry = dir.children.get_mut(leaf).ok_or_else(|| {
+            FsError::new(
+                FsErrorCode::NotFound,
+                Some(location.url.clone()),
+                format!("no such file or directory: {}", location.url),
+            )
+        })?;
+        if location.directory && entry.entry_type() != EntryType::Directory {
+            return Err(FsError::new(
+                FsErrorCode::NotADirectory,
+                Some(location.url.clone()),
+                format!("not a directory: {}", location.url),
+            ));
+        }
+        Ok(entry.as_mut())
     }
 
     pub(super) fn check_write_target(

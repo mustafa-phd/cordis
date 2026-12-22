@@ -126,7 +126,14 @@ pub struct CopyOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AccessMode {
+    /// Entry exists.
+    Exists,
+    /// Entry is readable.
+    Read,
+    /// Entry is writable.
     Write,
+    /// Entry is executable (or searchable for directories).
+    Execute,
 }
 
 /// Serializable representation of an entry reference.

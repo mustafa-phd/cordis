@@ -87,6 +87,23 @@ impl EntryRef {
             entry_type: None,
         }
     }
+
+    /// Update permission bits (lower 12 bits of POSIX mode) for this entry.
+    pub async fn set_permissions(&self, mode: u32) -> FsResult<()> {
+        self.fs.set_permissions(self.url.clone(), mode).await
+    }
+
+    /// Update access and/or modification timestamps (in milliseconds since Unix epoch) for this entry.
+    pub async fn set_times(&self, atime_ms: Option<i64>, mtime_ms: Option<i64>) -> FsResult<()> {
+        self.fs
+            .set_times(self.url.clone(), atime_ms, mtime_ms)
+            .await
+    }
+
+    /// Truncate or zero-extend this entry if it is a regular file.
+    pub async fn set_len(&self, size: u64) -> FsResult<()> {
+        self.fs.set_len(self.url.clone(), size).await
+    }
 }
 
 /// A reference to a file, or to a sliced range of its content. Creating it performs no I/O.
@@ -187,6 +204,32 @@ impl FileRef {
         }
         options.append = true;
         self.fs.write_source(&self.url, data.into(), options).await
+    }
+
+    /// Update permission bits (lower 12 bits of POSIX mode) for this file.
+    pub async fn set_permissions(&self, mode: u32) -> FsResult<()> {
+        self.fs.set_permissions(self.url.clone(), mode).await
+    }
+
+    /// Update access and/or modification timestamps (in milliseconds since Unix epoch) for this file.
+    pub async fn set_times(&self, atime_ms: Option<i64>, mtime_ms: Option<i64>) -> FsResult<()> {
+        self.fs
+            .set_times(self.url.clone(), atime_ms, mtime_ms)
+            .await
+    }
+
+    /// Truncate or zero-extend this file to `size` bytes.
+    ///
+    /// Calling this on a sliced [`FileRef`] fails with [`FsErrorCode::InvalidPath`].
+    pub async fn set_len(&self, size: u64) -> FsResult<()> {
+        if self.slices.is_some() {
+            return Err(FsError::new(
+                FsErrorCode::InvalidPath,
+                Some(self.url.clone()),
+                format!("cannot set_len on a slice of {}", self.url),
+            ));
+        }
+        self.fs.set_len(self.url.clone(), size).await
     }
 }
 

@@ -214,6 +214,21 @@ fn resolve_missing_canonical_url(
     }
 }
 
+fn millis_to_system_time(ms: i64, url: &Url) -> FsResult<std::time::SystemTime> {
+    let time = if ms >= 0 {
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms as u64))
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_millis(ms.unsigned_abs()))
+    };
+    time.ok_or_else(|| {
+        FsError::new(
+            FsErrorCode::Unknown,
+            Some(url.clone()),
+            format!("timestamp {ms} ms out of range for {url}"),
+        )
+    })
+}
+
 /// Pure-Rust local OS filesystem provider on `tokio::fs` and `notify`.
 #[derive(Debug, Default, Clone)]
 pub struct LocalFs;
@@ -574,44 +589,164 @@ impl FsProvider for LocalFs {
                     .map_err(|err| to_fs_error(err, &url, Operation::Access))?;
                 assert_directory(&entry, &meta, &url, Operation::Access).await?;
             }
-            match mode {
-                AccessMode::Write => {
+            #[cfg(unix)]
+            {
+                use std::ffi::CString;
+                let c_path = CString::new(entry.as_os_str().as_bytes()).map_err(|_| {
+                    FsError::new(
+                        FsErrorCode::InvalidPath,
+                        Some(url.clone()),
+                        format!("path contains NUL byte: {url}"),
+                    )
+                })?;
+                tokio::task::spawn_blocking(move || super::super::sys::check_access(&c_path, mode))
+                    .await
+                    .map_err(|err| {
+                        FsError::new(FsErrorCode::Unknown, Some(url.clone()), err.to_string())
+                    })?
+                    .map_err(|err| to_fs_error(err, &url, Operation::Access))?;
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                let meta = tokio::fs::metadata(&entry)
+                    .await
+                    .map_err(|err| to_fs_error(err, &url, Operation::Access))?;
+                if matches!(mode, AccessMode::Write) && meta.permissions().readonly() {
+                    return Err(FsError::new(
+                        FsErrorCode::PermissionDenied,
+                        Some(url.clone()),
+                        format!("permission denied: {url}"),
+                    ));
+                }
+                Ok(())
+            }
+        })
+    }
+
+    fn set_permissions(&self, url: Url, mode: u32) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            let resolved = to_path(&url)?;
+            let entry = to_entry(&resolved.path);
+            if resolved.trailing_sep {
+                let meta = tokio::fs::metadata(&entry)
+                    .await
+                    .map_err(|err| to_fs_error(err, &url, Operation::SetPermissions))?;
+                assert_directory(&entry, &meta, &url, Operation::SetPermissions).await?;
+            }
+            #[cfg(unix)]
+            {
+                let perms = std::fs::Permissions::from_mode(mode & 0o7777);
+                tokio::fs::set_permissions(&entry, perms)
+                    .await
+                    .map_err(|err| to_fs_error(err, &url, Operation::SetPermissions))
+            }
+            #[cfg(not(unix))]
+            {
+                let meta = tokio::fs::metadata(&entry)
+                    .await
+                    .map_err(|err| to_fs_error(err, &url, Operation::SetPermissions))?;
+                let mut perms = meta.permissions();
+                perms.set_readonly((mode & 0o222) == 0);
+                tokio::fs::set_permissions(&entry, perms)
+                    .await
+                    .map_err(|err| to_fs_error(err, &url, Operation::SetPermissions))
+            }
+        })
+    }
+
+    fn set_times(
+        &self,
+        url: Url,
+        atime_ms: Option<i64>,
+        mtime_ms: Option<i64>,
+    ) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            let resolved = to_path(&url)?;
+            let entry = to_entry(&resolved.path);
+            if resolved.trailing_sep {
+                let meta = tokio::fs::metadata(&entry)
+                    .await
+                    .map_err(|err| to_fs_error(err, &url, Operation::SetTimes))?;
+                assert_directory(&entry, &meta, &url, Operation::SetTimes).await?;
+            }
+            let atime = atime_ms
+                .map(|ms| millis_to_system_time(ms, &url))
+                .transpose()?;
+            let mtime = mtime_ms
+                .map(|ms| millis_to_system_time(ms, &url))
+                .transpose()?;
+            let op_url = url.clone();
+            tokio::task::spawn_blocking(move || -> FsResult<()> {
+                let file = {
                     #[cfg(unix)]
                     {
-                        use std::ffi::CString;
-                        let c_path = CString::new(entry.as_os_str().as_bytes()).map_err(|_| {
-                            FsError::new(
-                                FsErrorCode::InvalidPath,
-                                Some(url.clone()),
-                                format!("path contains NUL byte: {url}"),
-                            )
-                        })?;
-                        tokio::task::spawn_blocking(move || {
-                            super::super::sys::check_write_access(&c_path)
-                        })
-                        .await
-                        .map_err(|err| {
-                            FsError::new(FsErrorCode::Unknown, Some(url.clone()), err.to_string())
-                        })?
-                        .map_err(|err| to_fs_error(err, &url, Operation::Access))?;
-                        Ok(())
+                        match std::fs::File::open(&entry) {
+                            Ok(f) => f,
+                            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                                std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(&entry)
+                                    .map_err(|e| to_fs_error(e, &op_url, Operation::SetTimes))?
+                            }
+                            Err(err) => return Err(to_fs_error(err, &op_url, Operation::SetTimes)),
+                        }
                     }
                     #[cfg(not(unix))]
                     {
-                        let meta = tokio::fs::metadata(&entry)
-                            .await
-                            .map_err(|err| to_fs_error(err, &url, Operation::Access))?;
-                        if meta.permissions().readonly() {
-                            return Err(FsError::new(
-                                FsErrorCode::PermissionDenied,
-                                Some(url.clone()),
-                                format!("permission denied: {url}"),
-                            ));
+                        match std::fs::OpenOptions::new().write(true).open(&entry) {
+                            Ok(f) => f,
+                            Err(_) => std::fs::File::open(&entry)
+                                .map_err(|err| to_fs_error(err, &op_url, Operation::SetTimes))?,
                         }
-                        Ok(())
                     }
+                };
+                let mut times = std::fs::FileTimes::new();
+                if let Some(a) = atime {
+                    times = times.set_accessed(a);
                 }
-            }
+                if let Some(m) = mtime {
+                    times = times.set_modified(m);
+                }
+                file.set_times(times)
+                    .map_err(|err| to_fs_error(err, &op_url, Operation::SetTimes))
+            })
+            .await
+            .map_err(|err| FsError::new(FsErrorCode::Unknown, Some(url), err.to_string()))?
+        })
+    }
+
+    fn set_len(&self, url: Url, size: u64) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            let resolved = to_path(&url)?;
+            assert_file(&resolved, &url)?;
+            let file = match tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&resolved.path)
+                .await
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    #[cfg(windows)]
+                    if err.kind() == io::ErrorKind::PermissionDenied
+                        && tokio::fs::metadata(&resolved.path)
+                            .await
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false)
+                    {
+                        return Err(FsError::new(
+                            FsErrorCode::IsADirectory,
+                            Some(url.clone()),
+                            format!("is a directory: {url}"),
+                        )
+                        .with_cause(err));
+                    }
+                    return Err(to_fs_error(err, &url, Operation::SetLen));
+                }
+            };
+            file.set_len(size)
+                .await
+                .map_err(|err| to_fs_error(err, &url, Operation::SetLen))
         })
     }
 

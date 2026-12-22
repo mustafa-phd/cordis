@@ -46,6 +46,9 @@ pub(crate) enum FsOp {
     Symlink,
     Readlink,
     Watch,
+    SetPermissions,
+    SetTimes,
+    SetLen,
 }
 
 impl FsOp {
@@ -62,6 +65,9 @@ impl FsOp {
             Self::Symlink => ops.symlink,
             Self::Readlink => ops.readlink,
             Self::Watch => ops.watch,
+            Self::SetPermissions => ops.set_permissions,
+            Self::SetTimes => ops.set_times,
+            Self::SetLen => ops.set_len,
         }
     }
 
@@ -78,6 +84,9 @@ impl FsOp {
             Self::Symlink => "symlink",
             Self::Readlink => "readlink",
             Self::Watch => "watch",
+            Self::SetPermissions => "set_permissions",
+            Self::SetTimes => "set_times",
+            Self::SetLen => "set_len",
         }
     }
 }

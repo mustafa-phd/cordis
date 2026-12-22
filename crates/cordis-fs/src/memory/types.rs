@@ -44,15 +44,22 @@ impl MemoryTree {
     }
 }
 
+pub(super) const DEFAULT_FILE_MODE: u32 = 0o644;
+pub(super) const DEFAULT_DIR_MODE: u32 = 0o755;
+
 pub(super) struct FileNode {
     pub(super) content: Arc<Vec<u8>>,
     pub(super) mtime_ms: i64,
+    pub(super) atime_ms: Option<i64>,
+    pub(super) mode: u32,
     pub(super) version: String,
 }
 
 pub(super) struct DirNode {
     pub(super) children: BTreeMap<String, Entry>,
     pub(super) mtime_ms: i64,
+    pub(super) atime_ms: Option<i64>,
+    pub(super) mode: u32,
 }
 
 pub(super) enum Entry {
@@ -67,11 +74,23 @@ pub(super) enum EntryRef<'a> {
     EmptyDir(i64),
 }
 
+pub(super) enum EntryMut<'a> {
+    File(&'a mut FileNode),
+    Directory(&'a mut DirNode),
+}
+
 impl Entry {
     pub(super) fn as_ref(&self) -> EntryRef<'_> {
         match self {
             Self::File(file) => EntryRef::File(file),
             Self::Directory(dir) => EntryRef::Directory(dir),
+        }
+    }
+
+    pub(super) fn as_mut(&mut self) -> EntryMut<'_> {
+        match self {
+            Self::File(file) => EntryMut::File(file),
+            Self::Directory(dir) => EntryMut::Directory(dir),
         }
     }
 
@@ -85,6 +104,14 @@ impl EntryRef<'_> {
         match self {
             Self::File(_) => EntryType::File,
             Self::Directory(_) | Self::EmptyDir(_) => EntryType::Directory,
+        }
+    }
+
+    pub(super) fn mode(self) -> u32 {
+        match self {
+            Self::File(file) => file.mode,
+            Self::Directory(dir) => dir.mode,
+            Self::EmptyDir(_) => DEFAULT_DIR_MODE,
         }
     }
 }
