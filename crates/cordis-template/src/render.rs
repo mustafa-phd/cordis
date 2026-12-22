@@ -3,21 +3,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_ssr::{
     ClientDirective, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError,
-    StreamingMode, encode_island_props, fragment, h, raw, render_stream_with_options,
-    sanitize_srcset_attr, sanitize_url_attr, try_suspense, write_escaped_attr,
-    write_escaped_script_json, write_escaped_style, write_escaped_template, write_escaped_text,
-    write_island_open_with_encoded_props,
+    encode_island_props, fragment, h, raw, render_stream_with_options,
+    render_to_string_with_options, sanitize_srcset_attr, sanitize_url_attr,
+    try_suspense_with_fallback, write_escaped_attr, write_escaped_script_json, write_escaped_style,
+    write_escaped_template, write_escaped_text, write_island_open_with_encoded_props,
 };
-use futures_util::{
-    future::BoxFuture,
-    stream::{Stream, StreamExt},
-};
+use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::error::TemplateError;
 use crate::ir::{
@@ -202,58 +199,19 @@ impl Stream for TemplateStream {
     type Item = Result<String, TemplateError>;
     crate::m! {
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner).poll_next(cx).map(|o| o.map(|r| r.map_err(|e| match e { SsrError::Deferred(m) | SsrError::Timeout(m) => TemplateError::Render(m), o => TemplateError::Render(o.to_string()) })))
-        }
-    }
-}
-
-enum SlotState {
-    Pending(BoxFuture<'static, Result<String, TemplateError>>),
-    Done(Option<Result<Html, SsrError>>),
-}
-struct SharedSlots {
-    ordered: bool,
-    released: usize,
-    items: Vec<(SlotState, Option<std::task::Waker>)>,
-}
-impl SharedSlots {
-    crate::m! {
-        fn advance(&mut self) {
-            while self.items.get(self.released).is_some_and(|(s, _)| matches!(s, SlotState::Done(None))) { self.released += 1; }
-            if let Some((_, w)) = self.items.get_mut(self.released) && let Some(w) = w.take() { w.wake(); }
-        }
-    }
-}
-struct SharedSlot {
-    slots: Arc<Mutex<SharedSlots>>,
-    idx: usize,
-}
-impl Drop for SharedSlot {
-    crate::m! {
-        fn drop(&mut self) {
-            let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if g.ordered && !matches!(g.items[self.idx].0, SlotState::Done(None)) { g.items[self.idx].0 = SlotState::Done(None); g.advance(); }
-        }
-    }
-}
-impl std::future::Future for SharedSlot {
-    type Output = Result<Html, SsrError>;
-    crate::m! {
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            for (st, _) in g.items.iter_mut() { if let SlotState::Pending(f) = st && let Poll::Ready(r) = f.as_mut().poll(cx) { *st = SlotState::Done(Some(r.map(raw).map_err(map_err))); } }
-            if (!g.ordered || self.idx <= g.released) && let SlotState::Done(s) = &mut g.items[self.idx].0 {
-                let res = s.take().unwrap_or(Ok(Html::Empty));
-                if g.ordered { g.advance(); }
-                return Poll::Ready(res);
-            }
-            g.items[self.idx].1 = Some(cx.waker().clone());
-            Poll::Pending
+            Pin::new(&mut self.inner).poll_next(cx).map(|o| o.map(|r| r.map_err(map_ssr_err)))
         }
     }
 }
 
 crate::m! {
+    fn map_ssr_err(e: SsrError) -> TemplateError { match e { SsrError::Deferred(m) | SsrError::Timeout(m) => TemplateError::Render(m), o => TemplateError::Render(o.to_string()) } }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remaining_options(opts: &RenderOptions, started: std::time::Instant) -> RenderOptions {
+        let mut out = opts.clone();
+        if let Some(rt) = out.render_timeout { out.render_timeout = Some(rt.saturating_sub(started.elapsed())); }
+        out
+    }
     fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, allow_async: bool) -> Result<Out, TemplateError> {
         let (mut out, mut styles, mut budget) = (Out::new(allow_async, tpl.estimated_size), HashSet::new(), VmBudget::new(ctx.limits));
         Eval { styles: &mut styles, budget: &mut budget, ctx, depth: 0 }.eval_tpl(tpl, props, &mut HashMap::new(), &mut out)?;
@@ -262,43 +220,39 @@ crate::m! {
     pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> { Ok(eval_root(tpl, props, ctx, false)?.into_string()) }
     fn map_err(e: TemplateError) -> SsrError { match e { TemplateError::Render(m) => SsrError::Deferred(m), o => SsrError::Deferred(o.to_string()) } }
     pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
-        let html = if ctx.async_slots.is_empty() { let s = render_to_string(tpl, props, ctx)?; if s.is_empty() { Html::Empty } else { raw(s) } } else { build_ssr_html(tpl, props, ctx, true)? };
-        let mut opts = ctx.options.clone();
-        opts.streaming_mode = StreamingMode::InOrder;
-        #[cfg(not(target_arch = "wasm32"))]
-        if tokio::runtime::Handle::try_current().is_err() { opts.boundary_timeout = None; opts.render_timeout = None; }
-        Ok(TemplateStream { inner: render_stream_with_options(html, opts) })
+        let html = if ctx.async_slots.is_empty() { let s = render_to_string(tpl, props, ctx)?; if s.is_empty() { Html::Empty } else { raw(s) } } else { render_to_ssr_html(tpl, props, ctx)? };
+        Ok(TemplateStream { inner: render_stream_with_options(html, ctx.options.clone()) })
     }
     pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
         if ctx.async_slots.is_empty() { return render_to_string(tpl, props, ctx); }
-        let (mut st, mut out) = (render_stream(tpl, props, ctx)?, String::with_capacity(tpl.estimated_size));
-        while let Some(c) = st.next().await { out.push_str(&c?); }
-        Ok(out)
+        render_to_string_with_options(render_to_ssr_html(tpl, props, ctx)?, &ctx.options).await.map_err(map_ssr_err)
     }
-    pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> { build_ssr_html(tpl, props, ctx, false) }
-    fn build_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, ordered: bool) -> Result<Html, TemplateError> {
+    pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> {
         let out = eval_root(tpl, props, ctx, true)?;
-        let n_pend = out.segs.iter().filter(|s| matches!(s, Seg::Pending(..))).count();
-        let shared = (n_pend > 1).then(|| Arc::new(Mutex::new(SharedSlots { ordered, released: 0, items: Vec::with_capacity(n_pend) })));
         let mut nodes = Vec::with_capacity(out.segs.len());
         for seg in out.segs {
             match seg {
                 Seg::Ready(s) if !s.is_empty() => nodes.push(raw(s)),
                 Seg::Ready(_) => {}
                 Seg::Pending(fb, fut) => {
-                    let mapped: BoxFuture<'static, Result<Html, SsrError>> = match &shared {
-                        Some(slots) => { let mut g = slots.lock().unwrap_or_else(|e| e.into_inner()); let idx = g.items.len(); g.items.push((SlotState::Pending(fut), None)); drop(g); Box::pin(SharedSlot { slots: Arc::clone(slots), idx }) }
-                        None => Box::pin(async move { fut.await.map(raw).map_err(map_err) }),
-                    };
-                    nodes.push(try_suspense(fb.filter(|f| !f.is_empty()).map_or(Html::Empty, raw), mapped));
+                    let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move { fut.await.map(raw).map_err(map_err) });
+                    let (loading, err_fb) = match fb.filter(|f| !f.is_empty()) { Some(s) => (raw(s.clone()), Some(raw(s))), None => (Html::Empty, None) };
+                    nodes.push(try_suspense_with_fallback(loading, err_fb, mapped));
                 }
             }
         }
         Ok(match nodes.len() { 0 => Html::Empty, 1 => nodes.pop().unwrap_or(Html::Empty), _ => fragment(nodes) })
     }
     pub async fn render_via_ssr_document_stream_async(t: &CompiledTemplate, p: &HashMap<String, TemplateValue>, c: &RenderContext, lang: &'static str, page: &PageInfo, head: &RenderHead) -> Result<HtmlStream, TemplateError> {
-        let doc = head.document_async(lang, page, h("body").child(render_to_ssr_html(t, p, c)?)).await;
-        Ok(render_stream_with_options(doc, c.options.clone()))
+        let body = render_to_ssr_html(t, p, c)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = std::time::Instant::now();
+        let doc = head.document_async_with_options(lang, page, h("body").child(body), &c.options).await.map_err(map_ssr_err)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let opts = remaining_options(&c.options, started);
+        #[cfg(target_arch = "wasm32")]
+        let opts = c.options.clone();
+        Ok(render_stream_with_options(doc, opts))
     }
 }
 
@@ -336,7 +290,7 @@ mod server_impl {
         pub fn mount_template_stream_route_with_head<F>(ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, lang: &'static str, head: Arc<RenderHead>, page_props_fn: F) -> Result<Arc<HttpRoute>, TemplateError> where F: Fn(&Request) -> (PageInfo, HashMap<String, TemplateValue>) + Send + Sync + 'static {
             let (server, templates) = resolve(ctx)?;
             let (tid, f) = (Arc::<str>::from(template_id.into()), Arc::new(page_props_fn));
-            let h: HttpMiddleware = Arc::new(move |req, res, _| { let (t, id, hd, f) = (templates.clone(), Arc::clone(&tid), Arc::clone(&head), Arc::clone(&f)); Box::pin(async move { let tpl = get_404(&t, id.as_ref())?; let (page, props) = f(&req); let rc = t.render_context(); let body = render_to_ssr_html(&tpl, &props, &rc).map_err(map_err)?; let doc = hd.document_async(lang, &page, super::h("body").child(body)).await; res.set_html_stream_with_options(doc, rc.options); Ok(None) }) });
+            let h: HttpMiddleware = Arc::new(move |req, res, _| { let (t, id, hd, f) = (templates.clone(), Arc::clone(&tid), Arc::clone(&head), Arc::clone(&f)); Box::pin(async move { let tpl = get_404(&t, id.as_ref())?; let (page, props) = f(&req); let rc = t.render_context(); let body = render_to_ssr_html(&tpl, &props, &rc).map_err(map_err)?; let started = std::time::Instant::now(); let doc = hd.document_async_with_options(lang, &page, super::h("body").child(body), &rc.options).await.map_err(|e| map_err(map_ssr_err(e)))?; res.set_html_stream_with_options(doc, remaining_options(&rc.options, started)); Ok(None) }) });
             server.get(ctx, path, h, RouteOptions::new()).map_err(|e| TemplateError::Render(e.to_string()))
         }
         pub fn mount_template_stream_route_with_context<P, C>(ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: P, context_fn: C) -> Result<Arc<HttpRoute>, TemplateError> where P: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static, C: Fn(&Request, RenderContext) -> RenderContext + Send + Sync + 'static {
@@ -371,8 +325,15 @@ mod server_impl {
                         let base = t.render_context();
                         let rc = match cf { Some(f) => f(&req, base), None => base };
                         let body = render_to_ssr_html(&tpl, &props, &rc).map_err(map_err)?;
-                        let html = match hc { Some((l, hd, pf)) => hd.document_async(l, &pf(&req), super::h("body").child(body)).await, None => body };
-                        res.set_html_stream_with_options(html, rc.options);
+                        let (html, opts) = match hc {
+                            Some((l, hd, pf)) => {
+                                let started = std::time::Instant::now();
+                                let doc = hd.document_async_with_options(l, &pf(&req), super::h("body").child(body), &rc.options).await.map_err(|e| map_err(map_ssr_err(e)))?;
+                                (doc, remaining_options(&rc.options, started))
+                            }
+                            None => (body, rc.options),
+                        };
+                        res.set_html_stream_with_options(html, opts);
                         Ok(None)
                     })
                 });

@@ -552,3 +552,162 @@ async fn render_head_async_preserves_mixed_registration_order_and_deduplicates_i
     assert!(doc_rendered.contains("<meta name=\"description\" content=\"async-hook:/orders\">"));
     assert!(doc_rendered.contains("<main>body</main>"));
 }
+
+#[tokio::test]
+async fn render_head_async_with_options_runs_concurrently_and_preserves_order() {
+    use std::time::{Duration, Instant};
+
+    let mut head = RenderHead::new();
+    head.register_fn(|_| {
+        vec![
+            h("meta").attr("name", "x-order-0").attr("content", "sync"),
+            h("meta")
+                .attr("name", "description")
+                .attr("content", "from-sync"),
+        ]
+    })
+    .register_async_fn(|_| async {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        vec![
+            h("meta")
+                .attr("name", "x-order-1")
+                .attr("content", "slow-async-1"),
+            h("meta")
+                .attr("name", "description")
+                .attr("content", "from-async-1"),
+        ]
+    })
+    .register_async_fn(|_| async {
+        // Finishes before hook 1, but must merge AFTER hook 1 in registration order.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        vec![
+            h("meta")
+                .attr("name", "x-order-2")
+                .attr("content", "fast-async-2"),
+            h("meta")
+                .attr("name", "description")
+                .attr("content", "from-async-2"),
+        ]
+    })
+    .register_async_fn(|_| async {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        vec![
+            h("meta")
+                .attr("name", "x-order-3")
+                .attr("content", "slow-async-3"),
+        ]
+    });
+
+    let info = PageInfo::new("/concurrent", "Concurrent");
+    let opts = RenderOptions {
+        boundary_timeout: None,
+        render_timeout: None,
+        ..RenderOptions::default()
+    };
+
+    let start = Instant::now();
+    let nodes = head
+        .collect_async_with_options(&info, &opts)
+        .await
+        .expect("concurrent collect_async_with_options ok");
+    let elapsed = start.elapsed();
+    // 45ms + 10ms + 45ms = 100ms sequentially; concurrently should finish well under 90ms.
+    assert!(
+        elapsed < Duration::from_millis(90),
+        "expected concurrent head hook execution, took {elapsed:?}"
+    );
+
+    let html = render_sync(fragment(nodes));
+    assert!(html.contains("<meta name=\"description\" content=\"from-async-2\">"));
+    assert!(!html.contains("from-async-1"));
+    assert!(!html.contains("from-sync"));
+
+    let p0 = html.find("x-order-0").expect("order 0");
+    let p1 = html.find("x-order-1").expect("order 1");
+    let p2 = html.find("x-order-2").expect("order 2");
+    let p3 = html.find("x-order-3").expect("order 3");
+    assert!(p0 < p1 && p1 < p2 && p2 < p3);
+}
+
+#[tokio::test]
+async fn render_head_async_with_options_isolates_timeouts_in_fallback_and_errors_in_strict() {
+    use std::time::Duration;
+
+    let mut head = RenderHead::new();
+    head.register_fn(|_| vec![h("meta").attr("name", "x-sync").attr("content", "ok")])
+        .register_async_fn(|_| async { std::future::pending::<Vec<Html>>().await })
+        .register_async_fn(|_| async {
+            vec![h("meta").attr("name", "x-healthy").attr("content", "ok")]
+        });
+
+    let info = PageInfo::new("/timeout", "Timeout");
+
+    // Fallback mode drops only timed-out hooks so sync and healthy async hooks still render.
+    let fb_opts = RenderOptions {
+        error_mode: ErrorMode::Fallback,
+        boundary_timeout: Some(Duration::from_millis(25)),
+        render_timeout: Some(Duration::from_secs(5)),
+        ..RenderOptions::default()
+    };
+    let doc = head
+        .document_async_with_options("en", &info, h("body").child(h("p").text("ok")), &fb_opts)
+        .await
+        .expect("fallback mode isolates timed-out head hook");
+    let rendered = render_to_string(doc).await;
+    assert!(rendered.contains("<meta name=\"x-sync\" content=\"ok\">"));
+    assert!(rendered.contains("<meta name=\"x-healthy\" content=\"ok\">"));
+    assert!(rendered.contains("<p>ok</p>"));
+
+    // Strict mode propagates SsrError::Timeout.
+    let strict_opts = RenderOptions {
+        error_mode: ErrorMode::Strict,
+        boundary_timeout: Some(Duration::from_secs(5)),
+        render_timeout: Some(Duration::from_millis(25)),
+        ..RenderOptions::default()
+    };
+    let err = head
+        .collect_async_with_options(&info, &strict_opts)
+        .await
+        .err()
+        .expect("strict collect_async_with_options must time out");
+    assert!(matches!(err, SsrError::Timeout(_)));
+
+    let doc_err = head
+        .document_async_with_options("en", &info, h("body"), &strict_opts)
+        .await
+        .err()
+        .expect("strict document_async_with_options must time out");
+    assert!(matches!(doc_err, SsrError::Timeout(_)));
+}
+
+#[test]
+fn render_head_async_with_options_works_outside_tokio_runtime() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    let mut head = RenderHead::new();
+    head.register_async_fn(|_| async {
+        vec![h("meta").attr("name", "x-no-rt").attr("content", "ok")]
+    });
+
+    let info = PageInfo::new("/no-rt", "NoRt");
+    let opts = RenderOptions {
+        boundary_timeout: Some(Duration::from_millis(20)),
+        render_timeout: Some(Duration::from_millis(50)),
+        ..RenderOptions::default()
+    };
+
+    let mut fut = pin!(head.collect_async_with_options(&info, &opts));
+    let mut cx = Context::from_waker(Waker::noop());
+    let nodes = match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(v)) => v,
+        other => panic!(
+            "expected Ready(Ok(_)) outside Tokio, got {:?}",
+            other.is_ready()
+        ),
+    };
+    let html = render_sync(fragment(nodes));
+    assert!(html.contains("<meta name=\"x-no-rt\" content=\"ok\">"));
+}
