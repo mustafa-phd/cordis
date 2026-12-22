@@ -1,0 +1,15 @@
+{
+  "name": "cordis-example-wasm-plugin-ts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc && mkdir -p build && npx jco componentize dist/plugin.js --wit wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm"
+  },
+  "devDependencies": {
+    "@bytecodealliance/componentize-js": "^0.18.0",
+    "@bytecodealliance/jco": "^1.11.0",
+    "typescript": "^5.7.0"
+  }
+}

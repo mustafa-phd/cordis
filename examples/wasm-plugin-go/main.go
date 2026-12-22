@@ -1,8 +1,6 @@
-// Standalone Go (TinyGo WASI Preview 2) WebAssembly Component Model plugin example
-// for Cordis (`cordis:plugin@0.1.0`).
-//
-// Mirrors `PluginConfig`, `PluginRequest`, and `PluginResponse` from `examples/wasm-plugin`
-// using compact binary `postcard` framing (zero JSON across the WIT boundary).
+// Minimal Go (TinyGo WASI Preview 2) WebAssembly Component Model plugin for Cordis
+// (`cordis:plugin@0.2.0`) reading typed `config-entry` values during `lifecycle.init`
+// and using binary `postcard` framing for custom event payloads (zero JSON).
 package main
 
 import (
@@ -14,26 +12,24 @@ import (
 	"go.bytecodealliance.org/cm"
 
 	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/events"
+	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/fs"
 	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/lifecycle"
 	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/service"
+	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/ssr"
+	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/types"
 )
 
 const pluginName = "cordis-example-wasm-plugin-go"
 
 var configuredGreeting = "Hello"
 
-// PluginConfig mirrors `PluginConfig { greeting: String }` in `examples/wasm-plugin`.
-type PluginConfig struct {
-	Greeting string
-}
-
-// PluginRequest mirrors `PluginRequest { name: String, count: u32 }` in `examples/wasm-plugin`.
+// PluginRequest mirrors the host postcard `PluginRequest { name: String, count: u32 }`.
 type PluginRequest struct {
 	Name  string
 	Count uint32
 }
 
-// PluginResponse mirrors `PluginResponse { greeting: String, count: u32, plugin: String }`.
+// PluginResponse mirrors the host postcard `PluginResponse { greeting: String, count: u32, plugin: String }`.
 type PluginResponse struct {
 	Greeting string
 	Count    uint32
@@ -53,14 +49,6 @@ func readPostcardString(src []byte) (string, []byte, error) {
 	start := read
 	end := read + int(n)
 	return string(src[start:end]), src[end:], nil
-}
-
-func decodePluginConfig(data []byte) (PluginConfig, error) {
-	greeting, _, err := readPostcardString(data)
-	if err != nil {
-		return PluginConfig{}, err
-	}
-	return PluginConfig{Greeting: greeting}, nil
 }
 
 func decodePluginRequest(data []byte) (PluginRequest, error) {
@@ -84,15 +72,16 @@ func encodePluginResponse(resp PluginResponse) []byte {
 }
 
 func init() {
-	lifecycle.Exports.Init = func(config cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {
-		raw := config.Slice()
-		if len(raw) > 0 {
-			cfg, err := decodePluginConfig(raw)
-			if err != nil {
-				return cm.Err[cm.Result[string, cm.List[uint8], string]](err.Error())
-			}
-			if trimmed := strings.TrimSpace(cfg.Greeting); trimmed != "" {
-				configuredGreeting = trimmed
+	lifecycle.Exports.Init = func(config cm.List[types.ConfigEntry]) cm.Result[string, cm.List[uint8], string] {
+		configuredGreeting = "Hello"
+		for _, entry := range config.Slice() {
+			if entry.Key == "greeting" {
+				if val := entry.Value.StringVal(); val != nil {
+					if trimmed := strings.TrimSpace(*val); trimmed != "" {
+						configuredGreeting = trimmed
+					}
+				}
+				break
 			}
 		}
 		return cm.OK[cm.Result[string, cm.List[uint8], string]](cm.ToList([]byte(nil)))
@@ -124,6 +113,39 @@ func init() {
 		default:
 			return cm.OK[cm.Result[string, cm.List[uint8], string]](cm.ToList([]byte(nil)))
 		}
+	}
+
+	lifecycle.Exports.OnHTTPRequest = func(
+		_ string,
+		_ types.HTTPRequestEnvelope,
+	) cm.Result[types.HTTPResponseEnvelopeShape, types.HTTPResponseEnvelope, string] {
+		return cm.OK[cm.Result[types.HTTPResponseEnvelopeShape, types.HTTPResponseEnvelope, string]](
+			types.HTTPResponseEnvelope{
+				Status:     404,
+				StatusText: "Not Found",
+			},
+		)
+	}
+
+	lifecycle.Exports.OnFsWatch = func(_ string, _ fs.WatchEvent) cm.Result[string, struct{}, string] {
+		return cm.OK[cm.Result[string, struct{}, string]](struct{}{})
+	}
+
+	lifecycle.Exports.OnSSRHead = func(
+		_ string,
+		_ ssr.PageInfo,
+	) cm.Result[cm.List[ssr.HeadElement], cm.List[ssr.HeadElement], string] {
+		return cm.OK[cm.Result[cm.List[ssr.HeadElement], cm.List[ssr.HeadElement], string]](
+			cm.ToList([]ssr.HeadElement(nil)),
+		)
+	}
+
+	lifecycle.Exports.OnSSRSlot = func(
+		_ string,
+		_ string,
+		_ cm.List[types.ConfigEntry],
+	) cm.Result[string, string, string] {
+		return cm.OK[cm.Result[string, string, string]]("")
 	}
 
 	lifecycle.Exports.Dispose = func() cm.Result[string, struct{}, string] {

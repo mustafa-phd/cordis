@@ -18,6 +18,10 @@ pub(super) const WASM_PLUGIN_FILES: &[TemplateFile] = &[
         contents: include_str!("../../templates/wasm-plugin/src/lib.rs"),
     },
     TemplateFile {
+        path: "tests/plugin_tests.rs",
+        contents: include_str!("../../templates/wasm-plugin/tests/plugin_tests.rs"),
+    },
+    TemplateFile {
         path: "wit/cordis-plugin.wit",
         contents: CANONICAL_CORDIS_PLUGIN_WIT,
     },

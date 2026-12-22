@@ -1,0 +1,26 @@
+WASI_SDK_PATH ?= /opt/wasi-sdk
+CC            := $(WASI_SDK_PATH)/bin/clang
+CXX           := $(WASI_SDK_PATH)/bin/clang++
+WIT_BINDGEN   ?= wit-bindgen
+OUT_DIR       := build
+GEN_DIR       := gen
+TARGET_WASM   := $(OUT_DIR)/{{crate_name}}.wasm
+
+.PHONY: all bindings clean
+
+all: $(TARGET_WASM)
+
+bindings:
+	mkdir -p $(GEN_DIR)
+	$(WIT_BINDGEN) c wit --world plugin --out-dir $(GEN_DIR)
+
+$(TARGET_WASM): bindings src/plugin.cpp
+	mkdir -p $(OUT_DIR)
+	$(CC) --target=wasm32-wasip2 -O2 -c $(GEN_DIR)/plugin.c -o $(GEN_DIR)/plugin.o
+	$(CXX) --target=wasm32-wasip2 -std=c++20 -O2 -mexec-model=reactor \
+		-I$(GEN_DIR) \
+		src/plugin.cpp $(GEN_DIR)/plugin.o $(GEN_DIR)/plugin_component_type.o \
+		-o $(TARGET_WASM)
+
+clean:
+	rm -rf $(OUT_DIR) $(GEN_DIR)

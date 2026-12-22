@@ -571,7 +571,7 @@ pub fn format_help(name: Option<&str>) -> String {
             .to_string(),
         "  wasm-plugin:        cargo test && cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.ml-dsa-65.sk && cordis run --trust-key ./cordis.ml-dsa-65.pk)"
             .to_string(),
-        "  wasm-plugin-c/go/python/js: build WASI Preview 2 component, then cordis keygen && cordis sign-wasm <plugin.wasm> --key ./cordis.ml-dsa-65.sk && cordis run --trust-key ./cordis.ml-dsa-65.pk"
+        "  wasm-plugin-c/cpp/go/python/js/ts: cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.ml-dsa-65.sk && cordis run --trust-key ./cordis.ml-dsa-65.pk)"
             .to_string(),
     ]
     .join("\n")

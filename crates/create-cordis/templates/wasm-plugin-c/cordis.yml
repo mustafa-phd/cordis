@@ -1,11 +1,17 @@
-# Cordis configuration for {{project_name}} (cordis:plugin@0.1.0, C / WASI Preview 2)
+# Cordis configuration for {{project_name}} (cordis:plugin@0.2.0, C / WASI Preview 2)
+# Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
 # Build, sign with ML-DSA-65, and run under strict trust verification:
-#   make
 #   cordis keygen
+#   cordis build --release --sign-key ./cordis.ml-dsa-65.sk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
+# Or build and sign manually with Make:
+#   make
 #   cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {{project_name}}
 #   cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {{project_name}}
-#   cordis run --trust-key ./cordis.ml-dsa-65.pk
 - id: {{project_name}}
   name: ./build/{{crate_name}}.wasm
+  source: .
+  toolchain: c
+  profile: standard
   config:
     greeting: Hello

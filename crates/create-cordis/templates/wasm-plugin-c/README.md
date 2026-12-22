@@ -1,32 +1,33 @@
 # {{project_name}}
 
-Minimal C WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting WASI Preview 2 (`wasm32-wasip2`) with binary `postcard` framing (zero JSON across the WIT boundary).
+Minimal C WebAssembly Component Model plugin (`cordis:plugin@0.2.0`) targeting WASI Preview 2 (`wasm32-wasip2`) with typed `config-entry` configuration and binary `postcard` event framing (zero JSON across the WIT boundary).
 
 ## Prerequisites
 
 - [`wit-bindgen`](https://github.com/bytecodealliance/wit-bindgen) (`wit-bindgen c`)
 - [`wasi-sdk`](https://github.com/WebAssembly/wasi-sdk) (`WASI_SDK_PATH` pointing to your `wasi-sdk` installation with `wasm32-wasip2` support)
-- `cordis` CLI (`cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
+- `cordis` CLI (`cordis dev`, `cordis build`, `cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
 
-## Binary `postcard` Contract
+## Typed `0.2.0` Config & Binary `postcard` Events
 
-All payloads crossing `cordis:plugin@0.1.0` (`lifecycle.init`, `lifecycle.on-event`, `service.call`, `events.emit`) use compact binary `postcard` encoding (never JSON):
+- `lifecycle.init` receives typed `list<config-entry>` records directly from `cordis.yml` (no manual config deserialization).
+- Custom events (`lifecycle.on-event`, `service.call`, `events.emit`) use compact binary `postcard` encoding (never JSON):
+  - `PluginRequest { name: String, count: u32 }` — varint string + unsigned LEB128 `u32`
+  - `PluginResponse { greeting: String, count: u32, plugin: String }` — varint string + unsigned LEB128 `u32` + varint string
 
-- `PluginConfig { greeting: String }` — varint byte length + UTF-8 bytes
-- `PluginRequest { name: String, count: u32 }` — varint string + unsigned LEB128 `u32`
-- `PluginResponse { greeting: String, count: u32, plugin: String }` — varint string + unsigned LEB128 `u32` + varint string
-
-## Build, Sign, and Run
+## Develop, Build, Sign, and Run
 
 ```bash
-# 1. Generate WIT bindings and compile to a WASI Preview 2 component
-make
+# 1. Live-reload development with ephemeral ML-DSA-65 dev signing
+cordis dev
 
-# 2. Generate an ML-DSA-65 signing keypair and sign the .wasm component
+# 2. Signed production build and strict verification run
 cordis keygen
+cordis build --release --sign-key ./cordis.ml-dsa-65.sk
+cordis run --trust-key ./cordis.ml-dsa-65.pk
+
+# 3. Or build and sign manually with Make
+make
 cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {{project_name}}
 cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {{project_name}}
-
-# 3. Run under strict ML-DSA-65 verification
-cordis run --trust-key ./cordis.ml-dsa-65.pk
 ```
