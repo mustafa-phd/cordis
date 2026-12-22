@@ -1,79 +1,52 @@
 //! Declarative runtime configuration schemas for [`crate::value::ConfigValue`].
-//!
-//! Validates [`crate::value::ConfigValue`] trees directly with JSON-path diagnostics (e.g.
-//! `$.retry.backoffFactor`) and derives [`serde::Serialize`]/[`serde::Deserialize`] for
-//! compact binary `postcard` transport across native and WASM boundaries.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::{ConfigObject, ConfigValue};
+use crate::value::ConfigValue;
 
-/// Declarative description of an accepted [`crate::value::ConfigValue`] shape.
+/// Declarative description of an accepted [`ConfigValue`] shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaType {
-    /// Accepts any value.
     Any,
-    /// Accepts only [`crate::value::ConfigValue::Null`].
     Null,
-    /// Accepts only [`crate::value::ConfigValue::Bool`].
     Boolean,
-    /// Accepts [`crate::value::ConfigValue::Int`] or finite [`crate::value::ConfigValue::Float`] with optional bounds.
     Number {
-        /// Inclusive minimum.
         #[serde(default)]
         min: Option<f64>,
-        /// Inclusive maximum.
         #[serde(default)]
         max: Option<f64>,
-        /// Reject fractional values when `true`.
         #[serde(default)]
         integer: bool,
     },
-    /// Accepts [`crate::value::ConfigValue::String`] with optional length bounds and enumerated allowed values.
     String {
-        /// Minimum length in Unicode scalar values (`chars().count()`).
         #[serde(default)]
         min_len: Option<usize>,
-        /// Maximum length in Unicode scalar values (`chars().count()`).
         #[serde(default)]
         max_len: Option<usize>,
-        /// Enumerated allowed string values.
         #[serde(default)]
         one_of: Option<Vec<std::string::String>>,
     },
-    /// Accepts a homogeneous [`crate::value::ConfigValue::Array`].
     Array {
-        /// Schema applied to each array element.
         items: Box<SchemaType>,
-        /// Maximum allowed number of items.
         #[serde(default)]
         max_items: Option<usize>,
     },
-    /// Accepts a [`crate::value::ConfigValue::Object`] with named fields.
     Object {
-        /// Named field schemas.
         #[serde(default)]
         fields: BTreeMap<std::string::String, Field>,
-        /// Reject unknown fields when `true` (default: `true`).
         #[serde(default = "default_true")]
         strict: bool,
     },
-    /// Accepts a value matching any candidate variant.
     Union {
-        /// Candidate schemas tried in order.
         variants: Vec<SchemaType>,
     },
-    /// Accepts [`crate::value::ConfigValue::Null`] or a value matching `inner`.
     Optional {
-        /// Inner schema validated when the value is not `Null`.
         inner: Box<SchemaType>,
     },
-    /// Accepts a [`crate::value::ConfigValue::Object`] whose values all satisfy `values`.
     Map {
-        /// Schema applied to every map value.
         values: Box<SchemaType>,
     },
 }
@@ -85,15 +58,11 @@ fn default_true() -> bool {
 /// One named member of a [`SchemaType::Object`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Field {
-    /// Member schema.
     pub schema: SchemaType,
-    /// Whether the member must be present on the object.
     #[serde(default)]
     pub required: bool,
-    /// Human-readable documentation for tooling.
     #[serde(default)]
     pub description: Option<String>,
-    /// Default value materialized when the field is absent.
     #[serde(default)]
     pub default: Option<ConfigValue>,
 }
@@ -101,9 +70,7 @@ pub struct Field {
 /// A validation failure carrying the JSON path that caused it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaError {
-    /// JSON path such as `$.retry.backoffFactor` or `$.items[0]`.
     pub path: String,
-    /// Human-readable validation failure reason.
     pub message: String,
 }
 
@@ -115,33 +82,6 @@ impl fmt::Display for SchemaError {
 
 impl std::error::Error for SchemaError {}
 
-impl SchemaType {
-    /// Starts building a [`SchemaType::Object`] with `strict = true` by default.
-    pub fn object() -> ObjectBuilder {
-        ObjectBuilder {
-            fields: BTreeMap::new(),
-            strict: true,
-        }
-    }
-
-    /// Human-readable schema type name for diagnostics.
-    #[inline]
-    pub fn name(&self) -> &'static str {
-        match self {
-            SchemaType::Any => "any",
-            SchemaType::Null => "null",
-            SchemaType::Boolean => "boolean",
-            SchemaType::Number { .. } => "number",
-            SchemaType::String { .. } => "string",
-            SchemaType::Array { .. } => "array",
-            SchemaType::Object { .. } => "object",
-            SchemaType::Union { .. } => "union",
-            SchemaType::Optional { .. } => "optional",
-            SchemaType::Map { .. } => "map",
-        }
-    }
-}
-
 /// Fluent builder for [`SchemaType::Object`].
 #[derive(Debug, Clone)]
 pub struct ObjectBuilder {
@@ -150,88 +90,66 @@ pub struct ObjectBuilder {
 }
 
 impl ObjectBuilder {
-    /// Adds a named field to the object schema.
-    pub fn field(mut self, name: &str, schema: SchemaType, required: bool) -> Self {
+    fn add(
+        mut self,
+        name: &str,
+        schema: SchemaType,
+        required: bool,
+        description: Option<&str>,
+        default: Option<ConfigValue>,
+    ) -> Self {
         self.fields.insert(
             name.to_owned(),
             Field {
                 schema,
                 required,
-                description: None,
-                default: None,
+                description: description.map(str::to_owned),
+                default,
             },
         );
         self
     }
 
-    /// Adds a named field with a default value to the object schema.
+    pub fn field(self, name: &str, schema: SchemaType, required: bool) -> Self {
+        self.add(name, schema, required, None, None)
+    }
+
     pub fn field_with_default(
-        mut self,
+        self,
         name: &str,
         schema: SchemaType,
         required: bool,
         default: ConfigValue,
     ) -> Self {
-        self.fields.insert(
-            name.to_owned(),
-            Field {
-                schema,
-                required,
-                description: None,
-                default: Some(default),
-            },
-        );
-        self
+        self.add(name, schema, required, None, Some(default))
     }
 
-    /// Adds a documented named field to the object schema.
     pub fn documented(
-        mut self,
+        self,
         name: &str,
         schema: SchemaType,
         required: bool,
         description: &str,
     ) -> Self {
-        self.fields.insert(
-            name.to_owned(),
-            Field {
-                schema,
-                required,
-                description: Some(description.to_owned()),
-                default: None,
-            },
-        );
-        self
+        self.add(name, schema, required, Some(description), None)
     }
 
-    /// Adds a documented named field with a default value to the object schema.
     pub fn documented_with_default(
-        mut self,
+        self,
         name: &str,
         schema: SchemaType,
         required: bool,
         description: &str,
         default: ConfigValue,
     ) -> Self {
-        self.fields.insert(
-            name.to_owned(),
-            Field {
-                schema,
-                required,
-                description: Some(description.to_owned()),
-                default: Some(default),
-            },
-        );
-        self
+        self.add(name, schema, required, Some(description), Some(default))
     }
 
-    /// Allows unknown fields on the object (`strict = false`).
     pub fn lenient(mut self) -> Self {
         self.strict = false;
         self
     }
 
-    /// Finishes building the [`SchemaType::Object`].
     pub fn build(self) -> SchemaType {
         SchemaType::Object {
             fields: self.fields,
@@ -242,64 +160,29 @@ impl ObjectBuilder {
 
 /// Types that can describe their own [`ConfigValue`] shape.
 pub trait Schema {
-    /// Returns the [`SchemaType`] describing this type.
     fn schema() -> SchemaType;
 }
 
-impl Schema for () {
-    fn schema() -> SchemaType {
-        SchemaType::Union {
-            variants: vec![
-                SchemaType::Null,
-                SchemaType::Object {
-                    fields: BTreeMap::new(),
-                    strict: true,
-                },
-            ],
+macro_rules! impl_schema {
+    ($($t:ty => $expr:expr);* $(;)?) => {$(
+        impl Schema for $t {
+            fn schema() -> SchemaType { $expr }
         }
-    }
+    )*};
 }
 
-impl Schema for bool {
-    fn schema() -> SchemaType {
-        SchemaType::Boolean
-    }
-}
-
-impl Schema for String {
-    fn schema() -> SchemaType {
-        SchemaType::String {
-            min_len: None,
-            max_len: None,
-            one_of: None,
-        }
-    }
-}
-
-impl Schema for f32 {
-    fn schema() -> SchemaType {
-        SchemaType::Number {
-            min: None,
-            max: None,
-            integer: false,
-        }
-    }
-}
-
-impl Schema for f64 {
-    fn schema() -> SchemaType {
-        SchemaType::Number {
-            min: None,
-            max: None,
-            integer: false,
-        }
-    }
-}
-
-impl Schema for ConfigValue {
-    fn schema() -> SchemaType {
-        SchemaType::Any
-    }
+impl_schema! {
+    () => SchemaType::Union {
+        variants: vec![
+            SchemaType::Null,
+            SchemaType::Object { fields: BTreeMap::new(), strict: true },
+        ],
+    };
+    bool => SchemaType::Boolean;
+    String => SchemaType::String { min_len: None, max_len: None, one_of: None };
+    ConfigValue => SchemaType::Any;
+    f32 => SchemaType::Number { min: None, max: None, integer: false };
+    f64 => SchemaType::Number { min: None, max: None, integer: false };
 }
 
 impl<T: Schema> Schema for Option<T> {
@@ -319,24 +202,19 @@ impl<T: Schema> Schema for Vec<T> {
     }
 }
 
-impl<T: Schema> Schema for BTreeMap<String, T> {
-    fn schema() -> SchemaType {
-        SchemaType::Map {
-            values: Box::new(T::schema()),
+macro_rules! impl_map_schema {
+    ($($m:ident),*) => {$(
+        impl<T: Schema> Schema for $m<String, T> {
+            fn schema() -> SchemaType {
+                SchemaType::Map { values: Box::new(T::schema()) }
+            }
         }
-    }
+    )*};
 }
+impl_map_schema!(BTreeMap, HashMap);
 
-impl<T: Schema> Schema for HashMap<String, T> {
-    fn schema() -> SchemaType {
-        SchemaType::Map {
-            values: Box::new(T::schema()),
-        }
-    }
-}
-
-macro_rules! int_schema {
-    ($($t:ty),* $(,)?) => {$(
+macro_rules! impl_int_schema {
+    ($($t:ty),*) => {$(
         impl Schema for $t {
             fn schema() -> SchemaType {
                 SchemaType::Number {
@@ -348,43 +226,65 @@ macro_rules! int_schema {
         }
     )*};
 }
-
-int_schema!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+impl_int_schema!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
 const MAX_SUGGESTION_DISTANCE: usize = 2;
 #[doc(hidden)]
 pub const MAX_SCHEMA_DEPTH: usize = 128;
 #[doc(hidden)]
 pub const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+#[doc(hidden)]
+pub const INLINE_PATH_FRAMES: usize = 16;
+
+fn str_val(s: &str) -> ConfigValue {
+    ConfigValue::String(s.to_owned())
+}
+
+fn int_val(n: usize) -> ConfigValue {
+    ConfigValue::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
 
 impl SchemaType {
-    /// Validates `value` against this schema starting at root path `"$"`, returning the first error.
+    pub fn object() -> ObjectBuilder {
+        ObjectBuilder {
+            fields: BTreeMap::new(),
+            strict: true,
+        }
+    }
+
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        match self {
+            SchemaType::Any => "any",
+            SchemaType::Null => "null",
+            SchemaType::Boolean => "boolean",
+            SchemaType::Number { .. } => "number",
+            SchemaType::String { .. } => "string",
+            SchemaType::Array { .. } => "array",
+            SchemaType::Object { .. } => "object",
+            SchemaType::Union { .. } => "union",
+            SchemaType::Optional { .. } => "optional",
+            SchemaType::Map { .. } => "map",
+        }
+    }
+
     pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
         self.validate_at(value, "$")
     }
 
-    /// Validates `value` against this schema starting at a custom JSON path prefix, returning the first error.
     pub fn validate_at(&self, value: &ConfigValue, path: &str) -> Result<(), SchemaError> {
         let mut errors = Vec::new();
-        let mut path_stack = PathStack::new(path);
-        self.check_all(value, &mut path_stack, &mut errors, 0, true);
-        if let Some(first) = errors.into_iter().next() {
-            Err(first)
-        } else {
-            Ok(())
-        }
+        self.check_all(value, &mut PathStack::new(path), &mut errors, 0, true);
+        errors.into_iter().next().map_or(Ok(()), Err)
     }
 
-    /// Validates `value` against this schema starting at root path `"$"`, collecting all errors.
     pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> {
         self.validate_all_at(value, "$")
     }
 
-    /// Validates `value` against this schema starting at a custom JSON path prefix, collecting all errors.
     pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> {
         let mut errors = Vec::new();
-        let mut path_stack = PathStack::new(path);
-        self.check_all(value, &mut path_stack, &mut errors, 0, false);
+        self.check_all(value, &mut PathStack::new(path), &mut errors, 0, false);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -392,16 +292,12 @@ impl SchemaType {
         }
     }
 
-    /// Returns a cloned [`ConfigValue`] with missing object field defaults materialized.
     pub fn apply_defaults(&self, value: &ConfigValue) -> ConfigValue {
         let mut out = value.clone();
         self.apply_defaults_in_place(&mut out);
         out
     }
 
-    /// Materializes missing object field defaults into `value` in a single O(N) pass
-    /// bounded by `MAX_SCHEMA_DEPTH`, without overwriting present keys (including
-    /// explicit [`ConfigValue::Null`] values).
     pub fn apply_defaults_in_place(&self, value: &mut ConfigValue) {
         self.apply_defaults_inner(value, 0);
     }
@@ -425,38 +321,28 @@ impl SchemaType {
                 }
             }
             (SchemaType::Array { items, .. }, ConfigValue::Array(elements)) => {
-                for element in elements.iter_mut() {
+                for element in elements {
                     items.apply_defaults_inner(element, depth + 1);
                 }
             }
             (SchemaType::Map { values }, ConfigValue::Object(entries)) => {
-                if !entries.is_empty() {
-                    let mut raw = std::mem::take(entries).into_entries();
-                    for (_, entry_value) in &mut raw {
-                        values.apply_defaults_inner(entry_value, depth + 1);
-                    }
-                    *entries = ConfigObject::from_entries(raw);
+                for entry_value in entries.values_mut() {
+                    values.apply_defaults_inner(entry_value, depth + 1);
                 }
             }
-            (SchemaType::Optional { .. }, ConfigValue::Null) => {}
-            (SchemaType::Optional { inner }, v) => {
+            (SchemaType::Optional { inner }, v) if !matches!(v, ConfigValue::Null) => {
                 inner.apply_defaults_inner(v, depth + 1);
             }
             _ => {}
         }
     }
 
-    /// Exports this schema as a JSON Schema Draft 2020-12 [`ConfigValue`] document.
     pub fn to_json_schema(&self) -> ConfigValue {
-        let mut entries = vec![(
-            "$schema".to_owned(),
-            ConfigValue::String(JSON_SCHEMA_DRAFT_2020_12.to_owned()),
-        )];
+        let mut entries = vec![("$schema".to_owned(), str_val(JSON_SCHEMA_DRAFT_2020_12))];
         self.write_json_schema_entries(0, &mut entries);
         ConfigValue::object(entries)
     }
 
-    /// Exports this schema as a pretty-printed JSON Schema Draft 2020-12 string.
     pub fn to_json_schema_string(&self) -> String {
         crate::json::dump_json(&self.to_json_schema())
     }
@@ -471,26 +357,18 @@ impl SchemaType {
         if depth >= MAX_SCHEMA_DEPTH {
             return;
         }
+        let mut push = |k: &str, v: ConfigValue| entries.push((k.to_owned(), v));
         match self {
             SchemaType::Any => {}
-            SchemaType::Null => {
-                entries.push(("type".to_owned(), ConfigValue::String("null".to_owned())));
-            }
-            SchemaType::Boolean => {
-                entries.push(("type".to_owned(), ConfigValue::String("boolean".to_owned())));
-            }
+            SchemaType::Null => push("type", str_val("null")),
+            SchemaType::Boolean => push("type", str_val("boolean")),
             SchemaType::Number { min, max, integer } => {
-                let kind = if *integer { "integer" } else { "number" };
-                entries.push(("type".to_owned(), ConfigValue::String(kind.to_owned())));
-                if let Some(min) = min
-                    && min.is_finite()
-                {
-                    entries.push(("minimum".to_owned(), ConfigValue::Float(*min)));
+                push("type", str_val(if *integer { "integer" } else { "number" }));
+                if let Some(m) = min.filter(|v| v.is_finite()) {
+                    push("minimum", ConfigValue::Float(m));
                 }
-                if let Some(max) = max
-                    && max.is_finite()
-                {
-                    entries.push(("maximum".to_owned(), ConfigValue::Float(*max)));
+                if let Some(m) = max.filter(|v| v.is_finite()) {
+                    push("maximum", ConfigValue::Float(m));
                 }
             }
             SchemaType::String {
@@ -498,93 +376,73 @@ impl SchemaType {
                 max_len,
                 one_of,
             } => {
-                entries.push(("type".to_owned(), ConfigValue::String("string".to_owned())));
-                if let Some(min_len) = min_len {
-                    entries.push((
-                        "minLength".to_owned(),
-                        ConfigValue::Int(i64::try_from(*min_len).unwrap_or(i64::MAX)),
-                    ));
+                push("type", str_val("string"));
+                if let Some(n) = min_len {
+                    push("minLength", int_val(*n));
                 }
-                if let Some(max_len) = max_len {
-                    entries.push((
-                        "maxLength".to_owned(),
-                        ConfigValue::Int(i64::try_from(*max_len).unwrap_or(i64::MAX)),
-                    ));
+                if let Some(n) = max_len {
+                    push("maxLength", int_val(*n));
                 }
                 if let Some(allowed) = one_of {
-                    entries.push((
-                        "enum".to_owned(),
+                    push(
+                        "enum",
                         ConfigValue::Array(
                             allowed.iter().cloned().map(ConfigValue::String).collect(),
                         ),
-                    ));
+                    );
                 }
             }
             SchemaType::Array { items, max_items } => {
-                entries.push(("type".to_owned(), ConfigValue::String("array".to_owned())));
-                entries.push(("items".to_owned(), items.to_json_schema_node(depth + 1)));
-                if let Some(max_items) = max_items {
-                    entries.push((
-                        "maxItems".to_owned(),
-                        ConfigValue::Int(i64::try_from(*max_items).unwrap_or(i64::MAX)),
-                    ));
+                push("type", str_val("array"));
+                push("items", items.to_json_schema_node(depth + 1));
+                if let Some(n) = max_items {
+                    push("maxItems", int_val(*n));
                 }
             }
             SchemaType::Object { fields, strict } => {
-                entries.push(("type".to_owned(), ConfigValue::String("object".to_owned())));
+                push("type", str_val("object"));
                 let mut properties = Vec::with_capacity(fields.len());
                 let mut required = Vec::new();
                 for (name, field) in fields {
-                    let mut field_entries = Vec::new();
-                    field
-                        .schema
-                        .write_json_schema_entries(depth + 1, &mut field_entries);
-                    if let Some(description) = &field.description {
-                        field_entries.push((
-                            "description".to_owned(),
-                            ConfigValue::String(description.clone()),
-                        ));
+                    let mut fe = Vec::new();
+                    field.schema.write_json_schema_entries(depth + 1, &mut fe);
+                    if let Some(desc) = &field.description {
+                        fe.push(("description".to_owned(), ConfigValue::String(desc.clone())));
                     }
-                    if let Some(default) = &field.default {
-                        field_entries.push(("default".to_owned(), default.clone()));
+                    if let Some(def) = &field.default {
+                        fe.push(("default".to_owned(), def.clone()));
                     }
-                    properties.push((name.clone(), ConfigValue::object(field_entries)));
+                    properties.push((name.clone(), ConfigValue::object(fe)));
                     if field.required {
                         required.push(ConfigValue::String(name.clone()));
                     }
                 }
-                entries.push(("properties".to_owned(), ConfigValue::object(properties)));
+                push("properties", ConfigValue::object(properties));
                 if !required.is_empty() {
-                    entries.push(("required".to_owned(), ConfigValue::Array(required)));
+                    push("required", ConfigValue::Array(required));
                 }
-                entries.push((
-                    "additionalProperties".to_owned(),
-                    ConfigValue::Bool(!*strict),
-                ));
+                push("additionalProperties", ConfigValue::Bool(!*strict));
             }
             SchemaType::Map { values } => {
-                entries.push(("type".to_owned(), ConfigValue::String("object".to_owned())));
-                entries.push((
-                    "additionalProperties".to_owned(),
+                push("type", str_val("object"));
+                push(
+                    "additionalProperties",
                     values.to_json_schema_node(depth + 1),
-                ));
+                );
             }
             SchemaType::Optional { inner } => {
-                let null_schema = ConfigValue::object(vec![(
-                    "type".to_owned(),
-                    ConfigValue::String("null".to_owned()),
-                )]);
-                entries.push((
-                    "anyOf".to_owned(),
+                let null_schema = ConfigValue::object(vec![("type".to_owned(), str_val("null"))]);
+                push(
+                    "anyOf",
                     ConfigValue::Array(vec![inner.to_json_schema_node(depth + 1), null_schema]),
-                ));
+                );
             }
             SchemaType::Union { variants } => {
                 let any_of = variants
                     .iter()
-                    .map(|variant| variant.to_json_schema_node(depth + 1))
+                    .map(|v| v.to_json_schema_node(depth + 1))
                     .collect();
-                entries.push(("anyOf".to_owned(), ConfigValue::Array(any_of)));
+                push("anyOf", ConfigValue::Array(any_of));
             }
         }
     }
@@ -615,15 +473,35 @@ impl SchemaType {
             return;
         }
         match (self, value) {
-            (SchemaType::Any, _) => {}
-            (SchemaType::Null, ConfigValue::Null) => {}
-            (SchemaType::Boolean, ConfigValue::Bool(_)) => {}
-            (SchemaType::Number { min, max, .. }, ConfigValue::Int(i)) => {
-                let n = *i as f64;
+            (SchemaType::Any, _)
+            | (SchemaType::Null, ConfigValue::Null)
+            | (SchemaType::Boolean, ConfigValue::Bool(_))
+            | (SchemaType::Optional { .. }, ConfigValue::Null) => {}
+            (
+                SchemaType::Number { min, max, integer },
+                ConfigValue::Int(_) | ConfigValue::Float(_),
+            ) => {
+                let (n, label) = match value {
+                    ConfigValue::Int(i) => (*i as f64, i.to_string()),
+                    ConfigValue::Float(f) => {
+                        if !f.is_finite() {
+                            push_err(path, errors, format!("expected finite number, got {f}"));
+                            return;
+                        }
+                        if *integer && f.fract() != 0.0 {
+                            push_err(path, errors, format!("expected integer, got {f}"));
+                            if stop_on_first {
+                                return;
+                            }
+                        }
+                        (*f, f.to_string())
+                    }
+                    _ => unreachable!(),
+                };
                 if let Some(min) = min
                     && n < *min
                 {
-                    push_err(path, errors, format!("{i} is below the minimum {min}"));
+                    push_err(path, errors, format!("{label} is below the minimum {min}"));
                     if stop_on_first {
                         return;
                     }
@@ -631,32 +509,7 @@ impl SchemaType {
                 if let Some(max) = max
                     && n > *max
                 {
-                    push_err(path, errors, format!("{i} is above the maximum {max}"));
-                }
-            }
-            (SchemaType::Number { min, max, integer }, ConfigValue::Float(n)) => {
-                if !n.is_finite() {
-                    push_err(path, errors, format!("expected finite number, got {n}"));
-                    return;
-                }
-                if *integer && n.fract() != 0.0 {
-                    push_err(path, errors, format!("expected integer, got {n}"));
-                    if stop_on_first {
-                        return;
-                    }
-                }
-                if let Some(min) = min
-                    && n < min
-                {
-                    push_err(path, errors, format!("{n} is below the minimum {min}"));
-                    if stop_on_first {
-                        return;
-                    }
-                }
-                if let Some(max) = max
-                    && n > max
-                {
-                    push_err(path, errors, format!("{n} is above the maximum {max}"));
+                    push_err(path, errors, format!("{label} is above the maximum {max}"));
                 }
             }
             (
@@ -693,8 +546,7 @@ impl SchemaType {
                 if let Some(allowed) = one_of
                     && !allowed.iter().any(|a| a == s)
                 {
-                    let hint =
-                        format_did_you_mean(s, allowed.iter().map(std::string::String::as_str));
+                    let hint = format_did_you_mean(s, allowed.iter().map(String::as_str));
                     push_err(
                         path,
                         errors,
@@ -712,7 +564,7 @@ impl SchemaType {
                     }
                 }
                 for (i, v) in a.iter().enumerate() {
-                    path.push_index(i);
+                    path.push(PathFrame::Index(i));
                     items.check_all(v, path, errors, depth + 1, stop_on_first);
                     path.pop();
                     if stop_on_first && !errors.is_empty() {
@@ -721,12 +573,12 @@ impl SchemaType {
                 }
             }
             (SchemaType::Object { fields, strict }, ConfigValue::Object(entries)) => {
-                let mut matched_count = 0usize;
+                let mut matched = 0usize;
                 for (key, field) in fields {
                     match entries.get(key.as_str()) {
                         Some(v) => {
-                            matched_count += 1;
-                            path.push_field(key.as_str());
+                            matched += 1;
+                            path.push(PathFrame::Field(key.as_str()));
                             field
                                 .schema
                                 .check_all(v, path, errors, depth + 1, stop_on_first);
@@ -741,13 +593,11 @@ impl SchemaType {
                         return;
                     }
                 }
-                if *strict && matched_count != entries.len() {
+                if *strict && matched != entries.len() {
                     for (unknown, _) in entries {
                         if !fields.contains_key(unknown) {
-                            let hint = format_did_you_mean(
-                                unknown,
-                                fields.keys().map(std::string::String::as_str),
-                            );
+                            let hint =
+                                format_did_you_mean(unknown, fields.keys().map(String::as_str));
                             push_err(path, errors, format!("unknown field \"{unknown}\"{hint}"));
                             if stop_on_first {
                                 return;
@@ -758,7 +608,7 @@ impl SchemaType {
             }
             (SchemaType::Map { values }, ConfigValue::Object(entries)) => {
                 for (key, v) in entries {
-                    path.push_field(key.as_str());
+                    path.push(PathFrame::Field(key.as_str()));
                     values.check_all(v, path, errors, depth + 1, stop_on_first);
                     path.pop();
                     if stop_on_first && !errors.is_empty() {
@@ -767,45 +617,34 @@ impl SchemaType {
                 }
             }
             (SchemaType::Union { variants }, v) => {
-                let mut reasons: Vec<String> = Vec::new();
-                let mut current_path: Option<String> = None;
-                let mut variant_errors: Vec<SchemaError> = Vec::new();
+                let mut reasons = Vec::new();
+                let mut cur_path = None;
+                let mut variant_errors = Vec::new();
                 for variant in variants {
                     variant_errors.clear();
                     variant.check_all(v, path, &mut variant_errors, depth + 1, true);
                     if variant_errors.is_empty() {
                         return;
                     }
-                    if reasons.is_empty() {
-                        reasons.reserve(variants.len());
-                    }
                     let first = &variant_errors[0];
-                    let cur = current_path.get_or_insert_with(|| path.materialize());
+                    let cur = cur_path.get_or_insert_with(|| path.materialize());
                     if first.path == *cur {
                         reasons.push(first.message.clone());
                     } else {
                         reasons.push(format!("{}: {}", first.path, first.message));
                     }
                 }
-                if reasons.is_empty() {
-                    push_err(
-                        path,
-                        errors,
-                        format!("no union variant matched a {}", v.kind()),
-                    );
+                let msg = if reasons.is_empty() {
+                    format!("no union variant matched a {}", v.kind())
                 } else {
-                    push_err(
-                        path,
-                        errors,
-                        format!(
-                            "no union variant matched a {} ({})",
-                            v.kind(),
-                            reasons.join("; ")
-                        ),
-                    );
-                }
+                    format!(
+                        "no union variant matched a {} ({})",
+                        v.kind(),
+                        reasons.join("; ")
+                    )
+                };
+                push_err(path, errors, msg);
             }
-            (SchemaType::Optional { .. }, ConfigValue::Null) => {}
             (SchemaType::Optional { inner }, v) => {
                 inner.check_all(v, path, errors, depth + 1, stop_on_first);
             }
@@ -819,9 +658,6 @@ impl SchemaType {
         }
     }
 }
-
-#[doc(hidden)]
-pub const INLINE_PATH_FRAMES: usize = 16;
 
 #[derive(Clone, Copy)]
 enum PathFrame<'a> {
@@ -858,35 +694,20 @@ impl<'a> PathStack<'a> {
     }
 
     #[inline]
-    fn push_field(&mut self, key: &'a str) {
-        self.push(PathFrame::Field(key));
-    }
-
-    #[inline]
-    fn push_index(&mut self, index: usize) {
-        self.push(PathFrame::Index(index));
-    }
-
-    #[inline]
     fn pop(&mut self) {
-        if !self.overflow.is_empty() {
-            self.overflow.pop();
-        } else if self.inline_len > 0 {
+        if self.overflow.pop().is_none() && self.inline_len > 0 {
             self.inline_len -= 1;
         }
     }
 
     fn materialize(&self) -> String {
-        let total_len = self.inline_len + self.overflow.len();
-        if total_len == 0 {
+        let total = self.inline_len + self.overflow.len();
+        if total == 0 {
             return self.root.to_owned();
         }
-        let mut out = String::with_capacity(self.root.len() + total_len * 8);
+        let mut out = String::with_capacity(self.root.len() + total * 8);
         out.push_str(self.root);
-        for frame in self.inline[..self.inline_len]
-            .iter()
-            .chain(self.overflow.iter())
-        {
+        for frame in self.inline[..self.inline_len].iter().chain(&self.overflow) {
             match frame {
                 PathFrame::Field(key) => {
                     out.push('.');
@@ -914,16 +735,12 @@ where
     if matches.is_empty() {
         return String::new();
     }
-    let cap = 20 + matches.iter().map(|name| name.len() + 6).sum::<usize>();
-    let mut out = String::with_capacity(cap);
-    out.push_str(" (did you mean ");
+    let mut out = String::from(" (did you mean ");
     for (idx, name) in matches.iter().enumerate() {
         if idx > 0 {
             out.push_str(" or ");
         }
-        out.push('"');
-        out.push_str(name);
-        out.push('"');
+        let _ = write!(out, "\"{name}\"");
     }
     out.push_str("?)");
     out
