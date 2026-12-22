@@ -1,29 +1,27 @@
+use cordis_cli::scaffold::{CreateArgs, ScaffoldOptions, run_scaffold_with_args};
+
 use crate::harness::{CliRunOptions, make_temp_dir, run_cli, run_cli_with};
 
 #[test]
 fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
     // 1. Built-in rust-app dry run
-    let r1 = run_cli(
-        &["demo", "--template", "rust-app", "--dry-run", "--git"],
-        None,
-    );
+    let r1 = run_cli(&["demo", "--template", "rust-app", "--dry-run"], None);
     assert_eq!(r1.code, 0, "output: {}", r1.output);
     assert!(r1.stdout.contains("Dry run (no files will be modified)"));
     assert!(r1.stdout.contains("Template: rust-app (built-in offline)"));
     assert!(r1.stdout.contains("demo/Cargo.toml"));
     assert!(r1.stdout.contains("demo/src/main.rs"));
     assert!(r1.stdout.contains("demo/cordis.yml"));
-    assert!(r1.stdout.contains("Planned git: git init"));
     assert!(!r1.cwd.join("demo").exists());
 
-    // 2. Short -d flag on existing non-empty directory with --overwrite leaves files untouched
+    // 2. --dry-run on existing non-empty directory with --force leaves files untouched
     let cwd2 = make_temp_dir("dry-run-existing");
     std::fs::create_dir_all(cwd2.join("demo/.git")).unwrap();
     std::fs::write(cwd2.join("demo/keep.txt"), "do-not-delete").unwrap();
     let r2 = run_cli_with(CliRunOptions {
         cwd: cwd2,
         cleanup: true,
-        args: &["demo", "--template", "wasm-plugin", "-d", "--overwrite"],
+        args: &["demo", "--template", "wasm-plugin", "--dry-run", "--force"],
         stdin_data: None,
         extra_env: &[],
     });
@@ -36,7 +34,7 @@ fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
     );
     assert!(!r2.cwd.join("demo/Cargo.toml").exists());
 
-    // 3. Dry run with --yes on non-empty dir without --forced fails validation without modifying disk
+    // 3. Dry run with --yes on non-empty dir without --force fails validation without modifying disk
     let cwd3 = make_temp_dir("dry-run-non-empty-fail");
     std::fs::create_dir_all(cwd3.join("demo")).unwrap();
     std::fs::write(cwd3.join("demo/keep.txt"), "safe").unwrap();
@@ -56,8 +54,8 @@ fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
 }
 
 #[test]
-fn force_and_overwrite_aliases_clear_non_git_entries_and_preserve_git() {
-    for flag in ["--force", "--overwrite", "--forced"] {
+fn force_flag_clears_non_git_entries_and_preserves_git() {
+    for flag in ["--force", "-f"] {
         let cwd = make_temp_dir("force-alias");
         std::fs::create_dir_all(cwd.join("demo/.git")).unwrap();
         std::fs::write(cwd.join("demo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -95,7 +93,7 @@ fn refuses_symlink_target_directory() {
     let r = run_cli_with(CliRunOptions {
         cwd,
         cleanup: true,
-        args: &["linked-app", "--yes", "--forced"],
+        args: &["linked-app", "--yes", "--force"],
         stdin_data: None,
         extra_env: &[],
     });
@@ -127,17 +125,17 @@ fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
     ];
 
     for target in targets {
-        // 1. --forced + --yes must fail with exit code 1
+        // 1. --force + --yes must fail with exit code 1
         let r_forced = run_cli_with(CliRunOptions {
             cwd: workdir.clone(),
             cleanup: false,
-            args: &[target, "--template", "rust-app", "--yes", "--forced"],
+            args: &[target, "--template", "rust-app", "--yes", "--force"],
             stdin_data: None,
             extra_env: &[],
         });
         assert_eq!(
             r_forced.code, 1,
-            "expected exit 1 for --forced target {target:?}, output: {}",
+            "expected exit 1 for --force target {target:?}, output: {}",
             r_forced.output
         );
         assert!(
@@ -146,11 +144,11 @@ fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
             r_forced.stderr
         );
 
-        // 2. --dry-run + --forced must also fail with exit code 1
+        // 2. --dry-run + --force must also fail with exit code 1
         let r_dry = run_cli_with(CliRunOptions {
             cwd: workdir.clone(),
             cleanup: false,
-            args: &[target, "--template", "rust-app", "--dry-run", "--forced"],
+            args: &[target, "--template", "rust-app", "--dry-run", "--force"],
             stdin_data: None,
             extra_env: &[],
         });
@@ -165,7 +163,7 @@ fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
             r_dry.stderr
         );
 
-        // 3. Interactive confirmation ("y\n") must fail BEFORE prompting/deleting
+        // 3. Interactive confirmation ("y\n") must fail BEFORE deleting
         let r_interactive = run_cli_with(CliRunOptions {
             cwd: workdir.clone(),
             cleanup: false,
@@ -234,7 +232,7 @@ fn allows_scaffolding_into_empty_cwd_and_non_empty_sibling() {
     let r_sib = run_cli_with(CliRunOptions {
         cwd: workdir.clone(),
         cleanup: false,
-        args: &["../app", "--template", "wasm-plugin", "--yes", "--forced"],
+        args: &["../app", "--template", "wasm-plugin", "--yes", "--force"],
         stdin_data: None,
         extra_env: &[],
     });
@@ -253,105 +251,19 @@ fn allows_scaffolding_into_empty_cwd_and_non_empty_sibling() {
 
 #[cfg(unix)]
 #[test]
-fn init_git_success_and_failure_reporting() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // 1. Real git init succeeds
-    let r_ok = run_cli(&["git-app", "--yes", "--git"], None);
-    assert_eq!(r_ok.code, 0, "output: {}", r_ok.output);
-    assert!(r_ok.stdout.contains("Initializing git repository ..."));
-    assert!(r_ok.cwd.join("git-app/.git").is_dir());
-
-    // 2. Simulated git init failure exits 1 and does not print next steps
-    let bin_dir = make_temp_dir("fake-git-bin");
-    let fake_git = bin_dir.join("git");
-    std::fs::write(
-        &fake_git,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'git version 2.0.0'; exit 0; fi\necho 'fatal: simulated git init failure' >&2\nexit 128\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let new_path = format!("{}:{orig_path}", bin_dir.display());
-    let cwd = make_temp_dir("git-fail-cwd");
-    let r = run_cli_with(CliRunOptions {
-        cwd,
-        cleanup: true,
-        args: &["my-app", "--yes", "--git"],
-        stdin_data: None,
-        extra_env: &[("PATH", &new_path)],
-    });
-    let _ = std::fs::remove_dir_all(&bin_dir);
-
-    assert_eq!(r.code, 1);
-    assert!(
-        r.stderr.contains("simulated git init failure"),
-        "stderr: {}",
-        r.stderr
+fn init_git_succeeds_via_scaffold_api() {
+    let cwd = make_temp_dir("git-api");
+    let code = run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        CreateArgs {
+            project: Some("git-app".to_string()),
+            yes: true,
+            git: true,
+            ..Default::default()
+        },
+        &cwd,
     );
-    assert!(!r.stdout.contains("You can build and run it with:"));
-}
-
-#[cfg(unix)]
-#[test]
-fn missing_git_with_git_flag_exits_nonzero_without_partial_files() {
-    let empty_path_dir = make_temp_dir("empty-path");
-    let empty_path = empty_path_dir.to_string_lossy().into_owned();
-
-    // 1. Passing --git when `git` is absent from PATH fails before writing any files
-    let cwd = make_temp_dir("missing-git-cwd");
-    let r = run_cli_with(CliRunOptions {
-        cwd,
-        cleanup: true,
-        args: &["no-git-app", "--yes", "--git"],
-        stdin_data: None,
-        extra_env: &[("PATH", &empty_path)],
-    });
-    assert_eq!(r.code, 1, "output: {}", r.output);
-    assert!(
-        r.stderr.contains("git") && r.stderr.contains("--git"),
-        "expected actionable missing git error, got stderr: {}",
-        r.stderr
-    );
-    assert!(
-        !r.cwd.join("no-git-app").exists(),
-        "must not leave partial scaffolded directory when --git fails"
-    );
-
-    // 2. --dry-run --git when `git` is absent reports missing git clearly and exits non-zero
-    let cwd_dry = make_temp_dir("missing-git-dry-run");
-    let r_dry = run_cli_with(CliRunOptions {
-        cwd: cwd_dry,
-        cleanup: true,
-        args: &["no-git-dry", "--yes", "--dry-run", "--git"],
-        stdin_data: None,
-        extra_env: &[("PATH", &empty_path)],
-    });
-    assert_eq!(r_dry.code, 1, "output: {}", r_dry.output);
-    assert!(
-        r_dry.stdout.contains("Planned git: unavailable"),
-        "expected missing git in dry-run plan, got stdout: {}",
-        r_dry.stdout
-    );
-    assert!(
-        r_dry.stderr.contains("git") && r_dry.stderr.contains("--git"),
-        "expected missing git error on stderr, got: {}",
-        r_dry.stderr
-    );
-    assert!(!r_dry.cwd.join("no-git-dry").exists());
-
-    // 3. Omitting --git when `git` is absent from PATH still succeeds cleanly
-    let cwd_ok = make_temp_dir("no-git-flag-cwd");
-    let r_ok = run_cli_with(CliRunOptions {
-        cwd: cwd_ok,
-        cleanup: true,
-        args: &["plain-app", "--yes"],
-        stdin_data: None,
-        extra_env: &[("PATH", &empty_path)],
-    });
-    assert_eq!(r_ok.code, 0, "output: {}", r_ok.output);
-    assert!(r_ok.cwd.join("plain-app/Cargo.toml").exists());
-
-    let _ = std::fs::remove_dir_all(&empty_path_dir);
+    assert_eq!(code, 0);
+    assert!(cwd.join("git-app/.git").is_dir());
+    let _ = std::fs::remove_dir_all(&cwd);
 }

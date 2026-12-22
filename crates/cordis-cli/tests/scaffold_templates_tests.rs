@@ -1,8 +1,10 @@
+#![cfg(feature = "runtime")]
+
 use std::path::PathBuf;
 
-use create_cordis::{
+use cordis_cli::scaffold::{
     BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES,
-    to_valid_cargo_name, validate_template_rel_path,
+    format_unknown_template_error, to_valid_cargo_name, validate_template_rel_path,
 };
 
 #[test]
@@ -377,5 +379,34 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
             "{} README.md must document postcard binary framing",
             tpl.name()
         );
+    }
+}
+
+#[test]
+fn suggests_closest_template_on_typo_and_omits_for_unrelated() {
+    for (input, expected) in [
+        ("rustapp", "rust-app"),
+        ("rsut-app", "rust-app"),
+        ("wasmplugin", "wasm-plugin"),
+        ("wasm-plguin", "wasm-plugin"),
+    ] {
+        let err = format_unknown_template_error(input);
+        assert!(
+            err.contains(&format!("Did you mean \"{expected}\"?")),
+            "expected template suggestion {expected:?} for {input:?}, got: {err}"
+        );
+        assert!(
+            err.contains(SUPPORTED_TEMPLATE_NAMES),
+            "expected supported templates list for {input:?}, got: {err}"
+        );
+    }
+
+    for unrelated in ["@cordisjs/boilerplate", "python-cli", "foobar"] {
+        let err = format_unknown_template_error(unrelated);
+        assert!(
+            !err.contains("Did you mean"),
+            "unexpected noisy template suggestion for {unrelated:?}: {err}"
+        );
+        assert!(err.contains(SUPPORTED_TEMPLATE_NAMES));
     }
 }

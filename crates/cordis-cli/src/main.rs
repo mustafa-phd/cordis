@@ -114,16 +114,12 @@ mod app {
             Ok(CliAction::None) => {}
             Ok(CliAction::Init(o) | CliAction::New(o)) => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let sc = create_cordis::ScaffoldOptions {
+                let sc = ScaffoldOptions {
                     name: "cordis".into(),
                     version: CORDIS_VERSION.into(),
                     ..Default::default()
                 };
-                exit_if(create_cordis::run_scaffold_with_args(
-                    sc,
-                    o.to_create_args(),
-                    &cwd,
-                ));
+                exit_if(run_scaffold_with_args(sc, o.to_create_args(), &cwd));
             }
             Ok(CliAction::Info(o)) => match o.graph {
                 Some(gf) => emit_graph("info", &o.config_path, gf),

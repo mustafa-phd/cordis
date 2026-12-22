@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 
 #[path = "hmr_integration/common.rs"]
 mod common;
@@ -8,14 +9,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cordis_core::{Component, Context, FiberOptions, FiberSnapshot};
-use cordis_hmr::{
+use cordis_cli::hmr::{
     HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrConfig,
     HmrError, HmrHttpControl, HmrReloadRequest, HmrReloadResponse, JS_CONTENT_TYPE,
     POSTCARD_CONTENT_TYPE, ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr,
     decode_postcard, encode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path,
     loopback_bind_addr,
 };
+use cordis_core::{Component, Context, FiberOptions, FiberSnapshot};
 use cordis_package_wasm::{
     WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmTrustPolicy,
 };

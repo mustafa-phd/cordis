@@ -590,8 +590,8 @@ mod runtime_actions {
     }
     cblk! {
         impl ScaffoldActionOptions {
-            pub fn to_create_args(&self) -> create_cordis::CreateArgs {
-                create_cordis::CreateArgs { dry_run: self.dry_run, forced: self.force, template: self.template.clone(), yes: self.yes, project: self.target.clone(), ..Default::default() }
+            pub fn to_create_args(&self) -> crate::scaffold::CreateArgs {
+                crate::scaffold::CreateArgs { dry_run: self.dry_run, forced: self.force, template: self.template.clone(), yes: self.yes, project: self.target.clone(), ..Default::default() }
             }
         }
         #[derive(Debug, Clone, PartialEq, Eq)]

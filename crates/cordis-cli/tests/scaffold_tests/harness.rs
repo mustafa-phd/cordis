@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_create-cordis")
+    env!("CARGO_BIN_EXE_cordis")
 }
 
 pub(crate) fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -47,6 +47,7 @@ pub(crate) struct CliRunOptions<'a> {
 pub(crate) fn run_cli_with(opts: CliRunOptions<'_>) -> CliRunResult {
     let mut cmd = Command::new(bin_path());
     cmd.current_dir(&opts.cwd)
+        .arg("new")
         .args(opts.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
