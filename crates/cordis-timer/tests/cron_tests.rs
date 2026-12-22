@@ -1,4 +1,4 @@
-use cordis_timer::{CronError, CronField, CronSchedule, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+use cordis_timer::{CronSchedule, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 
 #[test]
 fn parses_5_field_6_field_and_presets() {
@@ -24,12 +24,11 @@ fn parses_5_field_6_field_and_presets() {
 }
 
 #[test]
-fn matches_and_computes_next_utc_secs_and_millis() {
+fn computes_next_utc_secs_and_millis() {
     // 2025-01-01T00:00:00Z = 1735689600
     let base = 1_735_689_600i64;
     let hourly = CronSchedule::parse("@hourly").unwrap();
-    assert!(hourly.matches_utc_secs(base));
-    assert!(!hourly.matches_utc_secs(base + 1));
+    assert_eq!(hourly.next_utc_secs_after(base - 1), Some(base));
     assert_eq!(hourly.next_utc_secs_after(base), Some(base + 3600));
     assert_eq!(
         hourly.next_utc_millis_after(base * 1000 + 500),
@@ -46,96 +45,67 @@ fn matches_and_computes_next_utc_secs_and_millis() {
 #[test]
 fn vixie_dom_dow_or_semantics_and_leap_year_8_year_jump() {
     // Both DOM and DOW non-wildcard -> OR semantics.
-    // 2025-01-01 is Wednesday (3). Matching DOM=15 OR DOW=WED should match Jan 1.
+    // 2025-01-01 is Wednesday (3). Matching DOM=15 OR DOW=WED should match Jan 1 00:00:00Z.
     let or_sched = CronSchedule::parse("0 0 15 * WED").unwrap();
-    assert!(or_sched.matches_utc_secs(1_735_689_600)); // 2025-01-01 00:00:00Z (Wed)
+    assert_eq!(
+        or_sched.next_utc_secs_after(1_735_689_599),
+        Some(1_735_689_600)
+    );
 
     // Feb 29 across non-leap century boundary: 2096-02-29 -> 2104-02-29
     let leap = CronSchedule::parse("0 0 29 2 *").unwrap();
     // 2096-02-29T00:00:00Z = 3981312000
     // 2104-02-29T00:00:00Z = 4233686400
-    assert!(leap.matches_utc_secs(3_981_312_000));
+    assert_eq!(leap.next_utc_secs_after(3_981_311_999), Some(3_981_312_000));
     assert_eq!(leap.next_utc_secs_after(3_981_312_000), Some(4_233_686_400));
 }
 
 #[test]
-fn fixed_utc_offset_and_postcard_round_trip() {
+fn fixed_utc_offset_and_serde_round_trip() {
     // Daily at 00:00 UTC+09:00 = 15:00Z previous day.
     let sched = CronSchedule::parse_with_offset("0 0 * * *", 9 * 3600).unwrap();
     assert_eq!(sched.utc_offset_secs(), 9 * 3600);
     // 2025-01-01T15:00:00Z = 1735743600 -> 2025-01-02T00:00:00+09:00
-    assert!(sched.matches_utc_secs(1_735_743_600));
-    assert!(!sched.matches_utc_secs(1_735_689_600));
+    assert_eq!(
+        sched.next_utc_secs_after(1_735_743_599),
+        Some(1_735_743_600)
+    );
+    assert_eq!(
+        sched.next_utc_secs_after(1_735_689_600),
+        Some(1_735_743_600)
+    );
 
-    let bytes = sched.to_postcard().unwrap();
-    let decoded = CronSchedule::from_postcard(&bytes).unwrap();
+    let bytes = postcard::to_allocvec(&sched).unwrap();
+    let decoded: CronSchedule = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, sched);
 
     assert!(CronSchedule::parse_with_offset("@daily", MIN_UTC_OFFSET_SECS).is_ok());
     assert!(CronSchedule::parse_with_offset("@daily", MAX_UTC_OFFSET_SECS).is_ok());
-    assert_eq!(
-        CronSchedule::parse_with_offset("@daily", MIN_UTC_OFFSET_SECS - 1),
-        Err(CronError::UtcOffsetOutOfRange {
-            offset_secs: MIN_UTC_OFFSET_SECS - 1,
-            min: MIN_UTC_OFFSET_SECS,
-            max: MAX_UTC_OFFSET_SECS,
-        })
-    );
+    let err = CronSchedule::parse_with_offset("@daily", MIN_UTC_OFFSET_SECS - 1).unwrap_err();
+    assert!(err.to_string().contains("out of range"));
 }
 
 #[test]
 fn rejects_invalid_cron_expressions() {
-    assert_eq!(CronSchedule::parse("   "), Err(CronError::EmptyExpression));
-    assert_eq!(
-        CronSchedule::parse("@nope"),
-        Err(CronError::UnknownPreset("@nope".into()))
-    );
-    assert_eq!(
-        CronSchedule::parse("* * *"),
-        Err(CronError::InvalidFieldCount { found: 3 })
-    );
-    assert_eq!(
-        CronSchedule::parse("1,,2 * * * *"),
-        Err(CronError::EmptyField {
-            field: CronField::Minute
-        })
-    );
-    assert_eq!(
-        CronSchedule::parse("*/0 * * * *"),
-        Err(CronError::ZeroStep {
-            field: CronField::Minute
-        })
-    );
-    assert_eq!(
-        CronSchedule::parse("10-5 * * * *"),
-        Err(CronError::InvalidRange {
-            field: CronField::Minute,
-            start: 10,
-            end: 5
-        })
-    );
-    assert_eq!(
-        CronSchedule::parse("60 * * * *"),
-        Err(CronError::ValueOutOfRange {
-            field: CronField::Minute,
-            value: 60,
-            min: 0,
-            max: 59
-        })
-    );
-    assert_eq!(
-        CronSchedule::parse("0 0 30 2 *"),
-        Err(CronError::ImpossibleDate)
-    );
-    assert_eq!(
-        CronSchedule::parse("0 0 31 4 *"),
-        Err(CronError::ImpossibleDate)
-    );
-    assert!(matches!(
-        CronSchedule::parse("abc * * * *"),
-        Err(CronError::InvalidToken {
-            field: CronField::Minute,
-            ..
-        })
-    ));
+    let cases = [
+        ("   ", "empty"),
+        ("@nope", "unknown cron preset"),
+        ("* * *", "expected 5 or 6"),
+        ("1,,2 * * * *", "empty segment"),
+        ("*/0 * * * *", "step value must be > 0"),
+        ("10-5 * * * *", "invalid range"),
+        ("60 * * * *", "out of range"),
+        ("0 0 30 2 *", "can never occur"),
+        ("0 0 31 4 *", "can never occur"),
+        ("abc * * * *", "invalid token"),
+        ("1/2/3 * * * *", "invalid token"),
+        ("1-2-3 * * * *", "invalid token"),
+    ];
+    for (expr, expected) in cases {
+        let err = CronSchedule::parse(expr).unwrap_err();
+        assert!(
+            err.to_string().contains(expected),
+            "expected '{expected}' in error '{err}' for '{expr}'"
+        );
+    }
 }
