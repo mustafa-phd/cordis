@@ -9,8 +9,7 @@ use cordis_spec::{ConfigValue, GroupAction};
 use futures_util::future::BoxFuture;
 
 use super::make_decl;
-use crate::group::validation::decl_id;
-use crate::group::{Group, SpecSpawner};
+use cordis_include::group::{Group, SpecSpawner, decl_id};
 
 #[tokio::test]
 async fn reconcile_rolls_back_staged_spawns_on_partial_failure_and_recovers_on_retry() {
@@ -288,10 +287,10 @@ async fn apply_actions_rolls_back_staged_spawns_on_partial_failure_and_recovers_
     assert_eq!(*lock(&updates), vec![("keep".to_owned(), 10)]);
     assert_eq!(*lock(&disposals), vec!["remove_me".to_owned()]);
 
-    let state = lock(&group.state);
-    assert_eq!(state.config_index.len(), state.config.len());
-    for (id, &idx) in &state.config_index {
-        assert_eq!(decl_id(&state.config[idx]), Some(id.as_str()));
+    let (config, config_index) = group.config_index_snapshot();
+    assert_eq!(config_index.len(), config.len());
+    for (id, idx) in config_index {
+        assert_eq!(decl_id(&config[idx]), Some(id.as_str()));
     }
 }
 

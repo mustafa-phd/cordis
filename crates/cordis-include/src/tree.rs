@@ -5,8 +5,9 @@ use cordis_spec::{ConfigValue, DiagnosticWarning, GroupAction};
 use crate::journal::{ChangeValue, ParentTarget, TreeIndex, apply_changes};
 
 /// Outcome of an incremental mutation against [`ActiveTree`].
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum IncrementalOutcome {
+pub enum IncrementalOutcome {
     /// Mutation was applied incrementally, producing 0-2 root [`GroupAction`] items
     /// and any diagnostic warnings.
     Applied {
@@ -24,25 +25,34 @@ pub(crate) enum IncrementalOutcome {
 /// `create`, `update`, and `remove` mutations update the effective tree in place
 /// and emit only the 0-2 affected root [`GroupAction`] items without cloning the
 /// entire tree or running `diff_group`.
+#[doc(hidden)]
 #[derive(Debug, Default)]
-pub(crate) struct ActiveTree {
+pub struct ActiveTree {
     entries: Arc<Vec<ConfigValue>>,
     index: TreeIndex,
 }
 
 impl ActiveTree {
-    pub(crate) fn new() -> Self {
+    #[doc(hidden)]
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Replace the active tree with `data` and rebuild the index in a single O(N) pass.
-    pub(crate) fn rebuild(&mut self, data: Arc<Vec<ConfigValue>>) {
+    #[doc(hidden)]
+    pub fn rebuild(&mut self, data: Arc<Vec<ConfigValue>>) {
         self.entries = data;
         self.index.clear();
         self.index.index_list(&self.entries, None);
     }
 
-    pub(crate) fn entries(&self) -> &[ConfigValue] {
+    #[doc(hidden)]
+    pub fn entries(&self) -> &[ConfigValue] {
+        &self.entries
+    }
+
+    #[doc(hidden)]
+    pub fn entries_arc(&self) -> &Arc<Vec<ConfigValue>> {
         &self.entries
     }
 
@@ -53,7 +63,8 @@ impl ActiveTree {
     /// Compute field-level [`ChangeValue`] differences between the current entry for `id`
     /// and `next` in O(1) lookup time (excluding `"id"`). Returns `None` if `id` is not
     /// present or `next` is not an object.
-    pub(crate) fn diff_entry_changes(
+    #[doc(hidden)]
+    pub fn diff_entry_changes(
         &self,
         id: &str,
         next: &ConfigValue,
@@ -100,7 +111,8 @@ impl ActiveTree {
 
     /// Apply a single `Upsert` mutation incrementally, returning the 0-2 affected root
     /// [`GroupAction`] items or [`IncrementalOutcome::Fallback`] if a full rebuild is required.
-    pub(crate) fn apply_upsert(
+    #[doc(hidden)]
+    pub fn apply_upsert(
         &mut self,
         id: &str,
         changes: &[(String, ChangeValue)],
@@ -120,7 +132,8 @@ impl ActiveTree {
 
     /// Apply a single `Remove` mutation incrementally, returning the 0-1 affected root
     /// [`GroupAction`] items or [`IncrementalOutcome::Fallback`] if a full rebuild is required.
-    pub(crate) fn apply_remove(&mut self, id: &str) -> IncrementalOutcome {
+    #[doc(hidden)]
+    pub fn apply_remove(&mut self, id: &str) -> IncrementalOutcome {
         if self.index.has_unindexed_groups() {
             return IncrementalOutcome::Fallback;
         }
@@ -355,81 +368,4 @@ fn apply_changes_checked(options: &mut ConfigValue, changes: &[(String, ChangeVa
         }
     }
     changed
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_entry(id: &str, value: i64) -> ConfigValue {
-        ConfigValue::object(vec![
-            ("id".to_owned(), ConfigValue::String(id.to_owned())),
-            ("name".to_owned(), ConfigValue::String("./svc".to_owned())),
-            (
-                "config".to_owned(),
-                ConfigValue::object(vec![("value".to_owned(), ConfigValue::Int(value))]),
-            ),
-        ])
-    }
-
-    #[test]
-    fn active_tree_shares_arc_snapshot_and_isolates_on_incremental_mutation() {
-        let shared = Arc::new(vec![sample_entry("a", 1), sample_entry("b", 2)]);
-        let mut tree = ActiveTree::new();
-        tree.rebuild(Arc::clone(&shared));
-
-        assert!(
-            Arc::ptr_eq(&tree.entries, &shared),
-            "ActiveTree::rebuild must share the Arc snapshot without cloning"
-        );
-
-        // Read-only diff_entry_changes must not trigger copy-on-write.
-        let diff = tree
-            .diff_entry_changes("a", &sample_entry("a", 1))
-            .expect("entry a should exist");
-        assert!(diff.is_empty());
-        assert!(
-            Arc::ptr_eq(&tree.entries, &shared),
-            "read-only diff_entry_changes must preserve Arc sharing"
-        );
-
-        // Incremental mutation triggers CoW, leaving the original shared snapshot untouched.
-        let outcome = tree.apply_upsert(
-            "a",
-            &[(
-                "config".to_owned(),
-                ChangeValue::Set(ConfigValue::object(vec![(
-                    "value".to_owned(),
-                    ConfigValue::Int(99),
-                )])),
-            )],
-            &ParentTarget::Unchanged,
-            None,
-        );
-        assert!(matches!(outcome, IncrementalOutcome::Applied { .. }));
-        assert!(
-            !Arc::ptr_eq(&tree.entries, &shared),
-            "incremental mutation must copy-on-write away from shared snapshot"
-        );
-        assert_eq!(
-            shared[0].get("config").and_then(|c| c.get("value")),
-            Some(&ConfigValue::Int(1)),
-            "original shared snapshot must remain unchanged after ActiveTree mutation"
-        );
-        assert_eq!(
-            tree.entries()[0].get("config").and_then(|c| c.get("value")),
-            Some(&ConfigValue::Int(99))
-        );
-
-        // Rebuild with a new shared snapshot and verify apply_remove also isolates via CoW.
-        let shared2 = Arc::new(vec![sample_entry("a", 1), sample_entry("b", 2)]);
-        tree.rebuild(Arc::clone(&shared2));
-        assert!(Arc::ptr_eq(&tree.entries, &shared2));
-
-        let remove_outcome = tree.apply_remove("b");
-        assert!(matches!(remove_outcome, IncrementalOutcome::Applied { .. }));
-        assert!(!Arc::ptr_eq(&tree.entries, &shared2));
-        assert_eq!(shared2.len(), 2);
-        assert_eq!(tree.entries().len(), 1);
-    }
 }

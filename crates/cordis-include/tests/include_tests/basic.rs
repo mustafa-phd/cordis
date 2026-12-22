@@ -437,10 +437,7 @@ async fn watched_config_file_reconciles_automatically_without_manual_flush() {
     assert!(!include.has_pending_read());
 
     // Dropping Include without calling dispose() should still release its watcher cleanly.
-    let watcher = lock(&include.state.inner)
-        .watcher
-        .clone()
-        .expect("watcher attached");
+    let watcher = include.watcher_handle().expect("watcher attached");
     assert!(!watcher.is_closed());
     drop(include);
     assert!(

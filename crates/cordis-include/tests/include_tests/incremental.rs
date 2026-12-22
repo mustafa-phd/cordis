@@ -2,10 +2,8 @@ use super::*;
 
 /// Helper that computes the ground-truth effective tree via full `apply_patches` + `apply_journal`.
 fn full_replay_tree(include: &Include) -> Vec<ConfigValue> {
-    let inner = lock(&include.state.inner);
-    let base = inner.engine.base_data().to_vec();
-    let mut tree = apply_patches(&base, inner.engine.patches()).data;
-    let journal = inner.engine.journal().clone();
+    let (base, patches, journal) = include.engine_snapshot();
+    let mut tree = apply_patches(&base, &patches).data;
     let _ = apply_journal(&mut tree, &journal, |_, _| true);
     tree
 }

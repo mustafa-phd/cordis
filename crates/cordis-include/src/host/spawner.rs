@@ -887,7 +887,8 @@ fn lower_config_value_node(
 /// Lowers a declarative [`ConfigValue`] into typed `cordis:plugin@0.2.0` [`WasmConfigEntry`] items
 /// without using `postcard` serialization.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn lower_config_value_to_entries(
+#[doc(hidden)]
+pub fn lower_config_value_to_entries(
     cfg_val: &ConfigValue,
 ) -> Result<Vec<WasmConfigEntry>, CoreError> {
     match cfg_val {
@@ -913,73 +914,5 @@ pub(crate) fn lower_config_value_to_entries(
                 nodes,
             }])
         }
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod v2_config_lowering_tests {
-    use super::*;
-
-    #[test]
-    fn lowers_nested_config_value_variants_to_typed_entries() {
-        let inner_obj = cordis_spec::ConfigObject::from_entries(vec![
-            ("flag".to_owned(), ConfigValue::Bool(true)),
-            ("ratio".to_owned(), ConfigValue::Float(1.5)),
-            ("empty".to_owned(), ConfigValue::Null),
-            (
-                "raw".to_owned(),
-                ConfigValue::RawValue(Box::new(ConfigValue::String("literal".to_owned()))),
-            ),
-            ("expr".to_owned(), ConfigValue::JsExpr("1 + 1".to_owned())),
-        ]);
-
-        let root = cordis_spec::ConfigObject::from_entries(vec![
-            ("name".to_owned(), ConfigValue::String("demo".to_owned())),
-            ("count".to_owned(), ConfigValue::Int(42)),
-            (
-                "items".to_owned(),
-                ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Object(inner_obj)]),
-            ),
-        ]);
-
-        let entries = lower_config_value_to_entries(&ConfigValue::Object(root)).unwrap();
-        assert_eq!(entries.len(), 3);
-        let name = entries.iter().find(|e| e.key == "name").unwrap();
-        assert_eq!(name.value, WasmConfigValue::String("demo".to_owned()));
-        assert!(name.nodes.is_empty());
-
-        let count = entries.iter().find(|e| e.key == "count").unwrap();
-        assert_eq!(count.value, WasmConfigValue::Int(42));
-
-        let items = entries.iter().find(|e| e.key == "items").unwrap();
-        match &items.value {
-            WasmConfigValue::Array(indices) => {
-                assert_eq!(indices.len(), 2);
-                assert_eq!(items.nodes[indices[0] as usize], WasmConfigValue::Int(1));
-                match &items.nodes[indices[1] as usize] {
-                    WasmConfigValue::Object(fields) => {
-                        assert_eq!(fields.len(), 5);
-                        let raw_field = fields.iter().find(|f| f.key == "raw").unwrap();
-                        assert_eq!(
-                            items.nodes[raw_field.node as usize],
-                            WasmConfigValue::String("literal".to_owned())
-                        );
-                    }
-                    other => panic!("expected nested object, got {other:?}"),
-                }
-            }
-            other => panic!("expected array, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_opaque_host_value_when_lowering() {
-        let root = cordis_spec::ConfigObject::from_entries(vec![(
-            "bad".to_owned(),
-            ConfigValue::Opaque(7),
-        )]);
-        let err = lower_config_value_to_entries(&ConfigValue::Object(root))
-            .expect_err("opaque values must be rejected");
-        assert!(err.to_string().contains("opaque"));
     }
 }

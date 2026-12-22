@@ -225,3 +225,37 @@ impl Drop for IncludeState {
 pub struct Include {
     pub(crate) state: Arc<IncludeState>,
 }
+
+impl Include {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn watcher_handle(&self) -> Option<Arc<Watcher>> {
+        lock(&self.state.inner).watcher.clone()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn locate_expr(
+        &self,
+        path: &[cordis_spec::PathSegment],
+        expr: &str,
+        offset: usize,
+    ) -> Option<cordis_spec::value::SourceLocation> {
+        lock(&self.state.inner)
+            .engine
+            .locate_expr(path, expr, offset)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn engine_snapshot(
+        &self,
+    ) -> (Vec<ConfigValue>, Vec<PatchOptions>, crate::journal::Journal) {
+        let inner = lock(&self.state.inner);
+        (
+            inner.engine.base_data().to_vec(),
+            inner.engine.patches().to_vec(),
+            inner.engine.journal().clone(),
+        )
+    }
+}
