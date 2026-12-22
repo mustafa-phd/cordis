@@ -44,32 +44,3 @@ pub fn is_wasm_path(path: &str) -> bool {
     let clean = strip_query_and_fragment(path).trim();
     clean.len() >= 5 && clean[clean.len() - 5..].eq_ignore_ascii_case(".wasm")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_all_forbidden_native_extensions() {
-        for ext in FORBIDDEN_NATIVE_EXTENSIONS {
-            let p = format!("/plugins/bad{ext}");
-            assert!(is_forbidden_native_extension(&p));
-            assert_eq!(find_forbidden_native_extension(&p), Some(*ext));
-            let upper = format!("/plugins/bad{}", ext.to_ascii_uppercase());
-            assert!(is_forbidden_native_extension(&upper));
-            assert_eq!(find_forbidden_native_extension(&upper), Some(*ext));
-            let with_query = format!("/plugins/bad{ext}?v=1#frag");
-            assert!(is_forbidden_native_extension(&with_query));
-            assert!(!is_wasm_path(&p));
-        }
-    }
-
-    #[test]
-    fn validates_wasm_paths_case_insensitively() {
-        assert!(is_wasm_path("/plugins/echo.wasm"));
-        assert!(is_wasm_path("/plugins/ECHO.WASM?v=2#main"));
-        assert!(!is_wasm_path("/plugins/readme.txt"));
-        assert!(!is_wasm_path(""));
-        assert!(!is_wasm_path(".was"));
-    }
-}

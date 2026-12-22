@@ -8,9 +8,6 @@ mod server_config;
 mod services;
 mod wasm_bridges;
 
-#[cfg(test)]
-mod tests;
-
 #[cfg(feature = "http")]
 pub use http_config::parse_http_config_value;
 #[cfg(feature = "server")]

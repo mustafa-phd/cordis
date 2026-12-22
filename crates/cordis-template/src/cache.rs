@@ -282,6 +282,12 @@ impl TemplateCache {
         self.max_artifacts
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn insertion_order_len(&self) -> usize {
+        self.insertion_order.len()
+    }
+
     /// Attaches a [`ComponentRegistryLink`] so cache reloads and removals refresh component snapshots.
     pub(crate) fn with_component_link(mut self, link: Arc<ComponentRegistryLink>) -> Self {
         self.component_link = Some(link);
@@ -802,45 +808,4 @@ fn resolve_relative_import_path(parent_path: &Path, specifier: &str) -> Option<P
         out.push(seg);
     }
     Some(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn insertion_order_stays_empty_when_unbounded_and_compacts_when_bounded() {
-        let mut cache = TemplateCache::new();
-        for i in 0..200 {
-            cache
-                .reload_source("pages/unbounded.cordis", &format!("<p>{i}</p>"))
-                .expect("reload unbounded");
-        }
-        assert_eq!(cache.artifact_count(), 1);
-        assert!(
-            cache.insertion_order.is_empty(),
-            "insertion_order must not accumulate entries when max_artifacts is None"
-        );
-
-        // Switching to Some(cap) seeds insertion_order; repeated stale releases compact it.
-        cache.set_max_artifacts(Some(4));
-        assert_eq!(cache.insertion_order.len(), 1);
-        // Pin an oldest entry at the front so stale entries accumulate behind it until compaction.
-        cache
-            .compile_and_insert("pages/anchor.cordis", "<p>anchor</p>")
-            .expect("insert anchor");
-        for i in 0..150 {
-            cache
-                .reload_source("pages/churn.cordis", &format!("<p>churn-{i}</p>"))
-                .expect("reload churn");
-            assert!(
-                cache.insertion_order.len() <= 64,
-                "insertion_order must be compacted at cap.saturating_mul(2).max(64)"
-            );
-        }
-
-        // Clearing max_artifacts clears insertion_order immediately.
-        cache.set_max_artifacts(None);
-        assert!(cache.insertion_order.is_empty());
-    }
 }

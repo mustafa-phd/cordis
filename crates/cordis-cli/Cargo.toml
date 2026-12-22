@@ -42,6 +42,11 @@ path = "tests/build_dev_tests/main.rs"
 required-features = ["runtime"]
 
 [[test]]
+name = "builtin_registry_tests"
+path = "tests/builtin_registry_tests.rs"
+required-features = ["runtime"]
+
+[[test]]
 name = "diagnostics_tests"
 path = "tests/diagnostics_tests/main.rs"
 required-features = ["runtime"]

@@ -17,19 +17,20 @@ mod runtime;
 mod stack;
 mod types;
 
-#[cfg(test)]
-mod tests;
-
+#[doc(hidden)]
+pub use cache::compute_frontmatter_cache_key;
 pub use cache::{
     BytecodeCache, DEFAULT_BYTECODE_CACHE_CAPACITY, compile_expression, compile_frontmatter,
     compile_frontmatter_with_prebound, hash_frontmatter, normalize_frontmatter,
 };
-pub(crate) use runtime::{EvalValue, eval_expression_borrowed_with_budget};
+#[doc(hidden)]
+pub use runtime::{
+    EvalValue, VmStack, eval_expression_borrowed_with_budget, eval_expression_with_stack,
+};
 pub use runtime::{
     VmBudget, eval_expression, eval_expression_with_budget, execute_chunk,
     execute_chunk_with_budget,
 };
-#[cfg(test)]
-pub(crate) use runtime::{VmStack, eval_expression_with_stack};
-pub(crate) use stack::LocalEnv;
+#[doc(hidden)]
+pub use stack::LocalEnv;
 pub use types::{BytecodeChunk, HostFn, HostRegistry, Op, TemplateImport, VmFrame, VmLimits};

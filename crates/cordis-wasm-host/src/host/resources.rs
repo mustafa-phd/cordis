@@ -38,7 +38,8 @@ pub(super) const UNCACHED_SERVICE_EPOCH: u64 = u64::MAX;
 /// Survives single-slot traps and recycles, deduplicates repeated `events.subscribe` and
 /// `fs.watch` calls across pool slots in O(1) time, allows O(1) `unsubscribe` / `unwatch`
 /// from any slot, and drains all resources deterministically on fiber disposal.
-pub(crate) struct PluginResourceRegistry {
+#[doc(hidden)]
+pub struct PluginResourceRegistry {
     fiber_id: u64,
     max_subscriptions: usize,
     next_slot_id: AtomicU64,
@@ -49,7 +50,8 @@ pub(crate) struct PluginResourceRegistry {
 }
 
 impl PluginResourceRegistry {
-    pub(crate) fn new(ctx: &Context, max_subscriptions: usize) -> Arc<Self> {
+    #[doc(hidden)]
+    pub fn new(ctx: &Context, max_subscriptions: usize) -> Arc<Self> {
         let service_epoch = Arc::new(AtomicU64::new(0));
         let epoch_for_listener = Arc::clone(&service_epoch);
         let service_listener = ctx
@@ -86,15 +88,18 @@ impl PluginResourceRegistry {
     }
 
     #[inline]
-    pub(crate) fn service_epoch(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn service_epoch(&self) -> u64 {
         self.service_epoch.load(Ordering::Acquire)
     }
 
-    pub(crate) fn alloc_slot_id(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn alloc_slot_id(&self) -> u64 {
         self.next_slot_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) fn subscribe(
+    #[doc(hidden)]
+    pub fn subscribe(
         &self,
         slot_id: u64,
         root: &Context,
@@ -160,7 +165,8 @@ impl PluginResourceRegistry {
         Ok(id)
     }
 
-    pub(crate) fn unsubscribe(&self, subscription_id: u64) -> Result<(), String> {
+    #[doc(hidden)]
+    pub fn unsubscribe(&self, subscription_id: u64) -> Result<(), String> {
         let entry = {
             let mut guard = self
                 .inner
@@ -178,7 +184,8 @@ impl PluginResourceRegistry {
         Ok(())
     }
 
-    pub(crate) async fn watch(
+    #[doc(hidden)]
+    pub async fn watch(
         &self,
         slot_id: u64,
         ctx: &Context,
@@ -381,7 +388,8 @@ impl PluginResourceRegistry {
         Ok(watch_id)
     }
 
-    pub(crate) fn unwatch(&self, watch_id: u64) -> Result<(), String> {
+    #[doc(hidden)]
+    pub fn unwatch(&self, watch_id: u64) -> Result<(), String> {
         let entry = {
             let mut guard = self
                 .inner
@@ -399,7 +407,8 @@ impl PluginResourceRegistry {
         Ok(())
     }
 
-    pub(crate) fn drain_all(&self) {
+    #[doc(hidden)]
+    pub fn drain_all(&self) {
         // Invalidate and bypass per-store RPC service caches before disposing the
         // `on_service` listener so lookups during guest `lifecycle.dispose()` never
         // observe stale cached services.
@@ -432,8 +441,8 @@ impl PluginResourceRegistry {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn subscription_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn subscription_count(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -441,8 +450,8 @@ impl PluginResourceRegistry {
             .len()
     }
 
-    #[cfg(test)]
-    pub(super) fn watch_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn watch_count(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

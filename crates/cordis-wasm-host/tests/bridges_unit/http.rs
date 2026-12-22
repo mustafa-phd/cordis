@@ -1,13 +1,10 @@
 #[cfg(feature = "http-bridge")]
-use super::client::{http_client_rpc_service_with_policy, response_initial_capacity};
-#[allow(unused_imports)]
-use super::dns_cache::*;
-#[allow(unused_imports)]
-use super::policy::*;
+use cordis_wasm_host::abi::{HttpRpcRequest, HttpRpcResponse, decode_postcard, encode_postcard};
+use cordis_wasm_host::bridges::*;
 #[cfg(feature = "http-bridge")]
-use crate::abi::{HttpRpcRequest, HttpRpcResponse, decode_postcard, encode_postcard};
-use crate::host::{OutboundHostMatcher, WasmRpcCallerContext};
-use crate::limits::WasmResourceLimits;
+use cordis_wasm_host::bridges::{http_client_rpc_service_with_policy, response_initial_capacity};
+use cordis_wasm_host::host::{OutboundHostMatcher, WasmRpcCallerContext};
+use cordis_wasm_host::limits::WasmResourceLimits;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -355,7 +352,7 @@ async fn dns_cache_hit_expiry_eviction_cap_and_forbidden_ip_not_cached() {
             .await
             .is_err()
     );
-    assert_eq!(strict_policy.dns_cache.len(), 0);
+    assert_eq!(strict_policy.dns_cache().len(), 0);
 
     // Allowed loopback domain resolves, returns pinned SocketAddrs, and populates cache.
     let loopback_policy = WasmHttpPolicy::default()
@@ -369,7 +366,7 @@ async fn dns_cache_hit_expiry_eviction_cap_and_forbidden_ip_not_cached() {
     assert_eq!(url.as_str(), "http://localhost:8080/ping");
     assert!(!addrs.is_empty());
     assert!(addrs.iter().all(|a| a.port() == 8080));
-    assert_eq!(loopback_policy.dns_cache.len(), 1);
+    assert_eq!(loopback_policy.dns_cache().len(), 1);
 }
 
 #[cfg(feature = "http-bridge")]

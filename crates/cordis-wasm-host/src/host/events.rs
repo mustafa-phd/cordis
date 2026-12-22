@@ -19,10 +19,14 @@ impl EventKey for WasmEvent {
 
 /// Internal shared event delivery envelope avoiding per-subscriber payload deep-copies.
 #[derive(Clone)]
-pub(crate) struct SharedWasmEvent {
-    pub(crate) event_name: Arc<str>,
-    pub(crate) payload: Arc<[u8]>,
-    pub(crate) hops: u8,
+#[doc(hidden)]
+pub struct SharedWasmEvent {
+    #[doc(hidden)]
+    pub event_name: Arc<str>,
+    #[doc(hidden)]
+    pub payload: Arc<[u8]>,
+    #[doc(hidden)]
+    pub hops: u8,
     /// Present when this delivery originates from a `cordis:plugin@0.2.0` `fs.watch`
     /// subscription and should be dispatched to `lifecycle.on-fs-watch` without `postcard`.
     pub(crate) fs_watch_event: Option<FsWatchEvent>,
@@ -90,13 +94,15 @@ struct TopicBucket {
 /// indexes subscribers by topic name in a `HashMap`, deduplicates duplicate topic subscriptions
 /// per plugin store, shares one `Arc<str>` + `Arc<[u8]>` event envelope across all matching
 /// subscribers, and prunes empty topic buckets and listeners on unsubscribe or fiber disposal.
-pub(crate) struct WasmEventRouter {
+#[doc(hidden)]
+pub struct WasmEventRouter {
     topics: RwLock<HashMap<Arc<str>, TopicBucket>>,
     shared_listener: Mutex<Option<Disposable>>,
 }
 
 impl WasmEventRouter {
-    pub(crate) fn for_context(ctx: &Context) -> Result<Arc<Self>, String> {
+    #[doc(hidden)]
+    pub fn for_context(ctx: &Context) -> Result<Arc<Self>, String> {
         let root = ctx.root();
         if let Some(existing) = root.get_named::<Self>(WASM_EVENT_ROUTER_SERVICE) {
             return Ok(existing.into_inner());
@@ -218,7 +224,8 @@ impl WasmEventRouter {
         }
     }
 
-    pub(super) fn subscribe(
+    #[doc(hidden)]
+    pub fn subscribe(
         self: &Arc<Self>,
         root: &Context,
         fiber_id: u64,
@@ -298,7 +305,8 @@ impl WasmEventRouter {
         Ok(())
     }
 
-    pub(super) fn unsubscribe(&self, fiber_id: u64, topic: &str) {
+    #[doc(hidden)]
+    pub fn unsubscribe(&self, fiber_id: u64, topic: &str) {
         let (detach_raw, detach_shared) = {
             let mut topics = self
                 .topics
@@ -341,8 +349,8 @@ impl WasmEventRouter {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn topic_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn topic_count(&self) -> usize {
         self.topics
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

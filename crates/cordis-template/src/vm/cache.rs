@@ -199,10 +199,8 @@ impl BytecodeCache {
     }
 }
 
-pub(crate) fn compute_frontmatter_cache_key(
-    source: &str,
-    prebound_locals: &[String],
-) -> Blake3Hash {
+#[doc(hidden)]
+pub fn compute_frontmatter_cache_key(source: &str, prebound_locals: &[String]) -> Blake3Hash {
     let normalized = normalize_frontmatter(source);
     let mut hasher = Blake3Hasher::new();
     hasher.update(FRONTMATTER_CACHE_KEY_DOMAIN);

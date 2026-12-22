@@ -43,6 +43,11 @@ impl CompiledWasmPlugin {
     pub fn wasm_component(&self) -> &WasmComponent {
         self.plugin_pre.instance_pre().component()
     }
+
+    #[doc(hidden)]
+    pub fn same_pre(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.plugin_pre, &other.plugin_pre)
+    }
 }
 
 struct LruNode {
@@ -211,7 +216,8 @@ pub(super) type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
 pub(super) type InFlightCompileReceiver = watch::Receiver<InFlightCompileOutcome>;
 pub(super) type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, InFlightCompileSender>>>;
 
-pub(super) struct InFlightCompileGuard {
+#[doc(hidden)]
+pub struct InFlightCompileGuard {
     pub(super) map: InFlightCompileMap,
     pub(super) digest: Blake3Hash,
     pub(super) tx: InFlightCompileSender,

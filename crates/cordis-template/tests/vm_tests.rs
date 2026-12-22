@@ -2,10 +2,9 @@ use std::collections::HashMap;
 
 use cordis_core::integrity::blake3_hash;
 
-use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::value::TemplateValue;
-
-use super::*;
+use cordis_template::error::{SourceSpan, TemplateError, VmErrorKind};
+use cordis_template::value::TemplateValue;
+use cordis_template::vm::*;
 
 #[test]
 fn compiler_fuses_load_local_and_field_into_load_local_field() {
@@ -333,8 +332,6 @@ fn branching_field_access_skips_peephole_fusion_while_direct_access_fuses() {
 
 #[test]
 fn frontmatter_cache_key_is_collision_resistant_and_aligned_with_hash_frontmatter() {
-    use super::cache::compute_frontmatter_cache_key;
-
     // Embedded NUL bytes in source cannot mimic prebound_locals boundaries
     let k1 = compute_frontmatter_cache_key("a\0b", &["c".to_owned()]);
     let k2 = compute_frontmatter_cache_key("a", &["b".to_owned(), "c".to_owned()]);

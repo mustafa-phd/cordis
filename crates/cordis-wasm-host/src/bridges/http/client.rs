@@ -203,7 +203,8 @@ pub fn http_client_rpc_service_with_policy(
 }
 
 #[cfg(feature = "http-bridge")]
-pub(super) fn response_initial_capacity(
+#[doc(hidden)]
+pub fn response_initial_capacity(
     headers: &cordis_http::HttpHeaders,
     max_payload_bytes: usize,
 ) -> usize {

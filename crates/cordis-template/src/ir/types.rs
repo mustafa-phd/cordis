@@ -19,7 +19,8 @@ pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-source-props-v1";
 /// Deterministic, canonical `postcard`-serializable view of a [`TemplateValue`] with
 /// sorted map keys so hashing does not depend on `HashMap` iteration order.
 #[derive(Serialize)]
-enum CanonicalTemplateValue<'a> {
+#[doc(hidden)]
+pub enum CanonicalTemplateValue<'a> {
     Null,
     Bool(bool),
     Int(i64),
@@ -30,7 +31,8 @@ enum CanonicalTemplateValue<'a> {
 }
 
 impl<'a> CanonicalTemplateValue<'a> {
-    fn from_value(root: &'a TemplateValue) -> Self {
+    #[doc(hidden)]
+    pub fn from_value(root: &'a TemplateValue) -> Self {
         enum BuildFrame<'a> {
             List {
                 iter: std::slice::Iter<'a, TemplateValue>,
@@ -189,7 +191,8 @@ impl<'a> CanonicalTemplateValue<'a> {
     }
 }
 
-fn encode_canonical_prop_schema(prop_schema: &PropSchema) -> Vec<u8> {
+#[doc(hidden)]
+pub fn encode_canonical_prop_schema(prop_schema: &PropSchema) -> Vec<u8> {
     let mut out = postcard::to_allocvec(&prop_schema.names).unwrap_or_default();
     if let Ok(next) = postcard::to_extend(&prop_schema.defaults.len(), out) {
         out = next;
@@ -788,40 +791,5 @@ impl ComponentLibrary {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.components.is_empty()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn iterative_canonical_prop_schema_encoding_matches_serde_postcard_bytes() {
-        let mut inner_map = HashMap::new();
-        inner_map.insert("z".to_owned(), TemplateValue::Float(3.25));
-        inner_map.insert("a".to_owned(), TemplateValue::Int(-42));
-        inner_map.insert(
-            "m".to_owned(),
-            TemplateValue::List(vec![
-                TemplateValue::Null,
-                TemplateValue::Bool(true),
-                TemplateValue::Bool(false),
-                TemplateValue::String("hello".to_owned()),
-            ]),
-        );
-
-        let mut schema = PropSchema::new();
-        schema.define("required_prop");
-        schema.define_with_default("nested", Some(TemplateValue::Map(inner_map)));
-
-        let canonical_defaults: Vec<Option<CanonicalTemplateValue<'_>>> = schema
-            .defaults
-            .iter()
-            .map(|opt| opt.as_ref().map(CanonicalTemplateValue::from_value))
-            .collect();
-        let expected = postcard::to_allocvec(&(&schema.names, &canonical_defaults))
-            .expect("serde postcard encode");
-        let actual = encode_canonical_prop_schema(&schema);
-        assert_eq!(actual, expected);
     }
 }

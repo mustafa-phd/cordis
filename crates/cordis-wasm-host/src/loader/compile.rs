@@ -20,7 +20,6 @@ use crate::signature::{
 use cordis_core::{Blake3Hash, blake3_hash};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(test)]
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 use wasmtime::component::{Component as WasmComponent, Linker};
@@ -300,7 +299,6 @@ impl WasmPluginLoader {
                 active: true,
             };
 
-            #[cfg(test)]
             self.compile_count.fetch_add(1, Ordering::Release);
 
             let engine = self.engine.clone();

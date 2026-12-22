@@ -174,17 +174,20 @@ impl MonitorIpcState {
 }
 
 /// RAII guard that removes the temporary Unix domain socket file and its private directory on drop.
-struct SocketGuard {
+#[doc(hidden)]
+pub struct SocketGuard {
     dir: PathBuf,
     socket_path: PathBuf,
 }
 
 impl SocketGuard {
-    fn dir(&self) -> &Path {
+    #[doc(hidden)]
+    pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    fn socket_path(&self) -> &Path {
+    #[doc(hidden)]
+    pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 }
@@ -216,7 +219,8 @@ fn random_dir_suffix() -> u64 {
     hasher.finish()
 }
 
-fn create_private_socket_dir() -> std::io::Result<SocketGuard> {
+#[doc(hidden)]
+pub fn create_private_socket_dir() -> std::io::Result<SocketGuard> {
     let base = std::env::temp_dir();
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -612,7 +616,8 @@ impl Supervisor {
     }
 }
 
-fn bind_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
+#[doc(hidden)]
+pub fn bind_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
     let listener = UnixListener::bind(path)?;
     #[cfg(unix)]
     {
@@ -658,31 +663,4 @@ fn spawn_os_signal_forwarder() -> mpsc::UnboundedReceiver<SignalKind> {
         });
     }
     rx
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn private_socket_dir_and_listener_modes_and_cleanup() {
-        let guard = create_private_socket_dir().expect("private socket dir");
-        let dir = guard.dir().to_path_buf();
-        let sock = guard.socket_path().to_path_buf();
-
-        assert!(sock.to_string_lossy().len() < 104);
-        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(dir_mode, 0o700);
-
-        let listener = bind_unix_listener(&sock).expect("bind unix listener");
-        let sock_mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-        assert_eq!(sock_mode, 0o600);
-
-        drop(listener);
-        drop(guard);
-        assert!(!sock.exists());
-        assert!(!dir.exists());
-    }
 }

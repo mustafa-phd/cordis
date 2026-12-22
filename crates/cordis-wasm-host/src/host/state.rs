@@ -210,7 +210,8 @@ pub struct WasmStoreState {
     allowed_events: Arc<HashSet<String>>,
     max_payload_bytes: usize,
     max_event_hops: u8,
-    pub(super) caller_context: Arc<WasmRpcCallerContext>,
+    #[doc(hidden)]
+    pub caller_context: Arc<WasmRpcCallerContext>,
     event_tx: mpsc::Sender<SharedWasmEvent>,
     observer: Option<WasmPluginObserver>,
     slot_id: u64,
@@ -240,7 +241,8 @@ impl WasmStoreState {
     /// Creates a new [`WasmStoreState`] bound to a plugin's `Context`, `Inject`, and resolved
     /// [`WasmWasiPolicy`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    #[doc(hidden)]
+    pub fn new(
         plugin_name: Arc<str>,
         ctx: Context,
         inject: Inject,
@@ -352,7 +354,8 @@ impl WasmStoreState {
         }
     }
 
-    pub(crate) fn set_active_event_hops(&mut self, hops: u8) {
+    #[doc(hidden)]
+    pub fn set_active_event_hops(&mut self, hops: u8) {
         self.caller_context.set_active_event_hops(hops);
     }
 

@@ -1,16 +1,14 @@
 mod cache;
 mod compile;
 mod handle;
-#[cfg(test)]
-mod header_tests;
 mod helpers;
 mod instance;
 mod lifecycle;
 mod runtime;
-#[cfg(test)]
-mod tests;
 
 pub use cache::CompiledWasmPlugin;
+#[doc(hidden)]
+pub use cache::InFlightCompileGuard;
 pub use handle::{WasmPluginHandle, WasmPluginHandleSlot, WasmPluginObserver};
 pub use helpers::{
     FORBIDDEN_NATIVE_EXTENSIONS, WasmEventDropHook, WasmPluginErrorHook, WasmSignatureVerifier,

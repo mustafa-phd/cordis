@@ -1,8 +1,8 @@
-use super::WasmPluginLoader;
-use crate::error::{WasmHostError, WasmLifecycleStage};
-use crate::manifest::WasmPluginManifest;
-use crate::signature::{WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore};
 use cordis_core::{MlDsa65Keypair, blake3_hash};
+use cordis_wasm_host::error::{WasmHostError, WasmLifecycleStage};
+use cordis_wasm_host::loader::WasmPluginLoader;
+use cordis_wasm_host::manifest::WasmPluginManifest;
+use cordis_wasm_host::signature::{WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 

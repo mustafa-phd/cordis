@@ -18,15 +18,16 @@ use super::types::{
     AttrSanitizer, ConditionalBranch, DEFAULT_SLOT, IrOp, PropArg, PropBinding, SlotSchema,
 };
 
-pub(super) struct IrBuilder<'a> {
-    pub(super) slot_map: HashMap<String, u16>,
-    pub(super) next_slot: u16,
-    pub(super) slot_schema: &'a mut SlotSchema,
-    pub(super) limits: VmLimits,
-    pub(super) in_template_depth: usize,
-    pub(super) foreign_depth: usize,
-    pub(super) depth: usize,
-    pub(super) scope_attr: Option<String>,
+#[doc(hidden)]
+pub struct IrBuilder<'a> {
+    pub slot_map: HashMap<String, u16>,
+    pub next_slot: u16,
+    pub slot_schema: &'a mut SlotSchema,
+    pub limits: VmLimits,
+    pub in_template_depth: usize,
+    pub foreign_depth: usize,
+    pub depth: usize,
+    pub scope_attr: Option<String>,
 }
 
 impl<'a> IrBuilder<'a> {
@@ -80,7 +81,8 @@ impl<'a> IrBuilder<'a> {
         Ok(())
     }
 
-    fn lower_node(
+    #[doc(hidden)]
+    pub fn lower_node(
         &mut self,
         node: &TemplateNode,
         ops: &mut Vec<IrOp>,
@@ -749,206 +751,5 @@ impl<'a> IrBuilder<'a> {
             ));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::{CompiledTemplate, PropSchema};
-    use crate::render::{RenderContext, render_to_string};
-
-    fn compile_and_render_style_parts(
-        parts: Vec<RawTextPart>,
-        scope_attr: Option<&str>,
-        prop_names: &[&str],
-        props: &HashMap<String, TemplateValue>,
-    ) -> (Vec<IrOp>, String) {
-        let mut prop_schema = PropSchema::new();
-        let mut slot_map = HashMap::new();
-        slot_map.insert("props".to_owned(), 0u16);
-        for &name in prop_names {
-            let idx = prop_schema.define(name);
-            slot_map.insert(name.to_owned(), idx + 1);
-        }
-        let next_slot = 1 + u16::try_from(prop_schema.len()).expect("prop count");
-        let mut slot_schema = SlotSchema::default();
-        let mut builder = IrBuilder {
-            slot_map,
-            next_slot,
-            slot_schema: &mut slot_schema,
-            limits: VmLimits::default(),
-            in_template_depth: 0,
-            foreign_depth: 0,
-            depth: 0,
-            scope_attr: scope_attr.map(ToOwned::to_owned),
-        };
-        let node = TemplateNode::RawTextElement {
-            tag: "style".to_owned(),
-            attrs: Vec::new(),
-            parts,
-            is_style: true,
-            is_script_json: false,
-            span: SourceSpan::default(),
-        };
-        let mut ops = Vec::new();
-        builder
-            .lower_node(&node, &mut ops)
-            .expect("lower style node");
-
-        let template = CompiledTemplate {
-            hash: blake3_hash(b"unit-test-style"),
-            frontmatter: None,
-            props_slot: 0,
-            uses_props_map: false,
-            local_count: builder.next_slot,
-            prop_schema,
-            slot_schema,
-            ops: ops.clone(),
-            estimated_size: 128,
-            imports: Vec::new(),
-        };
-        let html = render_to_string(&template, props, &RenderContext::new()).expect("render");
-        (ops, html)
-    }
-
-    #[test]
-    fn placeholder_scoping_preserves_dynamic_selectors_media_and_avoids_collisions() {
-        let parts = vec![
-            RawTextPart::Static(".card-".to_owned()),
-            RawTextPart::Expr {
-                expr: "variant".to_owned(),
-                span: SourceSpan::default(),
-            },
-            RawTextPart::Static(" { color: red; } @media (min-width: ".to_owned()),
-            RawTextPart::Expr {
-                expr: "bp".to_owned(),
-                span: SourceSpan::default(),
-            },
-            RawTextPart::Static(") { .item { color: ".to_owned()),
-            RawTextPart::Expr {
-                expr: "accent".to_owned(),
-                span: SourceSpan::default(),
-            },
-            RawTextPart::Static("; } } .__cordis_expr_0__ { opacity: 1; }".to_owned()),
-        ];
-
-        let mut props = HashMap::new();
-        props.insert("variant".to_owned(), TemplateValue::from("primary"));
-        props.insert("bp".to_owned(), TemplateValue::from("640px"));
-        props.insert("accent".to_owned(), TemplateValue::from("teal"));
-
-        let scope = "data-cordis-cid-abcdef01";
-        let (ops, html) = compile_and_render_style_parts(
-            parts,
-            Some(scope),
-            &["variant", "bp", "accent"],
-            &props,
-        );
-
-        assert!(matches!(
-            ops.as_slice(),
-            [IrOp::StyleBlock { dedup_id: None, .. }]
-        ));
-        assert_eq!(
-            html,
-            format!(
-                "<style>.card-primary:where([{scope}]) {{ color: red; }} @media (min-width: 640px) {{ .item:where([{scope}]) {{ color: teal; }} }} .__cordis_expr_0__:where([{scope}]) {{ opacity: 1; }}</style>"
-            )
-        );
-    }
-
-    #[test]
-    fn boundary_split_style_closing_tags_are_escaped_while_valid_lt_is_preserved() {
-        // 1. Static `<` followed by dynamic `/style><script>alert(1)</script>`
-        let mut props = HashMap::new();
-        props.insert(
-            "payload".to_owned(),
-            TemplateValue::from("/style><script>alert(1)</script>"),
-        );
-        let (_, html1) = compile_and_render_style_parts(
-            vec![
-                RawTextPart::Static("p { content: \"<\"; }<".to_owned()),
-                RawTextPart::Expr {
-                    expr: "payload".to_owned(),
-                    span: SourceSpan::default(),
-                },
-            ],
-            Some("data-cordis-cid-11223344"),
-            &["payload"],
-            &props,
-        );
-        assert!(
-            html1.contains(r"<\/style><script>alert(1)<\/script></style>"),
-            "unexpected html1: {html1}"
-        );
-        assert_eq!(html1.matches("</style>").count(), 1);
-
-        // 2. Adjacent dynamic `<` + empty `""` + dynamic `/style><script>alert(2)</script>`
-        let mut props2 = HashMap::new();
-        props2.insert("a".to_owned(), TemplateValue::from("<"));
-        props2.insert("empty".to_owned(), TemplateValue::from(""));
-        props2.insert(
-            "b".to_owned(),
-            TemplateValue::from("/style><script>alert(2)</script>"),
-        );
-        let (_, html2) = compile_and_render_style_parts(
-            vec![
-                RawTextPart::Expr {
-                    expr: "a".to_owned(),
-                    span: SourceSpan::default(),
-                },
-                RawTextPart::Expr {
-                    expr: "empty".to_owned(),
-                    span: SourceSpan::default(),
-                },
-                RawTextPart::Expr {
-                    expr: "b".to_owned(),
-                    span: SourceSpan::default(),
-                },
-            ],
-            None,
-            &["a", "empty", "b"],
-            &props2,
-        );
-        assert_eq!(html2, r"<style><\/style><script>alert(2)<\/script></style>");
-
-        // 3. Dynamic `<` followed by static `/style>`
-        let mut props3 = HashMap::new();
-        props3.insert("a".to_owned(), TemplateValue::from("body{} <"));
-        let (_, html3) = compile_and_render_style_parts(
-            vec![
-                RawTextPart::Expr {
-                    expr: "a".to_owned(),
-                    span: SourceSpan::default(),
-                },
-                RawTextPart::Static("/style>".to_owned()),
-            ],
-            None,
-            &["a"],
-            &props3,
-        );
-        assert_eq!(html3, r"<style>body{} <\/style></style>");
-
-        // 4. Valid CSS `@media (width < 600px)` across static/dynamic boundary is preserved
-        let mut props4 = HashMap::new();
-        props4.insert("bp".to_owned(), TemplateValue::from(" 600px"));
-        let (_, html4) = compile_and_render_style_parts(
-            vec![
-                RawTextPart::Static("@media (width <".to_owned()),
-                RawTextPart::Expr {
-                    expr: "bp".to_owned(),
-                    span: SourceSpan::default(),
-                },
-                RawTextPart::Static(") { p { color: red; } }".to_owned()),
-            ],
-            Some("data-cordis-cid-55667788"),
-            &["bp"],
-            &props4,
-        );
-        assert_eq!(
-            html4,
-            "<style>@media (width < 600px) { p:where([data-cordis-cid-55667788]) { color: red; } }</style>"
-        );
     }
 }
