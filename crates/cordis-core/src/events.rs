@@ -364,6 +364,198 @@ impl CascadeOptions {
     }
 }
 
+#[inline]
+fn invoke_catching<T, F>(kind: &str, event_name: &str, f: F) -> Result<T, CoreError>
+where
+    F: FnOnce() -> Result<T, CoreError>,
+{
+    match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(panic_payload) => Err(CoreError::from_panic(
+            panic_payload,
+            &format!("{kind} event {event_name:?}"),
+        )),
+    }
+}
+
+#[inline]
+async fn invoke_async_catching<T, F>(kind: &str, event_name: &str, f: F) -> Result<T, CoreError>
+where
+    F: FnOnce() -> BoxFuture<'static, Result<T, CoreError>>,
+{
+    match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
+            Ok(res) => res,
+            Err(panic_payload) => Err(CoreError::from_panic(
+                panic_payload,
+                &format!("{kind} event {event_name:?}"),
+            )),
+        },
+        Err(panic_payload) => Err(CoreError::from_panic(
+            panic_payload,
+            &format!("{kind} event {event_name:?}"),
+        )),
+    }
+}
+
+#[inline]
+fn poll_async_slot<O>(
+    fut: &mut BoxFuture<'static, Result<O, CoreError>>,
+    cx: &mut std::task::Context<'_>,
+    event_name: &str,
+) -> std::task::Poll<Result<(), CoreError>> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+        Ok(std::task::Poll::Ready(res)) => std::task::Poll::Ready(res.map(|_| ())),
+        Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+        Err(panic_payload) => std::task::Poll::Ready(Err(CoreError::from_panic(
+            panic_payload,
+            &format!("async listener for event {event_name:?}"),
+        ))),
+    }
+}
+
+#[inline]
+fn poll_sync_slot<F, A, O>(
+    cb: &mut Option<F>,
+    arg: &mut Option<A>,
+    kind: &str,
+    event_name: &str,
+    invoke: impl FnOnce(F, A) -> Result<O, CoreError>,
+) -> std::task::Poll<Result<(), CoreError>> {
+    let (Some(cb), Some(arg)) = (cb.take(), arg.take()) else {
+        return std::task::Poll::Ready(Ok(()));
+    };
+    std::task::Poll::Ready(invoke_catching(kind, event_name, || invoke(cb, arg)).map(|_| ()))
+}
+
+#[inline]
+fn record_listener_result<T>(errors: &mut Vec<String>, res: Result<T, CoreError>, skip_once: bool) {
+    if let Err(err) = res
+        && (!skip_once || !is_once_skip(&err))
+    {
+        errors.push(err.to_string());
+    }
+}
+
+#[inline]
+fn record_counted_listener_result<T>(
+    matched: &mut usize,
+    errors: &mut Vec<String>,
+    res: Result<T, CoreError>,
+) {
+    match res {
+        Ok(_) => {
+            *matched += 1;
+        }
+        Err(err) => {
+            if !is_once_skip(&err) {
+                *matched += 1;
+                errors.push(err.to_string());
+            }
+        }
+    }
+}
+
+#[inline]
+fn push_async_slot<O, S>(
+    futs: &mut Vec<S>,
+    errors: &mut Vec<String>,
+    event_name: &str,
+    build_fut: impl FnOnce() -> BoxFuture<'static, Result<O, CoreError>>,
+    wrap: impl FnOnce(BoxFuture<'static, Result<O, CoreError>>) -> S,
+) {
+    match std::panic::catch_unwind(AssertUnwindSafe(build_fut)) {
+        Ok(fut) => futs.push(wrap(fut)),
+        Err(panic_payload) => {
+            let err = CoreError::from_panic(
+                panic_payload,
+                &format!("async listener for event {event_name:?}"),
+            );
+            errors.push(err.to_string());
+        }
+    }
+}
+
+#[inline]
+fn collect_join_errors(errors: &mut Vec<String>, results: Vec<Result<(), CoreError>>) {
+    errors.extend(results.into_iter().filter_map(|r| match r {
+        Err(err) if !is_once_skip(&err) => Some(err.to_string()),
+        _ => None,
+    }));
+}
+
+#[inline]
+fn finish_aggregate(event_name: &str, errors: Vec<String>) -> Result<(), AggregateError> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(AggregateError::new(event_name, errors))
+    }
+}
+
+#[inline]
+fn downcast_event_output<T: 'static>(
+    boxed: Box<dyn Any + Send + Sync>,
+    event_name: &'static str,
+    label: &'static str,
+) -> Result<T, CoreError> {
+    boxed
+        .downcast::<T>()
+        .map(|b| *b)
+        .map_err(|_| event_type_mismatch::<T>(event_name, label))
+}
+
+#[inline]
+fn wrap_async_cascade_next<O: Send + Sync + 'static>(
+    event_name: &'static str,
+    next: AsyncCascadeNext,
+) -> Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync> {
+    Arc::new(move || {
+        let fut = next();
+        Box::pin(async move {
+            let boxed = fut.await?;
+            downcast_event_output::<O>(boxed, event_name, "cascade output")
+        })
+    })
+}
+
+#[inline]
+fn claim_once_guard(called: &AtomicBool, holder: &Mutex<Option<Disposable>>) -> bool {
+    if called.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    if let Some(d) = lock(holder).take() {
+        let _ = d.dispose_sync();
+    }
+    true
+}
+
+#[inline]
+fn finalize_once_disposable(
+    called: &AtomicBool,
+    holder: &Mutex<Option<Disposable>>,
+    dispose: Disposable,
+) -> Disposable {
+    if called.load(Ordering::SeqCst) {
+        let _ = dispose.dispose_sync();
+    } else {
+        *lock(holder) = Some(dispose.clone());
+    }
+    dispose
+}
+
+#[inline]
+fn matching_hooks<'a>(
+    snap: &'a HookSnapshot,
+    source: Option<&'a Context>,
+    filter: Option<&'a dyn Fn(&Context) -> bool>,
+) -> impl Iterator<Item = &'a Arc<HookEntry>> + 'a {
+    let source_filter = source.and_then(|ctx| ctx.filter_predicate());
+    snap.entries
+        .iter()
+        .filter(move |hook| hook_matches(hook, source_filter, filter))
+}
+
 enum AsyncDispatchSlot<P, O> {
     Async {
         fut: BoxFuture<'static, Result<O, CoreError>>,
@@ -386,33 +578,14 @@ impl<P, O> std::future::Future for AsyncDispatchSlot<P, O> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         match self.get_mut() {
-            Self::Async { fut, event_name } => {
-                match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
-                    Ok(std::task::Poll::Ready(res)) => std::task::Poll::Ready(res.map(|_| ())),
-                    Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
-                    Err(panic_payload) => std::task::Poll::Ready(Err(CoreError::from_panic(
-                        panic_payload,
-                        &format!("async listener for event {:?}", *event_name),
-                    ))),
-                }
-            }
+            Self::Async { fut, event_name } => poll_async_slot(fut, cx, event_name),
             Self::Sync {
                 cb,
                 payload,
                 event_name,
-            } => {
-                let (Some(cb), Some(payload)) = (cb.take(), payload.take()) else {
-                    return std::task::Poll::Ready(Ok(()));
-                };
-                let res = match std::panic::catch_unwind(AssertUnwindSafe(|| cb(&*payload))) {
-                    Ok(res) => res.map(|_| ()),
-                    Err(panic_payload) => Err(CoreError::from_panic(
-                        panic_payload,
-                        &format!("sync listener for event {:?}", *event_name),
-                    )),
-                };
-                std::task::Poll::Ready(res)
-            }
+            } => poll_sync_slot(cb, payload, "sync listener for", event_name, |cb, p| {
+                cb(&*p)
+            }),
         }
     }
 }
@@ -444,50 +617,19 @@ impl std::future::Future for ErasedAsyncDispatchSlot<'_> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         match self.get_mut() {
-            Self::Async { fut, event_name } => {
-                match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
-                    Ok(std::task::Poll::Ready(res)) => std::task::Poll::Ready(res.map(|_| ())),
-                    Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
-                    Err(panic_payload) => std::task::Poll::Ready(Err(CoreError::from_panic(
-                        panic_payload,
-                        &format!("async listener for event {:?}", *event_name),
-                    ))),
-                }
-            }
+            Self::Async { fut, event_name } => poll_async_slot(fut, cx, event_name),
             Self::Sync {
                 cb,
                 payload,
                 event_name,
-            } => {
-                let (Some(cb), Some(payload)) = (cb.take(), payload.take()) else {
-                    return std::task::Poll::Ready(Ok(()));
-                };
-                let res = match std::panic::catch_unwind(AssertUnwindSafe(|| cb(&*payload))) {
-                    Ok(res) => res.map(|_| ()),
-                    Err(panic_payload) => Err(CoreError::from_panic(
-                        panic_payload,
-                        &format!("sync listener for event {:?}", *event_name),
-                    )),
-                };
-                std::task::Poll::Ready(res)
-            }
+            } => poll_sync_slot(cb, payload, "sync listener for", event_name, |cb, p| {
+                cb(&*p)
+            }),
             Self::Raw {
                 cb,
                 bytes,
                 event_name,
-            } => {
-                let (Some(cb), Some(bytes)) = (cb.take(), bytes.take()) else {
-                    return std::task::Poll::Ready(Ok(()));
-                };
-                let res = match std::panic::catch_unwind(AssertUnwindSafe(|| cb(bytes))) {
-                    Ok(res) => res,
-                    Err(panic_payload) => Err(CoreError::from_panic(
-                        panic_payload,
-                        &format!("raw listener for event {:?}", *event_name),
-                    )),
-                };
-                std::task::Poll::Ready(res)
-            }
+            } => poll_sync_slot(cb, bytes, "raw listener for", event_name, |cb, b| cb(b)),
         }
     }
 }
@@ -1058,25 +1200,39 @@ impl EventEmitterInner {
     }
 
     #[inline]
-    fn snapshot_typed_sync<E: EventKey>(&self) -> Option<TypedSyncSnapshotLookup<E>> {
+    fn snapshot_typed_cached<T, FRead, FBuild>(
+        &self,
+        event_name: &'static str,
+        key: (TypeId, TypeId),
+        read_cache: FRead,
+        build_cache: FBuild,
+    ) -> Option<Result<Arc<T>, HookSnapshot>>
+    where
+        T: Any + Send + Sync + 'static,
+        FRead: FnOnce(
+            &HookBucket,
+        ) -> (
+            &Option<((TypeId, TypeId), Arc<dyn Any + Send + Sync>)>,
+            &HashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
+        ),
+        FBuild: FnOnce(&mut HookBucket) -> Option<Arc<T>>,
+    {
         if self.total_hooks.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let key = (TypeId::of::<E::Payload>(), TypeId::of::<E::Output>());
         {
             let hooks = read(&self.hooks);
-            let bucket = hooks.get(E::NAME)?;
-            if let Some((cached_key, cached)) = &bucket.typed_sync_fast
+            let bucket = hooks.get(event_name)?;
+            let (fast, map) = read_cache(bucket);
+            if let Some((cached_key, cached)) = fast
                 && *cached_key == key
-                && let Ok(typed) =
-                    Arc::clone(cached).downcast::<TypedSyncSnapshot<E::Payload, E::Output>>()
+                && let Ok(typed) = Arc::clone(cached).downcast::<T>()
             {
                 return Some(Ok(typed));
             }
-            if !bucket.typed_sync_snapshots.is_empty()
-                && let Some(cached) = bucket.typed_sync_snapshots.get(&key)
-                && let Ok(typed) =
-                    Arc::clone(cached).downcast::<TypedSyncSnapshot<E::Payload, E::Output>>()
+            if !map.is_empty()
+                && let Some(cached) = map.get(&key)
+                && let Ok(typed) = Arc::clone(cached).downcast::<T>()
             {
                 return Some(Ok(typed));
             }
@@ -1087,48 +1243,33 @@ impl EventEmitterInner {
             }
         }
         let mut hooks = write(&self.hooks);
-        let bucket = hooks.get_mut(E::NAME)?;
-        if let Some(typed) = bucket.try_get_or_build_typed_sync::<E::Payload, E::Output>() {
+        let bucket = hooks.get_mut(event_name)?;
+        if let Some(typed) = build_cache(bucket) {
             return Some(Ok(typed));
         }
         Some(Err(bucket.get_or_build_snapshot()))
     }
 
     #[inline]
-    fn snapshot_typed_async<E: EventKey>(&self) -> Option<TypedAsyncSnapshotLookup<E>> {
-        if self.total_hooks.load(Ordering::Acquire) == 0 {
-            return None;
-        }
+    fn snapshot_typed_sync<E: EventKey>(&self) -> Option<TypedSyncSnapshotLookup<E>> {
         let key = (TypeId::of::<E::Payload>(), TypeId::of::<E::Output>());
-        {
-            let hooks = read(&self.hooks);
-            let bucket = hooks.get(E::NAME)?;
-            if let Some((cached_key, cached)) = &bucket.typed_async_fast
-                && *cached_key == key
-                && let Ok(typed) =
-                    Arc::clone(cached).downcast::<TypedAsyncSnapshot<E::Payload, E::Output>>()
-            {
-                return Some(Ok(typed));
-            }
-            if !bucket.typed_async_snapshots.is_empty()
-                && let Some(cached) = bucket.typed_async_snapshots.get(&key)
-                && let Ok(typed) =
-                    Arc::clone(cached).downcast::<TypedAsyncSnapshot<E::Payload, E::Output>>()
-            {
-                return Some(Ok(typed));
-            }
-            if bucket.raw_count > 0
-                && let Some(snap) = &bucket.snapshot
-            {
-                return Some(Err(snap.clone()));
-            }
-        }
-        let mut hooks = write(&self.hooks);
-        let bucket = hooks.get_mut(E::NAME)?;
-        if let Some(typed) = bucket.try_get_or_build_typed_async::<E::Payload, E::Output>() {
-            return Some(Ok(typed));
-        }
-        Some(Err(bucket.get_or_build_snapshot()))
+        self.snapshot_typed_cached(
+            E::NAME,
+            key,
+            |b| (&b.typed_sync_fast, &b.typed_sync_snapshots),
+            |b| b.try_get_or_build_typed_sync::<E::Payload, E::Output>(),
+        )
+    }
+
+    #[inline]
+    fn snapshot_typed_async<E: EventKey>(&self) -> Option<TypedAsyncSnapshotLookup<E>> {
+        let key = (TypeId::of::<E::Payload>(), TypeId::of::<E::Output>());
+        self.snapshot_typed_cached(
+            E::NAME,
+            key,
+            |b| (&b.typed_async_fast, &b.typed_async_snapshots),
+            |b| b.try_get_or_build_typed_async::<E::Payload, E::Output>(),
+        )
     }
 
     fn unregister(&self, name: &str, hook: &Arc<HookEntry>) {
@@ -1200,6 +1341,40 @@ impl EventEmitterInner {
     }
 
     #[inline]
+    fn encode_raw_or_record<P: Any>(
+        &self,
+        event_name: &str,
+        snap: &HookSnapshot,
+        payload: &P,
+        errors: &mut Vec<String>,
+    ) -> Option<Arc<[u8]>> {
+        match self.encode_for_raw(event_name, snap, payload) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                errors.push(err.to_string());
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn decode_typed_or_record(
+        &self,
+        event_name: &str,
+        snap: &HookSnapshot,
+        payload: &[u8],
+        errors: &mut Vec<String>,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        match self.decode_for_typed(event_name, snap, payload) {
+            Ok(val) => val,
+            Err(err) => {
+                errors.push(err.to_string());
+                None
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn emit_sync_filtered_with_count<E: EventKey<Mode = SyncMode>>(
         &self,
         source: Option<&Context>,
@@ -1221,80 +1396,33 @@ impl EventEmitterInner {
                     if !hook_matches(&entry.hook, source_filter, filter) {
                         continue;
                     }
-                    let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        (entry.callback)(payload)
-                    })) {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("sync listener for event {:?}", E::NAME),
-                        )),
-                    };
-                    match res {
-                        Ok(_) => {
-                            matched += 1;
-                        }
-                        Err(err) => {
-                            if !is_once_skip(&err) {
-                                matched += 1;
-                                errors.push(err.to_string());
-                            }
-                        }
-                    }
+                    let res =
+                        invoke_catching("sync listener for", E::NAME, || (entry.callback)(payload));
+                    record_counted_listener_result(&mut matched, &mut errors, res);
                 }
             }
             Err(snap) => {
-                let raw_bytes = match self.encode_for_raw(E::NAME, &snap, payload) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        errors.push(err.to_string());
-                        None
-                    }
-                };
+                let raw_bytes = self.encode_raw_or_record(E::NAME, &snap, payload, &mut errors);
                 for hook in snap.entries.iter() {
                     if !hook_matches(hook, source_filter, filter) {
                         continue;
                     }
                     match &hook.callback {
                         HookCallback::Sync(cb) => {
-                            let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            let res = invoke_catching("sync listener for", E::NAME, || {
                                 (cb.erased)(payload)
-                            })) {
-                                Ok(res) => res,
-                                Err(panic_payload) => Err(CoreError::from_panic(
-                                    panic_payload,
-                                    &format!("sync listener for event {:?}", E::NAME),
-                                )),
-                            };
-                            match res {
-                                Ok(_) => {
-                                    matched += 1;
-                                }
-                                Err(err) => {
-                                    if !is_once_skip(&err) {
-                                        matched += 1;
-                                        errors.push(err.to_string());
-                                    }
-                                }
-                            }
+                            });
+                            record_counted_listener_result(&mut matched, &mut errors, res);
                         }
                         HookCallback::Raw(cb) => {
                             let Some(bytes) = raw_bytes.as_ref() else {
                                 continue;
                             };
-                            let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            let res = invoke_catching("raw listener for", E::NAME, || {
                                 cb(Arc::clone(bytes))
-                            })) {
-                                Ok(res) => res,
-                                Err(panic_payload) => Err(CoreError::from_panic(
-                                    panic_payload,
-                                    &format!("raw listener for event {:?}", E::NAME),
-                                )),
-                            };
+                            });
                             matched += 1;
-                            if let Err(err) = res {
-                                errors.push(err.to_string());
-                            }
+                            record_listener_result(&mut errors, res, false);
                         }
                         other => {
                             errors.push(incompatible_listener_message(E::NAME, "sync", other));
@@ -1303,12 +1431,7 @@ impl EventEmitterInner {
                 }
             }
         }
-        let result = if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(AggregateError::new(E::NAME, errors))
-        };
-        (matched, result)
+        (matched, finish_aggregate(E::NAME, errors))
     }
 }
 
@@ -1445,23 +1568,15 @@ impl EventEmitter {
 
         let dispose = self.on::<E, _>(
             move |payload| {
-                if called_clone.swap(true, Ordering::SeqCst) {
+                if !claim_once_guard(&called_clone, &holder_clone) {
                     return Err(CoreError::custom("__cordis_once_skip__"));
-                }
-                if let Some(d) = lock(&holder_clone).take() {
-                    let _ = d.dispose_sync();
                 }
                 listener(payload)
             },
             options,
         )?;
 
-        if called.load(Ordering::SeqCst) {
-            let _ = dispose.dispose_sync();
-        } else {
-            *lock(&holder) = Some(dispose.clone());
-        }
-        Ok(dispose)
+        Ok(finalize_once_disposable(&called, &holder, dispose))
     }
 
     /// Registers a one-shot asynchronous typed event listener for an [`AsyncMode`] event.
@@ -1485,23 +1600,15 @@ impl EventEmitter {
 
         let dispose = self.on_async::<E, _>(
             move |payload| {
-                if called_clone.swap(true, Ordering::SeqCst) {
+                if !claim_once_guard(&called_clone, &holder_clone) {
                     return Box::pin(async { Err(CoreError::custom("__cordis_once_skip__")) });
-                }
-                if let Some(d) = lock(&holder_clone).take() {
-                    let _ = d.dispose_sync();
                 }
                 listener(payload)
             },
             options,
         )?;
 
-        if called.load(Ordering::SeqCst) {
-            let _ = dispose.dispose_sync();
-        } else {
-            *lock(&holder) = Some(dispose.clone());
-        }
-        Ok(dispose)
+        Ok(finalize_once_disposable(&called, &holder, dispose))
     }
 
     /// Registers a synchronous cascade middleware listener for a [`CascadeMode`] event `E`.
@@ -1525,11 +1632,7 @@ impl EventEmitter {
                 .downcast_ref::<E::Payload>()
                 .ok_or_else(|| event_type_mismatch::<E::Payload>(E::NAME, "payload"))?;
             let mut typed_next = || -> Result<E::Output, CoreError> {
-                let boxed = next()?;
-                boxed
-                    .downcast::<E::Output>()
-                    .map(|b| *b)
-                    .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
+                downcast_event_output::<E::Output>(next()?, E::NAME, "cascade output")
             };
             let out = listener(typed, &mut typed_next)?;
             Ok(Box::new(out))
@@ -1563,11 +1666,7 @@ impl EventEmitter {
                 .downcast_ref::<E::Payload>()
                 .ok_or_else(|| event_type_mismatch::<E::Payload>(E::NAME, "payload"))?;
             let mut typed_next = || -> Result<E::Output, CoreError> {
-                let boxed = next()?;
-                boxed
-                    .downcast::<E::Output>()
-                    .map(|b| *b)
-                    .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
+                downcast_event_output::<E::Output>(next()?, E::NAME, "cascade output")
             };
             let out = listener(typed, signal, &mut typed_next)?;
             Ok(Box::new(out))
@@ -1597,31 +1696,13 @@ impl EventEmitter {
             + 'static,
     {
         let cb: AsyncCascadeCallback = Arc::new(move |payload, next| {
-            let typed = match payload.downcast::<E::Payload>() {
-                Ok(v) => v,
-                Err(_) => {
-                    return Box::pin(async {
-                        Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
-                    });
-                }
+            let Ok(typed) = payload.downcast::<E::Payload>() else {
+                return Box::pin(async {
+                    Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
+                });
             };
-            let typed_next: Arc<
-                dyn Fn() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync,
-            > = Arc::new(move || {
-                let fut = next();
-                Box::pin(async move {
-                    let boxed = fut.await?;
-                    boxed
-                        .downcast::<E::Output>()
-                        .map(|b| *b)
-                        .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
-                })
-            });
-            let fut = listener(typed, typed_next);
-            Box::pin(async move {
-                let out = fut.await?;
-                Ok(Box::new(out) as Box<dyn Any + Send + Sync>)
-            })
+            let fut = listener(typed, wrap_async_cascade_next::<E::Output>(E::NAME, next));
+            Box::pin(async move { Ok(Box::new(fut.await?) as Box<dyn Any + Send + Sync>) })
         });
         self.inner
             .register_entry(&self.ctx, E::NAME, options, HookCallback::CascadeAsync(cb))
@@ -1649,31 +1730,17 @@ impl EventEmitter {
             + 'static,
     {
         let cb: AsyncCascadeSignalCallback = Arc::new(move |payload, signal, next| {
-            let typed = match payload.downcast::<E::Payload>() {
-                Ok(v) => v,
-                Err(_) => {
-                    return Box::pin(async {
-                        Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
-                    });
-                }
+            let Ok(typed) = payload.downcast::<E::Payload>() else {
+                return Box::pin(async {
+                    Err(event_type_mismatch::<E::Payload>(E::NAME, "payload"))
+                });
             };
-            let typed_next: Arc<
-                dyn Fn() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync,
-            > = Arc::new(move || {
-                let fut = next();
-                Box::pin(async move {
-                    let boxed = fut.await?;
-                    boxed
-                        .downcast::<E::Output>()
-                        .map(|b| *b)
-                        .map_err(|_| event_type_mismatch::<E::Output>(E::NAME, "cascade output"))
-                })
-            });
-            let fut = listener(typed, signal, typed_next);
-            Box::pin(async move {
-                let out = fut.await?;
-                Ok(Box::new(out) as Box<dyn Any + Send + Sync>)
-            })
+            let fut = listener(
+                typed,
+                signal,
+                wrap_async_cascade_next::<E::Output>(E::NAME, next),
+            );
+            Box::pin(async move { Ok(Box::new(fut.await?) as Box<dyn Any + Send + Sync>) })
         });
         self.inner.register_entry(
             &self.ctx,
@@ -1859,20 +1926,9 @@ impl EventEmitter {
                     match &entry.callback {
                         TypedAsyncItem::Sync(cb) => {
                             if futs.is_empty() {
-                                let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                    cb(&*payload)
-                                })) {
-                                    Ok(res) => res.map(|_| ()),
-                                    Err(panic_payload) => Err(CoreError::from_panic(
-                                        panic_payload,
-                                        &format!("sync listener for event {:?}", E::NAME),
-                                    )),
-                                };
-                                if let Err(err) = res
-                                    && !is_once_skip(&err)
-                                {
-                                    errors.push(err.to_string());
-                                }
+                                let res =
+                                    invoke_catching("sync listener for", E::NAME, || cb(&*payload));
+                                record_listener_result(&mut errors, res, true);
                             } else {
                                 futs.push(AsyncDispatchSlot::Sync {
                                     cb: Some(Arc::clone(cb)),
@@ -1882,43 +1938,28 @@ impl EventEmitter {
                             }
                         }
                         TypedAsyncItem::Async(cb) => {
-                            match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                cb(Arc::clone(&payload))
-                            })) {
-                                Ok(fut) => {
-                                    futs.push(AsyncDispatchSlot::Async {
-                                        fut,
-                                        event_name: E::NAME,
-                                    });
-                                }
-                                Err(panic_payload) => {
-                                    let err = CoreError::from_panic(
-                                        panic_payload,
-                                        &format!("async listener for event {:?}", E::NAME),
-                                    );
-                                    errors.push(err.to_string());
-                                }
-                            }
+                            push_async_slot(
+                                &mut futs,
+                                &mut errors,
+                                E::NAME,
+                                || cb(Arc::clone(&payload)),
+                                |fut| AsyncDispatchSlot::Async {
+                                    fut,
+                                    event_name: E::NAME,
+                                },
+                            );
                         }
                     }
                 }
                 if !futs.is_empty() {
-                    let results = join_all(futs).await;
-                    errors.extend(results.into_iter().filter_map(|r| match r {
-                        Err(err) if !is_once_skip(&err) => Some(err.to_string()),
-                        _ => None,
-                    }));
+                    collect_join_errors(&mut errors, join_all(futs).await);
                 }
             }
             Err(snap) => {
                 let mut futs: Vec<ErasedAsyncDispatchSlot<'_>> = Vec::new();
-                let raw_bytes = match self.inner.encode_for_raw(E::NAME, &snap, &*payload) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        errors.push(err.to_string());
-                        None
-                    }
-                };
+                let raw_bytes =
+                    self.inner
+                        .encode_raw_or_record(E::NAME, &snap, &*payload, &mut errors);
                 for hook in snap.entries.iter() {
                     if !hook_matches(hook, source_filter, filter) {
                         continue;
@@ -1926,20 +1967,10 @@ impl EventEmitter {
                     match &hook.callback {
                         HookCallback::Sync(cb) => {
                             if futs.is_empty() {
-                                let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                let res = invoke_catching("sync listener for", E::NAME, || {
                                     (cb.erased)(&*payload)
-                                })) {
-                                    Ok(res) => res.map(|_| ()),
-                                    Err(panic_payload) => Err(CoreError::from_panic(
-                                        panic_payload,
-                                        &format!("sync listener for event {:?}", E::NAME),
-                                    )),
-                                };
-                                if let Err(err) = res
-                                    && !is_once_skip(&err)
-                                {
-                                    errors.push(err.to_string());
-                                }
+                                });
+                                record_listener_result(&mut errors, res, true);
                             } else {
                                 let any_payload: Arc<dyn Any + Send + Sync> = payload.clone();
                                 futs.push(ErasedAsyncDispatchSlot::Sync {
@@ -1951,41 +1982,25 @@ impl EventEmitter {
                         }
                         HookCallback::Async(cb) => {
                             let any_payload: Arc<dyn Any + Send + Sync> = payload.clone();
-                            match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                (cb.erased)(any_payload)
-                            })) {
-                                Ok(fut) => {
-                                    futs.push(ErasedAsyncDispatchSlot::Async {
-                                        fut,
-                                        event_name: E::NAME,
-                                    });
-                                }
-                                Err(panic_payload) => {
-                                    let err = CoreError::from_panic(
-                                        panic_payload,
-                                        &format!("async listener for event {:?}", E::NAME),
-                                    );
-                                    errors.push(err.to_string());
-                                }
-                            }
+                            push_async_slot(
+                                &mut futs,
+                                &mut errors,
+                                E::NAME,
+                                || (cb.erased)(any_payload),
+                                |fut| ErasedAsyncDispatchSlot::Async {
+                                    fut,
+                                    event_name: E::NAME,
+                                },
+                            );
                         }
                         HookCallback::Raw(cb) => {
                             let Some(bytes) = raw_bytes.as_ref().map(Arc::clone) else {
                                 continue;
                             };
                             if futs.is_empty() {
-                                let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                    cb(bytes)
-                                })) {
-                                    Ok(res) => res,
-                                    Err(panic_payload) => Err(CoreError::from_panic(
-                                        panic_payload,
-                                        &format!("raw listener for event {:?}", E::NAME),
-                                    )),
-                                };
-                                if let Err(err) = res {
-                                    errors.push(err.to_string());
-                                }
+                                let res =
+                                    invoke_catching("raw listener for", E::NAME, || cb(bytes));
+                                record_listener_result(&mut errors, res, false);
                             } else {
                                 futs.push(ErasedAsyncDispatchSlot::Raw {
                                     cb: Some(Arc::clone(cb)),
@@ -2000,19 +2015,11 @@ impl EventEmitter {
                     }
                 }
                 if !futs.is_empty() {
-                    let results = join_all(futs).await;
-                    errors.extend(results.into_iter().filter_map(|r| match r {
-                        Err(err) if !is_once_skip(&err) => Some(err.to_string()),
-                        _ => None,
-                    }));
+                    collect_join_errors(&mut errors, join_all(futs).await);
                 }
             }
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(AggregateError::new(E::NAME, errors))
-        }
+        finish_aggregate(E::NAME, errors)
     }
 
     /// Dispatches an [`AsyncMode`] event sequentially in bucket order, awaiting each matching
@@ -2044,73 +2051,39 @@ impl EventEmitter {
         let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
             return Ok(());
         };
-        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut errors: Vec<String> = Vec::new();
-        let raw_bytes = match self.inner.encode_for_raw(E::NAME, &snap, &*payload) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                errors.push(err.to_string());
-                None
-            }
-        };
-        for hook in snap.entries.iter() {
-            if !hook_matches(hook, source_filter, filter) {
-                continue;
-            }
+        let raw_bytes = self
+            .inner
+            .encode_raw_or_record(E::NAME, &snap, &*payload, &mut errors);
+        let filter_ref = filter.map(|f| f as &dyn Fn(&Context) -> bool);
+        for hook in matching_hooks(&snap, source, filter_ref) {
             let res: Result<(), CoreError> = match &hook.callback {
                 HookCallback::Sync(cb) => {
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| (cb.erased)(&*payload))) {
-                        Ok(res) => res.map(|_| ()),
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("sync listener for event {:?}", E::NAME),
-                        )),
-                    }
+                    invoke_catching("sync listener for", E::NAME, || (cb.erased)(&*payload))
+                        .map(|_| ())
                 }
                 HookCallback::Async(cb) => {
                     let any_payload: Arc<dyn Any + Send + Sync> = payload.clone();
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| (cb.erased)(any_payload))) {
-                        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                            Ok(res) => res.map(|_| ()),
-                            Err(panic_payload) => Err(CoreError::from_panic(
-                                panic_payload,
-                                &format!("async listener for event {:?}", E::NAME),
-                            )),
-                        },
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("async listener for event {:?}", E::NAME),
-                        )),
-                    }
+                    invoke_async_catching("async listener for", E::NAME, || {
+                        (cb.erased)(any_payload)
+                    })
+                    .await
+                    .map(|_| ())
                 }
                 HookCallback::Raw(cb) => {
                     let Some(bytes) = raw_bytes.as_ref() else {
                         continue;
                     };
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| cb(Arc::clone(bytes)))) {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("raw listener for event {:?}", E::NAME),
-                        )),
-                    }
+                    invoke_catching("raw listener for", E::NAME, || cb(Arc::clone(bytes)))
                 }
                 other => {
                     errors.push(incompatible_listener_message(E::NAME, "serial", other));
                     continue;
                 }
             };
-            if let Err(err) = res
-                && !is_once_skip(&err)
-            {
-                errors.push(err.to_string());
-            }
+            record_listener_result(&mut errors, res, true);
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(AggregateError::new(E::NAME, errors))
-        }
+        finish_aggregate(E::NAME, errors)
     }
 
     /// Dispatches a raw `postcard` payload synchronously to matching [`EventEmitter::on_raw`]
@@ -2131,54 +2104,27 @@ impl EventEmitter {
         let Some(snap) = self.inner.snapshot_hooks(name) else {
             return Ok(());
         };
-        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut errors: Vec<String> = Vec::new();
-        let typed_payload = match self.inner.decode_for_typed(name, &snap, &payload) {
-            Ok(val) => val,
-            Err(err) => {
-                errors.push(err.to_string());
-                None
-            }
-        };
-        for hook in snap.entries.iter() {
-            if !hook_matches(hook, source_filter, filter) {
-                continue;
-            }
+        let typed_payload = self
+            .inner
+            .decode_typed_or_record(name, &snap, &payload, &mut errors);
+        for hook in matching_hooks(&snap, source, filter) {
             let res: Result<(), CoreError> = match &hook.callback {
                 HookCallback::Raw(cb) => {
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| cb(Arc::clone(&payload)))) {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("raw listener for event {name:?}"),
-                        )),
-                    }
+                    invoke_catching("raw listener for", name, || cb(Arc::clone(&payload)))
                 }
                 HookCallback::Sync(cb) => {
                     let Some(typed) = typed_payload.as_ref() else {
                         continue;
                     };
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| (cb.erased)(&**typed))) {
-                        Ok(res) => res.map(|_| ()),
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("sync listener for raw event {name:?}"),
-                        )),
-                    }
+                    invoke_catching("sync listener for raw", name, || (cb.erased)(&**typed))
+                        .map(|_| ())
                 }
                 _ => continue,
             };
-            if let Err(err) = res
-                && !is_once_skip(&err)
-            {
-                errors.push(err.to_string());
-            }
+            record_listener_result(&mut errors, res, true);
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(AggregateError::new(name, errors))
-        }
+        finish_aggregate(name, errors)
     }
 
     /// Dispatches a raw `postcard` payload asynchronously to matching [`EventEmitter::on_raw`]
@@ -2204,37 +2150,19 @@ impl EventEmitter {
         let Some(snap) = self.inner.snapshot_hooks(name) else {
             return Ok(());
         };
-        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut errors: Vec<String> = Vec::new();
-        let typed_payload = match self.inner.decode_for_typed(name, &snap, &payload) {
-            Ok(val) => val,
-            Err(err) => {
-                errors.push(err.to_string());
-                None
-            }
-        };
+        let typed_payload = self
+            .inner
+            .decode_typed_or_record(name, &snap, &payload, &mut errors);
         let mut futs: Vec<ErasedAsyncDispatchSlot<'_>> = Vec::new();
-        for hook in snap.entries.iter() {
-            if !hook_matches(hook, source_filter, filter) {
-                continue;
-            }
+        let filter_ref = filter.map(|f| f as &dyn Fn(&Context) -> bool);
+        for hook in matching_hooks(&snap, source, filter_ref) {
             match &hook.callback {
                 HookCallback::Raw(cb) => {
                     if futs.is_empty() {
-                        let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            cb(Arc::clone(&payload))
-                        })) {
-                            Ok(res) => res,
-                            Err(panic_payload) => Err(CoreError::from_panic(
-                                panic_payload,
-                                &format!("raw listener for event {name:?}"),
-                            )),
-                        };
-                        if let Err(err) = res
-                            && !is_once_skip(&err)
-                        {
-                            errors.push(err.to_string());
-                        }
+                        let res =
+                            invoke_catching("raw listener for", name, || cb(Arc::clone(&payload)));
+                        record_listener_result(&mut errors, res, true);
                     } else {
                         futs.push(ErasedAsyncDispatchSlot::Raw {
                             cb: Some(Arc::clone(cb)),
@@ -2248,20 +2176,9 @@ impl EventEmitter {
                         continue;
                     };
                     if futs.is_empty() {
-                        let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            (cb.erased)(&**typed)
-                        })) {
-                            Ok(res) => res.map(|_| ()),
-                            Err(panic_payload) => Err(CoreError::from_panic(
-                                panic_payload,
-                                &format!("sync listener for event {name:?}"),
-                            )),
-                        };
-                        if let Err(err) = res
-                            && !is_once_skip(&err)
-                        {
-                            errors.push(err.to_string());
-                        }
+                        let res =
+                            invoke_catching("sync listener for", name, || (cb.erased)(&**typed));
+                        record_listener_result(&mut errors, res, true);
                     } else {
                         futs.push(ErasedAsyncDispatchSlot::Sync {
                             cb: Some(Arc::clone(&cb.erased)),
@@ -2274,39 +2191,24 @@ impl EventEmitter {
                     let Some(typed) = typed_payload.as_ref() else {
                         continue;
                     };
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        (cb.erased)(Arc::clone(typed))
-                    })) {
-                        Ok(fut) => {
-                            futs.push(ErasedAsyncDispatchSlot::Async {
-                                fut,
-                                event_name: name,
-                            });
-                        }
-                        Err(panic_payload) => {
-                            let err = CoreError::from_panic(
-                                panic_payload,
-                                &format!("async listener for event {name:?}"),
-                            );
-                            errors.push(err.to_string());
-                        }
-                    }
+                    push_async_slot(
+                        &mut futs,
+                        &mut errors,
+                        name,
+                        || (cb.erased)(Arc::clone(typed)),
+                        |fut| ErasedAsyncDispatchSlot::Async {
+                            fut,
+                            event_name: name,
+                        },
+                    );
                 }
                 _ => {}
             }
         }
         if !futs.is_empty() {
-            let results = join_all(futs).await;
-            errors.extend(results.into_iter().filter_map(|r| match r {
-                Err(err) if !is_once_skip(&err) => Some(err.to_string()),
-                _ => None,
-            }));
+            collect_join_errors(&mut errors, join_all(futs).await);
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(AggregateError::new(name, errors))
-        }
+        finish_aggregate(name, errors)
     }
 }
 
@@ -2341,15 +2243,9 @@ impl EventEmitter {
                     if !hook_matches(&entry.hook, source_filter, filter) {
                         continue;
                     }
-                    let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let res = invoke_catching("sync bail listener for", E::NAME, || {
                         (entry.callback)(payload)
-                    })) {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("sync bail listener for event {:?}", E::NAME),
-                        )),
-                    };
+                    });
                     match res {
                         Ok(Some(val)) => return Ok(Some(val)),
                         Ok(None) => {}
@@ -2359,28 +2255,21 @@ impl EventEmitter {
                 }
             }
             Err(snap) => {
-                let hooks = snap.entries;
-                for hook in hooks.iter() {
+                for hook in snap.entries.iter() {
                     if !hook_matches(hook, source_filter, filter) {
                         continue;
                     }
                     match &hook.callback {
                         HookCallback::Sync(cb) => {
-                            let res = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            let res = invoke_catching("sync bail listener for", E::NAME, || {
                                 (cb.erased)(payload)
-                            })) {
-                                Ok(res) => res,
-                                Err(panic_payload) => Err(CoreError::from_panic(
-                                    panic_payload,
-                                    &format!("sync bail listener for event {:?}", E::NAME),
-                                )),
-                            };
+                            });
                             match res {
                                 Ok(boxed) => {
-                                    let out = boxed.downcast::<Option<R>>().map(|b| *b).map_err(
-                                        |_| {
-                                            event_type_mismatch::<Option<R>>(E::NAME, "bail output")
-                                        },
+                                    let out = downcast_event_output::<Option<R>>(
+                                        boxed,
+                                        E::NAME,
+                                        "bail output",
                                     )?;
                                     if out.is_some() {
                                         return Ok(out);
@@ -2428,37 +2317,18 @@ impl EventEmitter {
         let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
             return Ok(None);
         };
-        let hooks = snap.entries;
-        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
-        for hook in hooks.iter() {
-            if !hook_matches(hook, source_filter, filter) {
-                continue;
-            }
+        let filter_ref = filter.map(|f| f as &dyn Fn(&Context) -> bool);
+        for hook in matching_hooks(&snap, source, filter_ref) {
             let res = match &hook.callback {
                 HookCallback::Sync(cb) => {
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| (cb.erased)(&*payload))) {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("sync bail listener for event {:?}", E::NAME),
-                        )),
-                    }
+                    invoke_catching("sync bail listener for", E::NAME, || (cb.erased)(&*payload))
                 }
                 HookCallback::Async(cb) => {
                     let any_payload: Arc<dyn Any + Send + Sync> = payload.clone();
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| (cb.erased)(any_payload))) {
-                        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                            Ok(res) => res,
-                            Err(panic_payload) => Err(CoreError::from_panic(
-                                panic_payload,
-                                &format!("async bail listener for event {:?}", E::NAME),
-                            )),
-                        },
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("async bail listener for event {:?}", E::NAME),
-                        )),
-                    }
+                    invoke_async_catching("async bail listener for", E::NAME, || {
+                        (cb.erased)(any_payload)
+                    })
+                    .await
                 }
                 other => {
                     return Err(CoreError::custom(incompatible_listener_message(
@@ -2470,10 +2340,7 @@ impl EventEmitter {
             };
             match res {
                 Ok(boxed) => {
-                    let out = boxed
-                        .downcast::<Option<R>>()
-                        .map(|b| *b)
-                        .map_err(|_| event_type_mismatch::<Option<R>>(E::NAME, "bail output"))?;
+                    let out = downcast_event_output::<Option<R>>(boxed, E::NAME, "bail output")?;
                     if out.is_some() {
                         return Ok(out);
                     }
@@ -2507,23 +2374,11 @@ impl EventEmitter {
         let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
             return Ok(initial);
         };
-        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut current: Box<dyn Any + Send + Sync> = Box::new(initial);
-        for hook in snap.entries.iter() {
-            if !hook_matches(hook, source_filter, filter) {
-                continue;
-            }
+        for hook in matching_hooks(&snap, source, filter) {
             match &hook.callback {
                 HookCallback::Map(cb) => {
-                    current = match std::panic::catch_unwind(AssertUnwindSafe(|| cb(current))) {
-                        Ok(res) => res?,
-                        Err(panic_payload) => {
-                            return Err(CoreError::from_panic(
-                                panic_payload,
-                                &format!("waterfall mapper for event {:?}", E::NAME),
-                            ));
-                        }
-                    };
+                    current = invoke_catching("waterfall mapper for", E::NAME, || cb(current))?;
                 }
                 HookCallback::Raw(_) => continue,
                 other => {
@@ -2535,10 +2390,7 @@ impl EventEmitter {
                 }
             }
         }
-        current
-            .downcast::<E::Payload>()
-            .map(|b| *b)
-            .map_err(|_| event_type_mismatch::<E::Payload>(E::NAME, "waterfall output"))
+        downcast_event_output::<E::Payload>(current, E::NAME, "waterfall output")
     }
 
     /// Runs an asynchronous [`WaterfallMode`] transform pipeline, threading owned `E::Payload`
@@ -2562,42 +2414,18 @@ impl EventEmitter {
         let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
             return Ok(initial);
         };
-        let source_filter = source.and_then(|ctx| ctx.filter_predicate());
         let mut current: Box<dyn Any + Send + Sync> = Box::new(initial);
-        for hook in snap.entries.iter() {
-            if !hook_matches(hook, source_filter, filter) {
-                continue;
-            }
+        let filter_ref = filter.map(|f| f as &dyn Fn(&Context) -> bool);
+        for hook in matching_hooks(&snap, source, filter_ref) {
             match &hook.callback {
                 HookCallback::Map(cb) => {
-                    current = match std::panic::catch_unwind(AssertUnwindSafe(|| cb(current))) {
-                        Ok(res) => res?,
-                        Err(panic_payload) => {
-                            return Err(CoreError::from_panic(
-                                panic_payload,
-                                &format!("waterfall mapper for event {:?}", E::NAME),
-                            ));
-                        }
-                    };
+                    current = invoke_catching("waterfall mapper for", E::NAME, || cb(current))?;
                 }
                 HookCallback::MapAsync(cb) => {
-                    current = match std::panic::catch_unwind(AssertUnwindSafe(|| cb(current))) {
-                        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                            Ok(res) => res?,
-                            Err(panic_payload) => {
-                                return Err(CoreError::from_panic(
-                                    panic_payload,
-                                    &format!("async waterfall mapper for event {:?}", E::NAME),
-                                ));
-                            }
-                        },
-                        Err(panic_payload) => {
-                            return Err(CoreError::from_panic(
-                                panic_payload,
-                                &format!("async waterfall mapper for event {:?}", E::NAME),
-                            ));
-                        }
-                    };
+                    current = invoke_async_catching("async waterfall mapper for", E::NAME, || {
+                        cb(current)
+                    })
+                    .await?;
                 }
                 HookCallback::Raw(_) => continue,
                 other => {
@@ -2609,10 +2437,7 @@ impl EventEmitter {
                 }
             }
         }
-        current
-            .downcast::<E::Payload>()
-            .map(|b| *b)
-            .map_err(|_| event_type_mismatch::<E::Payload>(E::NAME, "waterfall output"))
+        downcast_event_output::<E::Payload>(current, E::NAME, "waterfall output")
     }
 }
 
@@ -2864,73 +2689,39 @@ fn dispatch_cascade_sync(
         if signal.is_some_and(AbortSignal::is_aborted) {
             return Err(CoreError::Aborted);
         }
-        return match std::panic::catch_unwind(AssertUnwindSafe(inner)) {
-            Ok(res) => res,
-            Err(panic_payload) => Err(CoreError::from_panic(
-                panic_payload,
-                &format!("cascade inner handler for event {event_name:?}"),
-            )),
-        };
+        return invoke_catching("cascade inner handler for", event_name, inner);
     }
     let hook = &hooks[index];
+    let mut called = false;
+    let mut next = || {
+        if called {
+            return Err(CoreError::custom("next() called multiple times"));
+        }
+        called = true;
+        if signal.is_some_and(AbortSignal::is_aborted) {
+            return Err(CoreError::Aborted);
+        }
+        dispatch_cascade_sync(
+            event_name,
+            hooks,
+            index + 1,
+            source_filter,
+            custom_filter,
+            payload,
+            signal,
+            inner,
+        )
+    };
     match &hook.callback {
         HookCallback::Cascade(cb) => {
-            let mut called = false;
-            let mut next = || {
-                if called {
-                    return Err(CoreError::custom("next() called multiple times"));
-                }
-                called = true;
-                if signal.is_some_and(AbortSignal::is_aborted) {
-                    return Err(CoreError::Aborted);
-                }
-                dispatch_cascade_sync(
-                    event_name,
-                    hooks,
-                    index + 1,
-                    source_filter,
-                    custom_filter,
-                    payload,
-                    signal,
-                    inner,
-                )
-            };
-            match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, &mut next))) {
-                Ok(res) => res,
-                Err(panic_payload) => Err(CoreError::from_panic(
-                    panic_payload,
-                    &format!("sync cascade listener for event {event_name:?}"),
-                )),
-            }
+            invoke_catching("sync cascade listener for", event_name, || {
+                cb(payload, &mut next)
+            })
         }
         HookCallback::CascadeWithSignal(cb) => {
-            let mut called = false;
-            let mut next = || {
-                if called {
-                    return Err(CoreError::custom("next() called multiple times"));
-                }
-                called = true;
-                if signal.is_some_and(AbortSignal::is_aborted) {
-                    return Err(CoreError::Aborted);
-                }
-                dispatch_cascade_sync(
-                    event_name,
-                    hooks,
-                    index + 1,
-                    source_filter,
-                    custom_filter,
-                    payload,
-                    signal,
-                    inner,
-                )
-            };
-            match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, signal, &mut next))) {
-                Ok(res) => res,
-                Err(panic_payload) => Err(CoreError::from_panic(
-                    panic_payload,
-                    &format!("sync cascade listener for event {event_name:?}"),
-                )),
-            }
+            invoke_catching("sync cascade listener for", event_name, || {
+                cb(payload, signal, &mut next)
+            })
         }
         other => Err(CoreError::custom(incompatible_listener_message(
             event_name, "cascade", other,
@@ -2974,101 +2765,50 @@ fn dispatch_cascade_async(
             let f = lock(&inner)
                 .take()
                 .ok_or_else(|| CoreError::custom("next() called multiple times"))?;
-            return match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-                Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                    Ok(res) => res,
-                    Err(panic_payload) => Err(CoreError::from_panic(
-                        panic_payload,
-                        &format!("async cascade inner handler for event {event_name:?}"),
-                    )),
-                },
-                Err(panic_payload) => Err(CoreError::from_panic(
-                    panic_payload,
-                    &format!("async cascade inner handler for event {event_name:?}"),
-                )),
-            };
+            return invoke_async_catching("async cascade inner handler for", event_name, f).await;
         }
         let hook = Arc::clone(&hooks[index]);
+        let make_next = || -> AsyncCascadeNext {
+            let called = Arc::new(AtomicBool::new(false));
+            let hooks_next = Arc::clone(&hooks);
+            let source_filter_next = source_filter.clone();
+            let payload_next = Arc::clone(&payload);
+            let signal_next = signal.clone();
+            let inner_next = Arc::clone(&inner);
+            Arc::new(move || {
+                if called.swap(true, Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Err(CoreError::custom("next() called multiple times"))
+                    });
+                }
+                if signal_next.as_ref().is_some_and(AbortSignal::is_aborted) {
+                    return Box::pin(async { Err(CoreError::Aborted) });
+                }
+                dispatch_cascade_async(
+                    event_name,
+                    Arc::clone(&hooks_next),
+                    index + 1,
+                    source_filter_next.clone(),
+                    Arc::clone(&payload_next),
+                    signal_next.clone(),
+                    Arc::clone(&inner_next),
+                )
+            })
+        };
         match &hook.callback {
             HookCallback::CascadeAsync(cb) => {
-                let called = Arc::new(AtomicBool::new(false));
-                let hooks_next = Arc::clone(&hooks);
-                let source_filter_next = source_filter.clone();
-                let payload_next = Arc::clone(&payload);
-                let signal_next = signal.clone();
-                let inner_next = Arc::clone(&inner);
-                let next: AsyncCascadeNext = Arc::new(move || {
-                    if called.swap(true, Ordering::SeqCst) {
-                        return Box::pin(async {
-                            Err(CoreError::custom("next() called multiple times"))
-                        });
-                    }
-                    if signal_next.as_ref().is_some_and(AbortSignal::is_aborted) {
-                        return Box::pin(async { Err(CoreError::Aborted) });
-                    }
-                    dispatch_cascade_async(
-                        event_name,
-                        Arc::clone(&hooks_next),
-                        index + 1,
-                        source_filter_next.clone(),
-                        Arc::clone(&payload_next),
-                        signal_next.clone(),
-                        Arc::clone(&inner_next),
-                    )
-                });
-                match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, next))) {
-                    Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("async cascade listener for event {event_name:?}"),
-                        )),
-                    },
-                    Err(panic_payload) => Err(CoreError::from_panic(
-                        panic_payload,
-                        &format!("async cascade listener for event {event_name:?}"),
-                    )),
-                }
+                let next = make_next();
+                invoke_async_catching("async cascade listener for", event_name, || {
+                    cb(payload, next)
+                })
+                .await
             }
             HookCallback::CascadeAsyncWithSignal(cb) => {
-                let called = Arc::new(AtomicBool::new(false));
-                let hooks_next = Arc::clone(&hooks);
-                let source_filter_next = source_filter.clone();
-                let payload_next = Arc::clone(&payload);
-                let signal_next = signal.clone();
-                let inner_next = Arc::clone(&inner);
-                let next: AsyncCascadeNext = Arc::new(move || {
-                    if called.swap(true, Ordering::SeqCst) {
-                        return Box::pin(async {
-                            Err(CoreError::custom("next() called multiple times"))
-                        });
-                    }
-                    if signal_next.as_ref().is_some_and(AbortSignal::is_aborted) {
-                        return Box::pin(async { Err(CoreError::Aborted) });
-                    }
-                    dispatch_cascade_async(
-                        event_name,
-                        Arc::clone(&hooks_next),
-                        index + 1,
-                        source_filter_next.clone(),
-                        Arc::clone(&payload_next),
-                        signal_next.clone(),
-                        Arc::clone(&inner_next),
-                    )
-                });
-                match std::panic::catch_unwind(AssertUnwindSafe(|| cb(payload, signal, next))) {
-                    Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                        Ok(res) => res,
-                        Err(panic_payload) => Err(CoreError::from_panic(
-                            panic_payload,
-                            &format!("async cascade listener for event {event_name:?}"),
-                        )),
-                    },
-                    Err(panic_payload) => Err(CoreError::from_panic(
-                        panic_payload,
-                        &format!("async cascade listener for event {event_name:?}"),
-                    )),
-                }
+                let next = make_next();
+                invoke_async_catching("async cascade listener for", event_name, || {
+                    cb(payload, signal, next)
+                })
+                .await
             }
             other => Err(CoreError::custom(incompatible_listener_message(
                 event_name,
