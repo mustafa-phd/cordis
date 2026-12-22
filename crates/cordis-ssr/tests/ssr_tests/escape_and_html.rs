@@ -193,20 +193,11 @@ fn escape_script_json_zero_alloc_and_breakout_protection() {
 
 #[test]
 fn script_json_and_script_json_raw_emit_safe_application_json_script() {
-    #[derive(serde::Serialize)]
-    struct State<'a> {
-        user: &'a str,
-        bio: &'a str,
-    }
-    let state = State {
-        user: "alice",
-        bio: "</script><!-- & >\u{2028}\u{2029}",
-    };
-    let json = sonic_rs::to_string(&state).expect("serialize script json");
+    let json = "{\"user\":\"alice\",\"bio\":\"</script><!-- & >\u{2028}\u{2029}\"}";
     let node = h("script")
         .attr("id", "cordis-state")
         .attr("type", "application/json")
-        .child(raw(escape_script_json(&json).into_owned()));
+        .child(raw(escape_script_json(json).into_owned()));
     let rendered = render_sync(node);
     assert!(rendered.starts_with("<script id=\"cordis-state\" type=\"application/json\">"));
     assert!(rendered.ends_with("</script>"));
