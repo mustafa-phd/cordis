@@ -36,7 +36,6 @@ mod native {
         validate_wasm_component_header,
     };
     use serde::{Deserialize, Serialize};
-    use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
     use super::resolve_wit_contract;
     use crate::cli::{
@@ -47,10 +46,46 @@ mod native {
 
     const SECRET_KEY_FILE_VERSION: u16 = 1;
 
-    #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+    fn wipe_bytes(buf: &mut [u8]) {
+        buf.fill(0);
+        std::hint::black_box(buf);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    struct SecretBytes(Vec<u8>);
+
+    impl SecretBytes {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self(bytes)
+        }
+    }
+
+    impl std::ops::Deref for SecretBytes {
+        type Target = [u8];
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for SecretBytes {
+        fn drop(&mut self) {
+            wipe_bytes(&mut self.0);
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
     struct SecretKeyFileEnvelope {
         version: u16,
         secret_key_bytes: Vec<u8>,
+    }
+
+    impl Drop for SecretKeyFileEnvelope {
+        fn drop(&mut self) {
+            self.version = 0;
+            std::hint::black_box(&mut self.version);
+            wipe_bytes(&mut self.secret_key_bytes);
+        }
     }
 
     macro_rules! istructs {
@@ -114,7 +149,7 @@ mod native {
         Ok(store)
     }
 
-    fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
+    fn decode_secret_key(b: &SecretBytes, p: &Path) -> Result<MlDsa65SecretKey, String> {
         if b.len() == ML_DSA_65_SECRET_KEY_LEN {
             return MlDsa65SecretKey::try_from_slice(b)
                 .map_err(|e| em("invalid raw secret key", e));
@@ -134,7 +169,7 @@ mod native {
 
     pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
         decode_secret_key(
-            &Zeroizing::new(std::fs::read(p).map_err(|e| em("read secret key", e))?),
+            &SecretBytes::new(std::fs::read(p).map_err(|e| em("read secret key", e))?),
             p,
         )
     }
@@ -143,7 +178,7 @@ mod native {
         let raw = tokio::fs::read(p)
             .await
             .map_err(|e| em("read secret key", e))?;
-        decode_secret_key(&Zeroizing::new(raw), p)
+        decode_secret_key(&SecretBytes::new(raw), p)
     }
 
     fn random_temp_sibling(p: &Path) -> Result<PathBuf, String> {
@@ -160,12 +195,20 @@ mod native {
     }
 
     fn create_and_write_key(p: &Path, b: &[u8], mode: u32, lbl: &str) -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(p)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "refusing to overwrite symlink {lbl} {}",
+                p.display()
+            ));
+        }
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+            opts.mode(mode);
         }
         #[cfg(not(unix))]
         let _ = mode;
@@ -187,7 +230,7 @@ mod native {
         Ok(())
     }
 
-    /// Writes a key file atomically with `O_NOFOLLOW` and strict permissions (`0o600` for secret keys),
+    /// Writes a key file atomically with strict permissions (`0o600` for secret keys),
     /// rejecting symlinks both with and without `--force`.
     fn write_key_file(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> Result<(), String> {
         ensure_parent(p)?;
@@ -223,12 +266,11 @@ mod native {
         let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
         let kp = MlDsa65Keypair::generate().map_err(|e| em("keygen failed", e))?;
         let key_id = kp.public_key().key_id();
-        let raw_sk = Zeroizing::new(kp.secret_key().to_bytes().to_vec());
         let env = SecretKeyFileEnvelope {
             version: SECRET_KEY_FILE_VERSION,
-            secret_key_bytes: raw_sk.to_vec(),
+            secret_key_bytes: kp.secret_key().to_bytes().to_vec(),
         };
-        let sk_b = Zeroizing::new(encode_postcard(&env).map_err(|e| em("encode secret key", e))?);
+        let sk_b = SecretBytes::new(encode_postcard(&env).map_err(|e| em("encode secret key", e))?);
         let pk_b = kp
             .public_key()
             .to_postcard()
