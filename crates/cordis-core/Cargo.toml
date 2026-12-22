@@ -15,6 +15,7 @@ testing = []
 raw-events = []
 
 [dependencies]
+arc-swap = "1"
 blake3 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 futures-util = { workspace = true }
