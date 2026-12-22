@@ -68,7 +68,7 @@ pub struct ResolvePackageResponse {
 /// Active package manager agent metadata (`package_manager::agent`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfoResponse {
-    /// Detected agent name (e.g. `"npm"`, `"pnpm"`, `"yarn"`).
+    /// Active agent name (e.g. `"cordis"`).
     pub name: String,
     /// Detected agent version, if available.
     pub version: Option<String>,

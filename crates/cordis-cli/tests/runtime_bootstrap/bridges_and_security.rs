@@ -323,13 +323,6 @@ async fn live_wasm_rpc_bridges_mount_server_routes_stream_http_and_call_ssr_and_
     )
     .unwrap();
 
-    // Create a minimal package.json so PackageManager detects workspace cleanly.
-    std::fs::write(
-        ws.path().join("package.json"),
-        r#"{"name":"rpc-bridge-test","version":"0.1.0","packageManager":"pnpm@10.0.0"}"#,
-    )
-    .unwrap();
-
     let config_path = ws.path().join("cordis.yml");
     std::fs::write(
         &config_path,

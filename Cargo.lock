@@ -534,15 +534,8 @@ dependencies = [
 name = "cordis-package-manager"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
- "flate2",
- "futures-util",
- "libc",
  "postcard",
- "saphyr-parser",
  "serde",
- "serde_json",
- "sonic-rs",
  "tokio",
 ]
 

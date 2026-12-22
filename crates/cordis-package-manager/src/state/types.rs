@@ -3,19 +3,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// The packages of a project by location (relative to the project root with `/` separators).
+/// Installed packages indexed by workspace-relative location key.
 pub type InstallState = BTreeMap<String, PackageState>;
 
-/// The package that a location resolves to in an isolated layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    pub name: String,
-    pub version: Option<String>,
-    pub realpath: String,
-    pub local: bool,
-}
-
-/// A package added, removed, or updated at an absolute path below the real project root.
+/// A package added, removed, or updated at an absolute path below the project root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageChange {
     pub name: String,
@@ -34,7 +25,7 @@ pub struct StateDiff {
     pub updated: Vec<PackageChange>,
 }
 
-/// A package installed at a location.
+/// Metadata for an installed package at a location.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageState {
     pub name: String,
@@ -66,7 +57,7 @@ pub struct RawPackageChange {
     pub after: Option<PackageState>,
 }
 
-/// Deterministic diff between two install states (relative locations; Node resolves absolute paths).
+/// Deterministic diff between two install states using relative locations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawStateDiff {
     pub added: Vec<RawPackageChange>,

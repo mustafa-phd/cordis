@@ -1,134 +1,106 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use tokio::sync::{Mutex, RwLock, watch};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 
-use crate::agent::{Agent, AgentInfo, detect_agent};
-use crate::files::realpath;
-use crate::process::{create_env, invalidate_which_cache};
-use crate::state::PackageIndex;
+use crate::state::{InstallGraph, InstallState, PackageIndex};
 
-use super::{PackageManagerConfig, PackageManagerError};
+use super::PackageManagerError;
 
-pub(super) struct InflightLoad {
-    pub(super) epoch: u64,
-    pub(super) tx: Arc<watch::Sender<bool>>,
+/// Default operation timeout for [`PackageManager`] (10 minutes).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Metadata describing the active package manager agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub name: String,
+    pub version: String,
 }
 
-/// Discover the real path of the nearest ancestor directory containing `package.json`.
-pub async fn find_workspace_root(start: &Path) -> Result<PathBuf, PackageManagerError> {
-    let mut current = realpath(start).await?;
-    loop {
-        if tokio::fs::try_exists(current.join("package.json"))
-            .await
-            .unwrap_or(false)
-        {
-            return Ok(current);
+impl Default for AgentInfo {
+    fn default() -> Self {
+        Self {
+            name: "cordis".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
         }
-        let Some(parent) = current.parent() else {
-            return Err(PackageManagerError::RootNotFound(start.to_path_buf()));
-        };
-        if parent == current {
-            return Err(PackageManagerError::RootNotFound(start.to_path_buf()));
-        }
-        current = parent.to_path_buf();
     }
 }
 
-/// Native async service that detects the project package manager and executes
-/// serialized, transactional dependency installations.
+/// Configuration for [`PackageManager`].
+#[derive(Debug, Clone)]
+pub struct PackageManagerConfig {
+    /// Operation timeout.
+    pub timeout: Duration,
+}
+
+impl Default for PackageManagerConfig {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+}
+
+/// Native async package manager service backed by an in-memory O(1) [`PackageIndex`].
 pub struct PackageManager {
-    pub(super) root: PathBuf,
-    pub(super) config: PackageManagerConfig,
-    pub(super) cached_agent: Mutex<Option<Agent>>,
-    pub(super) cached_index: RwLock<Option<Arc<PackageIndex>>>,
-    pub(super) cache_epoch: AtomicU64,
-    pub(super) index_inflight: std::sync::Mutex<Option<InflightLoad>>,
-    pub(super) install_queue: Mutex<()>,
+    root: PathBuf,
+    config: PackageManagerConfig,
+    index: RwLock<Arc<PackageIndex>>,
 }
 
 impl PackageManager {
-    /// Discover the workspace root from `start` and construct a [`PackageManager`].
+    /// Canonicalize `root`, verify it is a directory, and construct a [`PackageManager`].
     pub async fn new(
-        start: impl AsRef<Path>,
+        root: impl AsRef<Path>,
         config: PackageManagerConfig,
     ) -> Result<Self, PackageManagerError> {
-        let root = find_workspace_root(start.as_ref()).await?;
+        let root_ref = root.as_ref();
+        let canonical = tokio::fs::canonicalize(root_ref).await?;
+        let meta = tokio::fs::metadata(&canonical).await?;
+        if !meta.is_dir() {
+            return Err(PackageManagerError::InvalidRoot(root_ref.to_path_buf()));
+        }
         Ok(Self {
-            root,
+            root: canonical,
             config,
-            cached_agent: Mutex::new(None),
-            cached_index: RwLock::new(None),
-            cache_epoch: AtomicU64::new(0),
-            index_inflight: std::sync::Mutex::new(None),
-            install_queue: Mutex::new(()),
+            index: RwLock::new(Arc::new(PackageIndex::default())),
         })
     }
 
-    /// Return the discovered real path of the workspace root containing `package.json`.
+    /// Return the canonical workspace root directory.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Invalidate cached agent detection, package index, and `which` lookup caches.
+    /// Return the active [`PackageManagerConfig`].
+    pub fn config(&self) -> &PackageManagerConfig {
+        &self.config
+    }
+
+    /// Return the cached [`PackageIndex`] in O(1) time.
+    pub async fn package_index(&self) -> Result<Arc<PackageIndex>, PackageManagerError> {
+        Ok(Arc::clone(&*self.index.read().await))
+    }
+
+    /// Replace the cached [`PackageIndex`] from an [`InstallState`].
+    pub async fn set_state(&self, state: InstallState) {
+        *self.index.write().await = Arc::new(PackageIndex::from_state(state));
+    }
+
+    /// Replace the cached [`PackageIndex`] from an [`InstallGraph`].
+    pub async fn set_graph(&self, graph: InstallGraph) {
+        *self.index.write().await = Arc::new(PackageIndex::from_graph(graph));
+    }
+
+    /// Clear the cached [`PackageIndex`].
     pub async fn invalidate_cache(&self) {
-        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
-        *self.cached_agent.lock().await = None;
-        *self.cached_index.write().await = None;
-        let prev = {
-            let mut guard = self
-                .index_inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.take()
-        };
-        if let Some(active) = prev {
-            let _ = active.tx.send(true);
-        }
-        invalidate_which_cache();
+        *self.index.write().await = Arc::new(PackageIndex::default());
     }
 
-    pub(super) async fn set_cached_index(&self, index: Option<Arc<PackageIndex>>) {
-        {
-            let mut cache_guard = self.cached_index.write().await;
-            self.cache_epoch.fetch_add(1, Ordering::AcqRel);
-            *cache_guard = index;
-        }
-        let prev = {
-            let mut guard = self
-                .index_inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.take()
-        };
-        if let Some(active) = prev {
-            let _ = active.tx.send(true);
-        }
-    }
-
-    pub(super) async fn resolve_agent(
-        &self,
-        env: &crate::process::Env,
-    ) -> Result<Agent, PackageManagerError> {
-        let start_epoch = self.cache_epoch.load(Ordering::Acquire);
-        {
-            let guard = self.cached_agent.lock().await;
-            if let Some(ref agent) = *guard {
-                return Ok(agent.clone());
-            }
-        }
-        let detected = detect_agent(&self.root, env, Some(self.config.timeout)).await?;
-        let mut guard = self.cached_agent.lock().await;
-        if self.cache_epoch.load(Ordering::Acquire) == start_epoch {
-            *guard = Some(detected.clone());
-        }
-        Ok(detected)
-    }
-
-    /// Detect (or return cached) metadata for the active package manager at `root`.
+    /// Return metadata for the active package manager agent.
     pub async fn agent(&self) -> Result<AgentInfo, PackageManagerError> {
-        let env = create_env(self.config.env.as_ref());
-        Ok(self.resolve_agent(&env).await?.info)
+        Ok(AgentInfo::default())
     }
 }
