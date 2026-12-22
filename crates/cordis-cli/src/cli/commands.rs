@@ -15,7 +15,7 @@ use super::options::{
 use super::types::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
     DoctorOptions, InfoOptions, KeygenOptions, ManifestAction, ManifestCompileOptions,
-    ManifestInspectOptions, ManifestValidateOptions, RunOptions, SignLedgerOptions,
+    ManifestInspectOptions, ManifestValidateOptions, RunOptions, SchemaOptions, SignLedgerOptions,
     SignWasmOptions, VerifyWasmOptions, WitOptions,
 };
 use crate::config::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, WorkerConfig};
@@ -603,6 +603,44 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             Some(_) => return Err("--out requires a non-empty file path".to_string()),
         };
         *lock(&wit_slot) = Some(CliAction::Wit(WitOptions { out_path }));
+        Ok(None)
+    });
+
+    // `cordis schema [-o, --out <path>] [--service <name>]`
+    let schema_cmd = cli
+        .command(
+            "schema",
+            "Export Draft 2020-12 JSON Schema for cordis.yml or a built-in service",
+            CommandConfig::default(),
+        )
+        .expect("schema command should register");
+    schema_cmd
+        .option(
+            "-o, --out [path:string]",
+            "Write the JSON Schema to a file path instead of stdout",
+            OptionConfig::default(),
+        )
+        .expect("--out option should register");
+    schema_cmd
+        .option(
+            "--service [name:string]",
+            "Export JSON Schema for a specific built-in @cordisjs/* service",
+            OptionConfig::default(),
+        )
+        .expect("--service option should register");
+    let schema_slot = Arc::clone(&pending_action);
+    schema_cmd.action(move |argv| {
+        let out_path = match argv.options.get("out") {
+            None => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => return Err("--out requires a non-empty file path".to_string()),
+        };
+        let service = match argv.options.get("service") {
+            None => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => return Err("--service requires a non-empty service name".to_string()),
+        };
+        *lock(&schema_slot) = Some(CliAction::Schema(SchemaOptions { out_path, service }));
         Ok(None)
     });
 

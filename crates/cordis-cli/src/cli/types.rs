@@ -37,6 +37,8 @@ pub enum CliAction {
     VerifyWasm(VerifyWasmOptions),
     /// Export the embedded `cordis:plugin@0.1.0` WIT contract (`cordis wit [--out <path>]`).
     Wit(WitOptions),
+    /// Export Draft 2020-12 JSON Schema for `cordis.yml` or a built-in service (`cordis schema [--out <path>] [--service <name>]`).
+    Schema(SchemaOptions),
     /// Compile, inspect, or validate binary `.postcard` WASM plugin manifests (`cordis manifest ...`).
     Manifest(ManifestAction),
     /// Emit a shell completion script (`cordis completions <shell>`).
@@ -260,6 +262,13 @@ pub struct VerifyWasmOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WitOptions {
     pub out_path: Option<String>,
+}
+
+/// Resolved options for the `cordis schema` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaOptions {
+    pub out_path: Option<String>,
+    pub service: Option<String>,
 }
 
 /// Resolved subcommand action for `cordis manifest`.

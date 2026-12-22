@@ -69,8 +69,8 @@ pub use cli::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
     DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, ManifestAction, ManifestCompileOptions,
     ManifestInspectOptions, ManifestValidateOptions, RunOptions, ScaffoldActionOptions,
-    SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WitOptions, build_cli, parse_args,
-    parse_input, render_completions,
+    SchemaOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WitOptions, build_cli,
+    parse_args, parse_input, render_completions,
 };
 pub use command::{
     ActionFn, Argv, Command, CommandAlias, CommandConfig, DefinitionError, OptionConfig, OptionDef,
@@ -92,10 +92,10 @@ pub use diagnostics::{
     ConfigLayerSource, ConfigOriginEntry, ConfigOriginReport, ConfigOutput, DoctorCheck,
     DoctorReport, GraphOutput, InfoReport, REDACTED_VALUE, ResolvedConfig, WASM_MAGIC_HEADER,
     WASM_POLICY_STATUS, build_dependency_graph_for_config, build_env_doctor_check,
-    builtin_plugin_schema, check_yaml_content, collect_info, extract_referenced_env_vars,
-    format_check_report, format_dependency_graph, format_doctor_report, format_info,
-    format_log_level, format_resolved_config, lookup_config_key, redact_config_value, run_check,
-    run_config, run_doctor,
+    builtin_plugin_schema, check_yaml_content, collect_info, export_config_json_schema,
+    extract_referenced_env_vars, format_check_report, format_dependency_graph,
+    format_doctor_report, format_info, format_log_level, format_resolved_config, lookup_config_key,
+    redact_config_value, run_check, run_config, run_doctor,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use diagnostics::{
@@ -138,10 +138,10 @@ pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunc
 pub use tooling_cli::CORDIS_PLUGIN_WIT;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use tooling_cli::{
-    ManifestCompileOutput, ManifestInspectOutput, ManifestValidateOutput, WitExportOutput,
-    default_manifest_output_path, format_manifest_compile_output, format_manifest_inspect_output,
-    format_manifest_validate_output, run_manifest_compile, run_manifest_inspect,
-    run_manifest_validate, run_wit,
+    ManifestCompileOutput, ManifestInspectOutput, ManifestValidateOutput, SchemaExportOutput,
+    WitExportOutput, default_manifest_output_path, format_manifest_compile_output,
+    format_manifest_inspect_output, format_manifest_validate_output, run_manifest_compile,
+    run_manifest_inspect, run_manifest_validate, run_schema, run_wit,
 };
 pub use types::{CliSyntaxError, ParamType, TypeParser, Value, builtin_types, parse_js_number};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use cordis_spec::{ConfigValue, GROUP_NAME, SchemaType};
+use cordis_spec::{ConfigValue, GROUP_NAME, SchemaType, dump_json};
 
 use crate::config::validate_wasm_plugin_path;
 
@@ -372,6 +372,162 @@ fn builtin_schema_registry() -> &'static HashMap<&'static str, SchemaType> {
 /// Looks up the static [`SchemaType`] for a built-in `@cordisjs/*` plugin in O(1).
 pub fn builtin_plugin_schema(name: &str) -> Option<&'static SchemaType> {
     builtin_schema_registry().get(name)
+}
+
+const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
+fn builtin_service_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = builtin_schema_registry().keys().copied().collect();
+    names.sort_unstable();
+    names
+}
+
+fn strip_schema_keyword(value: ConfigValue) -> Vec<(String, ConfigValue)> {
+    match value {
+        ConfigValue::Object(obj) => obj
+            .into_entries()
+            .into_iter()
+            .filter(|(k, _)| k != "$schema")
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Exports a Draft 2020-12 JSON Schema for `cordis.yml` or for a specific built-in
+/// `@cordisjs/*` service.
+///
+/// - When `service` is `Some(name)`, looks up the built-in service schema in O(1) via
+///   [`builtin_plugin_schema`] and returns its Draft 2020-12 JSON Schema string, or an
+///   error listing all valid built-in service names.
+/// - When `service` is `None`, composes a deterministic Draft 2020-12 root schema for
+///   `cordis.yml` covering top-level entry fields from `root_entry_schema()` and
+///   conditional `allOf` (`if`/`then`) rules for `@cordisjs/group` and every built-in
+///   `@cordisjs/*` service sorted alphabetically by service name.
+pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
+    if let Some(raw_name) = service {
+        let name = raw_name.trim();
+        return match builtin_plugin_schema(name) {
+            Some(schema) => Ok(schema.to_json_schema_string()),
+            None => {
+                let valid = builtin_service_names().join(", ");
+                Err(format!(
+                    "unknown built-in service \"{name}\" (valid built-in services: {valid})"
+                ))
+            }
+        };
+    }
+
+    let mut item_entries = strip_schema_keyword(root_entry_schema().to_json_schema());
+
+    let service_names = builtin_service_names();
+    let mut all_of = Vec::with_capacity(service_names.len() + 1);
+
+    // Conditional rule for `$group` nested entry arrays.
+    let group_branch = ConfigValue::object(vec![
+        (
+            "if".to_owned(),
+            ConfigValue::object(vec![
+                (
+                    "properties".to_owned(),
+                    ConfigValue::object(vec![(
+                        "name".to_owned(),
+                        ConfigValue::object(vec![(
+                            "const".to_owned(),
+                            ConfigValue::String(GROUP_NAME.to_owned()),
+                        )]),
+                    )]),
+                ),
+                (
+                    "required".to_owned(),
+                    ConfigValue::Array(vec![ConfigValue::String("name".to_owned())]),
+                ),
+            ]),
+        ),
+        (
+            "then".to_owned(),
+            ConfigValue::object(vec![(
+                "properties".to_owned(),
+                ConfigValue::object(vec![(
+                    "config".to_owned(),
+                    ConfigValue::object(vec![(
+                        "$ref".to_owned(),
+                        ConfigValue::String("#".to_owned()),
+                    )]),
+                )]),
+            )]),
+        ),
+    ]);
+    all_of.push(group_branch);
+
+    // Deterministic conditional rules for every built-in `@cordisjs/*` service.
+    for service_name in service_names {
+        let Some(plugin_schema) = builtin_plugin_schema(service_name) else {
+            continue;
+        };
+        let subschema = ConfigValue::object(strip_schema_keyword(plugin_schema.to_json_schema()));
+        let null_schema = ConfigValue::object(vec![(
+            "type".to_owned(),
+            ConfigValue::String("null".to_owned()),
+        )]);
+        let branch = ConfigValue::object(vec![
+            (
+                "if".to_owned(),
+                ConfigValue::object(vec![
+                    (
+                        "properties".to_owned(),
+                        ConfigValue::object(vec![(
+                            "name".to_owned(),
+                            ConfigValue::object(vec![(
+                                "const".to_owned(),
+                                ConfigValue::String(service_name.to_owned()),
+                            )]),
+                        )]),
+                    ),
+                    (
+                        "required".to_owned(),
+                        ConfigValue::Array(vec![ConfigValue::String("name".to_owned())]),
+                    ),
+                ]),
+            ),
+            (
+                "then".to_owned(),
+                ConfigValue::object(vec![(
+                    "properties".to_owned(),
+                    ConfigValue::object(vec![(
+                        "config".to_owned(),
+                        ConfigValue::object(vec![(
+                            "anyOf".to_owned(),
+                            ConfigValue::Array(vec![subschema, null_schema]),
+                        )]),
+                    )]),
+                )]),
+            ),
+        ]);
+        all_of.push(branch);
+    }
+
+    item_entries.push(("allOf".to_owned(), ConfigValue::Array(all_of)));
+
+    let root_doc = ConfigValue::object(vec![
+        (
+            "$schema".to_owned(),
+            ConfigValue::String(JSON_SCHEMA_DRAFT_2020_12.to_owned()),
+        ),
+        (
+            "title".to_owned(),
+            ConfigValue::String("Cordis Configuration".to_owned()),
+        ),
+        (
+            "description".to_owned(),
+            ConfigValue::String(
+                "Draft 2020-12 JSON Schema for cordis.yml plugin and service entries.".to_owned(),
+            ),
+        ),
+        ("type".to_owned(), ConfigValue::String("array".to_owned())),
+        ("items".to_owned(), ConfigValue::object(item_entries)),
+    ]);
+
+    Ok(dump_json(&root_doc))
 }
 
 #[cfg(target_arch = "wasm32")]

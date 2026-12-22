@@ -6,3 +6,5 @@ mod config_tests;
 mod native_checks;
 #[cfg(not(target_arch = "wasm32"))]
 mod phase2_checks;
+#[cfg(not(target_arch = "wasm32"))]
+mod schema_export;

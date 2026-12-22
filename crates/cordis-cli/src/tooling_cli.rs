@@ -15,13 +15,23 @@ mod native {
 
     use super::CORDIS_PLUGIN_WIT;
     use crate::cli::{
-        ManifestCompileOptions, ManifestInspectOptions, ManifestValidateOptions, WitOptions,
+        ManifestCompileOptions, ManifestInspectOptions, ManifestValidateOptions, SchemaOptions,
+        WitOptions,
     };
     use crate::config::{WASM_MANIFEST_SIDECAR_EXT, load_wasm_manifest_file};
+    use crate::diagnostics::export_config_json_schema;
 
     /// Result returned by [`run_wit`].
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct WitExportOutput {
+        pub out_path: Option<PathBuf>,
+        pub bytes_written: usize,
+    }
+
+    /// Result returned by [`run_schema`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SchemaExportOutput {
+        pub schema: String,
         pub out_path: Option<PathBuf>,
         pub bytes_written: usize,
     }
@@ -81,6 +91,49 @@ mod native {
                 out_path: None,
                 bytes_written: CORDIS_PLUGIN_WIT.len(),
             }),
+        }
+    }
+
+    /// Exports Draft 2020-12 JSON Schema for `cordis.yml` (or a specific built-in service)
+    /// either to `options.out_path` or for stdout output.
+    pub fn run_schema(options: &SchemaOptions) -> Result<SchemaExportOutput, String> {
+        let schema = export_config_json_schema(options.service.as_deref())?;
+        match options.out_path.as_deref() {
+            Some(raw_out) => {
+                let trimmed = raw_out.trim();
+                if trimmed.is_empty() {
+                    return Err("--out requires a non-empty file path".to_string());
+                }
+                let out_path = PathBuf::from(trimmed);
+                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        format!(
+                            "failed to create output directory {}: {err}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                let bytes_written = schema.len();
+                std::fs::write(&out_path, &schema).map_err(|err| {
+                    format!(
+                        "failed to write JSON Schema to {}: {err}",
+                        out_path.display()
+                    )
+                })?;
+                Ok(SchemaExportOutput {
+                    schema,
+                    out_path: Some(out_path),
+                    bytes_written,
+                })
+            }
+            None => {
+                let bytes_written = schema.len();
+                Ok(SchemaExportOutput {
+                    schema,
+                    out_path: None,
+                    bytes_written,
+                })
+            }
         }
     }
 
@@ -293,8 +346,8 @@ mod native {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    ManifestCompileOutput, ManifestInspectOutput, ManifestValidateOutput, WitExportOutput,
-    default_manifest_output_path, format_manifest_compile_output, format_manifest_inspect_output,
-    format_manifest_validate_output, run_manifest_compile, run_manifest_inspect,
-    run_manifest_validate, run_wit,
+    ManifestCompileOutput, ManifestInspectOutput, ManifestValidateOutput, SchemaExportOutput,
+    WitExportOutput, default_manifest_output_path, format_manifest_compile_output,
+    format_manifest_inspect_output, format_manifest_validate_output, run_manifest_compile,
+    run_manifest_inspect, run_manifest_validate, run_schema, run_wit,
 };

@@ -41,4 +41,4 @@ pub use graph::{GraphOutput, build_dependency_graph_for_config, format_dependenc
 #[cfg(not(target_arch = "wasm32"))]
 pub use info::format_report_json;
 pub use info::{InfoReport, collect_info, format_info, format_log_level};
-pub use schema::builtin_plugin_schema;
+pub use schema::{builtin_plugin_schema, export_config_json_schema};
