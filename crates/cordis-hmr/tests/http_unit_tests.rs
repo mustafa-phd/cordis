@@ -192,6 +192,44 @@ fn ephemeral_tokens_are_64_hex_chars_and_unique() {
 }
 
 #[test]
+fn ephemeral_tokens_have_expected_format_uniqueness_and_entropy_distribution() {
+    use std::collections::HashSet;
+
+    const SAMPLES: usize = 64;
+    let mut seen = HashSet::with_capacity(SAMPLES);
+    let mut nibble_counts = [0usize; 16];
+    let mut ones = 0u32;
+
+    for _ in 0..SAMPLES {
+        let token = generate_ephemeral_token();
+        assert_eq!(token.len(), 64);
+        for b in token.bytes() {
+            let nibble = match b {
+                b'0'..=b'9' => (b - b'0') as usize,
+                b'a'..=b'f' => (b - b'a' + 10) as usize,
+                other => panic!("unexpected non-lowercase-hex byte in token: {other:#x}"),
+            };
+            nibble_counts[nibble] += 1;
+            ones += (nibble as u8).count_ones();
+        }
+        assert!(seen.insert(token), "duplicate ephemeral token generated");
+    }
+
+    assert_eq!(seen.len(), SAMPLES);
+    for (nibble, &count) in nibble_counts.iter().enumerate() {
+        assert!(
+            count > 0,
+            "expected all 16 hex digits to appear across {SAMPLES} tokens, missing {nibble:x}"
+        );
+    }
+    let total_bits = (SAMPLES * 32 * 8) as u32;
+    assert!(
+        (total_bits * 40 / 100..=total_bits * 60 / 100).contains(&ones),
+        "unexpected bit balance across {SAMPLES} tokens: {ones}/{total_bits} ones"
+    );
+}
+
+#[test]
 fn loopback_authority_accepts_only_loopback_hosts_and_valid_ports() {
     for valid in [
         "127.0.0.1",

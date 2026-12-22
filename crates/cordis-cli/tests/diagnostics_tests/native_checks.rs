@@ -502,3 +502,65 @@ fn format_startup_error_classifies_ml_dsa_65_signature_failures_before_config_fa
     assert!(rendered.contains("--allow-unsigned-wasm"));
     assert!(!rendered.contains("cordis check"));
 }
+
+#[test]
+fn doctor_ipc_temp_dir_probe_passes_repeatedly_and_fails_cleanly_when_unwritable() {
+    let workspace = create_temp_workspace("doctor-ipc-probe");
+    let cfg_path = workspace.join("cordis.yml");
+    std::fs::write(&cfg_path, "[]\n").unwrap();
+
+    let ipc_dir = workspace.join("ipc-tmp");
+    std::fs::create_dir_all(&ipc_dir).unwrap();
+
+    let mut handles = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let cfg = cfg_path.clone();
+        let tmp = ipc_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..8 {
+                let report = run_doctor_with_env(&cfg, &BTreeMap::new(), &[], &tmp);
+                let check = report
+                    .checks
+                    .iter()
+                    .find(|c| c.name == "IPC temp directory")
+                    .expect("doctor report must include IPC temp directory check");
+                assert_eq!(check.status, CheckStatus::Pass);
+                assert!(
+                    check
+                        .detail
+                        .contains("is writable for supervisor IPC sockets"),
+                    "unexpected IPC temp directory detail: {}",
+                    check.detail
+                );
+                assert!(check.fix.is_none());
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("doctor probe thread should not panic");
+    }
+
+    let leftovers: Vec<_> = std::fs::read_dir(&ipc_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected doctor IPC probe files to be cleaned up, found: {leftovers:?}"
+    );
+
+    // Passing a regular file path instead of a directory must fail cleanly with remediation guidance.
+    let not_a_dir = workspace.join("not-a-dir");
+    std::fs::write(&not_a_dir, b"occupied").unwrap();
+    let fail_report = run_doctor_with_env(&cfg_path, &BTreeMap::new(), &[], &not_a_dir);
+    let fail_check = fail_report
+        .checks
+        .iter()
+        .find(|c| c.name == "IPC temp directory")
+        .expect("doctor report must include IPC temp directory check");
+    assert_eq!(fail_check.status, CheckStatus::Fail);
+    assert!(fail_check.detail.contains("cannot write to"));
+    assert!(fail_check.fix.is_some());
+
+    let _ = std::fs::remove_dir_all(&workspace);
+}

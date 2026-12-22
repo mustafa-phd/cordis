@@ -845,3 +845,44 @@ fn skipped_digest_unchanged_clears_active_error_while_other_skip_reasons_preserv
     assert_eq!(hmr.status().last_error, None);
     assert_eq!(hmr.status().skipped_count, 5);
 }
+
+#[test]
+fn server_epochs_have_expected_format_uniqueness_and_entropy_distribution() {
+    use std::collections::HashSet;
+
+    const SAMPLES: usize = 64;
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults().expect("loader");
+    let mut seen = HashSet::with_capacity(SAMPLES);
+    let mut nibble_counts = [0usize; 16];
+    let mut ones = 0u32;
+
+    for _ in 0..SAMPLES {
+        let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+        let epoch = hmr.server_epoch().to_owned();
+        assert_eq!(epoch.len(), 16);
+        for b in epoch.bytes() {
+            let nibble = match b {
+                b'0'..=b'9' => (b - b'0') as usize,
+                b'a'..=b'f' => (b - b'a' + 10) as usize,
+                other => panic!("unexpected non-lowercase-hex byte in server_epoch: {other:#x}"),
+            };
+            nibble_counts[nibble] += 1;
+            ones += (nibble as u8).count_ones();
+        }
+        assert!(seen.insert(epoch), "duplicate server_epoch generated");
+    }
+
+    assert_eq!(seen.len(), SAMPLES);
+    for (nibble, &count) in nibble_counts.iter().enumerate() {
+        assert!(
+            count > 0,
+            "expected all 16 hex digits to appear across {SAMPLES} server epochs, missing {nibble:x}"
+        );
+    }
+    let total_bits = (SAMPLES * 8 * 8) as u32;
+    assert!(
+        (total_bits * 35 / 100..=total_bits * 65 / 100).contains(&ones),
+        "unexpected bit balance across {SAMPLES} server epochs: {ones}/{total_bits} ones"
+    );
+}

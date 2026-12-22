@@ -953,22 +953,20 @@ fn verify_ledger_file(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_ipc_temp_dir(temp_dir: &std::path::Path) -> DoctorCheck {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hash, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let mut hasher = RandomState::new().build_hasher();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    nanos.hash(&mut hasher);
-    std::process::id().hash(&mut hasher);
-    PROBE_SEQ.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
-    let probe_name = format!(".cordis-doctor-probe-{:016x}", hasher.finish());
+    let mut bytes = [0u8; 8];
+    if let Err(err) = getrandom::fill(&mut bytes) {
+        return DoctorCheck {
+            name: "IPC temp directory".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("OS CSPRNG failed while generating IPC temp probe name: {err}"),
+            fix: Some(
+                "Ensure the operating system CSPRNG (getrandom) is available and accessible in this environment."
+                    .to_string(),
+            ),
+        };
+    }
+    let suffix = u64::from_ne_bytes(bytes);
+    let probe_name = format!(".cordis-doctor-probe-{suffix:016x}");
     let probe_path = temp_dir.join(probe_name);
 
     match std::fs::OpenOptions::new()

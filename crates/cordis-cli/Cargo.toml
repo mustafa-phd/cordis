@@ -19,6 +19,7 @@ runtime = [
   "dep:cordis-package-wasm",
   "dep:create-cordis",
   "dep:futures-util",
+  "dep:getrandom",
   "dep:sonic-rs",
   "dep:tokio",
   "dep:toml",
@@ -100,6 +101,7 @@ cordis-server = { path = "../cordis-server", optional = true }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
+getrandom = { workspace = true, optional = true }
 ntex = { workspace = true, features = ["tokio"], optional = true }
 sonic-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = [

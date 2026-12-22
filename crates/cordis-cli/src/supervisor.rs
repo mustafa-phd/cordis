@@ -1,12 +1,8 @@
-use std::collections::hash_map::RandomState;
 use std::fs::DirBuilder;
-use std::hash::{BuildHasher, Hash, Hasher};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -25,8 +21,6 @@ use crate::runtime::{build_logger, now_epoch_ms};
 /// Internal CLI flag used by the supervisor to pass the Unix domain socket path to the worker.
 /// Using a plain CLI argument avoids any JSON or IPC environment variables.
 pub const WORKER_IPC_FLAG: &str = "--worker-ipc";
-
-static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Specification for spawning a worker process.
 #[derive(Debug, Clone)]
@@ -199,24 +193,14 @@ impl Drop for SocketGuard {
     }
 }
 
-fn random_dir_suffix() -> u64 {
+fn random_dir_suffix() -> std::io::Result<u64> {
     let mut bytes = [0u8; 8];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .is_ok()
-    {
-        return u64::from_ne_bytes(bytes);
-    }
-
-    let mut hasher = RandomState::new().build_hasher();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    nanos.hash(&mut hasher);
-    std::process::id().hash(&mut hasher);
-    SOCKET_SEQ.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
-    hasher.finish()
+    getrandom::fill(&mut bytes).map_err(|err| {
+        std::io::Error::other(format!(
+            "OS CSPRNG failed while generating IPC socket directory suffix: {err}"
+        ))
+    })?;
+    Ok(u64::from_ne_bytes(bytes))
 }
 
 #[doc(hidden)]
@@ -230,7 +214,8 @@ pub fn create_private_socket_dir() -> std::io::Result<SocketGuard> {
     }
 
     for _ in 0..MAX_SOCKET_DIR_ATTEMPTS {
-        let dir = base.join(format!("cordis-{:016x}", random_dir_suffix()));
+        let suffix = random_dir_suffix()?;
+        let dir = base.join(format!("cordis-{suffix:016x}"));
         match builder.create(&dir) {
             Ok(()) => {
                 let socket_path = dir.join(SOCKET_FILENAME);
