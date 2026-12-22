@@ -12,3 +12,8 @@ pre-commit:
     rust-lock:
       glob: '{Cargo.toml,Cargo.lock,crates/**/Cargo.toml,crates/**/Cargo.lock,examples/**/Cargo.toml,examples/**/Cargo.lock}'
       run: yarn rust:lock:check
+
+pre-push:
+  commands:
+    rust-lock:
+      run: yarn rust:lock:check

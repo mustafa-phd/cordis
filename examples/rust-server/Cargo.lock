@@ -380,6 +380,7 @@ dependencies = [
 name = "cordis-http"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "brotli",
  "bytes",
  "cordis-core",

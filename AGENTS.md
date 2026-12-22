@@ -28,6 +28,12 @@ yarn format
 
 ## Rust Verification
 
+After editing any `Cargo.toml` manifest, refresh all six workspace and standalone example lockfiles (run in an environment with registry access or a populated Cargo cache; `yarn rust:lock:check` remains strictly `--locked`):
+
+```bash
+yarn rust:lock:sync
+```
+
 Matches `.github/workflows/rust.yml` (applicable whenever a `Cargo.toml` is present in the repository):
 
 ```bash
