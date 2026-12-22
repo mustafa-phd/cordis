@@ -1,7 +1,7 @@
 use cordis_core::Context;
 use cordis_http::{
-    ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpProxyScope, HttpResponse,
-    HttpTransport, WebSocketInit,
+    ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport,
+    WebSocketInit,
 };
 use cordis_package_wasm::abi::{HttpRpcRequest, HttpRpcResponse, decode_postcard, encode_postcard};
 use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
@@ -26,7 +26,6 @@ impl HttpTransport for RedirectHeaderTransport {
         &self,
         url: Url,
         init: FetchInit,
-        _proxy_scope: Option<HttpProxyScope>,
     ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
         let hops = Arc::clone(&self.hops);
         Box::pin(async move {
@@ -92,12 +91,7 @@ impl HttpTransport for RedirectHeaderTransport {
         })
     }
 
-    fn websocket(
-        &self,
-        _url: Url,
-        _init: WebSocketInit,
-        _proxy_scope: Option<HttpProxyScope>,
-    ) -> Result<ClientWebSocket, HttpError> {
+    fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
         Err(HttpError::config_error("websocket unused in test"))
     }
 }

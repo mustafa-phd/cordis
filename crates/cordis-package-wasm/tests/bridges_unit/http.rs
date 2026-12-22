@@ -92,8 +92,8 @@ async fn wasm_http_policy_blocks_ssrf_ips_schemes_and_enforces_manifest_allowlis
 async fn http_client_rpc_service_revalidates_redirects_and_enforces_max_redirects() {
     use cordis_core::Context;
     use cordis_http::{
-        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpProxyScope, HttpResponse,
-        HttpTransport, WebSocketInit,
+        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport,
+        WebSocketInit,
     };
     use futures_util::future::BoxFuture;
 
@@ -104,7 +104,6 @@ async fn http_client_rpc_service_revalidates_redirects_and_enforces_max_redirect
             &self,
             url: Url,
             _init: FetchInit,
-            _proxy_scope: Option<HttpProxyScope>,
         ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
             Box::pin(async move {
                 let mut resp = HttpResponse::empty(302, "Found");
@@ -122,12 +121,7 @@ async fn http_client_rpc_service_revalidates_redirects_and_enforces_max_redirect
             })
         }
 
-        fn websocket(
-            &self,
-            _url: Url,
-            _init: WebSocketInit,
-            _proxy_scope: Option<HttpProxyScope>,
-        ) -> Result<ClientWebSocket, HttpError> {
+        fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
             Err(HttpError::config_error("websocket unused in test"))
         }
     }
@@ -251,8 +245,8 @@ async fn dns_cache_forbidden_ip_not_cached_and_loopback_resolves() {
 async fn http_client_rpc_service_strips_proxy_authorization_pins_hops_and_shares_body() {
     use cordis_core::Context;
     use cordis_http::{
-        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpHeaders, HttpProxyScope,
-        HttpResponse, HttpTransport, WebSocketInit,
+        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpHeaders, HttpResponse,
+        HttpTransport, WebSocketInit,
     };
     use futures_util::future::BoxFuture;
 
@@ -274,7 +268,6 @@ async fn http_client_rpc_service_strips_proxy_authorization_pins_hops_and_shares
             &self,
             url: Url,
             init: FetchInit,
-            _proxy_scope: Option<HttpProxyScope>,
         ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
             let hops = Arc::clone(&self.hops);
             Box::pin(async move {
@@ -314,12 +307,7 @@ async fn http_client_rpc_service_strips_proxy_authorization_pins_hops_and_shares
             })
         }
 
-        fn websocket(
-            &self,
-            _url: Url,
-            _init: WebSocketInit,
-            _proxy_scope: Option<HttpProxyScope>,
-        ) -> Result<ClientWebSocket, HttpError> {
+        fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
             Err(HttpError::config_error("websocket unused in test"))
         }
     }
@@ -435,7 +423,7 @@ async fn http_client_rpc_service_strips_proxy_authorization_pins_hops_and_shares
 
 #[cfg(feature = "http-bridge")]
 #[tokio::test]
-async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configured_proxy() {
+async fn http_client_rpc_service_blocks_loopback_and_private_targets() {
     use cordis_core::Context;
     use cordis_http::{Http, HttpConfig, HttpTransport, NtexHttpTransport};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -462,37 +450,14 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
         }
     });
 
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
-    let proxy_hits = Arc::new(AtomicUsize::new(0));
-    let proxy_hits_srv = Arc::clone(&proxy_hits);
-    let proxy_handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = proxy_listener.accept().await else {
-                break;
-            };
-            proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let _ = sock
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied",
-                )
-                .await;
-        }
-    });
-
     let ctx = Context::new();
     let fs = Arc::new(cordis_fs::Fs::new());
-    let http_cfg = HttpConfig {
-        proxy_agent: Some(format!("http://127.0.0.1:{}", proxy_addr.port())),
-        ..HttpConfig::default()
-    };
     let transport = Arc::new(NtexHttpTransport::with_workers(1));
     let transport_dyn: Arc<dyn cordis_http::HttpTransport> = transport.clone();
-    let http = Arc::new(Http::register_with(&ctx, http_cfg, fs, transport_dyn).unwrap());
+    let http =
+        Arc::new(Http::register_with(&ctx, HttpConfig::default(), fs, transport_dyn).unwrap());
 
-    // 1. Default strict policy blocks loopback & private targets even with proxy_agent configured.
+    // 1. Default strict policy blocks loopback & private targets.
     let strict_svc =
         http_client_rpc_service_with_policy(Arc::clone(&http), WasmHttpPolicy::default());
     for blocked in [
@@ -513,7 +478,7 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
         let err = strict_svc
             .call("request", req)
             .await
-            .expect_err("WASM HTTP RPC must block private/loopback target through proxy");
+            .expect_err("WASM HTTP RPC must block private/loopback target");
         assert!(
             err.contains("ssrf protection denied") || err.contains("SSRF blocked:"),
             "{blocked} -> {err}"
@@ -521,7 +486,7 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
     }
 
     // 2. Defense-in-depth: with `allow_loopback(true)` and `allow_private_ips == false`,
-    //    private and metadata targets must still be blocked before dialing the proxy,
+    //    private and metadata targets must still be blocked,
     //    while explicit loopback `127.0.0.1` is permitted.
     let loopback_svc = http_client_rpc_service_with_policy(
         http,
@@ -551,11 +516,6 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
     }
 
     assert_eq!(
-        proxy_hits.load(Ordering::SeqCst),
-        0,
-        "proxy must never be dialed for blocked WASM requests"
-    );
-    assert_eq!(
         target_hits.load(Ordering::SeqCst),
         0,
         "loopback target must never be reached for blocked WASM requests"
@@ -575,15 +535,14 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
         .expect("explicit loopback 127.0.0.1 must succeed when allow_loopback=true");
     let resp: HttpRpcResponse = decode_postcard(&raw_resp).unwrap();
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"proxied");
+    assert_eq!(resp.body, b"secret");
     assert_eq!(
-        proxy_hits.load(Ordering::SeqCst),
+        target_hits.load(Ordering::SeqCst),
         1,
-        "explicit loopback request should reach configured proxy once"
+        "explicit loopback request should reach loopback target once"
     );
 
     transport.close();
-    proxy_handle.abort();
     target_handle.abort();
 }
 
@@ -592,8 +551,8 @@ async fn http_client_rpc_service_blocks_loopback_and_private_even_with_configure
 async fn http_client_rpc_service_strips_forbidden_framing_hop_by_hop_and_host_headers() {
     use cordis_core::Context;
     use cordis_http::{
-        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpProxyScope, HttpResponse,
-        HttpTransport, WebSocketInit,
+        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport,
+        WebSocketInit,
     };
     use futures_util::future::BoxFuture;
 
@@ -606,7 +565,6 @@ async fn http_client_rpc_service_strips_forbidden_framing_hop_by_hop_and_host_he
             &self,
             _url: Url,
             init: FetchInit,
-            _proxy_scope: Option<HttpProxyScope>,
         ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
             let captured = Arc::clone(&self.captured);
             Box::pin(async move {
@@ -618,12 +576,7 @@ async fn http_client_rpc_service_strips_forbidden_framing_hop_by_hop_and_host_he
             })
         }
 
-        fn websocket(
-            &self,
-            _url: Url,
-            _init: WebSocketInit,
-            _proxy_scope: Option<HttpProxyScope>,
-        ) -> Result<ClientWebSocket, HttpError> {
+        fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
             Err(HttpError::config_error("websocket unused in test"))
         }
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
@@ -300,11 +300,52 @@ impl SchemaType {
     }
 }
 
+fn bounded_levenshtein(a: &[char], b: &[char], max_distance: usize) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > max_distance {
+        return None;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, cb) in b.iter().enumerate() {
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + usize::from(ca != cb));
+            row_min = row_min.min(curr[j + 1]);
+        }
+        if row_min > max_distance {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[b.len()] <= max_distance).then_some(prev[b.len()])
+}
+
 fn did_you_mean<'a>(target: &str, cands: impl IntoIterator<Item = &'a str>) -> String {
-    let m = cordis_core::diagnostics::find_closest_services(target, cands, 2);
-    if m.is_empty() {
+    const MAX_DISTANCE: usize = 2;
+    let target_len = target.chars().count();
+    let mut target_chars: Option<Vec<char>> = None;
+    let mut seen = HashSet::new();
+    let mut matches: Vec<(&'a str, usize)> = Vec::new();
+    for c in cands {
+        if c == target || !seen.insert(c) {
+            continue;
+        }
+        if c.chars().count().abs_diff(target_len) > MAX_DISTANCE {
+            continue;
+        }
+        let a = target_chars.get_or_insert_with(|| target.chars().collect());
+        let b: Vec<char> = c.chars().collect();
+        if let Some(dist) = bounded_levenshtein(a, &b, MAX_DISTANCE) {
+            matches.push((c, dist));
+        }
+    }
+    if matches.is_empty() {
         return String::new();
     }
-    let items: Vec<_> = m.iter().map(|n| format!("\"{n}\"")).collect();
+    matches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    let items: Vec<_> = matches.iter().map(|(n, _)| format!("\"{n}\"")).collect();
     format!(" (did you mean {}?)", items.join(" or "))
 }

@@ -1,5 +1,5 @@
 use cordis_core::Context;
-use cordis_http::{HeaderPatch, Http, HttpConfig, HttpErrorCode, RequestConfig};
+use cordis_http::{Http, HttpConfig, HttpErrorCode, RequestConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::harness::spawn_http_server;
@@ -108,7 +108,7 @@ async fn multi_value_headers_patch_merge_postcard_and_transport() {
 }
 
 #[tokio::test]
-async fn direct_fetch_and_websocket_reject_invalid_headers_with_config_error() {
+async fn direct_fetch_rejects_invalid_headers_with_config_error() {
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
@@ -131,36 +131,6 @@ async fn direct_fetch_and_websocket_reject_invalid_headers_with_config_error() {
         .await
         .unwrap_err();
     assert_eq!(bad_val_err.code(), Some(HttpErrorCode::ConfigError));
-
-    // WebSocket: invalid header name
-    let bad_ws_name_cfg = HttpConfig {
-        headers: HeaderPatch::new().set("X-Bad:Name", "ok"),
-        ..HttpConfig::default()
-    };
-    let ws_name_err = http
-        .ws("ws://127.0.0.1:1/ws", Some(bad_ws_name_cfg))
-        .unwrap_err();
-    match ws_name_err {
-        cordis_http::WsOpenError::Http(e) => {
-            assert_eq!(e.code(), Some(HttpErrorCode::ConfigError));
-        }
-        other => panic!("expected WsOpenError::Http(ConfigError), got {other:?}"),
-    }
-
-    // WebSocket: invalid header value (CRLF injection)
-    let bad_ws_val_cfg = HttpConfig {
-        headers: HeaderPatch::new().set("X-Test", "ok\r\nEvil: 1"),
-        ..HttpConfig::default()
-    };
-    let ws_val_err = http
-        .ws("ws://127.0.0.1:1/ws", Some(bad_ws_val_cfg))
-        .unwrap_err();
-    match ws_val_err {
-        cordis_http::WsOpenError::Http(e) => {
-            assert_eq!(e.code(), Some(HttpErrorCode::ConfigError));
-        }
-        other => panic!("expected WsOpenError::Http(ConfigError), got {other:?}"),
-    }
 
     ctx.fiber().dispose().await.unwrap();
 }

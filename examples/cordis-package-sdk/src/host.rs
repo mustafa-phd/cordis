@@ -155,9 +155,6 @@ mod imp {
         ssr_fragments: HashMap<String, v2::ssr::RenderFragmentResponse>,
         ssr_template_handler: Option<MockSsrTemplateFn>,
         ssr_templates: HashMap<String, v2::ssr::RenderTemplateResponse>,
-        packages: HashMap<String, v2::package_manager::PackageInfo>,
-        package_resolutions: HashMap<(String, Option<String>), String>,
-        package_agent: Option<v2::package_manager::AgentInfo>,
     }
 
     impl MockHostState {
@@ -198,9 +195,6 @@ mod imp {
                 ssr_fragments: HashMap::new(),
                 ssr_template_handler: None,
                 ssr_templates: HashMap::new(),
-                packages: HashMap::new(),
-                package_resolutions: HashMap::new(),
-                package_agent: None,
             }
         }
     }
@@ -904,47 +898,6 @@ mod imp {
         })
     }
 
-    pub(crate) fn v2_pm_get(
-        name: &str,
-    ) -> Result<Option<v2::package_manager::PackageInfo>, String> {
-        MOCK_HOST.with(|cell| Ok(cell.borrow().packages.get(name).cloned()))
-    }
-
-    pub(crate) fn v2_pm_list_packages() -> Result<Vec<v2::package_manager::PackageInfo>, String> {
-        MOCK_HOST.with(|cell| {
-            let mut pkgs: Vec<_> = cell.borrow().packages.values().cloned().collect();
-            pkgs.sort_by(|a, b| a.name.cmp(&b.name));
-            Ok(pkgs)
-        })
-    }
-
-    pub(crate) fn v2_pm_resolve(
-        specifier: &str,
-        from_dir: Option<&str>,
-    ) -> Result<Option<String>, String> {
-        MOCK_HOST.with(|cell| {
-            let state = cell.borrow();
-            let exact = (specifier.to_string(), from_dir.map(ToString::to_string));
-            if let Some(resolved) = state.package_resolutions.get(&exact) {
-                return Ok(Some(resolved.clone()));
-            }
-            if from_dir.is_some() {
-                let fallback = (specifier.to_string(), None);
-                return Ok(state.package_resolutions.get(&fallback).cloned());
-            }
-            Ok(None)
-        })
-    }
-
-    pub(crate) fn v2_pm_agent() -> Result<v2::package_manager::AgentInfo, String> {
-        MOCK_HOST.with(|cell| {
-            cell.borrow()
-                .package_agent
-                .clone()
-                .ok_or_else(|| String::from("no mock package manager agent configured"))
-        })
-    }
-
     pub(crate) fn v2_kv_get(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
         let now_ms = mock_now_utc_ms();
         MOCK_HOST.with(|cell| {
@@ -1576,38 +1529,6 @@ mod imp {
             })
         }
 
-        /// Seeds package metadata for `v2::package_manager::get` and `list_packages`.
-        pub fn seed_package(&self, info: v2::package_manager::PackageInfo) -> &Self {
-            MOCK_HOST.with(|cell| {
-                cell.borrow_mut().packages.insert(info.name.clone(), info);
-            });
-            self
-        }
-
-        /// Seeds a module resolution mapping for `v2::package_manager::resolve`.
-        pub fn seed_package_resolution(
-            &self,
-            specifier: &str,
-            from_dir: Option<&str>,
-            resolved: impl Into<String>,
-        ) -> &Self {
-            MOCK_HOST.with(|cell| {
-                cell.borrow_mut().package_resolutions.insert(
-                    (specifier.to_string(), from_dir.map(ToString::to_string)),
-                    resolved.into(),
-                );
-            });
-            self
-        }
-
-        /// Seeds the package manager agent metadata for `v2::package_manager::agent`.
-        pub fn seed_package_agent(&self, agent: v2::package_manager::AgentInfo) -> &Self {
-            MOCK_HOST.with(|cell| {
-                cell.borrow_mut().package_agent = Some(agent);
-            });
-            self
-        }
-
         // ── 0.1.0 lifecycle helpers ────────────────────────────────────────
 
         /// Dispatches a synthetic raw `postcard` event to registered guest handlers.
@@ -1742,8 +1663,7 @@ pub(crate) use imp::{
     v2_env_get, v2_env_list_keys, v2_fs_read_dir, v2_fs_stat, v2_http_request,
     v2_kv_compare_and_swap, v2_kv_delete, v2_kv_exists, v2_kv_get, v2_kv_get_with_version,
     v2_kv_increment, v2_kv_list_keys, v2_kv_list_keys_prefix, v2_kv_set, v2_kv_set_with_ttl,
-    v2_logger_log, v2_pm_agent, v2_pm_get, v2_pm_list_packages, v2_pm_resolve,
-    v2_server_register_route, v2_server_unregister_route, v2_ssr_register_head_hook,
+    v2_logger_log, v2_server_register_route, v2_server_unregister_route, v2_ssr_register_head_hook,
     v2_ssr_register_slot_provider, v2_ssr_render_fragment, v2_ssr_render_template,
     v2_ssr_unregister_head_hook, v2_ssr_unregister_slot_provider, v2_timer_cancel,
     v2_timer_cancel_named, v2_timer_get_named, v2_timer_list_named, v2_timer_pause_named,

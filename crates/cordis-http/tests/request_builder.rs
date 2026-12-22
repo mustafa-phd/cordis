@@ -788,7 +788,7 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
     )
     .unwrap();
 
-    // CookieStore + timeouts + decompression/SSE limits + proxy/no_proxy + pinned_addrs + block_private_ips + allow_loopback
+    // CookieStore + timeouts + decompression/SSE limits + pinned_addrs + block_private_ips + allow_loopback
     let jar = Arc::new(MemoryCookieJar::new());
     let r1 = http
         .get("/set-cookie")
@@ -800,8 +800,6 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
         .auto_decompress(true)
         .max_decompression_ratio(20)
         .max_sse_event_bytes(1024)
-        .proxy_agent("http://127.0.0.1:1")
-        .no_proxy(vec!["127.0.0.1".into()])
         .pinned_addrs(vec![addr])
         .block_private_ips(true)
         .allow_loopback(true)

@@ -1,4 +1,4 @@
-//! `Server` runtime, route registration, HTTP/WebSocket pipeline, and `ntex` HTTP/1.1+HTTP/2 adapter.
+//! `Server` runtime, route registration, HTTP pipeline, and `ntex` HTTP/1.1+HTTP/2 adapter.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -33,10 +33,8 @@ use crate::protocol::*;
 use crate::route::{OpenApiInfo, RouteIndex, RouteParams, RoutePath, build_openapi_document_bytes};
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
-use crate::websocket::{ServerWebSocket, accept_ntex_upgrade};
 
 type RouteOut = BoxFuture<'static, Result<Option<HttpResponseData>, ServerError>>;
-type WsOut = BoxFuture<'static, Result<ServerWebSocket, ServerError>>;
 type LazyPayload = (
     Payload,
     oneshot::Receiver<mpsc::Sender<Result<Bytes, ServerError>>>,
@@ -45,15 +43,8 @@ type LazyPayload = (
 pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
 pub type HttpMiddleware =
     Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
-pub type WsOptionsAcceptFn = Arc<dyn Fn(WsAcceptOptions) -> WsOut + Send + Sync + 'static>;
-pub type WsOptionsHandler =
-    Arc<dyn Fn(Request, WsOptionsAcceptFn) -> RouteOut + Send + Sync + 'static>;
 
-enum RouteHandler {
-    Http(HttpMiddleware),
-    Ws(Option<WsOptionsHandler>),
-}
-type RouteEntry = (Arc<RouteDescriptor>, RouteHandler);
+type RouteEntry = (Arc<RouteDescriptor>, HttpMiddleware);
 type NtexRuntime = (
     ntex::server::Server,
     ntex::rt::System,
@@ -97,7 +88,6 @@ impl RouteHandle {
     }
 }
 pub type HttpRoute = RouteHandle;
-pub type WsRoute = RouteHandle;
 
 macro_rules! route_methods {
     ($($f:ident => $m:literal),*) => {
@@ -279,20 +269,19 @@ impl Server {
         };
         format!("{scheme}://{host}:{}", self.state.bound_port)
     }
-    fn collect_routes(&self, http_only: bool) -> Vec<RouteDescriptor> {
+    fn collect_routes(&self) -> Vec<RouteDescriptor> {
         let mut list: Vec<_> = read(&self.state.routes)
             .values()
-            .filter(|e| !http_only || matches!(e.0.kind, RouteKind::Http { .. }))
             .map(|e| (*e.0).clone())
             .collect();
         list.sort_by_key(|d| d.id);
         list
     }
     pub fn http_routes(&self) -> Vec<RouteDescriptor> {
-        self.collect_routes(true)
+        self.collect_routes()
     }
     pub fn routes(&self) -> Vec<RouteDescriptor> {
-        self.collect_routes(false)
+        self.collect_routes()
     }
     pub fn openapi_document_bytes(&self, info: &OpenApiInfo) -> Result<Vec<u8>, ServerError> {
         build_openapi_document_bytes(info, &self.routes()).map_err(ServerError::internal)
@@ -316,16 +305,11 @@ impl Server {
         ctx: &Context,
         kind: RouteKind,
         path: impl Into<RoutePath>,
-        handler: RouteHandler,
+        handler: HttpMiddleware,
         options: RouteOptions,
     ) -> Result<Arc<RouteHandle>, ServerError> {
         let full = path.into().as_str().to_owned();
         let id = self.state.next_route_id.fetch_add(1, Ordering::Relaxed);
-        let name = if matches!(kind, RouteKind::Ws) {
-            "server.ws_route"
-        } else {
-            "server.http_route"
-        };
         let pattern = RoutePatternDescriptor::Pattern {
             prefix: String::new(),
             pattern: full.clone(),
@@ -343,7 +327,7 @@ impl Server {
             disposed: AtomicBool::new(false),
         });
         let rd = Arc::clone(&handle);
-        on_dispose(ctx, name, move || rd.dispose())?;
+        on_dispose(ctx, "server.http_route", move || rd.dispose())?;
         write(&self.state.routes).insert(id, Arc::new((descriptor, handler)));
         write(&self.state.index).insert(id, &full);
         Ok(handle)
@@ -360,7 +344,7 @@ impl Server {
         let kind = RouteKind::Http {
             method: method.to_ascii_lowercase(),
         };
-        self.insert_route(ctx, kind, path, RouteHandler::Http(handler), options)
+        self.insert_route(ctx, kind, path, handler, options)
     }
     route_methods!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS", all => "ALL");
 
@@ -400,15 +384,6 @@ impl Server {
             options: RouteOptions::new(),
             hooks: RouteHooks::new(),
         }
-    }
-    pub fn ws_with_options(
-        &self,
-        ctx: &Context,
-        path: impl Into<RoutePath>,
-        handler: Option<WsOptionsHandler>,
-        options: RouteOptions,
-    ) -> Result<Arc<WsRoute>, ServerError> {
-        self.insert_route(ctx, RouteKind::Ws, path, RouteHandler::Ws(handler), options)
     }
 
     pub async fn inject(&self, req: InjectRequest) -> InjectResponse {
@@ -714,18 +689,6 @@ impl RouteGroup {
     ) -> Result<Arc<HttpRoute>, ServerError> {
         self.register_http(method, path, typed_wasm_middleware(handler), options)
     }
-    pub fn ws_with_options(
-        &self,
-        path: impl Into<RoutePath>,
-        handler: Option<WsOptionsHandler>,
-        options: RouteOptions,
-    ) -> Result<Arc<WsRoute>, ServerError> {
-        let full_path = join_route_prefix(&self.prefix, path.into().as_str());
-        let mut merged = self.options.clone();
-        merged.merge_overrides(&options);
-        self.server
-            .ws_with_options(&self.ctx, full_path, handler, merged)
-    }
 }
 
 async fn evaluate_health_probe(state: &ServerState, req: &Request) -> Option<HttpResponseData> {
@@ -943,9 +906,7 @@ async fn dispatch_http_request(
             .into_iter()
             .filter_map(|(id, params)| {
                 let e = routes.get(&id)?;
-                let RouteKind::Http { method: ref rm } = e.0.kind else {
-                    return None;
-                };
+                let RouteKind::Http { method: ref rm } = e.0.kind;
                 (rm == "all" || rm == &method || (method == "head" && rm == "get"))
                     .then(|| (Arc::clone(e), params))
             })
@@ -979,9 +940,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
         let Some((entry, params)) = ctx.3.get(idx) else {
             return Ok(None);
         };
-        let RouteHandler::Http(ref handler) = entry.1 else {
-            return Ok(None);
-        };
+        let handler = &entry.1;
         let (state, req, res) = (&ctx.0, &ctx.1, &ctx.2);
         req.set_params(params.clone());
         req.set_body_limit(
@@ -1081,87 +1040,6 @@ async fn handle_error(state: &Arc<ServerState>, req: &Request, res: &Response, e
         .bytes(to_json_vec(&obj).unwrap_or_default());
 }
 
-async fn handle_upgrade(
-    state: Arc<ServerState>,
-    ntex_req: HttpRequest,
-) -> Option<HttpResponseData> {
-    let mut req = Request::new(
-        "GET",
-        ntex_req.uri().path_and_query().as_str().to_owned(),
-        ntex_headers(&ntex_req),
-        None,
-        state.config.body_limit,
-    );
-    if let Some(addr) = ntex_req.peer_addr() {
-        req = req.with_remote_addr(addr.ip().to_string());
-    }
-    if let Ok(Ok(Some(resp))) = state
-        .ctx
-        .events()
-        .cascade_async::<ServerUpgradeEvent, _>(
-            Arc::new(ServerUpgradePayload { req: req.clone() }),
-            || Box::pin(async { Ok(Ok(None)) }),
-        )
-        .await
-    {
-        return Some(resp);
-    }
-    let Some((entry, params)) = ({
-        let routes = read(&state.routes);
-        read(&state.index)
-            .match_all(req.path())
-            .into_iter()
-            .find_map(|(id, p)| {
-                let e = routes.get(&id)?;
-                matches!(e.0.kind, RouteKind::Ws).then(|| (Arc::clone(e), p))
-            })
-    }) else {
-        return Some(HttpResponseData::new(404, Bytes::new()));
-    };
-    req.set_params(params);
-    let RouteHandler::Ws(Some(ref handler)) = entry.1 else {
-        let _ = accept_ntex_upgrade(ntex_req, WsAcceptOptions::default(), &state.config).await;
-        return None;
-    };
-    let (accept_tx, mut accept_rx) = oneshot::channel::<(
-        WsAcceptOptions,
-        oneshot::Sender<Result<ServerWebSocket, ServerError>>,
-    )>();
-    let slot = Arc::new(Mutex::new(Some(accept_tx)));
-    let accept_fn: WsOptionsAcceptFn = Arc::new(move |opts| {
-        let slot = Arc::clone(&slot);
-        Box::pin(async move {
-            let tx = lock(&slot)
-                .take()
-                .ok_or_else(|| ServerError::internal("upgrade already accepted"))?;
-            let (rtx, rrx) = oneshot::channel();
-            tx.send((opts, rtx))
-                .map_err(|_| ServerError::internal("upgrade closed"))?;
-            rrx.await
-                .map_err(|_| ServerError::internal("upgrade aborted"))?
-        })
-    });
-    let mut fut = Box::pin(AssertUnwindSafe((handler)(req, accept_fn)).catch_unwind());
-    let (mut accepted, mut nr_opt) = (false, Some(ntex_req));
-    let outcome = loop {
-        tokio::select! {
-            res = &mut fut => break res,
-            req_accept = &mut accept_rx, if !accepted => {
-                accepted = true;
-                if let Ok((opts, reply)) = req_accept && let Some(nr) = nr_opt.take() {
-                    let _ = reply.send(accept_ntex_upgrade(nr, opts, &state.config).await);
-                }
-            }
-        }
-    };
-    nr_opt.map(|_| match outcome {
-        Ok(Ok(Some(r))) => r,
-        Ok(Ok(None)) => HttpResponseData::new(400, Bytes::new()),
-        Ok(Err(ServerError::Http(e))) => HttpResponseData::text(e.status, e.message),
-        _ => HttpResponseData::new(500, Bytes::new()),
-    })
-}
-
 fn ntex_headers(req: &HttpRequest) -> Headers {
     let mut h = Headers::new();
     for (k, v) in req.headers() {
@@ -1215,14 +1093,6 @@ async fn handle_ntex_request(
     ntex_req: HttpRequest,
     payload: Payload,
 ) -> HttpResponse {
-    if ntex_req.head().upgrade() {
-        state.active_requests.fetch_add(1, Ordering::AcqRel);
-        let _guard = ActiveGuard(Arc::clone(&state));
-        return match handle_upgrade(state, ntex_req).await {
-            Some(resp) => encode_ntex_response(resp),
-            None => HttpResponse::Ok().build(),
-        };
-    }
     let url = ntex_req.uri().path_and_query().as_str().to_owned();
     let method = ntex_req.method().as_str().to_owned();
     let headers = ntex_headers(&ntex_req);

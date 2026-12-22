@@ -562,7 +562,7 @@ fn server_response_ergonomic_constructors_work() {
 }
 
 #[test]
-fn ssr_package_manager_and_fs_ext_clients_round_trip_with_chained_mocks() {
+fn ssr_and_fs_ext_clients_round_trip_with_chained_mocks() {
     let harness = TestHarness::new();
 
     // 1. ssr
@@ -619,69 +619,7 @@ fn ssr_package_manager_and_fs_ext_clients_round_trip_with_chained_mocks() {
     assert_eq!(hook_id, 5);
     assert!(ssr::unregister_head_hook(5).unwrap());
 
-    // 2. package_manager
-    let pkg = package_manager::PackageInfo {
-        name: "cordis".to_string(),
-        version: Some("0.1.0".to_string()),
-        resolution: "workspace:*".to_string(),
-        local: true,
-        realpath: "/workspace/packages/cordis".to_string(),
-    };
-    let pkg_for_get = pkg.clone();
-    let pkg_for_list = pkg.clone();
-    harness
-        .mock_service_typed::<
-            package_manager::GetPackageRequest,
-            package_manager::GetPackageResponse,
-            _,
-        >(SERVICE_PACKAGE_MANAGER, "get", move |req| {
-            Ok(package_manager::GetPackageResponse {
-                package: (req.name == "cordis").then(|| pkg_for_get.clone()),
-            })
-        })
-        .mock_service_typed::<(), package_manager::ListPackagesResponse, _>(
-            SERVICE_PACKAGE_MANAGER,
-            "list",
-            move |()| {
-                Ok(package_manager::ListPackagesResponse {
-                    packages: vec![pkg_for_list.clone()],
-                })
-            },
-        )
-        .mock_service_typed::<
-            package_manager::ResolvePackageRequest,
-            package_manager::ResolvePackageResponse,
-            _,
-        >(SERVICE_PACKAGE_MANAGER, "resolve", |req| {
-            assert_eq!(req.specifier, "cordis");
-            assert_eq!(req.from_dir.as_deref(), Some("/workspace"));
-            Ok(package_manager::ResolvePackageResponse {
-                resolved_path: Some("/workspace/packages/cordis/index.js".to_string()),
-            })
-        })
-        .mock_service_typed::<(), package_manager::AgentInfoResponse, _>(
-            SERVICE_PACKAGE_MANAGER,
-            "agent",
-            |()| {
-                Ok(package_manager::AgentInfoResponse {
-                    name: "pnpm".to_string(),
-                    version: Some("10.0.0".to_string()),
-                })
-            },
-        );
-
-    assert_eq!(package_manager::get("cordis").unwrap(), Some(pkg.clone()));
-    assert_eq!(package_manager::get("unknown").unwrap(), None);
-    assert_eq!(package_manager::list().unwrap(), vec![pkg]);
-    assert_eq!(
-        package_manager::resolve("cordis", Some("/workspace")).unwrap(),
-        Some("/workspace/packages/cordis/index.js".to_string())
-    );
-    let agent = package_manager::agent().unwrap();
-    assert_eq!(agent.name, "pnpm");
-    assert_eq!(agent.version.as_deref(), Some("10.0.0"));
-
-    // 3. Extended WIT fs operations (mkdir, rename, remove, watch, unwatch)
+    // 2. Extended WIT fs operations (mkdir, rename, remove, watch, unwatch)
     fs::mkdir("cache/nested", true).unwrap();
     assert_eq!(
         fs::stat("cache/nested").unwrap().entry_type,

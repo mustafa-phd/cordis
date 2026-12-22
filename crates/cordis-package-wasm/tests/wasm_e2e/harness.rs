@@ -28,14 +28,6 @@ pub(super) struct FsEscapeRequest {
     pub(super) target: String,
 }
 
-#[cfg(feature = "package-manager-bridge")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct PmQueryResponse {
-    pub(super) list: Vec<cordis_package_wasm::PackageInfo>,
-    pub(super) found: Option<cordis_package_wasm::PackageInfo>,
-    pub(super) resolved: Option<String>,
-}
-
 #[path = "../common/mod.rs"]
 mod common;
 
@@ -177,7 +169,7 @@ pub(super) fn compiled_e2e_guest_v2_strict_schema_wasm() -> Option<PathBuf> {
     Some(wasm_path)
 }
 
-pub(super) fn e2e_allowed_events() -> [&'static str; 14] {
+pub(super) fn e2e_allowed_events() -> [&'static str; 13] {
     [
         "http:init_item",
         "http:dynamic_post",
@@ -186,7 +178,6 @@ pub(super) fn e2e_allowed_events() -> [&'static str; 14] {
         "cmd:http_get",
         "cmd:ssr_render",
         "ssr:head",
-        "cmd:pm_query",
         "cmd:fs_workflow",
         "cmd:fs_watch",
         "cmd:fs_unwatch",

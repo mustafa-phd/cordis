@@ -8,9 +8,9 @@ use cordis_fs::Fs;
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_http::{
     DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta,
-    HttpFetchEvent, HttpResponse, NtexHttpTransport, ProxyDescriptor, RequestBody, RequestConfig,
-    ResponseType, RetryConfig, ServerSentEvent, SocksDnsMode, SocksProxyDescriptor, SocksVersion,
-    from_postcard_bytes, parse_event_stream, to_postcard_bytes, validate_http_config,
+    HttpFetchEvent, HttpResponse, NtexHttpTransport, RequestBody, RequestConfig, ResponseType,
+    RetryConfig, ServerSentEvent, from_postcard_bytes, parse_event_stream, to_postcard_bytes,
+    validate_http_config,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -206,8 +206,6 @@ fn config_validation_and_postcard_round_trips() {
     let valid_cfg = HttpConfig {
         base_url: Some("https://api.example.com".into()),
         timeout: Some(3000),
-        proxy_agent: Some("http://127.0.0.1:8080".into()),
-        no_proxy: Some(vec!["localhost".into(), ".internal".into()]),
         keep_alive: Some(true),
         retry: Some(RetryConfig {
             max_retries: Some(2),
@@ -227,27 +225,6 @@ fn config_validation_and_postcard_round_trips() {
     let cfg_bytes = to_postcard_bytes(&valid_cfg).unwrap();
     let cfg_back: HttpConfig = from_postcard_bytes(&cfg_bytes).unwrap();
     assert_eq!(cfg_back, valid_cfg);
-
-    // Postcard binary round-trip: ProxyDescriptor (HTTP and SOCKS)
-    let http_proxy = ProxyDescriptor::Http {
-        url: "http://user:pass@127.0.0.1:8080".into(),
-    };
-    let hp_bytes = to_postcard_bytes(&http_proxy).unwrap();
-    let hp_back: ProxyDescriptor = from_postcard_bytes(&hp_bytes).unwrap();
-    assert_eq!(hp_back, http_proxy);
-
-    let socks_proxy = ProxyDescriptor::Socks(SocksProxyDescriptor {
-        version: SocksVersion::V5,
-        host: "127.0.0.1".into(),
-        port: 1080,
-        dns: SocksDnsMode::Remote,
-        username: Some("alice".into()),
-        password: Some("s3cr3t".into()),
-        timeout: Some(5000),
-    });
-    let sp_bytes = to_postcard_bytes(&socks_proxy).unwrap();
-    let sp_back: ProxyDescriptor = from_postcard_bytes(&sp_bytes).unwrap();
-    assert_eq!(sp_back, socks_proxy);
 
     // Postcard binary round-trip: HttpErrorMeta
     let err_meta = HttpErrorMeta {

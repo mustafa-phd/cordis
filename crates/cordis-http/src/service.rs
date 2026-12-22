@@ -5,7 +5,6 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -15,23 +14,21 @@ use cordis_fs::Fs;
 use serde::Serialize;
 use url::Url;
 
-use crate::LruCache;
 use crate::body::{
     AUTO_ACCEPT_ENCODING, DecodedValue, HttpRequestMeta, HttpResponse, MultipartForm, RequestBody,
     maybe_decompress_response,
 };
 use crate::config::cookie::CookieStore;
 use crate::config::{
-    HeaderPatch, HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver,
-    RedirectMode, RequestConfig, ResponseType, RetryConfig, bypass_proxy, compute_backoff_delay,
-    default_validate_status, merge_headers, parse_retry_after, redirect_changes_host_or_port,
-    resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url, validate_http_config,
+    HeaderPatch, HttpConfig, HttpIntercept, RedirectMode, RequestConfig, ResponseType, RetryConfig,
+    compute_backoff_delay, default_validate_status, merge_headers, parse_retry_after,
+    redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url,
+    sanitize_url, validate_http_config,
 };
 use crate::transport::HttpTransport;
 use crate::types::{
-    AbortController, AbortSignal, AbortSubscription, ClientWebSocket, FetchInit, HttpError,
-    HttpErrorCode, HttpFetchEvent, HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload,
-    WebSocketInit, handle_data_url, handle_file_url,
+    AbortController, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode,
+    HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url,
 };
 
 macro_rules! fns { ($($it:item)*) => { $($it)* }; }
@@ -42,19 +39,9 @@ pub type DecoderFn = Arc<
         + Sync,
 >;
 
-const PROXY_RESOLUTION_CACHE_CAPACITY: usize = 256;
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 
-#[derive(Debug)]
-pub enum WsOpenError {
-    Http(HttpError),
-    Core(CoreError),
-}
 fns! {
-    impl fmt::Display for WsOpenError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::Http(e) => fmt::Display::fmt(e, f), Self::Core(e) => fmt::Display::fmt(e, f) } } }
-    impl std::error::Error for WsOpenError {}
-    impl From<HttpError> for WsOpenError { fn from(e: HttpError) -> Self { Self::Http(e) } }
-    impl From<CoreError> for WsOpenError { fn from(e: CoreError) -> Self { Self::Core(e) } }
     pub fn default_transport() -> Arc<dyn HttpTransport> {
         #[cfg(not(target_arch = "wasm32"))]
         return Arc::new(crate::transport::NtexHttpTransport::new());
@@ -63,17 +50,9 @@ fns! {
     }
 }
 
-struct RegisteredProxy {
-    id: u64,
-    scheme: String,
-    resolver: ProxyResolver,
-}
 struct HttpShared {
     transport: Arc<dyn HttpTransport>,
     fs: Option<Fs>,
-    next_reg_id: AtomicU64,
-    proxy_resolvers: RwLock<Vec<RegisteredProxy>>,
-    proxy_cache: Mutex<LruCache<String, (ProxyDescriptor, Option<HttpProxyScope>)>>,
     decoders: RwLock<HashMap<String, DecoderFn>>,
 }
 
@@ -103,32 +82,15 @@ impl Http {
         pub fn config(&self) -> &HttpConfig { &self.config }
         pub fn for_context(&self, ctx: &Context) -> Self { Self { ctx: ctx.use_site(), config: self.config.clone(), shared: Arc::clone(&self.shared) } }
         pub fn extend(&self, config: HttpConfig) -> Self { Self { ctx: self.ctx.clone(), config: self.config.merge(&config), shared: Arc::clone(&self.shared) } }
-        pub fn proxy<F: Fn(&Url) -> ProxyDescriptor + Send + Sync + 'static>(&self, schemes: &[&str], resolver: F) -> Result<Disposable, CoreError> { self.proxy_in(&self.ctx, schemes, resolver) }
         pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig { let merged = cordis_core::Service::resolve_intercept(self, &self.ctx); ov.map_or(merged.clone(), |o| merged.merge(o)) }
         pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: method.into(), url: url.into(), req: RequestConfig::default(), build_err: None } }
-        pub fn ws(&self, url: &str, ov: Option<HttpConfig>) -> Result<ClientWebSocket, WsOpenError> { self.ws_with_init(url, WebSocketInit::default(), ov) }
         fn register_inner(ctx: &Context, config: HttpConfig, fs: Option<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
             validate_http_config(&config).map_err(|e| CoreError::custom(e.to_string()))?;
-            let svc = Self { ctx: ctx.clone(), config, shared: Arc::new(HttpShared { transport, fs, next_reg_id: AtomicU64::new(1), proxy_resolvers: RwLock::new(Vec::new()), proxy_cache: Mutex::new(LruCache::with_capacity(PROXY_RESOLUTION_CACHE_CAPACITY)), decoders: RwLock::new(HashMap::new()) }) };
+            let svc = Self { ctx: ctx.clone(), config, shared: Arc::new(HttpShared { transport, fs, decoders: RwLock::new(HashMap::new()) }) };
             ctx.services().provide(Arc::new(svc.clone()))?;
             let tr = Arc::clone(&svc.shared.transport);
             let _ = ctx.fiber().effect(move || { let tr = Arc::clone(&tr); Ok(EffectOutput::async_disposer(move || { let tr = Arc::clone(&tr); Box::pin(async move { tr.close_async().await; Ok(()) }) })) }, Some("std:http:transport"));
             Ok(svc)
-        }
-        pub fn proxy_in<F: Fn(&Url) -> ProxyDescriptor + Send + Sync + 'static>(&self, owner: &Context, schemes: &[&str], resolver: F) -> Result<Disposable, CoreError> {
-            let names: Vec<String> = schemes.iter().map(|s| s.to_ascii_lowercase()).collect();
-            let (shared, resolver): (_, ProxyResolver) = (Arc::clone(&self.shared), Arc::new(resolver));
-            owner.fiber().effect(move || {
-                let id = shared.next_reg_id.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut list) = shared.proxy_resolvers.write() { for s in &names { list.push(RegisteredProxy { id, scheme: s.clone(), resolver: Arc::clone(&resolver) }); } }
-                let (sd, nd) = (Arc::clone(&shared), names.clone());
-                Ok(EffectOutput::sync(move || {
-                    if let Ok(mut l) = sd.proxy_resolvers.write() { l.retain(|r| r.id != id); }
-                    if let Ok(mut c) = sd.proxy_cache.lock() { c.clear(); }
-                    for s in &nd { sd.transport.evict_proxy_scope(id, Some(s)); }
-                    Ok(())
-                }))
-            }, Some("ctx.std.http.proxy()"))
         }
         pub fn decoder<F: Fn(HttpResponse) -> Pin<Box<dyn Future<Output = Result<DecodedValue, HttpError>> + Send>> + Send + Sync + 'static>(&self, name: impl Into<String>, decoder: F) -> Result<Disposable, CoreError> {
             let (key, shared, dec): (_, _, DecoderFn) = (name.into(), Arc::clone(&self.shared), Arc::new(decoder));
@@ -137,19 +99,6 @@ impl Http {
                 let (sd, kd) = (Arc::clone(&shared), key.clone());
                 Ok(EffectOutput::sync(move || { if let Ok(mut m) = sd.decoders.write() { m.remove(&kd); } Ok(()) }))
             }, Some("ctx.std.http.decoder()"))
-        }
-        pub fn resolve_proxy_for_config(&self, target: &Url, cfg: &HttpConfig) -> Result<(ProxyDescriptor, Option<HttpProxyScope>), HttpError> {
-            let Some(agent) = cfg.proxy_agent.as_deref() else { return Ok((ProxyDescriptor::Direct, None)); };
-            if cfg.effective_no_proxy().is_some_and(|np| bypass_proxy(target, &np)) { return Ok((ProxyDescriptor::Direct, None)); }
-            let parsed = Url::parse(agent).map_err(|e| HttpError::invalid_url(format!("invalid proxy_agent URL: {e}")))?;
-            let scheme = parsed.scheme().to_ascii_lowercase();
-            if let Ok(mut c) = self.shared.proxy_cache.lock() && let Some(h) = c.get(&agent.to_owned()) { return Ok(h.clone()); }
-            let custom = self.shared.proxy_resolvers.read().ok().and_then(|l| l.iter().rev().find(|r| r.scheme == scheme).map(|r| (r.id, Arc::clone(&r.resolver))));
-            let entry = if let Some((id, res)) = custom { (res(&parsed), Some(HttpProxyScope { registration_id: id, scheme })) }
-                else if scheme == "http" || scheme == "https" { (ProxyDescriptor::Http { url: agent.to_owned() }, None) }
-                else { return Err(HttpError::config_error(format!("unsupported proxy scheme '{scheme}' for {}", sanitize_url(agent)))); };
-            if let Ok(mut c) = self.shared.proxy_cache.lock() { c.insert(agent.to_owned(), entry.clone()); }
-            Ok(entry)
         }
         pub async fn request(&self, url: &str, mut req_cfg: RequestConfig) -> Result<HttpResponse, HttpError> {
             let method = req_cfg.method.as_deref().unwrap_or("GET").trim().to_ascii_uppercase();
@@ -188,7 +137,7 @@ impl Http {
                 method: method.to_owned(), headers: cur_headers, body: initial_body, keep_alive: Some(cfg.effective_keep_alive()),
                 redirect: redirect_mode, max_redirects: Some(max_redirects), connect_timeout: cfg.connect_timeout.or(cfg.timeout),
                 headers_timeout: cfg.headers_timeout.or(cfg.timeout), body_timeout: cfg.body_timeout.or(cfg.timeout),
-                signal: req_cfg.signal.clone(), proxy: None, pinned_addrs: req_cfg.pinned_addrs.clone(),
+                signal: req_cfg.signal.clone(), pinned_addrs: req_cfg.pinned_addrs.clone(),
                 block_private_ips: cfg.block_private_ips.unwrap_or(false), allow_loopback: cfg.allow_loopback.unwrap_or(false), tls: cfg.tls.clone().map(Arc::new),
             };
             let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: cfg.clone() });
@@ -203,15 +152,14 @@ impl Http {
                         let body_backup = init.body.try_clone_replayable();
                         let mut hop_headers = cur_headers.clone();
                         if let Some(st) = cookies && !hop_headers.contains("cookie") && let Some(h) = st.cookie_header_for_url(&cur_url) { hop_headers.set("cookie", h); }
-                        let (proxy, scope) = http.resolve_proxy_for_config(&cur_url, &cfg_c)?;
-                        (init.headers, init.signal, init.proxy) = (hop_headers, hop_sig, Some(proxy));
+                        (init.headers, init.signal) = (hop_headers, hop_sig);
                         if let Some(r) = handle_data_url(&cur_url, &init)? { return Ok(r.with_max_body_bytes(max_body)); }
                         if cur_url.scheme() == "file" {
                             let fs = http.shared.fs.clone().or_else(|| http.ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone())).ok_or_else(|| HttpError::config_error("file: URL requires std:fs service"))?;
                             if let Some(r) = handle_file_url(&cur_url, &init, &fs).await? { return Ok(r.with_max_body_bytes(max_body)); }
                         }
                         let hop_init = FetchInit { body: std::mem::take(&mut init.body), ..init.clone() };
-                        let mut resp = http.shared.transport.fetch(cur_url.clone(), hop_init, scope).await?;
+                        let mut resp = http.shared.transport.fetch(cur_url.clone(), hop_init).await?;
                         if let Some(st) = cookies { let sc = resp.headers.get_all("set-cookie"); if !sc.is_empty() { st.store_response_cookies(&cur_url, sc); } }
                         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
                             let rerr = |m: String| HttpError::redirect_error(&init.method, cur_url.as_str(), m);
@@ -245,23 +193,6 @@ impl Http {
                 }.await;
                 Ok(res)
             })).await.map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
-        }
-        pub fn ws_with_init(&self, url: &str, mut init: WebSocketInit, ov: Option<HttpConfig>) -> Result<ClientWebSocket, WsOpenError> {
-            let cfg = self.resolve_config(ov.as_ref());
-            let target = resolve_url(url, cfg.base_url.as_deref(), &[])?;
-            if !matches!(target.scheme(), "ws" | "wss") { return Err(HttpError::invalid_url(format!("WebSocket requires ws/wss: {}", target.scheme())).into()); }
-            let mut h = merge_headers([&cfg.headers]);
-            for (k, v) in init.headers.iter() { h.append(k.to_owned(), v.to_owned()); }
-            for (k, v) in h.iter() { if !crate::config::is_valid_http_token(k) || !crate::config::is_valid_http_field_value(v) { return Err(HttpError::config_error(format!("invalid header: {k}")).into()); } }
-            (init.headers, init.timeout, init.tls) = (h, init.timeout.or(cfg.timeout), init.tls.or_else(|| cfg.tls.clone().map(Arc::new)));
-            let (proxy, scope) = self.resolve_proxy_for_config(&target, &cfg)?;
-            init.proxy = Some(proxy);
-            let payload = HttpWebSocketPayload { url: target.clone(), init: Mutex::new(init), config: cfg };
-            let transport = Arc::clone(&self.shared.transport);
-            let ws = self.ctx.events().cascade::<HttpWebSocketEvent, _>(&payload, || Ok(transport.websocket(target.clone(), payload.init(), scope.clone()))).map_err(|e| WsOpenError::Http(HttpError::simple(HttpErrorCode::NetworkError, e.to_string())))??;
-            let ws_w = ws.downgrade();
-            let _ = self.ctx.fiber().effect(move || { let c = ws_w.clone(); Ok(EffectOutput::sync(move || { if let Some(w) = c.upgrade() { w.close(1000, "context disposed"); } Ok(()) })) }, Some("ctx.std.http.ws()"));
-            Ok(ws)
         }
         async fn decode_response(&self, resp: HttpResponse, rt: ResponseType) -> Result<DecodedValue, HttpError> { match rt { ResponseType::Json => Ok(DecodedValue::JsonBytes(resp.json_bytes().await?)), ResponseType::Text => Ok(DecodedValue::Text(resp.text().await?)), ResponseType::ArrayBuffer | ResponseType::Blob => Ok(DecodedValue::Bytes(resp.bytes().await?)), ResponseType::Stream => Ok(DecodedValue::Stream(resp.stream())), ResponseType::EventStream => Ok(DecodedValue::EventStream(resp.event_stream())), ResponseType::Headers => { let h = resp.headers.clone(); resp.cancel(); Ok(DecodedValue::Headers(h)) } ResponseType::Custom(name) => { let dec = self.shared.decoders.read().ok().and_then(|m| m.get(&name).cloned()).ok_or_else(|| HttpError::config_error(format!("Unknown responseType: {name}")))?; dec(resp).await } } }
     }
@@ -301,7 +232,6 @@ impl<'a> RequestBuilder<'a> {
         param(k: impl Into<String>, v: impl Into<String>),
         body(b: impl Into<RequestBody>),
         multipart(form: MultipartForm),
-        proxy_agent(p: impl Into<String>),
         timeout(v: u64),
         connect_timeout(v: u64),
         headers_timeout(v: u64),
@@ -313,7 +243,6 @@ impl<'a> RequestBuilder<'a> {
         auto_decompress(v: bool),
         max_decompression_ratio(v: usize),
         cookie_store(v: Arc<dyn CookieStore>),
-        no_proxy(v: Vec<String>),
         retry(v: RetryConfig),
         block_private_ips(v: bool),
         allow_loopback(v: bool),

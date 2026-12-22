@@ -7,20 +7,13 @@ use cordis_package_wasm::{
     encode_postcard,
 };
 
-#[cfg(all(
-    feature = "http-bridge",
-    feature = "ssr-bridge",
-    feature = "package-manager-bridge"
-))]
+#[cfg(all(feature = "http-bridge", feature = "ssr-bridge"))]
 #[tokio::test]
-async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
+async fn e2e_wasm32_wasip2_builtin_http_and_ssr_bridges() {
     use cordis_http::{Http, HttpConfig, HttpFetchEvent, HttpResponse};
-    use cordis_package_manager::{
-        InstallState, PackageManager, PackageManagerConfig, PackageState,
-    };
     use cordis_package_wasm::{
         HttpRpcResponse, RenderFragmentResponse, SsrBridge, SsrFragmentBody, SsrHeadElement,
-        WasmResourceLimits, http_client_rpc_service, package_manager_rpc_service, ssr_rpc_service,
+        WasmResourceLimits, http_client_rpc_service, ssr_rpc_service,
     };
     use cordis_ssr::{HeadElement as SsrNativeHeadElement, PageInfo};
 
@@ -66,37 +59,7 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     ctx.provide_named("ssr", Arc::new(ssr_rpc_service(ssr_bridge.clone())))
         .unwrap();
 
-    // 3. Live `cordis-package-manager::PackageManager` bridge on a temporary workspace.
-    let tmp_ws = std::env::temp_dir().join(format!("cordis-wasm-e2e-pm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_ws);
-    let demo_pkg_dir = tmp_ws.join("plugins").join("demo-pkg");
-    std::fs::create_dir_all(&demo_pkg_dir).unwrap();
-    let pm = Arc::new(
-        PackageManager::new(&tmp_ws, PackageManagerConfig::default())
-            .await
-            .unwrap(),
-    );
-    let mut state = InstallState::new();
-    state.insert(
-        "plugins/demo-pkg".to_owned(),
-        PackageState {
-            name: "demo-pkg".to_owned(),
-            version: Some("1.2.3".to_owned()),
-            resolution: "demo-pkg@1.2.3".to_owned(),
-            local: false,
-            realpath: demo_pkg_dir
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        },
-    );
-    pm.set_state(state).await;
-    ctx.provide_named("package_manager", Arc::new(package_manager_rpc_service(pm)))
-        .unwrap();
-
     let Some(wasm_path) = compiled_e2e_guest_wasm() else {
-        let _ = std::fs::remove_dir_all(&tmp_ws);
         return;
     };
     let limits = WasmResourceLimits {
@@ -113,7 +76,7 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
         compiled.clone(),
-        Inject::from(["http", "ssr", "package_manager"]),
+        Inject::from(["http", "ssr"]),
         Some(observer.clone()),
     );
 
@@ -202,7 +165,6 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
         Inject::from_names([
             cordis_package_wasm::SERVICE_HTTP,
             cordis_package_wasm::SERVICE_SSR,
-            cordis_package_wasm::SERVICE_PACKAGE_MANAGER,
         ]),
         Some(observer_second.clone()),
     );
@@ -237,30 +199,9 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     assert!(observer_second.drop_tracker().all_dropped());
     assert_eq!(ssr_bridge.hook_count(), 1);
 
-    // Verify `package_manager` bridge queries.
-    let pm_resp: PmQueryResponse = decode_postcard(
-        &handle
-            .call_event(
-                "cmd:pm_query",
-                encode_postcard(&"demo-pkg".to_owned()).unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(
-        pm_resp
-            .found
-            .as_ref()
-            .is_some_and(|p| p.name == "demo-pkg" && p.version.as_deref() == Some("1.2.3")),
-        "expected demo-pkg in pm_resp: {pm_resp:?}"
-    );
-    assert!(pm_resp.resolved.is_some());
-
     fiber.dispose().await.unwrap();
     assert!(observer.drop_tracker().all_dropped());
     assert_eq!(ssr_bridge.hook_count(), 0);
-    let _ = std::fs::remove_dir_all(&tmp_ws);
 }
 
 #[cfg(feature = "ssr-bridge")]
