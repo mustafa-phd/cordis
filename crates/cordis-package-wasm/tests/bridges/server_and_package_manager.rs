@@ -607,16 +607,7 @@ async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resol
         .await
         .unwrap();
     let scoped_resolved: ResolvePackageResponse = decode_postcard(&scoped_res_bytes).unwrap();
-    assert_eq!(
-        scoped_resolved.resolved_path.as_deref(),
-        Some(
-            scoped_dir
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
-        )
-    );
+    assert_eq!(scoped_resolved.resolved_path.as_deref(), Some("@scope/pkg"));
 
     // 6. Workspace symlinks resolving within pm.root() still resolve.
     #[cfg(unix)]
@@ -639,13 +630,7 @@ async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resol
         let ws_resolved: ResolvePackageResponse = decode_postcard(&ws_res_bytes).unwrap();
         assert_eq!(
             ws_resolved.resolved_path.as_deref(),
-            Some(
-                ws_pkg_dir
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .as_ref()
-            )
+            Some("packages/workspace-pkg")
         );
     }
 

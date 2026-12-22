@@ -1,17 +1,4 @@
 //! Wasmtime Component Model host runtime for Cordis.
-//!
-//! Provides:
-//! - Versioned WIT interfaces (`cordis:plugin@0.1.0` and typed `cordis:plugin@0.2.0`) for
-//!   `lifecycle`, `service`, `events`, `fs`, and built-in host capabilities.
-//! - `postcard` binary framing across the entire host/guest boundary (zero JSON).
-//! - Capability-scoped host imports enforcing `cordis-core::Inject` and `cordis-fs` virtual paths.
-//! - Per-store `StoreLimits`, fuel metering, and epoch interruption tied to `Fiber` disposal.
-//! - `WasmPluginLoader` integrating with `ComponentRegistry::use_component_with` and
-//!   `ComponentRegistry::replace` for in-process `.wasm` hot reload.
-//! - Optional `ntex` HTTP bridge (`feature = "ntex"`) exchanging `postcard` HTTP envelopes.
-//!
-//! On `wasm32` targets, only the `postcard` ABI envelopes ([`abi`]) and [`error`] types are
-//! compiled so workspace-wide `wasm32-unknown-unknown` builds succeed cleanly.
 
 pub mod abi;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,7 +13,39 @@ pub mod limits;
 pub mod loader;
 pub mod manifest;
 pub mod signature;
-pub mod wasm_policy;
+
+/// Canonical WASM-only plugin policy constants and zero-regex path validators.
+pub mod wasm_policy {
+    pub const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] =
+        &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
+    pub const FORBIDDEN_NATIVE_EXTENSION_STEMS: &[&str] =
+        &["node", "so", "dylib", "dll", "pyd", "sl"];
+
+    #[inline]
+    pub fn strip_query_and_fragment(path: &str) -> &str {
+        let without_frag = path.split('#').next().unwrap_or(path);
+        without_frag.split('?').next().unwrap_or(without_frag)
+    }
+
+    pub fn find_forbidden_native_extension(path: &str) -> Option<&'static str> {
+        let lower = strip_query_and_fragment(path).trim().to_ascii_lowercase();
+        FORBIDDEN_NATIVE_EXTENSIONS
+            .iter()
+            .copied()
+            .find(|ext| lower.ends_with(ext))
+    }
+
+    #[inline]
+    pub fn is_forbidden_native_extension(path: &str) -> bool {
+        find_forbidden_native_extension(path).is_some()
+    }
+
+    #[inline]
+    pub fn is_wasm_path(path: &str) -> bool {
+        let clean = strip_query_and_fragment(path).trim();
+        clean.len() >= 5 && clean[clean.len() - 5..].eq_ignore_ascii_case(".wasm")
+    }
+}
 
 pub use abi::{
     AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,

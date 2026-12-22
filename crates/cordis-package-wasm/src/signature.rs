@@ -1,8 +1,5 @@
 //! FIPS 204 ML-DSA-65 detached `.wasm.sig` signature envelopes, O(1) trust store,
 //! and strict-by-default [`WasmTrustPolicy`] for Cordis WASM plugins.
-//!
-//! Compiles cleanly on both native targets and `wasm32-unknown-unknown` with zero
-//! `unsafe` code, zero JSON, and binary `postcard` framing.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,60 +14,37 @@ use serde::{Deserialize, Serialize};
 use crate::error::WasmHostError;
 use crate::manifest::{WasmManifestLimits, WasmManifestSignature, WasmPluginManifest};
 
-/// Current binary format version of [`WasmSignatureEnvelope`].
 pub const WASM_SIGNATURE_ENVELOPE_VERSION: u16 = 1;
-
-/// FIPS 204 ML-DSA-65 domain-separation context for WASM plugin signatures.
 pub const WASM_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:plugin:v1";
-
-/// Detached signature sidecar extension appended to `.wasm` paths (`<plugin>.wasm.sig`).
 pub const WASM_SIGNATURE_SIDECAR_EXT: &str = "sig";
 
 const SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:sig-envelope:v1\0";
 const MANIFEST_SIGNING_PAYLOAD_DOMAIN_V1: &[u8] = b"cordis:wasm:manifest-sig:v1\0";
 const MANIFEST_SIGNING_PAYLOAD_DOMAIN_V2: &[u8] = b"cordis:wasm:manifest-sig:v2\0";
 
-/// Enforcement policy governing whether unsigned `.wasm` plugins are permitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WasmTrustPolicy {
-    /// Strict post-quantum signature enforcement (default): every `.wasm` plugin
-    /// must carry a valid ML-DSA-65 signature from a key in [`WasmTrustStore`]
-    /// (or an explicitly configured signature verifier).
     #[default]
     Strict,
-    /// Explicit development opt-out (`--allow-unsigned-wasm`): permits loading
-    /// unsigned `.wasm` plugins while recording unsigned-load events in the ledger.
     AllowUnsigned,
 }
 
-/// Cryptographic provenance returned after verifying a `.wasm` artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedWasmArtifact {
-    /// 32-byte BLAKE3 digest of the `.wasm` bytes.
     pub digest: Blake3Hash,
-    /// BLAKE3 key ID of the trusted ML-DSA-65 publisher key, or `None` when loaded
-    /// under [`WasmTrustPolicy::AllowUnsigned`].
     pub signer_key_id: Option<Blake3Hash>,
 }
 
-/// Detached `postcard`-encoded ML-DSA-65 signature envelope stored alongside a plugin
-/// as `<plugin>.wasm.sig`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmSignatureEnvelope {
-    /// Format version (must equal [`WASM_SIGNATURE_ENVELOPE_VERSION`]).
     pub version: u16,
-    /// 32-byte BLAKE3 fingerprint (`MlDsa65PublicKey::key_id`) of the signing key.
     pub key_id: Blake3Hash,
-    /// 32-byte BLAKE3 digest of the signed `.wasm` binary bytes.
     pub artifact_digest: Blake3Hash,
-    /// Optional logical plugin name bound into the signed payload.
     pub plugin_name: Option<String>,
-    /// FIPS 204 ML-DSA-65 signature (3,309 bytes) over the canonical signing payload.
     pub signature: MlDsa65Signature,
 }
 
 impl WasmSignatureEnvelope {
-    /// Computes the canonical domain-separated byte payload signed by ML-DSA-65.
     pub fn signing_payload(
         version: u16,
         key_id: &Blake3Hash,
@@ -83,83 +57,62 @@ impl WasmSignatureEnvelope {
             .update(&version.to_le_bytes())
             .update(key_id.as_bytes())
             .update(artifact_digest.as_bytes());
-        match plugin_name {
-            Some(name) => {
-                hasher.update(&[1u8]).update_len_prefixed(name.as_bytes());
-            }
-            None => {
-                hasher.update(&[0u8]);
-            }
-        }
+        hash_opt_str(&mut hasher, plugin_name);
         hasher.finalize()
     }
 
-    /// Signs `wasm_bytes` with `secret_key` using the OS CSPRNG (hedged FIPS 204 ML-DSA-65).
+    fn sign_with(
+        secret_key: &MlDsa65SecretKey,
+        wasm_bytes: &[u8],
+        plugin_name: Option<String>,
+        sign_fn: impl FnOnce(&MlDsa65SecretKey, &[u8]) -> Result<MlDsa65Signature, String>,
+    ) -> Result<Self, WasmHostError> {
+        let key_id = secret_key.public_key().key_id();
+        let artifact_digest = blake3_hash(wasm_bytes);
+        let payload = Self::signing_payload(
+            WASM_SIGNATURE_ENVELOPE_VERSION,
+            &key_id,
+            &artifact_digest,
+            plugin_name.as_deref(),
+        );
+        let signature = sign_fn(secret_key, payload.as_bytes())
+            .map_err(|reason| WasmHostError::InvalidSignatureEnvelope { reason })?;
+        Ok(Self {
+            version: WASM_SIGNATURE_ENVELOPE_VERSION,
+            key_id,
+            artifact_digest,
+            plugin_name,
+            signature,
+        })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sign(
         secret_key: &MlDsa65SecretKey,
         wasm_bytes: &[u8],
         plugin_name: Option<String>,
     ) -> Result<Self, WasmHostError> {
-        let key_id = secret_key.public_key().key_id();
-        let artifact_digest = blake3_hash(wasm_bytes);
-        let payload = Self::signing_payload(
-            WASM_SIGNATURE_ENVELOPE_VERSION,
-            &key_id,
-            &artifact_digest,
-            plugin_name.as_deref(),
-        );
-        let signature = secret_key
-            .sign(payload.as_bytes(), WASM_SIGNATURE_CONTEXT)
-            .map_err(|err| WasmHostError::InvalidSignatureEnvelope {
-                reason: err.to_string(),
-            })?;
-        Ok(Self {
-            version: WASM_SIGNATURE_ENVELOPE_VERSION,
-            key_id,
-            artifact_digest,
-            plugin_name,
-            signature,
+        Self::sign_with(secret_key, wasm_bytes, plugin_name, |sk, msg| {
+            sk.sign(msg, WASM_SIGNATURE_CONTEXT)
+                .map_err(|e| e.to_string())
         })
     }
 
-    /// Signs `wasm_bytes` with `secret_key` using deterministic FIPS 204 ML-DSA-65.
-    ///
-    /// Works identically on both native targets and `wasm32-unknown-unknown`.
     pub fn sign_deterministic(
         secret_key: &MlDsa65SecretKey,
         wasm_bytes: &[u8],
         plugin_name: Option<String>,
     ) -> Result<Self, WasmHostError> {
-        let key_id = secret_key.public_key().key_id();
-        let artifact_digest = blake3_hash(wasm_bytes);
-        let payload = Self::signing_payload(
-            WASM_SIGNATURE_ENVELOPE_VERSION,
-            &key_id,
-            &artifact_digest,
-            plugin_name.as_deref(),
-        );
-        let signature = secret_key
-            .sign_deterministic(payload.as_bytes(), WASM_SIGNATURE_CONTEXT)
-            .map_err(|err| WasmHostError::InvalidSignatureEnvelope {
-                reason: err.to_string(),
-            })?;
-        Ok(Self {
-            version: WASM_SIGNATURE_ENVELOPE_VERSION,
-            key_id,
-            artifact_digest,
-            plugin_name,
-            signature,
+        Self::sign_with(secret_key, wasm_bytes, plugin_name, |sk, msg| {
+            sk.sign_deterministic(msg, WASM_SIGNATURE_CONTEXT)
+                .map_err(|e| e.to_string())
         })
     }
 
-    /// Serializes this envelope to binary `postcard` bytes.
     pub fn to_postcard(&self) -> Result<Vec<u8>, WasmHostError> {
         postcard::to_allocvec(self).map_err(WasmHostError::Postcard)
     }
 
-    /// Deserializes a [`WasmSignatureEnvelope`] from binary `postcard` bytes,
-    /// rejecting trailing bytes and unsupported format versions.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
         let (envelope, trailing): (Self, &[u8]) =
             postcard::take_from_bytes(bytes).map_err(|err| {
@@ -186,7 +139,6 @@ impl WasmSignatureEnvelope {
         Ok(envelope)
     }
 
-    /// Returns the detached sidecar path `<wasm_path>.sig` for a `.wasm` plugin file.
     pub fn sidecar_path_for(wasm_path: &Path) -> PathBuf {
         let mut os = wasm_path.as_os_str().to_os_string();
         os.push(".");
@@ -195,81 +147,64 @@ impl WasmSignatureEnvelope {
     }
 }
 
-/// Binary `postcard` bundle of trusted ML-DSA-65 public keys for persisting or
-/// distributing a trust store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmTrustBundle {
     pub keys: Vec<MlDsa65PublicKey>,
 }
 
-/// O(1) trust store mapping 32-byte BLAKE3 key IDs to trusted FIPS 204 ML-DSA-65
-/// verifying keys.
 #[derive(Debug, Clone, Default)]
 pub struct WasmTrustStore {
     keys: HashMap<Blake3Hash, MlDsa65PublicKey>,
 }
 
 impl WasmTrustStore {
-    /// Creates an empty [`WasmTrustStore`].
     pub fn new() -> Self {
-        Self {
-            keys: HashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Inserts a trusted [`MlDsa65PublicKey`] and returns its BLAKE3 [`Blake3Hash`] key ID.
     pub fn insert(&mut self, public_key: MlDsa65PublicKey) -> Blake3Hash {
         let key_id = public_key.key_id();
         self.keys.insert(key_id, public_key);
         key_id
     }
 
-    /// Builder helper adding a trusted [`MlDsa65PublicKey`] to this store.
     pub fn with_key(mut self, public_key: MlDsa65PublicKey) -> Self {
         self.insert(public_key);
         self
     }
 
-    /// Merges all keys from `other` into this trust store.
     pub fn extend_from(&mut self, other: WasmTrustStore) {
         self.keys.extend(other.keys);
     }
 
-    /// Looks up a trusted [`MlDsa65PublicKey`] by its 32-byte BLAKE3 key ID in O(1) time.
     #[inline]
     pub fn get(&self, key_id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
         self.keys.get(key_id)
     }
 
-    /// Returns `true` if `key_id` is trusted in O(1) time.
     #[inline]
     pub fn contains(&self, key_id: &Blake3Hash) -> bool {
         self.keys.contains_key(key_id)
     }
 
-    /// Removes a key by its BLAKE3 key ID.
     pub fn remove(&mut self, key_id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
         self.keys.remove(key_id)
     }
 
-    /// Returns the number of trusted public keys in this store.
     #[inline]
     pub fn len(&self) -> usize {
         self.keys.len()
     }
 
-    /// Returns `true` if the trust store contains no keys.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
 
-    /// Iterates over all trusted key IDs.
     pub fn key_ids(&self) -> impl Iterator<Item = &Blake3Hash> {
         self.keys.keys()
     }
 
-    /// Serializes this trust store as a `postcard`-encoded [`WasmTrustBundle`].
     pub fn to_postcard(&self) -> Result<Vec<u8>, WasmHostError> {
         let mut pairs: Vec<(Blake3Hash, &MlDsa65PublicKey)> =
             self.keys.iter().map(|(&id, pk)| (id, pk)).collect();
@@ -280,17 +215,11 @@ impl WasmTrustStore {
         postcard::to_allocvec(&bundle).map_err(WasmHostError::Postcard)
     }
 
-    /// Deserializes either a single `postcard`-encoded [`MlDsa65PublicKey`], a
-    /// [`WasmTrustBundle`], or raw 1,952-byte FIPS 204 public key bytes into a [`WasmTrustStore`].
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
-        if let Ok((pk, trailing)) = postcard::take_from_bytes::<MlDsa65PublicKey>(bytes)
-            && trailing.is_empty()
-        {
+        if let Ok((pk, [])) = postcard::take_from_bytes::<MlDsa65PublicKey>(bytes) {
             return Ok(Self::new().with_key(pk));
         }
-        if let Ok((bundle, trailing)) = postcard::take_from_bytes::<WasmTrustBundle>(bytes)
-            && trailing.is_empty()
-        {
+        if let Ok((bundle, [])) = postcard::take_from_bytes::<WasmTrustBundle>(bytes) {
             let mut store = Self::new();
             for pk in bundle.keys {
                 store.insert(pk);
@@ -305,46 +234,30 @@ impl WasmTrustStore {
         })
     }
 
-    /// Loads trusted ML-DSA-65 public key(s) from a single key/bundle file or a directory
-    /// containing `.pk`, `.pub`, or `.trust.postcard` files.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_from_path(path: &Path) -> Result<Self, WasmHostError> {
-        let meta = std::fs::metadata(path).map_err(|source| WasmHostError::Io {
-            path: path.to_path_buf(),
+        let io_err = |p: &Path, source| WasmHostError::Io {
+            path: p.to_path_buf(),
             source,
-        })?;
+        };
+        let meta = std::fs::metadata(path).map_err(|e| io_err(path, e))?;
         if meta.is_file() {
-            let bytes = std::fs::read(path).map_err(|source| WasmHostError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            return Self::from_postcard(&bytes);
+            return Self::from_postcard(&std::fs::read(path).map_err(|e| io_err(path, e))?);
         }
         if meta.is_dir() {
-            let mut store = Self::new();
-            let entries = std::fs::read_dir(path).map_err(|source| WasmHostError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            let mut paths = Vec::new();
-            for entry in entries {
-                let entry = entry.map_err(|source| WasmHostError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                let child = entry.path();
-                if child.is_file() && is_trusted_key_dir_entry(&child) {
-                    paths.push(child);
-                }
-            }
+            let mut paths: Vec<PathBuf> = std::fs::read_dir(path)
+                .map_err(|e| io_err(path, e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| io_err(path, e))?
+                .into_iter()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && is_trusted_key_dir_entry(p))
+                .collect();
             paths.sort();
+            let mut store = Self::new();
             for child in paths {
-                let bytes = std::fs::read(&child).map_err(|source| WasmHostError::Io {
-                    path: child.clone(),
-                    source,
-                })?;
-                let loaded = Self::from_postcard(&bytes)?;
-                store.extend_from(loaded);
+                let bytes = std::fs::read(&child).map_err(|e| io_err(&child, e))?;
+                store.extend_from(Self::from_postcard(&bytes)?);
             }
             return Ok(store);
         }
@@ -356,27 +269,15 @@ impl WasmTrustStore {
         })
     }
 
-    /// Verifies `envelope` against `wasm_bytes` using a single BLAKE3 hash pass and
-    /// O(1) key lookup.
-    ///
-    /// When `expected_plugin_name` is `Some(expected)`, the envelope's signed `plugin_name`
-    /// must be `Some(expected)`; missing or mismatched plugin names fail with
-    /// [`WasmHostError::PluginNameMismatch`].
     pub fn verify_envelope(
         &self,
         wasm_bytes: &[u8],
         envelope: &WasmSignatureEnvelope,
         expected_plugin_name: Option<&str>,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-        let actual_digest = blake3_hash(wasm_bytes);
-        self.verify_envelope_with_digest(actual_digest, envelope, expected_plugin_name)
+        self.verify_envelope_with_digest(blake3_hash(wasm_bytes), envelope, expected_plugin_name)
     }
 
-    /// Verifies `envelope` against a precomputed `actual_digest` in O(1) key lookup time.
-    ///
-    /// When `expected_plugin_name` is `Some(expected)`, the envelope's signed `plugin_name`
-    /// must be `Some(expected)`; missing or mismatched plugin names fail with
-    /// [`WasmHostError::PluginNameMismatch`].
     pub fn verify_envelope_with_digest(
         &self,
         actual_digest: Blake3Hash,
@@ -417,16 +318,13 @@ impl WasmTrustStore {
                 key_id: envelope.key_id,
             });
         }
-        if let Some(expected) = expected_plugin_name {
-            match envelope.plugin_name.as_deref() {
-                Some(actual) if actual == expected => {}
-                actual => {
-                    return Err(WasmHostError::PluginNameMismatch {
-                        expected: expected.to_owned(),
-                        actual: actual.map(ToOwned::to_owned),
-                    });
-                }
-            }
+        if let Some(expected) = expected_plugin_name
+            && envelope.plugin_name.as_deref() != Some(expected)
+        {
+            return Err(WasmHostError::PluginNameMismatch {
+                expected: expected.to_owned(),
+                actual: envelope.plugin_name.clone(),
+            });
         }
         Ok(VerifiedWasmArtifact {
             digest: actual_digest,
@@ -437,11 +335,10 @@ impl WasmTrustStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn is_trusted_key_dir_entry(path: &Path) -> bool {
-    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let lower = file_name.to_ascii_lowercase();
-    lower.ends_with(".pk") || lower.ends_with(".pub") || lower.ends_with(".trust.postcard")
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        let l = n.to_ascii_lowercase();
+        l.ends_with(".pk") || l.ends_with(".pub") || l.ends_with(".trust.postcard")
+    })
 }
 
 fn hash_sorted_set(hasher: &mut Blake3Hasher, set: &HashSet<String>) {
@@ -450,6 +347,17 @@ fn hash_sorted_set(hasher: &mut Blake3Hasher, set: &HashSet<String>) {
     hasher.update(&(items.len() as u64).to_le_bytes());
     for item in items {
         hasher.update_len_prefixed(item.as_bytes());
+    }
+}
+
+fn hash_opt_str(hasher: &mut Blake3Hasher, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            hasher.update(&[1u8]).update_len_prefixed(s.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
     }
 }
 
@@ -476,30 +384,18 @@ fn hash_manifest_signing_fields(
         .update(key_id.as_bytes())
         .update(artifact_digest.as_bytes())
         .update_len_prefixed(manifest.name.as_bytes());
-    hash_sorted_set(hasher, &manifest.inject);
-    hash_sorted_set(hasher, &manifest.allowed_events);
-    hash_sorted_set(hasher, &manifest.allowed_outbound_hosts);
-    hash_sorted_set(hasher, &manifest.allowed_env);
-    hash_sorted_set(hasher, &manifest.allowed_kv_stores);
-    hash_sorted_set(hasher, &manifest.allowed_variables);
-    match manifest.fs_root.as_deref() {
-        Some(root) => {
-            hasher.update(&[1u8]).update_len_prefixed(root.as_bytes());
-        }
-        None => {
-            hasher.update(&[0u8]);
-        }
+    for set in [
+        &manifest.inject,
+        &manifest.allowed_events,
+        &manifest.allowed_outbound_hosts,
+        &manifest.allowed_env,
+        &manifest.allowed_kv_stores,
+        &manifest.allowed_variables,
+    ] {
+        hash_sorted_set(hasher, set);
     }
-    match manifest.profile {
-        Some(profile) => {
-            hasher
-                .update(&[1u8])
-                .update_len_prefixed(profile.as_str().as_bytes());
-        }
-        None => {
-            hasher.update(&[0u8]);
-        }
-    }
+    hash_opt_str(hasher, manifest.fs_root.as_deref());
+    hash_opt_str(hasher, manifest.profile.map(|p| p.as_str()));
     match manifest.limits.as_ref() {
         Some(WasmManifestLimits {
             max_memory_bytes,
@@ -524,26 +420,30 @@ fn hash_manifest_signing_fields(
             epoch_deadline,
         }) => {
             hasher.update(&[1u8]);
-            hash_opt_u64(hasher, max_memory_bytes.map(|v| v as u64));
-            hash_opt_u64(hasher, max_payload_bytes.map(|v| v as u64));
-            hash_opt_u64(hasher, max_stdio_line_bytes.map(|v| v as u64));
-            hash_opt_u64(hasher, max_stdio_buffer_bytes.map(|v| v as u64));
-            hash_opt_u64(hasher, max_subscriptions.map(|v| v as u64));
-            hash_opt_u64(hasher, max_event_hops.map(u64::from));
-            hash_opt_u64(hasher, max_routes_per_plugin.map(|v| v as u64));
-            hash_opt_u64(hasher, max_head_hooks_per_plugin.map(|v| v as u64));
-            hash_opt_u64(hasher, max_active_timers.map(|v| v as u64));
-            hash_opt_u64(hasher, *min_timer_interval_ms);
-            hash_opt_u64(hasher, event_queue_capacity.map(|v| v as u64));
-            hash_opt_u64(hasher, max_concurrent_instances.map(|v| v as u64));
-            hash_opt_u64(hasher, max_table_elements.map(u64::from));
-            hash_opt_u64(hasher, max_instances.map(|v| v as u64));
-            hash_opt_u64(hasher, max_tables.map(|v| v as u64));
-            hash_opt_u64(hasher, max_memories.map(|v| v as u64));
-            hash_opt_u64(hasher, *init_fuel);
-            hash_opt_u64(hasher, *initial_fuel);
-            hash_opt_u64(hasher, *dispose_fuel);
-            hash_opt_u64(hasher, *epoch_deadline);
+            for val in [
+                max_memory_bytes.map(|v| v as u64),
+                max_payload_bytes.map(|v| v as u64),
+                max_stdio_line_bytes.map(|v| v as u64),
+                max_stdio_buffer_bytes.map(|v| v as u64),
+                max_subscriptions.map(|v| v as u64),
+                max_event_hops.map(u64::from),
+                max_routes_per_plugin.map(|v| v as u64),
+                max_head_hooks_per_plugin.map(|v| v as u64),
+                max_active_timers.map(|v| v as u64),
+                *min_timer_interval_ms,
+                event_queue_capacity.map(|v| v as u64),
+                max_concurrent_instances.map(|v| v as u64),
+                max_table_elements.map(u64::from),
+                max_instances.map(|v| v as u64),
+                max_tables.map(|v| v as u64),
+                max_memories.map(|v| v as u64),
+                *init_fuel,
+                *initial_fuel,
+                *dispose_fuel,
+                *epoch_deadline,
+            ] {
+                hash_opt_u64(hasher, val);
+            }
         }
         None => {
             hasher.update(&[0u8]);
@@ -604,9 +504,6 @@ fn manifest_signing_payload_v1(
     hasher.finalize()
 }
 
-/// Computes the canonical v2 domain-separated BLAKE3 payload signed by ML-DSA-65 for an inline
-/// [`WasmManifestSignature`], binding `key_id`, `artifact_digest`, `manifest.name`, all
-/// sorted capability and resource limit grants, WASI policy, and canonical sorted `config_schema`.
 pub fn manifest_signing_payload(
     key_id: &Blake3Hash,
     artifact_digest: &Blake3Hash,
@@ -641,55 +538,47 @@ pub fn manifest_signing_payload(
     hasher.finalize()
 }
 
-/// Signs `wasm_bytes` and `manifest` metadata into an inline [`WasmManifestSignature`]
-/// using hedged FIPS 204 ML-DSA-65 and [`WASM_SIGNATURE_CONTEXT`].
+fn sign_manifest_with(
+    secret_key: &MlDsa65SecretKey,
+    wasm_bytes: &[u8],
+    manifest: &WasmPluginManifest,
+    sign_fn: impl FnOnce(&MlDsa65SecretKey, &[u8]) -> Result<MlDsa65Signature, String>,
+) -> Result<WasmManifestSignature, WasmHostError> {
+    let public_key = secret_key.public_key();
+    let payload =
+        manifest_signing_payload(&public_key.key_id(), &blake3_hash(wasm_bytes), manifest);
+    let signature = sign_fn(secret_key, payload.as_bytes())
+        .map_err(|reason| WasmHostError::InvalidSignatureEnvelope { reason })?;
+    Ok(WasmManifestSignature {
+        algorithm: "ml-dsa-65".to_owned(),
+        public_key: public_key.to_bytes().to_vec(),
+        signature: signature.as_bytes().to_vec(),
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sign_manifest_ml_dsa_65_signature(
     secret_key: &MlDsa65SecretKey,
     wasm_bytes: &[u8],
     manifest: &WasmPluginManifest,
 ) -> Result<WasmManifestSignature, WasmHostError> {
-    let public_key = secret_key.public_key();
-    let key_id = public_key.key_id();
-    let artifact_digest = blake3_hash(wasm_bytes);
-    let payload = manifest_signing_payload(&key_id, &artifact_digest, manifest);
-    let signature = secret_key
-        .sign(payload.as_bytes(), WASM_SIGNATURE_CONTEXT)
-        .map_err(|err| WasmHostError::InvalidSignatureEnvelope {
-            reason: err.to_string(),
-        })?;
-    Ok(WasmManifestSignature {
-        algorithm: "ml-dsa-65".to_owned(),
-        public_key: public_key.to_bytes().to_vec(),
-        signature: signature.as_bytes().to_vec(),
+    sign_manifest_with(secret_key, wasm_bytes, manifest, |sk, msg| {
+        sk.sign(msg, WASM_SIGNATURE_CONTEXT)
+            .map_err(|e| e.to_string())
     })
 }
 
-/// Signs `wasm_bytes` and `manifest` metadata into an inline [`WasmManifestSignature`]
-/// using deterministic FIPS 204 ML-DSA-65 and [`WASM_SIGNATURE_CONTEXT`].
 pub fn sign_manifest_ml_dsa_65_signature_deterministic(
     secret_key: &MlDsa65SecretKey,
     wasm_bytes: &[u8],
     manifest: &WasmPluginManifest,
 ) -> Result<WasmManifestSignature, WasmHostError> {
-    let public_key = secret_key.public_key();
-    let key_id = public_key.key_id();
-    let artifact_digest = blake3_hash(wasm_bytes);
-    let payload = manifest_signing_payload(&key_id, &artifact_digest, manifest);
-    let signature = secret_key
-        .sign_deterministic(payload.as_bytes(), WASM_SIGNATURE_CONTEXT)
-        .map_err(|err| WasmHostError::InvalidSignatureEnvelope {
-            reason: err.to_string(),
-        })?;
-    Ok(WasmManifestSignature {
-        algorithm: "ml-dsa-65".to_owned(),
-        public_key: public_key.to_bytes().to_vec(),
-        signature: signature.as_bytes().to_vec(),
+    sign_manifest_with(secret_key, wasm_bytes, manifest, |sk, msg| {
+        sk.sign_deterministic(msg, WASM_SIGNATURE_CONTEXT)
+            .map_err(|e| e.to_string())
     })
 }
 
-/// Builds a [`crate::WasmSignatureVerifier`] backed by FIPS 204 ML-DSA-65 and an O(1)
-/// [`WasmTrustStore`] for verifying [`crate::WasmManifestSignature`] pins.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn ml_dsa_65_signature_verifier(
     trust_store: Arc<WasmTrustStore>,
@@ -699,20 +588,14 @@ pub fn ml_dsa_65_signature_verifier(
     })
 }
 
-/// Verifies a [`crate::WasmManifestSignature`] using FIPS 204 ML-DSA-65 over the canonical
-/// [`manifest_signing_payload`] binding `wasm_bytes` and `manifest`.
-///
-/// When `trust_store` is `Some(store)`, the public key's BLAKE3 `key_id` must be present
-/// in `store` (O(1) lookup).
 pub fn verify_manifest_ml_dsa_65_signature(
     wasm_bytes: &[u8],
     manifest: &WasmPluginManifest,
     manifest_sig: &WasmManifestSignature,
     trust_store: Option<&WasmTrustStore>,
 ) -> Result<(), String> {
-    let artifact_digest = blake3_hash(wasm_bytes);
     verify_manifest_ml_dsa_65_signature_with_digest(
-        artifact_digest,
+        blake3_hash(wasm_bytes),
         manifest,
         manifest_sig,
         trust_store,
@@ -720,8 +603,6 @@ pub fn verify_manifest_ml_dsa_65_signature(
     .map(|_| ())
 }
 
-/// Verifies a [`crate::WasmManifestSignature`] using a precomputed BLAKE3 `artifact_digest`
-/// so callers never hash `.wasm` bytes twice, returning the verified signer's BLAKE3 `key_id`.
 pub fn verify_manifest_ml_dsa_65_signature_with_digest(
     artifact_digest: Blake3Hash,
     manifest: &WasmPluginManifest,
@@ -759,13 +640,11 @@ pub fn verify_manifest_ml_dsa_65_signature_with_digest(
     ))
 }
 
-/// Computes the 32-byte BLAKE3 digest of `data`.
 #[inline]
 pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {
     *blake3_hash(data).as_bytes()
 }
 
-/// Computes the 64-character lowercase hexadecimal BLAKE3 digest of `data`.
 #[inline]
 pub fn blake3_hex(data: &[u8]) -> String {
     blake3_hash(data).to_hex()
