@@ -79,6 +79,172 @@ fn log_disk_cache_fallback_warning(logger: &LoggerService, directory: Option<&Pa
 
 type PendingDiskCacheWarning = (Option<PathBuf>, String);
 
+static NEXT_DISK_CACHE_PROBE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn resolve_disk_cache_dir(configured_dir: Option<&Path>) -> wasmtime::Result<PathBuf> {
+    if let Some(dir) = configured_dir {
+        let normalized: PathBuf = dir.components().collect();
+        return Ok(normalized);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join("Library/Caches/wasmtime"))
+            .ok_or_else(|| {
+                wasmtime::Error::msg(
+                    "cannot determine default Wasmtime disk cache directory: HOME is not set",
+                )
+            })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            let xdg_path = PathBuf::from(xdg);
+            if xdg_path.is_absolute() {
+                return Ok(xdg_path.join("wasmtime"));
+            }
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".cache").join("wasmtime"))
+            .ok_or_else(|| {
+                wasmtime::Error::msg(
+                    "cannot determine default Wasmtime disk cache directory: neither XDG_CACHE_HOME nor HOME is set",
+                )
+            })
+    }
+
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|local| PathBuf::from(local).join("wasmtime"))
+            .ok_or_else(|| {
+                wasmtime::Error::msg(
+                    "cannot determine default Wasmtime disk cache directory: LOCALAPPDATA is not set",
+                )
+            })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(wasmtime::Error::msg(
+            "cannot determine default Wasmtime disk cache directory on this platform",
+        ))
+    }
+}
+
+fn prepare_disk_cache_dir(dir: &Path) -> wasmtime::Result<()> {
+    let dir_meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir).map_err(|create_err| {
+                wasmtime::Error::msg(format!(
+                    "failed to create Wasmtime disk cache directory {}: {create_err}",
+                    dir.display()
+                ))
+            })?;
+            std::fs::symlink_metadata(dir).map_err(|meta_err| {
+                wasmtime::Error::msg(format!(
+                    "failed to inspect Wasmtime disk cache directory {}: {meta_err}",
+                    dir.display()
+                ))
+            })?
+        }
+        Err(err) => {
+            return Err(wasmtime::Error::msg(format!(
+                "failed to inspect Wasmtime disk cache directory {}: {err}",
+                dir.display()
+            )));
+        }
+    };
+
+    if dir_meta.file_type().is_symlink() {
+        return Err(wasmtime::Error::msg(format!(
+            "refusing to use symlink as Wasmtime disk cache directory: {}",
+            dir.display()
+        )));
+    }
+    if !dir_meta.is_dir() {
+        return Err(wasmtime::Error::msg(format!(
+            "Wasmtime disk cache path is not a directory: {}",
+            dir.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = dir_meta.mode();
+        if mode & 0o022 != 0 {
+            return Err(wasmtime::Error::msg(format!(
+                "refusing to use group- or world-writable Wasmtime disk cache directory {} (mode {:04o})",
+                dir.display(),
+                mode & 0o7777
+            )));
+        }
+    }
+
+    let probe_id = NEXT_DISK_CACHE_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(
+        ".cordis-wasm-cache-probe-{}-{probe_id}",
+        std::process::id()
+    ));
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let probe_file = open_opts.open(&probe_path).map_err(|err| {
+        wasmtime::Error::msg(format!(
+            "Wasmtime disk cache directory {} is not writable: {err}",
+            dir.display()
+        ))
+    })?;
+
+    #[cfg(unix)]
+    let ownership_result = {
+        use std::os::unix::fs::MetadataExt;
+        match probe_file.metadata() {
+            Ok(probe_meta) if probe_meta.uid() == dir_meta.uid() => Ok(()),
+            Ok(probe_meta) => Err(wasmtime::Error::msg(format!(
+                "refusing to use Wasmtime disk cache directory {} owned by uid {} (expected uid {})",
+                dir.display(),
+                dir_meta.uid(),
+                probe_meta.uid()
+            ))),
+            Err(err) => Err(wasmtime::Error::msg(format!(
+                "failed to inspect Wasmtime disk cache probe file {}: {err}",
+                probe_path.display()
+            ))),
+        }
+    };
+    #[cfg(not(unix))]
+    let ownership_result: wasmtime::Result<()> = Ok(());
+
+    drop(probe_file);
+    let remove_result = std::fs::remove_file(&probe_path);
+    ownership_result?;
+    remove_result.map_err(|err| {
+        wasmtime::Error::msg(format!(
+            "failed to remove Wasmtime disk cache probe file {}: {err}",
+            probe_path.display()
+        ))
+    })
+}
+
 fn init_disk_cache(
     cfg: &WasmDiskCacheConfig,
     logger: Option<&LoggerService>,
@@ -86,26 +252,36 @@ fn init_disk_cache(
     if !cfg.enabled {
         return Ok((None, None));
     }
-    let mut cache_config = CacheConfig::new();
-    if let Some(dir) = &cfg.directory {
-        cache_config.with_directory(dir);
-    }
-    if let Some(interval) = cfg.cleanup_interval {
-        cache_config.with_cleanup_interval(interval);
-    }
-    if let Some(limit) = cfg.files_total_size_soft_limit {
-        cache_config.with_files_total_size_soft_limit(limit);
-    }
 
-    match Cache::new(cache_config) {
+    let resolved_dir = resolve_disk_cache_dir(cfg.directory.as_deref());
+    let reported_dir = resolved_dir
+        .as_ref()
+        .ok()
+        .cloned()
+        .or_else(|| cfg.directory.clone());
+
+    let init_result = resolved_dir.and_then(|validated_dir| {
+        prepare_disk_cache_dir(&validated_dir)?;
+        let mut cache_config = CacheConfig::new();
+        cache_config.with_directory(&validated_dir);
+        if let Some(interval) = cfg.cleanup_interval {
+            cache_config.with_cleanup_interval(interval);
+        }
+        if let Some(limit) = cfg.files_total_size_soft_limit {
+            cache_config.with_files_total_size_soft_limit(limit);
+        }
+        Cache::new(cache_config)
+    });
+
+    match init_result {
         Ok(cache) => Ok((Some(cache), None)),
         Err(err) if cfg.fallback_to_memory => {
             let err_msg = err.to_string();
             if let Some(logger) = logger {
-                log_disk_cache_fallback_warning(logger, cfg.directory.as_deref(), &err_msg);
+                log_disk_cache_fallback_warning(logger, reported_dir.as_deref(), &err_msg);
                 Ok((None, None))
             } else {
-                Ok((None, Some((cfg.directory.clone(), err_msg))))
+                Ok((None, Some((reported_dir, err_msg))))
             }
         }
         Err(err) => Err(WasmHostError::from(err)),
