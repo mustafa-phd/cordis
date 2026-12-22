@@ -187,15 +187,23 @@ impl CordisPluginV2 for E2ePluginV2 {
         slot_name: &str,
         props: Vec<ConfigEntry>,
     ) -> Result<String, String> {
-        let mut parts = Vec::with_capacity(props.len());
-        for entry in &props {
-            let formatted = format_config_value(&entry.value, &entry.nodes);
-            parts.push(format!("{}={formatted}", entry.key));
+        match event_name {
+            "ssr:v2_slot_exact" => {
+                Ok("<b>exact-v2-slot-payload-0123456789abcdef012</b>".to_owned())
+            }
+            "ssr:v2_slot_oversized" => Ok("x".repeat(256)),
+            _ => {
+                let mut parts = Vec::with_capacity(props.len());
+                for entry in &props {
+                    let formatted = format_config_value(&entry.value, &entry.nodes);
+                    parts.push(format!("{}={formatted}", entry.key));
+                }
+                Ok(format!(
+                    "<b>slot:{event_name}:{slot_name}:{}</b>",
+                    parts.join(",")
+                ))
+            }
         }
-        Ok(format!(
-            "<b>slot:{event_name}:{slot_name}:{}</b>",
-            parts.join(",")
-        ))
     }
 
     fn on_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -379,6 +387,19 @@ impl CordisPluginV2 for E2ePluginV2 {
                     10,
                 )?;
                 Ok(id.to_string().into_bytes())
+            }
+            "cmd:ssr_register_bounded_slot_providers" => {
+                v2::ssr::register_slot_provider(
+                    "slot_ok",
+                    &v2::ssr::SlotProviderSource::Event("ssr:v2_slot_exact".to_owned()),
+                    10,
+                )?;
+                v2::ssr::register_slot_provider(
+                    "slot_big",
+                    &v2::ssr::SlotProviderSource::Event("ssr:v2_slot_oversized".to_owned()),
+                    10,
+                )?;
+                Ok(b"ok".to_vec())
             }
             "cmd:timer_workflow" => {
                 let cron_id = v2::timer::schedule_cron(&v2::timer::ScheduleCronRequest {
