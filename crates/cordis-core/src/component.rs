@@ -8,7 +8,7 @@ use crate::diagnostics::{
 use crate::error::{AggregateError, CoreError, FiberError};
 use crate::events::{EventEmitter, EventEmitterInner, EventKey, EventOptions, SyncMode};
 use crate::fiber::{AtomicFiberState, Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
-use crate::lock::{lock, read, write};
+use crate::lock::{FastHashMap, lock, read, write};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
 use std::any::Any;
@@ -77,7 +77,7 @@ pub(crate) struct InjectEntry {
 /// Normalized dependency map from service names to optionality and interception metadata.
 #[derive(Clone, Default)]
 pub struct Inject {
-    pub(crate) entries: HashMap<String, InjectEntry>,
+    pub(crate) entries: FastHashMap<String, InjectEntry>,
 }
 
 impl Inject {
@@ -92,7 +92,7 @@ impl Inject {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut entries = HashMap::new();
+        let mut entries = FastHashMap::default();
         for name in names {
             entries.insert(
                 name.into(),
@@ -494,7 +494,7 @@ pub struct ComponentRuntime {
     pub(crate) id: u64,
     pub(crate) name: Option<String>,
     pub(crate) spec: Arc<ComponentSpec>,
-    pub(crate) fibers: Mutex<HashMap<u64, Fiber>>,
+    pub(crate) fibers: Mutex<FastHashMap<u64, Fiber>>,
 }
 
 impl ComponentRuntime {
@@ -503,7 +503,7 @@ impl ComponentRuntime {
             id: spec.id,
             name: spec.name.clone(),
             spec,
-            fibers: Mutex::new(HashMap::new()),
+            fibers: Mutex::new(FastHashMap::default()),
         }
     }
 
@@ -562,9 +562,9 @@ struct DisposedDepNode {
 struct FiberDepNode {
     display_name: Arc<str>,
     state: Arc<AtomicFiberState>,
-    injects: HashMap<ServiceKey, bool>,
+    injects: FastHashMap<ServiceKey, bool>,
     declared_provides: HashSet<ServiceKey>,
-    live_provides: HashMap<ServiceKey, usize>,
+    live_provides: FastHashMap<ServiceKey, usize>,
 }
 
 struct OverlayNode {
@@ -574,15 +574,15 @@ struct OverlayNode {
 }
 
 struct GraphOverlay {
-    overrides: HashMap<u64, OverlayNode>,
-    overlay_providers: HashMap<ServiceKey, BTreeSet<u64>>,
+    overrides: FastHashMap<u64, OverlayNode>,
+    overlay_providers: FastHashMap<ServiceKey, BTreeSet<u64>>,
 }
 
 impl GraphOverlay {
     fn new() -> Self {
         Self {
-            overrides: HashMap::new(),
-            overlay_providers: HashMap::new(),
+            overrides: FastHashMap::default(),
+            overlay_providers: FastHashMap::default(),
         }
     }
 
@@ -611,23 +611,23 @@ impl GraphOverlay {
 /// provider and consumer fiber IDs in O(1) amortized time.
 #[doc(hidden)]
 pub struct DependencyGraph {
-    nodes: HashMap<u64, FiberDepNode>,
-    disposed_nodes: HashMap<u64, DisposedDepNode>,
+    nodes: FastHashMap<u64, FiberDepNode>,
+    disposed_nodes: FastHashMap<u64, DisposedDepNode>,
     disposed_order: VecDeque<u64>,
     max_disposed_nodes: usize,
-    providers: HashMap<ServiceKey, BTreeSet<u64>>,
-    consumers: HashMap<ServiceKey, BTreeSet<u64>>,
+    providers: FastHashMap<ServiceKey, BTreeSet<u64>>,
+    consumers: FastHashMap<ServiceKey, BTreeSet<u64>>,
 }
 
 impl Default for DependencyGraph {
     fn default() -> Self {
         Self {
-            nodes: HashMap::new(),
-            disposed_nodes: HashMap::new(),
+            nodes: FastHashMap::default(),
+            disposed_nodes: FastHashMap::default(),
             disposed_order: VecDeque::new(),
             max_disposed_nodes: DEFAULT_MAX_DISPOSED_NODES,
-            providers: HashMap::new(),
-            consumers: HashMap::new(),
+            providers: FastHashMap::default(),
+            consumers: FastHashMap::default(),
         }
     }
 }
@@ -696,9 +696,9 @@ impl DependencyGraph {
         self.nodes.entry(fiber_id).or_insert_with(|| FiberDepNode {
             display_name,
             state,
-            injects: HashMap::new(),
+            injects: FastHashMap::default(),
             declared_provides: HashSet::new(),
-            live_provides: HashMap::new(),
+            live_provides: FastHashMap::default(),
         });
     }
 
@@ -709,6 +709,26 @@ impl DependencyGraph {
         display_name: impl Into<Arc<str>>,
         state: Arc<AtomicFiberState>,
         injects: HashMap<ServiceKey, bool>,
+        declared_provides: HashSet<ServiceKey>,
+    ) {
+        let mut fast_injects =
+            FastHashMap::with_capacity_and_hasher(injects.len(), Default::default());
+        fast_injects.extend(injects);
+        self.register_fiber_fast(
+            fiber_id,
+            display_name,
+            state,
+            fast_injects,
+            declared_provides,
+        );
+    }
+
+    fn register_fiber_fast(
+        &mut self,
+        fiber_id: u64,
+        display_name: impl Into<Arc<str>>,
+        state: Arc<AtomicFiberState>,
+        injects: FastHashMap<ServiceKey, bool>,
         declared_provides: HashSet<ServiceKey>,
     ) {
         self.disposed_nodes.remove(&fiber_id);
@@ -729,7 +749,7 @@ impl DependencyGraph {
                 state,
                 injects,
                 declared_provides,
-                live_provides: HashMap::new(),
+                live_provides: FastHashMap::default(),
             },
         );
     }
@@ -868,7 +888,7 @@ impl DependencyGraph {
         DependencyGraphSnapshot { nodes, edges }
     }
 
-    fn set_fiber_injects(&mut self, fiber_id: u64, new_injects: HashMap<ServiceKey, bool>) {
+    fn set_fiber_injects(&mut self, fiber_id: u64, new_injects: FastHashMap<ServiceKey, bool>) {
         let prev_injects = match self.nodes.get_mut(&fiber_id) {
             Some(node) => std::mem::replace(&mut node.injects, new_injects.clone()),
             None => return,
@@ -999,7 +1019,7 @@ impl DependencyGraph {
             overlay: &GraphOverlay,
             current: u64,
             path: &mut Vec<u64>,
-            path_index: &mut HashMap<u64, usize>,
+            path_index: &mut FastHashMap<u64, usize>,
             visited: &mut HashSet<u64>,
         ) -> Option<Vec<String>> {
             let mut sorted_keys = graph.node_inject_keys(overlay, current)?;
@@ -1042,7 +1062,7 @@ impl DependencyGraph {
                 continue;
             }
             let mut path = vec![start_id];
-            let mut path_index = HashMap::new();
+            let mut path_index = FastHashMap::default();
             path_index.insert(start_id, 0);
             if let Some(chain) = dfs(
                 self,
@@ -1074,17 +1094,15 @@ fn resolve_inject_keys_in_scope(
     scope: &BaseContextScope,
     root: &RootState,
     inject: &Inject,
-) -> HashMap<ServiceKey, bool> {
-    inject
-        .entries
-        .iter()
-        .map(|(name, entry)| {
-            (
-                (scope.realm_of_or_init(root, name), name.clone()),
-                !entry.required,
-            )
-        })
-        .collect()
+) -> FastHashMap<ServiceKey, bool> {
+    let mut out = FastHashMap::with_capacity_and_hasher(inject.entries.len(), Default::default());
+    for (name, entry) in &inject.entries {
+        out.insert(
+            (scope.realm_of_or_init(root, name), name.clone()),
+            !entry.required,
+        );
+    }
+    out
 }
 
 fn resolve_service_keys_in_scope<'a, I>(
@@ -1103,8 +1121,8 @@ where
 
 pub(crate) struct ComponentRegistryInner {
     counter: AtomicU64,
-    runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
-    aliases: RwLock<HashMap<u64, Component>>,
+    runtimes: RwLock<FastHashMap<u64, Arc<ComponentRuntime>>>,
+    aliases: RwLock<FastHashMap<u64, Component>>,
     pub(crate) dep_graph: RwLock<DependencyGraph>,
     pub(crate) events: Arc<EventEmitterInner>,
     dep_graph_writes: AtomicUsize,
@@ -1114,8 +1132,8 @@ impl ComponentRegistryInner {
     pub(crate) fn new() -> Self {
         Self {
             counter: AtomicU64::new(0),
-            runtimes: RwLock::new(HashMap::new()),
-            aliases: RwLock::new(HashMap::new()),
+            runtimes: RwLock::new(FastHashMap::default()),
+            aliases: RwLock::new(FastHashMap::default()),
             dep_graph: RwLock::new(DependencyGraph::default()),
             events: Arc::new(EventEmitterInner::new("ctx[Context.components]")),
             dep_graph_writes: AtomicUsize::new(0),
@@ -1186,7 +1204,7 @@ impl ComponentRegistryInner {
         );
         let display_name = fiber.name_arc();
         let state = fiber.state_cell();
-        self.write_dep_graph().register_fiber(
+        self.write_dep_graph().register_fiber_fast(
             fiber.id(),
             display_name,
             state,
@@ -1603,7 +1621,7 @@ impl ComponentRegistry {
 
         // Resolve source component IDs through current aliases without mutating state.
         let mut resolved: Vec<(u64, Component)> = Vec::with_capacity(raw_pairs.len());
-        let mut index_by_old: HashMap<u64, usize> = HashMap::new();
+        let mut index_by_old: FastHashMap<u64, usize> = FastHashMap::default();
         for (old_comp, new_comp) in raw_pairs {
             let source = self.inner.forward(old_comp);
             let old_id = source.id();

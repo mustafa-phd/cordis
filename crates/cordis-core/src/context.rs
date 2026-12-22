@@ -16,7 +16,6 @@ pub(crate) use crate::shutdown::{ShutdownState, track_active_shutdown};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -317,8 +316,8 @@ pub(crate) struct IsolateEntry {
 
 pub(crate) type TypedIsolateMap = FastHashMap<TypeId, (&'static str, RealmId)>;
 pub(crate) type NamedIsolateMap = FastHashMap<String, IsolateEntry>;
-pub(crate) type InterceptMap = HashMap<String, Arc<Vec<Arc<dyn Any + Send + Sync>>>>;
-pub(crate) type MetaMap = HashMap<String, Arc<dyn Any + Send + Sync>>;
+pub(crate) type InterceptMap = FastHashMap<String, Arc<Vec<Arc<dyn Any + Send + Sync>>>>;
+pub(crate) type MetaMap = FastHashMap<String, Arc<dyn Any + Send + Sync>>;
 
 #[inline]
 fn empty_typed_isolate_map() -> Arc<TypedIsolateMap> {
@@ -335,13 +334,13 @@ fn empty_named_isolate_map() -> Arc<NamedIsolateMap> {
 #[inline]
 fn empty_intercept_map() -> Arc<InterceptMap> {
     static EMPTY: OnceLock<Arc<InterceptMap>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(HashMap::new())))
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(FastHashMap::default())))
 }
 
 #[inline]
 fn empty_meta_map() -> Arc<MetaMap> {
     static EMPTY: OnceLock<Arc<MetaMap>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(HashMap::new())))
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(FastHashMap::default())))
 }
 
 /// Shared state owned by the root [`Context`] and referenced by all derived contexts.
@@ -1220,9 +1219,12 @@ impl Context {
         };
 
         let (lower_bound, _) = iter.size_hint();
-        let mut grouped: HashMap<String, Vec<Arc<dyn Any + Send + Sync>>> =
-            HashMap::with_capacity(1usize.saturating_add(lower_bound));
-        let push_item = |grouped: &mut HashMap<String, Vec<Arc<dyn Any + Send + Sync>>>,
+        let mut grouped: FastHashMap<String, Vec<Arc<dyn Any + Send + Sync>>> =
+            FastHashMap::with_capacity_and_hasher(
+                1usize.saturating_add(lower_bound),
+                Default::default(),
+            );
+        let push_item = |grouped: &mut FastHashMap<String, Vec<Arc<dyn Any + Send + Sync>>>,
                          name: N,
                          meta: Arc<dyn Any + Send + Sync>| {
             let name = name.into();
@@ -1240,8 +1242,10 @@ impl Context {
             push_item(&mut grouped, name, meta);
         }
 
-        let mut intercept =
-            HashMap::with_capacity(self.inner.intercept.len().saturating_add(grouped.len()));
+        let mut intercept = FastHashMap::with_capacity_and_hasher(
+            self.inner.intercept.len().saturating_add(grouped.len()),
+            Default::default(),
+        );
         for (k, v) in self.inner.intercept.iter() {
             if !grouped.contains_key(k) {
                 intercept.insert(k.clone(), Arc::clone(v));
@@ -1270,13 +1274,33 @@ impl Context {
     /// outermost ancestor to innermost context.
     #[doc(hidden)]
     pub fn collect_intercepts<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Vec<M> {
+        self.collect_intercepts_with_leading(name, None)
+    }
+
+    /// Collects all typed interception metadata values for `name` ordered from
+    /// outermost ancestor to innermost context, optionally preceded by a leading
+    /// declaring-fiber metadata entry without shifting elements.
+    pub(crate) fn collect_intercepts_with_leading<M: Clone + Send + Sync + 'static>(
+        &self,
+        name: &str,
+        leading: Option<M>,
+    ) -> Vec<M> {
         let Some(stack) = self.inner.intercept.get(name) else {
-            return Vec::new();
+            return match leading {
+                Some(meta) => vec![meta],
+                None => Vec::new(),
+            };
         };
-        stack
-            .iter()
-            .filter_map(|value| value.downcast_ref::<M>().cloned())
-            .collect()
+        let mut values = Vec::with_capacity(stack.len() + usize::from(leading.is_some()));
+        if let Some(meta) = leading {
+            values.push(meta);
+        }
+        for value in stack.iter() {
+            if let Some(typed) = value.downcast_ref::<M>() {
+                values.push(typed.clone());
+            }
+        }
+        values
     }
 
     /// Checks whether two contexts point to the exact same underlying `ContextNode`.

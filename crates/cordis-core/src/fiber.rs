@@ -7,7 +7,7 @@ use crate::context::{BaseContextScope, Context, RealmId, RootState, track_active
 use crate::diagnostics::{Place, Timestamp};
 use crate::error::{CoreError, FiberError, FiberErrorCode, UpdateSupersededError};
 use crate::events::{AsyncCascadeMode, EventEmitter, EventEmitterInner, EventKey, EventOptions};
-use crate::lock::{read, write};
+use crate::lock::{FastHashMap, read, write};
 use crate::reflect::{
     AdmissionCache, AdmissionEntry, LocalAdmission, NamedCacheEntry, ServiceImpl, ServiceRegistry,
     TypedAdmissionHit, TypedCacheEntry,
@@ -18,7 +18,7 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -680,6 +680,169 @@ struct PendingUpdate {
     tx: Option<OneshotSender<Result<(), CoreError>>>,
 }
 
+struct PendingUpdateNode {
+    generation: u64,
+    item: Option<PendingUpdate>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Safe O(1) indexed generational doubly-linked list for pending config updates,
+/// backed by a [`FastHashMap`] ID index for O(1) lookup and rejection removal.
+struct PendingUpdateList {
+    nodes: Vec<PendingUpdateNode>,
+    free: Vec<usize>,
+    by_id: FastHashMap<u64, (usize, u64)>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
+    next_generation: u64,
+}
+
+impl PendingUpdateList {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            by_id: FastHashMap::default(),
+            head: None,
+            tail: None,
+            len: 0,
+            next_generation: 1,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, item: PendingUpdate) {
+        let id = item.id;
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let old_tail = self.tail;
+
+        let idx = if let Some(slot) = self.free.pop() {
+            let node = &mut self.nodes[slot];
+            node.generation = generation;
+            node.item = Some(item);
+            node.prev = old_tail;
+            node.next = None;
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(PendingUpdateNode {
+                generation,
+                item: Some(item),
+                prev: old_tail,
+                next: None,
+            });
+            slot
+        };
+
+        if let Some(prev_tail) = old_tail {
+            self.nodes[prev_tail].next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.len += 1;
+        self.by_id.insert(id, (idx, generation));
+    }
+
+    #[inline]
+    fn last(&self) -> Option<&PendingUpdate> {
+        let idx = self.tail?;
+        self.nodes[idx].item.as_ref()
+    }
+
+    fn pop(&mut self) -> Option<PendingUpdate> {
+        let idx = self.tail?;
+        let node = &mut self.nodes[idx];
+        let prev = node.prev.take();
+        node.next = None;
+        let item = node.item.take()?;
+
+        if let Some(p) = prev {
+            self.nodes[p].next = None;
+        } else {
+            self.head = None;
+        }
+        self.tail = prev;
+        self.len -= 1;
+        self.free.push(idx);
+        self.by_id.remove(&item.id);
+        Some(item)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: u64) -> Option<&mut PendingUpdate> {
+        let &(idx, generation) = self.by_id.get(&id)?;
+        let node = self.nodes.get_mut(idx)?;
+        if node.generation != generation {
+            return None;
+        }
+        node.item.as_mut()
+    }
+
+    fn remove_by_id(&mut self, id: u64) -> Option<PendingUpdate> {
+        let (idx, generation) = self.by_id.remove(&id)?;
+        let node = self.nodes.get_mut(idx)?;
+        if node.generation != generation {
+            return None;
+        }
+        let item = node.item.take()?;
+        let prev = node.prev.take();
+        let next = node.next.take();
+
+        if let Some(p) = prev {
+            self.nodes[p].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.len -= 1;
+        self.free.push(idx);
+        Some(item)
+    }
+
+    fn drain_ordered(&mut self) -> Vec<PendingUpdate> {
+        let mut out = Vec::with_capacity(self.len);
+        let mut cursor = self.head;
+        while let Some(idx) = cursor {
+            let node = &mut self.nodes[idx];
+            let next = node.next.take();
+            node.prev = None;
+            if let Some(item) = node.item.take() {
+                out.push(item);
+            }
+            self.free.push(idx);
+            cursor = next;
+        }
+        self.head = None;
+        self.tail = None;
+        self.len = 0;
+        self.by_id.clear();
+        out
+    }
+
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut PendingUpdate)) {
+        let mut cursor = self.head;
+        while let Some(idx) = cursor {
+            let next = self.nodes[idx].next;
+            if let Some(item) = self.nodes[idx].item.as_mut() {
+                f(item);
+            }
+            cursor = next;
+        }
+    }
+}
+
 struct FiberData {
     disposed: bool,
     state: FiberState,
@@ -693,16 +856,16 @@ struct FiberData {
     // Configuration & updates
     validation: ValidationState,
     validation_gen: u64,
-    pending_updates: Vec<PendingUpdate>,
+    pending_updates: PendingUpdateList,
     config_waker: Option<Waker>,
 
     // Injected services
     inject: Inject,
-    staged: HashMap<String, Arc<ServiceImpl>>,
-    committed: Option<Arc<HashMap<String, Arc<ServiceImpl>>>>,
+    staged: FastHashMap<String, Arc<ServiceImpl>>,
+    committed: Option<Arc<FastHashMap<String, Arc<ServiceImpl>>>>,
 
     // Provided services indexed by (name, RealmId, impl_id) for sub-linear removal and O(1) latest lookup
-    provisions: HashMap<String, HashMap<RealmId, BTreeMap<u64, Arc<ServiceImpl>>>>,
+    provisions: FastHashMap<String, FastHashMap<RealmId, BTreeMap<u64, Arc<ServiceImpl>>>>,
     release_waiters: Vec<Waker>,
 
     // Effects, tasks & abort controller
@@ -730,7 +893,7 @@ pub(crate) struct FiberInner {
     use_root_deadlines: bool,
     base_scope: OnceLock<BaseContextScope>,
     parent: OnceLock<Context>,
-    isolated_from_parent: HashMap<String, RealmId>,
+    isolated_from_parent: FastHashMap<String, RealmId>,
     state_cell: Arc<AtomicFiberState>,
     generation: AtomicU64,
     disposed: AtomicBool,
@@ -1072,13 +1235,13 @@ impl Fiber {
         hit
     }
 
-    fn compute_isolated_from_parent(parent_ctx: &Context) -> HashMap<String, RealmId> {
+    fn compute_isolated_from_parent(parent_ctx: &Context) -> FastHashMap<String, RealmId> {
         let child_isolate = &parent_ctx.inner.isolate_named;
         let parent_base = parent_ctx.fiber().base_scope();
         if Arc::ptr_eq(child_isolate, parent_base.isolate_named()) {
-            return HashMap::new();
+            return FastHashMap::default();
         }
-        let mut isolated = HashMap::new();
+        let mut isolated = FastHashMap::default();
         for (name, f_entry) in child_isolate.iter() {
             let p_ver = parent_base.isolate_named().get(name).map(|e| e.version);
             if p_ver != Some(f_entry.version) {
@@ -1127,7 +1290,7 @@ impl Fiber {
             (committed, inject_entries, own_provisions_raw)
         };
 
-        let mut own_inject = HashMap::new();
+        let mut own_inject = FastHashMap::default();
         if let Some(committed_map) = committed {
             own_inject.reserve(committed_map.len().max(inject_entries.len()));
             for (name, impl_) in committed_map.iter() {
@@ -1161,7 +1324,7 @@ impl Fiber {
             }
         }
 
-        let mut own_provisions = HashMap::new();
+        let mut own_provisions = FastHashMap::default();
         for (name, realm, impl_) in own_provisions_raw {
             if base_scope.realm_of(&self.inner.root, &name) == Some(realm) {
                 own_provisions.insert(
@@ -1546,8 +1709,8 @@ impl Fiber {
 
     fn apply_commit_diff(
         &self,
-        prev: Option<Arc<HashMap<String, Arc<ServiceImpl>>>>,
-        next: Option<Arc<HashMap<String, Arc<ServiceImpl>>>>,
+        prev: Option<Arc<FastHashMap<String, Arc<ServiceImpl>>>>,
+        next: Option<Arc<FastHashMap<String, Arc<ServiceImpl>>>>,
     ) {
         if let Some(prev_map) = &prev {
             for (name, impl_) in prev_map.iter() {
@@ -1957,7 +2120,7 @@ impl Fiber {
                 return false;
             }
             let mut winning = data.pending_updates.pop().unwrap();
-            let superseded = std::mem::take(&mut data.pending_updates);
+            let superseded = data.pending_updates.drain_ordered();
             data.validation = winning.validation.clone();
             let raw = data.validation.raw();
             (superseded, winning.tx.take(), raw)
@@ -2057,17 +2220,17 @@ impl Fiber {
                 if data.disposed {
                     return;
                 }
-                let Some(pos) = data.pending_updates.iter().position(|u| u.id == update_id) else {
+                let Some(entry) = data.pending_updates.get_mut(update_id) else {
                     return;
                 };
                 let same_gen = matches!(
-                    data.pending_updates[pos].validation,
+                    entry.validation,
                     ValidationState::Pending { generation: g, .. } if g == generation
                 );
                 if !same_gen {
                     return;
                 }
-                data.pending_updates[pos].validation = ValidationState::Fulfilled {
+                entry.validation = ValidationState::Fulfilled {
                     raw: Arc::clone(&raw),
                     value: raw,
                 };
@@ -2102,11 +2265,11 @@ impl Fiber {
                 if data.disposed {
                     return;
                 }
-                let Some(pos) = data.pending_updates.iter().position(|u| u.id == update_id) else {
+                let Some(entry) = data.pending_updates.get_mut(update_id) else {
                     return;
                 };
                 let same_gen = matches!(
-                    data.pending_updates[pos].validation,
+                    entry.validation,
                     ValidationState::Pending { generation: g, .. } if g == generation
                 );
                 if !same_gen {
@@ -2114,14 +2277,13 @@ impl Fiber {
                 }
                 let rejected_tx = match result {
                     Ok(value) => {
-                        data.pending_updates[pos].validation =
-                            ValidationState::Fulfilled { raw, value };
+                        entry.validation = ValidationState::Fulfilled { raw, value };
                         None
                     }
-                    Err(reason) => {
-                        let mut removed = data.pending_updates.remove(pos);
-                        removed.tx.take().map(|tx| (tx, reason))
-                    }
+                    Err(reason) => data
+                        .pending_updates
+                        .remove_by_id(update_id)
+                        .and_then(|mut removed| removed.tx.take().map(|tx| (tx, reason))),
                 };
 
                 let (should_wake, should_advance) = if let Some(last) = data.pending_updates.last()
@@ -2324,11 +2486,13 @@ impl Fiber {
     pub(crate) fn new_root(root: Arc<RootState>) -> Self {
         static UNIT_CFG: OnceLock<Arc<dyn Any + Send + Sync>> = OnceLock::new();
         static ROOT_NAME: OnceLock<Arc<str>> = OnceLock::new();
-        static EMPTY_COMMITTED: OnceLock<Arc<HashMap<String, Arc<ServiceImpl>>>> = OnceLock::new();
+        static EMPTY_COMMITTED: OnceLock<Arc<FastHashMap<String, Arc<ServiceImpl>>>> =
+            OnceLock::new();
 
         let initial_cfg = Arc::clone(UNIT_CFG.get_or_init(|| Arc::new(())));
         let root_name = Arc::clone(ROOT_NAME.get_or_init(|| Arc::from("root")));
-        let empty_committed = Arc::clone(EMPTY_COMMITTED.get_or_init(|| Arc::new(HashMap::new())));
+        let empty_committed =
+            Arc::clone(EMPTY_COMMITTED.get_or_init(|| Arc::new(FastHashMap::default())));
         let name_epoch = root.runtime_name_epoch.load(Ordering::Acquire);
         let inner = Arc::new(FiberInner {
             id: 0,
@@ -2338,7 +2502,7 @@ impl Fiber {
             use_root_deadlines: cfg!(not(target_arch = "wasm32")),
             base_scope: OnceLock::new(),
             parent: OnceLock::new(),
-            isolated_from_parent: HashMap::new(),
+            isolated_from_parent: FastHashMap::default(),
             state_cell: Arc::new(AtomicFiberState::new(FiberState::Active)),
             generation: AtomicU64::new(1),
             disposed: AtomicBool::new(false),
@@ -2348,8 +2512,8 @@ impl Fiber {
             }),
             local_admission: RwLock::new(LocalAdmission {
                 initialized: true,
-                own_provisions: HashMap::new(),
-                own_inject: HashMap::new(),
+                own_provisions: FastHashMap::default(),
+                own_inject: FastHashMap::default(),
             }),
             admission_cache: RwLock::new(AdmissionCache::default()),
             self_epoch: AtomicU64::new(1),
@@ -2369,12 +2533,12 @@ impl Fiber {
                     value: initial_cfg,
                 },
                 validation_gen: 0,
-                pending_updates: Vec::new(),
+                pending_updates: PendingUpdateList::new(),
                 config_waker: None,
                 inject: Inject::empty(),
-                staged: HashMap::new(),
+                staged: FastHashMap::default(),
                 committed: Some(empty_committed),
-                provisions: HashMap::new(),
+                provisions: FastHashMap::default(),
                 release_waiters: Vec::new(),
                 disposables: BTreeMap::new(),
                 signal: None,
@@ -2455,12 +2619,12 @@ impl Fiber {
                         generation: 1,
                     },
                     validation_gen: 1,
-                    pending_updates: Vec::new(),
+                    pending_updates: PendingUpdateList::new(),
                     config_waker: None,
                     inject: Inject::empty(),
-                    staged: HashMap::new(),
+                    staged: FastHashMap::default(),
                     committed: None,
-                    provisions: HashMap::new(),
+                    provisions: FastHashMap::default(),
                     release_waiters: Vec::new(),
                     disposables: BTreeMap::new(),
                     signal: None,
@@ -2525,7 +2689,7 @@ impl Fiber {
             } else {
                 data.disposed = true;
                 self.inner.disposed.store(true, Ordering::Release);
-                let pending = std::mem::take(&mut data.pending_updates);
+                let pending = data.pending_updates.drain_ordered();
                 let inject_names = data.inject.names();
                 let runtime_opt = data.runtime.clone();
                 (pending, inject_names, runtime_opt)
@@ -3026,7 +3190,7 @@ impl Fiber {
             };
             let mut list = Vec::new();
             let mut next_gen = data.validation_gen;
-            for upd in &mut data.pending_updates {
+            data.pending_updates.for_each_mut(|upd| {
                 next_gen += 1;
                 let ugen = next_gen;
                 let uraw = upd.validation.raw();
@@ -3035,7 +3199,7 @@ impl Fiber {
                     generation: ugen,
                 };
                 list.push((upd.id, ugen, uraw));
-            }
+            });
             data.validation_gen = next_gen;
             data.failure = None;
             (raw_cfg, list)

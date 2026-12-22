@@ -11,9 +11,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod sealed {
@@ -637,8 +636,6 @@ impl std::future::Future for ErasedAsyncDispatchSlot<'_> {
     }
 }
 
-static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
-
 type SyncCallback =
     Arc<dyn Fn(&dyn Any) -> Result<Box<dyn Any + Send + Sync>, CoreError> + Send + Sync>;
 
@@ -849,7 +846,6 @@ fn is_once_skip(err: &CoreError) -> bool {
 }
 
 struct HookEntry {
-    id: u64,
     ctx: Context,
     options: EventOptions,
     removed: AtomicBool,
@@ -865,68 +861,104 @@ struct HookSnapshot {
     typed_count: usize,
 }
 
+struct HookNode {
+    generation: u64,
+    entry: Option<Arc<HookEntry>>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 struct HookBucket {
-    entries: BTreeMap<i64, Arc<HookEntry>>,
-    index: HashMap<u64, i64>,
-    next_prepend_key: i64,
-    next_append_key: i64,
+    name: String,
+    bound_types: Vec<TypeId>,
+    nodes: Vec<HookNode>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
+    next_generation: u64,
     #[cfg(feature = "raw-events")]
     raw_count: usize,
     #[cfg(feature = "raw-events")]
     typed_count: usize,
     snapshot: Option<HookSnapshot>,
     typed_sync_fast: Option<((TypeId, TypeId), Arc<dyn Any + Send + Sync>)>,
-    typed_sync_snapshots: HashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
+    typed_sync_snapshots: FastHashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
     typed_async_fast: Option<((TypeId, TypeId), Arc<dyn Any + Send + Sync>)>,
-    typed_async_snapshots: HashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
+    typed_async_snapshots: FastHashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
+}
+
+struct HookBucketIter<'a> {
+    nodes: &'a [HookNode],
+    cursor: Option<usize>,
+}
+
+impl<'a> Iterator for HookBucketIter<'a> {
+    type Item = &'a Arc<HookEntry>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(idx) = self.cursor {
+            let node = &self.nodes[idx];
+            self.cursor = node.next;
+            if let Some(entry) = node.entry.as_ref() {
+                return Some(entry);
+            }
+        }
+        None
+    }
 }
 
 impl HookBucket {
-    fn new() -> Self {
+    fn new(name: String) -> Self {
         Self {
-            entries: BTreeMap::new(),
-            index: HashMap::new(),
-            next_prepend_key: -1,
-            next_append_key: 1,
+            name,
+            bound_types: Vec::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            len: 0,
+            next_generation: 1,
             #[cfg(feature = "raw-events")]
             raw_count: 0,
             #[cfg(feature = "raw-events")]
             typed_count: 0,
             snapshot: None,
             typed_sync_fast: None,
-            typed_sync_snapshots: HashMap::new(),
+            typed_sync_snapshots: FastHashMap::default(),
             typed_async_fast: None,
-            typed_async_snapshots: HashMap::new(),
+            typed_async_snapshots: FastHashMap::default(),
         }
     }
 
+    #[inline]
+    fn bind_type(&mut self, type_id: TypeId) {
+        if !self.bound_types.contains(&type_id) {
+            self.bound_types.push(type_id);
+        }
+    }
+
+    #[inline]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
     }
 
-    fn insert(&mut self, entry: Arc<HookEntry>, prepend: bool) {
-        let key = if prepend {
-            let k = self.next_prepend_key;
-            self.next_prepend_key -= 1;
-            k
-        } else {
-            let k = self.next_append_key;
-            self.next_append_key += 1;
-            k
-        };
-        let id = entry.id;
-        #[cfg(feature = "raw-events")]
-        if entry.callback.is_raw() {
-            self.raw_count += 1;
-        } else {
-            self.typed_count += 1;
+    #[inline]
+    fn iter(&self) -> HookBucketIter<'_> {
+        HookBucketIter {
+            nodes: &self.nodes,
+            cursor: self.head,
         }
-        self.entries.insert(key, entry);
-        self.index.insert(id, key);
+    }
+
+    #[inline]
+    fn invalidate_caches(&mut self) {
         self.snapshot = None;
         self.typed_sync_fast = None;
         self.typed_sync_snapshots.clear();
@@ -934,35 +966,108 @@ impl HookBucket {
         self.typed_async_snapshots.clear();
     }
 
-    fn remove(&mut self, id: u64) -> bool {
-        if let Some(key) = self.index.remove(&id) {
-            let removed_entry = self.entries.remove(&key);
-            #[cfg(feature = "raw-events")]
-            if let Some(entry) = removed_entry {
-                if entry.callback.is_raw() {
-                    self.raw_count = self.raw_count.saturating_sub(1);
-                } else {
-                    self.typed_count = self.typed_count.saturating_sub(1);
-                }
-            }
-            #[cfg(not(feature = "raw-events"))]
-            let _ = removed_entry;
-            self.snapshot = None;
-            self.typed_sync_fast = None;
-            self.typed_sync_snapshots.clear();
-            self.typed_async_fast = None;
-            self.typed_async_snapshots.clear();
-            true
+    fn insert(&mut self, entry: Arc<HookEntry>, prepend: bool) -> (usize, u64) {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        #[cfg(feature = "raw-events")]
+        if entry.callback.is_raw() {
+            self.raw_count += 1;
         } else {
-            false
+            self.typed_count += 1;
         }
+
+        let (prev, next) = if prepend {
+            (None, self.head)
+        } else {
+            (self.tail, None)
+        };
+
+        let idx = if let Some(slot) = self.free.pop() {
+            let node = &mut self.nodes[slot];
+            node.generation = generation;
+            node.entry = Some(entry);
+            node.prev = prev;
+            node.next = next;
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(HookNode {
+                generation,
+                entry: Some(entry),
+                prev,
+                next,
+            });
+            slot
+        };
+
+        if prepend {
+            if let Some(old_head) = self.head {
+                self.nodes[old_head].prev = Some(idx);
+            } else {
+                self.tail = Some(idx);
+            }
+            self.head = Some(idx);
+        } else {
+            if let Some(old_tail) = self.tail {
+                self.nodes[old_tail].next = Some(idx);
+            } else {
+                self.head = Some(idx);
+            }
+            self.tail = Some(idx);
+        }
+
+        self.len += 1;
+        self.invalidate_caches();
+        (idx, generation)
+    }
+
+    fn remove(&mut self, idx: usize, generation: u64) -> bool {
+        let Some(node) = self.nodes.get_mut(idx) else {
+            return false;
+        };
+        if node.generation != generation {
+            return false;
+        }
+        let Some(entry) = node.entry.take() else {
+            return false;
+        };
+        let prev = node.prev.take();
+        let next = node.next.take();
+
+        if let Some(p) = prev {
+            self.nodes[p].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+
+        self.len -= 1;
+        self.free.push(idx);
+        #[cfg(feature = "raw-events")]
+        if entry.callback.is_raw() {
+            self.raw_count = self.raw_count.saturating_sub(1);
+        } else {
+            self.typed_count = self.typed_count.saturating_sub(1);
+        }
+        #[cfg(not(feature = "raw-events"))]
+        let _ = entry;
+        self.invalidate_caches();
+        true
     }
 
     fn get_or_build_snapshot(&mut self) -> HookSnapshot {
         if let Some(snap) = &self.snapshot {
             return snap.clone();
         }
-        let entries: Arc<[Arc<HookEntry>]> = self.entries.values().cloned().collect();
+        let mut items = Vec::with_capacity(self.len);
+        for entry in self.iter() {
+            items.push(Arc::clone(entry));
+        }
+        let entries: Arc<[Arc<HookEntry>]> = Arc::from(items);
         let snap = HookSnapshot {
             entries,
             #[cfg(feature = "raw-events")]
@@ -996,8 +1101,8 @@ impl HookBucket {
                 .downcast::<TypedSyncSnapshot<P, O>>()
                 .ok();
         }
-        let mut items = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.values() {
+        let mut items = Vec::with_capacity(self.len);
+        for entry in self.iter() {
             let HookCallback::Sync(sync_hook) = &entry.callback else {
                 return None;
             };
@@ -1044,9 +1149,9 @@ impl HookBucket {
                 .downcast::<TypedAsyncSnapshot<P, O>>()
                 .ok();
         }
-        let mut items = Vec::with_capacity(self.entries.len());
+        let mut items = Vec::with_capacity(self.len);
         let mut has_async = false;
-        for entry in self.entries.values() {
+        for entry in self.iter() {
             match &entry.callback {
                 HookCallback::Sync(sync_hook) => {
                     if sync_hook.payload_type != key.0 || sync_hook.output_type != key.1 {
@@ -1086,6 +1191,145 @@ impl HookBucket {
     }
 }
 
+struct BucketSlot {
+    generation: u64,
+    bucket: Option<HookBucket>,
+}
+
+struct EventHookTables {
+    buckets: Vec<BucketSlot>,
+    free_buckets: Vec<usize>,
+    by_name: FastHashMap<String, usize>,
+    by_type: FastHashMap<TypeId, usize>,
+    next_bucket_generation: u64,
+}
+
+impl EventHookTables {
+    fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            free_buckets: Vec::new(),
+            by_name: FastHashMap::default(),
+            by_type: FastHashMap::default(),
+            next_bucket_generation: 1,
+        }
+    }
+
+    #[inline]
+    fn get_by_name(&self, name: &str) -> Option<&HookBucket> {
+        let &idx = self.by_name.get(name)?;
+        self.buckets[idx].bucket.as_ref()
+    }
+
+    #[cfg(feature = "raw-events")]
+    #[inline]
+    fn get_by_name_mut(&mut self, name: &str) -> Option<&mut HookBucket> {
+        let &idx = self.by_name.get(name)?;
+        self.buckets[idx].bucket.as_mut()
+    }
+
+    #[inline]
+    fn get_by_type_or_name(&self, type_id: TypeId, name: &str) -> Option<&HookBucket> {
+        if let Some(&idx) = self.by_type.get(&type_id) {
+            return self.buckets[idx].bucket.as_ref();
+        }
+        let &idx = self.by_name.get(name)?;
+        self.buckets[idx].bucket.as_ref()
+    }
+
+    #[inline]
+    fn get_by_type_or_name_mut(&mut self, type_id: TypeId, name: &str) -> Option<&mut HookBucket> {
+        if let Some(&idx) = self.by_type.get(&type_id) {
+            return self.buckets[idx].bucket.as_mut();
+        }
+        let &idx = self.by_name.get(name)?;
+        self.by_type.insert(type_id, idx);
+        let bucket = self.buckets[idx].bucket.as_mut()?;
+        bucket.bind_type(type_id);
+        Some(bucket)
+    }
+
+    fn get_or_create_bucket(
+        &mut self,
+        name: String,
+        event_type: Option<TypeId>,
+    ) -> (usize, u64, &mut HookBucket) {
+        if let Some(&idx) = self.by_name.get(&name) {
+            let slot = &mut self.buckets[idx];
+            let generation = slot.generation;
+            let bucket = slot
+                .bucket
+                .as_mut()
+                .expect("indexed bucket slot must be occupied");
+            if let Some(tid) = event_type {
+                self.by_type.insert(tid, idx);
+                bucket.bind_type(tid);
+            }
+            return (idx, generation, bucket);
+        }
+
+        let generation = self.next_bucket_generation;
+        self.next_bucket_generation = self.next_bucket_generation.wrapping_add(1).max(1);
+        let mut new_bucket = HookBucket::new(name.clone());
+        if let Some(tid) = event_type {
+            new_bucket.bind_type(tid);
+        }
+
+        let idx = if let Some(slot_idx) = self.free_buckets.pop() {
+            let slot = &mut self.buckets[slot_idx];
+            slot.generation = generation;
+            slot.bucket = Some(new_bucket);
+            slot_idx
+        } else {
+            let slot_idx = self.buckets.len();
+            self.buckets.push(BucketSlot {
+                generation,
+                bucket: Some(new_bucket),
+            });
+            slot_idx
+        };
+
+        self.by_name.insert(name, idx);
+        if let Some(tid) = event_type {
+            self.by_type.insert(tid, idx);
+        }
+
+        let bucket = self.buckets[idx]
+            .bucket
+            .as_mut()
+            .expect("newly inserted bucket must exist");
+        (idx, generation, bucket)
+    }
+
+    fn remove_entry(
+        &mut self,
+        bucket_idx: usize,
+        bucket_gen: u64,
+        slot_idx: usize,
+        slot_gen: u64,
+    ) -> bool {
+        let Some(slot) = self.buckets.get_mut(bucket_idx) else {
+            return false;
+        };
+        if slot.generation != bucket_gen {
+            return false;
+        }
+        let Some(bucket) = slot.bucket.as_mut() else {
+            return false;
+        };
+        let removed = bucket.remove(slot_idx, slot_gen);
+        if removed && bucket.is_empty() {
+            let empty_bucket = slot.bucket.take().expect("bucket checked above");
+            self.by_name.remove(&empty_bucket.name);
+            for tid in empty_bucket.bound_types {
+                self.by_type.remove(&tid);
+            }
+            self.free_buckets.push(bucket_idx);
+        }
+        removed
+    }
+}
+
 #[inline]
 fn hook_matches<F>(
     hook: &HookEntry,
@@ -1117,9 +1361,9 @@ where
 pub(crate) struct EventEmitterInner {
     label: Cow<'static, str>,
     total_hooks: AtomicUsize,
-    hooks: RwLock<FastHashMap<String, HookBucket>>,
+    hooks: RwLock<EventHookTables>,
     #[cfg(feature = "raw-events")]
-    codecs: RwLock<HashMap<String, EventCodec>>,
+    codecs: RwLock<FastHashMap<String, EventCodec>>,
 }
 
 impl EventEmitterInner {
@@ -1127,9 +1371,9 @@ impl EventEmitterInner {
         Self {
             label: label.into(),
             total_hooks: AtomicUsize::new(0),
-            hooks: RwLock::new(FastHashMap::default()),
+            hooks: RwLock::new(EventHookTables::new()),
             #[cfg(feature = "raw-events")]
-            codecs: RwLock::new(HashMap::new()),
+            codecs: RwLock::new(FastHashMap::default()),
         }
     }
 
@@ -1197,7 +1441,9 @@ impl EventEmitterInner {
             return false;
         }
         let hooks = read(&self.hooks);
-        hooks.get(name).is_some_and(|bucket| !bucket.is_empty())
+        hooks
+            .get_by_name(name)
+            .is_some_and(|bucket| !bucket.is_empty())
     }
 
     pub(crate) fn bucket_count(&self, name: &str) -> usize {
@@ -1205,7 +1451,7 @@ impl EventEmitterInner {
             return 0;
         }
         let hooks = read(&self.hooks);
-        hooks.get(name).map_or(0, HookBucket::len)
+        hooks.get_by_name(name).map_or(0, HookBucket::len)
     }
 
     pub(crate) fn has_bucket(&self, name: &str) -> bool {
@@ -1213,28 +1459,47 @@ impl EventEmitterInner {
             return false;
         }
         let hooks = read(&self.hooks);
-        hooks.contains_key(name)
+        hooks.by_name.contains_key(name)
     }
 
+    #[cfg(feature = "raw-events")]
     fn snapshot_hooks(&self, name: &str) -> Option<HookSnapshot> {
         if self.total_hooks.load(Ordering::Acquire) == 0 {
             return None;
         }
         {
             let hooks = read(&self.hooks);
-            let bucket = hooks.get(name)?;
+            let bucket = hooks.get_by_name(name)?;
             if let Some(snap) = &bucket.snapshot {
                 return Some(snap.clone());
             }
         }
         let mut hooks = write(&self.hooks);
-        let bucket = hooks.get_mut(name)?;
+        let bucket = hooks.get_by_name_mut(name)?;
+        Some(bucket.get_or_build_snapshot())
+    }
+
+    fn snapshot_hooks_typed<E: EventKey>(&self) -> Option<HookSnapshot> {
+        if self.total_hooks.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let event_type = TypeId::of::<E>();
+        {
+            let hooks = read(&self.hooks);
+            let bucket = hooks.get_by_type_or_name(event_type, E::NAME)?;
+            if let Some(snap) = &bucket.snapshot {
+                return Some(snap.clone());
+            }
+        }
+        let mut hooks = write(&self.hooks);
+        let bucket = hooks.get_by_type_or_name_mut(event_type, E::NAME)?;
         Some(bucket.get_or_build_snapshot())
     }
 
     #[inline]
     fn snapshot_typed_cached<T, FRead, FBuild>(
         &self,
+        event_type: TypeId,
         event_name: &'static str,
         key: (TypeId, TypeId),
         read_cache: FRead,
@@ -1246,7 +1511,7 @@ impl EventEmitterInner {
             &HookBucket,
         ) -> (
             &Option<((TypeId, TypeId), Arc<dyn Any + Send + Sync>)>,
-            &HashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
+            &FastHashMap<(TypeId, TypeId), Arc<dyn Any + Send + Sync>>,
         ),
         FBuild: FnOnce(&mut HookBucket) -> Option<Arc<T>>,
     {
@@ -1255,7 +1520,7 @@ impl EventEmitterInner {
         }
         {
             let hooks = read(&self.hooks);
-            let bucket = hooks.get(event_name)?;
+            let bucket = hooks.get_by_type_or_name(event_type, event_name)?;
             let (fast, map) = read_cache(bucket);
             if let Some((cached_key, cached)) = fast
                 && *cached_key == key
@@ -1277,7 +1542,7 @@ impl EventEmitterInner {
             }
         }
         let mut hooks = write(&self.hooks);
-        let bucket = hooks.get_mut(event_name)?;
+        let bucket = hooks.get_by_type_or_name_mut(event_type, event_name)?;
         if let Some(typed) = build_cache(bucket) {
             return Some(Ok(typed));
         }
@@ -1288,6 +1553,7 @@ impl EventEmitterInner {
     fn snapshot_typed_sync<E: EventKey>(&self) -> Option<TypedSyncSnapshotLookup<E>> {
         let key = (TypeId::of::<E::Payload>(), TypeId::of::<E::Output>());
         self.snapshot_typed_cached(
+            TypeId::of::<E>(),
             E::NAME,
             key,
             |b| (&b.typed_sync_fast, &b.typed_sync_snapshots),
@@ -1299,6 +1565,7 @@ impl EventEmitterInner {
     fn snapshot_typed_async<E: EventKey>(&self) -> Option<TypedAsyncSnapshotLookup<E>> {
         let key = (TypeId::of::<E::Payload>(), TypeId::of::<E::Output>());
         self.snapshot_typed_cached(
+            TypeId::of::<E>(),
             E::NAME,
             key,
             |b| (&b.typed_async_fast, &b.typed_async_snapshots),
@@ -1306,16 +1573,20 @@ impl EventEmitterInner {
         )
     }
 
-    fn unregister(&self, name: &str, hook: &Arc<HookEntry>) {
-        hook.removed.store(true, Ordering::Release);
+    fn unregister(
+        &self,
+        bucket_idx: usize,
+        bucket_gen: u64,
+        slot_idx: usize,
+        slot_gen: u64,
+        hook: &Arc<HookEntry>,
+    ) {
+        if hook.removed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let mut hooks = write(&self.hooks);
-        if let Some(bucket) = hooks.get_mut(name) {
-            if bucket.remove(hook.id) {
-                self.total_hooks.fetch_sub(1, Ordering::Release);
-            }
-            if bucket.is_empty() {
-                hooks.remove(name);
-            }
+        if hooks.remove_entry(bucket_idx, bucket_gen, slot_idx, slot_gen) {
+            self.total_hooks.fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -1323,6 +1594,7 @@ impl EventEmitterInner {
         self: &Arc<Self>,
         ctx: &Context,
         name: &str,
+        event_type: Option<TypeId>,
         options: EventOptions,
         callback: HookCallback,
     ) -> Result<Disposable, CoreError> {
@@ -1338,24 +1610,22 @@ impl EventEmitterInner {
             &owner_for_check,
             move || {
                 let entry = Arc::new(HookEntry {
-                    id: NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed),
                     ctx: owner.clone(),
                     options,
                     removed: AtomicBool::new(false),
                     callback,
                 });
-                {
+                let (bucket_idx, bucket_gen, slot_idx, slot_gen) = {
                     let mut hooks = write(&inner.hooks);
-                    let bucket = hooks
-                        .entry(name_owned.clone())
-                        .or_insert_with(HookBucket::new);
-                    bucket.insert(Arc::clone(&entry), options.prepend);
+                    let (bucket_idx, bucket_gen, bucket) =
+                        hooks.get_or_create_bucket(name_owned, event_type);
+                    let (slot_idx, slot_gen) = bucket.insert(Arc::clone(&entry), options.prepend);
                     inner.total_hooks.fetch_add(1, Ordering::Release);
-                }
+                    (bucket_idx, bucket_gen, slot_idx, slot_gen)
+                };
                 let inner_dispose = Arc::clone(&inner);
-                let name_dispose = name_owned.clone();
                 Ok(EffectOutput::sync(move || {
-                    inner_dispose.unregister(&name_dispose, &entry);
+                    inner_dispose.unregister(bucket_idx, bucket_gen, slot_idx, slot_gen, &entry);
                     Ok(())
                 }))
             },
@@ -1545,8 +1815,13 @@ impl EventEmitter {
             payload_type: TypeId::of::<E::Payload>(),
             output_type: TypeId::of::<E::Output>(),
         };
-        self.inner
-            .register_entry(&self.ctx, E::NAME, options, HookCallback::Sync(hook))
+        self.inner.register_entry(
+            &self.ctx,
+            E::NAME,
+            Some(TypeId::of::<E>()),
+            options,
+            HookCallback::Sync(hook),
+        )
     }
 
     /// Registers an asynchronous typed event listener for an [`AsyncMode`] event.
@@ -1585,8 +1860,13 @@ impl EventEmitter {
             payload_type: TypeId::of::<E::Payload>(),
             output_type: TypeId::of::<E::Output>(),
         };
-        self.inner
-            .register_entry(&self.ctx, E::NAME, options, HookCallback::Async(hook))
+        self.inner.register_entry(
+            &self.ctx,
+            E::NAME,
+            Some(TypeId::of::<E>()),
+            options,
+            HookCallback::Async(hook),
+        )
     }
 
     /// Registers a one-shot synchronous typed event listener that unregisters
@@ -1675,8 +1955,13 @@ impl EventEmitter {
             let out = listener(typed, &mut typed_next)?;
             Ok(Box::new(out))
         });
-        self.inner
-            .register_entry(&self.ctx, E::NAME, options, HookCallback::Cascade(cb))
+        self.inner.register_entry(
+            &self.ctx,
+            E::NAME,
+            Some(TypeId::of::<E>()),
+            options,
+            HookCallback::Cascade(cb),
+        )
     }
 
     /// Registers a signal-aware synchronous cascade middleware listener for a [`CascadeMode`] event `E`.
@@ -1712,6 +1997,7 @@ impl EventEmitter {
         self.inner.register_entry(
             &self.ctx,
             E::NAME,
+            Some(TypeId::of::<E>()),
             options,
             HookCallback::CascadeWithSignal(cb),
         )
@@ -1742,8 +2028,13 @@ impl EventEmitter {
             let fut = listener(typed, wrap_async_cascade_next::<E::Output>(E::NAME, next));
             Box::pin(async move { Ok(Box::new(fut.await?) as Box<dyn Any + Send + Sync>) })
         });
-        self.inner
-            .register_entry(&self.ctx, E::NAME, options, HookCallback::CascadeAsync(cb))
+        self.inner.register_entry(
+            &self.ctx,
+            E::NAME,
+            Some(TypeId::of::<E>()),
+            options,
+            HookCallback::CascadeAsync(cb),
+        )
     }
 
     /// Registers a signal-aware asynchronous cascade middleware listener for an
@@ -1783,6 +2074,7 @@ impl EventEmitter {
         self.inner.register_entry(
             &self.ctx,
             E::NAME,
+            Some(TypeId::of::<E>()),
             options,
             HookCallback::CascadeAsyncWithSignal(cb),
         )
@@ -1820,7 +2112,7 @@ impl EventEmitter {
     {
         let cb: RawCallback = Arc::new(listener);
         self.inner
-            .register_entry(&self.ctx, name, options, HookCallback::Raw(cb))
+            .register_entry(&self.ctx, name, None, options, HookCallback::Raw(cb))
     }
 
     /// Registers a synchronous owned-value transform stage for a [`WaterfallMode`] event `E`.
@@ -1837,8 +2129,13 @@ impl EventEmitter {
             let out = mapper(typed)?;
             Ok(Box::new(out) as Box<dyn Any + Send + Sync>)
         });
-        self.inner
-            .register_entry(&self.ctx, E::NAME, options, HookCallback::Map(cb))
+        self.inner.register_entry(
+            &self.ctx,
+            E::NAME,
+            Some(TypeId::of::<E>()),
+            options,
+            HookCallback::Map(cb),
+        )
     }
 
     /// Registers an asynchronous owned-value transform stage for a [`WaterfallMode`] event `E`.
@@ -1872,8 +2169,13 @@ impl EventEmitter {
                 Ok(Box::new(out) as Box<dyn Any + Send + Sync>)
             })
         });
-        self.inner
-            .register_entry(&self.ctx, E::NAME, options, HookCallback::MapAsync(cb))
+        self.inner.register_entry(
+            &self.ctx,
+            E::NAME,
+            Some(TypeId::of::<E>()),
+            options,
+            HookCallback::MapAsync(cb),
+        )
     }
 }
 
@@ -2091,7 +2393,7 @@ impl EventEmitter {
         filter: Option<&(dyn Fn(&Context) -> bool + Sync)>,
         payload: Arc<E::Payload>,
     ) -> Result<(), AggregateError> {
-        let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
+        let Some(snap) = self.inner.snapshot_hooks_typed::<E>() else {
             return Ok(());
         };
         let mut errors: Vec<String> = Vec::new();
@@ -2363,7 +2665,7 @@ impl EventEmitter {
         E: EventKey<Mode = AsyncMode, Output = Option<R>>,
         R: Send + Sync + 'static,
     {
-        let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
+        let Some(snap) = self.inner.snapshot_hooks_typed::<E>() else {
             return Ok(None);
         };
         let filter_ref = filter.map(|f| f as &dyn Fn(&Context) -> bool);
@@ -2420,7 +2722,7 @@ impl EventEmitter {
         filter: Option<&dyn Fn(&Context) -> bool>,
         initial: E::Payload,
     ) -> Result<E::Payload, CoreError> {
-        let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
+        let Some(snap) = self.inner.snapshot_hooks_typed::<E>() else {
             return Ok(initial);
         };
         let mut current: Box<dyn Any + Send + Sync> = Box::new(initial);
@@ -2461,7 +2763,7 @@ impl EventEmitter {
         filter: Option<&(dyn Fn(&Context) -> bool + Sync)>,
         initial: E::Payload,
     ) -> Result<E::Payload, CoreError> {
-        let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
+        let Some(snap) = self.inner.snapshot_hooks_typed::<E>() else {
             return Ok(initial);
         };
         let mut current: Box<dyn Any + Send + Sync> = Box::new(initial);
@@ -2563,7 +2865,7 @@ impl EventEmitter {
         if signal.is_some_and(AbortSignal::is_aborted) {
             return Err(CoreError::Aborted);
         }
-        let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
+        let Some(snap) = self.inner.snapshot_hooks_typed::<E>() else {
             return inner();
         };
         let hooks = snap.entries;
@@ -2670,7 +2972,7 @@ impl EventEmitter {
         if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
             return Err(CoreError::Aborted);
         }
-        let Some(snap) = self.inner.snapshot_hooks(E::NAME) else {
+        let Some(snap) = self.inner.snapshot_hooks_typed::<E>() else {
             return inner().await;
         };
         let hooks = snap.entries;
