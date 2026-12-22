@@ -265,7 +265,7 @@ async fn propagates_failing_and_fuel_exhausted_dispose_errors_while_dropping_sto
 
 #[tokio::test]
 async fn cycle_safe_reload_rejects_circular_dependencies_and_preserves_live_fibers() {
-    use cordis_core::CoreError;
+    use cordis_core::CoreErrorKind;
     use cordis_package_wasm::{WasmHostError, WasmPluginManifest};
 
     let ctx = Context::new();
@@ -329,8 +329,12 @@ async fn cycle_safe_reload_rejects_circular_dependencies_and_preserves_live_fibe
     let is_cycle_err = |err: &WasmHostError| {
         matches!(
             err,
-            WasmHostError::Core(CoreError::Fiber(fe))
-                if fe.code == cordis_core::FiberErrorCode::CircularDependency
+            WasmHostError::Core(core_err)
+                if matches!(
+                    core_err.kind(),
+                    CoreErrorKind::Fiber(fe)
+                        if fe.code == cordis_core::FiberErrorCode::CircularDependency
+                )
         )
     };
 

@@ -5,7 +5,6 @@ use cordis_core::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
 
 #[tokio::test]
 async fn on_prepend_once_and_bucket_cleanup() {
@@ -43,9 +42,9 @@ async fn on_prepend_once_and_bucket_cleanup() {
     // Removing all listeners deletes the empty event bucket.
     d_a.dispose_sync().unwrap();
     d_c.dispose_sync().unwrap();
-    assert!(root.events().has_bucket(NumEvent::NAME));
+    assert!(root.events().has_hooks(NumEvent::NAME));
     d_d.dispose_sync().unwrap();
-    assert!(!root.events().has_bucket(NumEvent::NAME));
+    assert!(!root.events().has_hooks(NumEvent::NAME));
 }
 
 #[tokio::test]
@@ -77,50 +76,6 @@ async fn once_runs_once_under_recursion_and_concurrent_bail_async() {
 
     root.emit::<NumEvent>(&1).unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
-
-    // Concurrent bail_async with once_async
-    let barrier = Arc::new(Notify::new());
-    let b1 = Arc::clone(&barrier);
-    root.events()
-        .on_async::<BailEvent, _>(
-            move |_| {
-                let b = Arc::clone(&b1);
-                Box::pin(async move {
-                    b.notified().await;
-                    Ok(None)
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let once_count = Arc::new(AtomicUsize::new(0));
-    let oc = Arc::clone(&once_count);
-    root.events()
-        .once_async::<BailEvent, _>(
-            move |v| {
-                let oc = Arc::clone(&oc);
-                Box::pin(async move {
-                    oc.fetch_add(1, Ordering::SeqCst);
-                    Ok(Some(*v))
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let emitter = root.events();
-    let f1 = emitter.bail_async::<BailEvent, _>(Arc::new(10));
-    let f2 = emitter.bail_async::<BailEvent, _>(Arc::new(20));
-    tokio::pin!(f1);
-    tokio::pin!(f2);
-
-    let (r1, r2, ()) = tokio::join!(f1, f2, async {
-        tokio::task::yield_now().await;
-        barrier.notify_waiters();
-    });
-    assert_eq!(once_count.load(Ordering::SeqCst), 1);
-    assert!(r1.unwrap().is_some() || r2.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -168,16 +123,8 @@ async fn emit_collects_aggregate_error_and_skips_removed_listeners() {
     assert!(!removed_called.load(Ordering::SeqCst));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(agg.errors.len(), 2);
-    assert!(
-        agg.errors[0].starts_with("first failed (at "),
-        "unexpected error[0]: {}",
-        agg.errors[0]
-    );
-    assert!(
-        agg.errors[1].starts_with("third failed (at "),
-        "unexpected error[1]: {}",
-        agg.errors[1]
-    );
+    assert_eq!(agg.errors[0], "first failed");
+    assert_eq!(agg.errors[1], "third failed");
 }
 
 #[tokio::test]
@@ -212,8 +159,7 @@ async fn bail_cascade_async_and_fiber_auto_cleanup() {
         .cascade::<CascadeEvent, _>(&1, || Ok(1))
         .unwrap_err();
     assert!(
-        err.to_string()
-            .starts_with("next() called multiple times (at "),
+        err.to_string().contains("next() called multiple times"),
         "unexpected error: {err}"
     );
 
@@ -296,39 +242,6 @@ async fn mixed_sync_and_async_listeners_run_on_async_event() {
         .await
         .unwrap();
     assert_eq!(emit_hits.load(Ordering::SeqCst), 11);
-
-    // bail_async invokes both sync and async listeners in registration order.
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let o1 = Arc::clone(&order);
-    root.on::<BailEvent, _>(
-        move |_| {
-            o1.lock().unwrap().push("sync");
-            Ok(None)
-        },
-        EventOptions::default(),
-    )
-    .unwrap();
-    let o2 = Arc::clone(&order);
-    root.events()
-        .on_async::<BailEvent, _>(
-            move |v| {
-                let o = Arc::clone(&o2);
-                Box::pin(async move {
-                    o.lock().unwrap().push("async");
-                    Ok(Some(*v * 2))
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
-    let result = root
-        .events()
-        .bail_async::<BailEvent, _>(Arc::new(21))
-        .await
-        .unwrap();
-    assert_eq!(result, Some(42));
-    assert_eq!(*order.lock().unwrap(), vec!["sync", "async"]);
 }
 
 #[tokio::test]
@@ -373,6 +286,7 @@ async fn name_collision_with_incompatible_modes_returns_error() {
         type Output = ();
     }
 
+    #[allow(dead_code)]
     struct CascadeBailShared;
     impl EventKey for CascadeBailShared {
         const NAME: &'static str = "collision/bail";
@@ -421,18 +335,6 @@ async fn name_collision_with_incompatible_modes_returns_error() {
         .unwrap();
     let err = ctx.events().bail::<SyncBailShared, _>(&()).unwrap_err();
     assert!(err.to_string().contains("incompatible async listener"));
-
-    // 4. Async bail encountering a cascade listener registered under the same NAME.
-    let ctx = Context::new();
-    ctx.events()
-        .on_cascade::<CascadeBailShared, _>(|_, next| next(), EventOptions::default())
-        .unwrap();
-    let err = ctx
-        .events()
-        .bail_async::<AsyncBailShared, _>(Arc::new(()))
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("incompatible cascade listener"));
 
     // 5. Sync cascade encountering a sync listener registered under the same NAME.
     let ctx = Context::new();

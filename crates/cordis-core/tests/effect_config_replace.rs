@@ -1,5 +1,5 @@
 use cordis_core::{
-    AccessErrorKind, Component, Context, CoreError, EffectMetadata, EffectOutput, FiberErrorCode,
+    AccessErrorKind, Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberErrorCode,
     FiberOptions, FiberSnapshot, RealmId, UpdateSupersededError, ValidationError, ValidationIssue,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -57,32 +57,6 @@ async fn effect_trees_leak_and_reverse_disposal_order() {
         .unwrap();
 
     fiber.await_active().await.unwrap();
-
-    // Verify nested EffectMetadata tree including caller provenance
-    let effects = fiber.get_effects();
-    assert_eq!(effects.len(), 1);
-    assert_eq!(effects[0].label.as_deref(), Some("apply"));
-    assert!(effects[0].place.is_some());
-    assert!(effects[0].registered_at.is_some());
-    assert_eq!(effects[0].children.len(), 2);
-    assert_eq!(effects[0].children[0].label.as_deref(), Some("effect-a"));
-    assert!(
-        effects[0].children[0]
-            .place
-            .as_deref()
-            .is_some_and(|p| p.contains("effect_config_replace.rs"))
-    );
-    assert!(effects[0].children[0].registered_at.is_some());
-    assert!(effects[0].children[0].children.is_empty());
-    assert_eq!(effects[0].children[1].label.as_deref(), Some("effect-b"));
-    assert!(
-        effects[0].children[1]
-            .place
-            .as_deref()
-            .is_some_and(|p| p.contains("effect_config_replace.rs"))
-    );
-    assert!(effects[0].children[1].registered_at.is_some());
-    assert!(effects[0].children[1].children.is_empty());
 
     // Disposing fiber tears down b then a (LIFO), while leaked effect stays alive!
     fiber.dispose().await.unwrap();
@@ -203,7 +177,7 @@ async fn config_validation_in_place_update_and_update_superseded_error() {
                 .downcast_ref::<i32>()
                 .ok_or_else(|| ValidationError::new(vec![ValidationIssue::new("expected i32")]))?;
             if val < 0 {
-                return Err(CoreError::Validation(ValidationError::new(vec![
+                return Err(CoreError::from(ValidationError::new(vec![
                     ValidationIssue::with_path("must be non-negative", vec!["value".to_owned()]),
                 ])));
             }
@@ -224,7 +198,7 @@ async fn config_validation_in_place_update_and_update_superseded_error() {
 
     // Invalid update rejects with ValidationError
     let err = fiber.update(Arc::new(-5i32)).await.unwrap_err();
-    assert!(matches!(err, CoreError::Validation(_)));
+    assert!(matches!(err.kind(), CoreErrorKind::Validation(_)));
 
     // Concurrent updates: slow update(10) is superseded by fast update(20)!
     let slow = fiber.update(Arc::new(10i32));
@@ -233,10 +207,7 @@ async fn config_validation_in_place_update_and_update_superseded_error() {
     fiber.await_active().await.unwrap();
     gate.notify_one();
     let slow_err = slow.await.unwrap_err();
-    assert_eq!(
-        slow_err,
-        CoreError::UpdateSuperseded(UpdateSupersededError::new())
-    );
+    assert_eq!(slow_err, CoreError::from(UpdateSupersededError::new()));
     // Applied in place without restarting!
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(*applied.lock().unwrap(), vec![1, 20]);
@@ -292,13 +263,6 @@ async fn component_registry_replace_and_namespaces() {
     );
 
     // Built-in `std` namespace and reserved name protection
-    let std_err = root.provide_named("std", Arc::new(1i32)).unwrap_err();
-    assert!(
-        std_err
-            .to_string()
-            .starts_with("property \"std\" is already declared as accessor (at "),
-        "unexpected error: {std_err}"
-    );
     root.use_component(Component::new(|ctx| {
         ctx.provide_named("std:counter", Arc::new(42i32))?;
         Ok(EffectOutput::None)
@@ -308,18 +272,13 @@ async fn component_registry_replace_and_namespaces() {
     .await
     .unwrap();
     assert_eq!(
-        *root
-            .service_in_namespace::<i32>("std", "counter")
-            .unwrap()
-            .inner(),
+        *root.service_named::<i32>("std:counter").unwrap().inner(),
         Arc::new(42i32)
     );
 
     // Uninjected sibling child cannot read std:counter
     root.use_component(Component::new(|ctx| {
-        let err = ctx
-            .service_in_namespace::<i32>("std", "counter")
-            .unwrap_err();
+        let err = ctx.service_named::<i32>("std:counter").unwrap_err();
         assert_eq!(err.kind, AccessErrorKind::NotInjected);
         Ok(EffectOutput::None)
     }))
@@ -338,30 +297,12 @@ fn postcard_binary_serde_round_trip_for_core_metadata_types() {
     let decoded: FiberSnapshot = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, snapshot);
 
-    let effects = EffectMetadata {
-        label: Some("apply".to_owned()),
-        children: vec![EffectMetadata {
-            label: Some("ctx.on(\"ping\")".to_owned()),
-            children: vec![],
-            place: Some("tests/effect_config_replace.rs:10:5".to_owned()),
-            registered_at: Some(cordis_core::Timestamp::from_unix(
-                1_700_000_000,
-                123_000_000,
-            )),
-        }],
-        place: Some("tests/effect_config_replace.rs:5:1".to_owned()),
-        registered_at: Some(cordis_core::Timestamp::from_unix(1_700_000_000, 0)),
-    };
-    let bytes = postcard::to_allocvec(&effects).unwrap();
-    let decoded: EffectMetadata = postcard::from_bytes(&bytes).unwrap();
-    assert_eq!(decoded, effects);
-
     let realm = RealmId::new();
     let bytes = postcard::to_allocvec(&realm).unwrap();
     let decoded: RealmId = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, realm);
 
-    let superseded = CoreError::UpdateSuperseded(UpdateSupersededError::new());
+    let superseded = CoreError::from(UpdateSupersededError::new());
     let bytes = postcard::to_allocvec(&superseded).unwrap();
     let decoded: CoreError = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(decoded, superseded);

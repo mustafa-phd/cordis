@@ -97,7 +97,6 @@ async fn all_seven_fiber_states_appear_in_dependency_graph_snapshot() {
     }
 
     let root = Context::with_spawner(Arc::new(TokioSpawner));
-    root.disable_timeouts();
 
     // 1. Active
     let active_comp = Component::new(|_ctx| Ok(EffectOutput::None)).with_name("active-fiber");
@@ -127,7 +126,7 @@ async fn all_seven_fiber_states_appear_in_dependency_graph_snapshot() {
     let load_release = Arc::new(Notify::new());
     let le = Arc::clone(&load_entered);
     let lr = Arc::clone(&load_release);
-    let loading_comp = Component::new_async(move |_ctx| {
+    let loading_comp = Component::with_config_async::<(), _>(move |_ctx, _| {
         let le = Arc::clone(&le);
         let lr = Arc::clone(&lr);
         Box::pin(async move {

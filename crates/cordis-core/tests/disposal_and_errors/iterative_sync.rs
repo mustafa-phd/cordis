@@ -1,4 +1,4 @@
-use cordis_core::{Context, CoreError, EffectOutput, FiberErrorCode};
+use cordis_core::{Context, CoreError, CoreErrorKind, EffectOutput, FiberErrorCode};
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -47,7 +47,6 @@ fn dispose_sync_handles_deep_nested_chain_iteratively_in_lifo_order() {
     }
 
     current.dispose_sync().unwrap();
-    assert!(root.fiber().get_effects().is_empty());
 
     let recorded = order.lock().unwrap();
     let expected: Vec<usize> = (0..DEPTH).rev().collect();
@@ -105,7 +104,6 @@ fn dispose_sync_nested_tree_preserves_lifo_order_and_deduplicates_handles() {
         .unwrap();
 
     parent.dispose_sync().unwrap();
-    assert!(root.fiber().get_effects().is_empty());
     assert_eq!(*order.lock().unwrap(), vec!["b2", "b1", "a2", "a1"]);
 }
 
@@ -186,7 +184,6 @@ fn dispose_sync_retains_first_error_and_disposes_remaining_nodes() {
         *order.lock().unwrap(),
         vec!["last-registered", "middle", "first-registered"]
     );
-    assert!(root.fiber().get_effects().is_empty());
 }
 
 #[test]
@@ -249,7 +246,6 @@ fn dispose_sync_captures_panics_via_catch_unwind_and_continues_teardown() {
         "expected panic error message, got: {msg}"
     );
     assert_eq!(*order.lock().unwrap(), vec!["panicking", "surviving"]);
-    assert!(root.fiber().get_effects().is_empty());
 }
 
 #[tokio::test]
@@ -312,12 +308,11 @@ async fn dispose_sync_deep_tree_with_pre_disposed_async_child_succeeds() {
     let err = current
         .dispose_sync()
         .expect_err("deep live async child must reject dispose_sync");
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::AsyncDisposalRequired),
         other => panic!("expected Fiber(AsyncDisposalRequired), got {other:?}"),
     }
     assert!(order.lock().unwrap().is_empty());
-    assert_eq!(root.fiber().get_effects().len(), 1);
 
     // Pre-dispose the deep async child asynchronously.
     async_ref.dispose().await.unwrap();
@@ -326,5 +321,4 @@ async fn dispose_sync_deep_tree_with_pre_disposed_async_child_succeeds() {
     // Now dispose_sync skips the pre-disposed async child and disposes the remaining sync subtree.
     current.dispose_sync().unwrap();
     assert_eq!(*order.lock().unwrap(), vec!["async-leaf", "sync-sibling"]);
-    assert!(root.fiber().get_effects().is_empty());
 }

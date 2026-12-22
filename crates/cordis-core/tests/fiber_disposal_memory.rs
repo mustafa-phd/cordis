@@ -2,7 +2,6 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use cordis_core::reflect;
 use cordis_core::{
     Component, Context, Disposable, EffectOutput, FiberOptions, FiberState, Service,
 };
@@ -74,8 +73,8 @@ async fn disposing_child_with_inject_services_drops_config_and_runtime() {
         // Populate both typed and named admission caches on the child fiber.
         let svc = ctx.service::<EchoService>().unwrap();
         assert_eq!(svc.value, 42);
-        let located = reflect::locate(&ctx, EchoService::NAME);
-        assert!(located.is_some());
+        let located = ctx.service_named::<EchoService>(EchoService::NAME);
+        assert!(located.is_ok());
         Ok(EffectOutput::None)
     })
     .with_name("echo-consumer")

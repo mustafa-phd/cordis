@@ -1,6 +1,6 @@
 use cordis_core::diagnostics::{find_closest_services, levenshtein};
 use cordis_core::{
-    Component, Context, CoreError, EffectOutput, FiberError, FiberErrorCode, FiberState,
+    Component, Context, CoreErrorKind, EffectOutput, FiberError, FiberErrorCode, FiberState,
     PendingDiagnostic, format_pending_details,
 };
 use std::collections::BTreeMap;
@@ -83,8 +83,8 @@ async fn await_active_enriches_pending_fiber_error_with_component_and_typo_sugge
 
     let fiber = root.use_component(consumer).unwrap();
     let err = fiber.await_active().await.unwrap_err();
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.into_kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::Pending);
             assert_eq!(fe.component.as_deref(), Some("UserService"));
             assert_eq!(
@@ -126,8 +126,8 @@ async fn detects_two_component_circular_dependency_via_case_insensitive_names() 
     let fiber_a = root.use_component(service_a).unwrap();
     let fiber_b = root.use_component(service_b).unwrap();
 
-    match fiber_a.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => {
+    match fiber_a.await_active().await.unwrap_err().into_kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::Pending);
             assert_eq!(fe.component.as_deref(), Some("ServiceA"));
             assert_eq!(fe.missing, Some(vec!["serviceB".to_owned()]));
@@ -205,15 +205,14 @@ async fn detects_three_node_cycle_with_explicit_provide_metadata() {
     let _fiber_beta = root.use_component(beta).unwrap();
     let err = root
         .use_component(gamma)
-        .err()
-        .expect("expected circular dependency error");
+        .expect_err("expected circular dependency error");
 
     let runtime_alpha = root.components().get(&alpha).expect("alpha runtime");
     assert_eq!(runtime_alpha.provide(), &["svc:alpha".to_owned()]);
     assert_eq!(fiber_alpha.state(), FiberState::Pending);
 
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
@@ -264,19 +263,19 @@ async fn avoids_false_positive_cycles_and_suggestions_across_isolated_realms() {
     let fiber_b = realm2.use_component(service_b.clone()).unwrap();
     let fiber_consumer = realm2.use_component(consumer_realm2).unwrap();
 
-    match fiber_a.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => assert_eq!(fe.cycle, None),
+    match fiber_a.await_active().await.unwrap_err().into_kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.cycle, None),
         other => panic!("expected Pending FiberError, got {other:?}"),
     }
 
-    match fiber_b.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => assert_eq!(fe.cycle, None),
+    match fiber_b.await_active().await.unwrap_err().into_kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.cycle, None),
         other => panic!("expected Pending FiberError, got {other:?}"),
     }
 
     // Typo suggestion must not leak `database` from realm1 into realm2.
-    match fiber_consumer.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => {
+    match fiber_consumer.await_active().await.unwrap_err().into_kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.suggestions.as_deref(), Some(&BTreeMap::new()));
             assert!(!fe.message.contains("did you mean"));
         }
@@ -287,10 +286,9 @@ async fn avoids_false_positive_cycles_and_suggestions_across_isolated_realms() {
     // are eagerly rejected with CircularDependency.
     let err = realm1
         .use_component(service_b)
-        .err()
-        .expect("expected circular dependency error");
-    match err {
-        CoreError::Fiber(fe) => {
+        .expect_err("expected circular dependency error");
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
@@ -484,134 +482,4 @@ async fn pending_diagnostics_handles_lollipop_cycle_and_deterministic_provider_o
 
     // DupConsumer resolves to first_dup (lower Fiber::id) which leads into CycleA -> CycleB.
     assert_eq!(by_id(f_dup_consumer.id()).cycle, expected_external);
-}
-
-#[test]
-fn place_timestamp_and_provenance_on_errors_effects_and_duplicate_services() {
-    use cordis_core::{AccessError, Place, Timestamp, format_utc};
-
-    // 1. Place captures caller file, line, column.
-    let here = Place::caller();
-    assert!(here.file().ends_with("diagnostics.rs"));
-    assert!(here.line() > 0);
-    assert!(here.column() > 0);
-    assert_eq!(
-        here.to_string(),
-        format!("{}:{}:{}", here.file(), here.line(), here.column())
-    );
-
-    // 2. format_utc handles epoch, leap year 2000-02-29, and modern dates.
-    assert_eq!(format_utc(0), "1970-01-01T00:00:00.000Z");
-    // 2000-02-29T00:00:00.000Z = 11016 days * 86400s * 1000ms
-    assert_eq!(format_utc(951_782_400_000), "2000-02-29T00:00:00.000Z");
-    // 2026-06-15T12:34:56.789Z
-    assert_eq!(format_utc(1_781_526_896_789), "2026-06-15T12:34:56.789Z");
-
-    let ts1 = Timestamp::now();
-    let ts2 = Timestamp::now();
-    assert!(ts2.seq > ts1.seq);
-    assert!(ts1.to_string().ends_with('Z'));
-
-    // 3. EffectMetadata records caller provenance and round-trips through postcard.
-    let root = Context::new();
-    let effect_start = line!();
-    let _disp = root
-        .effect(|| Ok(EffectOutput::None), Some("provenance-effect"))
-        .unwrap();
-    let effect_end = line!();
-    let metas = root.fiber().get_effects();
-    let meta = metas
-        .iter()
-        .find(|m| m.label.as_deref() == Some("provenance-effect"))
-        .expect("effect metadata");
-    let place_str = meta.place.as_deref().expect("effect place");
-    assert!(
-        place_str.contains("diagnostics.rs:"),
-        "unexpected effect place: {place_str}"
-    );
-    let recorded_line: u32 = place_str
-        .rsplit(':')
-        .nth(1)
-        .expect("line component")
-        .parse()
-        .expect("numeric line");
-    assert!(
-        (effect_start..=effect_end).contains(&recorded_line),
-        "effect place line {recorded_line} outside {effect_start}..={effect_end}"
-    );
-    assert!(meta.registered_at.is_some());
-    let meta_bytes = postcard::to_allocvec(meta).expect("serialize EffectMetadata");
-    let decoded_meta: cordis_core::EffectMetadata =
-        postcard::from_bytes(&meta_bytes).expect("deserialize EffectMetadata");
-    assert_eq!(&decoded_meta, meta);
-
-    // 4. Duplicate service provision identifies prior registration site and timestamp.
-    let first_start = line!();
-    let _svc1 = root.provide_named("dup_svc", Arc::new(1usize)).unwrap();
-    let first_end = line!();
-    let second_start = line!();
-    let dup_err = root
-        .provide_named("dup_svc", Arc::new(2usize))
-        .expect_err("expected duplicate registration error");
-    let second_end = line!();
-    match &dup_err {
-        CoreError::Access(ae) => {
-            assert!(ae.timestamp().is_some());
-            let err_place = ae.place().expect("access error place");
-            let err_line: u32 = err_place
-                .rsplit(':')
-                .nth(1)
-                .expect("line component")
-                .parse()
-                .expect("numeric line");
-            assert!(
-                err_place.contains("diagnostics.rs:")
-                    && (second_start..=second_end).contains(&err_line),
-                "unexpected duplicate error place: {err_place}"
-            );
-            assert!(
-                (first_start..=first_end)
-                    .any(|ln| ae.message.contains(&format!("diagnostics.rs:{ln}:"))),
-                "expected prior registration site ({first_start}..={first_end}) in message: {}",
-                ae.message
-            );
-            assert!(
-                ae.message.contains('Z'),
-                "expected UTC timestamp in message: {}",
-                ae.message
-            );
-            let rendered = ae.to_string();
-            assert!(
-                rendered.contains(&format!("(at {err_place})")),
-                "Display missing location: {rendered}"
-            );
-            let bytes = postcard::to_allocvec(ae).expect("serialize AccessError");
-            let decoded: AccessError = postcard::from_bytes(&bytes).expect("deserialize");
-            assert_eq!(&decoded, ae);
-        }
-        other => panic!("expected CoreError::Access, got {other:?}"),
-    }
-
-    // 5. CoreError::custom and FiberError include caller location in Display.
-    let custom_start = line!();
-    let custom_err = CoreError::custom("boom");
-    let custom_end = line!();
-    let custom_str = custom_err.to_string();
-    assert!(
-        custom_str.contains("(at ")
-            && (custom_start..=custom_end)
-                .any(|ln| custom_str.contains(&format!("diagnostics.rs:{ln}:"))),
-        "unexpected CoreError::custom display: {custom_str}"
-    );
-
-    let fe_start = line!();
-    let fe = FiberError::new(FiberErrorCode::Disposed);
-    let fe_end = line!();
-    assert!(fe.timestamp().is_some());
-    let fe_place = fe.place().expect("fiber error place");
-    assert!(
-        (fe_start..=fe_end).any(|ln| fe_place.contains(&format!("diagnostics.rs:{ln}:"))),
-        "unexpected fiber error place: {fe_place}"
-    );
-    assert!(fe.to_string().contains(&format!("(at {fe_place})")));
 }

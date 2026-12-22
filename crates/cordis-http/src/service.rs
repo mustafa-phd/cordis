@@ -783,9 +783,9 @@ impl Http {
                 },
                 Some("new WebSocket()"),
             )
-            .map_err(|e| match e {
-                CoreError::Fiber(f) => WsOpenError::Fiber(f),
-                o => WsOpenError::Core(o),
+            .map_err(|e| match e.into_kind() {
+                cordis_core::CoreErrorKind::Fiber(f) => WsOpenError::Fiber(f),
+                o => WsOpenError::Core(o.into()),
             })?;
 
         if let Some(err) = lock(&error_slot).take() {

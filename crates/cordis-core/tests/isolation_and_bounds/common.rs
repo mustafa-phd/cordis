@@ -41,6 +41,7 @@ impl EventKey for AsyncCascade {
     type Output = u32;
 }
 
+#[allow(dead_code)]
 pub(crate) fn tokio_sleep() -> SleepFn {
     Arc::new(|d| Box::pin(tokio::time::sleep(d)))
 }

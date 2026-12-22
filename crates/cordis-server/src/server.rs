@@ -2379,11 +2379,17 @@ async fn handle_request_error(
     {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(handler_err))) => state.handle_error(effective_req, &handler_err, res),
-        Ok(Err(CoreError::Panic(msg))) => {
-            res.reset();
-            state.handle_error(effective_req, &ServerError::Internal(msg), res);
-        }
-        Ok(Err(core_err)) => state.handle_error(effective_req, &ServerError::from(core_err), res),
+        Ok(Err(core_err)) => match core_err.into_kind() {
+            cordis_core::CoreErrorKind::Panic(msg) => {
+                res.reset();
+                state.handle_error(effective_req, &ServerError::Internal(msg), res);
+            }
+            other => state.handle_error(
+                effective_req,
+                &ServerError::from(CoreError::from(other)),
+                res,
+            ),
+        },
         Err(panic_payload) => {
             res.reset();
             let panic_err = panic_to_server_error("server/error handler panicked", panic_payload);
@@ -2407,13 +2413,16 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
         .catch_unwind()
         .await
         {
-            Ok(Ok(Err(ServerError::Core(CoreError::Panic(msg)))))
-            | Ok(Err(CoreError::Panic(msg))) => {
-                res.reset();
-                Err(ServerError::Internal(msg))
+            Ok(Ok(Err(ServerError::Core(core_err)))) | Ok(Err(core_err)) => {
+                match core_err.into_kind() {
+                    cordis_core::CoreErrorKind::Panic(msg) => {
+                        res.reset();
+                        Err(ServerError::Internal(msg))
+                    }
+                    other => Err(ServerError::from(CoreError::from(other))),
+                }
             }
             Ok(Ok(inner)) => inner,
-            Ok(Err(core_err)) => Err(ServerError::from(core_err)),
             Err(panic_payload) => {
                 res.reset();
                 Err(panic_to_server_error(
@@ -3151,11 +3160,13 @@ async fn handle_upgrade(state: Arc<ServerState>, ntex_req: HttpRequest) {
         .await;
 
     let outcome: Result<Option<HttpResponseData>, ServerError> = match cascade_result {
-        Ok(Ok(Err(ServerError::Core(CoreError::Panic(msg))))) | Ok(Err(CoreError::Panic(msg))) => {
-            Err(ServerError::Internal(msg))
+        Ok(Ok(Err(ServerError::Core(core_err)))) | Ok(Err(core_err)) => {
+            match core_err.into_kind() {
+                cordis_core::CoreErrorKind::Panic(msg) => Err(ServerError::Internal(msg)),
+                other => Err(ServerError::from(CoreError::from(other))),
+            }
         }
         Ok(Ok(inner)) => inner,
-        Ok(Err(core_err)) => Err(ServerError::from(core_err)),
         Err(panic_payload) => Err(panic_to_server_error(
             "upgrade handler panicked",
             panic_payload,

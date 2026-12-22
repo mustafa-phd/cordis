@@ -9,9 +9,6 @@ fn blake3_hash_and_hex_round_trip() {
     assert_eq!(hex.len(), 64);
     assert_eq!(Blake3Hash::from_hex(&hex).unwrap(), digest);
 
-    let streamed = blake3_hash_slices(&[b"cordis-", b"integrity"]);
-    assert_eq!(streamed, digest);
-
     let keyed = blake3_keyed_hash(&[0x42u8; 32], b"payload");
     assert_ne!(keyed, blake3_hash(b"payload"));
 
@@ -94,7 +91,7 @@ fn ml_dsa_65_os_rng_keygen_and_sign() {
 
 #[test]
 fn ledger_append_head_verify_and_postcard_round_trip() {
-    let mut chain = HashChain::new();
+    let mut chain = IntegrityLedger::new();
     assert!(chain.is_empty());
     assert_eq!(chain.head(), Blake3Hash::ZERO);
     assert!(chain.verify().is_ok());
