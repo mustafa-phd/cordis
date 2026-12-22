@@ -373,33 +373,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-http"
-version = "0.1.0"
-dependencies = [
- "base64",
- "blake3",
- "brotli",
- "bytes",
- "cordis-core",
- "cordis-fs",
- "flate2",
- "futures-util",
- "httparse",
- "httpdate",
- "memchr",
- "ntex",
- "percent-encoding",
- "postcard",
- "rustls",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "tokio",
- "url",
- "webpki-roots",
-]
-
-[[package]]
 name = "cordis-package-sdk"
 version = "0.1.0"
 dependencies = [
@@ -416,7 +389,6 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
- "cordis-http",
  "cordis-package-sdk",
  "flate2",
  "futures-util",
