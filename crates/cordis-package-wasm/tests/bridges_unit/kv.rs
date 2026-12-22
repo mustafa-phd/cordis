@@ -592,23 +592,32 @@ fn kv_store_compare_and_swap_enforces_versions_and_handles_contention() {
 
 #[tokio::test]
 async fn kv_store_snapshot_round_trip_skips_expired_and_preserves_ttl() {
-    let kv = KvStore::new();
-    kv.set("snap", "perm".to_owned(), b"forever".to_vec())
-        .unwrap();
-    kv.set_with_ttl("snap", "expired".to_owned(), b"gone".to_vec(), 15)
-        .unwrap();
-    kv.set_with_ttl("snap", "ephemeral".to_owned(), b"temp".to_vec(), 120)
-        .unwrap();
-
-    // Wait for "expired" to elapse before saving snapshot.
-    std::thread::sleep(std::time::Duration::from_millis(30));
-
     let keypair = MlDsa65Keypair::from_seed(&[0x33; 32]);
     let fs = cordis_fs::Fs::new();
     let _mount = fs
         .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
         .unwrap();
     let snap_url = Url::parse("memory:///kv-ttl-snap.bin").unwrap();
+
+    let kv = KvStore::new();
+    kv.set("snap", "perm".to_owned(), b"forever".to_vec())
+        .unwrap();
+    kv.set_with_ttl("snap", "expired".to_owned(), b"gone".to_vec(), 15)
+        .unwrap();
+
+    // Wait for "expired" to elapse before inserting "ephemeral" and saving snapshot.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let ephemeral_ttl_ms = 500;
+    let ephemeral_inserted_at = std::time::Instant::now();
+    kv.set_with_ttl(
+        "snap",
+        "ephemeral".to_owned(),
+        b"temp".to_vec(),
+        ephemeral_ttl_ms,
+    )
+    .unwrap();
+
     kv.save_snapshot(&fs, &snap_url, keypair.secret_key())
         .await
         .unwrap();
@@ -623,7 +632,18 @@ async fn kv_store_snapshot_round_trip_skips_expired_and_preserves_ttl() {
     assert_eq!(restored.get("snap", "ephemeral"), Some(b"temp".to_vec()));
 
     // Preserved TTL on "ephemeral" expires after remaining duration.
-    std::thread::sleep(std::time::Duration::from_millis(140));
+    let expire_deadline =
+        ephemeral_inserted_at + std::time::Duration::from_millis(ephemeral_ttl_ms + 1_000);
+    loop {
+        if restored.get("snap", "ephemeral").is_none() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < expire_deadline,
+            "preserved TTL on ephemeral did not expire within bounded deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(restored.get("snap", "ephemeral"), None);
     assert_eq!(restored.get("snap", "perm"), Some(b"forever".to_vec()));
 
