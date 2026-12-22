@@ -184,26 +184,14 @@ pub fn preset_build_steps(
                 if release { " --release" } else { "" }
             ))]
         }
-        PluginToolchain::C | PluginToolchain::Cpp => {
-            let cpp = tc == PluginToolchain::Cpp;
-            let (cc, lang, entry) = if cpp {
-                (
-                    "clang++",
-                    "c++",
-                    probe_entry(dir, &["cpp", "cc", "cxx"], "src/plugin.cpp"),
-                )
-            } else {
-                ("clang", "c", probe_entry(dir, &["c"], "src/plugin.c"))
-            };
-            let mut step = vec![cc.to_string(), "--target=wasm32-wasip2".into()];
+        PluginToolchain::C => {
+            let entry = probe_entry(dir, &["c"], "src/plugin.c");
+            let mut step = vec!["clang".into(), "--target=wasm32-wasip2".into()];
             if let Ok(sdk) = std::env::var("WASI_SDK_PATH") {
                 let sysroot = PathBuf::from(sdk).join("share/wasi-sysroot");
                 if sysroot.is_dir() {
                     step.push(format!("--sysroot={}", sysroot.display()));
                 }
-            }
-            if cpp {
-                step.push("-std=c++20".into());
             }
             step.push(if release { "-O2" } else { "-O0" }.into());
             step.extend(argv("-mexec-model=reactor -Igen"));
@@ -211,17 +199,58 @@ pub fn preset_build_steps(
             step.extend(argv("gen/plugin.c gen/plugin_component_type.o -o"));
             vec![
                 argv(&format!(
-                    "wit-bindgen {lang} --world {world} --out-dir gen {wit}"
+                    "wit-bindgen c --world {world} --out-dir gen {wit}"
                 )),
                 with_out(step),
             ]
         }
+        PluginToolchain::Cpp => {
+            let entry = probe_entry(dir, &["cpp", "cc", "cxx"], "src/plugin.cpp");
+            let world_stem = world.replace('-', "_");
+            let opt = if release { "-O2" } else { "-O0" };
+            let sysroot = std::env::var("WASI_SDK_PATH")
+                .ok()
+                .map(|sdk| PathBuf::from(sdk).join("share/wasi-sysroot"))
+                .filter(|p| p.is_dir())
+                .map(|p| format!("--sysroot={}", p.display()));
+
+            let mut cc_step = vec!["clang".into(), "--target=wasm32-wasip2".into()];
+            if let Some(ref sr) = sysroot {
+                cc_step.push(sr.clone());
+            }
+            cc_step.push(opt.into());
+            cc_step.extend(argv(&format!(
+                "-Igen -c gen/{world_stem}.c -o gen/{world_stem}.o"
+            )));
+
+            let mut cxx_step = vec!["clang++".into(), "--target=wasm32-wasip2".into()];
+            if let Some(sr) = sysroot {
+                cxx_step.push(sr);
+            }
+            cxx_step.push("-std=c++20".into());
+            cxx_step.push(opt.into());
+            cxx_step.extend(argv("-mexec-model=reactor -Igen"));
+            cxx_step.push(entry);
+            cxx_step.extend(argv(&format!(
+                "gen/{world_stem}.o gen/{world_stem}_component_type.o -o"
+            )));
+
+            vec![
+                argv(&format!(
+                    "wit-bindgen c --world {world} --out-dir gen {wit}"
+                )),
+                cc_step,
+                with_out(cxx_step),
+            ]
+        }
         PluginToolchain::Go => {
-            let mut c = with_out(argv("tinygo build -target=wasip2 -o"));
+            let mut c = with_out(argv(&format!(
+                "tinygo build -target=wasip2 --wit-package {wit} --wit-world {world} -o"
+            )));
             c.push(".".into());
             vec![
                 argv(&format!(
-                    "wit-bindgen tiny-go --world {world} --out-dir gen {wit}"
+                    "wit-bindgen-go generate --world {world} --out internal/gen {wit}"
                 )),
                 c,
             ]
@@ -243,12 +272,15 @@ pub fn preset_build_steps(
             vec![with_out(c)]
         }
         PluginToolchain::Ts => {
-            let mut c1 = vec!["esbuild".into(), probe_entry(dir, &["ts"], "src/index.ts")];
-            c1.extend(argv("--bundle --format=esm --outfile=dist/plugin.mjs"));
+            let entry = probe_entry(dir, &["ts"], "src/plugin.ts");
+            let stem = Path::new(&entry)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("plugin");
             vec![
-                c1,
+                vec!["tsc".into()],
                 with_out(argv(&format!(
-                    "jco componentize dist/plugin.mjs --wit {wit} --world-name {world} -o"
+                    "jco componentize dist/{stem}.js --wit {wit} --world-name {world} -o"
                 ))),
             ]
         }
@@ -549,6 +581,7 @@ pub fn is_allowed_preset_compiler(program: &str) -> bool {
 fn missing_toolchain_hint(program: &str) -> Option<&'static str> {
     match program {
         "jco" => Some("install `jco` on trusted host PATH (e.g. `npm i -g @bytecodealliance/jco`)"),
+        "tsc" => Some("install `tsc` on trusted host PATH (e.g. `npm i -g typescript`)"),
         "esbuild" => Some("install `esbuild` on trusted host PATH"),
         _ => None,
     }
