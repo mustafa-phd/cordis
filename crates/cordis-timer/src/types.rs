@@ -4,13 +4,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::cron::CronError;
 
-/// Error produced by scoped timers when cancelled or explicitly terminated.
+/// Error produced by scoped timers when cancelled, explicitly terminated, or timed out while draining.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimerError {
     /// The owning [`cordis_core::Fiber`] was disposed before the timer completed.
     Disposed,
     /// An [`IntervalStream`](crate::IntervalStream) was terminated via `throw_stream`.
     Thrown(String),
+    /// An async drain operation exceeded its allotted timeout while jobs remained in flight.
+    Timeout,
 }
 
 impl fmt::Display for TimerError {
@@ -18,6 +20,7 @@ impl fmt::Display for TimerError {
         match self {
             Self::Disposed => f.write_str("Context has been disposed"),
             Self::Thrown(reason) => f.write_str(reason),
+            Self::Timeout => f.write_str("Timer drain timed out"),
         }
     }
 }

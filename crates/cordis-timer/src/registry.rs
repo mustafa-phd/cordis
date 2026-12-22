@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use crate::cron::CronSchedule;
 use crate::scope::TimerSubscription;
 use crate::service::{
-    NO_NEXT_RUN, TimerHandle, TimerService, current_utc_ms, make_async_dispatcher,
+    InFlightTracker, NO_NEXT_RUN, TimerHandle, TimerService, current_utc_ms, make_async_dispatcher,
     normalize_interval_delay, spawn_cron_task,
 };
 use crate::{ConflictPolicy, NamedTimerError, NamedTimerInfo, NamedTimerKind, OverlapPolicy};
@@ -106,6 +106,7 @@ struct NamedTimerEntry {
     next_run_utc_ms: Arc<AtomicI64>,
     paused: Arc<AtomicBool>,
     metrics: Arc<NamedTimerMetrics>,
+    in_flight: Arc<InFlightTracker>,
     trigger: TriggerCallback,
     abort: Option<AbortHandle>,
     subscription: Option<TimerSubscription>,
@@ -133,6 +134,7 @@ pub(crate) struct NamedTimerRegistry {
 }
 
 fn cleanup_named_entry(entry: NamedTimerEntry) {
+    entry.in_flight.close();
     if let Some(abort) = entry.abort {
         abort.abort();
     }
@@ -140,6 +142,20 @@ fn cleanup_named_entry(entry: NamedTimerEntry) {
 }
 
 impl TimerService {
+    pub(crate) fn cancel_all_named_timers(&self) {
+        let entries: Vec<NamedTimerEntry> = {
+            let mut reg = lock(&self.registry);
+            if reg.entries.is_empty() {
+                Vec::new()
+            } else {
+                reg.entries.drain().map(|(_, entry)| entry).collect()
+            }
+        };
+        for entry in entries {
+            cleanup_named_entry(entry);
+        }
+    }
+
     /// Register a named recurring UTC cron job in the O(1) registry.
     pub fn named_cron_cb<F>(
         &self,
@@ -152,12 +168,20 @@ impl TimerService {
         F: Fn() + Send + Sync + 'static,
     {
         let metrics = Arc::new(NamedTimerMetrics::new());
+        let timer_tracker = Arc::new(InFlightTracker::new());
         let metrics_cb = Arc::clone(&metrics);
         let dispatcher: TriggerCallback = Arc::new(move || {
             let _active_guard = metrics_cb.start_run();
             callback();
         });
-        self.register_named_cron(name.into(), schedule, policy, metrics, dispatcher)
+        self.register_named_cron(
+            name.into(),
+            schedule,
+            policy,
+            metrics,
+            timer_tracker,
+            dispatcher,
+        )
     }
 
     /// Register a named recurring async cron job in the O(1) registry, spawning each execution
@@ -175,12 +199,22 @@ impl TimerService {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let metrics = Arc::new(NamedTimerMetrics::new());
+        let timer_tracker = Arc::new(InFlightTracker::new());
         let dispatcher: TriggerCallback = Arc::new(make_async_dispatcher(
             callback,
             overlap,
             Some(Arc::clone(&metrics)),
+            Arc::clone(&timer_tracker),
+            Arc::clone(&self.in_flight),
         ));
-        self.register_named_cron(name.into(), schedule, policy, metrics, dispatcher)
+        self.register_named_cron(
+            name.into(),
+            schedule,
+            policy,
+            metrics,
+            timer_tracker,
+            dispatcher,
+        )
     }
 
     fn register_named_cron(
@@ -189,6 +223,7 @@ impl TimerService {
         schedule: CronSchedule,
         policy: ConflictPolicy,
         metrics: Arc<NamedTimerMetrics>,
+        timer_tracker: Arc<InFlightTracker>,
         dispatcher: TriggerCallback,
     ) -> Result<TimerHandle, NamedTimerError> {
         let start_utc_ms = current_utc_ms();
@@ -204,6 +239,7 @@ impl TimerService {
             initial_next_run,
             policy,
             metrics,
+            Arc::clone(&timer_tracker),
             move |_| trigger,
         )?;
 
@@ -216,7 +252,7 @@ impl TimerService {
             None,
             move || dispatcher(),
         );
-        self.finalize_named_slot(name, generation, paused, abort)
+        self.finalize_named_slot(name, generation, paused, timer_tracker, abort)
     }
 
     /// Parse `expr` as a [`CronSchedule`] and register a named recurring UTC cron job.
@@ -280,12 +316,20 @@ impl TimerService {
         F: Fn() + Send + Sync + 'static,
     {
         let metrics = Arc::new(NamedTimerMetrics::new());
+        let timer_tracker = Arc::new(InFlightTracker::new());
         let metrics_cb = Arc::clone(&metrics);
         let dispatcher: TriggerCallback = Arc::new(move || {
             let _active_guard = metrics_cb.start_run();
             callback();
         });
-        self.register_named_interval(name.into(), delay, policy, metrics, dispatcher)
+        self.register_named_interval(
+            name.into(),
+            delay,
+            policy,
+            metrics,
+            timer_tracker,
+            dispatcher,
+        )
     }
 
     /// Register a named recurring async interval timer in the O(1) registry, spawning each
@@ -303,12 +347,22 @@ impl TimerService {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let metrics = Arc::new(NamedTimerMetrics::new());
+        let timer_tracker = Arc::new(InFlightTracker::new());
         let dispatcher: TriggerCallback = Arc::new(make_async_dispatcher(
             callback,
             overlap,
             Some(Arc::clone(&metrics)),
+            Arc::clone(&timer_tracker),
+            Arc::clone(&self.in_flight),
         ));
-        self.register_named_interval(name.into(), delay, policy, metrics, dispatcher)
+        self.register_named_interval(
+            name.into(),
+            delay,
+            policy,
+            metrics,
+            timer_tracker,
+            dispatcher,
+        )
     }
 
     fn register_named_interval(
@@ -317,6 +371,7 @@ impl TimerService {
         delay: Duration,
         policy: ConflictPolicy,
         metrics: Arc<NamedTimerMetrics>,
+        timer_tracker: Arc<InFlightTracker>,
         dispatcher: TriggerCallback,
     ) -> Result<TimerHandle, NamedTimerError> {
         let delay = normalize_interval_delay(delay);
@@ -331,6 +386,7 @@ impl TimerService {
             initial_next_run,
             policy,
             metrics,
+            Arc::clone(&timer_tracker),
             move |_| trigger,
         )?;
 
@@ -356,7 +412,7 @@ impl TimerService {
             }
         });
 
-        self.finalize_named_slot(name, generation, paused, join.abort_handle())
+        self.finalize_named_slot(name, generation, paused, timer_tracker, join.abort_handle())
     }
 
     /// Register a named one-shot timeout timer in the O(1) registry.
@@ -377,6 +433,7 @@ impl TimerService {
         let initial_next_run = add_delay_utc_ms(current_utc_ms(), delay);
         let kind = NamedTimerKind::Timeout { delay_ms };
         let metrics = Arc::new(NamedTimerMetrics::new());
+        let timer_tracker = Arc::new(InFlightTracker::new());
         let cb = Arc::new(Mutex::new(Some(callback)));
 
         let reg_trigger = Arc::clone(&self.registry);
@@ -390,6 +447,7 @@ impl TimerService {
             initial_next_run,
             policy,
             Arc::clone(&metrics),
+            Arc::clone(&timer_tracker),
             move |generation| {
                 Arc::new(move || {
                     let removed = {
@@ -443,7 +501,7 @@ impl TimerService {
             }
         });
 
-        self.finalize_named_slot(name, generation, paused, join.abort_handle())
+        self.finalize_named_slot(name, generation, paused, timer_tracker, join.abort_handle())
     }
 
     /// Returns `true` if a named timer with `name` is currently active in O(1) time.
@@ -555,6 +613,7 @@ impl TimerService {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reserve_named_slot(
         &self,
         name: String,
@@ -562,6 +621,7 @@ impl TimerService {
         initial_next_run_ms: Option<i64>,
         policy: ConflictPolicy,
         metrics: Arc<NamedTimerMetrics>,
+        in_flight: Arc<InFlightTracker>,
         make_trigger: impl FnOnce(u64) -> TriggerCallback,
     ) -> Result<(u64, Arc<AtomicI64>, Arc<AtomicBool>), NamedTimerError> {
         if name.is_empty() {
@@ -596,6 +656,7 @@ impl TimerService {
                     next_run_utc_ms: Arc::clone(&next_run_atom),
                     paused: Arc::clone(&paused),
                     metrics,
+                    in_flight,
                     trigger,
                     abort: None,
                     subscription: None,
@@ -616,12 +677,15 @@ impl TimerService {
         name: String,
         generation: u64,
         paused: Arc<AtomicBool>,
+        timer_tracker: Arc<InFlightTracker>,
         abort: AbortHandle,
     ) -> Result<TimerHandle, NamedTimerError> {
         let reg_dispose = Arc::clone(&self.registry);
         let name_dispose = name.clone();
         let abort_dispose = abort.clone();
+        let tracker_dispose = Arc::clone(&timer_tracker);
         let subscription = self.scope.on_abort(move || {
+            tracker_dispose.close();
             abort_dispose.abort();
             let removed = {
                 let mut reg = lock(&reg_dispose);
@@ -633,10 +697,13 @@ impl TimerService {
                     None
                 }
             };
-            drop(removed);
+            if let Some(entry) = removed {
+                cleanup_named_entry(entry);
+            }
         });
 
         let Some(subscription) = subscription else {
+            timer_tracker.close();
             let removed = {
                 let mut reg = lock(&self.registry);
                 if let Some(entry) = reg.entries.get(&name)
@@ -666,26 +733,35 @@ impl TimerService {
         };
 
         if let Some(subscription) = drop_sub {
+            timer_tracker.close();
             abort.abort();
             drop(subscription);
-            return Ok(TimerHandle::with_pause(paused, || {}));
+            return Ok(TimerHandle::with_pause_and_tracker(
+                paused,
+                timer_tracker,
+                || {},
+            ));
         }
 
         let reg_handle = Arc::clone(&self.registry);
-        Ok(TimerHandle::with_pause(paused, move || {
-            let removed = {
-                let mut reg = lock(&reg_handle);
-                if let Some(entry) = reg.entries.get(&name)
-                    && entry.generation == generation
-                {
-                    reg.entries.remove(&name)
-                } else {
-                    None
+        Ok(TimerHandle::with_pause_and_tracker(
+            paused,
+            timer_tracker,
+            move || {
+                let removed = {
+                    let mut reg = lock(&reg_handle);
+                    if let Some(entry) = reg.entries.get(&name)
+                        && entry.generation == generation
+                    {
+                        reg.entries.remove(&name)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    cleanup_named_entry(entry);
                 }
-            };
-            if let Some(entry) = removed {
-                cleanup_named_entry(entry);
-            }
-        }))
+            },
+        ))
     }
 }
