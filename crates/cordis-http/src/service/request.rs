@@ -19,6 +19,13 @@ use super::client::Http;
 use super::proxy_cache::DEFAULT_MAX_REDIRECTS;
 use super::runtime::{make_attempt_signal, run_with_timeout, sleep_with_signal};
 
+fn strip_cross_origin_redirect_headers(headers: &mut HttpHeaders) {
+    headers.remove("authorization");
+    headers.remove("cookie");
+    headers.remove("proxy-authorization");
+    headers.remove("host");
+}
+
 impl Http {
     /// Sends an HTTP request and returns the raw [`HttpResponse`] (with retries, timeout, and
     /// `http/fetch` cascade support).
@@ -267,9 +274,7 @@ impl Http {
                             ));
                         }
                         if next_url.origin() != cur_url.origin() {
-                            init_mut.headers.remove("authorization");
-                            init_mut.headers.remove("cookie");
-                            init_mut.headers.remove("proxy-authorization");
+                            strip_cross_origin_redirect_headers(&mut init_mut.headers);
                             explicit_cookie_on_origin = false;
                         }
                         if redirect_changes_host_or_port(&cur_url, &next_url) {
@@ -508,9 +513,7 @@ impl Http {
                                     ));
                                 }
                                 if next_url.origin() != cur_url.origin() {
-                                    init_mut.headers.remove("authorization");
-                                    init_mut.headers.remove("cookie");
-                                    init_mut.headers.remove("proxy-authorization");
+                                    strip_cross_origin_redirect_headers(&mut init_mut.headers);
                                     explicit_cookie_on_origin = false;
                                 }
                                 if redirect_changes_host_or_port(&cur_url, &next_url) {

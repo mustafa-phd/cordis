@@ -304,3 +304,302 @@ async fn head_validates_status_by_default_and_respects_custom_validator() {
 
     server.abort();
 }
+
+async fn read_http_head(sock: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = sock.read(&mut tmp).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn extract_host_header(raw_head: &str) -> Option<String> {
+    raw_head.split("\r\n").skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("host") {
+            Some(value.trim().to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_strips_caller_host_on_direct_path() {
+    let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_host = format!("127.0.0.1:{target_port}");
+
+    let origin_server = tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let head = read_http_head(&mut sock).await;
+        let seen_host = extract_host_header(&head);
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        seen_host
+    });
+
+    let target_server = tokio::spawn(async move {
+        let (mut sock, _) = target_listener.accept().await.unwrap();
+        let head = read_http_head(&mut sock).await;
+        let seen_host = extract_host_header(&head);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            head.len(),
+            head
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        seen_host
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Mixed-case Host header name is normalized and stripped on cross-origin redirect.
+    let resp = http
+        .request(
+            &format!("http://127.0.0.1:{origin_port}/start"),
+            RequestConfig::new().header("HoSt", "spoofed.direct.test"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let _ = resp.text().await.unwrap();
+
+    assert_eq!(
+        origin_server.await.unwrap().as_deref(),
+        Some("spoofed.direct.test")
+    );
+    assert_eq!(
+        target_server.await.unwrap().as_deref(),
+        Some(target_host.as_str())
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_strips_caller_host_on_cascade_path() {
+    use cordis_http::HttpFetchEvent;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_host = format!("127.0.0.1:{target_port}");
+
+    let origin_server = tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let head = read_http_head(&mut sock).await;
+        let seen_host = extract_host_header(&head);
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/cascade-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        seen_host
+    });
+
+    let target_server = tokio::spawn(async move {
+        let (mut sock, _) = target_listener.accept().await.unwrap();
+        let head = read_http_head(&mut sock).await;
+        let seen_host = extract_host_header(&head);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            head.len(),
+            head
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        seen_host
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Register a passthrough `HttpFetchEvent` listener so the request enters the cascade loop.
+    let cascade_hits = Arc::new(AtomicUsize::new(0));
+    let cascade_hits_clone = Arc::clone(&cascade_hits);
+    let _hook = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+            move |_payload, next| {
+                let hits = Arc::clone(&cascade_hits_clone);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    next().await
+                })
+            },
+            cordis_core::EventOptions::default(),
+        )
+        .unwrap();
+
+    let resp = http
+        .request(
+            &format!("http://127.0.0.1:{origin_port}/cascade-start"),
+            RequestConfig::new().header("Host", "spoofed.cascade.test"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let _ = resp.text().await.unwrap();
+
+    assert_eq!(cascade_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        origin_server.await.unwrap().as_deref(),
+        Some("spoofed.cascade.test")
+    );
+    assert_eq!(
+        target_server.await.unwrap().as_deref(),
+        Some(target_host.as_str())
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_hop_cross_origin_redirect_chain_does_not_reintroduce_original_host() {
+    let hop1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hop1_port = hop1_listener.local_addr().unwrap().port();
+    let hop2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hop2_port = hop2_listener.local_addr().unwrap().port();
+    let hop3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hop3_port = hop3_listener.local_addr().unwrap().port();
+    let hop2_host = format!("127.0.0.1:{hop2_port}");
+    let hop3_host = format!("127.0.0.1:{hop3_port}");
+
+    let hop1_server = tokio::spawn(async move {
+        let (mut sock, _) = hop1_listener.accept().await.unwrap();
+        let head = read_http_head(&mut sock).await;
+        let seen_host = extract_host_header(&head);
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{hop2_port}/hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        seen_host
+    });
+
+    let hop2_server = tokio::spawn(async move {
+        let (mut sock, _) = hop2_listener.accept().await.unwrap();
+        let head = read_http_head(&mut sock).await;
+        let seen_host = extract_host_header(&head);
+        let resp = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{hop3_port}/hop3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        seen_host
+    });
+
+    let hop3_server = tokio::spawn(async move {
+        let (mut sock, _) = hop3_listener.accept().await.unwrap();
+        let head = read_http_head(&mut sock).await;
+        let seen_host = extract_host_header(&head);
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        seen_host
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    let resp = http
+        .request(
+            &format!("http://127.0.0.1:{hop1_port}/hop1"),
+            RequestConfig::new().header("hOsT", "initial.multihop.test"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.unwrap(), "ok");
+
+    assert_eq!(
+        hop1_server.await.unwrap().as_deref(),
+        Some("initial.multihop.test")
+    );
+    assert_eq!(
+        hop2_server.await.unwrap().as_deref(),
+        Some(hop2_host.as_str())
+    );
+    assert_eq!(
+        hop3_server.await.unwrap().as_deref(),
+        Some(hop3_host.as_str())
+    );
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn same_origin_redirect_and_manual_mode_preserve_caller_host() {
+    use cordis_http::RedirectMode;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        // Request 1: same-origin redirect hop 0 (/start -> /dest)
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        let head1 = read_http_head(&mut sock1).await;
+        let host1 = extract_host_header(&head1);
+        let resp1 = "HTTP/1.1 302 Found\r\nLocation: /dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        sock1.write_all(resp1.as_bytes()).await.unwrap();
+
+        // Request 2: same-origin redirect destination (/dest)
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        let head2 = read_http_head(&mut sock2).await;
+        let host2 = extract_host_header(&head2);
+        let resp2 = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+        sock2.write_all(resp2.as_bytes()).await.unwrap();
+
+        // Request 3: RedirectMode::Manual request returning cross-origin 302
+        let (mut sock3, _) = listener.accept().await.unwrap();
+        let head3 = read_http_head(&mut sock3).await;
+        let host3 = extract_host_header(&head3);
+        let resp3 = "HTTP/1.1 302 Found\r\nLocation: http://other.example.test/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        sock3.write_all(resp3.as_bytes()).await.unwrap();
+
+        (host1, host2, host3)
+    });
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Same-origin redirect preserves caller-supplied Host on both hops.
+    let resp = http
+        .request(
+            &format!("http://127.0.0.1:{port}/start"),
+            RequestConfig::new().header("Host", "vhost.same-origin.test"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.unwrap(), "done");
+
+    // RedirectMode::Manual preserves caller-supplied Host and returns the 302 directly.
+    let manual_resp = http
+        .request(
+            &format!("http://127.0.0.1:{port}/manual"),
+            RequestConfig::new()
+                .header("Host", "vhost.manual.test")
+                .redirect(RedirectMode::Manual),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual_resp.status, 302);
+    manual_resp.cancel();
+
+    let (host1, host2, host3) = server.await.unwrap();
+    assert_eq!(host1.as_deref(), Some("vhost.same-origin.test"));
+    assert_eq!(host2.as_deref(), Some("vhost.same-origin.test"));
+    assert_eq!(host3.as_deref(), Some("vhost.manual.test"));
+
+    ctx.fiber().dispose().await.unwrap();
+}
