@@ -1,15 +1,18 @@
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use cordis_core::{EventKey, EventOptions};
+use cordis_core::lock::lock;
+use cordis_core::{Context, EventKey, EventOptions};
 
-use crate::body::HttpResponseData;
-use crate::events::{ServerRouteCheckEvent, ServerRouteRequestEvent};
-use crate::protocol::{RouteDescriptor, RouteKind, RouteOptions};
-use crate::route::{CompiledRoute, RoutePath};
-use crate::websocket::ServerWebSocket;
+use cordis_server::body::HttpResponseData;
+use cordis_server::events::{ServerRouteCheckEvent, ServerRouteRequestEvent};
+use cordis_server::inject::InjectRequest;
+use cordis_server::protocol::{RouteDescriptor, RouteKind, RouteOptions, ServerConfig};
+use cordis_server::route::{CompiledRoute, RoutePath};
+use cordis_server::websocket::ServerWebSocket;
 
-use super::state::CheckedCandidates;
-use super::*;
+use cordis_server::server::*;
 
 #[test]
 fn checked_candidates_handles_inline_bitmask_and_overflow_over_64() {
@@ -37,14 +40,7 @@ fn ws_route_sharded_clients_add_remove_and_close_all() {
         pattern: compiled.pattern().clone(),
         options: RouteOptions::new(),
     });
-    let route = Arc::new(WsRoute {
-        descriptor,
-        compiled,
-        handler: None,
-        clients: std::array::from_fn(|_| RwLock::new(HashMap::new())),
-        client_count: AtomicUsize::new(0),
-        disposable: Mutex::new(None),
-    });
+    let route = Arc::new(WsRoute::new_detached(descriptor, compiled));
 
     let mut sockets = Vec::new();
     for _ in 0..200 {
@@ -219,33 +215,30 @@ async fn resolve_request_id_borrows_precomputed_header_and_sanitizes_clean_vs_di
     cfg.request_id_header = Some("  X-Custom-Req-Id  ".to_owned());
     let server = Server::new_in_memory(&ctx, cfg).unwrap();
 
-    assert_eq!(
-        server.state.request_id_header.as_deref(),
-        Some("x-custom-req-id")
-    );
+    assert_eq!(server.request_id_header(), Some("x-custom-req-id"));
 
     // Clean header value (no CR/LF) trims and borrows precomputed header name.
-    let mut clean_headers = crate::body::Headers::new();
+    let mut clean_headers = cordis_server::body::Headers::new();
     clean_headers.set("x-custom-req-id", "  req-clean-123  ");
-    let (clean_id, header_name) = server.state.resolve_request_id(&clean_headers);
+    let (clean_id, header_name) = server.resolve_request_id(&clean_headers);
     assert_eq!(clean_id, "req-clean-123");
     assert_eq!(header_name, Some("x-custom-req-id"));
     assert!(std::ptr::eq(
         header_name.unwrap(),
-        server.state.request_id_header.as_deref().unwrap()
+        server.request_id_header().unwrap()
     ));
 
     // Dirty header value with CR/LF strips \r and \n and trims identically.
-    let mut dirty_headers = crate::body::Headers::new();
+    let mut dirty_headers = cordis_server::body::Headers::new();
     dirty_headers.set("x-custom-req-id", " \rreq-\r\ndirty-456\n ");
-    let (dirty_id, dirty_header) = server.state.resolve_request_id(&dirty_headers);
+    let (dirty_id, dirty_header) = server.resolve_request_id(&dirty_headers);
     assert_eq!(dirty_id, "req-dirty-456");
     assert_eq!(dirty_header, Some("x-custom-req-id"));
 
     // CR/LF-only or whitespace-only header falls back to a generated non-empty ID.
-    let mut empty_dirty_headers = crate::body::Headers::new();
+    let mut empty_dirty_headers = cordis_server::body::Headers::new();
     empty_dirty_headers.set("x-custom-req-id", " \r\n\t ");
-    let (fallback_id, _) = server.state.resolve_request_id(&empty_dirty_headers);
+    let (fallback_id, _) = server.resolve_request_id(&empty_dirty_headers);
     assert!(!fallback_id.is_empty());
     assert!(!fallback_id.contains('\r') && !fallback_id.contains('\n'));
 
@@ -254,8 +247,8 @@ async fn resolve_request_id_borrows_precomputed_header_and_sanitizes_clean_vs_di
     let mut disabled_cfg = ServerConfig::new(0);
     disabled_cfg.request_id_header = Some("   ".to_owned());
     let server2 = Server::new_in_memory(&ctx2, disabled_cfg).unwrap();
-    assert_eq!(server2.state.request_id_header, None);
-    let (gen_id, disabled_header) = server2.state.resolve_request_id(&clean_headers);
+    assert_eq!(server2.request_id_header(), None);
+    let (gen_id, disabled_header) = server2.resolve_request_id(&clean_headers);
     assert!(!gen_id.is_empty());
     assert_eq!(disabled_header, None);
 
@@ -276,7 +269,7 @@ async fn server_logger_has_request_logger_and_log_request_lazy_gating() {
     let server = Server::new_in_memory(&ctx, ServerConfig::new(0)).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_ref = Arc::clone(&calls);
-    server.state.log_request_lazy(|| {
+    server.log_request_lazy(|| {
         calls_ref.fetch_add(1, Ordering::SeqCst);
         RequestLogEntry {
             req_id: "r1".to_owned(),
@@ -295,7 +288,7 @@ async fn server_logger_has_request_logger_and_log_request_lazy_gating() {
     let server2 = Server::new_in_memory(&ctx2, ServerConfig::new(0)).unwrap();
     let calls2 = Arc::new(AtomicUsize::new(0));
     let calls2_ref = Arc::clone(&calls2);
-    server2.state.log_request_lazy(|| {
+    server2.log_request_lazy(|| {
         calls2_ref.fetch_add(1, Ordering::SeqCst);
         RequestLogEntry {
             req_id: "r2".to_owned(),
@@ -321,7 +314,7 @@ async fn server_logger_has_request_logger_and_log_request_lazy_gating() {
     let server3 = Server::new_in_memory(&ctx3, ServerConfig::new(0)).unwrap();
     let calls3 = Arc::new(AtomicUsize::new(0));
     let calls3_ref = Arc::clone(&calls3);
-    server3.state.log_request_lazy(|| {
+    server3.log_request_lazy(|| {
         calls3_ref.fetch_add(1, Ordering::SeqCst);
         RequestLogEntry {
             req_id: "r3".to_owned(),
@@ -403,7 +396,7 @@ async fn inject_lazy_logging_and_on_response_hooks_preserve_fields_and_early_ret
     assert_eq!(resp_431.header("x-request-id").as_deref(), Some("req-431"));
 
     // 503 closing early return preserves request logging with stripped query path.
-    server.state.closing.store(true, Ordering::SeqCst);
+    server.set_closing(true);
     let resp_503 = server
         .inject(InjectRequest::get("/ping?draining=1").header("x-request-id", "req-503"))
         .await;

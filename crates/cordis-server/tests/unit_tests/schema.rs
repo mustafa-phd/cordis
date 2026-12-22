@@ -1,9 +1,8 @@
-use crate::body::{Headers, Request};
-use crate::error::ServerError;
-use crate::route::RouteParams;
-
-use super::*;
-use crate::protocol::BodyLimit;
+use cordis_server::body::{Headers, Request};
+use cordis_server::error::ServerError;
+use cordis_server::protocol::BodyLimit;
+use cordis_server::route::RouteParams;
+use cordis_server::schema::*;
 
 #[test]
 fn route_schema_postcard_round_trip() {

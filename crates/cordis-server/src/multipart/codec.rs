@@ -47,7 +47,8 @@ fn escape_form_data(value: &str) -> String {
         .replace('"', "%22")
 }
 
-pub(super) fn normalize_linefeeds(value: &str) -> String {
+#[doc(hidden)]
+pub fn normalize_linefeeds(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let bytes = value.as_bytes();
     let mut i = 0;
@@ -94,7 +95,8 @@ pub fn encode_form_data(data: &FormData) -> (String, Vec<u8>) {
     encode_form_data_with_boundary(data, generate_boundary)
 }
 
-pub(super) fn encode_form_data_with_boundary(
+#[doc(hidden)]
+pub fn encode_form_data_with_boundary(
     data: &FormData,
     mut next_boundary: impl FnMut() -> String,
 ) -> (String, Vec<u8>) {
@@ -233,10 +235,11 @@ pub fn parse_form_data(content_type: &str, body: &[u8]) -> Result<FormData, Serv
     Ok(form)
 }
 
+#[doc(hidden)]
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct ContentDisposition {
-    pub(super) name: Option<String>,
-    pub(super) file_name: Option<String>,
+pub struct ContentDisposition {
+    pub name: Option<String>,
+    pub file_name: Option<String>,
 }
 
 /// Parses `Content-Disposition` header parameters without regular expressions:
@@ -244,7 +247,8 @@ pub(super) struct ContentDisposition {
 /// - Quoted strings with backslash unescaping (`\"`, `\\`) and embedded semicolons
 /// - RFC 5987 / RFC 8187 `filename*` UTF-8 (and ISO-8859-1) percent-decoding,
 ///   taking precedence over `filename` per RFC 6266 Section 4.3.
-pub(super) fn parse_content_disposition(header_val: &str) -> ContentDisposition {
+#[doc(hidden)]
+pub fn parse_content_disposition(header_val: &str) -> ContentDisposition {
     let mut name = None;
     let mut filename = None;
     let mut filename_star = None;
@@ -269,7 +273,8 @@ pub(super) fn parse_content_disposition(header_val: &str) -> ContentDisposition 
 
 /// Extracts the `boundary` parameter from a `Content-Type` header value
 /// using case-insensitive ASCII key matching and quoted-string unescaping.
-pub(crate) fn extract_boundary(content_type: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn extract_boundary(content_type: &str) -> Option<String> {
     let mut boundary = None;
     for_each_header_param(content_type, |key, val| {
         if key.eq_ignore_ascii_case("boundary") && !val.is_empty() && boundary.is_none() {
@@ -398,45 +403,14 @@ fn decode_rfc5987(raw: &str) -> Option<String> {
     let (_lang, encoded) = rest.split_once('\'')?;
 
     if charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8") {
-        let decoded_bytes = percent_decode_bytes(encoded.as_bytes());
-        String::from_utf8(decoded_bytes).ok()
+        let decoded_bytes = crate::http_util::decode_percent_bytes_lenient(encoded, false);
+        String::from_utf8(decoded_bytes.into_owned()).ok()
     } else if charset.eq_ignore_ascii_case("iso-8859-1") {
-        let decoded_bytes = percent_decode_bytes(encoded.as_bytes());
-        Some(decoded_bytes.into_iter().map(char::from).collect())
+        let decoded_bytes = crate::http_util::decode_percent_bytes_lenient(encoded, false);
+        Some(decoded_bytes.iter().copied().map(char::from).collect())
     } else {
         None
     }
-}
-
-#[inline]
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode_bytes(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%'
-            && i + 2 < input.len()
-            && let (Some(hi), Some(lo)) = (
-                decode_hex_nibble(input[i + 1]),
-                decode_hex_nibble(input[i + 2]),
-            )
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(input[i]);
-        i += 1;
-    }
-    out
 }
 
 /// Finds the end of a part header block (`\r\n\r\n`, `\n\n`, or leading `\r\n`/`\n` for empty headers).

@@ -5,16 +5,16 @@ mod codec;
 mod stream;
 mod types;
 
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-use codec::extract_boundary;
 pub(crate) use codec::extract_multipart_boundary;
+#[doc(hidden)]
+pub use codec::{
+    ContentDisposition, encode_form_data_with_boundary, extract_boundary, normalize_linefeeds,
+    parse_content_disposition,
+};
 pub use codec::{encode_form_data, parse_form_data};
 pub use stream::{Multipart, MultipartField};
-#[cfg(test)]
-use types::sanitize_content_type;
+#[doc(hidden)]
+pub use types::sanitize_content_type;
 pub use types::{
     DEFAULT_MULTIPART_MAX_FILE_BYTES, DEFAULT_MULTIPART_MAX_FILE_PARTS,
     DEFAULT_MULTIPART_MAX_HEADER_BYTES, DEFAULT_MULTIPART_MAX_PARTS,

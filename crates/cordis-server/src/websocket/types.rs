@@ -77,13 +77,15 @@ pub enum WsMessage {
     Binary(Vec<u8>),
 }
 
-pub(super) enum WsDataCommand {
+#[doc(hidden)]
+pub enum WsDataCommand {
     Text(String),
     Binary(Vec<u8>),
 }
 
+#[doc(hidden)]
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum WsControlCommand {
+pub enum WsControlCommand {
     Ping,
     Close(Option<u16>, Option<String>),
     Terminate,
@@ -302,13 +304,13 @@ impl ServerWebSocket {
         lock(&self.inner.error_listeners).push(Arc::new(listener));
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test() -> Self {
+    #[doc(hidden)]
+    pub fn new_for_test() -> Self {
         Self::new_for_test_with_channels(DEFAULT_WS_SEND_QUEUE_CAPACITY).0
     }
 
-    #[cfg(test)]
-    pub(super) fn new_for_test_with_channels(
+    #[doc(hidden)]
+    pub fn new_for_test_with_channels(
         capacity: usize,
     ) -> (
         Self,
@@ -334,5 +336,30 @@ impl ServerWebSocket {
             error_listeners: Mutex::new(Vec::new()),
         });
         (Self { inner }, data_rx, ctrl_rx)
+    }
+
+    #[doc(hidden)]
+    pub fn send_control(&self, cmd: WsControlCommand) -> bool {
+        self.inner.ctrl_tx.send(cmd).is_ok()
+    }
+
+    #[doc(hidden)]
+    pub fn emit_message(&self, msg: WsMessage) {
+        self.inner.emit_message(msg);
+    }
+
+    #[doc(hidden)]
+    pub fn emit_close(&self, code: Option<u16>, reason: String) {
+        self.inner.emit_close(code, reason);
+    }
+
+    #[doc(hidden)]
+    pub fn emit_error(&self, err: String) {
+        self.inner.emit_error(err);
+    }
+
+    #[doc(hidden)]
+    pub fn closed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.closed_notify.notified()
     }
 }

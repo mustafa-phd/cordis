@@ -38,6 +38,8 @@ use inject::handle_inject_request;
 use ntex_adapter::spawn_ntex_server;
 use state::{NEXT_SERVER_ID, ServerState};
 
+#[doc(hidden)]
+pub use state::CheckedCandidates;
 pub(crate) use state::HttpDispatchCandidates;
 
 pub use group::RouteGroup;
@@ -407,6 +409,28 @@ fn format_host(host: &str) -> String {
     }
 }
 
+impl Server {
+    #[doc(hidden)]
+    pub fn request_id_header(&self) -> Option<&str> {
+        self.state.request_id_header.as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn resolve_request_id(&self, headers: &crate::body::Headers) -> (String, Option<&str>) {
+        self.state.resolve_request_id(headers)
+    }
+
+    #[doc(hidden)]
+    pub fn log_request_lazy(&self, make_entry: impl FnOnce() -> RequestLogEntry) {
+        self.state.log_request_lazy(make_entry);
+    }
+
+    #[doc(hidden)]
+    pub fn set_closing(&self, closing: bool) {
+        self.state.closing.store(closing, Ordering::SeqCst);
+    }
+}
+
 fn trim_trailing_slashes(s: &str) -> String {
     s.trim_end_matches('/').to_owned()
 }
@@ -419,6 +443,3 @@ fn bind_to_server_err(err: BindError) -> ServerError {
         message: err.message,
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -648,7 +648,8 @@ impl StaticState {
     }
 }
 
-fn apply_headers(res: &Response, headers: Vec<(&'static str, Cow<'static, str>)>) {
+#[doc(hidden)]
+pub fn apply_headers(res: &Response, headers: Vec<(&'static str, Cow<'static, str>)>) {
     res.with_headers_mut(|dst| {
         for (k, v) in headers {
             dst.set(k, v.into_owned());
@@ -731,43 +732,4 @@ pub fn register(ctx: &Context, config: StaticConfig) -> Result<StaticHandle, Sta
         get_route,
         head_route,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn apply_headers_batches_owned_and_borrowed_entries_preserving_unrelated_headers() {
-        let res = Response::new();
-        res.set_header("x-request-id", "req-123");
-        res.set_header("content-type", "text/plain");
-
-        let headers = vec![
-            (
-                "content-type",
-                Cow::Borrowed("text/javascript; charset=utf-8"),
-            ),
-            ("etag", Cow::Owned("\"abc\"".to_owned())),
-            ("cache-control", Cow::Owned("public, max-age=60".to_owned())),
-            ("accept-ranges", Cow::Borrowed("bytes")),
-            ("content-length", Cow::Owned("4096".to_owned())),
-        ];
-        apply_headers(&res, headers);
-
-        res.with_headers(|h| {
-            assert_eq!(h.get("x-request-id").as_deref(), Some("req-123"));
-            assert_eq!(
-                h.get("content-type").as_deref(),
-                Some("text/javascript; charset=utf-8")
-            );
-            assert_eq!(h.get("etag").as_deref(), Some("\"abc\""));
-            assert_eq!(
-                h.get("cache-control").as_deref(),
-                Some("public, max-age=60")
-            );
-            assert_eq!(h.get("accept-ranges").as_deref(), Some("bytes"));
-            assert_eq!(h.get("content-length").as_deref(), Some("4096"));
-        });
-    }
 }

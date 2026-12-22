@@ -15,7 +15,8 @@ use super::matcher::match_complex_tokens;
 use super::radix::{match_radix_branch, strip_optional_trailing_slash};
 
 /// Maximum nesting depth allowed for `{...}` optional groups in a route pattern.
-pub(super) const MAX_GROUP_DEPTH: usize = 32;
+#[doc(hidden)]
+pub const MAX_GROUP_DEPTH: usize = 32;
 
 /// Maximum number of expanded optional-group branches allowed per route pattern.
 pub const MAX_COMBINATIONS: usize = 256;

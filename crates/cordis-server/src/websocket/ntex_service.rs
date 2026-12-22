@@ -256,7 +256,8 @@ impl Drop for HeartbeatTaskGuard {
     }
 }
 
-pub(super) struct CloseOnDrop<D: 'static> {
+#[doc(hidden)]
+pub struct CloseOnDrop<D: 'static> {
     io: IoRef,
     codec: WsCodec,
     inner: Arc<WsInner>,
@@ -275,11 +276,18 @@ impl<D: 'static> CloseOnDrop<D> {
         }
     }
 
-    pub(super) fn owner_mut(&mut self) -> Option<&mut D> {
+    #[doc(hidden)]
+    pub fn for_socket(io: IoRef, codec: WsCodec, ws: &ServerWebSocket, io_owner: D) -> Self {
+        Self::new(io, codec, Arc::clone(&ws.inner), io_owner)
+    }
+
+    #[doc(hidden)]
+    pub fn owner_mut(&mut self) -> Option<&mut D> {
         self.io_owner.as_mut()
     }
 
-    pub(super) fn disarm(&mut self) {
+    #[doc(hidden)]
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }

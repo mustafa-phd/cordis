@@ -109,6 +109,18 @@ pub struct WsRoute {
 }
 
 impl WsRoute {
+    #[doc(hidden)]
+    pub fn new_detached(descriptor: Arc<RouteDescriptor>, compiled: CompiledRoute) -> Self {
+        Self {
+            descriptor,
+            compiled,
+            handler: None,
+            clients: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            client_count: AtomicUsize::new(0),
+            disposable: Mutex::new(None),
+        }
+    }
+
     #[inline]
     fn shard_index(id: u64) -> usize {
         (id as usize) & (WS_CLIENT_SHARDS - 1)
@@ -139,7 +151,8 @@ impl WsRoute {
         out
     }
 
-    pub(super) fn add_client(&self, ws: ServerWebSocket) {
+    #[doc(hidden)]
+    pub fn add_client(&self, ws: ServerWebSocket) {
         let id = ws.id();
         let mut guard = write(&self.clients[Self::shard_index(id)]);
         if guard.insert(id, ws).is_none() {
@@ -147,14 +160,16 @@ impl WsRoute {
         }
     }
 
-    pub(super) fn remove_client(&self, id: u64) {
+    #[doc(hidden)]
+    pub fn remove_client(&self, id: u64) {
         let mut guard = write(&self.clients[Self::shard_index(id)]);
         if guard.remove(&id).is_some() {
             self.client_count.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
-    pub(super) fn close_all_clients(&self) {
+    #[doc(hidden)]
+    pub fn close_all_clients(&self) {
         let mut clients = Vec::with_capacity(self.client_count());
         for shard in &self.clients {
             let drained = {

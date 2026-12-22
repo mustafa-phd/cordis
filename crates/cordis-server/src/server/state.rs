@@ -34,14 +34,17 @@ thread_local! {
     static WS_INDEX_CACHE: RefCell<WsSnapshotCacheSlot> = const { RefCell::new(None) };
 }
 
-pub(super) struct CheckedCandidates {
+#[doc(hidden)]
+pub struct CheckedCandidates {
     checked_mask: AtomicU64,
     accepted_mask: AtomicU64,
     overflow: OnceLock<Mutex<Vec<(usize, bool)>>>,
 }
 
 impl CheckedCandidates {
-    pub(super) fn new() -> Self {
+    #[doc(hidden)]
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         Self {
             checked_mask: AtomicU64::new(0),
             accepted_mask: AtomicU64::new(0),
@@ -50,7 +53,8 @@ impl CheckedCandidates {
     }
 
     #[inline]
-    pub(super) fn record(&self, idx: usize, accepted: bool) {
+    #[doc(hidden)]
+    pub fn record(&self, idx: usize, accepted: bool) {
         if idx < 64 {
             let bit = 1u64 << idx;
             if accepted {
@@ -70,7 +74,8 @@ impl CheckedCandidates {
     }
 
     #[inline]
-    pub(super) fn get(&self, idx: usize) -> Option<bool> {
+    #[doc(hidden)]
+    pub fn get(&self, idx: usize) -> Option<bool> {
         if idx < 64 {
             let bit = 1u64 << idx;
             if (self.checked_mask.load(Ordering::Acquire) & bit) != 0 {

@@ -5,9 +5,6 @@ mod config;
 mod error;
 mod route;
 
-#[cfg(test)]
-mod tests;
-
 pub use config::{
     BodyLimit, CompressionConfig, CompressionEncoding, CompressionOptions, DEFAULT_BODY_LIMIT,
     DEFAULT_CLIENT_REQUEST_TIMEOUT_MS, DEFAULT_CLOSE_TIMEOUT_MS, DEFAULT_COMPRESSION_THRESHOLD,

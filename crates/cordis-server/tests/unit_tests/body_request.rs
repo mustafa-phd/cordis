@@ -1,4 +1,9 @@
-use super::*;
+use std::sync::Arc;
+
+use cordis_server::body::{Headers, Request};
+use cordis_server::error::ServerError;
+use cordis_server::protocol::BodyLimit;
+use cordis_server::route::RouteParams;
 
 fn make_request(url: &str) -> Request {
     Request::new("GET", url, Headers::new(), None, BodyLimit::default())
@@ -10,14 +15,14 @@ fn empty_query_trailing_question_mark_and_empty_segments() {
         let req = make_request(url);
         assert!(req.query().is_empty(), "url={url:?}");
         assert_eq!(req.query_get("a"), None, "url={url:?}");
-        assert!(req.inner.query.get().is_none(), "url={url:?}");
-        assert!(req.inner.query_index.get().is_none(), "url={url:?}");
+        assert!(!req.is_query_cached(), "url={url:?}");
+        assert!(!req.is_query_index_cached(), "url={url:?}");
     }
 
     let only_amps = make_request("/items?&&&");
     assert!(only_amps.query().is_empty());
     assert_eq!(only_amps.query_get("a"), None);
-    assert!(only_amps.inner.query_index.get().is_none());
+    assert!(!only_amps.is_query_index_cached());
 
     let mixed_empty = make_request("/items?&&k=v&&flag&empty=&");
     assert_eq!(
@@ -73,23 +78,23 @@ fn duplicate_keys_preserve_order_in_query_and_first_match_in_query_get() {
 #[test]
 fn lazy_initialization_avoids_unused_parsing_and_index_allocation() {
     let req = make_request("/items?a=1&b=2&c=3");
-    assert!(req.inner.query.get().is_none());
-    assert!(req.inner.query_index.get().is_none());
+    assert!(!req.is_query_cached());
+    assert!(!req.is_query_index_cached());
 
     // Reading path/url does not parse query or build index.
     assert_eq!(req.path(), "/items");
     assert_eq!(req.url(), "/items?a=1&b=2&c=3");
-    assert!(req.inner.query.get().is_none());
-    assert!(req.inner.query_index.get().is_none());
+    assert!(!req.is_query_cached());
+    assert!(!req.is_query_index_cached());
 
     // Calling query() parses pairs lazily without building query_index.
     assert_eq!(req.query().len(), 3);
-    assert!(req.inner.query.get().is_some());
-    assert!(req.inner.query_index.get().is_none());
+    assert!(req.is_query_cached());
+    assert!(!req.is_query_index_cached());
 
     // Calling query_get() lazily builds query_index once.
     assert_eq!(req.query_get("b"), Some("2"));
-    assert!(req.inner.query_index.get().is_some());
+    assert!(req.is_query_index_cached());
     assert_eq!(req.query_get("a"), Some("1"));
     assert_eq!(req.query_get("c"), Some("3"));
 }
@@ -105,8 +110,8 @@ fn concurrent_reads_across_cloned_request_handles() {
     let url = format!("/concurrent?{}", pairs.join("&"));
     let req = make_request(&url);
 
-    assert!(req.inner.query.get().is_none());
-    assert!(req.inner.query_index.get().is_none());
+    assert!(!req.is_query_cached());
+    assert!(!req.is_query_index_cached());
 
     std::thread::scope(|scope| {
         for t in 0..8 {
@@ -123,8 +128,8 @@ fn concurrent_reads_across_cloned_request_handles() {
         }
     });
 
-    assert!(req.inner.query.get().is_some());
-    assert!(req.inner.query_index.get().is_some());
+    assert!(req.is_query_cached());
+    assert!(req.is_query_index_cached());
 }
 
 #[test]
@@ -189,12 +194,12 @@ fn request_extensions_zero_alloc_when_unused_replace_non_clone_and_sharing() {
     let req = make_request("/api/orders");
 
     // Zero allocation on untouched requests, even after read/query/remove calls.
-    assert!(read(&req.inner.extensions).is_none());
+    assert!(!req.has_extensions_map());
     assert!(!req.has_extension::<TenantId>());
     assert!(req.extension::<TenantId>().is_none());
     assert!(req.with_extension::<TenantId, _, _>(|t| t.0).is_none());
     assert!(req.remove_extension::<TenantId>().is_none());
-    assert!(read(&req.inner.extensions).is_none());
+    assert!(!req.has_extensions_map());
 
     // Insert non-Clone value and inspect with both extension() and with_extension().
     assert!(
@@ -203,7 +208,7 @@ fn request_extensions_zero_alloc_when_unused_replace_non_clone_and_sharing() {
         })
         .is_none()
     );
-    assert!(read(&req.inner.extensions).is_some());
+    assert!(req.has_extensions_map());
     assert!(req.has_extension::<NonCloneSecret>());
     assert_eq!(
         req.with_extension::<NonCloneSecret, _, _>(|s| s.token.clone()),

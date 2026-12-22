@@ -1,7 +1,5 @@
-use crate::protocol::RoutePatternDescriptor;
-
-use super::types::MAX_GROUP_DEPTH;
-use super::*;
+use cordis_server::protocol::RoutePatternDescriptor;
+use cordis_server::route::*;
 
 fn compile(pattern: &str) -> CompiledRoute {
     CompiledRoute::compile(&RoutePath::from(pattern), "").expect("valid route pattern")
@@ -318,9 +316,9 @@ fn route_index_incremental_remove_preserves_order_and_case_insensitive_match() {
     assert_eq!(b_after, vec!["param"]);
 }
 
-fn assert_invalid_params<T: std::fmt::Debug>(res: Result<T, crate::error::ServerError>) {
+fn assert_invalid_params<T: std::fmt::Debug>(res: Result<T, cordis_server::error::ServerError>) {
     match res {
-        Err(crate::error::ServerError::Http(err)) => {
+        Err(cordis_server::error::ServerError::Http(err)) => {
             assert_eq!(err.status, 400);
             assert_eq!(err.message, "Invalid route parameters");
             assert_eq!(err.code.as_deref(), Some("INVALID_PARAMS"));
