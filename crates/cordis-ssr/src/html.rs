@@ -1,6 +1,7 @@
-//! Escaped-by-default HTML tree primitives and error types.
+//! Escaped-by-default HTML tree primitives, island props codec, and `RenderHead` deduplication.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 
@@ -8,33 +9,29 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_ISLAND_PROPS_BYTES, from_postcard_bounded};
+use crate::codec::{DEFAULT_MAX_ISLAND_PROPS_BYTES, HeadElement, from_postcard_bounded};
 use crate::escape::{escape_script_json, escape_style, sanitize_url_attr};
 
-/// Default error-boundary fallback markup emitted when a deferred `Suspense`
-/// future fails under [`crate::ErrorMode::Fallback`].
+/// Default error-boundary fallback markup emitted under [`crate::ErrorMode::Fallback`].
 pub const FALLBACK: &str =
     "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
+
+/// Event name for the `RenderHead` hook.
+pub const RENDER_HEAD_EVENT: &str = "ssr/head";
 
 /// Errors returned during server-side rendering or WASM fragment codec operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrError {
-    /// A deferred `Suspense` boundary failed to resolve.
     Deferred(String),
-    /// A deferred `Suspense` boundary or overall render exceeded its timeout budget.
     Timeout(String),
-    /// Binary `postcard` serialization or deserialization failed.
     Codec(String),
 }
 
 impl SsrError {
-    /// Creates a deferred boundary error from any displayable message.
     #[inline]
     pub fn deferred(message: impl Into<String>) -> Self {
         Self::Deferred(message.into())
     }
-
-    /// Creates a timeout error from any displayable message.
     #[inline]
     pub fn timeout(message: impl Into<String>) -> Self {
         Self::Timeout(message.into())
@@ -59,14 +56,12 @@ impl From<String> for SsrError {
         Self::Deferred(message)
     }
 }
-
 impl From<&str> for SsrError {
     #[inline]
     fn from(message: &str) -> Self {
         Self::Deferred(message.to_owned())
     }
 }
-
 impl From<postcard::Error> for SsrError {
     #[inline]
     fn from(err: postcard::Error) -> Self {
@@ -77,15 +72,10 @@ impl From<postcard::Error> for SsrError {
 /// Partial hydration strategy emitted on `<cordis-island>` boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientDirective {
-    /// Hydrate immediately on page load (`client:load`).
     Load,
-    /// Hydrate once the browser main thread is idle (`client:idle`).
     Idle,
-    /// Hydrate when the island enters the viewport (`client:visible`).
     Visible,
-    /// Hydrate when the given CSS media query matches (`client:media="..."`).
     Media(Cow<'static, str>),
-    /// Skip server rendering and render only on the client (`client:only` or `client:only="..."`).
     Only(Option<Cow<'static, str>>),
 }
 
@@ -104,53 +94,27 @@ impl ClientDirective {
 }
 
 /// An HTML node in the SSR tree.
-///
-/// Plain text is always escaped on output. Verbatim HTML requires explicit
-/// [`raw`] construction. Element tag and attribute names must be `&'static str`
-/// to prevent dynamic tag or attribute injection.
 pub enum Html {
-    /// An HTML element with static tag/attribute names and children.
     Element(Element),
-    /// Escaped text content.
     Text(Cow<'static, str>),
-    /// Trusted verbatim markup (never pass untrusted user input).
     Raw(Cow<'static, str>),
-    /// A flat sequence of child nodes without a wrapper element.
     Fragment(Vec<Html>),
-    /// Head elements contributed by a fragment or deferred boundary.
-    ///
-    /// Injected before `</head>` during shell/buffered rendering, appended to
-    /// `document.head` via the swap runtime for deferred streaming chunks, or
-    /// emitted inline when rendering a standalone fragment without `<head>`.
     Head(Vec<Html>),
-    /// Async boundary: renders `fallback` immediately and streams the resolved
-    /// `content` out of order when ready.
     Suspense {
-        /// Placeholder shown while `content` is pending.
         fallback: Box<Html>,
-        /// Optional custom error-boundary markup rendered on failure in fallback mode.
-        /// Defaults to [`FALLBACK`] when `None`.
         error_fallback: Option<Box<Html>>,
-        /// Deferred future producing replacement HTML.
         content: BoxFuture<'static, Result<Html, SsrError>>,
     },
-    /// Client-side WASM island hydration boundary with binary `postcard`-encoded state.
     Island {
-        /// Island component name emitted in `data-cordis-island`.
         name: Cow<'static, str>,
-        /// Binary `postcard`-encoded island state (no JSON).
         props: Vec<u8>,
-        /// Optional partial hydration strategy (`data-cordis-client`).
         directive: Option<ClientDirective>,
-        /// Server-rendered initial children inside the island boundary.
         children: Box<Html>,
     },
-    /// Renders nothing.
     Empty,
 }
 
-/// Element node data. Tag and attribute names are `&'static str` so they
-/// originate from compiled source code rather than untrusted request input.
+/// Element node data with compile-time `&'static str` tag and attribute names.
 pub struct Element {
     pub(crate) tag: &'static str,
     pub(crate) attrs: Vec<(&'static str, Option<Cow<'static, str>>)>,
@@ -179,8 +143,7 @@ pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
     Html::Raw(s.into())
 }
 
-/// Creates an inline `<style>` element with `</` escaped to `<\/` to prevent
-/// style tag breakout attacks.
+/// Creates an inline `<style>` element with `</` escaped to `<\/`.
 #[inline]
 pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
     let css = css.into();
@@ -191,21 +154,19 @@ pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
     h("style").child(Html::Raw(safe))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn serialize_json<T: Serialize>(value: &T) -> Result<String, SsrError> {
-    sonic_rs::to_string(value).map_err(|err| SsrError::Codec(err.to_string()))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        sonic_rs::to_string(value).map_err(|err| SsrError::Codec(err.to_string()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        serde_json::to_string(value).map_err(|err| SsrError::Codec(err.to_string()))
+    }
 }
 
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn serialize_json<T: Serialize>(value: &T) -> Result<String, SsrError> {
-    serde_json::to_string(value).map_err(|err| SsrError::Codec(err.to_string()))
-}
-
-/// Creates a `<script id="..." type="application/json">` element from a
-/// pre-serialized JSON string, escaping `<`, `>`, `&`, U+2028, and U+2029 via
-/// [`escape_script_json`] to prevent HTML parser breakout.
+/// Creates a `<script id="..." type="application/json">` element from pre-serialized JSON.
 #[inline]
 pub fn script_json_raw(id: &'static str, json: impl Into<Cow<'static, str>>) -> Html {
     let json = json.into();
@@ -219,12 +180,10 @@ pub fn script_json_raw(id: &'static str, json: impl Into<Cow<'static, str>>) -> 
         .child(Html::Raw(safe))
 }
 
-/// Serializes `value` as JSON (`sonic-rs` on native, `serde_json` on `wasm32`)
-/// and embeds it safely inside `<script id="..." type="application/json">...</script>`.
+/// Serializes `value` as JSON and embeds it safely inside `<script id="..." type="application/json">`.
 #[inline]
 pub fn script_json<T: Serialize>(id: &'static str, value: &T) -> Result<Html, SsrError> {
-    let json = serialize_json(value)?;
-    Ok(script_json_raw(id, json))
+    Ok(script_json_raw(id, serialize_json(value)?))
 }
 
 #[inline]
@@ -236,55 +195,54 @@ fn sanitize_url_cow(url: Cow<'static, str>) -> Cow<'static, str> {
     }
 }
 
-/// Creates a `<link rel="stylesheet" href="...">` element with `href` sanitized
-/// via [`sanitize_url_attr`].
+/// Creates a `<link rel="stylesheet" href="...">` element with sanitized `href`.
 #[inline]
 pub fn stylesheet(href: impl Into<Cow<'static, str>>) -> Html {
-    let safe = sanitize_url_cow(href.into());
-    h("link").attr("rel", "stylesheet").attr("href", safe)
+    h("link")
+        .attr("rel", "stylesheet")
+        .attr("href", sanitize_url_cow(href.into()))
 }
 
-/// Creates a `<link rel="modulepreload" href="...">` element with `href`
-/// sanitized via [`sanitize_url_attr`].
+/// Creates a `<link rel="modulepreload" href="...">` element with sanitized `href`.
 #[inline]
 pub fn modulepreload(href: impl Into<Cow<'static, str>>) -> Html {
-    let safe = sanitize_url_cow(href.into());
-    h("link").attr("rel", "modulepreload").attr("href", safe)
+    h("link")
+        .attr("rel", "modulepreload")
+        .attr("href", sanitize_url_cow(href.into()))
 }
 
-/// Creates a `<link rel="preload" href="..." as="...">` element with `href`
-/// sanitized via [`sanitize_url_attr`].
+/// Creates a `<link rel="preload" href="..." as="...">` element with sanitized `href`.
 #[inline]
 pub fn preload(href: impl Into<Cow<'static, str>>, as_type: impl Into<Cow<'static, str>>) -> Html {
-    let safe = sanitize_url_cow(href.into());
     h("link")
         .attr("rel", "preload")
-        .attr("href", safe)
+        .attr("href", sanitize_url_cow(href.into()))
         .attr("as", as_type)
 }
 
-/// Creates a `<script type="module" src="..."></script>` element with `src`
-/// sanitized via [`sanitize_url_attr`].
+/// Creates a `<script type="module" src="..."></script>` element with sanitized `src`.
 #[inline]
 pub fn script_module(src: impl Into<Cow<'static, str>>) -> Html {
-    let safe = sanitize_url_cow(src.into());
-    h("script").attr("type", "module").attr("src", safe)
+    h("script")
+        .attr("type", "module")
+        .attr("src", sanitize_url_cow(src.into()))
 }
 
-/// Creates an [`Html::Island`] hydration boundary with binary `postcard`-encoded
-/// state (no JSON) and server-rendered initial `children`.
+/// Creates an [`Html::Island`] hydration boundary with binary `postcard`-encoded state.
 #[inline]
 pub fn island<T: Serialize>(
     name: impl Into<Cow<'static, str>>,
     props: &T,
     children: impl Into<Html>,
 ) -> Result<Html, SsrError> {
-    let bytes = postcard::to_allocvec(props).map_err(SsrError::from)?;
-    Ok(island_raw(name, bytes, children))
+    Ok(island_raw(
+        name,
+        postcard::to_allocvec(props).map_err(SsrError::from)?,
+        children,
+    ))
 }
 
-/// Creates an [`Html::Island`] hydration boundary with an explicit [`ClientDirective`],
-/// binary `postcard`-encoded state (no JSON), and server-rendered initial `children`.
+/// Creates an [`Html::Island`] hydration boundary with an explicit [`ClientDirective`].
 #[inline]
 pub fn island_with_directive<T: Serialize>(
     name: impl Into<Cow<'static, str>>,
@@ -292,17 +250,15 @@ pub fn island_with_directive<T: Serialize>(
     directive: ClientDirective,
     children: impl Into<Html>,
 ) -> Result<Html, SsrError> {
-    let bytes = postcard::to_allocvec(props).map_err(SsrError::from)?;
     Ok(island_raw_with_directive(
         name,
-        bytes,
+        postcard::to_allocvec(props).map_err(SsrError::from)?,
         Some(directive),
         children,
     ))
 }
 
-/// Creates an [`Html::Island`] hydration boundary from pre-encoded binary
-/// `postcard` bytes and server-rendered initial `children`.
+/// Creates an [`Html::Island`] hydration boundary from pre-encoded binary `postcard` bytes.
 #[inline]
 pub fn island_raw(
     name: impl Into<Cow<'static, str>>,
@@ -312,8 +268,7 @@ pub fn island_raw(
     island_raw_with_directive(name, props, None, children)
 }
 
-/// Creates an [`Html::Island`] hydration boundary from pre-encoded binary
-/// `postcard` bytes, an optional [`ClientDirective`], and server-rendered initial `children`.
+/// Creates an [`Html::Island`] hydration boundary from pre-encoded bytes and optional directive.
 #[inline]
 pub fn island_raw_with_directive(
     name: impl Into<Cow<'static, str>>,
@@ -329,12 +284,13 @@ pub fn island_raw_with_directive(
     }
 }
 
-/// Serializes island `props` with binary `postcard` and encodes the bytes as
-/// attribute-safe base64 for `data-cordis-props`.
+/// Serializes island `props` with binary `postcard` and encodes as base64 for `data-cordis-props`.
 #[inline]
 pub fn encode_island_props<T: Serialize>(props: &T) -> Result<String, SsrError> {
     let bytes = postcard::to_allocvec(props).map_err(SsrError::from)?;
-    Ok(encode_base64(&bytes))
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    write_base64(&bytes, &mut out);
+    Ok(out)
 }
 
 /// Decodes a base64 `data-cordis-props` attribute back into `T` via binary `postcard`.
@@ -345,115 +301,79 @@ pub fn decode_island_props<T: DeserializeOwned>(encoded: &str) -> Result<T, SsrE
 }
 
 pub(crate) fn write_base64(bytes: &[u8], out: &mut String) {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if bytes.is_empty() {
         return;
     }
     out.reserve(bytes.len().div_ceil(3) * 4);
-    let (chunks, remainder) = bytes.as_chunks::<3>();
-    for chunk in chunks {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(n & 0x3f) as usize] as char);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        for shift in [18, 12, 6, 0] {
+            out.push(T[((n >> shift) & 0x3f) as usize] as char);
+        }
     }
-    match remainder {
+    match *rem {
         [a] => {
-            let n = u32::from(*a) << 16;
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
+            let n = u32::from(a) << 16;
+            out.push(T[((n >> 18) & 0x3f) as usize] as char);
+            out.push(T[((n >> 12) & 0x3f) as usize] as char);
+            out.push_str("==");
         }
         [a, b] => {
-            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            let n = (u32::from(a) << 16) | (u32::from(b) << 8);
+            out.push(T[((n >> 18) & 0x3f) as usize] as char);
+            out.push(T[((n >> 12) & 0x3f) as usize] as char);
+            out.push(T[((n >> 6) & 0x3f) as usize] as char);
             out.push('=');
         }
         _ => {}
     }
 }
 
-pub(crate) fn encode_base64(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    write_base64(bytes, &mut out);
-    out
-}
-
 fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>, SsrError> {
-    #[inline]
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
+    let err = |msg: &str| SsrError::Codec(msg.to_owned());
+    let val = |b: u8| match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(err("invalid base64 character in island props")),
+    };
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    let max_encoded_len = max_bytes.div_ceil(3).saturating_mul(4);
-    if bytes.len() > max_encoded_len {
+    let max_enc = max_bytes.div_ceil(3).saturating_mul(4);
+    if bytes.len() > max_enc {
         return Err(SsrError::Codec(format!(
-            "base64 island props length ({} bytes) exceeds limit ({max_encoded_len} encoded bytes / {max_bytes} decoded bytes)",
+            "base64 island props length ({} bytes) exceeds limit ({max_enc} encoded bytes / {max_bytes} decoded bytes)",
             bytes.len()
         )));
     }
     if !bytes.len().is_multiple_of(4) {
-        return Err(SsrError::Codec(
-            "invalid base64 island props length".to_owned(),
-        ));
+        return Err(err("invalid base64 island props length"));
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let last_chunk_idx = bytes.len() / 4 - 1;
-    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let a = val(chunk[0]).ok_or_else(|| {
-            SsrError::Codec("invalid base64 character in island props".to_owned())
-        })?;
-        let b = val(chunk[1]).ok_or_else(|| {
-            SsrError::Codec("invalid base64 character in island props".to_owned())
-        })?;
-        let pad_c = chunk[2] == b'=';
-        let pad_d = chunk[3] == b'=';
-        if (pad_c || pad_d) && idx != last_chunk_idx {
-            return Err(SsrError::Codec(
-                "unexpected base64 padding in island props".to_owned(),
-            ));
+    let chunks = bytes.as_chunks::<4>().0;
+    let last_idx = chunks.len() - 1;
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (idx, &[b0, b1, b2, b3]) in chunks.iter().enumerate() {
+        let (a, b) = (val(b0)?, val(b1)?);
+        let (pad_c, pad_d) = (b2 == b'=', b3 == b'=');
+        if (pad_c || pad_d) && idx != last_idx {
+            return Err(err("unexpected base64 padding in island props"));
         }
         if pad_c && !pad_d {
-            return Err(SsrError::Codec(
-                "invalid base64 padding in island props".to_owned(),
-            ));
+            return Err(err("invalid base64 padding in island props"));
         }
-        if pad_c {
-            out.push((a << 2) | (b >> 4));
-        } else if pad_d {
-            let c = val(chunk[2]).ok_or_else(|| {
-                SsrError::Codec("invalid base64 character in island props".to_owned())
-            })?;
-            out.push((a << 2) | (b >> 4));
+        out.push((a << 2) | (b >> 4));
+        if !pad_c {
+            let c = val(b2)?;
             out.push((b << 4) | (c >> 2));
-        } else {
-            let c = val(chunk[2]).ok_or_else(|| {
-                SsrError::Codec("invalid base64 character in island props".to_owned())
-            })?;
-            let d = val(chunk[3]).ok_or_else(|| {
-                SsrError::Codec("invalid base64 character in island props".to_owned())
-            })?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
+            if !pad_d {
+                out.push((c << 6) | val(b3)?);
+            }
         }
     }
     if out.len() > max_bytes {
@@ -475,22 +395,16 @@ where
     Html::Fragment(items.into_iter().map(Into::into).collect())
 }
 
-/// Creates an infallible async `Suspense` boundary: renders `fallback` immediately
-/// and swaps in the future's HTML once it completes.
+/// Creates an infallible async `Suspense` boundary.
 #[inline]
-pub fn suspense<F>(fallback: impl Into<Html>, content: F) -> Html
-where
-    F: Future<Output = Html> + Send + 'static,
-{
-    Html::Suspense {
-        fallback: Box::new(fallback.into()),
-        error_fallback: None,
-        content: Box::pin(async move { Ok(content.await) }),
-    }
+pub fn suspense<F: Future<Output = Html> + Send + 'static>(
+    fallback: impl Into<Html>,
+    content: F,
+) -> Html {
+    try_suspense(fallback, async move { Ok::<Html, SsrError>(content.await) })
 }
 
-/// Creates a fallible async `Suspense` boundary. On error, renders [`FALLBACK`]
-/// in fallback mode or aborts with the error in strict mode.
+/// Creates a fallible async `Suspense` boundary.
 #[inline]
 pub fn try_suspense<F, E>(fallback: impl Into<Html>, content: F) -> Html
 where
@@ -532,7 +446,6 @@ pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
 }
 
 impl Html {
-    /// Adds an attribute with a static name and an escaped value.
     #[inline]
     pub fn attr(mut self, name: &'static str, value: impl Into<Cow<'static, str>>) -> Self {
         if let Html::Element(ref mut e) = self {
@@ -541,7 +454,6 @@ impl Html {
         self
     }
 
-    /// Adds a boolean attribute (e.g. `hidden`, `defer`, `disabled`).
     #[inline]
     pub fn flag(mut self, name: &'static str) -> Self {
         if let Html::Element(ref mut e) = self {
@@ -550,13 +462,11 @@ impl Html {
         self
     }
 
-    /// Shorthand for `.attr("class", value)`.
     #[inline]
     pub fn class(self, value: impl Into<Cow<'static, str>>) -> Self {
         self.attr("class", value)
     }
 
-    /// Appends a child node to an element or fragment.
     #[inline]
     pub fn child(mut self, child: impl Into<Html>) -> Self {
         match &mut self {
@@ -567,7 +477,6 @@ impl Html {
         self
     }
 
-    /// Appends multiple child nodes to an element or fragment.
     #[inline]
     pub fn children<I, T>(mut self, items: I) -> Self
     where
@@ -582,7 +491,6 @@ impl Html {
         self
     }
 
-    /// Appends an escaped text child.
     #[inline]
     pub fn text(self, s: impl Into<Cow<'static, str>>) -> Self {
         self.child(text(s))
@@ -595,31 +503,354 @@ impl From<&'static str> for Html {
         Html::Text(Cow::Borrowed(s))
     }
 }
-
 impl From<String> for Html {
     #[inline]
     fn from(s: String) -> Self {
         Html::Text(Cow::Owned(s))
     }
 }
-
 impl From<Cow<'static, str>> for Html {
     #[inline]
     fn from(s: Cow<'static, str>) -> Self {
         Html::Text(s)
     }
 }
-
 impl From<Option<Html>> for Html {
     #[inline]
     fn from(o: Option<Html>) -> Self {
         o.unwrap_or(Html::Empty)
     }
 }
-
 impl<T: Into<Html>> From<Vec<T>> for Html {
     #[inline]
     fn from(v: Vec<T>) -> Self {
         fragment(v)
+    }
+}
+
+/// Canonical key for O(1) head tag deduplication (zero `regex`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum HeadKey {
+    Title,
+    MetaCharset,
+    MetaName(String),
+    MetaProperty(String),
+    LinkCanonical,
+    LinkStylesheet(String),
+    LinkModulePreload(String),
+    LinkPreload {
+        href: String,
+        as_type: Option<String>,
+    },
+}
+
+impl HeadKey {
+    #[inline]
+    pub(crate) fn is_emit_once(&self) -> bool {
+        matches!(
+            self,
+            Self::LinkStylesheet(_) | Self::LinkModulePreload(_) | Self::LinkPreload { .. }
+        )
+    }
+}
+
+fn link_key(rel: &str, href: Option<&str>, as_type: Option<&str>) -> Option<HeadKey> {
+    if rel.eq_ignore_ascii_case("canonical") {
+        return Some(HeadKey::LinkCanonical);
+    }
+    let u = href?;
+    if rel.eq_ignore_ascii_case("stylesheet") {
+        Some(HeadKey::LinkStylesheet(u.to_owned()))
+    } else if rel.eq_ignore_ascii_case("modulepreload") {
+        Some(HeadKey::LinkModulePreload(u.to_owned()))
+    } else if rel.eq_ignore_ascii_case("preload") {
+        Some(HeadKey::LinkPreload {
+            href: u.to_owned(),
+            as_type: as_type.map(str::to_ascii_lowercase),
+        })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn head_key(node: &Html) -> Option<HeadKey> {
+    let Html::Element(e) = node else {
+        return None;
+    };
+    if e.tag.eq_ignore_ascii_case("title") {
+        return Some(HeadKey::Title);
+    }
+    if e.tag.eq_ignore_ascii_case("meta") {
+        let (mut name, mut prop) = (None, None);
+        for (k, v) in &e.attrs {
+            if k.eq_ignore_ascii_case("charset") {
+                return Some(HeadKey::MetaCharset);
+            }
+            if let Some(v) = v {
+                if k.eq_ignore_ascii_case("name") {
+                    name = Some(v.as_ref());
+                } else if k.eq_ignore_ascii_case("property") {
+                    prop = Some(v.as_ref());
+                }
+            }
+        }
+        return name
+            .map(|n| HeadKey::MetaName(n.to_ascii_lowercase()))
+            .or_else(|| prop.map(|p| HeadKey::MetaProperty(p.to_ascii_lowercase())));
+    }
+    if e.tag.eq_ignore_ascii_case("link") {
+        let (mut rel, mut href, mut as_type) = (None, None, None);
+        for (k, v) in &e.attrs {
+            if let Some(v) = v {
+                if k.eq_ignore_ascii_case("rel") {
+                    rel = Some(v.as_ref());
+                } else if k.eq_ignore_ascii_case("href") {
+                    href = Some(v.as_ref());
+                } else if k.eq_ignore_ascii_case("as") {
+                    as_type = Some(v.as_ref());
+                }
+            }
+        }
+        return rel.and_then(|r| link_key(r, href, as_type));
+    }
+    None
+}
+
+fn dedupe_push<T>(
+    nodes: &mut Vec<T>,
+    index: &mut HashMap<HeadKey, usize>,
+    item: T,
+    key: Option<HeadKey>,
+) {
+    let Some(key) = key else {
+        nodes.push(item);
+        return;
+    };
+    if key.is_emit_once() {
+        if let std::collections::hash_map::Entry::Vacant(e) = index.entry(key) {
+            e.insert(nodes.len());
+            nodes.push(item);
+        }
+    } else if let Some(&idx) = index.get(&key) {
+        nodes[idx] = item;
+    } else {
+        index.insert(key, nodes.len());
+        nodes.push(item);
+    }
+}
+
+/// O(1) hash-indexed head node collector.
+#[derive(Default)]
+pub(crate) struct HeadCollector {
+    nodes: Vec<Html>,
+    index: HashMap<HeadKey, usize>,
+}
+
+impl HeadCollector {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<Html> {
+        self.nodes
+    }
+
+    pub(crate) fn push(&mut self, node: Html) {
+        match node {
+            Html::Empty => {}
+            Html::Fragment(items) | Html::Head(items) => self.extend(items),
+            other => {
+                let key = head_key(&other);
+                dedupe_push(&mut self.nodes, &mut self.index, other, key);
+            }
+        }
+    }
+
+    pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
+        for item in items {
+            self.push(item);
+        }
+    }
+
+    pub(crate) fn record_emit_once(&self, emitted: &mut HashSet<HeadKey>) {
+        for key in self.index.keys().filter(|k| k.is_emit_once()) {
+            emitted.insert(key.clone());
+        }
+    }
+
+    pub(crate) fn into_vec_filtering_emit_once(self, emitted: &mut HashSet<HeadKey>) -> Vec<Html> {
+        self.nodes
+            .into_iter()
+            .filter(|node| head_key(node).is_none_or(|k| !k.is_emit_once() || emitted.insert(k)))
+            .collect()
+    }
+}
+
+/// Deduplicates a sequence of head [`Html`] nodes in O(1) per node.
+pub fn dedupe_head_nodes(items: impl IntoIterator<Item = Html>) -> Vec<Html> {
+    let mut collector = HeadCollector::new();
+    collector.extend(items);
+    collector.into_vec()
+}
+
+/// Deduplicates a sequence of [`HeadElement`] values in O(1) per element.
+pub fn dedupe_head_elements(items: impl IntoIterator<Item = HeadElement>) -> Vec<HeadElement> {
+    let iter = items.into_iter();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    let mut index = HashMap::new();
+    for el in iter {
+        let key = match &el {
+            HeadElement::Meta { name, .. } => Some(HeadKey::MetaName(name.to_ascii_lowercase())),
+            HeadElement::Link { rel, href } => link_key(rel, Some(href), None),
+            HeadElement::Style(_) => None,
+        };
+        dedupe_push(&mut out, &mut index, el, key);
+    }
+    out
+}
+
+/// Page metadata passed to [`RenderHead`] hooks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageInfo {
+    pub path: String,
+    pub title: String,
+}
+
+impl PageInfo {
+    #[inline]
+    pub fn new(path: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            title: title.into(),
+        }
+    }
+}
+
+/// Synchronous plugin hook trait for contributing escaped [`Html`] nodes to `<head>`.
+pub trait RenderHeadHook: Send + Sync {
+    fn render_head(&self, info: &PageInfo) -> Vec<Html>;
+}
+
+/// Asynchronous plugin hook trait for contributing escaped [`Html`] nodes to `<head>`.
+pub trait AsyncRenderHeadHook: Send + Sync {
+    fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>>;
+}
+
+struct FnHeadHook<F>(F);
+impl<F: Fn(&PageInfo) -> Vec<Html> + Send + Sync> RenderHeadHook for FnHeadHook<F> {
+    fn render_head(&self, info: &PageInfo) -> Vec<Html> {
+        (self.0)(info)
+    }
+}
+
+struct FnAsyncHeadHook<F>(F);
+impl<F, Fut> AsyncRenderHeadHook for FnAsyncHeadHook<F>
+where
+    F: Fn(&PageInfo) -> Fut + Send + Sync,
+    Fut: Future<Output = Vec<Html>> + Send + 'static,
+{
+    fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>> {
+        Box::pin((self.0)(info))
+    }
+}
+
+enum HeadHookEntry {
+    Sync(Box<dyn RenderHeadHook>),
+    Async(Box<dyn AsyncRenderHeadHook>),
+}
+
+/// Ordered registry of synchronous and asynchronous head contributors.
+#[derive(Default)]
+pub struct RenderHead {
+    hooks: Vec<HeadHookEntry>,
+}
+
+impl RenderHead {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, hook: impl RenderHeadHook + 'static) -> &mut Self {
+        self.hooks.push(HeadHookEntry::Sync(Box::new(hook)));
+        self
+    }
+
+    pub fn register_fn<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn(&PageInfo) -> Vec<Html> + Send + Sync + 'static,
+    {
+        self.register(FnHeadHook(f))
+    }
+
+    pub fn register_async(&mut self, hook: impl AsyncRenderHeadHook + 'static) -> &mut Self {
+        self.hooks.push(HeadHookEntry::Async(Box::new(hook)));
+        self
+    }
+
+    pub fn register_async_fn<F, Fut>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn(&PageInfo) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<Html>> + Send + 'static,
+    {
+        self.register_async(FnAsyncHeadHook(f))
+    }
+
+    fn base_collector(info: &PageInfo) -> HeadCollector {
+        let mut c = HeadCollector::new();
+        c.push(h("meta").attr("charset", "utf-8"));
+        c.push(
+            h("meta")
+                .attr("name", "viewport")
+                .attr("content", "width=device-width, initial-scale=1"),
+        );
+        c.push(h("title").text(info.title.clone()));
+        c
+    }
+
+    fn collect_sync_into(&self, info: &PageInfo, collector: &mut HeadCollector) {
+        for entry in &self.hooks {
+            if let HeadHookEntry::Sync(hook) = entry {
+                collector.extend(hook.render_head(info));
+            }
+        }
+    }
+
+    async fn collect_async_into(&self, info: &PageInfo, collector: &mut HeadCollector) {
+        for entry in &self.hooks {
+            match entry {
+                HeadHookEntry::Sync(hook) => collector.extend(hook.render_head(info)),
+                HeadHookEntry::Async(hook) => collector.extend(hook.render_head_async(info).await),
+            }
+        }
+    }
+
+    pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
+        let mut c = HeadCollector::new();
+        self.collect_sync_into(info, &mut c);
+        c.into_vec()
+    }
+
+    pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
+        let mut c = HeadCollector::new();
+        self.collect_async_into(info, &mut c).await;
+        c.into_vec()
+    }
+
+    pub fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
+        let mut c = Self::base_collector(info);
+        self.collect_sync_into(info, &mut c);
+        document(lang, h("head").children(c.into_vec()), body)
+    }
+
+    pub async fn document_async(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
+        let mut c = Self::base_collector(info);
+        self.collect_async_into(info, &mut c).await;
+        document(lang, h("head").children(c.into_vec()), body)
     }
 }
