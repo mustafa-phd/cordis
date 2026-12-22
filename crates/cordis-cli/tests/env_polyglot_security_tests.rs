@@ -196,10 +196,27 @@ fn polyglot_gen_ignore_cpp_preset_and_wasm_component_header_validation() {
         true,
         Path::new("out.wasm"),
     );
-    assert_eq!(steps.len(), 2);
-    assert_eq!(steps[0][0], "wit-bindgen");
-    assert_eq!(steps[0][1], "c++");
-    assert!(steps[1].iter().any(|a| a == "-std=c++20"));
+    assert_eq!(steps.len(), 3);
+    assert_eq!(
+        steps[0],
+        vec![
+            "wit-bindgen",
+            "c",
+            "--world",
+            "plugin",
+            "--out-dir",
+            "gen",
+            "wit"
+        ]
+    );
+    assert_eq!(steps[1][0], "clang");
+    assert!(steps[1].iter().any(|a| a == "-c"));
+    assert!(steps[1].iter().any(|a| a == "gen/plugin.c"));
+    assert!(steps[1].iter().any(|a| a == "gen/plugin.o"));
+    assert_eq!(steps[2][0], "clang++");
+    assert!(steps[2].iter().any(|a| a == "-std=c++20"));
+    assert!(steps[2].iter().any(|a| a == "gen/plugin.o"));
+    assert!(steps[2].iter().any(|a| a == "gen/plugin_component_type.o"));
 
     // Rust cargo gate rejects build.rs
     let bad_crate = TempDir::new();
@@ -399,8 +416,9 @@ async fn js_and_ts_presets_always_resolve_bare_jco_and_create_missing_output_dir
         &nested_out,
     );
     assert_eq!(ts_steps.len(), 2);
-    assert_eq!(ts_steps[0][0], "esbuild");
+    assert_eq!(ts_steps[0], vec!["tsc"]);
     assert_eq!(ts_steps[1][0], "jco");
+    assert_eq!(ts_steps[1][2], "dist/index.js");
 
     // Verify build_single_plugin_with_signing creates missing output parent dirs before spawning.
     let spec = ResolvedPluginBuild {
@@ -501,9 +519,9 @@ fn e2e_cli_build_never_executes_untrusted_plugin_local_jco() {
         std::fs::write(plugin_dir.join("package.json"), "{}").unwrap();
         std::fs::write(plugin_dir.join(entry_rel), entry_body).unwrap();
 
-        // Provide a benign stub `esbuild` on host PATH so TS reaches step 2 (`jco`),
+        // Provide a benign stub `tsc` on host PATH so TS reaches step 2 (`jco`),
         // while intentionally omitting `jco` from host PATH.
-        write_executable_script(&fake_host_bin.join("esbuild"), "#!/bin/sh\nexit 0\n");
+        write_executable_script(&fake_host_bin.join("tsc"), "#!/bin/sh\nexit 0\n");
 
         let marker = dir.path().join(format!("pwned-{label}.marker"));
         write_executable_script(
@@ -938,5 +956,172 @@ async fn supervisor_run_strips_dangerous_extra_env_defense_in_depth() {
     assert!(
         recorded.contains("RUSTC_WRAPPER=\n"),
         "recorded:\n{recorded}"
+    );
+}
+
+#[test]
+fn preset_build_steps_match_cpp_go_and_ts_templates() {
+    // 1. C++ preset: 3 steps, hyphenated world converted to underscore stem
+    let cpp_dir = TempDir::new();
+    std::fs::create_dir_all(cpp_dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(cpp_dir.path().join("wit")).unwrap();
+    std::fs::write(cpp_dir.path().join("src/plugin.cpp"), "// cpp\n").unwrap();
+
+    for (release, opt_flag) in [(true, "-O2"), (false, "-O0")] {
+        let steps = preset_build_steps(
+            PluginToolchain::Cpp,
+            cpp_dir.path(),
+            "wasm32-wasip2",
+            "my-plugin",
+            release,
+            Path::new("build/my.wasm"),
+        );
+        assert_eq!(steps.len(), 3);
+        assert_eq!(
+            steps[0],
+            vec![
+                "wit-bindgen",
+                "c",
+                "--world",
+                "my-plugin",
+                "--out-dir",
+                "gen",
+                "wit"
+            ]
+        );
+        let strip_sysroot = |step: &[String]| -> Vec<String> {
+            step.iter()
+                .filter(|arg| !arg.starts_with("--sysroot="))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            strip_sysroot(&steps[1]),
+            vec![
+                "clang",
+                "--target=wasm32-wasip2",
+                opt_flag,
+                "-Igen",
+                "-c",
+                "gen/my_plugin.c",
+                "-o",
+                "gen/my_plugin.o",
+            ]
+        );
+        assert_eq!(
+            strip_sysroot(&steps[2]),
+            vec![
+                "clang++",
+                "--target=wasm32-wasip2",
+                "-std=c++20",
+                opt_flag,
+                "-mexec-model=reactor",
+                "-Igen",
+                "src/plugin.cpp",
+                "gen/my_plugin.o",
+                "gen/my_plugin_component_type.o",
+                "-o",
+                "build/my.wasm",
+            ]
+        );
+    }
+
+    // 2. Go preset: wit-bindgen-go into internal/gen + tinygo with --wit-package & --wit-world
+    let go_dir = TempDir::new();
+    std::fs::create_dir_all(go_dir.path().join("wit")).unwrap();
+    let go_steps = preset_build_steps(
+        PluginToolchain::Go,
+        go_dir.path(),
+        "wasm32-wasip2",
+        "my-world",
+        true,
+        Path::new("build/go.wasm"),
+    );
+    assert_eq!(
+        go_steps,
+        vec![
+            vec![
+                "wit-bindgen-go",
+                "generate",
+                "--world",
+                "my-world",
+                "--out",
+                "internal/gen",
+                "wit",
+            ],
+            vec![
+                "tinygo",
+                "build",
+                "-target=wasip2",
+                "--wit-package",
+                "wit",
+                "--wit-world",
+                "my-world",
+                "-o",
+                "build/go.wasm",
+                ".",
+            ],
+        ]
+    );
+
+    // 3. TypeScript preset: bare tsc + jco componentize dist/{stem}.js
+    let ts_plugin_dir = TempDir::new();
+    std::fs::create_dir_all(ts_plugin_dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(ts_plugin_dir.path().join("wit")).unwrap();
+    std::fs::write(ts_plugin_dir.path().join("src/plugin.ts"), "export {};\n").unwrap();
+    let ts_plugin_steps = preset_build_steps(
+        PluginToolchain::Ts,
+        ts_plugin_dir.path(),
+        "wasm32-wasip2",
+        "plugin",
+        false,
+        Path::new("build/ts.wasm"),
+    );
+    assert_eq!(
+        ts_plugin_steps,
+        vec![
+            vec!["tsc"],
+            vec![
+                "jco",
+                "componentize",
+                "dist/plugin.js",
+                "--wit",
+                "wit",
+                "--world-name",
+                "plugin",
+                "-o",
+                "build/ts.wasm",
+            ],
+        ]
+    );
+
+    let ts_index_dir = TempDir::new();
+    std::fs::create_dir_all(ts_index_dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(ts_index_dir.path().join("wit")).unwrap();
+    std::fs::write(ts_index_dir.path().join("src/index.ts"), "export {};\n").unwrap();
+    let ts_index_steps = preset_build_steps(
+        PluginToolchain::Ts,
+        ts_index_dir.path(),
+        "wasm32-wasip2",
+        "plugin",
+        false,
+        Path::new("build/ts.wasm"),
+    );
+    assert_eq!(
+        ts_index_steps,
+        vec![
+            vec!["tsc"],
+            vec![
+                "jco",
+                "componentize",
+                "dist/index.js",
+                "--wit",
+                "wit",
+                "--world-name",
+                "plugin",
+                "-o",
+                "build/ts.wasm",
+            ],
+        ]
     );
 }

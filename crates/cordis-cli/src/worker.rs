@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +22,8 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::builtin_registry::{
-    RegisteredWasmBridges, register_builtin_components_with_wasm_loader, register_wasm_rpc_bridges,
+    EnvReloadRegistry, RegisteredWasmBridges, register_builtin_components_with_wasm_loader,
+    register_wasm_rpc_bridges,
 };
 use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig, load_wasm_manifest_file};
 use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
@@ -290,6 +291,7 @@ pub struct NativeRuntime {
     include: Include,
     loader: WasmPluginLoader,
     bridges: RegisteredWasmBridges,
+    env_reload: EnvReloadRegistry,
     _fs_mount: MountGuard,
     watched_env_paths: Vec<PathBuf>,
     env_watches: Vec<EnvWatchHandle>,
@@ -307,6 +309,12 @@ impl NativeRuntime {
     }
     pub fn watched_env_paths(&self) -> &[PathBuf] {
         &self.watched_env_paths
+    }
+    pub fn env_watch_count(&self) -> usize {
+        self.env_watches.len()
+    }
+    pub fn env_reload(&self) -> &EnvReloadRegistry {
+        &self.env_reload
     }
     pub async fn boot(config: &WorkerConfig, logger: &Logger) -> Result<Self, StartupError> {
         Self::boot_with_env(config, logger, Some(&std::env::vars().collect())).await
@@ -385,16 +393,19 @@ impl NativeRuntime {
         };
         loader = loader.with_trust_policy(policy);
 
+        let startup_process_env = Arc::new(penv.clone());
+        let env_reload = EnvReloadRegistry::new();
         let components = ComponentMap::new();
         register_builtin_components_with_wasm_loader(
             &components,
             fs.clone(),
             logger.clone(),
-            Some(base_dir.clone()),
-            Some(Arc::clone(&env_map)),
+            Some(cfg_dir.to_path_buf()),
+            Some(Arc::clone(&startup_process_env)),
             bridges.route_registry.clone(),
             config.allow_loopback_http,
             Some(loader.clone()),
+            Some(env_reload.clone()),
             #[cfg(feature = "http")]
             Some(bridges.http_bridge.clone()),
         );
@@ -423,25 +434,33 @@ impl NativeRuntime {
         .await
         .map_err(StartupError::boot)?;
         include.settle().await.map_err(StartupError::boot)?;
-        let watched_env_paths = resolve_watched_env_paths(&cfg_path, &config.env, &penv);
-        let (env_watches, env_watch_task) = if config.watch && !watched_env_paths.is_empty() {
-            spawn_env_watcher(
-                &fs,
-                &watched_env_paths,
-                cfg_str,
-                config.env.clone(),
-                penv,
-                include.clone(),
-                Arc::clone(&bridges.live_env),
-            )
+        let (watched_env_paths, env_watches, env_watch_task) = if config.watch {
+            let (confined_paths, by_dir) =
+                collect_confined_env_watch_targets(cfg_dir, &config.env, &penv, logger);
+            let (watches, task) = if !by_dir.is_empty() {
+                spawn_env_watcher(
+                    &fs,
+                    by_dir,
+                    cfg_str,
+                    config.env.clone(),
+                    penv,
+                    include.clone(),
+                    Arc::clone(&bridges.live_env),
+                    env_reload.clone(),
+                )
+            } else {
+                (Vec::new(), None)
+            };
+            (confined_paths, watches, task)
         } else {
-            (Vec::new(), None)
+            (Vec::new(), Vec::new(), None)
         };
         Ok(Self {
             ctx,
             include,
             loader,
             bridges,
+            env_reload,
             _fs_mount: fs_mount,
             watched_env_paths,
             env_watches,
@@ -463,28 +482,97 @@ impl NativeRuntime {
     }
 }
 
+fn collect_confined_env_watch_targets(
+    cfg_dir: &Path,
+    env_options: &EnvLoadOptions,
+    process_env: &BTreeMap<String, String>,
+    logger: &Logger,
+) -> (Vec<PathBuf>, HashMap<PathBuf, HashSet<String>>) {
+    if env_options.no_env {
+        return (Vec::new(), HashMap::new());
+    }
+    let candidates: Vec<String> = if !env_options.env_files.is_empty() {
+        env_options.env_files.clone()
+    } else {
+        match resolve_cli_env_files(env_options, process_env) {
+            Ok(c) => c,
+            Err(_) => return (Vec::new(), HashMap::new()),
+        }
+    };
+    let Ok(config_dir_canon) = std::fs::canonicalize(cfg_dir) else {
+        return (Vec::new(), HashMap::new());
+    };
+    let mut watched_paths = Vec::new();
+    let mut by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    for raw in candidates {
+        if raw.as_bytes().contains(&0) {
+            logger.warn(vec![
+                format!("skipping .env watcher candidate containing NUL byte: {raw:?}").into(),
+            ]);
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let escapes_lexically = p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            });
+        if escapes_lexically {
+            logger.warn(vec![
+                format!(
+                    "skipping .env watcher candidate `{trimmed}`: path must be relative to config directory"
+                )
+                .into(),
+            ]);
+            continue;
+        }
+        let joined = cfg_dir.join(p);
+        let parent = joined
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(cfg_dir);
+        let Ok(parent_canon) = std::fs::canonicalize(parent) else {
+            continue;
+        };
+        if !parent_canon.starts_with(&config_dir_canon) {
+            logger.warn(vec![
+                format!(
+                    "skipping .env watcher candidate `{trimmed}`: resolved parent `{}` escapes config directory `{}`",
+                    parent_canon.display(),
+                    config_dir_canon.display()
+                )
+                .into(),
+            ]);
+            continue;
+        }
+        if let Some(name) = joined.file_name().and_then(|n| n.to_str()) {
+            by_dir
+                .entry(parent_canon.clone())
+                .or_default()
+                .insert(name.to_owned());
+            watched_paths.push(parent_canon.join(name));
+        }
+    }
+    (watched_paths, by_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_env_watcher(
     fs: &Fs,
-    watched_env_paths: &[PathBuf],
+    by_dir: HashMap<PathBuf, HashSet<String>>,
     cfg_str: String,
     env_opts: EnvLoadOptions,
     penv: BTreeMap<String, String>,
     include: Include,
     live_env: crate::builtin_registry::LiveEnvMap,
+    env_reload: EnvReloadRegistry,
 ) -> (Vec<EnvWatchHandle>, Option<JoinHandle<()>>) {
-    let mut by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
-    for p in watched_env_paths {
-        let dir = p
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let Ok(canon_dir) = std::fs::canonicalize(dir) else {
-            continue;
-        };
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            by_dir.entry(canon_dir).or_default().insert(name.to_owned());
-        }
-    }
     if by_dir.is_empty() {
         return (Vec::new(), None);
     }
@@ -532,12 +620,14 @@ fn spawn_env_watcher(
                         && let Ok(res) = load_cli_env_for_config_with_process_env(&cfg_str, &env_opts, &penv)
                     {
                         let next_map = Arc::new(res.loaded.env.as_map().clone());
-                        *live_env.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&next_map);
                         let ienv: HashMap<String, String> = next_map
                             .iter()
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();
-                        let _ = include.refresh_with_env(Arc::new(ienv)).await;
+                        if include.refresh_with_env(Arc::new(ienv)).await.is_ok() {
+                            *live_env.write().unwrap_or_else(|p| p.into_inner()) = next_map;
+                            env_reload.reload_all().await;
+                        }
                     }
                 }
             }
