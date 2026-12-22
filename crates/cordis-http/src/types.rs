@@ -79,7 +79,15 @@ impl HttpError {
             meta(&self) -> &HttpErrorMeta : &self.meta,
             message(&self) -> &str : &self.message,
             response(&self) -> Option<&HttpResponse> : self.response.as_deref(),
-            cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> : self.cause.as_deref()
+            cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> : self.cause.as_deref(),
+            is_timeout(&self) -> bool : self.meta.code == Some(HttpErrorCode::Timeout),
+            is_status(&self) -> bool : self.meta.code == Some(HttpErrorCode::StatusError),
+            is_redirect(&self) -> bool : self.meta.code == Some(HttpErrorCode::RedirectError),
+            is_decode(&self) -> bool : self.meta.code == Some(HttpErrorCode::DecodeError),
+            is_network(&self) -> bool : self.meta.code == Some(HttpErrorCode::NetworkError),
+            is_config(&self) -> bool : self.meta.code == Some(HttpErrorCode::ConfigError),
+            is_aborted(&self) -> bool : self.meta.code == Some(HttpErrorCode::Aborted),
+            is_retryable(&self) -> bool : self.meta.code.is_some_and(HttpErrorCode::is_retryable)
         ]
     );
     fns! {
