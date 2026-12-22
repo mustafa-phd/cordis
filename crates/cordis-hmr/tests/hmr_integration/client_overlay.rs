@@ -1106,3 +1106,111 @@ async fn per_plugin_error_map_and_fresh_tab_active_error_delivery() {
     let _ = hmr.unregister(path_b);
     assert_eq!(hmr.status().last_error, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skipped_digest_unchanged_clears_fresh_tab_active_errors_while_other_skips_preserve_them() {
+    let hmr = new_test_hmr();
+    let control = HmrHttpControl::new(hmr.clone());
+    let bearer = format!("Bearer {}", control.auth_token());
+
+    let path_a = "/workspace/plugins/alpha.wasm";
+    let path_b = "/workspace/plugins/beta.wasm";
+
+    hmr.publish_event(ReloadEvent::Failed {
+        path: path_a.to_owned(),
+        error: ReloadError {
+            phase: ReloadErrorPhase::Compile,
+            plugin_name: "alpha".to_owned(),
+            path: path_a.to_owned(),
+            message: "alpha syntax error".to_owned(),
+            fiber_ids: Vec::new(),
+        },
+    });
+    hmr.publish_event(ReloadEvent::Failed {
+        path: path_b.to_owned(),
+        error: ReloadError {
+            phase: ReloadErrorPhase::Compile,
+            plugin_name: "beta".to_owned(),
+            path: path_b.to_owned(),
+            message: "beta syntax error".to_owned(),
+            fiber_ids: Vec::new(),
+        },
+    });
+
+    // Unrelated skip reason for alpha must NOT clear alpha's active error.
+    hmr.publish_event(ReloadEvent::Skipped {
+        path: path_a.to_owned(),
+        reason: "plugin path is not registered".to_owned(),
+    });
+
+    let req_after_unrelated = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:8080")
+        .header("authorization", bearer.as_str())
+        .header("accept", POSTCARD_CONTENT_TYPE)
+        .to_http_request();
+    let mut bin_body = control
+        .handle_ntex_request(&req_after_unrelated, Bytes::new())
+        .await
+        .take_body();
+    let (conn_env, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut bin_body).await).unwrap();
+    assert!(matches!(conn_env.event, ReloadEvent::Connected { .. }));
+    let (err_a, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut bin_body).await).unwrap();
+    let (err_b, _): (HmrEventEnvelope, usize) =
+        decode_postcard_frame(&next_stream_chunk(&mut bin_body).await).unwrap();
+    assert!(matches!(
+        err_a.event,
+        ReloadEvent::Failed { ref path, .. } if path == path_a
+    ));
+    assert!(matches!(
+        err_b.event,
+        ReloadEvent::Failed { ref path, .. } if path == path_b
+    ));
+
+    // Reverted alpha ("artifact digest unchanged") clears alpha only; beta remains active.
+    hmr.publish_event(ReloadEvent::Skipped {
+        path: path_a.to_owned(),
+        reason: "artifact digest unchanged".to_owned(),
+    });
+    assert_eq!(
+        hmr.status()
+            .last_error
+            .as_ref()
+            .map(|e| e.plugin_name.as_str()),
+        Some("beta")
+    );
+
+    // Reverted beta clears all remaining active errors; fresh SSE connection gets only Connected
+    // followed by subsequent live events (no stale Failed replay).
+    hmr.publish_event(ReloadEvent::Skipped {
+        path: path_b.to_owned(),
+        reason: "artifact digest unchanged".to_owned(),
+    });
+    assert_eq!(hmr.status().last_error, None);
+
+    let fresh_sse_req = TestRequest::get()
+        .uri(HMR_EVENTS_ROUTE)
+        .header("host", "127.0.0.1:8080")
+        .header("authorization", bearer.as_str())
+        .header("accept", SSE_CONTENT_TYPE)
+        .to_http_request();
+    let mut sse_body = control
+        .handle_ntex_request(&fresh_sse_req, Bytes::new())
+        .await
+        .take_body();
+    let conn_frame = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(
+        conn_frame.contains("event: connected\n"),
+        "got: {conn_frame}"
+    );
+
+    // Publish a marker custom event; it must arrive immediately after Connected with no Failed in between.
+    hmr.publish_custom_event("test:marker", "ok").unwrap();
+    let next_frame = String::from_utf8(next_stream_chunk(&mut sse_body).await.to_vec()).unwrap();
+    assert!(
+        next_frame.contains("event: custom\n") && next_frame.contains("test:marker"),
+        "expected no stale active error before live custom event, got: {next_frame}"
+    );
+}

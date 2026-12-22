@@ -13,6 +13,8 @@ use crate::protocol::{
 
 use super::types::{WasmHmr, WatchedPlugin};
 
+pub(crate) const SKIP_REASON_DIGEST_UNCHANGED: &str = "artifact digest unchanged";
+
 enum PreparedReload {
     Immediate(ReloadEvent),
     Ready {
@@ -406,7 +408,7 @@ impl WasmHmr {
             },
             Ok(None) => PreparedReload::Immediate(ReloadEvent::Skipped {
                 path: canonical_str,
-                reason: "artifact digest unchanged".to_owned(),
+                reason: SKIP_REASON_DIGEST_UNCHANGED.to_owned(),
             }),
             Err(err) => PreparedReload::Immediate(ReloadEvent::Failed {
                 path: canonical_str.clone(),

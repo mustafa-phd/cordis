@@ -355,3 +355,127 @@ async fn trapping_wasm_init_rolls_back_to_prior_component_and_emits_failed() {
     fiber.dispose().await.unwrap();
     assert!(v1_observer.drop_tracker().all_dropped());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverting_broken_wasm_to_live_digest_emits_skipped_and_clears_active_error() {
+    let temp = TempDir::new("revert-clears-error");
+    let plugin_path = temp.path().join("revertable.wasm");
+
+    let v1_payload = encode_postcard(&PluginVersion {
+        version: "v1-good".to_owned(),
+        build: 1,
+    })
+    .unwrap();
+    let v1_wasm = build_static_plugin_wasm(&v1_payload, &v1_payload);
+    std::fs::write(&plugin_path, &v1_wasm).unwrap();
+
+    let ctx = Context::new();
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let v1_observer = WasmPluginObserver::new();
+    let v1_comp = loader.into_component_with_observer(
+        loader.compile_file(&plugin_path).unwrap(),
+        Inject::empty(),
+        Some(v1_observer.clone()),
+    );
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            v1_comp.clone(),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader,
+        HmrConfig {
+            debounce: Duration::from_millis(60),
+            ..HmrConfig::default()
+        },
+    );
+    let mut manifest = WasmPluginManifest::new("revertable");
+    manifest.allowed_events.insert("ping".to_owned());
+    let canonical_path = hmr
+        .register_with_digest(
+            &plugin_path,
+            v1_comp,
+            manifest,
+            Some(v1_observer.clone()),
+            cordis_core::integrity::blake3_hash(&v1_wasm),
+        )
+        .unwrap();
+
+    // 1. Write corrupt bytes and reload with skip_unchanged=true (matching file-watcher path).
+    std::fs::write(&plugin_path, b"CORRUPT_WASM_BYTES").unwrap();
+    let failed_events = hmr
+        .reload_batch_with_skip(vec![plugin_path.clone()], true)
+        .await;
+    assert_eq!(failed_events.len(), 1);
+    assert!(
+        matches!(
+            &failed_events[0],
+            ReloadEvent::Failed { path, error }
+                if std::path::Path::new(path) == canonical_path
+                    && error.phase == ReloadErrorPhase::Compile
+        ),
+        "expected Compile failure on corrupt write, got: {:?}",
+        failed_events[0]
+    );
+    assert!(
+        hmr.status().last_error.is_some(),
+        "expected active error to be recorded after failed reload"
+    );
+
+    // 2. Unrelated skip (e.g., unregistered path) must not clear the active error.
+    let unrelated = temp.path().join("other.wasm");
+    std::fs::write(&unrelated, b"ignored").unwrap();
+    let unrelated_events = hmr.reload_batch_with_skip(vec![unrelated], true).await;
+    assert!(matches!(
+        &unrelated_events[0],
+        ReloadEvent::Skipped { reason, .. } if reason == "plugin path is not registered"
+    ));
+    assert!(
+        hmr.status().last_error.is_some(),
+        "unrelated skip must leave active error intact"
+    );
+
+    // 3. Revert back to the exact valid v1 bytes -> Skipped("artifact digest unchanged") clears error.
+    std::fs::write(&plugin_path, &v1_wasm).unwrap();
+    let revert_events = hmr
+        .reload_batch_with_skip(vec![plugin_path.clone()], true)
+        .await;
+    assert_eq!(revert_events.len(), 1);
+    assert!(
+        matches!(
+            &revert_events[0],
+            ReloadEvent::Skipped { path, reason }
+                if std::path::Path::new(path) == canonical_path
+                    && reason == "artifact digest unchanged"
+        ),
+        "expected Skipped(artifact digest unchanged) on revert, got: {:?}",
+        revert_events[0]
+    );
+    assert_eq!(
+        hmr.status().last_error,
+        None,
+        "reverting to live artifact digest must clear last_error"
+    );
+
+    // Live v1 fiber must still be active and responsive.
+    assert_eq!(fiber.state(), FiberState::Active);
+    let v1_resp: PluginVersion = v1_observer
+        .latest_handle()
+        .unwrap()
+        .call_event_typed("ping", &())
+        .await
+        .expect("v1 must remain responsive after revert");
+    assert_eq!(v1_resp.version, "v1-good");
+
+    hmr.dispose();
+    fiber.dispose().await.unwrap();
+    assert!(v1_observer.drop_tracker().all_dropped());
+}

@@ -13,6 +13,7 @@ use crate::protocol::{
     HmrError, HmrEventEnvelope, ReloadError, ReloadEvent, validate_custom_event,
 };
 
+use super::reload::SKIP_REASON_DIGEST_UNCHANGED;
 use super::types::WasmHmr;
 
 /// Shared HMR event envelope with lazy per-wire-format encoded frame caches.
@@ -125,6 +126,9 @@ impl EventReplayState {
                 self.last_error_key = Some(path.clone());
             }
             ReloadEvent::Reloaded { path, .. } => {
+                self.remove_active_error(path);
+            }
+            ReloadEvent::Skipped { path, reason } if reason == SKIP_REASON_DIGEST_UNCHANGED => {
                 self.remove_active_error(path);
             }
             ReloadEvent::Connected { .. }

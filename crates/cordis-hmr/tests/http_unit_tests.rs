@@ -477,3 +477,42 @@ fn client_js_implements_onerror_recovery_backoff_epoch_reload_and_per_plugin_err
     assert!(HMR_CLIENT_JS.contains("activeErrors = new Map()"));
     assert!(HMR_CLIENT_JS.contains("activeErrors.delete("));
 }
+
+#[test]
+fn client_js_skipped_listener_clears_active_error_and_reconciles_overlay_on_unchanged_digest() {
+    assert!(HMR_CLIENT_JS.contains("SKIP_REASON_DIGEST_UNCHANGED = \"artifact digest unchanged\""));
+
+    let skipped_start = HMR_CLIENT_JS
+        .find("source.addEventListener(\"skipped\"")
+        .expect("expected skipped EventSource listener");
+    let full_reload_start = HMR_CLIENT_JS
+        .find("source.addEventListener(\"full-reload\"")
+        .expect("expected full-reload EventSource listener");
+    assert!(skipped_start < full_reload_start);
+
+    let skipped_block = &HMR_CLIENT_JS[skipped_start..full_reload_start];
+    assert!(
+        skipped_block.contains("payload.event.reason === SKIP_REASON_DIGEST_UNCHANGED"),
+        "expected skipped listener to guard on SKIP_REASON_DIGEST_UNCHANGED"
+    );
+    assert!(
+        skipped_block.contains("typeof payload.event.path === \"string\""),
+        "expected skipped listener to guard on string path"
+    );
+    assert!(
+        skipped_block.contains("activeErrors.delete(payload.event.path)"),
+        "expected skipped listener to delete plugin path from activeErrors"
+    );
+    assert!(
+        skipped_block.contains("clearOverlay()"),
+        "expected skipped listener to clear overlay when no active errors remain"
+    );
+    assert!(
+        skipped_block.contains("showOverlay(activeErrors.values().next().value)"),
+        "expected skipped listener to show remaining active error when other errors remain"
+    );
+    assert!(
+        skipped_block.contains("dispatch(\"skipped\", payload.event, payload)"),
+        "expected skipped listener to continue dispatching skipped events"
+    );
+}
