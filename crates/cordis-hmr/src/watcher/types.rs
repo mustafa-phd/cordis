@@ -1,13 +1,10 @@
-use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use cordis_core::integrity::{Blake3Hash, IntegrityLedger, blake3_hash};
+use cordis_core::integrity::{Blake3Hash, IntegrityLedger};
 use cordis_core::{Component, Context, Inject};
 use cordis_fs::Watcher;
 use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmPluginObserver};
@@ -206,28 +203,12 @@ impl WasmHmr {
     }
 }
 
-static SERVER_EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 fn generate_server_epoch() -> Arc<str> {
-    let mut entropy = [0u8; 32];
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let seq = SERVER_EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-    for (idx, chunk) in entropy.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let mut hasher = RandomState::new().build_hasher();
-        idx.hash(&mut hasher);
-        nanos.hash(&mut hasher);
-        pid.hash(&mut hasher);
-        seq.hash(&mut hasher);
-        *chunk = hasher.finish().to_le_bytes();
-    }
-    let digest = blake3_hash(&entropy);
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG failed while generating HMR server epoch");
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(16);
-    for &b in &digest.as_bytes()[..8] {
+    for &b in &bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }

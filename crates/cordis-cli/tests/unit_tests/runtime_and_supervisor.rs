@@ -145,3 +145,70 @@ async fn private_socket_dir_and_listener_modes_and_cleanup() {
     assert!(!sock.exists());
     assert!(!dir.exists());
 }
+
+#[test]
+fn private_socket_dir_names_have_expected_format_uniqueness_and_entropy_distribution() {
+    use cordis_cli::supervisor::create_private_socket_dir;
+    use std::collections::HashSet;
+
+    const SAMPLES: usize = 64;
+    let mut guards = Vec::with_capacity(SAMPLES);
+    let mut paths = Vec::with_capacity(SAMPLES);
+    let mut suffixes = HashSet::with_capacity(SAMPLES);
+    let mut nibble_counts = [0usize; 16];
+    let mut ones = 0u32;
+
+    for _ in 0..SAMPLES {
+        let guard = create_private_socket_dir().expect("private socket dir");
+        let dir = guard.dir().to_path_buf();
+        assert!(dir.is_dir(), "expected created socket dir to exist");
+
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("UTF-8 socket dir name");
+        let suffix = name
+            .strip_prefix("cordis-")
+            .expect("socket dir must start with cordis-");
+        assert_eq!(suffix.len(), 16, "expected 16-char lowercase hex suffix");
+        for b in suffix.bytes() {
+            let nibble = match b {
+                b'0'..=b'9' => (b - b'0') as usize,
+                b'a'..=b'f' => (b - b'a' + 10) as usize,
+                other => {
+                    panic!("unexpected non-lowercase-hex byte in socket dir suffix: {other:#x}")
+                }
+            };
+            nibble_counts[nibble] += 1;
+            ones += (nibble as u8).count_ones();
+        }
+        assert!(
+            suffixes.insert(suffix.to_owned()),
+            "duplicate socket dir suffix generated"
+        );
+        paths.push(dir);
+        guards.push(guard);
+    }
+
+    assert_eq!(suffixes.len(), SAMPLES);
+    for (nibble, &count) in nibble_counts.iter().enumerate() {
+        assert!(
+            count > 0,
+            "expected all 16 hex digits to appear across {SAMPLES} socket dirs, missing {nibble:x}"
+        );
+    }
+    let total_bits = (SAMPLES * 8 * 8) as u32;
+    assert!(
+        (total_bits * 35 / 100..=total_bits * 65 / 100).contains(&ones),
+        "unexpected bit balance across {SAMPLES} socket dirs: {ones}/{total_bits} ones"
+    );
+
+    drop(guards);
+    for path in paths {
+        assert!(
+            !path.exists(),
+            "expected SocketGuard drop to remove {}",
+            path.display()
+        );
+    }
+}

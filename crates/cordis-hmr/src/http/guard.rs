@@ -1,9 +1,3 @@
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
-use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use ntex::web;
 
@@ -23,37 +17,12 @@ pub const MAX_COOKIE_HEADER_BYTES: usize = 4096;
 #[doc(hidden)]
 pub const MAX_COOKIE_PAIRS: usize = 64;
 
-static TOKEN_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
-
 #[doc(hidden)]
 pub fn generate_ephemeral_token() -> String {
     let mut bytes = [0u8; 32];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .is_ok()
-    {
-        return encode_hex_32(&bytes);
-    }
-
-    // Fallback for platforms without `/dev/urandom`: combine 8 independent OS-seeded
-    // `RandomState` hashers with timestamp, PID, and a monotonic counter, then whiten via BLAKE3.
-    let mut entropy = [0u8; 64];
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let seq = TOKEN_FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
-    for (idx, chunk) in entropy.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let mut hasher = RandomState::new().build_hasher();
-        idx.hash(&mut hasher);
-        nanos.hash(&mut hasher);
-        pid.hash(&mut hasher);
-        seq.hash(&mut hasher);
-        *chunk = hasher.finish().to_le_bytes();
-    }
-    let digest = blake3_hash(&entropy);
-    encode_hex_32(digest.as_bytes())
+    getrandom::fill(&mut bytes)
+        .expect("OS CSPRNG failed while generating ephemeral HMR bearer token");
+    encode_hex_32(&bytes)
 }
 
 fn encode_hex_32(bytes: &[u8; 32]) -> String {
