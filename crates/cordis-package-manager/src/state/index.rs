@@ -246,9 +246,9 @@ impl PackageIndex {
         }
     }
 
-    /// Build a deterministic, cycle-safe forward dependency tree in O(V + E) time.
+    /// Build a deterministic, cycle-safe forward dependency tree in O(V + E) time when unbounded.
     ///
-    /// Tracks `on_stack` for O(1) cycle detection (`cycle: true`) and `expanded` for
+    /// Tracks `on_stack` for O(1) cycle detection (`cycle: true`) and `min_expanded_depth` for
     /// Cargo-style `(*)` subtree deduplication (`deduped: true`). When `options.max_depth`
     /// is `Some(0)`, returns root nodes with empty `children`. When `options.root_package`
     /// is specified and not found, returns an empty [`TreeReport`].
@@ -265,7 +265,7 @@ impl PackageIndex {
 
         let node_count = self.packages.len();
         let mut on_stack = vec![false; node_count];
-        let mut expanded = vec![false; node_count];
+        let mut min_expanded_depth = vec![usize::MAX; node_count];
         let mut roots = Vec::with_capacity(root_ids.len());
 
         for id in root_ids {
@@ -274,7 +274,7 @@ impl PackageIndex {
                 0,
                 options.max_depth,
                 &mut on_stack,
-                &mut expanded,
+                &mut min_expanded_depth,
             ));
         }
 
@@ -307,7 +307,7 @@ impl PackageIndex {
         depth: usize,
         max_depth: Option<usize>,
         on_stack: &mut [bool],
-        expanded: &mut [bool],
+        min_expanded_depth: &mut [usize],
     ) -> TreeNode {
         let pkg = &self.packages[id];
         if on_stack[id] {
@@ -334,7 +334,7 @@ impl PackageIndex {
             };
         }
 
-        if expanded[id] {
+        if min_expanded_depth[id] <= depth {
             return TreeNode {
                 name: pkg.name.clone(),
                 version: pkg.version.clone(),
@@ -349,10 +349,20 @@ impl PackageIndex {
         let deps = &self.dependencies[id];
         let mut children = Vec::with_capacity(deps.len());
         for &child_id in deps {
-            children.push(self.build_tree_node(child_id, depth + 1, max_depth, on_stack, expanded));
+            children.push(self.build_tree_node(
+                child_id,
+                depth + 1,
+                max_depth,
+                on_stack,
+                min_expanded_depth,
+            ));
         }
         on_stack[id] = false;
-        expanded[id] = true;
+        min_expanded_depth[id] = if max_depth.is_none() {
+            0
+        } else {
+            min_expanded_depth[id].min(depth)
+        };
 
         TreeNode {
             name: pkg.name.clone(),
