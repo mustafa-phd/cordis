@@ -11,21 +11,18 @@ use cordis_http::{Http, HttpConfig};
 use cordis_logger::Logger;
 #[cfg(feature = "timer")]
 use cordis_timer::CancellationScope;
-#[cfg(feature = "http")]
-use cordis_wasm_host::{
-    HttpRpcRequest, HttpRpcResponse, SERVICE_HTTP, WasmHttpPolicy, WasmRpcService, decode_postcard,
-    encode_postcard, http_client_rpc_service_with_policy,
-};
 use cordis_wasm_host::{
     LogRpcLevel, SERVICE_ENV, SERVICE_LOGGER, ServerRouteRegistry, env_rpc_service,
     env_rpc_service_process, logger_rpc_service_with_sink,
+};
+#[cfg(feature = "http")]
+use cordis_wasm_host::{
+    SERVICE_HTTP, WasmHttpPolicy, WasmRpcService, http_client_rpc_service_with_policy,
 };
 #[cfg(feature = "server")]
 use cordis_wasm_host::{SERVICE_SERVER, server_rpc_service};
 #[cfg(feature = "timer")]
 use cordis_wasm_host::{SERVICE_TIMER, timer_rpc_service};
-#[cfg(feature = "http")]
-use futures_util::StreamExt;
 
 /// Named service key under which [`WasmHttpBridge`] is provided when `@cordisjs/server` starts.
 pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
@@ -148,135 +145,10 @@ pub(super) fn build_cli_http_rpc_service(
     http: Arc<Http>,
     allow_loopback_http: bool,
 ) -> WasmRpcService {
-    if !allow_loopback_http {
-        return http_client_rpc_service_with_policy(http, WasmHttpPolicy::default());
-    }
-
-    let policy = Arc::new(WasmHttpPolicy::default().with_allow_loopback(true));
-    WasmRpcService::new_with_context(SERVICE_HTTP, move |caller, method, payload| {
-        if method != "request" {
-            let err = format!("unknown method \"{method}\" on service \"{SERVICE_HTTP}\"");
-            return Box::pin(async move { Err(err) });
-        }
-        let http = Arc::clone(&http);
-        let policy = Arc::clone(&policy);
-        let caller = caller.clone();
-        let max_payload_bytes = caller.max_payload_bytes();
-        Box::pin(async move {
-            let req: HttpRpcRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
-            if req.url.trim().is_empty() {
-                return Err("http request url must be non-empty".to_owned());
-            }
-
-            let mut current_url = req.url;
-            let mut current_method = if req.method.trim().is_empty() {
-                "GET".to_owned()
-            } else {
-                req.method.to_ascii_uppercase()
-            };
-            let mut current_headers = req.headers;
-            let mut current_body = cordis_http::Bytes::from(req.body);
-            let timeout_ms = req.timeout_ms;
-
-            for hop in 0..=policy.max_redirects {
-                let (validated_url, pinned_addrs) = policy
-                    .validate_and_resolve_url(&current_url, &caller)
-                    .await?;
-                let all_loopback = !pinned_addrs.is_empty()
-                    && pinned_addrs.iter().all(|addr| addr.ip().is_loopback());
-
-                let mut cfg = cordis_http::RequestConfig::new();
-                cfg.method = Some(current_method.clone());
-                cfg.redirect = cordis_http::RedirectMode::Manual;
-                cfg.pinned_addrs = Some(pinned_addrs);
-                cfg.block_private_ips = !all_loopback;
-                for (name, value) in &current_headers {
-                    cfg.config.headers.push_append(name.clone(), value.clone());
-                }
-                if let Some(ms) = timeout_ms {
-                    cfg.config.timeout = Some(ms);
-                }
-                if !current_body.is_empty() {
-                    cfg.body = cordis_http::RequestBody::bytes(current_body.clone());
-                }
-
-                let response = http
-                    .request(validated_url.as_str(), cfg)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                let status = response.status;
-
-                let location = if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    response
-                        .headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                        .map(|(_, v)| v.to_owned())
-                } else {
-                    None
-                };
-
-                if let Some(loc) = location {
-                    response.body.cancel();
-                    if hop >= policy.max_redirects {
-                        return Err(format!(
-                            "http redirect limit exceeded: max {} redirects allowed",
-                            policy.max_redirects
-                        ));
-                    }
-                    let next_url = validated_url
-                        .join(&loc)
-                        .map_err(|err| format!("invalid redirect location \"{loc}\": {err}"))?;
-                    if next_url.origin() != validated_url.origin() {
-                        current_headers.retain(|(k, _)| {
-                            !k.eq_ignore_ascii_case("authorization")
-                                && !k.eq_ignore_ascii_case("cookie")
-                                && !k.eq_ignore_ascii_case("proxy-authorization")
-                        });
-                    }
-                    if status == 303
-                        || ((status == 301 || status == 302) && current_method == "POST")
-                    {
-                        current_method = "GET".to_owned();
-                        current_body = cordis_http::Bytes::new();
-                    }
-                    current_url = next_url.into();
-                    continue;
-                }
-
-                let headers: Vec<(String, String)> = response
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                    .collect();
-
-                let mut body = Vec::new();
-                let mut stream = response.stream();
-                while let Some(chunk) = stream.next().await {
-                    let bytes = chunk.map_err(|err| err.to_string())?;
-                    if body.len().saturating_add(bytes.len()) > max_payload_bytes {
-                        response.body.cancel();
-                        return Err(format!(
-                            "http response body exceeds max_payload_bytes ({max_payload_bytes})"
-                        ));
-                    }
-                    body.extend_from_slice(&bytes);
-                }
-
-                let rpc_resp = HttpRpcResponse {
-                    status,
-                    headers,
-                    body,
-                };
-                return encode_postcard(&rpc_resp).map_err(|err| err.to_string());
-            }
-
-            Err(format!(
-                "http redirect limit exceeded: max {} redirects allowed",
-                policy.max_redirects
-            ))
-        })
-    })
+    http_client_rpc_service_with_policy(
+        http,
+        WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http),
+    )
 }
 
 /// Lifecycle guard owning host resources created for WASM RPC bridges (e.g. timer cancellation scope).
