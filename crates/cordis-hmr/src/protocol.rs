@@ -141,7 +141,7 @@ impl Default for HmrConfig {
             debounce: DEFAULT_DEBOUNCE,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             replay_buffer_capacity: DEFAULT_REPLAY_BUFFER_CAPACITY,
-            watch_patterns: vec!["**/*.wasm".to_owned()],
+            watch_patterns: vec!["**/*.wasm".to_owned(), "**/*.wasm.sig".to_owned()],
         }
     }
 }

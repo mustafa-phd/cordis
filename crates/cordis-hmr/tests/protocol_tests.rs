@@ -2,10 +2,11 @@ use std::path::Path;
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_hmr::protocol::{
-    HmrError, HmrEventEnvelope, HmrReloadRequest, HmrStatusResponse, MAX_CUSTOM_EVENT_NAME_LEN,
-    MAX_CUSTOM_EVENT_PAYLOAD_BYTES, ReloadError, ReloadErrorPhase, ReloadEvent, decode_postcard,
-    decode_postcard_frame, encode_postcard, encode_postcard_frame, is_forbidden_native_extension,
-    is_valid_custom_event_name, is_wasm_path, validate_custom_event, validate_wasm_path,
+    HmrConfig, HmrError, HmrEventEnvelope, HmrReloadRequest, HmrStatusResponse,
+    MAX_CUSTOM_EVENT_NAME_LEN, MAX_CUSTOM_EVENT_PAYLOAD_BYTES, ReloadError, ReloadErrorPhase,
+    ReloadEvent, decode_postcard, decode_postcard_frame, encode_postcard, encode_postcard_frame,
+    is_forbidden_native_extension, is_valid_custom_event_name, is_wasm_path, validate_custom_event,
+    validate_wasm_path,
 };
 
 #[test]
@@ -168,4 +169,19 @@ fn validates_custom_event_names_and_payload_bounds_without_regex() {
         Err(HmrError::CustomEventPayloadTooLarge { size, max })
             if size == MAX_CUSTOM_EVENT_PAYLOAD_BYTES + 1 && max == MAX_CUSTOM_EVENT_PAYLOAD_BYTES
     ));
+}
+
+#[test]
+fn default_hmr_config_watches_wasm_and_sig_sidecars() {
+    let config = HmrConfig::default();
+    assert!(
+        config.watch_patterns.iter().any(|p| p == "**/*.wasm"),
+        "expected default watch_patterns to include **/*.wasm, got: {:?}",
+        config.watch_patterns
+    );
+    assert!(
+        config.watch_patterns.iter().any(|p| p == "**/*.wasm.sig"),
+        "expected default watch_patterns to include **/*.wasm.sig, got: {:?}",
+        config.watch_patterns
+    );
 }
