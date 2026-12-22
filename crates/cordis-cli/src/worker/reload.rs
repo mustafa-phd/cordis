@@ -7,6 +7,7 @@ use cordis_core::{Component, Context, FiberSnapshot};
 use cordis_fs::{PathInput, WatchOptions};
 #[cfg(feature = "hmr")]
 use cordis_hmr::{ReloadEvent, WasmHmr};
+use cordis_include::Include;
 use cordis_logger::Logger;
 use cordis_wasm_host::{
     WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSignatureEnvelope,
@@ -16,7 +17,8 @@ use url::Url;
 
 use super::helpers::boot_concurrency;
 use super::runtime::{
-    DirWatchEntry, NativeRuntime, WATCH_DEBOUNCE, WasmReloadOutcome, WasmReloadSuccess,
+    ConfigReloadError, ConfigReloadOutcome, DirWatchEntry, NativeRuntime,
+    ResolvedDeclarativePlugin, WATCH_DEBOUNCE, WasmReloadOutcome, WasmReloadSuccess,
     WatchedWasmPlugin,
 };
 
@@ -24,25 +26,47 @@ impl NativeRuntime {
     /// Drives one watch event (either a config file edit or a `.wasm` hot-reload completion).
     ///
     /// Resolves only when a watch event is available; pends forever when watching is disabled.
-    /// Cancel-safe across `tokio::select!` polls: pending pre-canonicalized reload paths are
-    /// stored in a `BTreeSet` with an explicit debounce deadline, and active reloads execute
-    /// concurrently (bounded by `boot_concurrency()`) inside `self.in_flight_reloads`.
+    /// Cancel-safe across `tokio::select!` polls: pending pre-canonicalized `.wasm` reload paths
+    /// and config reload notifications are stored with explicit debounce deadlines, and active
+    /// reloads execute in background tasks (`self.in_flight_reloads` and
+    /// `self.in_flight_config_reload`).
     pub async fn next_watch_event(&mut self, logger: &Logger) {
+        let now = tokio::time::Instant::now();
         if self
             .wasm_reload_deadline
-            .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+            .is_some_and(|deadline| deadline <= now)
         {
             self.wasm_reload_deadline = None;
             self.launch_ready_wasm_reloads();
+        }
+        if self.in_flight_config_reload.is_none()
+            && self
+                .config_reload_deadline
+                .is_some_and(|deadline| deadline <= now)
+        {
+            self.config_reload_deadline = None;
+            self.launch_config_reload();
         }
 
         loop {
             let has_config = self.config_change_rx.is_some();
             let has_wasm = self.wasm_change_rx.is_some();
-            let deadline = self.wasm_reload_deadline;
-            let has_in_flight = !self.in_flight_reloads.is_empty();
+            let wasm_deadline = self.wasm_reload_deadline;
+            let has_in_flight_wasm = !self.in_flight_reloads.is_empty();
+            let has_in_flight_config = self.in_flight_config_reload.is_some();
+            let config_deadline = if has_in_flight_config {
+                None
+            } else {
+                self.config_reload_deadline
+            };
 
-            if !has_config && !has_wasm && deadline.is_none() && !has_in_flight {
+            if !has_config
+                && !has_wasm
+                && wasm_deadline.is_none()
+                && !has_in_flight_wasm
+                && config_deadline.is_none()
+                && !has_in_flight_config
+            {
                 std::future::pending::<()>().await;
             }
 
@@ -54,10 +78,11 @@ impl NativeRuntime {
                     }
                 }, if has_config => {
                     if maybe_cfg.is_some() {
-                        self.handle_config_change(logger).await;
-                        return;
+                        self.config_reload_deadline =
+                            Some(tokio::time::Instant::now() + WATCH_DEBOUNCE);
+                    } else {
+                        self.config_change_rx = None;
                     }
-                    self.config_change_rx = None;
                 }
                 maybe_wasm = async {
                     match self.wasm_change_rx.as_mut() {
@@ -79,21 +104,103 @@ impl NativeRuntime {
                     }
                 }
                 () = async {
-                    if let Some(d) = deadline {
+                    if let Some(d) = wasm_deadline {
                         tokio::time::sleep_until(d).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
-                }, if deadline.is_some() => {
+                }, if wasm_deadline.is_some() => {
                     self.wasm_reload_deadline = None;
                     self.launch_ready_wasm_reloads();
                 }
-                maybe_joined = self.in_flight_reloads.join_next_with_id(), if has_in_flight => {
+                () = async {
+                    if let Some(d) = config_deadline {
+                        tokio::time::sleep_until(d).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if config_deadline.is_some() => {
+                    self.config_reload_deadline = None;
+                    self.launch_config_reload();
+                }
+                join_res = async {
+                    match self.in_flight_config_reload.as_mut() {
+                        Some(handle) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                }, if has_in_flight_config => {
+                    self.in_flight_config_reload = None;
+                    self.finish_config_reload(join_res, logger);
+                    return;
+                }
+                maybe_joined = self.in_flight_reloads.join_next_with_id(), if has_in_flight_wasm => {
                     if let Some(join_res) = maybe_joined {
                         self.finish_wasm_reload(join_res, logger);
                         return;
                     }
                 }
+            }
+        }
+    }
+
+    fn launch_config_reload(&mut self) {
+        if self.in_flight_config_reload.is_some() {
+            return;
+        }
+        let include = self.include.clone();
+        let known_paths: HashSet<PathBuf> =
+            self.synced_include_components.keys().cloned().collect();
+        self.in_flight_config_reload = Some(tokio::spawn(async move {
+            execute_config_reload(include, known_paths).await
+        }));
+    }
+
+    fn finish_config_reload(
+        &mut self,
+        join_res: Result<ConfigReloadOutcome, tokio::task::JoinError>,
+        logger: &Logger,
+    ) -> bool {
+        match join_res {
+            Ok(outcome) => self.apply_config_reload_outcome(outcome, logger),
+            Err(join_err) => {
+                if !join_err.is_cancelled() {
+                    logger.warn(vec![
+                        format!(
+                            "config reload task panicked for {}: {join_err}",
+                            self.include.url()
+                        )
+                        .into(),
+                    ]);
+                }
+                false
+            }
+        }
+    }
+
+    fn apply_config_reload_outcome(
+        &mut self,
+        outcome: ConfigReloadOutcome,
+        logger: &Logger,
+    ) -> bool {
+        match outcome.result {
+            Ok(resolved) => {
+                logger.info(vec![
+                    format!("reloaded config {}", self.include.url()).into(),
+                ]);
+                self.apply_declarative_wasm_watches(resolved, logger);
+                true
+            }
+            Err(ConfigReloadError::Reload(err)) => {
+                logger.warn(vec![
+                    format!("config reload failed for {}: {err}", self.include.url()).into(),
+                ]);
+                false
+            }
+            Err(ConfigReloadError::Settle(err)) => {
+                logger.warn(vec![
+                    format!("config settle failed for {}: {err}", self.include.url()).into(),
+                ]);
+                false
             }
         }
     }
@@ -346,53 +453,21 @@ impl NativeRuntime {
     /// Manually refreshes the active configuration (`Include::refresh` / `Include::flush`),
     /// settles fibers, and synchronizes declarative `.wasm` plugin watches.
     ///
+    /// Serializes against any active watch-triggered config reload and clears any stale pending
+    /// debounce deadline before running the manual reload.
+    ///
     /// Returns `true` when the reload and settle succeeded, or `false` if an error was logged.
     pub async fn reload_config(&mut self, logger: &Logger) -> bool {
-        let flush_res = if self.include.has_pending_read() {
-            self.include.flush().await
-        } else {
-            self.include.refresh().await
-        };
-        if let Err(err) = flush_res {
-            logger.warn(vec![
-                format!("config reload failed for {}: {err}", self.include.url()).into(),
-            ]);
-            return false;
+        if let Some(handle) = self.in_flight_config_reload.take() {
+            let join_res = handle.await;
+            self.finish_config_reload(join_res, logger);
         }
-        if let Err(err) = self.include.settle().await {
-            logger.warn(vec![
-                format!("config settle failed for {}: {err}", self.include.url()).into(),
-            ]);
-            return false;
-        }
+        self.config_reload_deadline = None;
 
-        logger.info(vec![
-            format!("reloaded config {}", self.include.url()).into(),
-        ]);
-        self.sync_declarative_wasm_watches(logger).await;
-        true
-    }
-
-    /// Coalesces rapid config file notifications, drives `Include::flush` + `Include::settle`,
-    /// and watches any newly declared `.wasm` plugins.
-    async fn handle_config_change(&mut self, logger: &Logger) {
-        if let Some(rx) = self.config_change_rx.as_mut() {
-            let timer = tokio::time::sleep(WATCH_DEBOUNCE);
-            tokio::pin!(timer);
-            loop {
-                tokio::select! {
-                    maybe_evt = rx.recv() => {
-                        if maybe_evt.is_none() {
-                            break;
-                        }
-                        timer.as_mut().reset(tokio::time::Instant::now() + WATCH_DEBOUNCE);
-                    }
-                    () = &mut timer => break,
-                }
-            }
-        }
-
-        self.reload_config(logger).await;
+        let known_paths: HashSet<PathBuf> =
+            self.synced_include_components.keys().cloned().collect();
+        let outcome = execute_config_reload(self.include.clone(), known_paths).await;
+        self.apply_config_reload_outcome(outcome, logger)
     }
 
     pub(super) fn register_preloaded_wasm_watches(&mut self, logger: &Logger) {
@@ -419,30 +494,22 @@ impl NativeRuntime {
     }
 
     pub(super) async fn sync_declarative_wasm_watches(&mut self, logger: &Logger) {
-        let active = self.include.wasm_plugins().all();
-        let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(active.len());
+        let known_paths: HashSet<PathBuf> =
+            self.synced_include_components.keys().cloned().collect();
+        let resolved = resolve_declarative_wasm_plugins(&self.include, &known_paths).await;
+        self.apply_declarative_wasm_watches(resolved, logger);
+    }
 
-        for plugin in active {
+    fn apply_declarative_wasm_watches(
+        &mut self,
+        resolved: Vec<ResolvedDeclarativePlugin>,
+        logger: &Logger,
+    ) {
+        let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(resolved.len());
+
+        for plugin in resolved {
             let comp_id = plugin.component.id();
-            if let Some(&prev_id) = self.synced_include_components.get(&plugin.path) {
-                let canonical = plugin.path;
-                active_paths.insert(canonical.clone());
-                if prev_id != comp_id {
-                    self.watch_wasm_plugin(
-                        &canonical,
-                        plugin.component,
-                        plugin.manifest,
-                        plugin.observer,
-                        logger,
-                    );
-                    self.synced_include_components.insert(canonical, comp_id);
-                }
-                continue;
-            }
-
-            let canonical = tokio::fs::canonicalize(&plugin.path)
-                .await
-                .unwrap_or_else(|_| plugin.path.clone());
+            let canonical = plugin.canonical_path;
             active_paths.insert(canonical.clone());
             let needs_update = self
                 .synced_include_components
@@ -621,6 +688,55 @@ impl NativeRuntime {
         if should_dispose && let Some(mut entry) = self.dir_watchers.remove(parent_dir) {
             entry.dispose();
         }
+    }
+}
+
+async fn resolve_declarative_wasm_plugins(
+    include: &Include,
+    known_paths: &HashSet<PathBuf>,
+) -> Vec<ResolvedDeclarativePlugin> {
+    let active = include.wasm_plugins().all();
+    let mut resolved = Vec::with_capacity(active.len());
+    for plugin in active {
+        let canonical_path = if known_paths.contains(&plugin.path) {
+            plugin.path
+        } else {
+            tokio::fs::canonicalize(&plugin.path)
+                .await
+                .unwrap_or_else(|_| plugin.path.clone())
+        };
+        resolved.push(ResolvedDeclarativePlugin {
+            canonical_path,
+            component: plugin.component,
+            manifest: plugin.manifest,
+            observer: plugin.observer,
+        });
+    }
+    resolved
+}
+
+async fn execute_config_reload(
+    include: Include,
+    known_paths: HashSet<PathBuf>,
+) -> ConfigReloadOutcome {
+    let flush_res = if include.has_pending_read() {
+        include.flush().await
+    } else {
+        include.refresh().await
+    };
+    if let Err(err) = flush_res {
+        return ConfigReloadOutcome {
+            result: Err(ConfigReloadError::Reload(err.to_string())),
+        };
+    }
+    if let Err(err) = include.settle().await {
+        return ConfigReloadOutcome {
+            result: Err(ConfigReloadError::Settle(err.to_string())),
+        };
+    }
+    let resolved = resolve_declarative_wasm_plugins(&include, &known_paths).await;
+    ConfigReloadOutcome {
+        result: Ok(resolved),
     }
 }
 

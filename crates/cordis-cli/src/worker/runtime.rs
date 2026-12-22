@@ -97,6 +97,22 @@ pub(super) struct WasmReloadOutcome {
     pub(super) result: Result<WasmReloadSuccess, String>,
 }
 
+pub(super) enum ConfigReloadError {
+    Reload(String),
+    Settle(String),
+}
+
+pub(super) struct ResolvedDeclarativePlugin {
+    pub(super) canonical_path: PathBuf,
+    pub(super) component: Component,
+    pub(super) manifest: Arc<WasmPluginManifest>,
+    pub(super) observer: WasmPluginObserver,
+}
+
+pub(super) struct ConfigReloadOutcome {
+    pub(super) result: Result<Vec<ResolvedDeclarativePlugin>, ConfigReloadError>,
+}
+
 /// Live native Rust Cordis runtime shared by both `run_in_process` and `run_supervised_worker`.
 pub struct NativeRuntime {
     pub(super) ctx: Context,
@@ -120,6 +136,8 @@ pub struct NativeRuntime {
     pub(super) config_watcher: Option<Arc<Watcher>>,
     pub(super) config_watch_unsub: Option<Box<dyn FnOnce() + Send>>,
     pub(super) config_change_rx: Option<mpsc::UnboundedReceiver<()>>,
+    pub(super) config_reload_deadline: Option<tokio::time::Instant>,
+    pub(super) in_flight_config_reload: Option<tokio::task::JoinHandle<ConfigReloadOutcome>>,
     pub(super) synced_include_components: HashMap<PathBuf, u64>,
     #[cfg(feature = "hmr")]
     pub(super) hmr: Arc<Mutex<Option<WasmHmr>>>,
@@ -487,6 +505,8 @@ impl NativeRuntime {
             config_watcher: None,
             config_watch_unsub: None,
             config_change_rx: None,
+            config_reload_deadline: None,
+            in_flight_config_reload: None,
             synced_include_components: HashMap::new(),
             #[cfg(feature = "hmr")]
             hmr: Arc::new(Mutex::new(None)),
@@ -677,6 +697,11 @@ impl NativeRuntime {
             watcher.dispose();
         }
         self.config_change_rx = None;
+        self.config_reload_deadline = None;
+        if let Some(handle) = self.in_flight_config_reload.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
         self.wasm_change_rx = None;
         for (_, mut entry) in self.dir_watchers.drain() {
             entry.dispose();
