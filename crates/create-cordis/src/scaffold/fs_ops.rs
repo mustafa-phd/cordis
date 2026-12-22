@@ -77,6 +77,16 @@ pub fn prepare_dir(
     project: &str,
     target_state: &TargetState,
 ) -> Result<(), String> {
+    prepare_dir_for_scaffold(root_dir, cwd, project, target_state, false)
+}
+
+pub(super) fn prepare_dir_for_scaffold(
+    root_dir: &Path,
+    cwd: &Path,
+    project: &str,
+    target_state: &TargetState,
+    ignore_existing: bool,
+) -> Result<(), String> {
     match target_state {
         TargetState::NotFound => {
             std::fs::create_dir_all(root_dir)
@@ -84,6 +94,9 @@ pub fn prepare_dir(
         }
         TargetState::EmptyDir => {}
         TargetState::NonEmptyDir => {
+            if ignore_existing {
+                return Ok(());
+            }
             ensure_safe_overwrite_target(root_dir, cwd, project)?;
             for entry_res in std::fs::read_dir(root_dir)
                 .map_err(|e| format!("failed to read target directory \"{project}\": {e}"))?
@@ -107,6 +120,11 @@ pub fn prepare_dir(
             }
         }
         TargetState::File => {
+            if ignore_existing {
+                return Err(format!(
+                    "target \"{project}\" is not a directory. Cannot use --ignore-existing on a file; pass --forced to overwrite."
+                ));
+            }
             std::fs::remove_file(root_dir)
                 .map_err(|e| format!("failed to remove \"{project}\": {e}"))?;
             std::fs::create_dir_all(root_dir)
@@ -167,6 +185,15 @@ pub fn write_template_files(
     project: &str,
     tpl: BuiltinTemplate,
 ) -> Result<(), String> {
+    write_template_files_for_scaffold(root_dir, project, tpl, false)
+}
+
+pub(super) fn write_template_files_for_scaffold(
+    root_dir: &Path,
+    project: &str,
+    tpl: BuiltinTemplate,
+    ignore_existing: bool,
+) -> Result<(), String> {
     let cargo_name = to_valid_cargo_name(project);
     let crate_ident = cargo_name.replace('-', "_");
     let mut created_files = Vec::new();
@@ -180,13 +207,27 @@ pub fn write_template_files(
                 create_dir_all_checked(root_dir, parent, &mut created_dirs)?;
             }
             match std::fs::symlink_metadata(&target) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(format!(
-                        "refusing to overwrite symlink at \"{}\"",
-                        target.display()
-                    ));
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to overwrite symlink at \"{}\"",
+                            target.display()
+                        ));
+                    }
+                    if ignore_existing {
+                        if meta.is_file() {
+                            continue;
+                        }
+                        return Err(format!(
+                            "expected file at \"{}\" but found non-file",
+                            target.display()
+                        ));
+                    }
                 }
-                Ok(_) | Err(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("failed to inspect \"{}\": {err}", target.display()));
+                }
             }
             let rendered = render_template_contents(file.contents, &cargo_name, &crate_ident);
             std::fs::write(&target, rendered).map_err(|e| e.to_string())?;
@@ -205,9 +246,10 @@ pub(super) fn scaffold_builtin_template(
     root_dir: &Path,
     project: &str,
     tpl: BuiltinTemplate,
+    ignore_existing: bool,
 ) -> Result<(), String> {
     println!("  Scaffolding {} project in {project} ...", tpl.name());
-    write_template_files(root_dir, project, tpl)?;
+    write_template_files_for_scaffold(root_dir, project, tpl, ignore_existing)?;
     println!("  Done.\n");
     Ok(())
 }
