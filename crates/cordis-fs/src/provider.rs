@@ -57,6 +57,54 @@ pub async fn collect_stream(mut stream: ByteStream) -> FsResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Collect all chunks from a [`ByteStream`] into a single `Vec<u8>`, rejecting payloads
+/// larger than `max_bytes` and using fallible allocation.
+pub async fn collect_stream_bounded(
+    mut stream: ByteStream,
+    max_bytes: usize,
+    url: Option<&Url>,
+) -> FsResult<Vec<u8>> {
+    let mut chunks = Vec::new();
+    let mut total = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        if bytes.is_empty() {
+            continue;
+        }
+        let next_total = total.checked_add(bytes.len()).ok_or_else(|| {
+            FsError::new(
+                FsErrorCode::Unknown,
+                url.cloned(),
+                format!("payload size exceeds max_file_bytes limit of {max_bytes}"),
+            )
+        })?;
+        if next_total > max_bytes {
+            return Err(FsError::new(
+                FsErrorCode::Unknown,
+                url.cloned(),
+                format!("payload size {next_total} exceeds max_file_bytes limit of {max_bytes}"),
+            ));
+        }
+        total = next_total;
+        chunks.push(bytes);
+    }
+    if chunks.len() == 1 {
+        return Ok(chunks.pop().unwrap_or_default());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|err| {
+        FsError::new(
+            FsErrorCode::Unknown,
+            url.cloned(),
+            format!("failed to allocate {total} bytes for stream buffer: {err}"),
+        )
+    })?;
+    for chunk in chunks {
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// The result of [`FsProvider::read`].
 pub struct ReadResult {
     /// Content stream (or range of content selected by options).
