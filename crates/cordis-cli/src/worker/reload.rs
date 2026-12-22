@@ -88,7 +88,7 @@ impl NativeRuntime {
                     self.wasm_reload_deadline = None;
                     self.launch_ready_wasm_reloads();
                 }
-                maybe_joined = self.in_flight_reloads.join_next(), if has_in_flight => {
+                maybe_joined = self.in_flight_reloads.join_next_with_id(), if has_in_flight => {
                     if let Some(join_res) = maybe_joined {
                         self.finish_wasm_reload(join_res, logger);
                         return;
@@ -123,16 +123,25 @@ impl NativeRuntime {
             #[cfg(feature = "hmr")]
             let attached_hmr = self.attached_hmr();
             self.in_flight_paths.insert(path.clone());
-            self.in_flight_reloads.spawn(async move {
+            let task_path = path.clone();
+            let handle = self.in_flight_reloads.spawn(async move {
                 #[cfg(feature = "hmr")]
                 if let Some(hmr) = attached_hmr {
-                    let result = execute_wasm_reload_via_hmr(&hmr, &path, &old_component).await;
-                    return WasmReloadOutcome { path, result };
+                    let result =
+                        execute_wasm_reload_via_hmr(&hmr, &task_path, &old_component).await;
+                    return WasmReloadOutcome {
+                        path: task_path,
+                        result,
+                    };
                 }
                 let result =
-                    execute_wasm_reload(&ctx, &loader, &path, &old_component, &manifest).await;
-                WasmReloadOutcome { path, result }
+                    execute_wasm_reload(&ctx, &loader, &task_path, &old_component, &manifest).await;
+                WasmReloadOutcome {
+                    path: task_path,
+                    result,
+                }
             });
+            self.in_flight_task_paths.insert(handle.id(), path);
         }
 
         for path in deferred {
@@ -142,11 +151,12 @@ impl NativeRuntime {
 
     fn finish_wasm_reload(
         &mut self,
-        join_res: Result<WasmReloadOutcome, tokio::task::JoinError>,
+        join_res: Result<(tokio::task::Id, WasmReloadOutcome), tokio::task::JoinError>,
         logger: &Logger,
     ) {
         match join_res {
-            Ok(outcome) => {
+            Ok((task_id, outcome)) => {
+                self.in_flight_task_paths.remove(&task_id);
                 self.in_flight_paths.remove(&outcome.path);
                 match outcome.result {
                     Ok(success) => {
@@ -182,13 +192,87 @@ impl NativeRuntime {
                 }
             }
             Err(join_err) => {
+                let path = self.in_flight_task_paths.remove(&join_err.id());
+                if let Some(ref path) = path {
+                    self.in_flight_paths.remove(path);
+                }
                 if !join_err.is_cancelled() {
-                    logger.warn(vec![
-                        format!("wasm hot-reload task panicked: {join_err}").into(),
-                    ]);
+                    match &path {
+                        Some(path) => logger.warn(vec![
+                            format!(
+                                "wasm hot-reload task panicked for {}: {join_err}",
+                                path.display()
+                            )
+                            .into(),
+                        ]),
+                        None => logger.warn(vec![
+                            format!("wasm hot-reload task panicked: {join_err}").into(),
+                        ]),
+                    }
+                }
+                let path_pending = path
+                    .as_ref()
+                    .is_some_and(|p| self.pending_wasm_reloads.contains(p));
+                if self.wasm_reload_deadline.is_none() || path_pending {
+                    self.launch_ready_wasm_reloads();
                 }
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn reload_concurrency_limit() -> usize {
+        boot_concurrency()
+    }
+
+    #[doc(hidden)]
+    pub fn in_flight_reload_count(&self) -> usize {
+        self.in_flight_paths.len()
+    }
+
+    #[doc(hidden)]
+    pub fn in_flight_task_path_count(&self) -> usize {
+        self.in_flight_task_paths.len()
+    }
+
+    #[doc(hidden)]
+    pub fn is_wasm_reload_in_flight(&self, path: &Path) -> bool {
+        self.resolve_watched_key(path)
+            .is_some_and(|key| self.in_flight_paths.contains(&key))
+    }
+
+    #[doc(hidden)]
+    pub fn queue_pending_wasm_reload(&mut self, path: &Path) -> bool {
+        let Some(canonical) = self.resolve_watched_key(path) else {
+            return false;
+        };
+        self.pending_wasm_reloads.insert(canonical);
+        true
+    }
+
+    #[doc(hidden)]
+    pub fn spawn_test_wasm_reload_task<F>(
+        &mut self,
+        path: &Path,
+        task: F,
+    ) -> tokio::task::AbortHandle
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let key = self
+            .resolve_watched_key(path)
+            .unwrap_or_else(|| path.to_path_buf());
+        self.in_flight_paths.insert(key.clone());
+        let task_path = key.clone();
+        let handle = self.in_flight_reloads.spawn(async move {
+            task.await;
+            WasmReloadOutcome {
+                path: task_path,
+                result: Err("test reload task exited".to_owned()),
+            }
+        });
+        self.in_flight_task_paths.insert(handle.id(), key);
+        handle
     }
 
     /// Hot-reloads a watched `.wasm` plugin in place while preserving its stored

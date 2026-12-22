@@ -323,3 +323,315 @@ async fn unchanged_config_reload_preserves_declarative_wasm_watches() {
 
     runtime.shutdown(None).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicked_wasm_reload_task_clears_in_flight_maps_and_dispatches_deferred_reload() {
+    let ws = TempWorkspace::new("panic-reload-cleanup");
+    let plugins_dir = ws.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let plugin_a = plugins_dir.join("alpha.wasm");
+    std::fs::write(
+        &plugin_a,
+        build_static_wasm(
+            &encode_postcard(&BuildMeta {
+                tag: "alpha".to_owned(),
+                rev: 1,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let canon_a = std::fs::canonicalize(&plugin_a).unwrap();
+
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, "- id: alpha\n  name: ./plugins/alpha.wasm\n").unwrap();
+
+    let logger_svc = LoggerService::new();
+    logger_svc.set_buffer_size(64);
+    let logger = logger_svc.logger("panic-reload");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot runtime");
+
+    let read_rev = |rt: &NativeRuntime, path: &std::path::Path| -> u32 {
+        let obs = rt.latest_wasm_observer(path).expect("tracked observer");
+        let meta: BuildMeta = obs
+            .latest_handle()
+            .expect("live handle")
+            .decode_init_output()
+            .expect("decode meta");
+        meta.rev
+    };
+    assert_eq!(read_rev(&runtime, &canon_a), 1);
+
+    // Update the wasm file on disk to rev 2 while a panicking reload task is in flight.
+    std::fs::write(
+        &canon_a,
+        build_static_wasm(
+            &encode_postcard(&BuildMeta {
+                tag: "alpha".to_owned(),
+                rev: 2,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let _panic_handle = runtime.spawn_test_wasm_reload_task(&canon_a, async {
+        panic!("simulated wasm reload panic");
+    });
+    assert_eq!(runtime.in_flight_reload_count(), 1);
+    assert_eq!(runtime.in_flight_task_path_count(), 1);
+    assert!(runtime.is_wasm_reload_in_flight(&canon_a));
+    assert!(runtime.queue_pending_wasm_reload(&canon_a));
+
+    // Joining the panicked task must clear its task-ID/path entries, log with the path,
+    // and immediately dispatch the deferred reload for the same path.
+    tokio::time::timeout(Duration::from_secs(5), runtime.next_watch_event(&logger))
+        .await
+        .expect("panicked reload event should resolve");
+
+    assert_eq!(runtime.in_flight_reload_count(), 1);
+    assert_eq!(runtime.in_flight_task_path_count(), 1);
+    assert!(
+        runtime.is_wasm_reload_in_flight(&canon_a),
+        "deferred reload for panicked path should be dispatched immediately"
+    );
+
+    let expected_path = canon_a.display().to_string();
+    assert!(
+        logger_svc.buffer_snapshot().iter().any(|msg| {
+            let formatted = format!("{:?}", msg.args);
+            formatted.contains("wasm hot-reload task panicked for")
+                && formatted.contains(&expected_path)
+        }),
+        "expected panic warning log containing plugin path {expected_path}"
+    );
+
+    // Complete the dispatched deferred reload and verify both maps drain to zero.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && (read_rev(&runtime, &canon_a) != 2 || runtime.in_flight_reload_count() > 0)
+    {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    assert_eq!(read_rev(&runtime, &canon_a), 2);
+    assert!(runtime.wasm_reload_count() >= 1);
+    assert_eq!(runtime.in_flight_reload_count(), 0);
+    assert_eq!(runtime.in_flight_task_path_count(), 0);
+    assert!(!runtime.is_wasm_reload_in_flight(&canon_a));
+
+    runtime.shutdown(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_wasm_reload_task_clears_in_flight_maps_and_dispatches_deferred_reload() {
+    let ws = TempWorkspace::new("cancel-reload-cleanup");
+    let plugins_dir = ws.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let plugin_b = plugins_dir.join("beta.wasm");
+    std::fs::write(
+        &plugin_b,
+        build_static_wasm(
+            &encode_postcard(&BuildMeta {
+                tag: "beta".to_owned(),
+                rev: 1,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let canon_b = std::fs::canonicalize(&plugin_b).unwrap();
+
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(&config_path, "- id: beta\n  name: ./plugins/beta.wasm\n").unwrap();
+
+    let logger_svc = LoggerService::new();
+    logger_svc.set_buffer_size(64);
+    let logger = logger_svc.logger("cancel-reload");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot runtime");
+
+    let read_rev = |rt: &NativeRuntime, path: &std::path::Path| -> u32 {
+        let obs = rt.latest_wasm_observer(path).expect("tracked observer");
+        let meta: BuildMeta = obs
+            .latest_handle()
+            .expect("live handle")
+            .decode_init_output()
+            .expect("decode meta");
+        meta.rev
+    };
+    assert_eq!(read_rev(&runtime, &canon_b), 1);
+
+    std::fs::write(
+        &canon_b,
+        build_static_wasm(
+            &encode_postcard(&BuildMeta {
+                tag: "beta".to_owned(),
+                rev: 2,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let cancel_handle = runtime.spawn_test_wasm_reload_task(&canon_b, std::future::pending::<()>());
+    assert_eq!(runtime.in_flight_reload_count(), 1);
+    assert_eq!(runtime.in_flight_task_path_count(), 1);
+    assert!(runtime.is_wasm_reload_in_flight(&canon_b));
+    assert!(runtime.queue_pending_wasm_reload(&canon_b));
+    cancel_handle.abort();
+
+    // Joining the cancelled task must clear both maps without logging a panic warning,
+    // and immediately dispatch the deferred reload.
+    tokio::time::timeout(Duration::from_secs(5), runtime.next_watch_event(&logger))
+        .await
+        .expect("cancelled reload event should resolve");
+
+    assert_eq!(runtime.in_flight_reload_count(), 1);
+    assert_eq!(runtime.in_flight_task_path_count(), 1);
+    assert!(
+        runtime.is_wasm_reload_in_flight(&canon_b),
+        "deferred reload for cancelled path should be dispatched immediately"
+    );
+    assert!(
+        !logger_svc
+            .buffer_snapshot()
+            .iter()
+            .any(|msg| format!("{:?}", msg.args).contains("wasm hot-reload task panicked")),
+        "cancelled reload task must not log a panic warning"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && (read_rev(&runtime, &canon_b) != 2 || runtime.in_flight_reload_count() > 0)
+    {
+        tokio::select! {
+            () = runtime.next_watch_event(&logger) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    assert_eq!(read_rev(&runtime, &canon_b), 2);
+    assert!(runtime.wasm_reload_count() >= 1);
+    assert_eq!(runtime.in_flight_reload_count(), 0);
+    assert_eq!(runtime.in_flight_task_path_count(), 0);
+    assert!(!runtime.is_wasm_reload_in_flight(&canon_b));
+
+    runtime.shutdown(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicked_wasm_reload_task_frees_concurrency_slot_for_waiting_plugin() {
+    let ws = TempWorkspace::new("panic-frees-slot");
+    let plugins_dir = ws.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let plugin_a = plugins_dir.join("alpha.wasm");
+    let plugin_b = plugins_dir.join("beta.wasm");
+    std::fs::write(
+        &plugin_a,
+        build_static_wasm(
+            &encode_postcard(&BuildMeta {
+                tag: "alpha".to_owned(),
+                rev: 1,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &plugin_b,
+        build_static_wasm(
+            &encode_postcard(&BuildMeta {
+                tag: "beta".to_owned(),
+                rev: 1,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let canon_a = std::fs::canonicalize(&plugin_a).unwrap();
+    let canon_b = std::fs::canonicalize(&plugin_b).unwrap();
+
+    let config_path = ws.path().join("cordis.yml");
+    std::fs::write(
+        &config_path,
+        "- id: alpha\n  name: ./plugins/alpha.wasm\n- id: beta\n  name: ./plugins/beta.wasm\n",
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("panic-slot");
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        watch: true,
+        allow_unsigned_wasm: true,
+        ..WorkerConfig::default()
+    };
+
+    let mut runtime = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot runtime");
+
+    let concurrency = NativeRuntime::reload_concurrency_limit();
+    let _panic_handle = runtime.spawn_test_wasm_reload_task(&canon_a, async {
+        panic!("simulated slot panic");
+    });
+    for slot in 1..concurrency {
+        let filler_path = plugins_dir.join(format!("slot_{slot}.wasm"));
+        let _ = runtime.spawn_test_wasm_reload_task(&filler_path, std::future::pending::<()>());
+    }
+
+    assert_eq!(runtime.in_flight_reload_count(), concurrency);
+    assert_eq!(runtime.in_flight_task_path_count(), concurrency);
+    assert!(runtime.queue_pending_wasm_reload(&canon_b));
+    assert!(!runtime.is_wasm_reload_in_flight(&canon_b));
+
+    // Joining the panicked task for alpha frees one slot and immediately launches beta.
+    tokio::time::timeout(Duration::from_secs(5), runtime.next_watch_event(&logger))
+        .await
+        .expect("panicked reload event should resolve");
+
+    assert!(!runtime.is_wasm_reload_in_flight(&canon_a));
+    assert!(
+        runtime.is_wasm_reload_in_flight(&canon_b),
+        "waiting plugin beta should be dispatched into the freed concurrency slot"
+    );
+    assert_eq!(runtime.in_flight_reload_count(), concurrency);
+    assert_eq!(runtime.in_flight_task_path_count(), concurrency);
+
+    // Next watch event completes beta's real hot-reload.
+    tokio::time::timeout(Duration::from_secs(5), runtime.next_watch_event(&logger))
+        .await
+        .expect("beta reload should complete");
+
+    assert_eq!(runtime.wasm_reload_count(), 1);
+    assert!(!runtime.is_wasm_reload_in_flight(&canon_b));
+    assert_eq!(runtime.in_flight_reload_count(), concurrency - 1);
+    assert_eq!(runtime.in_flight_task_path_count(), concurrency - 1);
+
+    runtime.shutdown(None).await;
+}

@@ -115,6 +115,7 @@ pub struct NativeRuntime {
     pub(super) wasm_reload_deadline: Option<tokio::time::Instant>,
     pub(super) in_flight_reloads: JoinSet<WasmReloadOutcome>,
     pub(super) in_flight_paths: HashSet<PathBuf>,
+    pub(super) in_flight_task_paths: HashMap<tokio::task::Id, PathBuf>,
     pub(super) wasm_reload_count: u64,
     pub(super) config_watcher: Option<Arc<Watcher>>,
     pub(super) config_watch_unsub: Option<Box<dyn FnOnce() + Send>>,
@@ -471,6 +472,7 @@ impl NativeRuntime {
             wasm_reload_deadline: None,
             in_flight_reloads: JoinSet::new(),
             in_flight_paths: HashSet::new(),
+            in_flight_task_paths: HashMap::new(),
             wasm_reload_count: 0,
             config_watcher: None,
             config_watch_unsub: None,
@@ -674,6 +676,7 @@ impl NativeRuntime {
         self.in_flight_reloads.abort_all();
         while self.in_flight_reloads.join_next().await.is_some() {}
         self.in_flight_paths.clear();
+        self.in_flight_task_paths.clear();
         self.watched_plugins.clear();
         #[cfg(feature = "hmr")]
         {
