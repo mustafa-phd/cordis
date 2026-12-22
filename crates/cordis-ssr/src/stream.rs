@@ -1,4 +1,4 @@
-//! Out-of-order `Suspense` streaming engine, buffered `render_to_string`, and HTML writer.
+//! Streaming `Suspense` engine (`OutOfOrder` and JS-free `InOrder`), buffered `render_to_string`, and HTML writer.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -45,11 +45,24 @@ pub enum ErrorMode {
     Strict,
 }
 
-/// Rendering configuration including CSP `nonce`, error mode, and bounded timeouts.
+/// Controls how [`HtmlStream`] streams deferred `Suspense` boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StreamingMode {
+    /// Streams the shell immediately with inline swap scripts and flushes resolved
+    /// `Suspense` boundaries as soon as each finishes.
+    #[default]
+    OutOfOrder,
+    /// Streams static prefixes immediately and awaits each `Suspense` boundary
+    /// sequentially in strict document order with zero JavaScript or `<template>` chunks.
+    InOrder,
+}
+
+/// Rendering configuration including CSP `nonce`, error mode, streaming mode, and bounded timeouts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderOptions {
     pub nonce: Option<String>,
     pub error_mode: ErrorMode,
+    pub streaming_mode: StreamingMode,
     pub boundary_timeout: Option<Duration>,
     pub render_timeout: Option<Duration>,
 }
@@ -60,6 +73,7 @@ impl Default for RenderOptions {
         Self {
             nonce: None,
             error_mode: ErrorMode::Fallback,
+            streaming_mode: StreamingMode::OutOfOrder,
             boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
             render_timeout: Some(DEFAULT_RENDER_TIMEOUT),
         }
@@ -79,6 +93,11 @@ impl RenderOptions {
     #[inline]
     pub fn with_error_mode(mut self, error_mode: ErrorMode) -> Self {
         self.error_mode = error_mode;
+        self
+    }
+    #[inline]
+    pub fn with_streaming_mode(mut self, mode: StreamingMode) -> Self {
+        self.streaming_mode = mode;
         self
     }
     #[inline]
@@ -724,8 +743,7 @@ pub async fn render_to_string_with_options(
 
 type InFlightFuture = BoxFuture<'static, (u64, Option<Box<Html>>, Result<Html, SsrError>)>;
 
-/// Out-of-order streaming HTML chunk iterator driven by `FuturesUnordered`.
-pub struct HtmlStream {
+struct OutOfOrderStream {
     initial: [Option<Bytes>; 4],
     initial_idx: usize,
     pending_error: Option<SsrError>,
@@ -743,7 +761,7 @@ pub struct HtmlStream {
     done: bool,
 }
 
-impl HtmlStream {
+impl OutOfOrderStream {
     fn new(html: Html, options: RenderOptions) -> Self {
         let mut shell = String::with_capacity(estimate_html_size(&html));
         let mut head_collector = HeadCollector::new();
@@ -1040,6 +1058,268 @@ impl HtmlStream {
                 let chunk = self.build_deferred_chunk(id, island);
                 Poll::Ready(Some(Ok(Bytes::from(chunk))))
             }
+        }
+    }
+}
+
+fn contains_suspense(nodes: &[Html]) -> bool {
+    let mut stack: Vec<&Html> = nodes.iter().collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            Html::Suspense { .. } => return true,
+            Html::Fragment(items) | Html::Head(items) => stack.extend(items.iter()),
+            Html::Element(e) => stack.extend(e.children.iter()),
+            Html::Island { children, .. } => stack.push(children),
+            Html::Empty | Html::Text(_) | Html::Raw(_) => {}
+        }
+    }
+    false
+}
+
+enum InOrderFrame {
+    Node(Html),
+    CloseTag(&'static str),
+    CloseIsland,
+    CloseHead(&'static str),
+}
+
+struct ActiveSuspense {
+    error_fallback: Option<Box<Html>>,
+    fut: BoxFuture<'static, Result<Html, SsrError>>,
+}
+
+struct InOrderStream {
+    stack: Vec<InOrderFrame>,
+    buf: String,
+    head_collector: HeadCollector,
+    head_close_offset: Option<usize>,
+    in_head: bool,
+    head_flushed: bool,
+    active_suspense: Option<ActiveSuspense>,
+    error_mode: ErrorMode,
+    boundary_timeout: Option<Duration>,
+    deadline: RenderDeadline,
+    next_id: u64,
+    done: bool,
+}
+
+impl InOrderStream {
+    fn new(html: Html, options: RenderOptions) -> Self {
+        let cap = estimate_html_size(&html);
+        Self {
+            stack: vec![InOrderFrame::Node(html)],
+            buf: String::with_capacity(cap),
+            head_collector: HeadCollector::new(),
+            head_close_offset: None,
+            in_head: false,
+            head_flushed: false,
+            active_suspense: None,
+            error_mode: options.error_mode,
+            boundary_timeout: options.boundary_timeout,
+            deadline: RenderDeadline::new(options.render_timeout),
+            next_id: 0,
+            done: false,
+        }
+    }
+
+    fn take_flush_chunk(&mut self) -> Option<Bytes> {
+        let head_buf = if self.head_collector.is_empty() {
+            String::new()
+        } else {
+            render_head_nodes_buffered(std::mem::take(&mut self.head_collector))
+        };
+        let head_close_offset = self.head_close_offset.take();
+        if self.buf.is_empty() && head_buf.is_empty() {
+            return None;
+        }
+        let raw = std::mem::take(&mut self.buf);
+        let chunk = splice_head_markup(raw, &head_buf, head_close_offset);
+        if !self.in_head {
+            self.head_flushed = true;
+        }
+        (!chunk.is_empty()).then(|| Bytes::from(chunk))
+    }
+
+    fn poll_next_bytes(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, SsrError>>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            if let Some(active) = self.active_suspense.as_mut() {
+                match active.fut.poll_unpin(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => {
+                        let active = self.active_suspense.take().expect("active suspense");
+                        match result {
+                            Ok(node) => self.stack.push(InOrderFrame::Node(node)),
+                            Err(err) => match self.error_mode {
+                                ErrorMode::Fallback => {
+                                    let fb = active
+                                        .error_fallback
+                                        .map(|b| *b)
+                                        .unwrap_or_else(|| Html::Raw(Cow::Borrowed(FALLBACK)));
+                                    self.stack.push(InOrderFrame::Node(fb));
+                                }
+                                ErrorMode::Strict => {
+                                    self.stack.clear();
+                                    self.done = true;
+                                    return Poll::Ready(Some(Err(err)));
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+
+            while let Some(frame) = self.stack.pop() {
+                match frame {
+                    InOrderFrame::CloseTag(tag) => {
+                        self.buf.push_str("</");
+                        self.buf.push_str(tag);
+                        self.buf.push('>');
+                    }
+                    InOrderFrame::CloseIsland => {
+                        self.buf.push_str("</cordis-island>");
+                    }
+                    InOrderFrame::CloseHead(tag) => {
+                        self.buf.push_str("</");
+                        self.buf.push_str(tag);
+                        self.buf.push('>');
+                        self.in_head = false;
+                        self.head_flushed = true;
+                    }
+                    InOrderFrame::Node(html) => match html {
+                        Html::Empty => {}
+                        Html::Text(t) => write_escaped_text(&t, &mut self.buf),
+                        Html::Raw(r) => self.buf.push_str(&r),
+                        Html::Fragment(items) => {
+                            self.stack
+                                .extend(items.into_iter().rev().map(InOrderFrame::Node));
+                        }
+                        Html::Head(items) => {
+                            if self.in_head {
+                                self.stack
+                                    .extend(items.into_iter().rev().map(InOrderFrame::Node));
+                            } else if !self.head_flushed {
+                                self.head_collector.extend(items);
+                            }
+                        }
+                        Html::Element(e) => {
+                            if !valid_name(e.tag) {
+                                self.stack
+                                    .extend(e.children.into_iter().rev().map(InOrderFrame::Node));
+                                continue;
+                            }
+                            self.buf.push('<');
+                            self.buf.push_str(e.tag);
+                            write_sanitized_attrs(&e.attrs, &mut self.buf);
+                            self.buf.push('>');
+                            if is_void_tag(e.tag) {
+                                continue;
+                            }
+                            if e.tag.eq_ignore_ascii_case("head")
+                                && !self.in_head
+                                && !self.head_flushed
+                            {
+                                if contains_suspense(&e.children) {
+                                    self.in_head = true;
+                                    self.stack.push(InOrderFrame::CloseHead(e.tag));
+                                    self.stack.extend(
+                                        e.children.into_iter().rev().map(InOrderFrame::Node),
+                                    );
+                                } else {
+                                    self.head_collector.extend(e.children);
+                                    if self.head_close_offset.is_none() {
+                                        self.head_close_offset = Some(self.buf.len());
+                                    }
+                                    self.buf.push_str("</");
+                                    self.buf.push_str(e.tag);
+                                    self.buf.push('>');
+                                }
+                            } else {
+                                self.stack.push(InOrderFrame::CloseTag(e.tag));
+                                self.stack
+                                    .extend(e.children.into_iter().rev().map(InOrderFrame::Node));
+                            }
+                        }
+                        Html::Island {
+                            name,
+                            props,
+                            directive,
+                            children,
+                        } => {
+                            write_island_open(&name, &props, directive.as_ref(), &mut self.buf);
+                            self.stack.push(InOrderFrame::CloseIsland);
+                            self.stack.push(InOrderFrame::Node(*children));
+                        }
+                        Html::Suspense {
+                            fallback: _,
+                            error_fallback,
+                            content,
+                        } => {
+                            let id = self.next_id;
+                            self.next_id += 1;
+                            let limit =
+                                effective_timeout(self.boundary_timeout, self.deadline.remaining());
+                            let fut: BoxFuture<'static, Result<Html, SsrError>> = if matches!(
+                                limit,
+                                Some((Duration::ZERO, TimeoutReason::Overall))
+                            ) {
+                                Box::pin(std::future::ready(Err(SsrError::Timeout(format!(
+                                    "overall render timeout exceeded while awaiting suspense boundary {id}"
+                                )))))
+                            } else {
+                                Box::pin(await_with_timeout(content, limit, id))
+                            };
+                            self.active_suspense = Some(ActiveSuspense {
+                                error_fallback,
+                                fut,
+                            });
+                            if let Some(bytes) = self.take_flush_chunk() {
+                                return Poll::Ready(Some(Ok(bytes)));
+                            }
+                            break;
+                        }
+                    },
+                }
+            }
+
+            if self.active_suspense.is_none() {
+                let tail = self.take_flush_chunk();
+                self.done = true;
+                return Poll::Ready(tail.map(Ok));
+            }
+        }
+    }
+}
+
+enum HtmlStreamInner {
+    OutOfOrder(OutOfOrderStream),
+    InOrder(InOrderStream),
+}
+
+/// Streaming HTML chunk iterator supporting [`StreamingMode::OutOfOrder`] and JS-free
+/// [`StreamingMode::InOrder`] modes.
+pub struct HtmlStream {
+    inner: HtmlStreamInner,
+}
+
+impl HtmlStream {
+    fn new(html: Html, options: RenderOptions) -> Self {
+        let inner = match options.streaming_mode {
+            StreamingMode::OutOfOrder => {
+                HtmlStreamInner::OutOfOrder(OutOfOrderStream::new(html, options))
+            }
+            StreamingMode::InOrder => HtmlStreamInner::InOrder(InOrderStream::new(html, options)),
+        };
+        Self { inner }
+    }
+
+    fn poll_next_bytes(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, SsrError>>> {
+        match &mut self.inner {
+            HtmlStreamInner::OutOfOrder(s) => s.poll_next_bytes(cx),
+            HtmlStreamInner::InOrder(s) => s.poll_next_bytes(cx),
         }
     }
 }
