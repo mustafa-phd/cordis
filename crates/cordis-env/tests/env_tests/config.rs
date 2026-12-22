@@ -476,6 +476,7 @@ fn custom_separators_and_disabled_nested_splitting() {
     let options = EnvDeserializeOptions {
         nested_separator: ".".to_string(),
         list_delimiter: ';',
+        ..EnvDeserializeOptions::default()
     };
     let mut raw = BTreeMap::new();
     raw.insert("APP.INNER.ITEMS".into(), r"one; two\;three; four".into());
@@ -502,6 +503,7 @@ fn custom_separators_and_disabled_nested_splitting() {
     let flat_options = EnvDeserializeOptions {
         nested_separator: String::new(),
         list_delimiter: ',',
+        ..EnvDeserializeOptions::default()
     };
     let flat: FlatKeyConfig = from_pairs_with_options([("db__host", "flat.local")], &flat_options)
         .expect("flat key with empty nested_separator");
@@ -819,4 +821,135 @@ fn duration_and_byte_size_errors_preserve_provenance_redaction_and_struct_strict
     // Non-Duration structs must remain strictly rejected from scalars.
     let err = from_pairs::<StrictStructCfg, _>([("_other", "30s")]).unwrap_err();
     assert!(matches!(err, EnvError::Config(ref m) if m.contains("OtherStruct")));
+}
+
+#[test]
+fn empty_env_values_deserialize_as_none_for_options_by_default_and_support_opt_out() {
+    use std::time::Duration;
+
+    use cordis_env::units::ByteSize;
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct NestedOptional {
+        port: Option<u16>,
+        enabled: Option<bool>,
+        timeout: Option<Duration>,
+        label: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct EmptyValueConfig {
+        port: Option<u16>,
+        debug: Option<bool>,
+        timeout: Option<Duration>,
+        max_body: Option<ByteSize>,
+        label: Option<String>,
+        whitespace_label: Option<String>,
+        required_name: String,
+        nested: NestedOptional,
+    }
+
+    let mut reader = MemoryFileReader::new();
+    reader.insert(
+        ".env",
+        concat!(
+            "APP__PORT=\n",
+            "APP__DEBUG=\n",
+            "APP__TIMEOUT=\n",
+            "APP__MAX_BODY=\n",
+            "APP__LABEL=\n",
+            "APP__WHITESPACE_LABEL=\"   \"\n",
+            "APP__REQUIRED_NAME=\n",
+            "APP__NESTED__PORT=\n",
+            "APP__NESTED__ENABLED=\n",
+            "APP__NESTED__TIMEOUT=\n",
+            "APP__NESTED__LABEL=\n",
+        ),
+    );
+    let loaded = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
+
+    let expected = EmptyValueConfig {
+        port: None,
+        debug: None,
+        timeout: None,
+        max_body: None,
+        label: None,
+        whitespace_label: Some("   ".to_string()),
+        required_name: String::new(),
+        nested: NestedOptional {
+            port: None,
+            enabled: None,
+            timeout: None,
+            label: None,
+        },
+    };
+
+    let from_loaded_cfg: EmptyValueConfig =
+        from_loaded(&loaded, "APP__").expect("empty .env values should map to None");
+    assert_eq!(from_loaded_cfg, expected);
+
+    let from_map_cfg: EmptyValueConfig =
+        from_map(&loaded.env, "APP__").expect("from_map should also treat empty values as None");
+    assert_eq!(from_map_cfg, expected);
+
+    let from_pairs_cfg: EmptyValueConfig = from_pairs([
+        ("port", ""),
+        ("debug", ""),
+        ("timeout", ""),
+        ("max_body", ""),
+        ("label", ""),
+        ("whitespace_label", "   "),
+        ("required_name", ""),
+        ("nested__port", ""),
+        ("nested__enabled", ""),
+        ("nested__timeout", ""),
+        ("nested__label", ""),
+    ])
+    .expect("from_pairs should treat empty values as None");
+    assert_eq!(from_pairs_cfg, expected);
+
+    // Whitespace-only values are not treated as empty, so non-string Option<T> still fails parsing.
+    #[derive(Debug, Deserialize)]
+    struct OptionalPort {
+        #[serde(rename = "port")]
+        _port: Option<u16>,
+    }
+
+    let err = from_pairs::<OptionalPort, _>([("port", "   ")]).unwrap_err();
+    assert!(matches!(err, EnvError::Config(ref msg) if msg.contains("u16")));
+
+    // Opting out via empty_as_none: false preserves Some("") for Option<String>
+    // and fails parsing empty values into non-string Option<T>.
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct OptionalLabel {
+        label: Option<String>,
+        nested: NestedOptionalLabel,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct NestedOptionalLabel {
+        label: Option<String>,
+    }
+
+    let opt_out = EnvDeserializeOptions {
+        empty_as_none: false,
+        ..EnvDeserializeOptions::default()
+    };
+
+    let preserved: OptionalLabel =
+        from_loaded_with_options(&loaded, "APP__", &opt_out).expect("opt out preserves Some(\"\")");
+    assert_eq!(
+        preserved,
+        OptionalLabel {
+            label: Some(String::new()),
+            nested: NestedOptionalLabel {
+                label: Some(String::new()),
+            },
+        }
+    );
+
+    let err = from_loaded_with_options::<OptionalPort>(&loaded, "APP__", &opt_out).unwrap_err();
+    assert!(
+        matches!(err, EnvError::Config(ref msg) if msg.contains("APP__PORT") && msg.contains("u16"))
+    );
 }
