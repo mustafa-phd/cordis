@@ -541,6 +541,21 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
   var reconnectDelayMs = RECONNECT_INITIAL_MS;
   var reconnecting = false;
   var knownServerEpoch = null;
+  var lastEventId = null;
+
+  function recordLastEventId(ev) {
+    if (ev && typeof ev.lastEventId === "string" && ev.lastEventId) {
+      lastEventId = ev.lastEventId;
+    }
+  }
+
+  function buildEventsUrl(cursor) {
+    if (!cursor) {
+      return EVENTS_URL;
+    }
+    var sep = EVENTS_URL.indexOf("?") === -1 ? "?" : "&";
+    return EVENTS_URL + sep + "last_event_id=" + encodeURIComponent(cursor);
+  }
 
   function errorKeyFor(path, err) {
     if (typeof path === "string" && path) {
@@ -606,7 +621,8 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     if (currentSource) {
       currentSource.close();
     }
-    var source = new EventSource(EVENTS_URL, { withCredentials: true });
+    var sentCursor = Boolean(lastEventId);
+    var source = new EventSource(buildEventsUrl(lastEventId), { withCredentials: true });
     currentSource = source;
 
     source.onerror = function () {
@@ -617,6 +633,7 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     };
 
     source.addEventListener("connected", function (ev) {
+      recordLastEventId(ev);
       reconnectDelayMs = RECONNECT_INITIAL_MS;
       hideReconnectingStatus();
       var payload = parsePayload(ev.data);
@@ -641,10 +658,15 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
       if (incomingEpoch !== null) {
         knownServerEpoch = incomingEpoch;
       }
+      if (!sentCursor) {
+        activeErrors.clear();
+        clearOverlay();
+      }
       dispatch("connected", payload.event, payload);
     });
 
     source.addEventListener("failed", function (ev) {
+      recordLastEventId(ev);
       var payload = parsePayload(ev.data);
       if (!payload || !payload.event) {
         return;
@@ -666,6 +688,7 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     });
 
     source.addEventListener("reloaded", function (ev) {
+      recordLastEventId(ev);
       var payload = parsePayload(ev.data);
       if (!payload) {
         return;
@@ -682,6 +705,7 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     });
 
     source.addEventListener("skipped", function (ev) {
+      recordLastEventId(ev);
       var payload = parsePayload(ev.data);
       if (!payload) {
         return;
@@ -703,6 +727,7 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     });
 
     source.addEventListener("full-reload", function (ev) {
+      recordLastEventId(ev);
       var payload = parsePayload(ev.data);
       if (payload) {
         dispatch("full-reload", payload.event, payload);
@@ -711,6 +736,7 @@ pub const HMR_CLIENT_JS: &str = r#"(function () {
     });
 
     source.addEventListener("custom", function (ev) {
+      recordLastEventId(ev);
       var payload = parsePayload(ev.data);
       if (
         !payload ||
