@@ -677,3 +677,100 @@ async fn proxy_37_ws_auto_pong_keeps_heartbeat_server_alive_and_proxy_sends_sing
     proxy_ctx.fiber().dispose().await.unwrap();
     hb_ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn proxy_38_ws_relays_upstream_burst_over_256_frames_without_dropping_downstream() {
+    const BURST_COUNT: usize = 350;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        accept_raw_ws_handshake(&mut sock, None).await;
+
+        for i in 0..BURST_COUNT {
+            if i % 2 == 0 {
+                let payload = format!("burst-text-{i}");
+                write_raw_server_frame(&mut sock, true, 0x1, payload.as_bytes()).await;
+            } else {
+                let payload = format!("burst-bin-{i}");
+                write_raw_server_frame(&mut sock, true, 0x2, payload.as_bytes()).await;
+            }
+        }
+        write_raw_server_frame(&mut sock, true, 0x8, &1000u16.to_be_bytes()).await;
+        // Keep socket open briefly while the proxy finishes relaying the burst.
+        let _ = tokio::time::timeout(Duration::from_secs(5), read_raw_ws_frame(&mut sock)).await;
+    });
+
+    let proxy_ctx = Context::new();
+    let proxy_srv = Server::start(&proxy_ctx, ServerConfig::new(0))
+        .await
+        .unwrap();
+    let _proxy_http = Http::register(&proxy_ctx, HttpConfig::default()).unwrap();
+    let _proxy_handle = register(
+        &proxy_ctx,
+        ProxyConfig::new(format!("http://127.0.0.1:{upstream_port}/")),
+    )
+    .unwrap();
+
+    let mut ds = TcpStream::connect(("127.0.0.1", proxy_srv.port()))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /ws-burst HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n",
+        proxy_srv.port()
+    );
+    ds.write_all(req.as_bytes()).await.unwrap();
+
+    let mut head_bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head_bytes.ends_with(b"\r\n\r\n") {
+        let n = ds.read(&mut byte).await.unwrap();
+        assert!(n > 0);
+        head_bytes.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head_bytes);
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got {head}"
+    );
+
+    // Pause briefly to simulate a slower downstream consumer so the proxy's 256-slot outbound
+    // queue fills and exercises async backpressure instead of terminating the peer.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    for i in 0..BURST_COUNT {
+        let (opcode, payload) =
+            tokio::time::timeout(Duration::from_secs(5), read_raw_ws_frame(&mut ds))
+                .await
+                .unwrap_or_else(|_| panic!("timed out reading proxied burst frame {i}"))
+                .unwrap_or_else(|| panic!("unexpected EOF at proxied burst frame {i}"));
+        if i % 2 == 0 {
+            assert_eq!(opcode, 0x1, "frame {i} expected text opcode");
+            assert_eq!(payload, format!("burst-text-{i}").as_bytes());
+        } else {
+            assert_eq!(opcode, 0x2, "frame {i} expected binary opcode");
+            assert_eq!(payload, format!("burst-bin-{i}").as_bytes());
+        }
+    }
+
+    let close_frame = tokio::time::timeout(Duration::from_secs(5), read_raw_ws_frame(&mut ds))
+        .await
+        .expect("timed out waiting for close frame after burst")
+        .expect("expected close frame after burst");
+    assert_eq!(close_frame.0, 0x8);
+    assert!(close_frame.1.len() >= 2);
+    assert_eq!(
+        u16::from_be_bytes([close_frame.1[0], close_frame.1[1]]),
+        1000
+    );
+
+    upstream_task.await.unwrap();
+    proxy_ctx.fiber().dispose().await.unwrap();
+}

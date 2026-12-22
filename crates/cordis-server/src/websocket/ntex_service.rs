@@ -23,8 +23,8 @@ use crate::protocol::WsAcceptOptions;
 
 use super::assembler::{WsAssembleError, WsMessageAssembler};
 use super::types::{
-    CloseState, NEXT_WS_ID, ServerWebSocket, WsConfig, WsControlCommand, WsDataCommand, WsInner,
-    WsMessage, WsReadyState,
+    CloseState, InboundDelivery, InboundState, NEXT_WS_ID, ServerWebSocket, WsConfig,
+    WsControlCommand, WsDataCommand, WsInner, WsMessage, WsReadyState, WsRecvOverflowPolicy,
 };
 use super::upgrade::{sanitize_ws_accept_headers, write_upgrade_rejection};
 
@@ -37,6 +37,7 @@ struct WsConnState {
 struct WsFrameService {
     inner: Arc<WsInner>,
     assembler: RefCell<WsMessageAssembler>,
+    recv_overflow_policy: WsRecvOverflowPolicy,
 }
 
 impl Drop for WsFrameService {
@@ -63,27 +64,40 @@ impl WsFrameService {
         None
     }
 
-    async fn deliver_message(&self, msg: WsMessage) {
-        let Some(msg) = self.inner.dispatch_to_listeners(msg) else {
-            return;
-        };
-        let Some(tx) = self.inner.inbound_sender() else {
-            return;
-        };
-        let notified = self.inner.closed_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+    fn deliver_message(&self, msg: WsMessage, conn: &WsConnState) -> Option<Message> {
         if self.inner.ready_state.load(Ordering::SeqCst) != WsReadyState::Open as u8 {
-            return;
+            return None;
         }
-        tokio::select! {
-            biased;
-            _ = &mut notified => {}
-            _ = tx.send(msg) => {}
+        match self.inner.deliver_inbound(msg) {
+            InboundDelivery::Delivered | InboundDelivery::Closed => None,
+            InboundDelivery::QueueFull => match self.recv_overflow_policy {
+                WsRecvOverflowPolicy::CloseConnection => {
+                    self.assembler.borrow_mut().reset();
+                    let reason = CloseReason {
+                        code: CloseCode::Policy,
+                        description: Some("WebSocket receive queue overflow".to_owned()),
+                    };
+                    self.inner
+                        .emit_error("WebSocket receive queue overflow".to_owned());
+                    if !conn.codec.is_closed() {
+                        let _ = conn.io.encode(Message::Close(Some(reason)), &conn.codec);
+                    }
+                    conn.io.close();
+                    self.inner
+                        .emit_close(Some(1008), "WebSocket receive queue overflow".to_owned());
+                    None
+                }
+                WsRecvOverflowPolicy::DropNewest => {
+                    self.inner.emit_error(
+                        "WebSocket receive queue overflow (dropping newest message)".to_owned(),
+                    );
+                    None
+                }
+            },
         }
     }
 
-    async fn handle_frame(
+    fn handle_frame(
         &self,
         frame: Frame,
         conn: &WsConnState,
@@ -92,30 +106,21 @@ impl WsFrameService {
             Frame::Text(bytes) => {
                 let res = self.assembler.borrow_mut().push_text_bytes(bytes);
                 match res {
-                    Ok(msg) => {
-                        self.deliver_message(msg).await;
-                        Ok(None)
-                    }
+                    Ok(msg) => Ok(self.deliver_message(msg, conn)),
                     Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
                 }
             }
             Frame::Binary(bytes) => {
                 let res = self.assembler.borrow_mut().push_binary_bytes(bytes);
                 match res {
-                    Ok(msg) => {
-                        self.deliver_message(msg).await;
-                        Ok(None)
-                    }
+                    Ok(msg) => Ok(self.deliver_message(msg, conn)),
                     Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
                 }
             }
             Frame::Continuation(item) => {
                 let res = self.assembler.borrow_mut().push_continuation(item);
                 match res {
-                    Ok(Some(msg)) => {
-                        self.deliver_message(msg).await;
-                        Ok(None)
-                    }
+                    Ok(Some(msg)) => Ok(self.deliver_message(msg, conn)),
                     Ok(None) => Ok(None),
                     Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
                 }
@@ -166,7 +171,7 @@ impl Service<WsConnState, DispatchItem<WsCodec>> for WsFrameService {
     ) -> Result<Self::Res, Self::Error> {
         let conn = ctx.st();
         match item {
-            DispatchItem::Item(frame) => self.handle_frame(frame, conn).await,
+            DispatchItem::Item(frame) => self.handle_frame(frame, conn),
             DispatchItem::Control(_) | DispatchItem::Stop(Reason::Io(None)) => Ok(None),
             DispatchItem::Stop(Reason::Service) => Ok(Some(Message::Close(Some(CloseReason {
                 code: CloseCode::Away,
@@ -225,6 +230,22 @@ fn spawn_writer_task(
                             }
                         }
                         Some(WsControlCommand::Close(code, reason)) => {
+                            while let Ok(data) = data_rx.try_recv() {
+                                if codec.is_closed() {
+                                    break;
+                                }
+                                match data {
+                                    WsDataCommand::Text(text) => {
+                                        let _ = io.encode(Message::Text(text.into()), &codec);
+                                    }
+                                    WsDataCommand::Binary(data) => {
+                                        let _ = io.encode(
+                                            Message::Binary(NtexBytes::from(data)),
+                                            &codec,
+                                        );
+                                    }
+                                }
+                            }
                             let desc = reason.clone().unwrap_or_default();
                             let wire_reason = code.map(|c| CloseReason {
                                 code: CloseCode::from(c),
@@ -526,9 +547,12 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
         closed_notify: Notify::new(),
         data_tx,
         ctrl_tx,
-        in_tx: Mutex::new(Some(in_tx)),
+        inbound: Mutex::new(InboundState {
+            listeners: Arc::from([]),
+            in_tx: Some(in_tx),
+            draining: false,
+        }),
         in_rx: tokio::sync::Mutex::new(in_rx),
-        message_listeners: Mutex::new(Arc::from([])),
         close_state: Mutex::new(CloseState {
             closed: None,
             listeners: Vec::new(),
@@ -562,6 +586,7 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
     let service = WsFrameService {
         inner: Arc::clone(&inner),
         assembler: RefCell::new(WsMessageAssembler::new(config.max_payload)),
+        recv_overflow_policy: config.recv_overflow_policy,
     };
     let conn_state = WsConnState {
         io: io_ref.clone(),

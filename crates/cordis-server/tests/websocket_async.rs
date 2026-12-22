@@ -6,7 +6,7 @@ use cordis_core::Context;
 use cordis_core::lock::lock;
 use cordis_server::websocket::{
     DEFAULT_WS_RECV_QUEUE_CAPACITY, DEFAULT_WS_SEND_QUEUE_CAPACITY, ServerWebSocket, WsConfig,
-    WsMessage, WsReadyState, WsSendError, accept_ntex_websocket,
+    WsMessage, WsReadyState, WsRecvOverflowPolicy, WsSendError, accept_ntex_websocket,
 };
 use cordis_server::{RouteOptions, Server, ServerConfig, WsAcceptOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -83,6 +83,14 @@ impl RawWsClient {
 
     async fn send_binary(&mut self, data: &[u8]) {
         self.send_raw_frame(0x2, data).await;
+    }
+
+    async fn send_ping(&mut self, payload: &[u8]) {
+        self.send_raw_frame(0x9, payload).await;
+    }
+
+    async fn send_pong(&mut self, payload: &[u8]) {
+        self.send_raw_frame(0xA, payload).await;
     }
 
     async fn send_close(&mut self) {
@@ -201,6 +209,10 @@ fn server_websocket_is_clone_send_sync_and_config_defaults() {
     assert_eq!(cfg.send_queue_capacity, 256);
     assert_eq!(cfg.recv_queue_capacity, DEFAULT_WS_RECV_QUEUE_CAPACITY);
     assert_eq!(cfg.recv_queue_capacity, 256);
+    assert_eq!(
+        cfg.recv_overflow_policy,
+        WsRecvOverflowPolicy::CloseConnection
+    );
 }
 
 #[tokio::test]
@@ -487,57 +499,177 @@ async fn recv_async_echo_loop_handles_text_binary_and_returns_none_on_close() {
 }
 
 #[tokio::test]
-async fn inbound_backpressure_holds_frames_in_bounded_channel_without_drops() {
-    // 1. recv_queue_capacity = 2: client sends 20 frames before server calls recv(),
-    //    then server drains all 20 frames in order followed by None.
+async fn inbound_overflow_close_connection_sends_clean_close_frame_without_hanging() {
+    // Under the default CloseConnection policy, saturating in_rx emits an overflow error,
+    // sends a clean RFC 6455 close frame (1008), and closes promptly instead of hanging
+    // until a long heartbeat timeout.
     let config = WsConfig {
         recv_queue_capacity: 2,
+        heartbeat_interval_ms: Some(5_000),
+        heartbeat_timeout_ms: Some(5_000),
         ..WsConfig::default()
     };
     let (port, mut ws_rx, srv) = start_custom_ws_server(config).await;
 
-    let mut client = RawWsClient::connect(port, "/bp").await;
+    let mut client = RawWsClient::connect(port, "/overflow-close").await;
     let ws = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
         .await
         .expect("accept ws timeout")
         .expect("accepted ws");
 
-    const COUNT: usize = 20;
-    let client_task = tokio::spawn(async move {
-        for i in 0..COUNT {
-            client.send_text(&format!("bp-{i}")).await;
-        }
-        client.send_close().await;
-        client
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errors_cb = Arc::clone(&errors);
+    ws.on_error(move |err| {
+        lock(&errors_cb).push(err);
+    });
+    let close_event = Arc::new(std::sync::Mutex::new(None::<(Option<u16>, String)>));
+    let close_cb = Arc::clone(&close_event);
+    ws.on_close(move |code, reason| {
+        *lock(&close_cb) = Some((code, reason));
     });
 
-    // Wait briefly so the first 2 frames fill the bounded recv channel and frame 3 applies
-    // ntex read backpressure before the server begins draining.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Send 5 frames without draining ws.recv() so frame 3 overflows recv_queue_capacity = 2.
+    for i in 0..5 {
+        client.send_text(&format!("overflow-{i}")).await;
+    }
 
-    let mut received = Vec::with_capacity(COUNT);
-    while let Some(msg) = tokio::time::timeout(Duration::from_secs(5), ws.recv())
+    // Peer must promptly receive a clean RFC 6455 Close frame (1008), well before the 5s heartbeat.
+    let (opcode, payload) = tokio::time::timeout(Duration::from_secs(1), client.read_frame())
         .await
-        .expect("recv timeout")
+        .expect("close frame must arrive promptly on inbound overflow")
+        .expect("expected close frame");
+    assert_eq!(opcode, 0x8, "expected Close frame opcode 0x8");
+    assert!(payload.len() >= 2, "expected 2-byte close code");
+    let wire_code = u16::from_be_bytes([payload[0], payload[1]]);
+    assert_eq!(wire_code, 1008);
+    assert_eq!(ws.ready_state(), WsReadyState::Closed);
+    assert!(
+        lock(&errors).iter().any(|e| e.contains("overflow")),
+        "expected inbound overflow error, got: {:?}",
+        *lock(&errors)
+    );
+    assert_eq!(
+        *lock(&close_event),
+        Some((Some(1008), "WebSocket receive queue overflow".to_owned()))
+    );
+
+    // Buffered frames prior to overflow remain drainable in FIFO order, followed by None.
+    let mut received = Vec::new();
+    while let Some(msg) = tokio::time::timeout(Duration::from_secs(2), ws.recv())
+        .await
+        .expect("recv drain timeout")
     {
         received.push(msg);
     }
+    assert_eq!(
+        received,
+        vec![
+            WsMessage::Text("overflow-0".to_owned()),
+            WsMessage::Text("overflow-1".to_owned()),
+        ]
+    );
 
-    let expected: Vec<WsMessage> = (0..COUNT)
-        .map(|i| WsMessage::Text(format!("bp-{i}")))
-        .collect();
-    assert_eq!(received, expected);
-    assert_eq!(ws.ready_state(), WsReadyState::Closed);
+    srv.stop(false).await;
+}
 
-    let _client = client_task.await.expect("client task");
+#[tokio::test]
+async fn inbound_overflow_drop_newest_keeps_heartbeat_and_ping_pong_alive() {
+    let config = WsConfig {
+        recv_queue_capacity: 2,
+        recv_overflow_policy: WsRecvOverflowPolicy::DropNewest,
+        heartbeat_interval_ms: Some(40),
+        heartbeat_timeout_ms: Some(120),
+        ..WsConfig::default()
+    };
+    let (port, mut ws_rx, srv) = start_custom_ws_server(config).await;
+
+    let mut client = RawWsClient::connect(port, "/overflow-drop").await;
+    let ws = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+        .await
+        .expect("accept ws timeout")
+        .expect("accepted ws");
+
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errors_cb = Arc::clone(&errors);
+    ws.on_error(move |err| {
+        lock(&errors_cb).push(err);
+    });
+
+    // Saturate the 2-slot inbound queue without calling ws.recv().
+    for i in 0..10 {
+        client.send_text(&format!("drop-{i}")).await;
+    }
+
+    // Send a client Ping while the inbound queue is completely full.
+    client.send_ping(b"client-hb").await;
+
+    // Pump server heartbeat Pings (replying with Pong) across multiple heartbeat windows
+    // while verifying we also get the Pong for our own Ping and never get terminated.
+    let mut saw_client_pong = false;
+    let mut server_pings = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(260);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, client.read_frame()).await {
+            Ok(Some((0x9, payload))) => {
+                server_pings += 1;
+                client.send_pong(&payload).await;
+            }
+            Ok(Some((0xA, payload))) => {
+                if payload == b"client-hb" {
+                    saw_client_pong = true;
+                }
+            }
+            Ok(Some((0x8, _))) => {
+                panic!("DropNewest must not close or terminate the connection under full in_rx");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                panic!("unexpected EOF under DropNewest while replying to heartbeats");
+            }
+            Err(_) => break,
+        }
+    }
+
+    assert!(
+        saw_client_pong,
+        "server must reply Pong to client Ping even when in_rx is full"
+    );
+    assert!(
+        server_pings >= 2,
+        "expected multiple heartbeat pings to succeed without terminate(), got {server_pings}"
+    );
+    assert_eq!(ws.ready_state(), WsReadyState::Open);
+    assert!(
+        !lock(&errors).is_empty(),
+        "expected DropNewest to emit inbound overflow error(s)"
+    );
+
+    client.send_close().await;
+    let mut drained = Vec::new();
+    while let Some(msg) = tokio::time::timeout(Duration::from_secs(2), ws.recv())
+        .await
+        .expect("recv drain timeout")
+    {
+        drained.push(msg);
+    }
+    assert_eq!(
+        drained,
+        vec![
+            WsMessage::Text("drop-0".to_owned()),
+            WsMessage::Text("drop-1".to_owned()),
+        ]
+    );
+
     srv.stop(false).await;
 }
 
 #[tokio::test]
 async fn recv_queue_capacity_zero_clamps_to_one_and_close_unblocks_backpressure() {
-    // 1. recv_queue_capacity = 0 clamps to 1 and delivers all frames in order.
+    // 1. recv_queue_capacity = 0 clamps to 1 and delivers frames in order when consumed.
     let config = WsConfig {
         recv_queue_capacity: 0,
+        recv_overflow_policy: WsRecvOverflowPolicy::DropNewest,
         ..WsConfig::default()
     };
     let (port, mut ws_rx, srv) = start_custom_ws_server(config).await;
@@ -548,18 +680,22 @@ async fn recv_queue_capacity_zero_clamps_to_one_and_close_unblocks_backpressure(
         .expect("accept ws timeout")
         .expect("accepted ws");
 
+    let mut got = Vec::new();
     for i in 0..5 {
         client.send_text(&format!("clamp-{i}")).await;
-    }
-    client.send_close().await;
-
-    let mut got = Vec::new();
-    while let Some(msg) = tokio::time::timeout(Duration::from_secs(5), ws.recv())
-        .await
-        .expect("recv timeout")
-    {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.recv())
+            .await
+            .expect("recv timeout")
+            .expect("expected clamped frame");
         got.push(msg);
     }
+    client.send_close().await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), ws.recv())
+            .await
+            .expect("recv close timeout"),
+        None
+    );
     assert_eq!(
         got,
         (0..5)
@@ -567,8 +703,8 @@ async fn recv_queue_capacity_zero_clamps_to_one_and_close_unblocks_backpressure(
             .collect::<Vec<_>>()
     );
 
-    // 2. Closing server-side while inbound channel is full and backpressured unblocks cleanly
-    //    and bounds buffered items to capacity (<= 1).
+    // 2. Flooding while recv_queue_capacity = 0 (clamped to 1) bounds buffered items to <= 1
+    //    and server-side close terminates recv() cleanly.
     let mut client2 = RawWsClient::connect(port, "/close-bp").await;
     let ws2 = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
         .await
@@ -588,10 +724,87 @@ async fn recv_queue_capacity_zero_clamps_to_one_and_close_unblocks_backpressure(
     {
         drained.push(msg);
     }
-    assert!(
-        drained.len() <= 1,
-        "expected bounded channel to hold at most 1 frame when recv_queue_capacity=0 clamps to 1, got {}",
-        drained.len()
+    assert_eq!(
+        drained,
+        vec![WsMessage::Text("flood-0".to_owned())],
+        "expected bounded channel to hold at most 1 frame when recv_queue_capacity=0 clamps to 1"
+    );
+
+    srv.stop(false).await;
+}
+
+#[tokio::test]
+async fn on_message_drains_early_post_upgrade_frames_in_fifo_order_without_overtaking() {
+    let (port, mut ws_rx, srv) = start_custom_ws_server(WsConfig::default()).await;
+
+    let mut client = RawWsClient::connect(port, "/early-frames").await;
+    let ws = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv())
+        .await
+        .expect("accept ws timeout")
+        .expect("accepted ws");
+
+    // Send early frames immediately after upgrade BEFORE registering on_message.
+    const EARLY: usize = 8;
+    const LATE: usize = 8;
+    for i in 0..EARLY {
+        client.send_text(&format!("early-{i}")).await;
+    }
+    // Give the dispatcher a moment to decode and buffer the early frames in in_rx.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let received_cb = Arc::clone(&received);
+    let (all_done_tx, all_done_rx) = oneshot::channel::<()>();
+    let all_done_tx = Arc::new(std::sync::Mutex::new(Some(all_done_tx)));
+    let all_done_cb = Arc::clone(&all_done_tx);
+
+    // Send late frames concurrently right as on_message begins draining early frames.
+    let late_sender = tokio::spawn(async move {
+        for i in 0..LATE {
+            client.send_text(&format!("late-{i}")).await;
+        }
+        client.send_close().await;
+        client
+    });
+
+    ws.on_message(move |msg| {
+        if let WsMessage::Text(t) = msg {
+            // Brief yield on early frames to widen the window for concurrent late frames
+            // attempting to overtake drained frames.
+            if t.starts_with("early-") {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut guard = lock(&received_cb);
+            guard.push(t);
+            if guard.len() == EARLY + LATE
+                && let Some(tx) = lock(&all_done_cb).take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), all_done_rx)
+        .await
+        .expect("timed out waiting for early + late frames")
+        .expect("all_done oneshot");
+    let _client = late_sender.await.expect("late sender task");
+
+    let mut expected = Vec::with_capacity(EARLY + LATE);
+    for i in 0..EARLY {
+        expected.push(format!("early-{i}"));
+    }
+    for i in 0..LATE {
+        expected.push(format!("late-{i}"));
+    }
+    assert_eq!(*lock(&received), expected);
+
+    // No messages should remain stranded in in_rx.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), ws.recv())
+            .await
+            .expect("recv after close timeout"),
+        None
     );
 
     srv.stop(false).await;

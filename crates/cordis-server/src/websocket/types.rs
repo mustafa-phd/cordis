@@ -15,6 +15,17 @@ pub const DEFAULT_WS_SEND_QUEUE_CAPACITY: usize = 256;
 /// Default bounded inbound message queue capacity per WebSocket connection.
 pub const DEFAULT_WS_RECV_QUEUE_CAPACITY: usize = 256;
 
+/// Policy applied when the bounded inbound WebSocket receive queue is full.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WsRecvOverflowPolicy {
+    /// Emit an inbound overflow error, send a clean RFC 6455 close frame, and close the socket.
+    #[default]
+    CloseConnection,
+    /// Emit an inbound overflow error and drop the newest incoming message while keeping control
+    /// frames (`Ping`, `Pong`, `Close`) flowing.
+    DropNewest,
+}
+
 /// Runtime configuration for accepted WebSocket connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WsConfig {
@@ -33,6 +44,9 @@ pub struct WsConfig {
     /// Bounded inbound message queue capacity per connection (`0` clamps to `1`).
     /// Defaults to [`DEFAULT_WS_RECV_QUEUE_CAPACITY`] (`256`).
     pub recv_queue_capacity: usize,
+    /// Policy applied when the bounded inbound message queue is full.
+    /// Defaults to [`WsRecvOverflowPolicy::CloseConnection`].
+    pub recv_overflow_policy: WsRecvOverflowPolicy,
 }
 
 impl Default for WsConfig {
@@ -43,6 +57,7 @@ impl Default for WsConfig {
             heartbeat_timeout_ms: None,
             send_queue_capacity: DEFAULT_WS_SEND_QUEUE_CAPACITY,
             recv_queue_capacity: DEFAULT_WS_RECV_QUEUE_CAPACITY,
+            recv_overflow_policy: WsRecvOverflowPolicy::CloseConnection,
         }
     }
 }
@@ -109,6 +124,29 @@ pub(super) struct CloseState {
     pub(super) listeners: Vec<CloseListener>,
 }
 
+pub(super) struct InboundState {
+    pub(super) listeners: Arc<[MessageListener]>,
+    pub(super) in_tx: Option<mpsc::Sender<WsMessage>>,
+    pub(super) draining: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InboundDelivery {
+    Delivered,
+    QueueFull,
+    Closed,
+}
+
+fn invoke_message_listeners(listeners: &[MessageListener], msg: WsMessage) {
+    let Some((last, rest)) = listeners.split_last() else {
+        return;
+    };
+    for cb in rest {
+        let _ = catch_unwind(AssertUnwindSafe(|| cb(msg.clone())));
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| last(msg)));
+}
+
 pub(super) struct WsInner {
     pub(super) id: u64,
     pub(super) protocol: Option<String>,
@@ -118,38 +156,58 @@ pub(super) struct WsInner {
     pub(super) closed_notify: Notify,
     pub(super) data_tx: mpsc::Sender<WsDataCommand>,
     pub(super) ctrl_tx: mpsc::UnboundedSender<WsControlCommand>,
-    pub(super) in_tx: Mutex<Option<mpsc::Sender<WsMessage>>>,
+    pub(super) inbound: Mutex<InboundState>,
     pub(super) in_rx: tokio::sync::Mutex<mpsc::Receiver<WsMessage>>,
-    pub(super) message_listeners: Mutex<Arc<[MessageListener]>>,
     pub(super) close_state: Mutex<CloseState>,
     pub(super) error_listeners: Mutex<Vec<ErrorListener>>,
 }
 
 impl WsInner {
-    /// Dispatches `msg` to registered `on_message` listeners if any exist.
-    /// Returns `None` when consumed by listeners, or `Some(msg)` when no listeners are registered.
+    /// Dispatches `msg` to registered `on_message` listeners if any exist and no initial queue
+    /// drain is in progress.
+    /// Returns `None` when consumed by listeners, or `Some(msg)` when no listeners are active.
     pub(super) fn dispatch_to_listeners(&self, msg: WsMessage) -> Option<WsMessage> {
-        let listeners = Arc::clone(&lock(&self.message_listeners));
-        let Some((last, rest)) = listeners.split_last() else {
-            return Some(msg);
+        let listeners = {
+            let state = lock(&self.inbound);
+            if state.draining || state.listeners.is_empty() {
+                return Some(msg);
+            }
+            Arc::clone(&state.listeners)
         };
-        for cb in rest {
-            let _ = catch_unwind(AssertUnwindSafe(|| cb(msg.clone())));
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| last(msg)));
+        invoke_message_listeners(&listeners, msg);
         None
+    }
+
+    /// Atomically dispatches `msg` to active `on_message` listeners or enqueues it onto the
+    /// bounded inbound channel without blocking.
+    pub(super) fn deliver_inbound(&self, msg: WsMessage) -> InboundDelivery {
+        let listeners = {
+            let state = lock(&self.inbound);
+            if !state.draining && !state.listeners.is_empty() {
+                Some(Arc::clone(&state.listeners))
+            } else {
+                return match state.in_tx.as_ref() {
+                    Some(tx) => match tx.try_send(msg) {
+                        Ok(()) => InboundDelivery::Delivered,
+                        Err(mpsc::error::TrySendError::Full(_)) => InboundDelivery::QueueFull,
+                        Err(mpsc::error::TrySendError::Closed(_)) => InboundDelivery::Closed,
+                    },
+                    None => InboundDelivery::Closed,
+                };
+            }
+        };
+        if let Some(listeners) = listeners {
+            invoke_message_listeners(&listeners, msg);
+        }
+        InboundDelivery::Delivered
     }
 
     pub(super) fn emit_message(&self, msg: WsMessage) {
         let _ = self.dispatch_to_listeners(msg);
     }
 
-    pub(super) fn inbound_sender(&self) -> Option<mpsc::Sender<WsMessage>> {
-        lock(&self.in_tx).clone()
-    }
-
     pub(super) fn close_inbound(&self) {
-        let _ = lock(&self.in_tx).take();
+        let _ = lock(&self.inbound).in_tx.take();
     }
 
     pub(super) fn emit_close(&self, code: Option<u16>, reason: String) {
@@ -344,15 +402,53 @@ impl ServerWebSocket {
     }
 
     /// Registers a listener invoked for each incoming WebSocket message.
+    ///
+    /// When registering the first listener, any frames already buffered in the inbound receive
+    /// queue are drained and delivered in exact FIFO order before subsequent frames bypass the
+    /// queue.
     pub fn on_message<F>(&self, listener: F)
     where
         F: Fn(WsMessage) + Send + Sync + 'static,
     {
-        let mut guard = lock(&self.inner.message_listeners);
-        let mut next = Vec::with_capacity(guard.len() + 1);
-        next.extend(guard.iter().cloned());
-        next.push(Arc::new(listener));
-        *guard = Arc::from(next);
+        let mut drained = Vec::new();
+        let mut listeners = {
+            let mut state = lock(&self.inner.inbound);
+            let was_empty = state.listeners.is_empty();
+            let mut next = Vec::with_capacity(state.listeners.len() + 1);
+            next.extend(state.listeners.iter().cloned());
+            next.push(Arc::new(listener));
+            state.listeners = Arc::from(next);
+            if !was_empty {
+                return;
+            }
+            if let Ok(mut rx) = self.inner.in_rx.try_lock() {
+                while let Ok(msg) = rx.try_recv() {
+                    drained.push(msg);
+                }
+            }
+            if drained.is_empty() {
+                return;
+            }
+            state.draining = true;
+            Arc::clone(&state.listeners)
+        };
+
+        loop {
+            for msg in drained.drain(..) {
+                invoke_message_listeners(&listeners, msg);
+            }
+            let mut state = lock(&self.inner.inbound);
+            if let Ok(mut rx) = self.inner.in_rx.try_lock() {
+                while let Ok(msg) = rx.try_recv() {
+                    drained.push(msg);
+                }
+            }
+            if drained.is_empty() {
+                state.draining = false;
+                return;
+            }
+            listeners = Arc::clone(&state.listeners);
+        }
     }
 
     /// Registers a listener invoked when the WebSocket connection closes.
@@ -409,9 +505,12 @@ impl ServerWebSocket {
             closed_notify: Notify::new(),
             data_tx,
             ctrl_tx,
-            in_tx: Mutex::new(Some(in_tx)),
+            inbound: Mutex::new(InboundState {
+                listeners: Arc::from([]),
+                in_tx: Some(in_tx),
+                draining: false,
+            }),
             in_rx: tokio::sync::Mutex::new(in_rx),
-            message_listeners: Mutex::new(Arc::from([])),
             close_state: Mutex::new(CloseState {
                 closed: None,
                 listeners: Vec::new(),
