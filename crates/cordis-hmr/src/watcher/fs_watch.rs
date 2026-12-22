@@ -7,7 +7,7 @@ use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_wasm_host::WasmSignatureEnvelope;
 use tokio::sync::mpsc;
 
-use crate::protocol::{HmrError, ReloadEvent};
+use crate::protocol::{HmrError, ReloadEvent, is_wasm_path};
 
 use super::debounce::run_debounce_loop;
 use super::types::{
@@ -17,14 +17,13 @@ use super::types::{
 
 impl WasmHmr {
     /// Watches a directory via [`cordis_fs::Fs::watch`] using [`WatchFilter::Patterns`]
-    /// and spawns a debounced reload task for changed `.wasm` files.
+    /// and spawns a debounced reload task for changed `.wasm` files and `.wasm.sig` sidecars.
     pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
         // Keep `debounce_ms` as `None` (default) so `HmrConfig::debounce` in
         // `run_debounce_loop` remains the single debounce window without double-debouncing.
+        let patterns = expand_watch_patterns(&self.inner.config.watch_patterns);
         let options = WatchOptions {
-            filter: Some(WatchFilter::Patterns(
-                self.inner.config.watch_patterns.clone(),
-            )),
+            filter: Some(WatchFilter::Patterns(patterns)),
             ..WatchOptions::default()
         };
         let (watcher, binding) = self.build_watch_binding(fs, dir, options)?;
@@ -320,7 +319,8 @@ impl WasmHmr {
             if url.scheme() == "file"
                 && let Ok(path) = url.to_file_path()
             {
-                let _ = tx.send(path);
+                let normalized = normalize_watched_path(path);
+                let _ = tx.send(normalized);
                 return;
             }
             if let Some(inner) = weak_for_cb.upgrade() {
@@ -396,6 +396,44 @@ impl WasmHmr {
             binding.dispose();
         }
     }
+}
+
+fn expand_watch_patterns(patterns: &[String]) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(patterns.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(patterns.len());
+    for pattern in patterns {
+        if seen.insert(pattern.clone()) {
+            expanded.push(pattern.clone());
+        }
+        let bytes = pattern.as_bytes();
+        if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".wasm") {
+            let mut sidecar = String::with_capacity(pattern.len() + 4);
+            sidecar.push_str(pattern);
+            sidecar.push_str(".sig");
+            if seen.insert(sidecar.clone()) {
+                expanded.push(sidecar);
+            }
+        }
+    }
+    expanded
+}
+
+fn strip_wasm_sig_sidecar(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    let bytes = file_name.as_bytes();
+    if bytes.len() <= 4 || !bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".sig") {
+        return None;
+    }
+    let stem = &file_name[..file_name.len() - 4];
+    if !is_wasm_path(stem) {
+        return None;
+    }
+    Some(path.with_file_name(stem))
+}
+
+fn normalize_watched_path(path: PathBuf) -> PathBuf {
+    let target = strip_wasm_sig_sidecar(&path).unwrap_or(path);
+    canonicalize_best_effort(&target)
 }
 
 fn canonical_parent_dir(canonical_file: &Path) -> PathBuf {
