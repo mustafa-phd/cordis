@@ -27,6 +27,9 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(cargo1.contains("serde"));
     assert!(cargo1.contains("futures-util"));
     assert!(cargo1.contains("postcard"));
+    assert!(cargo1.contains("unsafe_code = \"forbid\""));
+    assert!(cargo1.contains("overflow-checks = true"));
+    assert!(cargo1.contains("panic = \"unwind\""));
     assert!(!cargo1.contains("regex"));
     assert!(main1.contains("#![forbid(unsafe_code)]"));
     assert!(main1.contains("cordis_core"));
@@ -69,6 +72,8 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(cargo2.contains("cordis-guest"));
     assert!(cargo2.contains("serde"));
     assert!(cargo2.contains("postcard"));
+    assert!(cargo2.contains("unsafe_code = \"forbid\""));
+    assert!(cargo2.contains("overflow-checks = true"));
     assert!(!cargo2.contains("regex"));
     assert!(lib2.contains("#![forbid(unsafe_code)]"));
     assert!(lib2.contains("cordis_guest::prelude::*"));

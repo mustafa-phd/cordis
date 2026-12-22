@@ -15,7 +15,7 @@ mod watch;
 pub use compile::{
     atomic_write_wasm, atomic_write_wasm_signature, build_all_plugins,
     build_all_plugins_with_signing, build_single_plugin, build_single_plugin_with_signing,
-    run_build,
+    run_build, validate_rust_plugin_source,
 };
 pub use dev::{DevBuildEvent, DevWatchCoordinator, resolve_dev_signing_session, run_dev};
 #[cfg(feature = "hmr")]

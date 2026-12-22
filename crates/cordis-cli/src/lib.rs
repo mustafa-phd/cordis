@@ -61,6 +61,7 @@ pub use builder::{
     preset_build_command, preset_watch_extensions, preset_watch_filenames,
     resolve_dev_signing_session, resolve_plugin_builds, resolve_plugin_toolchain, run_build,
     run_dev, source_watch_filter, try_source_watch_filter, try_source_watch_filter_for_preset,
+    validate_rust_plugin_source,
 };
 #[cfg(all(feature = "runtime", feature = "hmr", not(target_arch = "wasm32")))]
 pub use builder::{DevHmrServer, dev_build_event_to_reload_event};
