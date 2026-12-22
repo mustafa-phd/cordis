@@ -339,6 +339,7 @@ fn run_doctor_internal(
 
     // 2. Config validation (mode overlay resolution, YAML syntax, aliases, env interpolation, WASM plugin policy).
     let mut valid_wasm_plugins = Vec::new();
+    let mut valid_wasm_plugin_ids = std::collections::HashMap::new();
     if config_readable {
         let check_cmd = match mode {
             Some(m) => format!("cordis check {display_path} --mode {m}"),
@@ -380,6 +381,7 @@ fn run_doctor_internal(
                         fix: None,
                     });
                     valid_wasm_plugins = check_report.wasm_plugins;
+                    valid_wasm_plugin_ids = check_report.wasm_plugin_ids;
                 } else {
                     let summary = check_report
                         .diagnostics
@@ -401,6 +403,7 @@ fn run_doctor_internal(
                         )),
                     });
                     valid_wasm_plugins = check_report.wasm_plugins;
+                    valid_wasm_plugin_ids = check_report.wasm_plugin_ids;
                 }
             }
             Err(diagnostics) => {
@@ -479,8 +482,10 @@ fn run_doctor_internal(
             .map(|l| l.with_trust_policy(cordis_wasm_host::WasmTrustPolicy::AllowUnsigned));
         for plugin in &valid_wasm_plugins {
             let resolved = resolve_plugin_disk_path(plugin, base_dir);
+            let configured_id = valid_wasm_plugin_ids.get(plugin).map(String::as_str);
             checks.push(verify_wasm_plugin_file(
                 plugin,
+                configured_id,
                 &resolved,
                 allow_unsigned_wasm,
                 &trust_store,
@@ -527,6 +532,7 @@ fn run_doctor_internal(
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_wasm_plugin_file(
     configured: &str,
+    configured_id: Option<&str>,
     resolved: &std::path::Path,
     allow_unsigned_wasm: bool,
     trust_store: &cordis_wasm_host::WasmTrustStore,
@@ -535,6 +541,25 @@ fn verify_wasm_plugin_file(
     >,
 ) -> DoctorCheck {
     let label = format!("WASM plugin ({configured})");
+    let expected_plugin_name = configured_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            crate::config::find_wasm_sidecar_manifest(resolved)
+                .and_then(|manifest_path| {
+                    crate::config::load_wasm_manifest_file(&manifest_path).ok()
+                })
+                .map(|manifest| manifest.name)
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            resolved
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(configured)
+                .to_string()
+        });
     let bytes = match std::fs::read(resolved) {
         Ok(b) => b,
         Err(err) => {
@@ -583,25 +608,21 @@ fn verify_wasm_plugin_file(
     }
 
     #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-    if let Some(loader) = wasm_loader {
-        let plugin_name = resolved
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(configured);
-        if let Err(err) = loader.compile_bytes(plugin_name, &bytes) {
-            return DoctorCheck {
-                name: label,
-                status: CheckStatus::Fail,
-                detail: format!(
-                    "Wasmtime component validation failed for {}: {err}",
-                    resolved.display()
-                ),
-                fix: Some(format!(
-                    "Rebuild {} as a valid WebAssembly Component (`cargo build --target {DEFAULT_WASM_BUILD_TARGET}`).",
-                    resolved.display()
-                )),
-            };
-        }
+    if let Some(loader) = wasm_loader
+        && let Err(err) = loader.compile_bytes(&expected_plugin_name, &bytes)
+    {
+        return DoctorCheck {
+            name: label,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "Wasmtime component validation failed for {}: {err}",
+                resolved.display()
+            ),
+            fix: Some(format!(
+                "Rebuild {} as a valid WebAssembly Component (`cargo build --target {DEFAULT_WASM_BUILD_TARGET}`).",
+                resolved.display()
+            )),
+        };
     }
 
     let digest = cordis_core::integrity::blake3_hash(&bytes);
@@ -618,7 +639,7 @@ fn verify_wasm_plugin_file(
                     sig_path.display()
                 ),
                 fix: Some(format!(
-                    "Sign with `cordis sign-wasm {} --key <secret-key.sk>` before production deployment (binds the sidecar manifest name or .wasm file stem by default; pass `--plugin-name <name>` for a custom logical name).",
+                    "Sign with `cordis sign-wasm {} --key <secret-key.sk> --plugin-name {expected_plugin_name}` before production deployment.",
                     resolved.display()
                 )),
             };
@@ -633,7 +654,7 @@ fn verify_wasm_plugin_file(
                 sig_path.display()
             ),
             fix: Some(format!(
-                "Sign with `cordis sign-wasm {} --key <secret-key.sk>` (binds the sidecar manifest name or .wasm file stem by default; pass `--plugin-name <name>` for a custom logical name) or pass `--allow-unsigned-wasm` for local dev.",
+                "Sign with `cordis sign-wasm {} --key <secret-key.sk> --plugin-name {expected_plugin_name}` or pass `--allow-unsigned-wasm` for local dev.",
                 resolved.display()
             )),
         };
@@ -650,8 +671,9 @@ fn verify_wasm_plugin_file(
                     sig_path.display()
                 ),
                 fix: Some(format!(
-                    "Check read permissions on {} or re-sign with `cordis sign-wasm`.",
-                    sig_path.display()
+                    "Check read permissions on {} or re-sign with `cordis sign-wasm {} --key <secret-key.sk> --plugin-name {expected_plugin_name}`.",
+                    sig_path.display(),
+                    resolved.display()
                 )),
             };
         }
@@ -668,7 +690,7 @@ fn verify_wasm_plugin_file(
                     sig_path.display()
                 ),
                 fix: Some(format!(
-                    "Re-sign {} with `cordis sign-wasm {} --key <secret-key.sk>` (binds the sidecar manifest name or .wasm file stem by default; pass `--plugin-name <name>` for a custom logical name).",
+                    "Re-sign {} with `cordis sign-wasm {} --key <secret-key.sk> --plugin-name {expected_plugin_name}`.",
                     resolved.display(),
                     resolved.display()
                 )),
@@ -698,18 +720,6 @@ fn verify_wasm_plugin_file(
             ),
         };
     }
-
-    let expected_plugin_name = crate::config::find_wasm_sidecar_manifest(resolved)
-        .and_then(|manifest_path| crate::config::load_wasm_manifest_file(&manifest_path).ok())
-        .map(|manifest| manifest.name)
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| {
-            resolved
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(configured)
-                .to_string()
-        });
 
     match trust_store.verify_envelope_with_digest(
         digest,

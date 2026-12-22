@@ -24,8 +24,8 @@ make
 
 # 2. Generate an ML-DSA-65 signing keypair and sign the .wasm component
 cordis keygen
-cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk
-cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk
+cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {{project_name}}
+cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {{project_name}}
 
 # 3. Run under strict ML-DSA-65 verification
 cordis run --trust-key ./cordis.ml-dsa-65.pk

@@ -11,6 +11,14 @@ fn print_cd_step(root_dir: &Path, cwd: &Path) {
     }
 }
 
+fn plugin_name_flag(cargo_name: &str, crate_ident: &str) -> String {
+    if cargo_name != crate_ident {
+        format!(" --plugin-name {cargo_name}")
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn print_next_steps(
     root_dir: &Path,
     cwd: &Path,
@@ -50,20 +58,26 @@ pub(super) fn print_next_steps(
             println!();
         }
         BuiltinTemplate::WasmPluginC => {
-            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
+            let cargo_name = to_valid_cargo_name(project);
+            let crate_ident = cargo_name.replace('-', "_");
+            let plugin_name_arg = plugin_name_flag(&cargo_name, &crate_ident);
             println!("  You can build, sign, and run your C WASM plugin with:\n");
             print_cd_step(root_dir, cwd);
             println!("  make");
             println!("  cordis keygen");
-            println!("  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk");
             println!(
-                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
+                "  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk{plugin_name_arg}"
+            );
+            println!(
+                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk{plugin_name_arg}"
             );
             println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
             println!();
         }
         BuiltinTemplate::WasmPluginGo => {
-            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
+            let cargo_name = to_valid_cargo_name(project);
+            let crate_ident = cargo_name.replace('-', "_");
+            let plugin_name_arg = plugin_name_flag(&cargo_name, &crate_ident);
             println!("  You can build, sign, and run your Go WASM plugin with:\n");
             print_cd_step(root_dir, cwd);
             println!("  wit-bindgen-go generate --world plugin --out internal/gen ./wit");
@@ -72,15 +86,19 @@ pub(super) fn print_next_steps(
                 "  tinygo build -target=wasip2 --wit-package ./wit --wit-world plugin -o ./build/{crate_ident}.wasm ."
             );
             println!("  cordis keygen");
-            println!("  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk");
             println!(
-                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
+                "  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk{plugin_name_arg}"
+            );
+            println!(
+                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk{plugin_name_arg}"
             );
             println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
             println!();
         }
         BuiltinTemplate::WasmPluginPython => {
-            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
+            let cargo_name = to_valid_cargo_name(project);
+            let crate_ident = cargo_name.replace('-', "_");
+            let plugin_name_arg = plugin_name_flag(&cargo_name, &crate_ident);
             println!("  You can build, sign, and run your Python WASM plugin with:\n");
             print_cd_step(root_dir, cwd);
             println!("  mkdir -p build");
@@ -88,22 +106,28 @@ pub(super) fn print_next_steps(
                 "  componentize-py -d wit -w plugin componentize app -o ./build/{crate_ident}.wasm"
             );
             println!("  cordis keygen");
-            println!("  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk");
             println!(
-                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
+                "  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk{plugin_name_arg}"
+            );
+            println!(
+                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk{plugin_name_arg}"
             );
             println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
             println!();
         }
         BuiltinTemplate::WasmPluginJs => {
-            let crate_ident = to_valid_cargo_name(project).replace('-', "_");
+            let cargo_name = to_valid_cargo_name(project);
+            let crate_ident = cargo_name.replace('-', "_");
+            let plugin_name_arg = plugin_name_flag(&cargo_name, &crate_ident);
             println!("  You can build, sign, and run your JS/TS WASM plugin with:\n");
             print_cd_step(root_dir, cwd);
             println!("  npm install && npm run build");
             println!("  cordis keygen");
-            println!("  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk");
             println!(
-                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk"
+                "  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk{plugin_name_arg}"
+            );
+            println!(
+                "  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk{plugin_name_arg}"
             );
             println!("  cordis run --trust-key ./cordis.ml-dsa-65.pk");
             println!();
