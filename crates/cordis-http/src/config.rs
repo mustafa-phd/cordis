@@ -380,19 +380,11 @@ pub_fns! {
     pub fn default_validate_status(status: u16) -> bool { (200..300).contains(&status) }
 }
 pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
-    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-    let u = {
-        let mut b = [0u8; 8];
-        let _ = getrandom::fill(&mut b);
-        (u64::from_le_bytes(b) >> 11) as f64 / ((1u64 << 53) as f64)
-    };
-    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-    let u = {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static S: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-        let z = S.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-        ((z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 11) as f64 / ((1u64 << 53) as f64)
-    };
+    let raw = crate::next_entropy_bytes();
+    let bits = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let u = (bits >> 11) as f64 / ((1u64 << 53) as f64);
     compute_backoff_delay_with_random(p, attempt, u)
 }
 

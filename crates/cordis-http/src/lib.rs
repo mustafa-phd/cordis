@@ -39,6 +39,32 @@ pub use ssrf::*;
 pub use transport::*;
 pub use types::*;
 
+pub(crate) fn next_entropy_bytes() -> [u8; 16] {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cordis-http:entropy:v1");
+    hasher.update(&seq.to_le_bytes());
+
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.update(&dur.as_nanos().to_le_bytes());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    hasher.update(&std::process::id().to_le_bytes());
+
+    let stack_hint = std::ptr::from_ref(&seq) as usize;
+    hasher.update(&stack_hint.to_le_bytes());
+
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    out
+}
+
 macro_rules! lru_fns { ($($it:item)*) => { $($it)* }; }
 
 pub(crate) struct LruCache<K, V> {
