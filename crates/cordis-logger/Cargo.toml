@@ -1,6 +1,6 @@
 [package]
 name = "cordis-logger"
-description = "Structured logging service with deterministic ANSI palette hashing, printf formatting, bounded buffering, and exporter failure suppression"
+description = "Structured logging service with hierarchical filtering, bounded ring buffering, console/file exporters, and exporter failure suppression"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
