@@ -9,6 +9,7 @@ mod config;
 mod doctor;
 mod graph;
 mod info;
+mod json_schema;
 mod schema;
 mod service_validation;
 

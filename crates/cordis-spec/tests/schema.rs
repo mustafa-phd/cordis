@@ -136,7 +136,7 @@ fn validates_array_and_element_paths() {
 #[test]
 fn validates_nested_object_strict_and_lenient_paths() {
     let retry_schema = SchemaType::object()
-        .documented(
+        .field(
             "backoffFactor",
             SchemaType::Number {
                 min: Some(1.0),
@@ -144,7 +144,6 @@ fn validates_nested_object_strict_and_lenient_paths() {
                 integer: false,
             },
             false,
-            "Exponential backoff multiplier",
         )
         .build();
     let root_schema = SchemaType::object()
@@ -241,7 +240,7 @@ fn validates_union_and_optional() {
 #[test]
 fn schema_type_round_trips_through_postcard() {
     let schema = SchemaType::object()
-        .documented(
+        .field(
             "mode",
             SchemaType::String {
                 min_len: Some(1),
@@ -249,7 +248,6 @@ fn schema_type_round_trips_through_postcard() {
                 one_of: Some(vec!["dev".into(), "prod".into()]),
             },
             true,
-            "Runtime mode",
         )
         .field(
             "retry",
@@ -505,8 +503,8 @@ fn format_did_you_mean_sorts_deduplicates_and_handles_boundaries_and_non_ascii()
 }
 
 #[test]
-fn path_stack_overflows_inline_buffer_and_materializes_deep_path() {
-    let depth = INLINE_PATH_FRAMES + 5;
+fn path_materializes_deep_nested_object_and_array_path() {
+    let depth = 21;
     let mut schema = SchemaType::Boolean;
     let mut valid = ConfigValue::Bool(true);
     let mut invalid = ConfigValue::Int(42);
@@ -539,422 +537,76 @@ fn path_stack_overflows_inline_buffer_and_materializes_deep_path() {
 }
 
 #[test]
-fn apply_defaults_materializes_nested_objects_arrays_maps_and_optionals() {
-    let endpoint_schema = SchemaType::object()
-        .field_with_default(
-            "host",
-            String::schema(),
-            true,
-            ConfigValue::String("127.0.0.1".into()),
-        )
-        .documented_with_default(
-            "port",
-            u16::schema(),
-            false,
-            "Listening port",
-            ConfigValue::Int(8080),
-        )
-        .build();
-
-    let root_schema = SchemaType::object()
-        .field_with_default(
-            "primary",
-            endpoint_schema.clone(),
-            false,
-            ConfigValue::object(vec![]),
-        )
-        .field(
-            "replicas",
-            SchemaType::Array {
-                items: Box::new(endpoint_schema.clone()),
-                max_items: None,
-            },
-            false,
-        )
-        .field(
-            "services",
-            SchemaType::Map {
-                values: Box::new(endpoint_schema.clone()),
-            },
-            false,
-        )
-        .field(
-            "fallback",
-            SchemaType::Optional {
-                inner: Box::new(endpoint_schema),
-            },
-            false,
-        )
-        .build();
-
-    let input = ConfigValue::object(vec![
-        (
-            "replicas".into(),
-            ConfigValue::Array(vec![
-                ConfigValue::object(vec![(
-                    "host".into(),
-                    ConfigValue::String("10.0.0.2".into()),
-                )]),
-                ConfigValue::object(vec![]),
-            ]),
-        ),
-        (
-            "services".into(),
-            ConfigValue::object(vec![
-                (
-                    "api".into(),
-                    ConfigValue::object(vec![("port".into(), ConfigValue::Int(9000))]),
-                ),
-                ("admin".into(), ConfigValue::object(vec![])),
-            ]),
-        ),
-        (
-            "fallback".into(),
-            ConfigValue::object(vec![(
-                "host".into(),
-                ConfigValue::String("10.0.0.9".into()),
-            )]),
-        ),
-    ]);
-
-    let out = root_schema.apply_defaults(&input);
-    assert!(root_schema.validate(&out).is_ok());
-
-    // Primary defaulted to {} and then recursively received host & port defaults.
+fn validates_numeric_bound_edge_cases_and_lazy_diagnostics() {
+    let exact = SchemaType::Number {
+        min: Some(42.0),
+        max: Some(42.0),
+        integer: true,
+    };
+    assert!(exact.validate(&ConfigValue::Int(42)).is_ok());
+    assert!(exact.validate(&ConfigValue::Float(42.0)).is_ok());
     assert_eq!(
-        out.get("primary").and_then(|v| v.get("host")),
-        Some(&ConfigValue::String("127.0.0.1".into()))
+        exact.validate(&ConfigValue::Int(41)).unwrap_err().message,
+        "41 is below the minimum 42"
     );
     assert_eq!(
-        out.get("primary").and_then(|v| v.get("port")),
-        Some(&ConfigValue::Int(8080))
+        exact.validate(&ConfigValue::Int(43)).unwrap_err().message,
+        "43 is above the maximum 42"
     );
 
-    // Array elements received defaults without overwriting explicit fields.
-    let replicas = out.get("replicas").and_then(ConfigValue::as_array).unwrap();
-    assert_eq!(
-        replicas[0].get("host"),
-        Some(&ConfigValue::String("10.0.0.2".into()))
-    );
-    assert_eq!(replicas[0].get("port"), Some(&ConfigValue::Int(8080)));
-    assert_eq!(
-        replicas[1].get("host"),
-        Some(&ConfigValue::String("127.0.0.1".into()))
-    );
-    assert_eq!(replicas[1].get("port"), Some(&ConfigValue::Int(8080)));
-
-    // Map entries received defaults without overwriting explicit fields.
-    let services = out.get("services").unwrap();
-    assert_eq!(
-        services.get("api").and_then(|v| v.get("host")),
-        Some(&ConfigValue::String("127.0.0.1".into()))
-    );
-    assert_eq!(
-        services.get("api").and_then(|v| v.get("port")),
-        Some(&ConfigValue::Int(9000))
-    );
-    assert_eq!(
-        services.get("admin").and_then(|v| v.get("host")),
-        Some(&ConfigValue::String("127.0.0.1".into()))
-    );
-    assert_eq!(
-        services.get("admin").and_then(|v| v.get("port")),
-        Some(&ConfigValue::Int(8080))
+    let zero_int = SchemaType::Number {
+        min: Some(0.0),
+        max: Some(0.0),
+        integer: true,
+    };
+    assert!(zero_int.validate(&ConfigValue::Float(-0.0)).is_ok());
+    assert!(
+        zero_int
+            .validate(&ConfigValue::Float(f64::NEG_INFINITY))
+            .unwrap_err()
+            .message
+            .contains("finite")
     );
 
-    // Non-null optional received nested defaults.
-    assert_eq!(
-        out.get("fallback").and_then(|v| v.get("host")),
-        Some(&ConfigValue::String("10.0.0.9".into()))
-    );
-    assert_eq!(
-        out.get("fallback").and_then(|v| v.get("port")),
-        Some(&ConfigValue::Int(8080))
-    );
+    assert!(i64::schema().validate(&ConfigValue::Int(i64::MIN)).is_ok());
+    assert!(i64::schema().validate(&ConfigValue::Int(i64::MAX)).is_ok());
+    let u64_err = u64::schema()
+        .validate(&ConfigValue::Int(i64::MIN))
+        .unwrap_err();
+    assert!(u64_err.message.contains(&i64::MIN.to_string()));
+    assert!(u64_err.message.contains("below the minimum"));
 
-    // Original input was not mutated by apply_defaults.
-    assert!(input.get("primary").is_none());
-}
+    // validate_all collects integer and bound violations together on floats.
+    let multi = SchemaType::Number {
+        min: Some(2.0),
+        max: Some(1.0),
+        integer: true,
+    };
+    let errs = multi.validate_all(&ConfigValue::Float(1.5)).unwrap_err();
+    assert_eq!(errs.len(), 3);
+    assert_eq!(errs[0].message, "expected integer, got 1.5");
+    assert_eq!(errs[1].message, "1.5 is below the minimum 2");
+    assert_eq!(errs[2].message, "1.5 is above the maximum 1");
 
-#[test]
-fn apply_defaults_preserves_explicit_values_and_explicit_null() {
-    let schema = SchemaType::object()
-        .field_with_default(
-            "label",
-            SchemaType::Optional {
-                inner: Box::new(String::schema()),
-            },
-            false,
-            ConfigValue::String("default-label".into()),
-        )
-        .field_with_default("enabled", bool::schema(), false, ConfigValue::Bool(true))
-        .field_with_default("retries", u32::schema(), false, ConfigValue::Int(3))
-        .build();
-
-    let mut value = ConfigValue::object(vec![
-        ("label".into(), ConfigValue::Null),
-        ("enabled".into(), ConfigValue::Bool(false)),
-    ]);
-
-    schema.apply_defaults_in_place(&mut value);
-    assert_eq!(value.get("label"), Some(&ConfigValue::Null));
-    assert_eq!(value.get("enabled"), Some(&ConfigValue::Bool(false)));
-    assert_eq!(value.get("retries"), Some(&ConfigValue::Int(3)));
-    assert!(schema.validate(&value).is_ok());
-}
-
-#[test]
-fn apply_defaults_and_json_schema_respect_max_schema_depth() {
-    let mut schema = SchemaType::object()
-        .field_with_default("leaf", bool::schema(), false, ConfigValue::Bool(true))
-        .build();
-    let mut value = ConfigValue::object(vec![]);
-    for _ in 0..=MAX_SCHEMA_DEPTH {
-        schema = SchemaType::Array {
-            items: Box::new(schema),
-            max_items: None,
-        };
-        value = ConfigValue::Array(vec![value]);
-    }
-
-    // Must terminate without stack overflow; deepest leaf beyond MAX_SCHEMA_DEPTH is untouched.
-    let materialized = schema.apply_defaults(&value);
-    let mut cursor = &materialized;
-    for _ in 0..=MAX_SCHEMA_DEPTH {
-        cursor = &cursor.as_array().unwrap()[0];
-    }
-    assert!(cursor.get("leaf").is_none());
-
-    // JSON Schema export must also terminate cleanly at MAX_SCHEMA_DEPTH.
-    let json_schema = schema.to_json_schema();
-    assert_eq!(
-        json_schema.get("$schema"),
-        Some(&ConfigValue::String(JSON_SCHEMA_DRAFT_2020_12.into()))
+    // Bulk numeric validation on valid ints & floats.
+    let bulk_schema = SchemaType::Array {
+        items: Box::new(SchemaType::Number {
+            min: Some(-1000.0),
+            max: Some(1000.0),
+            integer: false,
+        }),
+        max_items: None,
+    };
+    let bulk = ConfigValue::Array(
+        (0..2000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    ConfigValue::Int(i - 1000)
+                } else {
+                    ConfigValue::Float((i - 1000) as f64 + 0.5)
+                }
+            })
+            .collect(),
     );
-    let mut node = &json_schema;
-    for _ in 0..MAX_SCHEMA_DEPTH {
-        node = node.get("items").unwrap();
-    }
-    assert_eq!(node, &ConfigValue::object(vec![]));
-}
-
-#[test]
-fn field_defaults_round_trip_through_postcard() {
-    let schema = SchemaType::object()
-        .field_with_default("port", u16::schema(), false, ConfigValue::Int(3000))
-        .documented_with_default(
-            "host",
-            String::schema(),
-            true,
-            "Bind address",
-            ConfigValue::String("0.0.0.0".into()),
-        )
-        .field("token", String::schema(), false)
-        .build();
-
-    let bytes = encode_wire(&schema).expect("encode schema with defaults");
-    let decoded: SchemaType = decode_wire(&bytes).expect("decode schema with defaults");
-    assert_eq!(decoded, schema);
-}
-
-#[test]
-fn exports_json_schema_draft_2020_12_for_all_variants() {
-    let schema = SchemaType::object()
-        .field("anyField", SchemaType::Any, false)
-        .field("nullField", SchemaType::Null, false)
-        .field_with_default(
-            "boolField",
-            SchemaType::Boolean,
-            true,
-            ConfigValue::Bool(true),
-        )
-        .documented_with_default(
-            "intField",
-            SchemaType::Number {
-                min: Some(1.0),
-                max: Some(10.0),
-                integer: true,
-            },
-            true,
-            "An integer count",
-            ConfigValue::Int(5),
-        )
-        .field(
-            "floatField",
-            SchemaType::Number {
-                min: Some(0.5),
-                max: None,
-                integer: false,
-            },
-            false,
-        )
-        .field(
-            "strField",
-            SchemaType::String {
-                min_len: Some(2),
-                max_len: Some(8),
-                one_of: Some(vec!["dev".into(), "prod".into()]),
-            },
-            false,
-        )
-        .field(
-            "arrField",
-            SchemaType::Array {
-                items: Box::new(SchemaType::Boolean),
-                max_items: Some(4),
-            },
-            false,
-        )
-        .field(
-            "mapField",
-            SchemaType::Map {
-                values: Box::new(String::schema()),
-            },
-            false,
-        )
-        .field(
-            "optField",
-            SchemaType::Optional {
-                inner: Box::new(String::schema()),
-            },
-            false,
-        )
-        .field(
-            "unionField",
-            SchemaType::Union {
-                variants: vec![SchemaType::Boolean, String::schema()],
-            },
-            false,
-        )
-        .field(
-            "lenientObj",
-            SchemaType::object()
-                .field("x", SchemaType::Boolean, false)
-                .lenient()
-                .build(),
-            false,
-        )
-        .build();
-
-    let exported = schema.to_json_schema();
-    assert_eq!(
-        exported.get("$schema"),
-        Some(&ConfigValue::String(JSON_SCHEMA_DRAFT_2020_12.into()))
-    );
-    assert_eq!(
-        exported.get("type"),
-        Some(&ConfigValue::String("object".into()))
-    );
-    assert_eq!(
-        exported.get("additionalProperties"),
-        Some(&ConfigValue::Bool(false))
-    );
-    assert_eq!(
-        exported.get("required"),
-        Some(&ConfigValue::Array(vec![
-            ConfigValue::String("boolField".into()),
-            ConfigValue::String("intField".into()),
-        ]))
-    );
-
-    let props = exported.get("properties").unwrap();
-    assert_eq!(props.get("anyField"), Some(&ConfigValue::object(vec![])));
-    assert_eq!(
-        props.get("nullField").and_then(|v| v.get("type")),
-        Some(&ConfigValue::String("null".into()))
-    );
-    assert_eq!(
-        props.get("boolField"),
-        Some(&ConfigValue::object(vec![
-            ("type".into(), ConfigValue::String("boolean".into())),
-            ("default".into(), ConfigValue::Bool(true)),
-        ]))
-    );
-    assert_eq!(
-        props.get("intField"),
-        Some(&ConfigValue::object(vec![
-            ("type".into(), ConfigValue::String("integer".into())),
-            ("minimum".into(), ConfigValue::Float(1.0)),
-            ("maximum".into(), ConfigValue::Float(10.0)),
-            (
-                "description".into(),
-                ConfigValue::String("An integer count".into())
-            ),
-            ("default".into(), ConfigValue::Int(5)),
-        ]))
-    );
-    assert_eq!(
-        props.get("floatField"),
-        Some(&ConfigValue::object(vec![
-            ("type".into(), ConfigValue::String("number".into())),
-            ("minimum".into(), ConfigValue::Float(0.5)),
-        ]))
-    );
-    assert_eq!(
-        props.get("strField"),
-        Some(&ConfigValue::object(vec![
-            ("type".into(), ConfigValue::String("string".into())),
-            ("minLength".into(), ConfigValue::Int(2)),
-            ("maxLength".into(), ConfigValue::Int(8)),
-            (
-                "enum".into(),
-                ConfigValue::Array(vec![
-                    ConfigValue::String("dev".into()),
-                    ConfigValue::String("prod".into()),
-                ]),
-            ),
-        ]))
-    );
-    assert_eq!(
-        props.get("arrField"),
-        Some(&ConfigValue::object(vec![
-            ("type".into(), ConfigValue::String("array".into())),
-            (
-                "items".into(),
-                ConfigValue::object(vec![("type".into(), ConfigValue::String("boolean".into()))]),
-            ),
-            ("maxItems".into(), ConfigValue::Int(4)),
-        ]))
-    );
-    assert_eq!(
-        props.get("mapField"),
-        Some(&ConfigValue::object(vec![
-            ("type".into(), ConfigValue::String("object".into())),
-            (
-                "additionalProperties".into(),
-                ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))]),
-            ),
-        ]))
-    );
-    assert_eq!(
-        props.get("optField"),
-        Some(&ConfigValue::object(vec![(
-            "anyOf".into(),
-            ConfigValue::Array(vec![
-                ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))]),
-                ConfigValue::object(vec![("type".into(), ConfigValue::String("null".into()))]),
-            ]),
-        )]))
-    );
-    assert_eq!(
-        props.get("unionField"),
-        Some(&ConfigValue::object(vec![(
-            "anyOf".into(),
-            ConfigValue::Array(vec![
-                ConfigValue::object(vec![("type".into(), ConfigValue::String("boolean".into()))]),
-                ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))]),
-            ]),
-        )]))
-    );
-    assert_eq!(
-        props
-            .get("lenientObj")
-            .and_then(|v| v.get("additionalProperties")),
-        Some(&ConfigValue::Bool(true))
-    );
-
-    let rendered = schema.to_json_schema_string();
-    assert!(rendered.contains("\"$schema\": \"https://json-schema.org/draft/2020-12/schema\""));
-    assert!(rendered.contains("\"description\": \"An integer count\""));
-    assert!(rendered.contains("\"default\": 5"));
+    assert!(bulk_schema.validate(&bulk).is_ok());
 }

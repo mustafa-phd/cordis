@@ -104,7 +104,7 @@ fn reloads_updated_files_on_restart() {
     assert_eq!(first.env.get("CORDIS_ENV_A"), Some("old"));
     assert_eq!(first.env.get("CORDIS_ENV_B"), Some("old"));
 
-    reader.write(".env", "CORDIS_ENV_A=new\n");
+    reader.insert(".env", "CORDIS_ENV_A=new\n");
     let second = load_env_with_reader(&reader, &BTreeMap::new()).unwrap();
     assert_eq!(second.env.get("CORDIS_ENV_A"), Some("new"));
     assert_eq!(second.env.get("CORDIS_ENV_B"), None);

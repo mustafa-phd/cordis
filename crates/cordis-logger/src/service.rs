@@ -1,151 +1,145 @@
-mod dispatch;
-mod sampler;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use serde::{Deserialize, Serialize};
 
-use crate::console::ConsoleExporter;
-use crate::exporter::{ExportOutcome, Exporter, ExporterConfig};
-use crate::format::{Logger, expand_error};
 use crate::level::{
-    DYNAMIC_MAX_LEVEL, LogLevelFilter, LoggerLevel, MAX_NUMERIC_LOG_LEVEL, max_enabled_level,
+    LogLevelFilter, LoggerLevel, lookup_hierarchical_level, max_enabled_level,
     resolve_env_log_filter, resolve_env_log_filter_from,
 };
-use crate::lock::{lock, read, write};
-use crate::redact::{ActiveNodes, CompiledRedact, RedactConfig, redact_error_cow};
-use crate::value::{LogError, LogValue, LoggerType, Message, TraceContext};
+use crate::output::{ConsoleExporter, RedactConfig, to_json_value_string};
+use crate::{LogError, LogValue, LoggerType, Message, lock, read, write};
 
-use dispatch::{push_ring_buffer, reject_entry};
-use sampler::BurstSampler;
-
-/// Default bounded buffer capacity in [`LoggerService`].
 pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
+pub const DEFAULT_MAX_LENGTH: usize = 10_240;
+pub const C16: [u8; 6] = [6, 2, 3, 4, 5, 1];
+pub const C256: [u8; 75] = [
+    20, 21, 26, 27, 32, 33, 38, 39, 40, 41, 42, 43, 44, 45, 56, 57, 62, 63, 68, 69, 74, 75, 76, 77,
+    78, 79, 80, 81, 92, 93, 98, 99, 112, 113, 129, 134, 135, 148, 149, 160, 161, 162, 163, 164,
+    165, 166, 167, 168, 169, 170, 171, 172, 173, 178, 179, 184, 185, 196, 197, 198, 199, 200, 201,
+    202, 203, 204, 205, 206, 207, 208, 209, 214, 215, 220, 221,
+];
 
-/// Clock source for timestamping log messages (injectable for deterministic testing).
-pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-#[inline]
-const fn pack_active_levels(max_active: u8, max_exporter_override: u8) -> u16 {
-    ((max_exporter_override as u16) << 8) | (max_active as u16)
+/// Output format mode for log exporters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    #[default]
+    Pretty,
+    Json,
+    Postcard,
 }
 
-#[inline]
-const fn unpack_active_levels(packed: u16) -> (u8, u8) {
-    (packed as u8, (packed >> 8) as u8)
-}
-
-#[inline]
-const fn clamp_static_level(level: u8) -> u8 {
-    if level == LoggerLevel::Off.as_u8() {
-        level
-    } else if level > MAX_NUMERIC_LOG_LEVEL {
-        MAX_NUMERIC_LOG_LEVEL
-    } else {
-        level
+impl OutputFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pretty" => Some(Self::Pretty),
+            "json" => Some(Self::Json),
+            "postcard" => Some(Self::Postcard),
+            _ => None,
+        }
     }
-}
 
-fn exporter_max_level(cfg: &ExporterConfig, env_filter: Option<&LogLevelFilter>) -> u8 {
-    let fallback = env_filter.map_or(LoggerLevel::Info.as_u8(), |f| {
-        f.max_level_with_fallback(LoggerLevel::Info.as_u8())
-    });
-    match &cfg.meta.levels {
-        None => fallback,
-        Some(levels) => {
-            let max_configured = levels
-                .values()
-                .copied()
-                .fold(LoggerLevel::Off.as_u8(), max_enabled_level);
-            if levels.contains_key("default") {
-                max_configured
-            } else {
-                max_enabled_level(max_configured, fallback)
-            }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pretty => "pretty",
+            Self::Json => "json",
+            Self::Postcard => "postcard",
         }
     }
 }
 
-fn exporter_override_max_level(cfg: &ExporterConfig) -> u8 {
-    match &cfg.meta.levels {
-        None => LoggerLevel::Off.as_u8(),
-        Some(levels) => levels
-            .values()
-            .copied()
-            .fold(LoggerLevel::Off.as_u8(), max_enabled_level),
+/// Configuration for a log [`Exporter`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExporterConfig {
+    pub colors: Option<u8>,
+    pub max_length: Option<usize>,
+    pub levels: Option<BTreeMap<String, u8>>,
+    pub format: OutputFormat,
+    pub redact: Option<RedactConfig>,
+}
+
+impl ExporterConfig {
+    pub fn new() -> Self {
+        Self::default()
     }
-}
-
-fn detect_static_config(exporter: &dyn Exporter) -> Option<Arc<ExporterConfig>> {
-    let first = exporter.shared_config().ok()?;
-    let second = exporter.shared_config().ok()?;
-    Arc::ptr_eq(&first, &second).then_some(first)
-}
-
-fn recompute_active_levels(
-    exporters: &[Arc<RegisteredExporter>],
-    env_filter: Option<&LogLevelFilter>,
-) -> (u8, u8) {
-    let mut max_active = LoggerLevel::Off.as_u8();
-    let mut max_exporter_override = LoggerLevel::Off.as_u8();
-    for entry in exporters {
-        match &entry.static_config {
-            Some(cfg) => {
-                max_active = max_enabled_level(
-                    max_active,
-                    clamp_static_level(exporter_max_level(cfg, env_filter)),
-                );
-                max_exporter_override = max_enabled_level(
-                    max_exporter_override,
-                    clamp_static_level(exporter_override_max_level(cfg)),
-                );
-            }
-            None => return (DYNAMIC_MAX_LEVEL, DYNAMIC_MAX_LEVEL),
+    pub fn with_default_level(mut self, level: u8) -> Self {
+        self.levels
+            .get_or_insert_with(BTreeMap::new)
+            .insert("default".to_owned(), level);
+        self
+    }
+    pub fn with_level_filter(mut self, filter: &LogLevelFilter) -> Self {
+        let map = self.levels.get_or_insert_with(BTreeMap::new);
+        if let Some(default) = filter.default_level() {
+            map.insert("default".to_owned(), default);
         }
+        map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
+        self
     }
-    (max_active, max_exporter_override)
+    pub fn with_format(mut self, format: OutputFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
+        if let Some(levels) = &self.levels {
+            if let Some(l) = lookup_hierarchical_level(name, |k| levels.get(k).copied()) {
+                return l;
+            }
+            if let Some(&default) = levels.get("default") {
+                return default;
+            }
+        }
+        fallback.unwrap_or(LoggerLevel::Info.as_u8())
+    }
+
+    pub(crate) fn max_enabled(&self) -> u8 {
+        let Some(levels) = &self.levels else {
+            return LoggerLevel::Info.as_u8();
+        };
+        let init = if levels.contains_key("default") {
+            LoggerLevel::Off.as_u8()
+        } else {
+            LoggerLevel::Info.as_u8()
+        };
+        levels.values().copied().fold(init, max_enabled_level)
+    }
 }
 
-struct RegisteredExporter {
+/// Sink receiving structured log [`Message`]s from [`LoggerService`].
+pub trait Exporter: Send + Sync {
+    fn config(&self) -> ExporterConfig {
+        ExporterConfig::default()
+    }
+    fn export(&self, message: &Message) -> Result<(), String>;
+    fn flush(&self) {}
+}
+
+struct ExporterEntry {
     id: u64,
     exporter: Arc<dyn Exporter>,
-    static_config: Option<Arc<ExporterConfig>>,
-    static_redact: Option<Arc<CompiledRedact>>,
-    sampler: Option<Box<BurstSampler>>,
-    dropped: AtomicU64,
-    is_buffer: bool,
-    success: AtomicU64,
-    reported: Mutex<Option<u64>>,
+    config: ExporterConfig,
+    last_success: AtomicU64,
+    last_reported: AtomicU64,
 }
 
-struct RingBuffer {
-    limit: usize,
-    messages: VecDeque<Arc<Message>>,
-}
-
-struct RegistryState {
-    sn_exporter: u64,
-    buffer_exporter_id: Option<u64>,
+struct Registry {
+    exporters: Vec<Arc<ExporterEntry>>,
     console_exporter_id: Option<u64>,
-    exporters: Arc<Vec<Arc<RegisteredExporter>>>,
-    exporter_index: HashMap<u64, Arc<RegisteredExporter>>,
-    redact: Option<Arc<CompiledRedact>>,
-    env_filter: Option<Arc<LogLevelFilter>>,
+    env_filter: Option<LogLevelFilter>,
 }
 
 struct ServiceState {
+    registry: RwLock<Registry>,
+    buffer: Mutex<(usize, VecDeque<Message>)>,
     sn_message: AtomicU64,
-    active_levels: AtomicU16,
-    clock: ClockFn,
-    empty_bindings: Arc<BTreeMap<String, LogValue>>,
-    report_logger_name: Arc<str>,
-    buffer: Mutex<RingBuffer>,
-    registry: RwLock<RegistryState>,
+    sn_exporter: AtomicU64,
+    max_level: AtomicU8,
 }
 
-/// Central logging service managing registered exporters, bounded message buffering,
-/// lazy sequence allocation, and per-exporter failure suppression.
+/// Central structured logging service (`std:logger`).
 #[derive(Clone)]
 pub struct LoggerService {
     state: Arc<ServiceState>,
@@ -158,403 +152,101 @@ impl Default for LoggerService {
 }
 
 impl LoggerService {
-    /// Creates a new `LoggerService` with a default 1,000-entry bounded buffer exporter
-    /// and a default [`ConsoleExporter`] sink.
     pub fn new() -> Self {
-        Self::with_clock(default_clock())
-    }
-
-    /// Creates a new `LoggerService` with a custom clock function (useful for tests & WASM).
-    pub fn with_clock(clock: ClockFn) -> Self {
-        let initial_env = resolve_env_log_filter().map(Arc::new);
+        let reg = Registry {
+            exporters: Vec::new(),
+            console_exporter_id: None,
+            env_filter: resolve_env_log_filter(),
+        };
         let service = Self {
             state: Arc::new(ServiceState {
+                registry: RwLock::new(reg),
+                buffer: Mutex::new((DEFAULT_BUFFER_SIZE, VecDeque::new())),
                 sn_message: AtomicU64::new(0),
-                active_levels: AtomicU16::new(pack_active_levels(
-                    LoggerLevel::Off.as_u8(),
-                    LoggerLevel::Off.as_u8(),
-                )),
-                clock,
-                empty_bindings: Arc::new(BTreeMap::new()),
-                report_logger_name: Arc::from("logger"),
-                buffer: Mutex::new(RingBuffer {
-                    limit: DEFAULT_BUFFER_SIZE,
-                    messages: VecDeque::new(),
-                }),
-                registry: RwLock::new(RegistryState {
-                    sn_exporter: 0,
-                    buffer_exporter_id: None,
-                    console_exporter_id: None,
-                    exporters: Arc::new(Vec::new()),
-                    exporter_index: HashMap::new(),
-                    redact: None,
-                    env_filter: initial_env,
-                }),
+                sn_exporter: AtomicU64::new(0),
+                max_level: AtomicU8::new(LoggerLevel::Info.as_u8()),
             }),
         };
-
-        // Built-in ring-buffer exporter matching packages/logger/src/index.ts:L428-L440.
-        let weak_state = Arc::downgrade(&service.state);
-        struct BufferExporter {
-            config: Arc<ExporterConfig>,
-            state: Weak<ServiceState>,
-        }
-        impl Exporter for BufferExporter {
-            fn config(&self) -> Result<ExporterConfig, LogError> {
-                Ok((*self.config).clone())
-            }
-            fn shared_config(&self) -> Result<Arc<ExporterConfig>, LogError> {
-                Ok(Arc::clone(&self.config))
-            }
-            fn export(&self, message: &Message) -> ExportOutcome {
-                if let Some(state) = self.state.upgrade() {
-                    push_ring_buffer(&state.buffer, Arc::new(message.clone()));
-                }
-                ExportOutcome::Delivered
-            }
-        }
-        let buffer_id = service.register_exporter_inner(
-            Arc::new(BufferExporter {
-                config: Arc::new(ExporterConfig::new().with_colors(Some(3))),
-                state: weak_state,
-            }),
-            true,
-        );
-        let console_id = service.register_exporter_inner(Arc::new(ConsoleExporter::new()), false);
-        {
-            let mut guard = write(&service.state.registry);
-            guard.buffer_exporter_id = Some(buffer_id);
-            guard.console_exporter_id = Some(console_id);
-        }
+        let cid = service.register_exporter(Arc::new(ConsoleExporter::new()));
+        write(&service.state.registry).console_exporter_id = Some(cid);
         service
     }
 
-    /// Flushes all registered exporters (including the built-in [`ConsoleExporter`]).
-    pub fn flush(&self) {
-        let exporters = Arc::clone(&read(&self.state.registry).exporters);
-        for entry in exporters.iter() {
-            entry.exporter.flush();
-        }
-    }
-
-    /// Re-reads `CORDIS_LOG_LEVEL` / `LOG_LEVEL` from the process environment, updates the
-    /// cached level filter and atomic dispatch fast path, and returns the resolved default level.
-    pub fn refresh_env_log_level(&self) -> Option<u8> {
-        self.refresh_env_log_filter()
-            .and_then(|filter| filter.default_level())
-    }
-
-    /// Re-reads the log level filter using a custom environment lookup, updates the cached
-    /// level filter and atomic dispatch fast path, and returns the resolved default level.
-    pub fn refresh_env_log_level_from<F>(&self, get_var: F) -> Option<u8>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        self.refresh_env_log_filter_from(get_var)
-            .and_then(|filter| filter.default_level())
-    }
-
-    /// Re-reads `CORDIS_LOG_LEVEL` / `LOG_LEVEL` from the process environment, updates the
-    /// cached [`LogLevelFilter`] and atomic dispatch fast path, and returns the resolved filter.
-    pub fn refresh_env_log_filter(&self) -> Option<LogLevelFilter> {
-        self.apply_env_log_filter(resolve_env_log_filter())
-    }
-
-    /// Re-reads the [`LogLevelFilter`] using a custom environment lookup, updates the cached
-    /// filter and atomic dispatch fast path, and returns the resolved filter.
-    pub fn refresh_env_log_filter_from<F>(&self, get_var: F) -> Option<LogLevelFilter>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        self.apply_env_log_filter(resolve_env_log_filter_from(get_var))
-    }
-
-    /// Replaces the active runtime [`LogLevelFilter`] (or clears it when `None`),
-    /// updating the cached filter and atomic dispatch fast path under the registry write lock.
-    pub fn set_level_filter(&self, filter: Option<LogLevelFilter>) {
-        let mut guard = write(&self.state.registry);
-        guard.env_filter = filter.map(Arc::new);
-        let (max_active, max_exporter_override) =
-            recompute_active_levels(&guard.exporters, guard.env_filter.as_deref());
-        self.state.active_levels.store(
-            pack_active_levels(max_active, max_exporter_override),
-            Ordering::Release,
-        );
-    }
-
-    /// Returns a clone of the currently active runtime [`LogLevelFilter`], if any.
-    pub fn level_filter(&self) -> Option<LogLevelFilter> {
-        read(&self.state.registry).env_filter.as_deref().cloned()
-    }
-
-    fn apply_env_log_filter(&self, next: Option<LogLevelFilter>) -> Option<LogLevelFilter> {
-        self.set_level_filter(next.clone());
-        next
-    }
-
-    /// Returns `true` if at least one external log exporter (excluding the built-in
-    /// in-memory buffer exporter) is currently registered.
-    pub fn has_external_exporter(&self) -> bool {
-        let guard = read(&self.state.registry);
-        guard
-            .exporters
-            .iter()
-            .any(|entry| Some(entry.id) != guard.buffer_exporter_id)
-    }
-
-    /// Returns the numeric exporter ID of the default [`ConsoleExporter`] if it is still
-    /// registered, or `None` if it has been removed or cleared.
     pub fn console_exporter_id(&self) -> Option<u64> {
         read(&self.state.registry).console_exporter_id
     }
 
-    /// Configures service-wide declarative path redaction applied before dispatch to all
-    /// exporters (including the built-in in-memory ring buffer).
-    pub fn set_redact(&self, config: Option<RedactConfig>) {
-        let compiled = config
-            .as_ref()
-            .and_then(CompiledRedact::from_config)
-            .map(Arc::new);
-        write(&self.state.registry).redact = compiled;
+    pub fn has_external_exporter(&self) -> bool {
+        !read(&self.state.registry).exporters.is_empty()
     }
 
-    /// Creates a named [`Logger`] backed by this service.
-    pub fn logger(&self, name: impl Into<String>) -> Logger {
-        let name = name.into();
-        let shared_name: Arc<str> = Arc::from(name.as_str());
-        Logger {
-            name,
-            level: None,
-            fiber: None,
-            bindings: Arc::clone(&self.state.empty_bindings),
-            trace_context: None,
-            shared_name,
-            service: self.clone(),
-        }
-    }
-
-    /// Creates a [`Logger`] with explicit name, default level, and fiber label.
-    pub fn logger_with_options(
-        &self,
-        name: impl Into<String>,
-        level: Option<u8>,
-        fiber: Option<String>,
-    ) -> Logger {
-        let name = name.into();
-        let shared_name: Arc<str> = Arc::from(name.as_str());
-        Logger {
-            name,
-            level,
-            fiber,
-            bindings: Arc::clone(&self.state.empty_bindings),
-            trace_context: None,
-            shared_name,
-            service: self.clone(),
-        }
-    }
-
-    /// Sets the maximum number of messages retained in the built-in ring buffer.
-    pub fn set_buffer_size(&self, size: usize) {
-        let mut guard = lock(&self.state.buffer);
-        guard.limit = size;
-        while guard.messages.len() > size {
-            guard.messages.pop_front();
-        }
-    }
-
-    /// Returns a snapshot of the bounded ring buffer in chronological order.
-    pub fn buffer_snapshot(&self) -> Vec<Message> {
-        lock(&self.state.buffer)
-            .messages
-            .iter()
-            .map(|msg| (**msg).clone())
-            .collect()
-    }
-
-    /// Returns the current sequence number (`_snMessage`).
     pub fn sequence_number(&self) -> u64 {
         self.state.sn_message.load(Ordering::Acquire)
     }
 
-    /// Returns the number of log events shed by burst sampling for the given exporter ID,
-    /// or `None` if no exporter with that ID is currently registered.
-    pub fn exporter_dropped_count(&self, exporter_id: u64) -> Option<u64> {
-        let guard = read(&self.state.registry);
-        guard
-            .exporter_index
-            .get(&exporter_id)
-            .map(|entry| entry.dropped.load(Ordering::Acquire))
-    }
-
-    /// Registers an exporter and returns its numeric ID (pass to [`Self::remove_exporter`]).
     pub fn register_exporter(&self, exporter: Arc<dyn Exporter>) -> u64 {
-        self.register_exporter_inner(exporter, false)
-    }
-
-    fn register_exporter_inner(&self, exporter: Arc<dyn Exporter>, is_buffer: bool) -> u64 {
-        let static_config = detect_static_config(exporter.as_ref());
-        let static_redact = static_config.as_ref().and_then(|cfg| {
-            cfg.meta
-                .redact
-                .as_ref()
-                .and_then(|r| match &cfg.compiled_redact {
-                    Some(compiled) if compiled.source == *r => Some(Arc::clone(compiled)),
-                    _ => CompiledRedact::from_config(r).map(Arc::new),
-                })
+        let id = self.state.sn_exporter.fetch_add(1, Ordering::Relaxed) + 1;
+        let entry = Arc::new(ExporterEntry {
+            id,
+            config: exporter.config(),
+            exporter,
+            last_success: AtomicU64::new(0),
+            last_reported: AtomicU64::new(0),
         });
-
-        let needs_sampler = match &static_config {
-            Some(cfg) => cfg.meta.sampling.is_some(),
-            None => true,
-        };
-        let sampler = needs_sampler.then(|| Box::new(BurstSampler::new()));
-
-        let (id, registered) = {
-            let mut guard = write(&self.state.registry);
-            guard.sn_exporter += 1;
-            let id = guard.sn_exporter;
-            let entry = Arc::new(RegisteredExporter {
-                id,
-                exporter: Arc::clone(&exporter),
-                static_config,
-                static_redact,
-                sampler,
-                dropped: AtomicU64::new(0),
-                is_buffer,
-                success: AtomicU64::new(0),
-                reported: Mutex::new(None),
-            });
-            let mut next = (*guard.exporters).clone();
-            next.push(Arc::clone(&entry));
-            guard.exporter_index.insert(id, Arc::clone(&entry));
-            let (max_active, max_exporter_override) =
-                recompute_active_levels(&next, guard.env_filter.as_deref());
-            guard.exporters = Arc::new(next);
-            self.state.active_levels.store(
-                pack_active_levels(max_active, max_exporter_override),
-                Ordering::Release,
-            );
-            (id, entry)
-        };
-        if !is_buffer {
-            let weak_entry = Arc::downgrade(&registered);
-            let weak_reject = Arc::downgrade(&self.state);
-            registered.exporter.attach_settlement(
-                Arc::new(move |sn| {
-                    if let Some(entry) = weak_entry.upgrade() {
-                        entry.success.fetch_max(sn, Ordering::AcqRel);
-                    }
-                }),
-                Arc::new(move |sn, err| {
-                    if let Some(state) = weak_reject.upgrade() {
-                        let service = LoggerService { state };
-                        service.reject_export(id, sn, false, err);
-                    }
-                }),
-            );
-        }
+        let mut reg = write(&self.state.registry);
+        reg.exporters.push(entry);
+        self.recompute_max(&reg);
         id
     }
 
-    /// Removes a previously registered exporter by ID. Returns `true` if removed.
     pub fn remove_exporter(&self, id: u64) -> bool {
-        let removed_entry = {
-            let mut guard = write(&self.state.registry);
-            let entry = guard.exporter_index.remove(&id);
-            if entry.is_some() {
-                let mut next = (*guard.exporters).clone();
-                next.retain(|item| item.id != id);
-                if guard.buffer_exporter_id == Some(id) {
-                    guard.buffer_exporter_id = None;
-                }
-                if guard.console_exporter_id == Some(id) {
-                    guard.console_exporter_id = None;
-                }
-                let (max_active, max_exporter_override) =
-                    recompute_active_levels(&next, guard.env_filter.as_deref());
-                guard.exporters = Arc::new(next);
-                self.state.active_levels.store(
-                    pack_active_levels(max_active, max_exporter_override),
-                    Ordering::Release,
-                );
+        let mut reg = write(&self.state.registry);
+        let before = reg.exporters.len();
+        reg.exporters.retain(|e| e.id != id);
+        let removed = reg.exporters.len() != before;
+        if removed {
+            if reg.console_exporter_id == Some(id) {
+                reg.console_exporter_id = None;
             }
-            entry
-        };
-        if let Some(entry) = removed_entry {
-            entry.exporter.detach_settlement();
-            true
-        } else {
-            false
+            self.recompute_max(&reg);
+        }
+        removed
+    }
+
+    pub fn refresh_env_log_filter_from<F: Fn(&str) -> Option<String>>(&self, get_var: F) {
+        let mut reg = write(&self.state.registry);
+        reg.env_filter = resolve_env_log_filter_from(get_var);
+        self.recompute_max(&reg);
+    }
+
+    pub fn set_buffer_size(&self, capacity: usize) {
+        {
+            let mut buf = lock(&self.state.buffer);
+            buf.0 = capacity;
+            while buf.1.len() > capacity {
+                buf.1.pop_front();
+            }
+        }
+        self.recompute_max(&read(&self.state.registry));
+    }
+
+    pub fn buffer_snapshot(&self) -> Vec<Message> {
+        lock(&self.state.buffer).1.iter().cloned().collect()
+    }
+
+    pub fn flush(&self) {
+        for entry in read(&self.state.registry).exporters.clone() {
+            entry.exporter.flush();
         }
     }
 
-    /// Removes all registered exporters (including the default buffer and console exporters).
-    pub fn clear_exporters(&self) {
-        let old_exporters = {
-            let mut guard = write(&self.state.registry);
-            let old = Arc::clone(&guard.exporters);
-            guard.exporters = Arc::new(Vec::new());
-            guard.exporter_index.clear();
-            guard.buffer_exporter_id = None;
-            guard.console_exporter_id = None;
-            self.state.active_levels.store(
-                pack_active_levels(LoggerLevel::Off.as_u8(), LoggerLevel::Off.as_u8()),
-                Ordering::Release,
-            );
-            old
-        };
-        for entry in old_exporters.iter() {
-            entry.exporter.detach_settlement();
+    pub fn logger(&self, name: impl Into<String>) -> Logger {
+        Logger {
+            name: name.into(),
+            level: None,
+            bindings: BTreeMap::new(),
+            service: self.clone(),
         }
-    }
-
-    /// Marks an asynchronous export `(exporter_id, sn)` as delivered.
-    pub fn resolve_export(&self, exporter_id: u64, sn: u64, is_report: bool) {
-        if is_report {
-            return;
-        }
-        let guard = read(&self.state.registry);
-        if let Some(entry) = guard.exporter_index.get(&exporter_id) {
-            entry.success.fetch_max(sn, Ordering::AcqRel);
-        }
-    }
-
-    /// Marks an asynchronous export `(exporter_id, sn)` as failed and reports the error
-    /// if failure suppression allows it.
-    pub fn reject_export(&self, exporter_id: u64, sn: u64, is_report: bool, error: LogError) {
-        if is_report {
-            return;
-        }
-        let entry = {
-            let guard = read(&self.state.registry);
-            guard.exporter_index.get(&exporter_id).cloned()
-        };
-        let should_report = entry.is_some_and(|entry| reject_entry(&entry, sn));
-        if should_report {
-            self.report_error(&error);
-        }
-    }
-
-    pub fn log(
-        &self,
-        kind: LoggerType,
-        level: u8,
-        args: Vec<LogValue>,
-        name: &str,
-        logger_level: Option<u8>,
-        fiber: Option<&str>,
-    ) {
-        let shared_name: Arc<str> = Arc::from(name);
-        self.log_shared_with_trace(
-            kind,
-            level,
-            args,
-            &shared_name,
-            logger_level,
-            fiber,
-            &self.state.empty_bindings,
-            None,
-        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -564,171 +256,313 @@ impl LoggerService {
         level: u8,
         args: Vec<LogValue>,
         name: &str,
-        logger_level: Option<u8>,
         fiber: Option<&str>,
+        level_override: Option<u8>,
         bindings: &BTreeMap<String, LogValue>,
     ) {
-        let shared_name: Arc<str> = Arc::from(name);
-        let shared_bindings = if bindings.is_empty() {
-            Arc::clone(&self.state.empty_bindings)
-        } else {
-            Arc::new(bindings.clone())
-        };
-        self.log_shared_with_trace(
-            kind,
-            level,
-            args,
-            &shared_name,
-            logger_level,
-            fiber,
-            &shared_bindings,
-            None,
-        );
-    }
-
-    #[inline]
-    pub(crate) fn now_ms(&self) -> u64 {
-        (self.state.clock)()
-    }
-
-    #[inline]
-    pub(crate) fn is_level_enabled(&self, level: u8, logger_level: Option<u8>) -> bool {
-        let off = LoggerLevel::Off.as_u8();
-        if level == off {
-            return false;
-        }
-        let (max_active, max_exporter_override) =
-            unpack_active_levels(self.state.active_levels.load(Ordering::Acquire));
-        if max_active == DYNAMIC_MAX_LEVEL {
-            return true;
-        }
-        if logger_level == Some(off) {
-            return max_exporter_override != off && level <= max_exporter_override;
-        }
-        let effective_max = logger_level.map_or(max_active, |ll| max_enabled_level(max_active, ll));
-        effective_max != off && level <= effective_max
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn log_shared_with_trace(
-        &self,
-        kind: LoggerType,
-        level: u8,
-        args: Vec<LogValue>,
-        name: &Arc<str>,
-        logger_level: Option<u8>,
-        fiber: Option<&str>,
-        bindings: &Arc<BTreeMap<String, LogValue>>,
-        explicit_trace: Option<TraceContext>,
-    ) {
-        self.log_shared_with_trace_and_ts(
-            kind,
-            level,
-            args,
-            name,
-            logger_level,
-            fiber,
-            bindings,
-            explicit_trace,
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn log_shared_with_trace_and_ts(
-        &self,
-        kind: LoggerType,
-        level: u8,
-        args: Vec<LogValue>,
-        name: &Arc<str>,
-        logger_level: Option<u8>,
-        fiber: Option<&str>,
-        bindings: &Arc<BTreeMap<String, LogValue>>,
-        explicit_trace: Option<TraceContext>,
-        ts_override: Option<u64>,
-    ) {
-        if !self.is_level_enabled(level, logger_level) {
-            return;
-        }
-        if args.len() == 1
-            && let LogValue::Error(err) = &args[0]
-        {
-            let service_redact = read(&self.state.registry).redact.clone();
-            let effective_err = match &service_redact {
-                Some(compiled) => {
-                    let root = ActiveNodes::single(compiled.root());
-                    let mut ancestors = Vec::new();
-                    redact_error_cow(
-                        err,
-                        &root,
-                        &compiled.source.censor,
-                        compiled.source.remove,
-                        0,
-                        &mut ancestors,
-                    )
-                }
-                None => Cow::Borrowed(err),
-            };
-            for expanded in expand_error(effective_err.as_ref()) {
-                self.dispatch(
-                    kind,
-                    level,
-                    vec![LogValue::Error(expanded)],
-                    false,
-                    name,
-                    logger_level,
-                    fiber,
-                    bindings,
-                    explicit_trace,
-                    ts_override,
-                );
-            }
-            return;
-        }
         self.dispatch(
             kind,
             level,
             args,
-            false,
             name,
-            logger_level,
             fiber,
+            level_override,
             bindings,
-            explicit_trace,
-            ts_override,
+            false,
         );
     }
 
-    fn report_error(&self, error: &LogError) {
-        for expanded in expand_error(error) {
+    fn recompute_max(&self, reg: &Registry) {
+        let mut max = if reg.exporters.is_empty() && lock(&self.state.buffer).0 > 0 {
+            LoggerLevel::Info.as_u8()
+        } else {
+            LoggerLevel::Off.as_u8()
+        };
+        for entry in &reg.exporters {
+            max = max_enabled_level(max, entry.config.max_enabled());
+        }
+        if let Some(env) = &reg.env_filter {
+            max = max_enabled_level(max, env.max_enabled());
+        }
+        self.state.max_level.store(max, Ordering::Release);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &self,
+        kind: LoggerType,
+        level: u8,
+        args: Vec<LogValue>,
+        name: &str,
+        fiber: Option<&str>,
+        level_override: Option<u8>,
+        bindings: &BTreeMap<String, LogValue>,
+        is_report: bool,
+    ) {
+        let fast_max = self.state.max_level.load(Ordering::Acquire);
+        if fast_max == LoggerLevel::Off.as_u8() || (level_override.is_none() && level > fast_max) {
+            return;
+        }
+        let (exporters, env_filter) = {
+            let reg = read(&self.state.registry);
+            (reg.exporters.clone(), reg.env_filter.clone())
+        };
+        let env_level = env_filter.as_ref().and_then(|f| f.effective_level(name));
+        let mut msg: Option<Message> = None;
+        let mut make_msg = || Message {
+            sn: self.state.sn_message.fetch_add(1, Ordering::Relaxed) + 1,
+            ts: now_epoch_ms(),
+            name: Arc::from(name),
+            kind,
+            level,
+            args: args.clone(),
+            fiber: fiber.map(ToOwned::to_owned),
+            bindings: bindings.clone(),
+        };
+
+        let mut failures = Vec::new();
+        for entry in &exporters {
+            let target = entry
+                .config
+                .effective_level(name, env_level.or(level_override));
+            if target == LoggerLevel::Off.as_u8() || target < level {
+                continue;
+            }
+            let record = msg.get_or_insert_with(&mut make_msg);
+            match entry.exporter.export(record) {
+                Ok(()) if !is_report => {
+                    entry.last_success.fetch_max(record.sn, Ordering::AcqRel);
+                }
+                Err(err) if !is_report => {
+                    let rep = entry.last_reported.load(Ordering::Acquire);
+                    let ok = entry.last_success.load(Ordering::Acquire);
+                    if rep == 0 || (rep < ok && ok < record.sn) {
+                        entry.last_reported.store(record.sn, Ordering::Release);
+                        failures.push(err);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let mut buf = lock(&self.state.buffer)
+            && buf.0 > 0
+        {
+            if exporters.is_empty() {
+                let target = env_level
+                    .or(level_override)
+                    .unwrap_or(LoggerLevel::Info.as_u8());
+                if target != LoggerLevel::Off.as_u8() && target >= level {
+                    msg.get_or_insert_with(&mut make_msg);
+                }
+            }
+            if let Some(record) = &msg {
+                buf.1.push_back(record.clone());
+                while buf.1.len() > buf.0 {
+                    buf.1.pop_front();
+                }
+            }
+        }
+
+        for err in failures {
+            let args = vec![LogValue::Error(LogError::new(err))];
             self.dispatch(
                 LoggerType::Error,
-                LoggerLevel::Error.as_u8(),
-                vec![LogValue::Error(expanded)],
+                0,
+                args,
+                "logger",
+                None,
+                None,
+                &BTreeMap::new(),
                 true,
-                &self.state.report_logger_name,
-                None,
-                None,
-                &self.state.empty_bindings,
-                None,
-                None,
             );
         }
     }
 }
 
-fn default_clock() -> ClockFn {
+fn now_epoch_ms() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        Arc::new(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0)
-        })
-    }
+    return std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
     #[cfg(target_arch = "wasm32")]
-    {
-        Arc::new(|| 0)
+    0
+}
+
+/// Named logging facade exposing `error`, `warn`, `info`, and `debug` methods.
+#[derive(Clone)]
+pub struct Logger {
+    pub name: String,
+    pub level: Option<u8>,
+    pub bindings: BTreeMap<String, LogValue>,
+    service: LoggerService,
+}
+
+impl Logger {
+    pub fn child(&self, extra: impl IntoIterator<Item = (String, LogValue)>) -> Self {
+        let mut child = self.clone();
+        child.bindings.extend(extra);
+        child
     }
+
+    pub fn error(&self, args: Vec<LogValue>) {
+        self.log(LoggerType::Error, 0, args);
+    }
+    pub fn warn(&self, args: Vec<LogValue>) {
+        self.log(LoggerType::Warn, 1, args);
+    }
+    pub fn info(&self, args: Vec<LogValue>) {
+        self.log(LoggerType::Info, 2, args);
+    }
+    pub fn debug(&self, args: Vec<LogValue>) {
+        self.log(LoggerType::Debug, 3, args);
+    }
+
+    pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
+        let batches = if args.len() == 1
+            && let LogValue::Error(err) = &args[0]
+        {
+            expand_error(err)
+                .into_iter()
+                .map(|e| vec![LogValue::Error(e)])
+                .collect()
+        } else {
+            vec![args]
+        };
+        for batch in batches {
+            self.service.dispatch(
+                kind,
+                level,
+                batch,
+                &self.name,
+                None,
+                self.level,
+                &self.bindings,
+                false,
+            );
+        }
+    }
+
+    /// Computes a deterministic ANSI palette index using exact JavaScript `i32` wrapping math.
+    pub fn code(name: &str, color_depth: u8) -> Option<u8> {
+        if color_depth == 0 {
+            return None;
+        }
+        let hash = name.encode_utf16().fold(0i32, |h, u| {
+            (h << 3)
+                .wrapping_sub(h)
+                .wrapping_add(i32::from(u))
+                .wrapping_add(13)
+        });
+        let palette: &[u8] = if color_depth >= 2 { &C256 } else { &C16 };
+        Some(palette[(hash.unsigned_abs() as usize) % palette.len()])
+    }
+
+    /// Wraps `value` in ANSI color escape sequences for `color_depth`.
+    pub fn color(color_depth: u8, code: u8, value: &str, decoration: &str) -> String {
+        if color_depth == 0 {
+            return value.to_owned();
+        }
+        let deco = if color_depth >= 2 { decoration } else { "" };
+        let fg = if code < 8 {
+            format!("3{code}")
+        } else {
+            format!("38;5;{code}")
+        };
+        format!("\x1b[{fg}{deco}m{value}\x1b[0m")
+    }
+
+    /// Formats `message` using printf-style placeholders and per-line truncation.
+    pub fn format(config: &ExporterConfig, message: &Message) -> String {
+        let mut args = message.args.iter();
+        let mut out = String::new();
+        let depth = config.colors.unwrap_or(0);
+
+        if let Some(first) = args.next() {
+            match first {
+                LogValue::String(tpl) => {
+                    let mut chars = tpl.chars().peekable();
+                    while let Some(ch) = chars.next() {
+                        if ch == '%'
+                            && let Some(&spec) = chars.peek()
+                            && matches!(spec, '%' | 's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'c' | 'C')
+                        {
+                            chars.next();
+                            if spec == '%' {
+                                out.push('%');
+                            } else {
+                                let v = args.next().unwrap_or(&LogValue::Null);
+                                let piece = match spec {
+                                    's' => v.to_string(),
+                                    'd' | 'i' => match v.as_number() {
+                                        n if n.is_finite() => (n.trunc() as i64).to_string(),
+                                        _ => "NaN".to_owned(),
+                                    },
+                                    'f' => v.as_number().to_string(),
+                                    'o' | 'O' => to_json_value_string(v),
+                                    'C' => {
+                                        let t = v.to_string();
+                                        Logger::code(&message.name, depth)
+                                            .map_or(t.clone(), |c| Logger::color(depth, c, &t, ""))
+                                    }
+                                    _ => String::new(),
+                                };
+                                out.push_str(&piece);
+                            }
+                            continue;
+                        }
+                        out.push(ch);
+                    }
+                }
+                LogValue::Error(err) => out.push_str(err.display_text()),
+                other => out.push_str(&to_json_value_string(other)),
+            }
+        }
+
+        for arg in args {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&match arg {
+                LogValue::Array(_) | LogValue::Object(_) | LogValue::Error(_) => {
+                    to_json_value_string(arg)
+                }
+                _ => arg.to_string(),
+            });
+        }
+
+        let max_len = config.max_length.unwrap_or(DEFAULT_MAX_LENGTH);
+        out.split('\n')
+            .map(|raw| {
+                let mut chars = raw.strip_suffix('\r').unwrap_or(raw).chars();
+                let prefix: String = chars.by_ref().take(max_len).collect();
+                if chars.next().is_some() {
+                    format!("{prefix}...")
+                } else {
+                    prefix
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Expands nested `cause` chains and `AggregateError` members.
+pub fn expand_error(error: &LogError) -> Vec<LogError> {
+    fn walk(err: &LogError, depth: usize, out: &mut Vec<LogError>) {
+        if depth < 32 {
+            if let Some(cause) = &err.cause {
+                walk(cause, depth + 1, out);
+            } else if err.name == "AggregateError" && !err.errors.is_empty() {
+                for m in &err.errors {
+                    walk(m, depth + 1, out);
+                }
+                return;
+            }
+        }
+        out.push(err.clone());
+    }
+    let mut out = Vec::new();
+    walk(error, 0, &mut out);
+    out
 }

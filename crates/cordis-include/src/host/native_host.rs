@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::group::Group;
+use crate::{
+    DiagnosticWarning, GroupAction, HostError, IsolatePlan, ModuleHandle, SourceLocation,
+    SpecHostBoundary,
+};
 use cordis_core::lock::lock;
 use cordis_core::{Context, RealmId};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
-use cordis_spec::{
-    ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
-    PathSegment, SourceLocation, SpecHostBoundary,
-};
+use cordis_spec::{ConfigValue, GROUP_NAME, PathSegment};
 
 use super::types::{
     ActiveIsolateMap, ComponentMap, WasmExprEvaluator, decl_name, extract_group_items_slice,
@@ -32,7 +33,7 @@ pub struct NativeSpecHost {
     base_ctx: Context,
     effective_ctx: Context,
     active_isolates: ActiveIsolateMap,
-    local_realms: HashMap<cordis_spec::RealmId, RealmId>,
+    local_realms: HashMap<crate::RealmId, RealmId>,
     global_realms: HashMap<(String, String), RealmId>,
     components: ComponentMap,
     expr_evaluator: Option<WasmExprEvaluator>,

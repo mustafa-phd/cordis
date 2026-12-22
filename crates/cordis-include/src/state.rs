@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::DiagnosticWarning;
 use cordis_core::integrity::{Blake3Hash, IntegrityLedger, blake3_hash};
 use cordis_core::lock::lock;
 use cordis_core::{Context, EventKey, SyncMode};
 use cordis_fs::{Fs, Watcher};
-use cordis_spec::{ConfigValue, DiagnosticWarning};
+use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -261,7 +262,7 @@ impl Include {
         path: &[cordis_spec::PathSegment],
         expr: &str,
         offset: usize,
-    ) -> Option<cordis_spec::value::SourceLocation> {
+    ) -> Option<crate::SourceLocation> {
         lock(&self.state.inner)
             .engine
             .locate_expr(path, expr, offset)

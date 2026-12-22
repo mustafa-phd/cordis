@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::{GroupAction, HostError};
 use cordis_core::integrity::{Blake3Hash, Blake3Hasher};
 use cordis_core::lock::lock;
 use cordis_package_wasm::manifest::{
@@ -10,7 +11,7 @@ use cordis_package_wasm::manifest::{
 use cordis_package_wasm::{
     WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile,
 };
-use cordis_spec::{ConfigValue, GROUP_NAME, GroupAction, HostError};
+use cordis_spec::{ConfigValue, GROUP_NAME};
 
 use super::manifest::{
     resolve_decl_wasm_manifest, resolve_decl_wasm_manifest_with_sidecar, validate_decl_wasm_config,

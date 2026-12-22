@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::{Component, Context, EffectOutput, FiberState};
 use cordis_fs::{Fs, FsProvider, LocalFs};
+use cordis_include::SpecHostBoundary as _;
 use cordis_include::{
     ComponentMap, Group, Include, IncludeConfig, NativeSpecHost, build_spec_spawner,
 };
 use cordis_package_wasm::{WasmPluginLoader, WasmTrustPolicy};
-use cordis_spec::SpecHostBoundary as _;
 use url::Url;
 
 use crate::helpers::{TempDir, build_config_echo_plugin_wasm};

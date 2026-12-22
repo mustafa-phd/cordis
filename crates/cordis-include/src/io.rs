@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::SpecHostBoundary as _;
 use cordis_core::integrity::{Blake3Hash, blake3_hash};
 use cordis_core::lock::lock;
 use cordis_fs::{AccessMode, FsErrorCode, PathInput, VersionedText, WriteOptions};
-use cordis_spec::{ConfigValue, PathSegment, SpecHostBoundary as _, dump_json_array};
+use cordis_spec::{ConfigValue, PathSegment, dump_json_array};
 use futures_util::future::{join, join_all};
 
 use crate::engine::LoadReconcileError;
@@ -287,7 +288,7 @@ impl Include {
                 if !issues.is_empty() {
                     return Err(LoadReconcileError::EnvInterpolation(issues).into());
                 }
-                let actions = cordis_spec::diff_group(&prev_eff, &interp);
+                let actions = crate::diff_group(&prev_eff, &interp);
                 Some(
                     prevalidate_wasm_actions_async_with_profile(
                         &actions,
@@ -412,7 +413,7 @@ impl Include {
             |_, _| true,
         )?);
         let next_tree = inner.engine.interpolate_tree(&next_tree)?;
-        let actions = cordis_spec::diff_group(&inner.host.group().config(), &next_tree);
+        let actions = crate::diff_group(&inner.host.group().config(), &next_tree);
         if !actions.is_empty()
             && let Err(err) = inner.host.apply_group_actions(&actions)
         {

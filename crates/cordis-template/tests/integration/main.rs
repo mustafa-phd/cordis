@@ -7,4 +7,5 @@ mod control_flow;
 mod core_vm;
 mod hardening;
 mod security_ssr;
+mod signed_bundles;
 mod streaming_timeout;

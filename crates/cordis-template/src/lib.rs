@@ -15,9 +15,13 @@ pub mod vm;
 pub mod watcher;
 
 pub use cache::{
-    CacheUpdateOutcome, SignedTemplateBundle, TEMPLATE_BUNDLE_CONTEXT, TemplateCache, TemplateId,
+    CacheUpdateOutcome, SignedTemplateBundle, TEMPLATE_BUNDLE_CONTEXT, TEMPLATE_BUNDLE_VERSION,
+    TemplateCache, TemplateId, TemplateTrustStore,
 };
-pub use codec::{DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded, from_postcard_with_max_depth};
+pub use codec::{
+    DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded,
+    from_postcard_with_limits, from_postcard_with_max_depth,
+};
 pub use cordis_ssr::{
     ClientDirective, VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template,
     escape_text, is_void_tag, sanitize_srcset_attr, sanitize_url_attr,
@@ -292,20 +296,48 @@ pub mod codec {
 
     use crate::error::TemplateError;
 
+    /// Default maximum raw byte length permitted when decoding `postcard` payloads (4 MiB).
+    pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
+
     /// Default maximum container/enum nesting depth permitted when decoding `postcard` payloads.
     pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
 
-    /// Decodes a `postcard` payload using [`DEFAULT_MAX_POSTCARD_DEPTH`] and rejects trailing bytes.
+    /// Decodes a `postcard` payload using [`DEFAULT_MAX_POSTCARD_BYTES`] and
+    /// [`DEFAULT_MAX_POSTCARD_DEPTH`], rejecting oversized inputs and trailing bytes.
     pub fn from_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TemplateError> {
-        from_postcard_with_max_depth(bytes, DEFAULT_MAX_POSTCARD_DEPTH)
+        from_postcard_with_limits(
+            bytes,
+            DEFAULT_MAX_POSTCARD_BYTES,
+            DEFAULT_MAX_POSTCARD_DEPTH,
+        )
     }
 
     /// Decodes a `postcard` payload with an explicit container/enum nesting depth limit
-    /// and rejects any trailing bytes with [`TemplateError::Codec`].
+    /// and [`DEFAULT_MAX_POSTCARD_BYTES`], rejecting oversized inputs and trailing bytes
+    /// with [`TemplateError::Codec`].
     pub fn from_postcard_with_max_depth<T: DeserializeOwned>(
         bytes: &[u8],
         max_depth: usize,
     ) -> Result<T, TemplateError> {
+        from_postcard_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, max_depth)
+    }
+
+    /// Decodes a `postcard` payload with explicit raw byte-length and nesting-depth caps.
+    ///
+    /// Rejects `bytes.len() > max_bytes` with [`TemplateError::Codec`] in O(1) time before
+    /// constructing `postcard::Deserializer` or performing any allocations.
+    pub fn from_postcard_with_limits<T: DeserializeOwned>(
+        bytes: &[u8],
+        max_bytes: usize,
+        max_depth: usize,
+    ) -> Result<T, TemplateError> {
+        if bytes.len() > max_bytes {
+            return Err(TemplateError::Codec(format!(
+                "postcard payload length {} exceeds maximum {} bytes",
+                bytes.len(),
+                max_bytes
+            )));
+        }
         let mut inner = postcard::Deserializer::from_bytes(bytes);
         let state = DepthState {
             depth: Cell::new(0),

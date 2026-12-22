@@ -481,10 +481,12 @@ dependencies = [
  "cordis-core",
  "cordis-fs",
  "cordis-package-wasm",
+ "cordis-server",
  "futures-util",
  "getrandom 0.4.4",
  "ntex",
  "serde",
+ "sonic-rs",
  "tokio",
  "url",
  "wat",
@@ -539,8 +541,8 @@ dependencies = [
  "cordis-env",
  "postcard",
  "serde",
+ "serde_json",
  "sonic-rs",
- "tokio",
 ]
 
 [[package]]

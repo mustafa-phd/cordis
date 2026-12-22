@@ -239,7 +239,7 @@ async fn declarative_wasm_plugin_receives_declared_inject_capabilities() {
 async fn apply_isolate_plan_enforces_context_isolation_realms() {
     use cordis_core::{Component, EffectOutput, Inject};
     use cordis_include::{ActiveIsolateMap, NativeSpecHost};
-    use cordis_spec::{GroupAction, IsolatePlan, NewLocalRealm, SpecHostBoundary as _};
+    use cordis_include::{GroupAction, IsolatePlan, NewLocalRealm, SpecHostBoundary as _};
     use std::sync::Mutex;
 
     let root_ctx = Context::new();

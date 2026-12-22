@@ -10,7 +10,8 @@ use cordis_fs::{
     AccessMode, BoxFuture, Fs, FsError, FsErrorCode, FsProvider, FsResult, PathInput, StatOptions,
     WriteOptions,
 };
-use cordis_spec::{ConfigValue, DiagnosticWarning, HostError};
+use cordis_include::{DiagnosticWarning, HostError};
+use cordis_spec::ConfigValue;
 use url::Url;
 
 use cordis_include::*;
