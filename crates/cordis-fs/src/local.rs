@@ -476,7 +476,7 @@ pub mod watcher {
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+    use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -533,21 +533,28 @@ pub mod watcher {
             let nw_slot = Arc::new(Mutex::new(Some(nw)));
             let (nw_w, weak, st_w) = (Arc::clone(&nw_slot), Arc::downgrade(&watcher), Arc::clone(&stop));
             std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || {
-                let mut pending: HashMap<PathBuf, (WatchEventKind, Instant)> = HashMap::new();
-                while !st_w.load(Ordering::Acquire) {
-                    if overflow.swap(false, Ordering::AcqRel) && let Some(w) = weak.upgrade() {
-                        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
-                    }
-                    let timeout = pending.values().map(|(_, t)| *t).min()
-                        .map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
-                    match rx.recv_timeout(timeout) {
-                        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                        Ok(Msg::Ev(Err(e))) => if let Some(w) = weak.upgrade() { w.emit_error(notify_error_to_fs_error(e, w.url())); },
-                        Ok(Msg::Ev(Ok(ev))) => {
-                            let Some(base_k) = map_event_kind(&ev.kind) else { continue; };
-                            let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) else { break; };
+                const MAX_BATCH: usize = 256;
+                let mut pending: HashMap<PathBuf, (WatchEventKind, Instant, u64)> = HashMap::new();
+                let mut next_due: Option<Instant> = None;
+                let mut seq: u64 = 0;
+                let handle_ev = |res: notify::Result<Event>,
+                                 pending: &mut HashMap<PathBuf, (WatchEventKind, Instant, u64)>,
+                                 next_due: &mut Option<Instant>,
+                                 seq: &mut u64|
+                 -> bool {
+                    match res {
+                        Err(e) => {
+                            let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) else { return false; };
+                            w.emit_error(notify_error_to_fs_error(e, w.url()));
+                            true
+                        }
+                        Ok(ev) => {
+                            let Some(base_k) = map_event_kind(&ev.kind) else { return true; };
+                            let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) else { return false; };
                             let pol: Option<&FsPolicy> = w.policy().map(Arc::as_ref);
+                            let now = Instant::now();
                             for p in ev.paths {
+                                if st_w.load(Ordering::Acquire) { return false; }
                                 if is_file { if target_file.as_deref() != p.file_name() { continue; } }
                                 else if p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file) { continue; }
                                 let m = std::fs::symlink_metadata(&p).ok();
@@ -565,23 +572,68 @@ pub mod watcher {
                                         .filter(|v| !v.is_empty()).map(|v| v.join("/"));
                                     if !rel.is_some_and(|r| f.matches(&r, is_dir || k.is_dir())) { continue; }
                                 }
-                                let cp = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-                                if !pol.is_none_or(|pol| (if is_dir || k.is_dir() { Url::from_directory_path(&cp) } else { Url::from_file_path(&cp) }).is_ok_and(|u| pol.permits(&u, FsPermissionSet::WATCH))) {
-                                    continue;
+                                if let Some(pol) = pol {
+                                    let cp = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                                    let u = if is_dir || k.is_dir() { Url::from_directory_path(&cp) } else { Url::from_file_path(&cp) };
+                                    if !u.is_ok_and(|u| pol.permits(&u, FsPermissionSet::WATCH)) { continue; }
                                 }
-                                if debounce.is_zero() || (pending.len() >= 16_384 && !pending.contains_key(&p)) { emit_one(&w, &p, k); }
-                                else {
-                                    let due = Instant::now() + debounce;
-                                    pending.entry(p).and_modify(|(pk, t)| { *pk = merge_event_kind(*pk, k); *t = due; }).or_insert((k, due));
+                                if debounce.is_zero() || (pending.len() >= 16_384 && !pending.contains_key(&p)) {
+                                    emit_one(&w, &p, k);
+                                } else {
+                                    let due = now + debounce;
+                                    *seq = seq.wrapping_add(1);
+                                    let s = *seq;
+                                    pending.entry(p)
+                                        .and_modify(|(pk, t, ps)| { *pk = merge_event_kind(*pk, k); *t = due; *ps = s; })
+                                        .or_insert((k, due, s));
+                                    *next_due = Some(next_due.map_or(due, |d| d.min(due)));
                                 }
                             }
+                            true
+                        }
+                    }
+                };
+                while !st_w.load(Ordering::Acquire) {
+                    if overflow.swap(false, Ordering::AcqRel) && let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) {
+                        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+                    }
+                    let timeout = next_due.map_or(Duration::from_millis(50), |t| {
+                        t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50))
+                    });
+                    match rx.recv_timeout(timeout) {
+                        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(Msg::Ev(res)) => {
+                            if !handle_ev(res, &mut pending, &mut next_due, &mut seq) { break; }
+                            let mut stopped = false;
+                            for _ in 1..MAX_BATCH {
+                                if st_w.load(Ordering::Acquire) { stopped = true; break; }
+                                match rx.try_recv() {
+                                    Ok(Msg::Stop) | Err(TryRecvError::Disconnected) => { stopped = true; break; }
+                                    Err(TryRecvError::Empty) => break,
+                                    Ok(Msg::Ev(res)) => {
+                                        if !handle_ev(res, &mut pending, &mut next_due, &mut seq) { stopped = true; break; }
+                                    }
+                                }
+                            }
+                            if stopped { break; }
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                     }
-                    if !pending.is_empty() && let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) {
+                    if let Some(d) = next_due && Instant::now() >= d {
+                        let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) else { break; };
                         let now = Instant::now();
-                        let ready: Vec<_> = pending.iter().filter(|(_, (_, t))| *t <= now).map(|(p, _)| p.clone()).collect();
-                        for p in ready { if let Some((k, _)) = pending.remove(&p) { emit_one(&w, &p, k); } }
+                        let mut ready: Vec<(u64, PathBuf, WatchEventKind)> = Vec::new();
+                        let mut min_rem: Option<Instant> = None;
+                        pending.retain(|p, &mut (k, due, s)| {
+                            if due <= now { ready.push((s, p.clone(), k)); false }
+                            else { min_rem = Some(min_rem.map_or(due, |m| m.min(due))); true }
+                        });
+                        next_due = min_rem;
+                        ready.sort_unstable_by_key(|(s, _, _)| *s);
+                        for (_, p, k) in ready {
+                            if st_w.load(Ordering::Acquire) { break; }
+                            emit_one(&w, &p, k);
+                        }
                     }
                 }
                 *nw_w.lock().unwrap_or_else(|e| e.into_inner()) = None;

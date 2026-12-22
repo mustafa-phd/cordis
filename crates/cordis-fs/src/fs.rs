@@ -507,11 +507,14 @@ impl Fs {
                 }
             }
         }
-        pub fn watch(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
-            let mut url = self.resolve(p)?;
+        fn prep_watch(&self, p: impl Into<PathInput>) -> FsResult<(Url, Mount)> {
+            let url = self.resolve(p)?;
             self.check_policy(&url, FsPermissionSet::WATCH, "watch")?;
             let mount = self.route(&url)?;
             mount.require_op(|o| o.watch, "watch", &url)?;
+            Ok((url, mount))
+        }
+        fn start_watcher(&self, mount: &Mount, mut url: Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
             if self.policy.is_some() && mount.provider.supported_ops().realpath {
                 let r = mount.provider.resolve_watch_url(&url).ok_or_else(|| FsError::intercept_denied(Some(url.clone()), "provider missing resolve_watch_url()"))??;
                 self.check_policy(&r, FsPermissionSet::WATCH, "watch")?;
@@ -530,6 +533,24 @@ impl Fs {
             let wi = Arc::downgrade(&self.inner);
             if let Some(u) = w.set_unregister(Some(Box::new(move || { if let Some(i) = wi.upgrade() { write(&i.state).watchers.remove(&id); } }))) { u(); }
             Ok(w)
+        }
+        pub fn watch(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
+            let (url, mount) = self.prep_watch(p)?;
+            self.start_watcher(&mount, url, opts)
+        }
+        pub async fn watch_async(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
+            let (url, mount) = self.prep_watch(p)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (fs, url_err) = (self.clone(), url.clone());
+                tokio::task::spawn_blocking(move || fs.start_watcher(&mount, url, opts))
+                    .await
+                    .map_err(|e| FsError::new(FsErrorCode::Unknown, Some(url_err), format!("watch setup task failed: {e}")))?
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.start_watcher(&mount, url, opts)
+            }
         }
     }
 }
