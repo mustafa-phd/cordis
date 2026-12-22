@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use create_cordis::templates::{
+use create_cordis::{
     BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES,
-    is_valid_cargo_name, to_valid_cargo_name, validate_template_rel_path,
+    to_valid_cargo_name, validate_template_rel_path,
 };
 
 #[test]
@@ -60,14 +60,7 @@ fn builtin_template_lookup_and_metadata() {
 }
 
 #[test]
-fn cargo_name_validation_and_sanitization() {
-    assert!(is_valid_cargo_name("demo"));
-    assert!(is_valid_cargo_name("my-app_1"));
-    assert!(!is_valid_cargo_name(""));
-    assert!(!is_valid_cargo_name("123app"));
-    assert!(!is_valid_cargo_name("-bad"));
-    assert!(!is_valid_cargo_name("my app"));
-
+fn cargo_name_sanitization() {
     assert_eq!(to_valid_cargo_name("demo"), "demo");
     assert_eq!(to_valid_cargo_name("my-app"), "my-app");
     assert_eq!(to_valid_cargo_name("My App!"), "my-app");
