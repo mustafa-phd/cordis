@@ -1,10 +1,5 @@
 //! Post-quantum (FIPS 204 ML-DSA-65) signatures, BLAKE3/SHA-256 hashing, and verifiable hash-chain ledger.
 
-#[cfg(feature = "pqc")]
-use fips204::{
-    ml_dsa_65,
-    traits::{KeyGen, SerDes, Signer, Verifier},
-};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -49,26 +44,23 @@ pub enum IntegrityError {
     },
 }
 
-macro_rules! impl_display_match {
-    ($ty:ty, |$s:ident, $f:ident| { $($p:pat => $e:expr),+ $(,)? }) => {
-        impl fmt::Display for $ty {
-            fn fmt(&$s, $f: &mut fmt::Formatter<'_>) -> fmt::Result { match $s { $($p => $e),+ } }
-        }
-    };
+impl fmt::Display for IntegrityError {
+    methods! {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self {
+            Self::InvalidLength { kind, expected, actual } => write!(f, "invalid {kind} length: expected {expected} bytes, got {actual}"),
+            Self::InvalidHex(m) => write!(f, "invalid hex digest: {m}"),
+            Self::InvalidKey(m) => write!(f, "invalid ML-DSA-65 key: {m}"),
+            Self::ContextTooLong { actual } => write!(f, "ML-DSA-65 context length {actual} exceeds maximum {MAX_ML_DSA_65_CONTEXT_LEN}"),
+            Self::SigningFailed(m) => write!(f, "ML-DSA-65 signing failed: {m}"),
+            Self::VerificationFailed => f.write_str("ML-DSA-65 signature verification failed"),
+            Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
+            Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),
+            Self::BrokenLink { index, expected, actual } => write!(f, "broken ledger hash link at entry {index}: expected prev_hash {expected}, got {actual}"),
+            Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
+            Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
+        };
+    }
 }
-impl_display_match!(IntegrityError, |self, f| {
-    Self::InvalidLength { kind, expected, actual } => write!(f, "invalid {kind} length: expected {expected} bytes, got {actual}"),
-    Self::InvalidHex(m) => write!(f, "invalid hex digest: {m}"),
-    Self::InvalidKey(m) => write!(f, "invalid ML-DSA-65 key: {m}"),
-    Self::ContextTooLong { actual } => write!(f, "ML-DSA-65 context length {actual} exceeds maximum {MAX_ML_DSA_65_CONTEXT_LEN}"),
-    Self::SigningFailed(m) => write!(f, "ML-DSA-65 signing failed: {m}"),
-    Self::VerificationFailed => f.write_str("ML-DSA-65 signature verification failed"),
-    Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
-    Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),
-    Self::BrokenLink { index, expected, actual } => write!(f, "broken ledger hash link at entry {index}: expected prev_hash {expected}, got {actual}"),
-    Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
-    Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
-});
 impl std::error::Error for IntegrityError {}
 
 methods! {
@@ -80,6 +72,46 @@ methods! {
     pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool => blake3::Hash::from(*a) == blake3::Hash::from(*b);
     pub fn blake3_hash_postcard[T: Serialize](v: &T) -> Result<Blake3Hash, IntegrityError> => postcard::serialize_with_flavor(v, Blake3Flavor(blake3::Hasher::new())).map_err(ser_err);
     pub fn sha256_hex(d: &[u8]) -> String => crate::codec::encode_hex_lower(&sha256_bytes(d));
+    pub fn sha256_bytes(data: &[u8]) -> [u8; 32] => {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h = [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let compress = |st: &mut [u32; 8], blk: &[u8; 64]| {
+            let mut w = [0u32; 64];
+            for (i, c) in blk.as_chunks::<4>().0.iter().enumerate() { w[i] = u32::from_be_bytes(*c); }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *st;
+            for i in 0..64 {
+                let t1 = hh.wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)).wrapping_add((e & f) ^ ((!e) & g)).wrapping_add(K[i]).wrapping_add(w[i]);
+                let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)).wrapping_add((a & b) ^ (a & c) ^ (b & c));
+                (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+            }
+            for (s, v) in st.iter_mut().zip([a, b, c, d, e, f, g, hh]) { *s = s.wrapping_add(v); }
+        };
+        let (chunks, rem) = data.as_chunks::<64>();
+        for blk in chunks { compress(&mut h, blk); }
+        let mut pad = [0u8; 128];
+        pad[..rem.len()].copy_from_slice(rem);
+        pad[rem.len()] = 0x80;
+        let n = if rem.len() + 9 <= 64 { 64 } else { 128 };
+        pad[n - 8..n].copy_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+        for blk in pad[..n].as_chunks::<64>().0 { compress(&mut h, blk); }
+        let mut out = [0u8; 32];
+        for (i, w) in h.iter().enumerate() { out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes()); }
+        out
+    };
 }
 
 #[allow(clippy::derived_hash_with_manual_eq)]
@@ -103,12 +135,8 @@ impl Blake3Hash {
         pub fn from_hex(h: &str) -> Result<Self, IntegrityError> => crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()));
     }
 }
-impl_debug_fmt!(Blake3Hash, |self, f| write!(
-    f,
-    "Blake3Hash({})",
-    self.to_hex()
-));
-macro_rules! impl_hash_traits {
+impl_debug_fmt!(Blake3Hash, |self, f| => write!(f, "Blake3Hash({})", self.to_hex()));
+macro_rules! impl_blake3_traits {
     () => {
         impl PartialEq for Blake3Hash {
             #[inline]
@@ -138,16 +166,14 @@ macro_rules! impl_hash_traits {
         }
     };
 }
-impl_hash_traits!();
+impl_blake3_traits!();
 
 #[derive(Clone)]
 pub struct Blake3Hasher {
     inner: blake3::Hasher,
 }
 impl_default_new!(Blake3Hasher);
-impl_debug_fmt!(Blake3Hasher, |self, f| f
-    .debug_struct("Blake3Hasher")
-    .finish_non_exhaustive());
+impl_debug_fmt!(Blake3Hasher, |self, f| => f.debug_struct("Blake3Hasher").finish_non_exhaustive());
 impl Blake3Hasher {
     methods! {
         pub fn new() -> Self => Self { inner: blake3::Hasher::new() };
@@ -164,223 +190,6 @@ impl postcard::ser_flavors::Flavor for Blake3Flavor {
         fn try_push(&mut self, b: u8) -> postcard::Result<()> => { self.0.update(&[b]); Ok(()) };
         fn try_extend(&mut self, b: &[u8]) -> postcard::Result<()> => { self.0.update(b); Ok(()) };
         fn finalize(self) -> postcard::Result<Blake3Hash> => Ok(Blake3Hash(*self.0.finalize().as_bytes()));
-    }
-}
-
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h = [
-        0x6a09e667u32,
-        0xbb67ae85,
-        0x3c6ef372,
-        0xa54ff53a,
-        0x510e527f,
-        0x9b05688c,
-        0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let compress = |st: &mut [u32; 8], blk: &[u8; 64]| {
-        let mut w = [0u32; 64];
-        for (i, c) in blk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*c);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *st;
-        for i in 0..64 {
-            let t1 = hh
-                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
-                .wrapping_add((e & f) ^ ((!e) & g))
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
-                .wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
-        }
-        for (s, v) in st.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *s = s.wrapping_add(v);
-        }
-    };
-    let (chunks, rem) = data.as_chunks::<64>();
-    for blk in chunks {
-        compress(&mut h, blk);
-    }
-    let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let n = if rem.len() + 9 <= 64 { 64 } else { 128 };
-    pad[n - 8..n].copy_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-    compress(&mut h, pad[..64].try_into().expect("64B"));
-    if n == 128 {
-        compress(&mut h, pad[64..128].try_into().expect("64B"));
-    }
-    let mut out = [0u8; 32];
-    for (i, w) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
-    }
-    out
-}
-
-#[cfg(feature = "pqc")]
-pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
-#[cfg(feature = "pqc")]
-pub const ML_DSA_65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
-#[cfg(feature = "pqc")]
-pub const ML_DSA_65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
-#[cfg(feature = "pqc")]
-pub const ML_DSA_65_SEED_LEN: usize = 32;
-#[cfg(feature = "pqc")]
-pub const ML_DSA_65_MAX_CONTEXT_LEN: usize = MAX_ML_DSA_65_CONTEXT_LEN;
-
-#[cfg(feature = "pqc")]
-methods! {
-    fn check_pqc_ctx(c: &[u8]) -> Result<(), IntegrityError> => (c.len() <= ML_DSA_65_MAX_CONTEXT_LEN).then_some(()).ok_or(IntegrityError::ContextTooLong { actual: c.len() });
-}
-
-#[cfg(feature = "pqc")]
-macro_rules! impl_pqc_serde {
-    ($ty:ty, |$s:ident| $sl:expr) => {
-        impl Serialize for $ty {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                let $s = self;
-                s.serialize_bytes($sl)
-            }
-        }
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                Self::try_from_slice(&Vec::<u8>::deserialize(d)?).map_err(serde::de::Error::custom)
-            }
-        }
-    };
-}
-#[cfg(feature = "pqc")]
-macro_rules! impl_pqc_key_serdes {
-    ($ty:ty, $inner:ty, $len:ident, $label:literal) => {
-        impl $ty {
-            methods! {
-                pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> => <$inner>::try_from_bytes(to_arr(s, $label)?).map(|k| Self { inner: Box::new(k) }).map_err(|e| IntegrityError::InvalidKey(e.to_string()));
-                pub fn to_bytes(&self) -> [u8; $len] => (*self.inner).clone().into_bytes();
-            }
-        }
-    };
-}
-
-#[cfg(feature = "pqc")]
-#[derive(Clone, PartialEq, Eq)]
-pub struct MlDsa65Signature {
-    bytes: Box<[u8; ML_DSA_65_SIGNATURE_LEN]>,
-}
-#[cfg(feature = "pqc")]
-impl MlDsa65Signature {
-    methods! {
-        pub fn from_bytes(b: [u8; ML_DSA_65_SIGNATURE_LEN]) -> Self => Self { bytes: Box::new(b) };
-        pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> => to_arr(s, "ML-DSA-65 signature").map(Self::from_bytes);
-        pub fn as_bytes(&self) -> &[u8; ML_DSA_65_SIGNATURE_LEN] => &self.bytes;
-        pub fn as_slice(&self) -> &[u8] => self.bytes.as_slice();
-    }
-}
-#[cfg(feature = "pqc")]
-impl_debug_fmt!(MlDsa65Signature, |self, f| f
-    .debug_struct("MlDsa65Signature")
-    .field("len", &ML_DSA_65_SIGNATURE_LEN)
-    .field("digest", &blake3_hash(self.as_slice()))
-    .finish());
-#[cfg(feature = "pqc")]
-impl_pqc_serde!(MlDsa65Signature, |s| s.as_slice());
-
-#[cfg(feature = "pqc")]
-#[derive(Clone)]
-pub struct MlDsa65PublicKey {
-    inner: Box<ml_dsa_65::PublicKey>,
-}
-#[cfg(feature = "pqc")]
-impl_pqc_key_serdes!(
-    MlDsa65PublicKey,
-    ml_dsa_65::PublicKey,
-    ML_DSA_65_PUBLIC_KEY_LEN,
-    "ML-DSA-65 public key"
-);
-#[cfg(feature = "pqc")]
-impl MlDsa65PublicKey {
-    methods! {
-        pub fn key_id(&self) -> Blake3Hash => blake3_hash(&self.to_bytes());
-        #[must_use] pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool => self.inner.verify(msg, sig.as_bytes(), ctx);
-        pub fn verify_strict(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> Result<(), IntegrityError> => { check_pqc_ctx(ctx)?; self.verify(msg, sig, ctx).then_some(()).ok_or(IntegrityError::VerificationFailed) };
-    }
-}
-#[cfg(feature = "pqc")]
-impl PartialEq for MlDsa65PublicKey {
-    fn eq(&self, o: &Self) -> bool {
-        self.to_bytes() == o.to_bytes()
-    }
-}
-#[cfg(feature = "pqc")]
-impl Eq for MlDsa65PublicKey {}
-#[cfg(feature = "pqc")]
-impl_debug_fmt!(MlDsa65PublicKey, |self, f| f
-    .debug_struct("MlDsa65PublicKey")
-    .field("key_id", &self.key_id())
-    .finish());
-#[cfg(feature = "pqc")]
-impl_pqc_serde!(MlDsa65PublicKey, |s| &s.to_bytes());
-
-#[cfg(feature = "pqc")]
-#[derive(Clone)]
-pub struct MlDsa65SecretKey {
-    inner: Box<ml_dsa_65::PrivateKey>,
-}
-#[cfg(feature = "pqc")]
-impl_pqc_key_serdes!(
-    MlDsa65SecretKey,
-    ml_dsa_65::PrivateKey,
-    ML_DSA_65_SECRET_KEY_LEN,
-    "ML-DSA-65 secret key"
-);
-#[cfg(feature = "pqc")]
-impl MlDsa65SecretKey {
-    methods! {
-        pub fn public_key(&self) -> MlDsa65PublicKey => MlDsa65PublicKey { inner: Box::new(self.inner.get_public_key()) };
-        #[cfg(not(target_arch = "wasm32"))] pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> => { check_pqc_ctx(ctx)?; self.inner.try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string())) };
-        pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> => { check_pqc_ctx(ctx)?; self.inner.try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string())) };
-    }
-}
-#[cfg(feature = "pqc")]
-impl_debug_fmt!(MlDsa65SecretKey, |self, f| f
-    .debug_struct("MlDsa65SecretKey")
-    .field("bytes", &"[REDACTED]")
-    .finish());
-
-#[cfg(feature = "pqc")]
-#[derive(Clone, Debug)]
-pub struct MlDsa65Keypair {
-    public: MlDsa65PublicKey,
-    secret: MlDsa65SecretKey,
-}
-#[cfg(feature = "pqc")]
-impl MlDsa65Keypair {
-    methods! {
-        fn from_raw(pk: ml_dsa_65::PublicKey, sk: ml_dsa_65::PrivateKey) -> Self => Self { public: MlDsa65PublicKey { inner: Box::new(pk) }, secret: MlDsa65SecretKey { inner: Box::new(sk) } };
-        #[cfg(not(target_arch = "wasm32"))] pub fn generate() -> Result<Self, IntegrityError> => ml_dsa_65::KG::try_keygen().map(|(pk, sk)| Self::from_raw(pk, sk)).map_err(|e| IntegrityError::SigningFailed(e.to_string()));
-        pub fn from_seed(seed: &[u8; ML_DSA_65_SEED_LEN]) -> Self => { let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed); Self::from_raw(pk, sk) };
-        pub fn public_key(&self) -> &MlDsa65PublicKey => &self.public;
-        pub fn secret_key(&self) -> &MlDsa65SecretKey => &self.secret;
     }
 }
 
@@ -416,37 +225,157 @@ impl IntegrityLedger {
         pub fn from_postcard_verified(bytes: &[u8]) -> Result<Self, IntegrityError> => { let (l, rem): (Self, &[u8]) = postcard::take_from_bytes(bytes).map_err(ser_err)?; if !rem.is_empty() { return Err(IntegrityError::Serialization("unexpected trailing bytes after ledger".into())); } l.verify()?; Ok(l) };
         pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> &LedgerEntry => { let (seq, prev_hash, kind) = (self.entries.len() as u64, self.head(), kind.into()); let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind); self.entries.push(LedgerEntry { seq, prev_hash, payload_hash, kind, entry_hash }); self.entries.last().expect("pushed") };
         pub fn verify(&self) -> Result<(), IntegrityError> => { let mut prev = Blake3Hash::ZERO; for (index, e) in self.entries.iter().enumerate() { if e.seq != index as u64 { return Err(IntegrityError::SequenceMismatch { index, expected: index as u64, actual: e.seq }); } else if e.prev_hash != prev { return Err(IntegrityError::BrokenLink { index, expected: prev, actual: e.prev_hash }); } let expected = LedgerEntry::compute_entry_hash(e.seq, &e.prev_hash, &e.payload_hash, &e.kind); if e.entry_hash != expected { return Err(IntegrityError::EntryHashMismatch { index, expected, actual: e.entry_hash }); } prev = e.entry_hash; } Ok(()) };
-        #[cfg(all(feature = "pqc", not(target_arch = "wasm32")))] pub fn sign_checkpoint(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> => self.build_cp(sk, |m, c| sk.sign(m, c));
-        #[cfg(feature = "pqc")] pub fn sign_checkpoint_deterministic(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> => self.build_cp(sk, |m, c| sk.sign_deterministic(m, c));
-        #[cfg(feature = "pqc")] fn build_cp(&self, sk: &MlDsa65SecretKey, sign: impl FnOnce(&[u8], &[u8]) -> Result<MlDsa65Signature, IntegrityError>) -> Result<LedgerCheckpoint, IntegrityError> => { self.verify()?; let (entry_count, head_hash, key_id) = (self.entries.len() as u64, self.head(), sk.public_key().key_id()); let payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION, entry_count, &head_hash, &key_id); Ok(LedgerCheckpoint { version: LEDGER_CHECKPOINT_VERSION, entry_count, head_hash, key_id, signature: sign(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)? }) };
-        #[cfg(feature = "pqc")] pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> => { if cp.version != LEDGER_CHECKPOINT_VERSION { return Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version))); } self.verify()?; let actual_count = self.entries.len() as u64; if cp.entry_count != actual_count { return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: cp.entry_count, actual: actual_count }); } let actual_head = self.head(); if cp.head_hash != actual_head { return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint head".into(), expected: cp.head_hash, actual: actual_head }); } else if cp.key_id != pk.key_id() { return Err(IntegrityError::VerificationFailed); } let payload = LedgerCheckpoint::signing_payload(cp.version, cp.entry_count, &cp.head_hash, &cp.key_id); pk.verify_strict(payload.as_bytes(), &cp.signature, LEDGER_CHECKPOINT_CONTEXT) };
     }
 }
 
 #[cfg(feature = "pqc")]
-const LEDGER_CHECKPOINT_VERSION: u16 = 1;
-#[cfg(feature = "pqc")]
-const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
-#[cfg(feature = "pqc")]
-const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
-#[cfg(feature = "pqc")]
-const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
+mod pqc {
+    use super::*;
+    use fips204::{
+        ml_dsa_65,
+        traits::{KeyGen, SerDes, Signer, Verifier},
+    };
 
-#[cfg(feature = "pqc")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerCheckpoint {
-    pub version: u16,
-    pub entry_count: u64,
-    pub head_hash: Blake3Hash,
-    pub key_id: Blake3Hash,
-    pub signature: MlDsa65Signature,
-}
-#[cfg(feature = "pqc")]
-impl LedgerCheckpoint {
+    pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
+    pub const ML_DSA_65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
+    pub const ML_DSA_65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+    pub const ML_DSA_65_SEED_LEN: usize = 32;
+    pub const ML_DSA_65_MAX_CONTEXT_LEN: usize = MAX_ML_DSA_65_CONTEXT_LEN;
+    const LEDGER_CHECKPOINT_VERSION: u16 = 1;
+    const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
+    const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
+    const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
+
     methods! {
-        pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash => { let mut h = Blake3Hasher::new(); h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes()); h.finalize() };
-        pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> => postcard::to_allocvec(self).map_err(ser_err);
-        pub fn sidecar_path_for(p: &std::path::Path) -> std::path::PathBuf => { let mut os = p.as_os_str().to_os_string(); os.push("."); os.push(LEDGER_CHECKPOINT_SIDECAR_EXT); std::path::PathBuf::from(os) };
-        pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> => { let (cp, rem): (Self, &[u8]) = postcard::take_from_bytes(bytes).map_err(ser_err)?; if !rem.is_empty() { Err(IntegrityError::Serialization(format!("unexpected {} trailing byte(s)", rem.len()))) } else if cp.version != LEDGER_CHECKPOINT_VERSION { Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version))) } else { Ok(cp) } };
+        fn check_pqc_ctx(c: &[u8]) -> Result<(), IntegrityError> => (c.len() <= ML_DSA_65_MAX_CONTEXT_LEN).then_some(()).ok_or(IntegrityError::ContextTooLong { actual: c.len() });
+    }
+
+    macro_rules! impl_pqc_serde {
+        ($ty:ty, |$s:ident| => $sl:expr) => {
+            impl Serialize for $ty {
+                fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                    let $s = self;
+                    s.serialize_bytes($sl)
+                }
+            }
+            impl<'de> Deserialize<'de> for $ty {
+                fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                    Self::try_from_slice(&Vec::<u8>::deserialize(d)?)
+                        .map_err(serde::de::Error::custom)
+                }
+            }
+        };
+    }
+    macro_rules! impl_pqc_key_serdes {
+        ($ty:ty, $inner:ty, $len:ident, $label:literal) => {
+            impl $ty {
+                methods! {
+                    pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> => <$inner>::try_from_bytes(to_arr(s, $label)?).map(|k| Self { inner: Box::new(k) }).map_err(|e| IntegrityError::InvalidKey(e.to_string()));
+                    pub fn to_bytes(&self) -> [u8; $len] => (*self.inner).clone().into_bytes();
+                }
+            }
+        };
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct MlDsa65Signature {
+        bytes: Box<[u8; ML_DSA_65_SIGNATURE_LEN]>,
+    }
+    impl MlDsa65Signature {
+        methods! {
+            pub fn from_bytes(b: [u8; ML_DSA_65_SIGNATURE_LEN]) -> Self => Self { bytes: Box::new(b) };
+            pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> => to_arr(s, "ML-DSA-65 signature").map(Self::from_bytes);
+            pub fn as_bytes(&self) -> &[u8; ML_DSA_65_SIGNATURE_LEN] => &self.bytes;
+            pub fn as_slice(&self) -> &[u8] => self.bytes.as_slice();
+        }
+    }
+    impl_debug_fmt!(MlDsa65Signature, |self, f| => f.debug_struct("MlDsa65Signature").field("len", &ML_DSA_65_SIGNATURE_LEN).field("digest", &blake3_hash(self.as_slice())).finish());
+    impl_pqc_serde!(MlDsa65Signature, |s| => s.as_slice());
+
+    #[derive(Clone)]
+    pub struct MlDsa65PublicKey {
+        inner: Box<ml_dsa_65::PublicKey>,
+    }
+    impl_pqc_key_serdes!(
+        MlDsa65PublicKey,
+        ml_dsa_65::PublicKey,
+        ML_DSA_65_PUBLIC_KEY_LEN,
+        "ML-DSA-65 public key"
+    );
+    impl MlDsa65PublicKey {
+        methods! {
+            pub fn key_id(&self) -> Blake3Hash => blake3_hash(&self.to_bytes());
+            #[must_use] pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool => self.inner.verify(msg, sig.as_bytes(), ctx);
+            pub fn verify_strict(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> Result<(), IntegrityError> => { check_pqc_ctx(ctx)?; self.verify(msg, sig, ctx).then_some(()).ok_or(IntegrityError::VerificationFailed) };
+        }
+    }
+    impl PartialEq for MlDsa65PublicKey {
+        methods! { fn eq(&self, o: &Self) -> bool => self.to_bytes() == o.to_bytes(); }
+    }
+    impl Eq for MlDsa65PublicKey {}
+    impl_debug_fmt!(MlDsa65PublicKey, |self, f| => f.debug_struct("MlDsa65PublicKey").field("key_id", &self.key_id()).finish());
+    impl_pqc_serde!(MlDsa65PublicKey, |s| => &s.to_bytes());
+
+    #[derive(Clone)]
+    pub struct MlDsa65SecretKey {
+        inner: Box<ml_dsa_65::PrivateKey>,
+    }
+    impl_pqc_key_serdes!(
+        MlDsa65SecretKey,
+        ml_dsa_65::PrivateKey,
+        ML_DSA_65_SECRET_KEY_LEN,
+        "ML-DSA-65 secret key"
+    );
+    impl MlDsa65SecretKey {
+        methods! {
+            pub fn public_key(&self) -> MlDsa65PublicKey => MlDsa65PublicKey { inner: Box::new(self.inner.get_public_key()) };
+            #[cfg(not(target_arch = "wasm32"))] pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> => { check_pqc_ctx(ctx)?; self.inner.try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string())) };
+            pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> => { check_pqc_ctx(ctx)?; self.inner.try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string())) };
+        }
+    }
+    impl_debug_fmt!(MlDsa65SecretKey, |self, f| => f.debug_struct("MlDsa65SecretKey").field("bytes", &"[REDACTED]").finish());
+
+    #[derive(Clone, Debug)]
+    pub struct MlDsa65Keypair {
+        public: MlDsa65PublicKey,
+        secret: MlDsa65SecretKey,
+    }
+    impl MlDsa65Keypair {
+        methods! {
+            fn from_raw(pk: ml_dsa_65::PublicKey, sk: ml_dsa_65::PrivateKey) -> Self => Self { public: MlDsa65PublicKey { inner: Box::new(pk) }, secret: MlDsa65SecretKey { inner: Box::new(sk) } };
+            #[cfg(not(target_arch = "wasm32"))] pub fn generate() -> Result<Self, IntegrityError> => ml_dsa_65::KG::try_keygen().map(|(pk, sk)| Self::from_raw(pk, sk)).map_err(|e| IntegrityError::SigningFailed(e.to_string()));
+            pub fn from_seed(seed: &[u8; ML_DSA_65_SEED_LEN]) -> Self => { let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed); Self::from_raw(pk, sk) };
+            pub fn public_key(&self) -> &MlDsa65PublicKey => &self.public;
+            pub fn secret_key(&self) -> &MlDsa65SecretKey => &self.secret;
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LedgerCheckpoint {
+        pub version: u16,
+        pub entry_count: u64,
+        pub head_hash: Blake3Hash,
+        pub key_id: Blake3Hash,
+        pub signature: MlDsa65Signature,
+    }
+    impl LedgerCheckpoint {
+        methods! {
+            pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash => { let mut h = Blake3Hasher::new(); h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes()); h.finalize() };
+            pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> => postcard::to_allocvec(self).map_err(ser_err);
+            pub fn sidecar_path_for(p: &std::path::Path) -> std::path::PathBuf => { let mut os = p.as_os_str().to_os_string(); os.push("."); os.push(LEDGER_CHECKPOINT_SIDECAR_EXT); std::path::PathBuf::from(os) };
+            pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> => { let (cp, rem): (Self, &[u8]) = postcard::take_from_bytes(bytes).map_err(ser_err)?; if !rem.is_empty() { Err(IntegrityError::Serialization(format!("unexpected {} trailing byte(s)", rem.len()))) } else if cp.version != LEDGER_CHECKPOINT_VERSION { Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version))) } else { Ok(cp) } };
+        }
+    }
+
+    impl IntegrityLedger {
+        methods! {
+            #[cfg(not(target_arch = "wasm32"))] pub fn sign_checkpoint(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> => self.build_cp(sk, |m, c| sk.sign(m, c));
+            pub fn sign_checkpoint_deterministic(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> => self.build_cp(sk, |m, c| sk.sign_deterministic(m, c));
+            fn build_cp(&self, sk: &MlDsa65SecretKey, sign: impl FnOnce(&[u8], &[u8]) -> Result<MlDsa65Signature, IntegrityError>) -> Result<LedgerCheckpoint, IntegrityError> => { self.verify()?; let (entry_count, head_hash, key_id) = (self.entries.len() as u64, self.head(), sk.public_key().key_id()); let payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION, entry_count, &head_hash, &key_id); Ok(LedgerCheckpoint { version: LEDGER_CHECKPOINT_VERSION, entry_count, head_hash, key_id, signature: sign(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)? }) };
+            pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> => { if cp.version != LEDGER_CHECKPOINT_VERSION { return Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version))); } self.verify()?; let actual_count = self.entries.len() as u64; if cp.entry_count != actual_count { return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: cp.entry_count, actual: actual_count }); } let actual_head = self.head(); if cp.head_hash != actual_head { return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint head".into(), expected: cp.head_hash, actual: actual_head }); } else if cp.key_id != pk.key_id() { return Err(IntegrityError::VerificationFailed); } let payload = LedgerCheckpoint::signing_payload(cp.version, cp.entry_count, &cp.head_hash, &cp.key_id); pk.verify_strict(payload.as_bytes(), &cp.signature, LEDGER_CHECKPOINT_CONTEXT) };
+        }
     }
 }
+
+#[cfg(feature = "pqc")]
+pub use pqc::*;
