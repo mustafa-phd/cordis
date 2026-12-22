@@ -23,6 +23,7 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
 
     // Tight fuel budget so infinite-loop plugins trap rapidly.
     let limits = WasmResourceLimits {
+        init_fuel: Some(50_000),
         initial_fuel: Some(50_000),
         max_memory_bytes: 512 * 1024, // 512 KiB
         ..WasmResourceLimits::default()
@@ -338,6 +339,7 @@ async fn enforces_epoch_tick_interval_timeout_without_fuel_limit() {
 
     let ctx = Context::new();
     let limits = WasmResourceLimits {
+        init_fuel: None,
         initial_fuel: None,
         epoch_deadline: Some(3),
         epoch_tick_interval: Some(Duration::from_millis(10)),
@@ -479,6 +481,7 @@ async fn default_epoch_ticker_interrupts_runaway_plugin_without_manual_configura
     // Keep the default `epoch_tick_interval` (50ms) untouched and disable fuel; use a short
     // deadline so the test completes quickly while exercising the default background ticker.
     let limits = WasmResourceLimits {
+        init_fuel: None,
         initial_fuel: None,
         epoch_deadline: Some(4),
         ..WasmResourceLimits::default()
@@ -522,6 +525,7 @@ async fn cooperative_yields_allow_sibling_progress_under_epoch_ticking() {
 
     let ctx = Context::new();
     let limits = WasmResourceLimits {
+        init_fuel: None,
         initial_fuel: None,
         epoch_deadline: Some(25),
         epoch_tick_interval: Some(Duration::from_millis(5)),
@@ -584,12 +588,14 @@ async fn cooperative_yields_allow_sibling_progress_in_fuel_only_mode() {
 
     for fuel_interval in [None, Some(0)] {
         let ctx = Context::new();
+        let fuel = Some(if fuel_interval == Some(0) {
+            200
+        } else {
+            400_000
+        });
         let limits = WasmResourceLimits {
-            initial_fuel: Some(if fuel_interval == Some(0) {
-                200
-            } else {
-                400_000
-            }),
+            init_fuel: fuel,
+            initial_fuel: fuel,
             epoch_deadline: None,
             epoch_tick_interval: None,
             fuel_async_yield_interval: fuel_interval,

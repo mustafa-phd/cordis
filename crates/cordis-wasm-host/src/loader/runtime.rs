@@ -5,7 +5,7 @@ use super::helpers::{
 };
 use crate::error::WasmHostError;
 use crate::host::{Plugin, WasmCapabilitySet, WasmFsScope, WasmStoreState, v2};
-use crate::limits::WasmResourceLimits;
+use crate::limits::{WasmResourceLimits, WasmResourceProfile};
 use crate::manifest::{WasmPluginManifest, WasmWasiPolicy};
 use crate::signature::{WasmTrustPolicy, WasmTrustStore};
 use cordis_core::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
@@ -82,6 +82,12 @@ impl WasmPluginLoader {
         config.consume_fuel(true);
         config.epoch_interruption(true);
         config.max_wasm_stack(limits.max_wasm_stack_bytes);
+        config.async_stack_size(
+            limits
+                .max_wasm_stack_bytes
+                .saturating_add(1024 * 1024)
+                .max(2 * 1024 * 1024),
+        );
 
         if limits.enable_pooling_allocator {
             let mut pool = PoolingAllocationConfig::default();
@@ -167,6 +173,12 @@ impl WasmPluginLoader {
     /// [`WasmTrustPolicy::Strict`] post-quantum signature enforcement.
     pub fn with_defaults() -> Result<Self, WasmHostError> {
         Self::new(WasmResourceLimits::default())
+    }
+
+    /// Creates a new [`WasmPluginLoader`] configured with the exact ceilings of `profile`
+    /// and [`WasmTrustPolicy::Strict`] post-quantum signature enforcement.
+    pub fn with_profile(profile: WasmResourceProfile) -> Result<Self, WasmHostError> {
+        Self::new(WasmResourceLimits::from_profile(profile))
     }
 
     /// Sets the [`WasmTrustPolicy`] governing whether unsigned `.wasm` plugins are permitted.
@@ -417,10 +429,8 @@ impl WasmPluginLoader {
         &self,
         manifest: &WasmPluginManifest,
     ) -> Result<WasmResourceLimits, WasmHostError> {
-        match &manifest.limits {
-            Some(overrides) => self.limits.apply_manifest_limits(overrides),
-            None => Ok(self.limits.clone()),
-        }
+        self.limits
+            .apply_manifest_profile_and_limits(manifest.profile, manifest.limits.as_ref())
     }
 
     /// Resolves and clamps the per-plugin [`WasmWasiPolicy`] from `manifest` against this

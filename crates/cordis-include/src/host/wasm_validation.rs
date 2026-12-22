@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use cordis_core::integrity::{Blake3Hash, Blake3Hasher};
 use cordis_core::lock::lock;
 use cordis_spec::{ConfigValue, GROUP_NAME, GroupAction, HostError};
-use cordis_wasm_host::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits};
+use cordis_wasm_host::{
+    WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile,
+};
 
 use super::manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
 use super::types::{
@@ -137,6 +139,7 @@ fn validate_manifest_and_config(
     decl: &ConfigValue,
     name: &str,
     wasm_loader: Option<&WasmPluginLoader>,
+    wasm_profile: WasmResourceProfile,
 ) -> Result<(Arc<WasmPluginManifest>, bool), HostError> {
     let manifest = parse_decl_wasm_manifest(decl)
         .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
@@ -158,11 +161,9 @@ fn validate_manifest_and_config(
             .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
         true
     } else {
-        if let Some(ref overrides) = manifest.limits {
-            WasmResourceLimits::default()
-                .apply_manifest_limits(overrides)
-                .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
-        }
+        WasmResourceLimits::from_profile(wasm_profile)
+            .apply_manifest_profile_and_limits(manifest.profile, manifest.limits.as_ref())
+            .map_err(|err| HostError::new("INVALID_WASM_MANIFEST", err.to_string()))?;
         false
     };
 
@@ -209,6 +210,26 @@ pub async fn prevalidate_wasm_actions_async(
     wasm_loader: Option<&WasmPluginLoader>,
     components: &ComponentMap,
 ) -> Result<ValidatedWasmBatch, HostError> {
+    prevalidate_wasm_actions_async_with_profile(
+        actions,
+        base_dir,
+        wasm_loader,
+        WasmResourceProfile::Minimal,
+        components,
+    )
+    .await
+}
+
+/// Async off-lock pre-validation stage using an explicit host [`WasmResourceProfile`] ceiling
+/// when `wasm_loader` is `None`.
+#[doc(hidden)]
+pub async fn prevalidate_wasm_actions_async_with_profile(
+    actions: &[GroupAction],
+    base_dir: Option<&Path>,
+    wasm_loader: Option<&WasmPluginLoader>,
+    wasm_profile: WasmResourceProfile,
+    components: &ComponentMap,
+) -> Result<ValidatedWasmBatch, HostError> {
     let mut decls = Vec::new();
     for action in actions {
         match action {
@@ -249,7 +270,7 @@ pub async fn prevalidate_wasm_actions_async(
                     }
                 })?;
         let (manifest, checked_with_loader) =
-            validate_manifest_and_config(decl, &name, wasm_loader)?;
+            validate_manifest_and_config(decl, &name, wasm_loader, wasm_profile)?;
         batch.insert(
             key,
             ValidatedWasmEntry {
@@ -277,6 +298,27 @@ pub fn validate_wasm_actions_sync(
     components: &ComponentMap,
     prevalidated: Option<ValidatedWasmBatch>,
 ) -> Result<ValidatedWasmBatch, HostError> {
+    validate_wasm_actions_sync_with_profile(
+        actions,
+        base_dir,
+        wasm_loader,
+        WasmResourceProfile::Minimal,
+        components,
+        prevalidated,
+    )
+}
+
+/// Synchronous validation fallback using an explicit host [`WasmResourceProfile`] ceiling
+/// when `wasm_loader` is `None`.
+#[doc(hidden)]
+pub fn validate_wasm_actions_sync_with_profile(
+    actions: &[GroupAction],
+    base_dir: Option<&Path>,
+    wasm_loader: Option<&WasmPluginLoader>,
+    wasm_profile: WasmResourceProfile,
+    components: &ComponentMap,
+    prevalidated: Option<ValidatedWasmBatch>,
+) -> Result<ValidatedWasmBatch, HostError> {
     let mut batch = prevalidated.unwrap_or_default();
     let mut canonical_base: Option<PathBuf> = None;
 
@@ -288,6 +330,7 @@ pub fn validate_wasm_actions_sync(
                     base_dir,
                     &mut canonical_base,
                     wasm_loader,
+                    wasm_profile,
                     components,
                     &mut batch,
                 )?;
@@ -304,6 +347,7 @@ fn validate_decl_tree_sync(
     base_dir: Option<&Path>,
     canonical_base: &mut Option<PathBuf>,
     wasm_loader: Option<&WasmPluginLoader>,
+    wasm_profile: WasmResourceProfile,
     components: &ComponentMap,
     batch: &mut ValidatedWasmBatch,
 ) -> Result<(), HostError> {
@@ -320,6 +364,7 @@ fn validate_decl_tree_sync(
                 base_dir,
                 canonical_base,
                 wasm_loader,
+                wasm_profile,
                 components,
                 batch,
             )?;
@@ -358,7 +403,8 @@ fn validate_decl_tree_sync(
             }
         })?;
 
-    let (manifest, checked_with_loader) = validate_manifest_and_config(decl, &name, wasm_loader)?;
+    let (manifest, checked_with_loader) =
+        validate_manifest_and_config(decl, &name, wasm_loader, wasm_profile)?;
     batch.insert(
         key,
         ValidatedWasmEntry {

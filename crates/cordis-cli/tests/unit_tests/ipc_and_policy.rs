@@ -153,6 +153,7 @@ fn postcard_ipc_roundtrips_all_message_types_and_enforces_frame_limits() {
                 },
                 watch: true,
                 log_level: Some("info,http=debug,http:client=warn".to_string()),
+                wasm_profile: cordis_wasm_host::WasmResourceProfile::Standard,
                 wasm_plugins: vec!["plugin.wasm".to_string()],
                 wasm_manifests: Vec::new(),
                 wasm_inject: vec!["logger".to_string(), "env".to_string()],

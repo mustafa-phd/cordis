@@ -10,7 +10,7 @@ use futures_util::future::{join, join_all};
 use crate::engine::LoadReconcileError;
 use crate::error::IncludeError;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::host::{ValidatedWasmBatch, prevalidate_wasm_actions_async};
+use crate::host::{ValidatedWasmBatch, prevalidate_wasm_actions_async_with_profile};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::interpolate::interpolate_env_items;
 use crate::journal::{Journal, apply_journal_with_ledger, merge_journal};
@@ -152,6 +152,7 @@ impl Include {
                     prev_base_data,
                     inner.host.base_dir().map(std::path::Path::to_path_buf),
                     inner.host.wasm_loader().cloned(),
+                    inner.host.wasm_profile(),
                     inner.host.components().clone(),
                     inner.engine.env_snapshot(),
                 )
@@ -163,6 +164,7 @@ impl Include {
                 prev_base_data,
                 base_dir,
                 wasm_loader,
+                wasm_profile,
                 components,
                 env_snapshot,
             ) = snapshot;
@@ -204,10 +206,11 @@ impl Include {
             }
             let candidate_actions =
                 cordis_spec::diff_group(&prev_effective_tree, &interpolated_candidate);
-            let batch = prevalidate_wasm_actions_async(
+            let batch = prevalidate_wasm_actions_async_with_profile(
                 &candidate_actions,
                 base_dir.as_deref(),
                 wasm_loader.as_ref(),
+                wasm_profile,
                 &components,
             )
             .await

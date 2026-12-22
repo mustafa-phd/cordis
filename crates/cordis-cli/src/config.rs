@@ -1,7 +1,7 @@
 use std::fmt;
 
 use cordis_spec::{ConfigValue, GROUP_NAME};
-use cordis_wasm_host::{find_forbidden_native_extension, is_wasm_path};
+use cordis_wasm_host::{WasmResourceProfile, find_forbidden_native_extension, is_wasm_path};
 use serde::{Deserialize, Serialize};
 
 /// Exit code emitted by a worker to request an immediate supervisor reload without backoff.
@@ -593,6 +593,10 @@ pub struct WorkerConfig {
     /// Optional validated log verbosity level or per-namespace filter directive
     /// (e.g. `"info"`, `"debug"`, `"info,http=debug,http:client=warn"`).
     pub log_level: Option<String>,
+    /// Host WASM resource profile ceiling (`minimal`, `standard`, or `polyglot`).
+    /// Defaults to [`WasmResourceProfile::Minimal`].
+    #[serde(default)]
+    pub wasm_profile: WasmResourceProfile,
     /// Optional list of WASM plugin module paths (strictly `.wasm` only; native addons rejected).
     pub wasm_plugins: Vec<String>,
     /// Optional explicit manifest file paths aligned positionally with `wasm_plugins`
@@ -644,6 +648,7 @@ impl Default for WorkerConfig {
             daemon: DaemonConfig::default(),
             watch: false,
             log_level: None,
+            wasm_profile: WasmResourceProfile::default(),
             wasm_plugins: Vec::new(),
             wasm_manifests: Vec::new(),
             wasm_inject: Vec::new(),

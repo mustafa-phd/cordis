@@ -21,7 +21,6 @@ pub mod error;
 pub mod host;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub mod http;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod limits;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loader;
@@ -88,6 +87,7 @@ pub use http::{
     HTTP_ROUTE_EVENT_PREFIX, WasmHttpBridge, WasmHttpErrorHook, wasm_plugin_handler,
     wasm_route_event_name,
 };
+pub use limits::WasmResourceProfile;
 #[cfg(not(target_arch = "wasm32"))]
 pub use limits::{
     DEFAULT_EPOCH_DEADLINE, DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_EVENT_QUEUE_CAPACITY,

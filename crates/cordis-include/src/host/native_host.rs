@@ -10,7 +10,7 @@ use cordis_spec::{
     PathSegment, SourceLocation, SpecHostBoundary,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_wasm_host::WasmPluginLoader;
+use cordis_wasm_host::{WasmPluginLoader, WasmResourceProfile};
 
 use super::types::{
     ActiveIsolateMap, ComponentMap, WasmExprEvaluator, is_native_dynamic_library, is_wasm_specifier,
@@ -22,7 +22,7 @@ use super::wasm_table::WasmPluginTable;
 #[cfg(not(target_arch = "wasm32"))]
 use super::wasm_validation::{
     SharedValidatedWasmBatch, ValidatedWasmBatch, new_shared_validated_wasm_batch,
-    publish_shared_validated_wasm, validate_wasm_actions_sync,
+    publish_shared_validated_wasm, validate_wasm_actions_sync_with_profile,
 };
 
 /// Native Rust implementation of [`SpecHostBoundary`] bridging `cordis-spec`
@@ -42,6 +42,8 @@ pub struct NativeSpecHost {
     expr_evaluator: Option<WasmExprEvaluator>,
     #[cfg(not(target_arch = "wasm32"))]
     wasm_loader: Option<WasmPluginLoader>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wasm_profile: WasmResourceProfile,
     #[cfg(not(target_arch = "wasm32"))]
     wasm_plugins: WasmPluginTable,
     #[cfg(not(target_arch = "wasm32"))]
@@ -70,6 +72,8 @@ impl NativeSpecHost {
             expr_evaluator: None,
             #[cfg(not(target_arch = "wasm32"))]
             wasm_loader: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            wasm_profile: WasmResourceProfile::Minimal,
             #[cfg(not(target_arch = "wasm32"))]
             wasm_plugins: WasmPluginTable::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -113,6 +117,14 @@ impl NativeSpecHost {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_wasm_loader(mut self, loader: WasmPluginLoader) -> Self {
         self.wasm_loader = Some(loader);
+        self
+    }
+
+    /// Configure the host [`WasmResourceProfile`] used as the validation ceiling when no
+    /// explicit [`WasmPluginLoader`] is attached.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_wasm_profile(mut self, profile: WasmResourceProfile) -> Self {
+        self.wasm_profile = profile;
         self
     }
 
@@ -162,6 +174,12 @@ impl NativeSpecHost {
         self.wasm_loader.as_ref()
     }
 
+    /// Returns the configured host [`WasmResourceProfile`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wasm_profile(&self) -> WasmResourceProfile {
+        self.wasm_profile
+    }
+
     /// Returns the active [`WasmPluginTable`] recording spawned `.wasm` plugins.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wasm_plugins(&self) -> &WasmPluginTable {
@@ -199,10 +217,11 @@ impl NativeSpecHost {
     #[cfg(not(target_arch = "wasm32"))]
     fn validate_wasm_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError> {
         let prevalidated = self.prevalidated_wasm.take();
-        let batch = validate_wasm_actions_sync(
+        let batch = validate_wasm_actions_sync_with_profile(
             actions,
             self.base_dir.as_deref(),
             self.wasm_loader.as_ref(),
+            self.wasm_profile,
             &self.components,
             prevalidated,
         )?;
