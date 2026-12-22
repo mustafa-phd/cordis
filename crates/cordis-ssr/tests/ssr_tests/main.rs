@@ -5,6 +5,7 @@ use cordis_ssr::{Html, render_to_string};
 mod escape_and_html;
 mod escape_unit;
 mod head_and_fragments;
+mod sanitize_fragment;
 mod stream_write;
 #[cfg(not(target_arch = "wasm32"))]
 mod streaming;
