@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -6,6 +7,8 @@ use cordis_spec::host::{HostError, SpecHostBoundary};
 use cordis_spec::isolate::{IsolatePlan, IsolateSnapshot, plan_isolate};
 use cordis_spec::value::{ConfigValue, DiagnosticWarning, PathSegment, SourceLocation};
 use serde::{Deserialize, Serialize};
+
+use crate::interpolate::{InterpolationIssue, interpolate_env_items};
 
 use crate::journal::{
     Conflict, Journal, apply_journal, flatten_ref, reconcile_ref, reconcile_same_base_ref,
@@ -16,13 +19,35 @@ use crate::yaml::{
     seek_expr_indexed,
 };
 
-/// Error returned by [`ConfigEngine::load_and_reconcile`].
+/// Error returned by [`ConfigEngine::load_and_reconcile`],
+/// [`ConfigEngine::load_parsed_and_reconcile`],
+/// [`ConfigEngine::reapply_patches_and_reconcile`], and [`ConfigEngine::commit_direct`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoadReconcileError {
     /// YAML/JSON parsing or top-level validation failed.
     Yaml(Vec<YamlError>),
+    /// Environment variable interpolation failed on one or more config strings.
+    EnvInterpolation(Vec<InterpolationIssue>),
     /// Host execution failed while applying group actions.
     Host(HostError),
+}
+
+fn format_issue_path(path: &[PathSegment]) -> String {
+    let mut out = String::from("$");
+    for seg in path {
+        match seg {
+            PathSegment::Key(key) => {
+                out.push('.');
+                out.push_str(key);
+            }
+            PathSegment::Index(idx) => {
+                out.push('[');
+                out.push_str(&idx.to_string());
+                out.push(']');
+            }
+        }
+    }
+    out
 }
 
 impl fmt::Display for LoadReconcileError {
@@ -39,6 +64,31 @@ impl fmt::Display for LoadReconcileError {
                         } else {
                             write!(f, "\n\n{err}")?;
                         }
+                    }
+                    Ok(())
+                }
+            },
+            LoadReconcileError::EnvInterpolation(issues) => match issues.as_slice() {
+                [] => write!(f, "environment variable interpolation error"),
+                [single] => write!(
+                    f,
+                    "environment variable interpolation error at {}: {}",
+                    format_issue_path(&single.path),
+                    single.message
+                ),
+                many => {
+                    write!(
+                        f,
+                        "Found {} environment variable interpolation errors:",
+                        many.len()
+                    )?;
+                    for issue in many {
+                        write!(
+                            f,
+                            "\n  - {}: {}",
+                            format_issue_path(&issue.path),
+                            issue.message
+                        )?;
                     }
                     Ok(())
                 }
@@ -117,6 +167,7 @@ pub struct ConfigEngine {
     patches: Vec<PatchOptions>,
     patch_index: PatchIndex,
     journal: Journal,
+    env: Option<Arc<HashMap<String, String>>>,
 }
 
 impl ConfigEngine {
@@ -125,6 +176,46 @@ impl ConfigEngine {
             filename: filename.into(),
             ..Self::default()
         }
+    }
+
+    /// Configures an explicit O(1) environment snapshot for `${VAR}` interpolation.
+    #[must_use]
+    pub fn with_env(mut self, env: Arc<HashMap<String, String>>) -> Self {
+        self.env = Some(env);
+        self
+    }
+
+    /// Replaces the engine's environment snapshot for `${VAR}` interpolation.
+    pub fn set_env(&mut self, env: Arc<HashMap<String, String>>) {
+        self.env = Some(env);
+    }
+
+    /// Returns the explicit environment snapshot if configured.
+    pub fn env(&self) -> Option<&Arc<HashMap<String, String>>> {
+        self.env.as_ref()
+    }
+
+    /// Returns a cloned `Arc` of the active environment snapshot, lazily capturing
+    /// the current process environment (`std::env::vars()`) when none was provided.
+    pub(crate) fn env_snapshot(&mut self) -> Arc<HashMap<String, String>> {
+        Arc::clone(
+            self.env
+                .get_or_insert_with(|| Arc::new(std::env::vars().collect())),
+        )
+    }
+
+    /// Runs secret-safe `${VAR}` interpolation over a merged declaration tree using
+    /// the engine's O(1) environment snapshot.
+    pub(crate) fn interpolate_tree(
+        &mut self,
+        items: &[ConfigValue],
+    ) -> Result<Vec<ConfigValue>, LoadReconcileError> {
+        let env = self.env_snapshot();
+        let (interpolated, issues) = interpolate_env_items(items, env.as_ref(), &[]);
+        if !issues.is_empty() {
+            return Err(LoadReconcileError::EnvInterpolation(issues));
+        }
+        Ok(interpolated)
     }
 
     pub fn filename(&self) -> &str {
@@ -254,6 +345,7 @@ impl ConfigEngine {
 
         let mut next_tree = patch_res.data;
         warnings.extend(apply_journal(&mut next_tree, &next_journal, |_, _| true));
+        let next_tree = self.interpolate_tree(&next_tree)?;
 
         for w in &warnings {
             host.report_warning(w);
@@ -290,7 +382,7 @@ impl ConfigEngine {
     pub fn reapply_patches_and_reconcile<H: SpecHostBoundary>(
         &mut self,
         host: &mut H,
-    ) -> Result<ApplySnapshotResult, HostError> {
+    ) -> Result<ApplySnapshotResult, LoadReconcileError> {
         let patch_res = apply_patches(&self.base_data, &self.patches);
         let mut warnings = patch_res.warnings;
         let index = patch_res.index;
@@ -307,6 +399,7 @@ impl ConfigEngine {
 
         let mut next_tree = patch_res.data;
         warnings.extend(apply_journal(&mut next_tree, &next_journal, |_, _| true));
+        let next_tree = self.interpolate_tree(&next_tree)?;
 
         for w in &warnings {
             host.report_warning(w);
@@ -343,7 +436,7 @@ impl ConfigEngine {
         patches: Option<Vec<PatchOptions>>,
         content: String,
         host: &mut H,
-    ) -> Result<ApplySnapshotResult, HostError> {
+    ) -> Result<ApplySnapshotResult, LoadReconcileError> {
         let effective_patches = patches.as_deref().unwrap_or(&self.patches);
         let patch_res = apply_patches(&base_data, effective_patches);
         let mut warnings = patch_res.warnings;
@@ -351,6 +444,7 @@ impl ConfigEngine {
 
         let mut next_tree = patch_res.data;
         warnings.extend(apply_journal(&mut next_tree, &self.journal, |_, _| true));
+        let next_tree = self.interpolate_tree(&next_tree)?;
 
         for w in &warnings {
             host.report_warning(w);

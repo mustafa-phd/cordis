@@ -1,3 +1,5 @@
+use cordis_include::{IncludeError, LoadReconcileError};
+
 use crate::config::DEFAULT_WASM_BUILD_TARGET;
 use crate::ipc::IpcError;
 
@@ -10,6 +12,7 @@ pub enum StartupErrorKind {
     MissingWasmPlugin { path: String },
     MissingManifest { path: String },
     WasmSignature { detail: String },
+    EnvInterpolation { path: String, keys: Vec<String> },
     IpcSocket { detail: String },
     ConfigLoad { path: String },
 }
@@ -48,6 +51,32 @@ pub(super) fn startup_io_err(
     .into_ipc_error(io_kind)
 }
 
+pub(super) fn classify_include_startup_error(
+    err: &IncludeError,
+    io_kind: std::io::ErrorKind,
+    config_path: &str,
+    detail: &str,
+    msg: String,
+) -> IpcError {
+    if let IncludeError::LoadReconcile(LoadReconcileError::EnvInterpolation(issues)) = err {
+        let mut keys = Vec::new();
+        for issue in issues {
+            if !issue.key.is_empty() && !keys.contains(&issue.key) {
+                keys.push(issue.key.clone());
+            }
+        }
+        return startup_io_err(
+            std::io::ErrorKind::InvalidInput,
+            StartupErrorKind::EnvInterpolation {
+                path: config_path.to_string(),
+                keys,
+            },
+            msg,
+        );
+    }
+    classify_config_startup_error(io_kind, config_path, detail, msg)
+}
+
 pub(super) fn classify_config_startup_error(
     io_kind: std::io::ErrorKind,
     config_path: &str,
@@ -55,6 +84,16 @@ pub(super) fn classify_config_startup_error(
     msg: String,
 ) -> IpcError {
     let lower = detail.to_ascii_lowercase();
+    if is_env_interpolation_error(&lower) {
+        return startup_io_err(
+            std::io::ErrorKind::InvalidInput,
+            StartupErrorKind::EnvInterpolation {
+                path: config_path.to_string(),
+                keys: Vec::new(),
+            },
+            msg,
+        );
+    }
     if is_wasm_signature_error(&lower) {
         return startup_io_err(
             std::io::ErrorKind::InvalidInput,
@@ -166,6 +205,33 @@ fn is_wasm_signature_error(lower: &str) -> bool {
         || lower.contains(".wasm.sig")
 }
 
+/// O(1) plain ASCII substring classifier for environment variable interpolation failures (zero regex).
+fn is_env_interpolation_error(lower: &str) -> bool {
+    lower.contains("environment variable interpolation error")
+        || lower.contains("missing environment variable")
+        || lower.contains("missing required environment variable")
+        || lower.contains("missing or empty required environment variable")
+        || lower.contains("interpolation recursion depth limit exceeded")
+}
+
+fn push_env_interpolation_hint(out: &mut String, config_path: Option<&str>, keys: &[String]) {
+    if !keys.is_empty() {
+        out.push_str(&format!(
+            "\nhint: missing or invalid environment variable(s) referenced in config: {}.",
+            keys.join(", ")
+        ));
+    } else {
+        out.push_str("\nhint: environment variable interpolation failed while loading config.");
+    }
+    let check_cmd = match config_path {
+        Some(path) => format!("cordis check {path}"),
+        None => "cordis check".to_string(),
+    };
+    out.push_str(&format!(
+        "\n  - Export the missing variable(s) in your shell or define them in `.env` / `.env.local`\n  - Run `{check_cmd}` to inspect all unresolved `${{VAR}}` references and config paths"
+    ));
+}
+
 fn push_wasm_signature_hint(out: &mut String) {
     out.push_str(
         "\nhint: WASM plugin signature or trust verification failed under strict ML-DSA-65 policy.\n  - Sign the artifact: `cordis sign-wasm <plugin.wasm> --key <secret.key>` (or `cordis build --sign-key <secret.key>`)\n  - Trust the signing public key: `cordis run --trust-key <public.pub>`\n  - For local development without signing, run `cordis dev` or pass `--allow-unsigned-wasm`",
@@ -234,6 +300,10 @@ pub fn format_startup_error(prefix: &str, err: &IpcError, config_path: Option<&s
                 push_wasm_signature_hint(&mut out);
                 return out;
             }
+            StartupErrorKind::EnvInterpolation { path, keys } => {
+                push_env_interpolation_hint(&mut out, Some(path.as_str()), keys);
+                return out;
+            }
             StartupErrorKind::IpcSocket { .. } => {
                 push_ipc_socket_hint(&mut out);
                 return out;
@@ -257,7 +327,9 @@ pub fn format_startup_error(prefix: &str, err: &IpcError, config_path: Option<&s
         }
     }
 
-    if is_wasm_signature_error(&lower) {
+    if is_env_interpolation_error(&lower) {
+        push_env_interpolation_hint(&mut out, config_path, &[]);
+    } else if is_wasm_signature_error(&lower) {
         push_wasm_signature_hint(&mut out);
     } else if io_kind == Some(std::io::ErrorKind::AddrInUse) || is_addr_in_use_message(&lower) {
         out.push_str(

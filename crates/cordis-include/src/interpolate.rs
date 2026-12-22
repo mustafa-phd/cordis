@@ -27,6 +27,26 @@ pub struct InterpolateEnvResponse {
     pub issues: Vec<InterpolationIssue>,
 }
 
+/// Abstraction over key-value environment maps for environment variable interpolation.
+pub trait EnvLookup {
+    /// Looks up the value of an environment variable by `key`.
+    fn get_var(&self, key: &str) -> Option<&str>;
+}
+
+impl EnvLookup for BTreeMap<String, String> {
+    #[inline]
+    fn get_var(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
+impl EnvLookup for HashMap<String, String> {
+    #[inline]
+    fn get_var(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
 /// Declaratively interpolates `${VAR}`, `${VAR:-default}`, `${VAR:?message}`, and `$${LITERAL}`
 /// across all `ConfigValue::String` nodes in `value`, recursing into `Array` and `Object` while
 /// skipping `ConfigValue::RawValue` and leaving `ConfigValue::JsExpr` untouched.
@@ -38,10 +58,48 @@ pub fn interpolate_env(
     env: &BTreeMap<String, String>,
     base_path: &[PathSegment],
 ) -> InterpolateEnvResponse {
+    interpolate_env_with(value, env, base_path)
+}
+
+/// Declaratively interpolates `${VAR}`, `${VAR:-default}`, `${VAR:?message}`, and `$${LITERAL}`
+/// using O(1) `HashMap` lookups while preserving the same semantics as [`interpolate_env`].
+pub fn interpolate_env_map(
+    value: &ConfigValue,
+    env: &HashMap<String, String>,
+    base_path: &[PathSegment],
+) -> InterpolateEnvResponse {
+    interpolate_env_with(value, env, base_path)
+}
+
+/// Generic environment interpolation over any [`EnvLookup`] map.
+pub fn interpolate_env_with<E: EnvLookup>(
+    value: &ConfigValue,
+    env: &E,
+    base_path: &[PathSegment],
+) -> InterpolateEnvResponse {
     let mut path = base_path.to_vec();
     let mut issues = Vec::new();
     let out = interpolate_node(value, env, &mut path, &mut issues, 0);
     InterpolateEnvResponse { value: out, issues }
+}
+
+/// Interpolates a top-level slice of declaration `ConfigValue` items directly without
+/// cloning into a temporary `ConfigValue::Array`, matching `interpolate_env(&ConfigValue::Array(..), ..)`
+/// path indices (`$[0]...`) and recursion depth semantics.
+pub(crate) fn interpolate_env_items<E: EnvLookup>(
+    items: &[ConfigValue],
+    env: &E,
+    base_path: &[PathSegment],
+) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
+    let mut path = base_path.to_vec();
+    let mut issues = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        path.push(PathSegment::Index(idx));
+        out.push(interpolate_node(item, env, &mut path, &mut issues, 1));
+        path.pop();
+    }
+    (out, issues)
 }
 
 fn push_depth_limit_issue(key: String, path: &[PathSegment], issues: &mut Vec<InterpolationIssue>) {
@@ -53,9 +111,9 @@ fn push_depth_limit_issue(key: String, path: &[PathSegment], issues: &mut Vec<In
     });
 }
 
-fn interpolate_node(
+fn interpolate_node<E: EnvLookup>(
     value: &ConfigValue,
-    env: &BTreeMap<String, String>,
+    env: &E,
     path: &mut Vec<PathSegment>,
     issues: &mut Vec<InterpolationIssue>,
     depth: usize,
@@ -126,15 +184,15 @@ fn build_brace_matches(bytes: &[u8]) -> HashMap<usize, usize> {
     matches
 }
 
-struct StringInterpolator<'a> {
+struct StringInterpolator<'a, E: EnvLookup> {
     input: &'a str,
     brace_matches: HashMap<usize, usize>,
-    env: &'a BTreeMap<String, String>,
+    env: &'a E,
     path: &'a [PathSegment],
     issues: &'a mut Vec<InterpolationIssue>,
 }
 
-impl<'a> StringInterpolator<'a> {
+impl<'a, E: EnvLookup> StringInterpolator<'a, E> {
     fn interpolate_range(&mut self, start: usize, end: usize, depth: usize) -> String {
         if depth >= MAX_INTERPOLATION_DEPTH {
             push_depth_limit_issue(String::new(), self.path, self.issues);
@@ -211,8 +269,8 @@ impl<'a> StringInterpolator<'a> {
                 }
                 let default_start = expr_start + pos + 2;
                 let default_raw = &self.input[default_start..expr_end];
-                match self.env.get(var_name) {
-                    Some(val) if !val.is_empty() => Some(val.clone()),
+                match self.env.get_var(var_name) {
+                    Some(val) if !val.is_empty() => Some(val.to_owned()),
                     _ => {
                         if default_raw.as_bytes().contains(&b'$') {
                             if depth + 1 >= MAX_INTERPOLATION_DEPTH {
@@ -236,8 +294,8 @@ impl<'a> StringInterpolator<'a> {
                     return None;
                 }
                 let custom_msg = &expr[pos + 2..];
-                match self.env.get(var_name) {
-                    Some(val) if !val.is_empty() => Some(val.clone()),
+                match self.env.get_var(var_name) {
+                    Some(val) if !val.is_empty() => Some(val.to_owned()),
                     _ => {
                         let message = if custom_msg.is_empty() {
                             format!("missing or empty required environment variable {var_name}")
@@ -260,8 +318,8 @@ impl<'a> StringInterpolator<'a> {
                 if !is_valid_var_name(expr) {
                     return None;
                 }
-                match self.env.get(expr) {
-                    Some(val) => Some(val.clone()),
+                match self.env.get_var(expr) {
+                    Some(val) => Some(val.to_owned()),
                     None => {
                         self.issues.push(InterpolationIssue {
                             key: expr.to_string(),
@@ -278,9 +336,9 @@ impl<'a> StringInterpolator<'a> {
     }
 }
 
-fn interpolate_string(
+fn interpolate_string<E: EnvLookup>(
     input: &str,
-    env: &BTreeMap<String, String>,
+    env: &E,
     path: &[PathSegment],
     issues: &mut Vec<InterpolationIssue>,
     depth: usize,

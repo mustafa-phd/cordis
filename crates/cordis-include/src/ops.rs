@@ -151,7 +151,10 @@ impl Include {
             host = host.with_expr_evaluator(eval);
         }
 
-        let mut engine = ConfigEngine::new(url.as_str());
+        let env = config
+            .env
+            .unwrap_or_else(|| Arc::new(std::env::vars().collect()));
+        let mut engine = ConfigEngine::new(url.as_str()).with_env(env);
         engine.set_patches(config.patches.clone());
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -374,7 +377,8 @@ impl Include {
     /// re-reconcile in memory against the cached base data without re-parsing YAML.
     pub fn set_patches(&self, patches: Vec<PatchOptions>) -> Result<(), IncludeError> {
         let mut inner = lock(&self.state.inner);
-        inner.programmatic_patches = patches;
+        let prev_programmatic = std::mem::replace(&mut inner.programmatic_patches, patches);
+        let prev_engine_patches = inner.engine.patches().to_vec();
         let mut combined =
             Vec::with_capacity(inner.overlay_patches.len() + inner.programmatic_patches.len());
         combined.extend(inner.overlay_patches.iter().cloned());
@@ -389,7 +393,14 @@ impl Include {
                 warnings,
                 ..
             } = &mut *inner;
-            let res = engine.reapply_patches_and_reconcile(host)?;
+            let res = match engine.reapply_patches_and_reconcile(host) {
+                Ok(res) => res,
+                Err(err) => {
+                    engine.set_patches(prev_engine_patches);
+                    inner.programmatic_patches = prev_programmatic;
+                    return Err(err.into());
+                }
+            };
             active_tree.rebuild(res.effective_tree);
             conflicts.extend(res.conflicts);
             warnings.extend(res.warnings);
