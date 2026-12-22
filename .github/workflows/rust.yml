@@ -107,9 +107,9 @@ jobs:
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
 
-      - name: Example WASM Plugin Clippy (wasm32)
+      - name: Example WASM Plugin Clippy (wasm32-wasip2)
         if: steps.detect.outputs.has_cargo == 'true'
-        run: cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
 
       - name: Example WASM Plugin Test
         if: steps.detect.outputs.has_cargo == 'true'
