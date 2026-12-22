@@ -7,7 +7,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 mod native_tests {
-    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
@@ -19,7 +18,7 @@ mod native_tests {
     use super::lock;
     use cordis_timer::__internal::{
         InFlightGuard, IntervalState, StreamDone, TickerDropGuard, WALL_CLOCK_RESYNC_THRESHOLD_MS,
-        normalize_interval_delay, resolve_cron_now_ms,
+        WaiterQueue, normalize_interval_delay, resolve_cron_now_ms,
     };
     use cordis_timer::{ConflictPolicy, CronSchedule, OverlapPolicy, TimerError, TimerService};
 
@@ -61,12 +60,12 @@ mod native_tests {
     async fn ticker_drop_guard_marks_done_and_wakes_waiters() {
         let state = Arc::new(Mutex::new(IntervalState {
             done: None,
-            waiters: VecDeque::new(),
+            waiters: WaiterQueue::new(),
             abort: None,
             subscription: None,
         }));
         let (tx, rx) = oneshot::channel();
-        lock(&state).waiters.push_back(tx);
+        let _ = lock(&state).waiters.push_back(tx);
 
         drop(TickerDropGuard {
             state: Arc::clone(&state),
@@ -83,12 +82,12 @@ mod native_tests {
     async fn ticker_drop_guard_recovers_from_poisoned_mutex() {
         let state = Arc::new(Mutex::new(IntervalState {
             done: None,
-            waiters: VecDeque::new(),
+            waiters: WaiterQueue::new(),
             abort: None,
             subscription: None,
         }));
         let (tx, rx) = oneshot::channel();
-        lock(&state).waiters.push_back(tx);
+        let _ = lock(&state).waiters.push_back(tx);
 
         let state_poison = Arc::clone(&state);
         let _ = std::panic::catch_unwind(move || {
@@ -113,7 +112,7 @@ mod native_tests {
     async fn ticker_drop_guard_preserves_existing_done_state() {
         let state = Arc::new(Mutex::new(IntervalState {
             done: Some(StreamDone::Returned),
-            waiters: VecDeque::new(),
+            waiters: WaiterQueue::new(),
             abort: None,
             subscription: None,
         }));
@@ -510,5 +509,273 @@ mod native_tests {
         assert_eq!(resolved, 1_700_000_000_400);
         assert_eq!(anchor, initial_anchor);
         assert_eq!(base_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn waiter_queue_preserves_fifo_reuses_slots_and_guards_stale_tokens() {
+        let mut queue = WaiterQueue::new();
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.slot_count(), 0);
+
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        let (tx3, mut rx3) = oneshot::channel();
+        let (tx4, mut rx4) = oneshot::channel();
+
+        let tok1 = queue.push_back(tx1);
+        let tok2 = queue.push_back(tx2);
+        let tok3 = queue.push_back(tx3);
+        let tok4 = queue.push_back(tx4);
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.slot_count(), 4);
+
+        // Remove middle (tok2), head (tok1), and tail (tok4) in O(1).
+        assert!(queue.remove(tok2).is_some());
+        assert!(queue.remove(tok2).is_none());
+        assert!(queue.remove(tok1).is_some());
+        assert!(queue.remove(tok4).is_some());
+        assert_eq!(queue.len(), 1);
+
+        // Reuse freed slots without growing the backing Vec.
+        let (tx5, mut rx5) = oneshot::channel();
+        let (tx6, mut rx6) = oneshot::channel();
+        let _tok5 = queue.push_back(tx5);
+        let _tok6 = queue.push_back(tx6);
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.slot_count(), 4);
+
+        // Stale tokens from reused slots must not remove the new occupants.
+        assert!(queue.remove(tok1).is_none());
+        assert!(queue.remove(tok2).is_none());
+        assert!(queue.remove(tok4).is_none());
+        assert_eq!(queue.len(), 3);
+
+        // Remaining items pop in FIFO order: tx3, tx5, tx6.
+        queue.pop_front().unwrap().send(Ok(Some(()))).unwrap();
+        assert_eq!(rx3.try_recv().unwrap(), Ok(Some(())));
+        assert!(rx5.try_recv().is_err());
+        assert!(rx6.try_recv().is_err());
+
+        // Stale token for popped head must also be ignored.
+        assert!(queue.remove(tok3).is_none());
+
+        // IntoIterator drains remaining items in FIFO order.
+        let drained: Vec<_> = queue.into_iter().collect();
+        assert_eq!(drained.len(), 2);
+        let mut iter = drained.into_iter();
+        iter.next().unwrap().send(Ok(None)).unwrap();
+        assert_eq!(rx5.try_recv().unwrap(), Ok(None));
+        iter.next()
+            .unwrap()
+            .send(Err(TimerError::Disposed))
+            .unwrap();
+        assert_eq!(rx6.try_recv().unwrap(), Err(TimerError::Disposed));
+
+        // Removed senders were dropped cleanly.
+        assert!(rx1.try_recv().is_err());
+        assert!(rx2.try_recv().is_err());
+        assert!(rx4.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_drop_last_clone_stops_worker_drops_callback_and_clears_subscription() {
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
+        let signal = ctx.fiber().signal();
+
+        // 1. Debounce handle with multiple clones.
+        let callback_sentinel = Arc::new(AtomicUsize::new(0));
+        let cb_ref = Arc::clone(&callback_sentinel);
+        let debounced = timer.debounce(Duration::from_millis(100), move |v: usize| {
+            cb_ref.fetch_add(v, Ordering::SeqCst);
+        });
+        let debounced_clone = debounced.clone();
+        let probe = debounced.worker_probe();
+
+        assert_eq!(signal.listener_count(), 1);
+        debounced.call(7);
+        assert!(probe.is_worker_started());
+        tokio::task::yield_now().await;
+
+        // Dropping a non-last clone keeps the worker and abort subscription alive.
+        drop(debounced_clone);
+        tokio::task::yield_now().await;
+        assert!(probe.is_worker_started());
+        assert_eq!(signal.listener_count(), 1);
+        assert_eq!(Arc::strong_count(&callback_sentinel), 2);
+
+        // Dropping the last clone disposes pending work, removes subscription, stops worker, and drops callback.
+        drop(debounced);
+        assert_eq!(signal.listener_count(), 0);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!probe.is_worker_started());
+        assert_eq!(Arc::strong_count(&callback_sentinel), 1);
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(callback_sentinel.load(Ordering::SeqCst), 0);
+
+        // 2. Trailing throttle handle with multiple clones.
+        let throttle_sentinel = Arc::new(AtomicUsize::new(0));
+        let th_ref = Arc::clone(&throttle_sentinel);
+        let throttled = timer.throttle(Duration::from_millis(100), false, move |v: usize| {
+            th_ref.fetch_add(v, Ordering::SeqCst);
+        });
+        let throttled_clone = throttled.clone();
+        let th_probe = throttled.worker_probe();
+
+        assert_eq!(signal.listener_count(), 1);
+        // Leading call fires immediately; second call schedules trailing worker.
+        throttled.call(1);
+        assert_eq!(throttle_sentinel.load(Ordering::SeqCst), 1);
+        throttled.call(10);
+        assert!(th_probe.is_worker_started());
+        tokio::task::yield_now().await;
+
+        drop(throttled_clone);
+        assert!(th_probe.is_worker_started());
+        assert_eq!(signal.listener_count(), 1);
+
+        drop(throttled);
+        assert_eq!(signal.listener_count(), 0);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!th_probe.is_worker_started());
+        assert_eq!(Arc::strong_count(&throttle_sentinel), 1);
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(throttle_sentinel.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interval_stream_drop_last_clone_aborts_ticker_and_clears_subscription() {
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
+        let signal = ctx.fiber().signal();
+
+        let stream = timer.interval(Duration::from_millis(100));
+        let stream_clone = stream.clone();
+        let probe = stream.probe();
+
+        assert_eq!(signal.listener_count(), 1);
+        assert!(!probe.is_ticker_finished());
+
+        // Dropping a non-last clone keeps the stream alive and functional.
+        drop(stream_clone);
+        tokio::task::yield_now().await;
+        assert_eq!(signal.listener_count(), 1);
+        assert!(!probe.is_ticker_finished());
+
+        // Dropping the last clone aborts the ticker and unregisters the abort subscription.
+        drop(stream);
+        assert_eq!(signal.listener_count(), 0);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(probe.is_ticker_finished());
+        assert!(probe.is_state_dropped());
+
+        // Idempotent return_stream and throw_stream before drop.
+        let s_ret = timer.interval(Duration::from_millis(100));
+        let p_ret = s_ret.probe();
+        assert_eq!(signal.listener_count(), 1);
+        s_ret.return_stream();
+        s_ret.return_stream();
+        s_ret.throw_stream("ignored after return");
+        assert_eq!(signal.listener_count(), 0);
+        assert_eq!(s_ret.next().await, Ok(None));
+        drop(s_ret);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(p_ret.is_ticker_finished());
+        assert!(p_ret.is_state_dropped());
+        assert_eq!(signal.listener_count(), 0);
+
+        let s_throw = timer.interval(Duration::from_millis(100));
+        let p_throw = s_throw.probe();
+        assert_eq!(signal.listener_count(), 1);
+        s_throw.throw_stream("boom");
+        s_throw.throw_stream("second");
+        s_throw.return_stream();
+        assert_eq!(signal.listener_count(), 0);
+        assert_eq!(s_throw.next().await, Err(TimerError::Thrown("boom".into())));
+        drop(s_throw);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(p_throw.is_ticker_finished());
+        assert!(p_throw.is_state_dropped());
+        assert_eq!(signal.listener_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interval_stream_repeated_next_cancellations_keep_waiters_at_zero_and_preserve_fifo() {
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
+        let stream = timer.interval(Duration::from_millis(100));
+
+        // Repeatedly spawn and abort next() futures before any tick arrives.
+        for _ in 0..1_000 {
+            let s = stream.clone();
+            let handle = tokio::spawn(async move { s.next().await });
+            tokio::task::yield_now().await;
+            assert_eq!(stream.waiter_count(), 1);
+            handle.abort();
+            let _ = handle.await;
+            assert_eq!(stream.waiter_count(), 0);
+        }
+
+        // Free-list slot reuse keeps backing storage bounded.
+        assert!(
+            stream.waiter_slot_count() <= 2,
+            "cancelled waiter slots must be reused (got {})",
+            stream.waiter_slot_count()
+        );
+
+        // Interleave live waiters with cancelled waiters and verify immediate FIFO delivery.
+        let live_1 = {
+            let s = stream.clone();
+            tokio::spawn(async move { s.next().await })
+        };
+        tokio::task::yield_now().await;
+
+        let cancelled_mid = {
+            let s = stream.clone();
+            tokio::spawn(async move { s.next().await })
+        };
+        tokio::task::yield_now().await;
+
+        let live_2 = {
+            let s = stream.clone();
+            tokio::spawn(async move { s.next().await })
+        };
+        tokio::task::yield_now().await;
+
+        assert_eq!(stream.waiter_count(), 3);
+        cancelled_mid.abort();
+        let _ = cancelled_mid.await;
+        assert_eq!(stream.waiter_count(), 2);
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        assert!(live_1.is_finished());
+        assert_eq!(live_1.await.unwrap(), Ok(Some(())));
+        assert!(!live_2.is_finished());
+        assert_eq!(stream.waiter_count(), 1);
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        assert!(live_2.is_finished());
+        assert_eq!(live_2.await.unwrap(), Ok(Some(())));
+        assert_eq!(stream.waiter_count(), 0);
+
+        drop(stream);
+        assert_eq!(ctx.fiber().signal().listener_count(), 0);
     }
 }
