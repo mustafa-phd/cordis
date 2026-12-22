@@ -26,33 +26,140 @@ pub const DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS: usize = 1024;
 #[cfg(feature = "template-bridge")]
 pub const MAX_TEMPLATE_CONFIG_DEPTH: usize = 64;
 
+/// Default maximum total expanded nodes permitted when converting [`WasmConfigEntry`] trees via
+/// [`config_entries_to_template_map`].
+#[cfg(feature = "template-bridge")]
+pub const DEFAULT_MAX_TEMPLATE_CONFIG_NODES: usize = 16_384;
+
+/// Default maximum expanded byte budget permitted when converting [`WasmConfigEntry`] trees via
+/// [`config_entries_to_template_map`] (1 MiB).
+#[cfg(feature = "template-bridge")]
+pub const DEFAULT_MAX_TEMPLATE_CONFIG_BYTES: usize = crate::limits::DEFAULT_MAX_PAYLOAD_BYTES;
+
+#[cfg(feature = "template-bridge")]
+struct TemplateConversionBudget {
+    nodes_used: usize,
+    max_nodes: usize,
+    bytes_used: usize,
+    max_bytes: usize,
+}
+
+#[cfg(feature = "template-bridge")]
+impl TemplateConversionBudget {
+    const fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        Self {
+            nodes_used: 0,
+            max_nodes,
+            bytes_used: 0,
+            max_bytes,
+        }
+    }
+
+    #[inline]
+    fn charge_nodes(&mut self, count: usize) -> Result<(), String> {
+        let next = self.nodes_used.saturating_add(count);
+        if next > self.max_nodes {
+            return Err(format!(
+                "template props expanded node count exceeds maximum ({})",
+                self.max_nodes
+            ));
+        }
+        self.nodes_used = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn check_additional_nodes(&self, count: usize) -> Result<(), String> {
+        if self.nodes_used.saturating_add(count) > self.max_nodes {
+            return Err(format!(
+                "template props expanded node count exceeds maximum ({})",
+                self.max_nodes
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), String> {
+        let next = self.bytes_used.saturating_add(bytes);
+        if next > self.max_bytes {
+            return Err(format!(
+                "template props expanded payload ({next} bytes) exceeds maximum ({} bytes)",
+                self.max_bytes
+            ));
+        }
+        self.bytes_used = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn check_additional_bytes(&self, bytes: usize) -> Result<(), String> {
+        let next = self.bytes_used.saturating_add(bytes);
+        if next > self.max_bytes {
+            return Err(format!(
+                "template props expanded payload ({next} bytes) exceeds maximum ({} bytes)",
+                self.max_bytes
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "template-bridge")]
 fn convert_wasm_config_node(
     value: &WasmConfigValue,
     nodes: &[WasmConfigValue],
     depth: usize,
+    active: &mut [bool],
+    budget: &mut TemplateConversionBudget,
 ) -> Result<cordis_template::TemplateValue, String> {
+    budget.charge_nodes(1)?;
     match value {
-        WasmConfigValue::Null => Ok(cordis_template::TemplateValue::Null),
-        WasmConfigValue::Bool(b) => Ok(cordis_template::TemplateValue::Bool(*b)),
-        WasmConfigValue::Int(i) => Ok(cordis_template::TemplateValue::Int(*i)),
-        WasmConfigValue::Float(f) => Ok(cordis_template::TemplateValue::Float(*f)),
-        WasmConfigValue::String(s) => Ok(cordis_template::TemplateValue::String(s.clone())),
+        WasmConfigValue::Null => {
+            budget.charge_bytes(1)?;
+            Ok(cordis_template::TemplateValue::Null)
+        }
+        WasmConfigValue::Bool(b) => {
+            budget.charge_bytes(1)?;
+            Ok(cordis_template::TemplateValue::Bool(*b))
+        }
+        WasmConfigValue::Int(i) => {
+            budget.charge_bytes(8)?;
+            Ok(cordis_template::TemplateValue::Int(*i))
+        }
+        WasmConfigValue::Float(f) => {
+            budget.charge_bytes(8)?;
+            Ok(cordis_template::TemplateValue::Float(*f))
+        }
+        WasmConfigValue::String(s) => {
+            budget.charge_bytes(s.len().saturating_add(1))?;
+            Ok(cordis_template::TemplateValue::String(s.clone()))
+        }
         WasmConfigValue::Array(indices) => {
             if depth >= MAX_TEMPLATE_CONFIG_DEPTH {
                 return Err(format!(
                     "template props nesting depth exceeds maximum ({MAX_TEMPLATE_CONFIG_DEPTH})"
                 ));
             }
+            budget.charge_bytes(1)?;
+            budget.check_additional_nodes(indices.len())?;
+            budget.check_additional_bytes(indices.len())?;
             let mut list = Vec::with_capacity(indices.len());
             for &idx in indices {
-                let child = nodes.get(idx as usize).ok_or_else(|| {
+                let idx_usize = idx as usize;
+                let child = nodes.get(idx_usize).ok_or_else(|| {
                     format!(
                         "template props array node index {idx} out of bounds (len {})",
                         nodes.len()
                     )
                 })?;
-                list.push(convert_wasm_config_node(child, nodes, depth + 1)?);
+                if active[idx_usize] {
+                    return Err(format!("template props cycle detected at node index {idx}"));
+                }
+                active[idx_usize] = true;
+                let converted = convert_wasm_config_node(child, nodes, depth + 1, active, budget);
+                active[idx_usize] = false;
+                list.push(converted?);
             }
             Ok(cordis_template::TemplateValue::List(list))
         }
@@ -62,9 +169,14 @@ fn convert_wasm_config_node(
                     "template props nesting depth exceeds maximum ({MAX_TEMPLATE_CONFIG_DEPTH})"
                 ));
             }
+            budget.charge_bytes(1)?;
+            budget.check_additional_nodes(fields.len())?;
+            budget.check_additional_bytes(fields.len())?;
             let mut map = HashMap::with_capacity(fields.len());
             for field in fields {
-                let child = nodes.get(field.node as usize).ok_or_else(|| {
+                budget.charge_bytes(field.key.len().saturating_add(1))?;
+                let idx_usize = field.node as usize;
+                let child = nodes.get(idx_usize).ok_or_else(|| {
                     format!(
                         "template props object field `{}` node index {} out of bounds (len {})",
                         field.key,
@@ -72,10 +184,16 @@ fn convert_wasm_config_node(
                         nodes.len()
                     )
                 })?;
-                map.insert(
-                    field.key.clone(),
-                    convert_wasm_config_node(child, nodes, depth + 1)?,
-                );
+                if active[idx_usize] {
+                    return Err(format!(
+                        "template props cycle detected at node index {}",
+                        field.node
+                    ));
+                }
+                active[idx_usize] = true;
+                let converted = convert_wasm_config_node(child, nodes, depth + 1, active, budget);
+                active[idx_usize] = false;
+                map.insert(field.key.clone(), converted?);
             }
             Ok(cordis_template::TemplateValue::Map(map))
         }
@@ -83,17 +201,47 @@ fn convert_wasm_config_node(
 }
 
 /// Converts typed `0.2.0` [`WasmConfigEntry`] props directly into a
-/// `HashMap<String, cordis_template::TemplateValue>` with bounded depth and O(1) node indexing.
+/// `HashMap<String, cordis_template::TemplateValue>` with bounded depth, O(1) active-path cycle
+/// detection, and custom shared expanded node and byte budgets.
+#[cfg(feature = "template-bridge")]
+pub fn config_entries_to_template_map_bounded(
+    entries: &[WasmConfigEntry],
+    max_nodes: usize,
+    max_bytes: usize,
+) -> Result<HashMap<String, cordis_template::TemplateValue>, String> {
+    if entries.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut budget = TemplateConversionBudget::new(max_nodes, max_bytes);
+    budget.check_additional_nodes(entries.len())?;
+    budget.check_additional_bytes(entries.len())?;
+    let mut map = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        budget.charge_bytes(entry.key.len().saturating_add(1))?;
+        let mut active = if entry.nodes.is_empty() {
+            Vec::new()
+        } else {
+            vec![false; entry.nodes.len()]
+        };
+        let value =
+            convert_wasm_config_node(&entry.value, &entry.nodes, 0, &mut active, &mut budget)?;
+        map.insert(entry.key.clone(), value);
+    }
+    Ok(map)
+}
+
+/// Converts typed `0.2.0` [`WasmConfigEntry`] props directly into a
+/// `HashMap<String, cordis_template::TemplateValue>` with bounded depth, O(1) active-path cycle
+/// detection, O(1) node indexing, and default expanded node and byte caps.
 #[cfg(feature = "template-bridge")]
 pub fn config_entries_to_template_map(
     entries: &[WasmConfigEntry],
 ) -> Result<HashMap<String, cordis_template::TemplateValue>, String> {
-    let mut map = HashMap::with_capacity(entries.len());
-    for entry in entries {
-        let value = convert_wasm_config_node(&entry.value, &entry.nodes, 0)?;
-        map.insert(entry.key.clone(), value);
-    }
-    Ok(map)
+    config_entries_to_template_map_bounded(
+        entries,
+        DEFAULT_MAX_TEMPLATE_CONFIG_NODES,
+        DEFAULT_MAX_TEMPLATE_CONFIG_BYTES,
+    )
 }
 
 /// Escapes untrusted WASM guest text using [`cordis_ssr::escape_text`] and enforces

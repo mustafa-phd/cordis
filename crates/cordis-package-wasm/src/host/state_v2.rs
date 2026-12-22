@@ -497,20 +497,29 @@ impl wit_v2::ssr::Host for WasmStoreState {
         &mut self,
         req: wit_v2::ssr::RenderFragmentRequest,
     ) -> Result<wit_v2::ssr::RenderFragmentResponse, String> {
-        let estimated = req
+        let pre_estimated = req
             .fragment
             .len()
             .saturating_add(req.path.len())
             .saturating_add(estimate_wit_config_entries_bytes(&req.props));
-        self.check_payload_size(estimated)?;
-        let props_bytes = wit_config_entries_to_template_props_bytes(&req.props)?;
+        self.check_payload_size(pre_estimated)?;
+        let max_payload_bytes = self.caller_context.max_payload_bytes();
+        let props_bytes =
+            wit_config_entries_to_template_props_bytes(&req.props, max_payload_bytes)?;
+        self.check_payload_size(props_bytes.len())?;
+        let post_estimated = req
+            .fragment
+            .len()
+            .saturating_add(req.path.len())
+            .saturating_add(props_bytes.len());
+        self.check_payload_size(post_estimated)?;
         let rpc_req = RenderFragmentRequest {
             fragment: req.fragment,
             path: req.path,
             props: props_bytes,
         };
         let resp: RenderFragmentResponse = self
-            .call_typed_bridge(SERVICE_SSR, "render_fragment", estimated, &rpc_req)
+            .call_typed_bridge(SERVICE_SSR, "render_fragment", post_estimated, &rpc_req)
             .await?;
         let head = resp
             .head
@@ -561,18 +570,23 @@ impl wit_v2::ssr::Host for WasmStoreState {
         &mut self,
         req: wit_v2::ssr::RenderTemplateRequest,
     ) -> Result<wit_v2::ssr::RenderTemplateResponse, String> {
-        let estimated = req
+        let pre_estimated = req
             .template_id
             .len()
             .saturating_add(estimate_wit_config_entries_bytes(&req.props));
-        self.check_payload_size(estimated)?;
-        let props_bytes = wit_config_entries_to_template_props_bytes(&req.props)?;
+        self.check_payload_size(pre_estimated)?;
+        let max_payload_bytes = self.caller_context.max_payload_bytes();
+        let props_bytes =
+            wit_config_entries_to_template_props_bytes(&req.props, max_payload_bytes)?;
+        self.check_payload_size(props_bytes.len())?;
+        let post_estimated = req.template_id.len().saturating_add(props_bytes.len());
+        self.check_payload_size(post_estimated)?;
         let rpc_req = RenderTemplateRequest {
             template_id: req.template_id,
             props: props_bytes,
         };
         let resp: RenderTemplateResponse = self
-            .call_typed_bridge(SERVICE_SSR, "render_template", estimated, &rpc_req)
+            .call_typed_bridge(SERVICE_SSR, "render_template", post_estimated, &rpc_req)
             .await?;
         Ok(wit_v2::ssr::RenderTemplateResponse { html: resp.html })
     }

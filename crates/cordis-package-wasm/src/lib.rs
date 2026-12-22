@@ -74,7 +74,11 @@ pub use bridges::{
     sanitize_guest_output, ssr_rpc_service,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "template-bridge"))]
-pub use bridges::{MAX_TEMPLATE_CONFIG_DEPTH, config_entries_to_template_map};
+pub use bridges::{
+    DEFAULT_MAX_TEMPLATE_CONFIG_BYTES, DEFAULT_MAX_TEMPLATE_CONFIG_NODES,
+    MAX_TEMPLATE_CONFIG_DEPTH, config_entries_to_template_map,
+    config_entries_to_template_map_bounded,
+};
 #[cfg(all(not(target_arch = "wasm32"), feature = "http-bridge"))]
 pub use bridges::{http_client_rpc_service, http_client_rpc_service_with_policy};
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};

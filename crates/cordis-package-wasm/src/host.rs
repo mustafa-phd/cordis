@@ -64,7 +64,13 @@ pub use state::WasmStoreState;
 pub(crate) use state_v2::{
     from_wit_http_response, to_wit_config_entries, to_wit_http_request, to_wit_watch_event,
 };
-pub(crate) use v2_convert::{
-    estimate_wit_config_schema_bytes, from_wit_config_schema, from_wit_head_element,
-    to_wit_page_info,
+#[doc(hidden)]
+pub use v2::config_schema_bindings::exports::cordis::plugin::config_schema as wit_v2_schema;
+#[doc(hidden)]
+pub use v2::cordis::plugin as wit_v2;
+#[doc(hidden)]
+pub use v2_convert::{
+    estimate_wit_config_schema_bytes, from_wit_config_schema,
+    wit_config_entries_to_template_props_bytes,
 };
+pub(crate) use v2_convert::{from_wit_head_element, to_wit_page_info};

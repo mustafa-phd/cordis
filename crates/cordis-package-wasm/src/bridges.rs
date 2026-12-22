@@ -66,7 +66,11 @@ pub use ssr_slots::{
     DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN, RegisteredSlotProvider, sanitize_guest_output,
 };
 #[cfg(feature = "template-bridge")]
-pub use ssr_slots::{MAX_TEMPLATE_CONFIG_DEPTH, config_entries_to_template_map};
+pub use ssr_slots::{
+    DEFAULT_MAX_TEMPLATE_CONFIG_BYTES, DEFAULT_MAX_TEMPLATE_CONFIG_NODES,
+    MAX_TEMPLATE_CONFIG_DEPTH, config_entries_to_template_map,
+    config_entries_to_template_map_bounded,
+};
 #[cfg(feature = "ssr-bridge")]
 #[doc(hidden)]
 pub use ssr_slots::{SlotSnapshotEntry, SlotSnapshotSource};
