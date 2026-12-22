@@ -13,16 +13,18 @@ use crate::wire::{
 };
 
 /// Parsed components of an HTTP proxy URL.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedHttpProxy {
-    pub(crate) host: String,
-    pub(crate) port: u16,
-    pub(crate) auth: Option<String>,
+pub struct ParsedHttpProxy {
+    pub host: String,
+    pub port: u16,
+    pub auth: Option<String>,
 }
 
 /// Parses an HTTP proxy URL into host, port (falling back to scheme default or `8080`),
 /// and an optional `Basic` `Proxy-Authorization` header value with percent-decoded credentials.
-pub(crate) fn parse_http_proxy_url(proxy_url: &str) -> Result<ParsedHttpProxy, io::Error> {
+#[doc(hidden)]
+pub fn parse_http_proxy_url(proxy_url: &str) -> Result<ParsedHttpProxy, io::Error> {
     let parsed = Url::parse(proxy_url).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

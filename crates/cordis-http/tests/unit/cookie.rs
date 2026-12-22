@@ -1,7 +1,6 @@
-use cordis_core::lock::read;
 use url::Url;
 
-use super::*;
+use cordis_http::cookie::*;
 
 #[test]
 fn domain_suffix_boundary_and_host_only_matching() {
@@ -197,14 +196,13 @@ fn slab_slot_reuse_and_exact_replacement_preserve_bounds() {
         jar.store_response_cookies_at(&url, &[format!("k{}=v{i}; Path=/app", i % 4)], now);
     }
     assert_eq!(jar.len(), 4);
-    let inner = read(&jar.inner);
+    let stats = jar.debug_stats();
     assert!(
-        inner.nodes.len() <= 5,
+        stats.nodes_len <= 5,
         "expected slab slot reuse, got nodes.len() = {}",
-        inner.nodes.len()
+        stats.nodes_len
     );
-    assert_eq!(inner.by_key.len(), 4);
-    drop(inner);
+    assert_eq!(stats.by_key_len, 4);
 
     // Replacing k0 updates its value and moves its created_seq to the newest position.
     jar.store_response_cookies_at(&url, &["k0=updated; Path=/app".to_owned()], now);
@@ -386,11 +384,11 @@ fn expiry_heap_skips_tombstones_and_compacts_under_repeated_overwrites() {
             &[format!("k{}=v{i}; Max-Age=3600; Path=/", i % 4)],
             now + 10,
         );
-        let inner = read(&jar.inner);
+        let stats = jar.debug_stats();
         assert!(
-            inner.expiry_heap.len() <= threshold,
+            stats.expiry_heap_len <= threshold,
             "expiry_heap grew beyond compaction bound: {} > {}",
-            inner.expiry_heap.len(),
+            stats.expiry_heap_len,
             threshold
         );
     }
@@ -411,9 +409,9 @@ fn capacity_zero_and_one_edge_cases_and_clear_resets_expiry_heap() {
         jar.store_response_cookies_at(&a, &["k=1; Max-Age=60; Path=/".to_owned()], now);
         assert!(jar.is_empty());
         assert_eq!(jar.cookie_header_for_url_at(&a, now), None);
-        let inner = read(&jar.inner);
-        assert!(inner.expiry_heap.is_empty());
-        assert!(inner.nodes.is_empty());
+        let stats = jar.debug_stats();
+        assert_eq!(stats.expiry_heap_len, 0);
+        assert_eq!(stats.nodes_len, 0);
     }
 
     // Capacity 1 handles overwrite, live eviction, and clear().
@@ -445,15 +443,15 @@ fn capacity_zero_and_one_edge_cases_and_clear_resets_expiry_heap() {
     // clear() resets all internal structures including expiry_heap.
     jar1.clear();
     assert!(jar1.is_empty());
-    let inner = read(&jar1.inner);
-    assert!(inner.nodes.is_empty());
-    assert!(inner.free_slots.is_empty());
-    assert!(inner.by_key.is_empty());
-    assert!(inner.by_domain.is_empty());
-    assert!(inner.global_head.is_none());
-    assert!(inner.global_tail.is_none());
-    assert!(inner.expiry_heap.is_empty());
-    assert_eq!(inner.total_cookies, 0);
+    let stats = jar1.debug_stats();
+    assert_eq!(stats.nodes_len, 0);
+    assert!(stats.free_slots_is_empty);
+    assert_eq!(stats.by_key_len, 0);
+    assert!(stats.by_domain_is_empty);
+    assert!(stats.global_head_is_none);
+    assert!(stats.global_tail_is_none);
+    assert_eq!(stats.expiry_heap_len, 0);
+    assert_eq!(stats.total_cookies, 0);
 }
 
 #[test]
@@ -463,25 +461,26 @@ fn invalid_only_set_cookie_headers_do_not_modify_jar_or_acquire_write_lock() {
     let url = Url::parse("https://api.example.com/v1").unwrap();
 
     jar.store_response_cookies_at(&url, &["valid=1; Max-Age=60; Path=/".to_owned()], now);
-    let seq_before = read(&jar.inner).next_seq;
+    let seq_before = jar.debug_stats().next_seq;
 
     // Hold a read lock on the same thread; because invalid-only headers return before
     // acquiring the write lock, this call completes without blocking or modifying state.
-    let _reader = read(&jar.inner);
-    jar.store_response_cookies_at(
-        &url,
-        &[
-            "not-a-cookie".to_owned(),
-            "=missing_name".to_owned(),
-            "bad_tld=1; Domain=com".to_owned(),
-            "bad_cross=2; Domain=other.com".to_owned(),
-            "bad_ip=3; Domain=127.0.0.1".to_owned(),
-        ],
-        now,
-    );
-    assert_eq!(_reader.total_cookies, 1);
-    assert_eq!(_reader.next_seq, seq_before);
-    drop(_reader);
+    jar.with_read_lock(|_| {
+        jar.store_response_cookies_at(
+            &url,
+            &[
+                "not-a-cookie".to_owned(),
+                "=missing_name".to_owned(),
+                "bad_tld=1; Domain=com".to_owned(),
+                "bad_cross=2; Domain=other.com".to_owned(),
+                "bad_ip=3; Domain=127.0.0.1".to_owned(),
+            ],
+            now,
+        );
+    });
+    let stats = jar.debug_stats();
+    assert_eq!(stats.total_cookies, 1);
+    assert_eq!(stats.next_seq, seq_before);
 
     assert_eq!(jar.len(), 1);
     assert_eq!(
@@ -648,7 +647,7 @@ fn postcard_snapshot_validates_bytes_domains_prefixes_and_blocks_secure_downgrad
         }
     };
 
-    let snapshot = types::CookieJarSnapshot {
+    let snapshot = CookieJarSnapshot {
         cookies: vec![
             // Valid cookie (with uppercase domain to verify normalization).
             mk("good", "ok", "EXAMPLE.COM", true, "/", false),
@@ -677,7 +676,7 @@ fn postcard_snapshot_validates_bytes_domains_prefixes_and_blocks_secure_downgrad
             mk("__Host-valid", "yes", "example.com", true, "/", true),
         ],
     };
-    let bytes = crate::config::to_postcard_bytes(&snapshot).unwrap();
+    let bytes = cordis_http::config::to_postcard_bytes(&snapshot).unwrap();
 
     let jar = MemoryCookieJar::new();
     let https_url = Url::parse("https://example.com/").unwrap();

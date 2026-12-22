@@ -96,7 +96,8 @@ where
     }
 }
 
-pub(super) const STACK_HEADER_KEY_LEN: usize = 64;
+#[doc(hidden)]
+pub const STACK_HEADER_KEY_LEN: usize = 64;
 
 #[inline]
 fn with_lower_header_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {

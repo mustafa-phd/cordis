@@ -5,8 +5,9 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Prefix used for sanitized fail-closed SSRF errors across direct and proxied transports.
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
+pub const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
 
 /// Reason an SSRF check rejected a target host or resolved IP address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,8 +247,6 @@ pub fn normalize_hostname(host: &str) -> String {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod dns_cache;
-#[cfg(test)]
-mod tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use dns_cache::{

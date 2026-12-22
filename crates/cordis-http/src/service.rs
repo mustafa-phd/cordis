@@ -8,7 +8,11 @@ mod client;
 mod proxy_cache;
 mod request;
 mod runtime;
-#[cfg(test)]
-mod tests;
 
 pub use client::{DecoderFn, Http, WsOpenError};
+#[doc(hidden)]
+pub use proxy_cache::{
+    PROXY_RESOLUTION_CACHE_LIMIT, ProxyResolutionCache, ResolvedProxyCacheEntry,
+};
+#[doc(hidden)]
+pub use runtime::default_transport;

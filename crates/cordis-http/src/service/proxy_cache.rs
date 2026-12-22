@@ -13,7 +13,8 @@ use crate::transport::HttpTransport;
 
 use super::client::DecoderFn;
 
-pub(super) const PROXY_RESOLUTION_CACHE_LIMIT: usize = 128;
+#[doc(hidden)]
+pub const PROXY_RESOLUTION_CACHE_LIMIT: usize = 128;
 pub(super) const DEFAULT_MAX_REDIRECTS: usize = 20;
 
 pub(super) static NEXT_PROXY_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
@@ -24,12 +25,13 @@ pub(super) struct ProxyRegistration {
     pub(super) resolver: ProxyResolver,
 }
 
+#[doc(hidden)]
 #[derive(Clone)]
-pub(super) struct ResolvedProxyCacheEntry {
-    pub(super) registration_id: u64,
-    pub(super) scheme: String,
-    pub(super) proxy: ProxyDescriptor,
-    pub(super) scope: HttpProxyScope,
+pub struct ResolvedProxyCacheEntry {
+    pub registration_id: u64,
+    pub scheme: String,
+    pub proxy: ProxyDescriptor,
+    pub scope: HttpProxyScope,
 }
 
 struct CacheNode {
@@ -41,7 +43,8 @@ struct CacheNode {
 
 /// Bounded O(1)-lookup proxy resolution cache enforcing `PROXY_RESOLUTION_CACHE_LIMIT`
 /// with O(1) FIFO eviction and O(1)-per-entry scope eviction by `(registration_id, Option<scheme>)`.
-pub(super) struct ProxyResolutionCache {
+#[doc(hidden)]
+pub struct ProxyResolutionCache {
     max_entries: usize,
     nodes: Vec<Option<CacheNode>>,
     free_slots: Vec<usize>,
@@ -52,7 +55,8 @@ pub(super) struct ProxyResolutionCache {
 }
 
 impl ProxyResolutionCache {
-    pub(super) fn new(max_entries: usize) -> Self {
+    #[doc(hidden)]
+    pub fn new(max_entries: usize) -> Self {
         let cap = max_entries.min(PROXY_RESOLUTION_CACHE_LIMIT);
         Self {
             max_entries,
@@ -65,8 +69,9 @@ impl ProxyResolutionCache {
         }
     }
 
+    #[doc(hidden)]
     #[inline]
-    pub(super) fn get(&self, proxy_agent: &str) -> Option<&ResolvedProxyCacheEntry> {
+    pub fn get(&self, proxy_agent: &str) -> Option<&ResolvedProxyCacheEntry> {
         let &slot = self.by_key.get(proxy_agent)?;
         self.nodes[slot].as_ref().map(|node| &node.entry)
     }
@@ -122,7 +127,8 @@ impl ProxyResolutionCache {
         self.free_slots.push(slot);
     }
 
-    pub(super) fn insert(&mut self, proxy_agent: String, entry: ResolvedProxyCacheEntry) {
+    #[doc(hidden)]
+    pub fn insert(&mut self, proxy_agent: String, entry: ResolvedProxyCacheEntry) {
         if self.max_entries == 0 {
             return;
         }
@@ -194,7 +200,8 @@ impl ProxyResolutionCache {
             .insert(slot);
     }
 
-    pub(super) fn evict(&mut self, registration_id: u64, scheme: Option<&str>) {
+    #[doc(hidden)]
+    pub fn evict(&mut self, registration_id: u64, scheme: Option<&str>) {
         if let Some(scheme_name) = scheme {
             let slots = if let Some(schemes) = self.by_scope.get_mut(&registration_id) {
                 let removed = schemes.remove(scheme_name);
@@ -219,7 +226,8 @@ impl ProxyResolutionCache {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    #[doc(hidden)]
+    pub fn clear(&mut self) {
         self.nodes.clear();
         self.free_slots.clear();
         self.head = None;
@@ -228,9 +236,14 @@ impl ProxyResolutionCache {
         self.by_scope.clear();
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    #[doc(hidden)]
+    pub fn len(&self) -> usize {
         self.by_key.len()
+    }
+
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
     }
 }
 

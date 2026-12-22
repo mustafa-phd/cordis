@@ -118,15 +118,17 @@ pub type BoxNtexByteStream =
 
 /// Serializes `value` directly to JSON bytes without intermediate DOM allocations
 /// (`sonic-rs` on native targets, `serde_json` fallback on `wasm32`).
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn encode_json_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Bytes, HttpError> {
+pub fn encode_json_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Bytes, HttpError> {
     sonic_rs::to_vec(value)
         .map(Bytes::from)
         .map_err(|e| HttpError::config_error(format!("JSON encode failed: {e}")).with_cause(e))
 }
 
+#[doc(hidden)]
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn encode_json_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Bytes, HttpError> {
+pub fn encode_json_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Bytes, HttpError> {
     serde_json::to_vec(value)
         .map(Bytes::from)
         .map_err(|e| HttpError::config_error(format!("JSON encode failed: {e}")).with_cause(e))
@@ -134,15 +136,17 @@ pub(crate) fn encode_json_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Byte
 
 /// Deserializes `T` directly from JSON bytes without intermediate DOM allocations
 /// (`sonic-rs` on native targets, `serde_json` fallback on `wasm32`).
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, HttpError> {
+pub fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, HttpError> {
     sonic_rs::from_slice(bytes).map_err(|e| {
         HttpError::decode_error(format!("failed to decode JSON response: {e}")).with_cause(e)
     })
 }
 
+#[doc(hidden)]
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, HttpError> {
+pub fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, HttpError> {
     serde_json::from_slice(bytes).map_err(|e| {
         HttpError::decode_error(format!("failed to decode JSON response: {e}")).with_cause(e)
     })

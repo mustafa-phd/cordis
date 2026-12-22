@@ -3,9 +3,7 @@ use std::sync::Arc;
 use cordis_spec::{ConfigValue, SchemaType};
 use url::Url;
 
-use super::headers::STACK_HEADER_KEY_LEN;
-use super::url_proxy::NO_PROXY_INDEX_THRESHOLD;
-use super::*;
+use cordis_http::config::*;
 
 #[test]
 fn compiled_no_proxy_matches_all_rules() {
@@ -526,7 +524,10 @@ fn sanitize_text_redacts_embedded_urls_without_touching_plain_emails() {
 #[test]
 fn resolve_url_redacts_credentials_in_parse_errors() {
     let err = resolve_url("http://alice:secret@127.0.0.1:99999/x", None, &[], false).unwrap_err();
-    assert_eq!(err.code(), Some(crate::error::HttpErrorCode::ConfigError));
+    assert_eq!(
+        err.code(),
+        Some(cordis_http::error::HttpErrorCode::ConfigError)
+    );
     assert!(!err.to_string().contains("alice"));
     assert!(!err.to_string().contains("secret"));
     assert!(err.to_string().contains("http://127.0.0.1:99999/x"));
@@ -535,7 +536,7 @@ fn resolve_url_redacts_credentials_in_parse_errors() {
         resolve_url("/v1", Some("http://bob:pw@bad host:99999"), &[], false).unwrap_err();
     assert_eq!(
         base_err.code(),
-        Some(crate::error::HttpErrorCode::ConfigError)
+        Some(cordis_http::error::HttpErrorCode::ConfigError)
     );
     assert!(!base_err.to_string().contains("bob"));
     assert!(!base_err.to_string().contains("pw"));
@@ -823,7 +824,7 @@ fn redirect_changes_host_or_port_detects_host_port_and_scheme_changes() {
 
 #[test]
 fn auth_builders_set_headers_support_utf8_overrides_and_reject_invalid_inputs() {
-    use crate::error::HttpErrorCode;
+    use cordis_http::error::HttpErrorCode;
 
     // HttpConfig and RequestConfig bearer_auth
     let client_bearer = HttpConfig::default().bearer_auth("tok_123.abc").unwrap();
@@ -869,7 +870,7 @@ fn auth_builders_set_headers_support_utf8_overrides_and_reject_invalid_inputs() 
         .unwrap();
     let expected_utf8 = format!(
         "Basic {}",
-        crate::protocol::encode_base64("üser:päss:word".as_bytes())
+        cordis_http::protocol::encode_base64("üser:päss:word".as_bytes())
     );
     assert_eq!(
         merge_headers([&utf8_basic.config.headers]).get("authorization"),

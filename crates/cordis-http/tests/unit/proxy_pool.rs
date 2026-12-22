@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 use url::Url;
 
-use crate::config::{HttpProxyScope, ProxyDescriptor, SocksDnsMode, SocksVersion};
-
-use super::key::is_normalized_http_url;
-use super::*;
-use crate::config::SocksProxyDescriptor;
+use cordis_http::config::{
+    HttpProxyScope, ProxyDescriptor, SocksDnsMode, SocksProxyDescriptor, SocksVersion,
+};
+use cordis_http::proxy_pool::{LruProxyPool, ProxyKey, is_normalized_http_url};
 
 fn http_desc(url: &str) -> ProxyDescriptor {
     ProxyDescriptor::Http {

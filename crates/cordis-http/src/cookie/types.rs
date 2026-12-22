@@ -54,6 +54,6 @@ impl StoredCookie {
 
 /// `postcard`-serializable snapshot of persistent (non-session) cookies in a [`MemoryCookieJar`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct CookieJarSnapshot {
-    pub(super) cookies: Vec<StoredCookie>,
+pub struct CookieJarSnapshot {
+    pub cookies: Vec<StoredCookie>,
 }

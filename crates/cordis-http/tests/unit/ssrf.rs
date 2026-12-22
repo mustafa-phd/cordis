@@ -1,4 +1,6 @@
-use super::*;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use cordis_http::ssrf::*;
 
 #[test]
 fn ipv4_blocklist_covers_all_private_and_reserved_ranges() {

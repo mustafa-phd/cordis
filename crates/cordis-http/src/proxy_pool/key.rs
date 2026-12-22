@@ -85,7 +85,8 @@ impl ProxyKey {
 ///
 /// Conservative by design: returns `true` only when `Url::parse(url).map(|u| u.to_string())`
 /// is guaranteed to return `url` unchanged; otherwise returns `false` and falls back to `Url::parse`.
-pub(super) fn is_normalized_http_url(url: &str) -> bool {
+#[doc(hidden)]
+pub fn is_normalized_http_url(url: &str) -> bool {
     let (is_https, rest) = if let Some(r) = url.strip_prefix("http://") {
         (false, r)
     } else if let Some(r) = url.strip_prefix("https://") {

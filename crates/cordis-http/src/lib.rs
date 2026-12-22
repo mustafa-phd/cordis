@@ -18,8 +18,9 @@
 pub mod body;
 pub mod config;
 pub mod cookie;
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod decompress;
+pub mod decompress;
 pub mod error;
 pub mod event_stream;
 pub mod events;

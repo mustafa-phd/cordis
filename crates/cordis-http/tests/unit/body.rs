@@ -1,13 +1,13 @@
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 
-use super::request::{decode_json_bytes, encode_json_bytes};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::*;
-use crate::error::HttpErrorCode;
+use cordis_http::body::*;
+use cordis_http::config::HttpHeaders;
+use cordis_http::error::HttpErrorCode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SamplePayload {
@@ -261,12 +261,12 @@ fn http_response_status_helpers_handle_1xx_through_5xx_with_and_without_meta() {
     }
 
     // With HttpRequestMeta, method and sanitized URL are preserved in both helpers.
-    let mut with_meta = HttpResponse::new(502, "Bad Gateway", Bytes::from_static(b"upstream down"))
-        .with_url("https://bob:topsecret@api.example.com/v1/jobs");
-    with_meta.meta = Some(HttpRequestMeta {
-        method: "POST".to_owned(),
-        url: "https://bob:topsecret@api.example.com/v1/jobs".to_owned(),
-    });
+    let with_meta = HttpResponse::new(502, "Bad Gateway", Bytes::from_static(b"upstream down"))
+        .with_url("https://bob:topsecret@api.example.com/v1/jobs")
+        .with_meta(HttpRequestMeta {
+            method: "POST".to_owned(),
+            url: "https://bob:topsecret@api.example.com/v1/jobs".to_owned(),
+        });
 
     let ref_err = with_meta.error_for_status_ref().unwrap_err();
     assert_eq!(ref_err.code(), Some(HttpErrorCode::StatusError));
@@ -281,7 +281,7 @@ fn http_response_status_helpers_handle_1xx_through_5xx_with_and_without_meta() {
     assert!(!ref_err.to_string().contains("bob"));
     assert!(!ref_err.to_string().contains("topsecret"));
     // Meta remains intact after borrowing check.
-    assert!(with_meta.meta.is_some());
+    assert!(with_meta.has_meta());
 
     let owned_err = with_meta.error_for_status().unwrap_err();
     assert_eq!(owned_err.code(), Some(HttpErrorCode::StatusError));
@@ -305,4 +305,156 @@ async fn http_response_error_for_status_ref_preserves_body_for_reading() {
     assert_eq!(err.status(), Some(422));
     assert!(err.response().is_none());
     assert_eq!(resp.text().await.unwrap(), "{\"error\":\"invalid\"}");
+}
+
+#[test]
+fn multi_chunk_capacity_respects_declared_content_length_and_limit() {
+    assert_eq!(multi_chunk_capacity(Some(1024), Some(2048), 100), 1024);
+    assert_eq!(multi_chunk_capacity(Some(4096), Some(2048), 100), 2048);
+    assert_eq!(multi_chunk_capacity(Some(50), Some(2048), 100), 100);
+    assert_eq!(multi_chunk_capacity(None, Some(2048), 100), 100);
+    assert_eq!(multi_chunk_capacity(Some(1024), None, 100), 1024);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn single_chunk_read_all_is_zero_copy_and_skips_empty_chunks() {
+    let payload = Bytes::from(vec![b'x'; 128]);
+    let orig_ptr = payload.as_ptr();
+    let body = ResponseBody::from_stream(stream::iter(vec![
+        Ok(Bytes::new()),
+        Ok(payload),
+        Ok(Bytes::new()),
+    ]));
+
+    let read = body.read_all().await.unwrap();
+    assert_eq!(read.len(), 128);
+    assert_eq!(read.as_ptr(), orig_ptr);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn single_chunk_ntex_stream_read_all_is_zero_copy() {
+    let payload = Bytes::from(vec![b'n'; 64]);
+    let orig_ptr = payload.as_ptr();
+    let body = ResponseBody::from_ntex_stream(stream::iter(vec![
+        Ok(BodyChunk::Bytes(Bytes::new())),
+        Ok(BodyChunk::Bytes(payload)),
+    ]));
+
+    let read = body.read_all().await.unwrap();
+    assert_eq!(read.len(), 64);
+    assert_eq!(read.as_ptr(), orig_ptr);
+
+    let ntex_bytes = ntex::util::Bytes::from_static(b"hello-ntex");
+    let ntex_ptr = ntex_bytes.as_ptr();
+    let body = ResponseBody::from_ntex_stream(stream::iter(vec![Ok(BodyChunk::Ntex(ntex_bytes))]));
+    let read = body.read_all().await.unwrap();
+    assert_eq!(read.as_ref(), b"hello-ntex");
+    assert_eq!(read.as_ptr(), ntex_ptr);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn read_all_enforces_max_body_bytes_on_single_and_multi_chunk_streams() {
+    let single_over =
+        ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"123456"))]))
+            .with_max_body_bytes(Some(5));
+    let err = single_over.read_all().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+    let second_over = ResponseBody::from_stream(stream::iter(vec![
+        Ok(Bytes::from_static(b"123")),
+        Ok(Bytes::from_static(b"456")),
+    ]))
+    .with_max_body_bytes(Some(5));
+    let err = second_over.read_all().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+    let third_over = ResponseBody::from_stream(stream::iter(vec![
+        Ok(Bytes::from_static(b"12")),
+        Ok(Bytes::from_static(b"34")),
+        Ok(Bytes::from_static(b"56")),
+    ]))
+    .with_max_body_bytes(Some(5));
+    let err = third_over.read_all().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn multi_chunk_read_all_concatenates_with_declared_content_length() {
+    let mut body = ResponseBody::from_stream(stream::iter(vec![
+        Ok(Bytes::from_static(b"hello ")),
+        Ok(Bytes::from_static(b"multi ")),
+        Ok(Bytes::from_static(b"chunk")),
+    ]))
+    .with_max_body_bytes(Some(64));
+    body.set_declared_content_length(Some(17));
+    let read = body.read_all().await.unwrap();
+    assert_eq!(read.as_ref(), b"hello multi chunk");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn http_response_text_handles_valid_and_invalid_utf8() {
+    // Uniquely owned valid UTF-8 buffer converts in place without copying.
+    let owned_vec = b"hello zero-copy utf8".to_vec();
+    let orig_ptr = owned_vec.as_ptr();
+    let resp = HttpResponse::new(200, "OK", owned_vec);
+    let text = resp.text().await.unwrap();
+    assert_eq!(text, "hello zero-copy utf8");
+    assert_eq!(text.as_ptr(), orig_ptr);
+
+    // Multi-chunk valid UTF-8 stream
+    let resp = HttpResponse::streaming(
+        200,
+        "OK",
+        HttpHeaders::new(),
+        stream::iter(vec![
+            Ok(Bytes::from_static("hello ".as_bytes())),
+            Ok(Bytes::from_static("世界".as_bytes())),
+        ]),
+    );
+    assert_eq!(resp.text().await.unwrap(), "hello 世界");
+
+    // Invalid UTF-8 falls back to lossy U+FFFD replacement
+    let resp = HttpResponse::new(200, "OK", b"bad \xFF\xFE bytes".to_vec());
+    assert_eq!(resp.text().await.unwrap(), "bad \u{FFFD}\u{FFFD} bytes");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn http_response_event_stream_handles_buffered_and_streaming_bodies() {
+    let buffered = HttpResponse::new(200, "OK", "event: ping\ndata: buffered\n\n");
+    let events: Vec<_> = buffered.event_stream().collect().await;
+    assert_eq!(events.len(), 1);
+    let ev = events[0].as_ref().unwrap();
+    assert_eq!(ev.event, "ping");
+    assert_eq!(ev.data, "buffered");
+
+    let streaming = HttpResponse::streaming(
+        200,
+        "OK",
+        HttpHeaders::new(),
+        stream::iter(vec![
+            Ok(Bytes::from_static(b"data: part1\r")),
+            Ok(Bytes::from_static(b"\ndata: part2\n\n")),
+        ]),
+    );
+    let events: Vec<_> = streaming.event_stream().collect().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].as_ref().unwrap().data, "part1\npart2");
+
+    let ntex_streaming = HttpResponse::streaming_ntex(
+        200,
+        "OK",
+        HttpHeaders::new(),
+        stream::iter(vec![Ok(BodyChunk::Ntex(ntex::util::Bytes::from_static(
+            b"data: from-ntex\n\n",
+        )))]),
+    );
+    let events: Vec<_> = ntex_streaming.event_stream().collect().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].as_ref().unwrap().data, "from-ntex");
 }
