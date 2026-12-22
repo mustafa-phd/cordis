@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(all(feature = "local", not(target_arch = "wasm32")))]
 
 use std::path::PathBuf;

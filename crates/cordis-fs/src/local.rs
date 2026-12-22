@@ -448,6 +448,11 @@ mod sys {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::ENOSYS) { return Err(err); }
             }
+            open_beneath_via_openat(root_fd, rel, full, mode)
+        }
+        #[allow(unsafe_code)]
+        fn open_beneath_via_openat(root_fd: &OwnedFd, rel: &Path, flags: libc::c_int, mode: u32) -> io::Result<std::fs::File> {
+            let full = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
             let mut segs = Vec::new();
             for c in rel.components() {
                 match c { Component::Normal(s) => segs.push(s), Component::CurDir => {}, _ => return Err(io::Error::from_raw_os_error(libc::EXDEV)) }
@@ -462,10 +467,29 @@ mod sys {
             for seg in parents {
                 let cs = cstr(seg)?;
                 let pfd = cur.as_ref().map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-                let nfd = check_fd(unsafe { libc::openat(pfd, cs.as_ptr(), df) })?;
+                let nfd = match check_fd(unsafe { libc::openat(pfd, cs.as_ptr(), df) }) {
+                    Ok(fd) => fd,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+                        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                        let is_link = unsafe { libc::fstatat(pfd, cs.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) == 0 && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFLNK };
+                        return Err(if is_link { io::Error::from_raw_os_error(libc::ELOOP) } else { e });
+                    }
+                    Err(e) => return Err(e),
+                };
                 cur = Some(unsafe { OwnedFd::from_raw_fd(nfd) });
             }
             open_last(cur.as_ref().map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd), &cstr(last)?)
+        }
+        #[cfg(feature = "conformance")]
+        #[allow(unsafe_code)]
+        pub fn is_effective_root() -> bool {
+            // SAFETY: `geteuid` has no preconditions.
+            unsafe { libc::geteuid() == 0 }
+        }
+        #[cfg(feature = "conformance")]
+        pub fn open_beneath_via_openat_for_test(root: &Path, rel: &Path, flags: libc::c_int, mode: u32) -> io::Result<std::fs::File> {
+            let root_fd = open_root(root)?;
+            open_beneath_via_openat(&root_fd, rel, flags, mode)
         }
     }
 }
@@ -646,3 +670,10 @@ pub mod watcher {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use imp::LocalFs;
+
+#[cfg(feature = "conformance")]
+#[doc(hidden)]
+pub mod __test_support {
+    #[cfg(all(not(target_arch = "wasm32"), unix))]
+    pub use super::sys::{is_effective_root, open_beneath_via_openat_for_test};
+}

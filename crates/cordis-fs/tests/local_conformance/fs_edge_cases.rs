@@ -265,16 +265,11 @@ async fn local_readdir_eager_errors_before_polling() {
     assert_eq!(err.code, FsErrorCode::InvalidPath);
 
     // Unreadable directory fails eagerly with PermissionDenied (non-root Unix)
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "conformance"))]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        #[allow(unsafe_code)]
-        let is_root = {
-            // SAFETY: `geteuid` has no preconditions.
-            unsafe { libc::geteuid() == 0 }
-        };
-        if !is_root {
+        if !cordis_fs::local::__test_support::is_effective_root() {
             let secret = dir.path().join("no-read");
             std::fs::create_dir(&secret).unwrap();
             std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
